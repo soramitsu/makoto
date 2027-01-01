@@ -147,13 +147,12 @@ printf '#!/bin/sh\n' > "$repo/tools/run"
 chmod 755 "$repo/tools/run"
 printf 'not a source\n' > "$repo/tools.txt"
 commit() {
-    git -C "$repo" add .
     git -C "$repo" -c user.name=Fixture -c user.email=test@example.invalid commit -q --no-gpg-sign -m "$1"
     git -C "$repo" rev-parse HEAD
 }
 # chmod changes nothing on Windows, so the index gets the mode.
+git -C "$repo" add .
 if [ -n "$windows" ]; then
-    git -C "$repo" add .
     git -C "$repo" update-index --chmod=+x tools/run
 fi
 rev=$(commit source)
@@ -199,8 +198,11 @@ attempt() {
     grep -qF -- "$want" "$log.err" || { cat "$log.err" >&2; fail "expected: $want"; }
 }
 settle() {
-    for pid in $pids; do wait "$pid"; done
+    # Keep the logs available until every concurrent refusal has finished.
+    failed=0
+    for pid in $pids; do wait "$pid" || failed=1; done
     pids=
+    test "$failed" = 0
 }
 a40=$(printf 'a%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40)
 a64=$a40$(printf '%.24s' "$a40")
@@ -227,9 +229,12 @@ refuse "$tree is not a Git commit" new "$tmp/store" sample "$url" "$tree" "$sha"
 settle
 test -z "$(ls -A "$other")" || fail "a refused fetch left files in the store"
 
-# A commit with a link, and one without a blob it names.
-ln -s tools.txt "$repo/link"
+# Git Bash can implement ln -s by copying a regular file. Store the link
+# target and mode directly in the Git tree consumed by the source reader.
+target=$(printf %s tools.txt | git -C "$repo" hash-object -w --stdin)
+git -C "$repo" update-index --add --cacheinfo "120000,$target,link"
 linked=$(commit link)
+test "$(git -C "$repo" ls-tree "$linked" link | cut -d' ' -f1)" = 120000
 refuse 'expected a regular Git blob at "link"' new "$tmp/store" sample "$url" "$linked" "$sha" "$repo"
 cp -R "$repo" "$tmp/damaged"
 id=$(git -C "$tmp/damaged" rev-parse "$rev:tools.txt")
