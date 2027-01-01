@@ -6351,6 +6351,23 @@ the same nonempty postcondition list. This covers the checked
 arguments, oracle and bounds. Other peer queues, arbitrary service
 interleavings and the OS implementation still need separate proofs.
 
+[The list decomposition](WindowsWorkerFamily.lean) works in both
+directions for any finite set of previously issued workers. The
+[reverse simulation](WindowsWorkerRealize.lean) realizes every registry
+commit as a change to the ordered list. [Lookup equality](WindowsWorkerExt.lean)
+determines that list uniquely, even with holes. [Retirement](WindowsWorkerRetire.lean)
+can therefore compute the exact final list after interleaved joins
+and detaches, including a worker that finishes first.
+
+[The join checker](WindowsWorkerInspect.lean) compares the projected
+publication with the expected result. It also checks the full history
+against the list transitions. Removing the worker leaves the same
+list and ID counter as executing only the other operations after
+a rollback. The [combined theorem](WindowsWorkerConcurrent.lean)
+derives the expected result and the cooperative handle from the
+checked invocation. It permits other Windows list changes around
+the join. It still requires the cooperative blocking path.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition

@@ -1,4 +1,4 @@
-import WindowsWorkerOutcomes
+import WindowsWorkerConcurrent
 
 /-! The child runs the actual Codec round_trip. Its parent adds a word,
     updates an exclusive parameter and returns it. Check the old argument,
@@ -87,6 +87,26 @@ private def exercise (bs : List UInt8) (n : Nat) : IO Unit := do
       Fork.Post.clauses p f args {t with locals := t.locals.set 0 (number n .U16)} v ||
       Fork.Post.clauses p f args t (number n .U16) then fail "wrong state"
 
+private def interleaved (shared : List UInt8) (n : Int) (v : Raw.Full.Value) : IO Unit := do
+  let args := [number n .U16]
+  let past : Fork.Changes := [.fail,.skip]
+  let check := Fork.verifyInterleaved shared 64 budget args Calls.noInput sizes sizes.afterFuel
+  let bad := number ((n + 1) % 65536) .U16
+  let trace (early : Bool) (returned copied : Raw.Full.Value) (who : Nat) : Fork.Changes :=
+    let done := Lifecycle.Windows.Change.update 3 (.finish returned) .keep
+    let wait := Lifecycle.Windows.Change.update 3 (.reserve 1) .keep
+    [.spawn 1,if early then done else wait,.update 4 (.detach 1) .keep,
+     if early then wait else done,.skip,.update 3 (.collect 1) (.copy who copied),
+     .update 4 (.finish bad) (.drop bad)]
+  for early in [false,true] do
+    let some (_,_,result,_,⟨2,[]⟩,⟨5,[]⟩) := check past (trace early v v 1) |
+      fail "join interleaving"
+    unless result.worker.value == v do fail "different worker"
+    if (check past (trace early bad bad 1)).isSome then fail "substituted publication and copy"
+    if (check past (trace early v bad 1)).isSome then fail "changed copy"
+    if (check past (trace early v v 4)).isSome then fail "different recipient"
+    if (check [.spawn 1] (trace early v v 1)).isSome then fail "different starting pool"
+
 def main (args : List String) : IO Unit := do
   let file ← match args with
     | [root] => pure (if root.endsWith "codec.json" then System.FilePath.mk root
@@ -108,6 +128,7 @@ def main (args : List String) : IO Unit := do
     unless pair.worker.value == number n .U16 && pair.parent.value == number ((n+17)%65536) .U16 &&
         denial.out.value == number n .U16 && denial.out.memory.live.store.locals[0]? == some denial.out.value do
       fail "changed recovery or success result"
+    interleaved shared n pair.worker.value
     if (Fork.verifyOutcomes original 64 budget args Calls.noInput sizes sizes.afterFuel).isSome then
       fail "success-only contract on refusal"
   let missing ← bytes p claims true
@@ -126,6 +147,7 @@ def main (args : List String) : IO Unit := do
     if (Fork.verifyPost altered budget input Calls.noInput sizes).isSome then fail "postcondition accepted"
     if (Fork.verifyWindows altered 64 budget input Calls.noInput sizes).isSome then
       fail "Windows postcondition accepted"
+  IO.println "Ten interleaved joins returned the checked Codec value. Rejected 40 changed histories."
   IO.println "Both launch outcomes met two shared postconditions at five inputs. Rejected five success-only claims and two fuel cuts."
   IO.println "Windows checked five joined invocations and refused zero scan depth and a missing spawn target."
   IO.println "Five caller postconditions at five inputs, including both sides of U16 wrap."

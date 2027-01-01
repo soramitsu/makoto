@@ -445,8 +445,18 @@ also takes the empty-handle branch from the same spawn. The caller's
 postconditions must hold for both results on the supplied input.
 A failed allocation leaves the next Windows ID at 2. Failed thread
 creation after assigning ID 2 advances it to 3. The check requires
-both paths to fit their budgets. Arbitrary task interleavings and
-correspondence with native memory and OS wakeups remain open.
+both paths to fit their budgets.
+
+[The registry proof](../formal/lean/audit/S1/WindowsWorkerFamily.lean)
+separates any finite group of workers from the other operations
+on the Windows list. If the worker finishes first, the caller
+can still reserve the completed result. If the caller reserves
+first, the worker publishes to the waiting caller. In either order
+the [history checker](../formal/lean/audit/S1/WindowsWorkerConcurrent.lean)
+checks the copy against the worker return from the decoded program.
+It rejects changing both publication and copy to a different value.
+This permits arbitrary ordering of independent list operations.
+General Core schedules, native memory and OS wakeups remain open.
 
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every

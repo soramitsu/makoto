@@ -130,7 +130,14 @@ printf '%s\n' '32 decoded spawn, blocking join and return runs with exact wake l
 test "$(cat result)" = ok
 sed 's/128 wrong/127 wrong/' joined >bad
 reject probe task-levels WindowsWorkerExecutionProbe bad
-printf '%s\n' 'Both launch outcomes met two shared postconditions at five inputs. Rejected five success-only claims and two fuel cuts.' \
+printf '%s\n' '4480 registry shuffles ended at ID 5 with no workers.' \
+    '11 malformed histories and counter overflows rejected.' >joined
+"$bin" probe task-levels WindowsWorkerOrdersProbe joined >result
+test "$(cat result)" = ok
+sed 's/4480/4479/' joined >bad
+reject probe task-levels WindowsWorkerOrdersProbe bad
+printf '%s\n' 'Ten interleaved joins returned the checked Codec value. Rejected 40 changed histories.' \
+    'Both launch outcomes met two shared postconditions at five inputs. Rejected five success-only claims and two fuel cuts.' \
     'Windows checked five joined invocations and refused zero scan depth and a missing spawn target.' \
     'Five caller postconditions at five inputs, including both sides of U16 wrap.' \
     'Rejected false, unsupported and empty contracts with successful ordinary runs.' \
@@ -138,6 +145,8 @@ printf '%s\n' 'Both launch outcomes met two shared postconditions at five inputs
 "$bin" probe task-levels HostTypedForkPostProbe joined >result
 test "$(cat result)" = ok
 sed 's/missing spawn target/valid spawn target/' joined >bad
+reject probe task-levels HostTypedForkPostProbe bad
+sed '1d' joined >bad
 reject probe task-levels HostTypedForkPostProbe bad
 printf '%s\n' 'Echo reached both spawn alternatives on 9 environment settings. Checked 9 handoffs, 18 entry limits, 4 positive waiters and 8 old driver failures.' >variable
 "$bin" probe task-levels HostTaskVariableProbe variable >result
