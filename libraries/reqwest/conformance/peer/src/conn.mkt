@@ -1,0 +1,136 @@
+// One connection of the server, plain or TLS, and the bytes read ahead.
+use std::bytes::find;
+
+const WAIT_MS: u64 = 60000;
+const HEAD_LIMIT: usize = 4194304;
+
+pub struct Conn {
+    pub h: i64,
+    input: Vec<u8>,
+    at: usize,
+}
+
+pub fn append(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let done = std::bytes::append(&mut out, &data);
+    assert done;
+}
+
+pub fn append_number(out: &mut Vec<u8>, n: u64) uses alloc {
+    let done = std::bytes::append_decimal(&mut out, n);
+    assert done;
+}
+
+pub fn conn(h: i64) -> Conn {
+    return Conn { h: h, input: vec_new(), at: 0 };
+}
+
+pub fn after(ms: u64) -> u64 uses time {
+    let now = os_steady_ms();
+    assert now >= 0;
+    (now as u64) + ms
+}
+
+/// Read once until the time `until`. Zero does not wait.
+fn fill(c: &mut Conn, until: u64) -> i64 uses alloc, net {
+    if c.at > 65536 {
+        let mut rest: Vec<u8> = vec_new();
+        append(&mut rest, &c.input[c.at..c.input.len()]);
+        let used = mem_replace(&mut c.input, rest);
+        c.at = 0;
+    }
+    let mut piece = [0u8; 65535];
+    let n = os_recv(c.h, &mut piece, 0, 65535, until);
+    if n > 0 { append(&mut c.input, &piece[0..n as usize]); }
+    n
+}
+
+/// Another request, or a part of it, already waits on this connection.
+pub fn more(c: &mut Conn) -> bool uses alloc, net {
+    if c.input.len() > c.at { return true; }
+    let n = fill(&mut c, 0);
+    n > 0
+}
+
+/// Move the next head, up to and with its empty line, to `out`.
+pub fn head(c: &mut Conn, out: &mut Vec<u8>) -> bool uses alloc, net, time {
+    let until = after(WAIT_MS);
+    let mut from = c.at;
+    while c.input.len() - c.at <= HEAD_LIMIT {
+        let size = c.input.len();
+        let end = find(&c.input, b"\r\n\r\n", from);
+        if end < size {
+            append(&mut out, &c.input[c.at..end + 4]);
+            c.at = end + 4;
+            return true;
+        }
+        let done = size - c.at;
+        let n = fill(&mut c, until);
+        if n <= 0 { return false; }
+        // The mark may be split between two reads.
+        from = c.at + (if done > 3 { done - 3 } else { 0 });
+    }
+    false
+}
+
+/// Move the next line with its newline to `out`.
+pub fn line(c: &mut Conn, out: &mut Vec<u8>) -> bool uses alloc, net, time {
+    let until = after(WAIT_MS);
+    while c.input.len() - c.at <= 64 {
+        let size = c.input.len();
+        let end = find(&c.input, b"\n", c.at);
+        if end < size {
+            append(&mut out, &c.input[c.at..end + 1]);
+            c.at = end + 1;
+            return true;
+        }
+        let n = fill(&mut c, until);
+        if n <= 0 { return false; }
+    }
+    false
+}
+
+/// Move `n` bytes of a body to `out`, or all that arrive before the end of the
+/// stream.
+pub fn body(c: &mut Conn, n: usize, out: &mut Vec<u8>) uses alloc, net, time {
+    let until = after(WAIT_MS);
+    while c.input.len() - c.at < n {
+        let got = fill(&mut c, until);
+        if got <= 0 { break; }
+    }
+    let left = c.input.len() - c.at;
+    let size = if left < n { left } else { n };
+    append(&mut out, &c.input[c.at..c.at + size]);
+    c.at += size;
+}
+
+/// Send all bytes. A client that has gone away is not an error here.
+pub fn send(c: &mut Conn, data: &[u8]) uses net, time {
+    let until = after(WAIT_MS);
+    let size = data.len();
+    let mut at = 0usize;
+    while at < size
+        decreases size - at
+    {
+        let n = os_send(c.h, &data, at, size - at, until);
+        if n <= 0 { return; }
+        at += n as usize;
+    }
+}
+
+/// Read and drop until the client closes, for at most `ms`.
+pub fn drain(c: &mut Conn, ms: u64) uses net, time {
+    let until = after(ms);
+    let mut piece = [0u8; 65535];
+    let mut open = true;
+    while open {
+        let n = os_recv(c.h, &mut piece, 0, 65535, until);
+        open = n > 0;
+    }
+}
+
+/// Finish sending and wait for the client, so that it can read the whole
+/// answer although it still sends.
+pub fn linger(c: &mut Conn) uses net, time {
+    let done = os_shutdown(c.h, 1);
+    drain(&mut c, 5000);
+}

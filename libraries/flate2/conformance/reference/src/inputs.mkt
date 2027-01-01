@@ -1,0 +1,164 @@
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::next_word;
+use std::mt19937::fraction53;
+use std::bytes::append_decimal;
+
+const MIB: usize = 1048576;
+
+pub fn seeded(key: u32) -> Random {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    seed(&mut r.state, key);
+    r
+}
+
+pub fn chance(r: &mut Random, value: u64) -> bool {
+    let drawn = fraction53(&mut r.state, &mut r.cursor);
+    drawn < value
+}
+
+pub fn between(r: &mut Random, from: usize, to: usize) -> usize {
+    let n = below(&mut r.state, &mut r.cursor, to - from);
+    from + n
+}
+
+fn word(r: &mut Random) -> u32 {
+    let i = r.cursor[0];
+    r.cursor[0] = (i + 1) % 624;
+    let value = next_word(&mut r.state, i);
+    value
+}
+
+fn room(out: &mut Vec<u8>, size: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, size);
+    assert ready;
+}
+
+// Whole words come first, least significant byte first. A partial word keeps
+// its high bits.
+pub fn random_bytes(r: &mut Random, n: usize, out: &mut Vec<u8>) uses alloc {
+    room(&mut out, n);
+    let mut left = n;
+    while left > 0
+        decreases left
+    {
+        let size = if left < 4 { left } else { 4 };
+        let mut value = word(&mut r) >> ((32 - 8 * size) as u32);
+        for i in 0usize..size {
+            vec_push(&mut out, (value & 255) as u8);
+            value = value >> 8;
+        }
+        left -= size;
+    }
+}
+
+pub fn repeated(out: &mut Vec<u8>, part: &[u8], times: usize) uses alloc {
+    room(&mut out, part.len() * times);
+    for i in 0usize..times { vec_extend_from_slice(&mut out, &part); }
+}
+
+fn number(out: &mut Vec<u8>, value: usize) uses alloc {
+    let done = append_decimal(&mut out, value as u64);
+    assert done;
+}
+
+pub fn fee_status(r: &mut Random, count: usize, out: &mut Vec<u8>) uses alloc {
+    assert count <= 100;
+    let digits = b"0123456789abcdef";
+    repeated(&mut out, b"{\"status\":\"verified\",\"policies\":[", 1);
+    for i in 0usize..count {
+        if i > 0 { repeated(&mut out, b",", 1); }
+        repeated(&mut out, b"{\"projection\":\"fee-policy-00", 1);
+        number(&mut out, i / 10);
+        number(&mut out, i % 10);
+        repeated(&mut out, b"\",\"asset\":\"NZD#niue\",\"basis_points\":", 1);
+        let points = between(&mut r, 0, 250);
+        number(&mut out, points);
+        repeated(&mut out, b",\"floor_minor\":", 1);
+        let floor = between(&mut r, 0, 5000);
+        number(&mut out, floor);
+        repeated(&mut out, b",\"ceiling_minor\":", 1);
+        let ceiling = between(&mut r, 5000, 500000);
+        number(&mut out, ceiling);
+        repeated(&mut out, b",\"verified_height\":", 1);
+        number(&mut out, 1000000 + i);
+        repeated(&mut out, b",\"verified\":true,\"digest\":\"", 1);
+        let mut digest: Vec<u8> = vec_new();
+        random_bytes(&mut r, 32, &mut digest);
+        room(&mut out, 64);
+        for j in 0usize..32 {
+            vec_push(&mut out, digits[(digest[j] / 16) as usize]);
+            vec_push(&mut out, digits[(digest[j] % 16) as usize]);
+        }
+        repeated(&mut out, b"\"}", 1);
+    }
+    repeated(&mut out, b"]}", 1);
+}
+
+pub fn end(sets: &mut Inputs) uses alloc {
+    let size = sets.bytes.len();
+    let ready = vec_try_reserve(&mut sets.ends, 1);
+    assert ready;
+    vec_push(&mut sets.ends, size);
+}
+
+fn runs(r: &mut Random, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..5000 {
+        let byte = between(&mut r, 0, 256);
+        let times = between(&mut r, 1, 600);
+        let one = [byte as u8];
+        repeated(&mut out, &one, times);
+    }
+}
+
+// Random bytes and pieces of the text in turn, up to 6 MiB.
+fn mixed(r: &mut Random, text: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    for i in 0usize..2000 {
+        let n = between(&mut r, 1, 3000);
+        random_bytes(&mut r, n, &mut all);
+        let size = between(&mut r, 1, 5000);
+        room(&mut all, size);
+        for j in 0usize..size { vec_push(&mut all, text[(i * 1000 + j) % MIB]); }
+    }
+    repeated(&mut out, &all[0..6 * MIB], 1);
+}
+
+pub fn fill(r: &mut Random, text: &[u8], sets: &mut Inputs) uses alloc {
+    assert text.len() == MIB;
+    let zero = [0u8];
+    end(&mut sets);
+    repeated(&mut sets.bytes, &zero, 1);
+    end(&mut sets);
+    repeated(&mut sets.bytes, b"abc", 1);
+    end(&mut sets);
+    fee_status(&mut r, 12, &mut sets.bytes);
+    end(&mut sets);
+    let sizes = [1usize, 2, 3, 4, 100, 257, 258, 259, 4096, 32767, 32768, 32769, 65534, 65535, 65536, 65537, 131070, 131071, 196606];
+    for i in 0usize..19 {
+        random_bytes(&mut r, sizes[i], &mut sets.bytes);
+        end(&mut sets);
+    }
+    repeated(&mut sets.bytes, &zero, 65535);
+    end(&mut sets);
+    repeated(&mut sets.bytes, &zero, MIB);
+    end(&mut sets);
+    repeated(&mut sets.bytes, b"abc", 102400);
+    end(&mut sets);
+    let mut period: Vec<u8> = vec_new();
+    random_bytes(&mut r, 40000, &mut period);
+    repeated(&mut sets.bytes, &period, 30);
+    end(&mut sets);
+    repeated(&mut sets.bytes, &text, 1);
+    end(&mut sets);
+    runs(&mut r, &mut sets.bytes);
+    end(&mut sets);
+    random_bytes(&mut r, 4 * MIB, &mut sets.bytes);
+    end(&mut sets);
+    repeated(&mut sets.bytes, &zero, 8 * MIB);
+    end(&mut sets);
+    repeated(&mut sets.bytes, &text, 8);
+    end(&mut sets);
+    mixed(&mut r, &text, &mut sets.bytes);
+    end(&mut sets);
+}

@@ -30,6 +30,7 @@ json verify --unreviewed --policy verifier-policy.toml "$release_certificate" "$
 brief
 # Git Bash expands HOME to an absolute path for a native program. Set the
 # entries in the Windows child process so the test receives the given bytes.
+# Windows PowerShell exposes the child environment through EnvironmentVariables.
 snapshot_child() { # [ENTRY]
     case "$tool" in
         *.exe)
@@ -38,11 +39,12 @@ snapshot_child() { # [ENTRY]
                 $ErrorActionPreference = "Stop"
                 $start = [Diagnostics.ProcessStartInfo]::new($env:SNAPSHOT_PROGRAM)
                 $start.UseShellExecute = $false
-                $start.Environment.Clear()
-                $start.Environment["HOME2"] = "other"
+                $entries = $start.EnvironmentVariables
+                $entries.Clear()
+                $entries["HOME2"] = "other"
                 if ($env:SNAPSHOT_ENTRY) {
                     $name, $value = $env:SNAPSHOT_ENTRY -split "=", 2
-                    $start.Environment[$name] = $value
+                    $entries[$name] = $value
                 }
                 $child = [Diagnostics.Process]::Start($start)
                 $child.WaitForExit()

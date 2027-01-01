@@ -1,0 +1,119 @@
+// What the server has seen. The script asks for it on the control port. The
+// functions that run while the lock is held only count and move values.
+use conn::append;
+use conn::append_number;
+use request::Request;
+use request::describe;
+
+/// The most requests that the log holds.
+const LOG_LIMIT: usize = 4096;
+
+pub struct State {
+    pub conns: u64,
+    pub requests: u64,
+    pub overlap: u64,
+    pub inflight: u64,
+    pub most: u64,
+    /// Look for a second request on a connection during /slow.
+    pub watching: bool,
+    /// One block of lines for each request, with an empty line after it.
+    log: Vec<Vec<u8>>,
+}
+
+struct Log {
+    blocks: Vec<Vec<u8>>,
+}
+
+struct Counters {
+    conns: u64,
+    requests: u64,
+    overlap: u64,
+    most: u64,
+}
+
+pub struct Text {
+    pub data: Vec<u8>,
+}
+
+pub fn state() -> State {
+    return State { conns: 0, requests: 0, overlap: 0, inflight: 0, most: 0, watching: false, log: vec_new() };
+}
+
+pub fn opened(s: &mut State) -> u64 {
+    s.conns += 1;
+    s.conns
+}
+
+pub fn begin(s: &mut State) -> bool {
+    s.requests += 1;
+    s.inflight += 1;
+    if s.inflight > s.most { s.most = s.inflight; }
+    s.watching
+}
+
+pub fn finish(s: &mut State) -> u64 {
+    s.inflight -= 1;
+    s.inflight
+}
+
+pub fn overlapped(s: &mut State) -> u64 {
+    s.overlap += 1;
+    s.overlap
+}
+
+pub fn watch(s: &mut State, on: bool) -> bool {
+    s.watching = on;
+    on
+}
+
+/// Add a block. A full log gives it back.
+fn record(s: &mut State, block: Vec<u8>) -> Text uses alloc {
+    let room: bool = s.log.len() < LOG_LIMIT && vec_try_reserve(&mut s.log, 1);
+    if !room { return Text { data: block }; }
+    vec_push(&mut s.log, block);
+    return Text { data: vec_new() };
+}
+
+/// Take the log and start again with an empty one. The counters `overlap` and
+/// `most` start again too.
+fn renew(s: &mut State) -> Log {
+    let empty: Vec<Vec<u8>> = vec_new();
+    let blocks: Vec<Vec<u8>> = mem_replace(&mut s.log, empty);
+    s.overlap = 0;
+    s.most = s.inflight;
+    return Log { blocks: blocks };
+}
+
+fn counters(s: &mut State) -> Counters {
+    Counters { conns: s.conns, requests: s.requests, overlap: s.overlap, most: s.most }
+}
+
+pub fn log_request(cell: &Shared<Mutex<State>>, r: &Request) uses alloc, thread {
+    let block: Vec<u8> = describe(&r);
+    let lost: Text = cell.with_lock(move |s: &mut State| record(&mut s, block));
+}
+
+/// The requests since the last call.
+pub fn take_log(cell: &Shared<Mutex<State>>) -> Text uses alloc, thread {
+    let taken: Log = cell.with_lock(|s: &mut State| renew(&mut s));
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..taken.blocks.len() { append(&mut out, &taken.blocks[i]); }
+    return Text { data: out };
+}
+
+fn line(out: &mut Vec<u8>, name: &[u8], n: u64) uses alloc {
+    append(&mut out, &name);
+    append(&mut out, b" ");
+    append_number(&mut out, n);
+    append(&mut out, b"\n");
+}
+
+pub fn numbers(cell: &Shared<Mutex<State>>) -> Text uses alloc, thread {
+    let now: Counters = cell.with_lock(|s: &mut State| counters(&mut s));
+    let mut out: Vec<u8> = vec_new();
+    line(&mut out, b"connections", now.conns);
+    line(&mut out, b"requests", now.requests);
+    line(&mut out, b"overlap", now.overlap);
+    line(&mut out, b"most", now.most);
+    return Text { data: out };
+}

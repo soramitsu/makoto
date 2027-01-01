@@ -1425,8 +1425,13 @@ fn argument(e: &mut Env, b: &mut Body, params: usize, args: usize, k: usize, cal
             let mut j = k + 1;
             while j < n {
                 let other = child(&e, args, j);
-                if h_core(&e, item(&e, params, j), fr_state::PI_MODE) == core_ids::PARAMMODE_VALUE && node(&e, other, syn_ast::ARG_BORROW) == syn_ast::BORROW_NONE
-                    && fr_body::may_write(&e, node(&e, other, syn_ast::ARG_EXPR)) { last_write = j; }
+                let passed = node(&e, other, syn_ast::ARG_EXPR);
+                let way = h_core(&e, item(&e, params, j), fr_state::PI_MODE);
+                if way == core_ids::PARAMMODE_VALUE {
+                    if node(&e, other, syn_ast::ARG_BORROW) == syn_ast::BORROW_NONE && fr_body::may_write(&e, passed) { last_write = j; }
+                } else if way != core_ids::PARAMMODE_GHOST {
+                    if fr_body::loan_may_write(&e, passed) { last_write = j; }
+                }
                 j += 1;
             }
         }
@@ -1522,6 +1527,14 @@ fn slice_end(e: &mut Env, b: &mut Body, x: usize) -> u64 uses alloc {
     let v = operand_at(&mut e, &mut b, x, wide);
     if has(v) { v.x } else { 0 }
 }
+// The lower end of a subslice, kept safe from writes in the upper end.
+fn slice_start(e: &mut Env, b: &mut Body, lo_x: usize, hi_x: usize) -> u64 uses alloc {
+    let lo = slice_end(&mut e, &mut b, lo_x);
+    if lo == 0 || hi_x == 0 || !fr_body::may_write(&e, hi_x) { return lo; }
+    let wide = fr_exec_val::length(&mut e);
+    let place = span(&e, lo_x);
+    freeze(&mut e, &mut b, lo, wide, place)
+}
 // Emit the check of a range of the place `p`. The checked ends are in `lo`
 // and `lo + 1`, which is the result.
 fn check_range(e: &mut Env, b: &mut Body, p: u64, lo: u64, hi: u64, place: Span) -> u64 uses alloc {
@@ -1563,7 +1576,7 @@ fn lend_part(e: &mut Env, b: &mut Body, a: usize, mutable: bool, formal: u64) ->
         let first = fr_body::log_len(&b);
         let lo_x = node(&e, x, syn_ast::SUBSLICE_LO);
         let hi_x = node(&e, x, syn_ast::SUBSLICE_HI);
-        let lo = if lo_x != 0 { slice_end(&mut e, &mut b, lo_x) } else { fr_exec_val::number_operand(&mut e, core_ids::INTTY_USIZE, 0) };
+        let lo = if lo_x != 0 { slice_start(&mut e, &mut b, lo_x, hi_x) } else { fr_exec_val::number_operand(&mut e, core_ids::INTTY_USIZE, 0) };
         if lo == 0 { return None; }
         let mut hi = 0u64;
         if hi_x != 0 {
@@ -3020,7 +3033,7 @@ fn for_elements(e: &mut Env, b: &mut Body, s: usize, over: usize, ident: usize) 
         let first = fr_body::log_len(&b);
         let lo_x = node(&e, whole, syn_ast::SUBSLICE_LO);
         let hi_x = node(&e, whole, syn_ast::SUBSLICE_HI);
-        if lo_x != 0 { start = slice_end(&mut e, &mut b, lo_x); if start == 0 { return false; } }
+        if lo_x != 0 { start = slice_start(&mut e, &mut b, lo_x, hi_x); if start == 0 { return false; } }
         let hi = if hi_x != 0 { slice_end(&mut e, &mut b, hi_x) } else { copied(&mut e, total) };
         if hi == 0 { return false; }
         fr_body::mark_index_reads(&mut b, first);

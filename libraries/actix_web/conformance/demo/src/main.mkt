@@ -1,5 +1,5 @@
 // Demo server over the actix_web library, for the conformance driver
-// (`../drive.py`) and the soak (`../soak.py`). Loopback only.
+// (`../drive.sh`) and the soak (`../soak.sh`). Loopback only.
 //
 //     actix_web_demo <mode> <port> [<bound>]
 //
@@ -46,6 +46,7 @@ const H_STOP: u8 = 9;
 const H_SLOW: u8 = 10;
 const H_EMPTY_BODY: u8 = 11;
 const H_FORM: u8 = 12;
+const H_PAGE: u8 = 13;
 
 // ---------------------------------------------------------------------------
 // Route tables (ids are distinct across the three tables).
@@ -54,7 +55,7 @@ fn route_of(mode: u8, d: &mut RequestData) -> i64
     uses alloc
 {
     if mode == MODE_GATEWAY {
-        let id: i64 = d.route(b"GET /healthz 1\nPOST /v1/auth/operator/otp/start 2\nPOST /v1/auth/session 3\nGET /v1/auth/whoami 4\nGET /v1/auth/security-keys 5\nPUT /v1/niue/retail-limit-policy 6\nGET /v1/audit/events 7\nGET /v1/metrics 8\nGET /__demo/stats 900\nGET /__demo/stream 901\nGET /__demo/ws 902\nPOST /__demo/stop 903\nGET /__demo/slow 904\nPOST /__demo/form 905\nGET /__demo/ws-stream 906\n");
+        let id: i64 = d.route(b"GET /healthz 1\nPOST /v1/auth/operator/otp/start 2\nPOST /v1/auth/session 3\nGET /v1/auth/whoami 4\nGET /v1/auth/security-keys 5\nPUT /v1/niue/retail-limit-policy 6\nGET /v1/audit/events 7\nGET /v1/metrics 8\nGET /__demo/stats 900\nGET /__demo/stream 901\nGET /__demo/ws 902\nPOST /__demo/stop 903\nGET /__demo/slow 904\nPOST /__demo/form 905\nGET /__demo/ws-stream 906\nGET /__demo/page 907\nHEAD /__demo/page 907\n");
         return id;
     }
     if mode == MODE_CORE {
@@ -105,6 +106,7 @@ fn spec_of(id: i64) -> Spec {
     if id == 903 { return mk(H_STOP, 0); }
     if id == 904 { return mk(H_SLOW, 0); }
     if id == 905 { return mk(H_FORM, 16384); }
+    if id == 907 { return mk(H_PAGE, 0); }
     // operator gateway
     if id == 1 { return mk(H_HEALTH, 0); }
     if id == 2 || id == 3 { return mk(H_JSON, 8192); }
@@ -370,7 +372,8 @@ fn bearer(d: &RequestData) -> Response
 }
 
 /// A streamed body: `n` chunks (query `n`, default 3) of `size` bytes
-/// (query `size`, default 16), chunk `i` filled with `a` + i mod 26.
+/// (query `size`, default 16), chunk `i` filled with `a` + i mod 26. The query
+/// `status` (default 200) sets the status.
 fn stream(conn: &Conn, st: &mut State, req: Request, cfg: &Settings)
     uses alloc, net, thread, time
 {
@@ -378,7 +381,9 @@ fn stream(conn: &Conn, st: &mut State, req: Request, cfg: &Settings)
     let size0: u64 = query_number(&req.data, b"size", 16);
     let n: u64 = if n0 > 100000 { 100000 } else { n0 };
     let size: usize = if size0 > 65536 { 65536 } else { size0 as usize };
-    let mut head: Response = aw_response::new(200);
+    let status0: u64 = query_number(&req.data, b"status", 200);
+    let status: u16 = if status0 >= 200 && status0 <= 599 { status0 as u16 } else { 200 };
+    let mut head: Response = aw_response::new(status);
     let h: bool = head.header(b"content-type", b"text/plain; charset=utf-8");
     let mut ch: aw_conn::Chunked = conn.start_stream(&mut st, req, head, &cfg);
     let mut piece: Vec<u8> = vec_new();
@@ -397,6 +402,18 @@ fn stream(conn: &Conn, st: &mut State, req: Request, cfg: &Settings)
         }
     }
     let ended: bool = conn.end_stream(&mut st, ch, &cfg);
+}
+
+/// A page of `size` bytes (query, default 3000, at most 65536).
+fn page(d: &RequestData) -> Response
+    uses alloc
+{
+    let size0: u64 = query_number(&d, b"size", 3000);
+    let size: usize = if size0 > 65536 { 65536 } else { size0 as usize };
+    let mut body: Vec<u8> = vec_new();
+    zeros(&mut body, size);
+    fill_bytes(&mut body, 112);
+    aw_response::text(200, &body)
 }
 
 /// Hold the request for `ms` (query, default 1000, at most 20000) then answer.
@@ -476,6 +493,9 @@ fn handle(conn: &Conn, st: &mut State, req: &mut Request, id: i64, mode: u8, srv
     }
     if sp.kind == H_SLOW {
         return slow(&req.data);
+    }
+    if sp.kind == H_PAGE {
+        return page(&req.data);
     }
     info(&req.data, id)
 }

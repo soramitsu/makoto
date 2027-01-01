@@ -1,0 +1,543 @@
+// The operator gateway's routes, and the dispatcher cases, which do not depend
+// on the routes. The expected answers are those of actix-web 4.15.0,
+// actix-http 3.18.12 and actix-cors 0.7.2, with the library's own choices
+// named in the cases.
+use check::Tally;
+use check::answers;
+use check::carries;
+use check::check;
+use check::lacks;
+use check::lists;
+use check::plain;
+use check::report;
+use check::saw;
+use check::standard;
+use check::status;
+use wire::Resp;
+use wire::append;
+use wire::append_number;
+use wire::ask;
+use wire::body_has;
+use wire::chunk;
+use wire::close;
+use wire::ended;
+use wire::exchange;
+use wire::filled;
+use wire::half_close;
+use wire::last_chunk;
+use wire::open;
+use wire::request;
+use wire::request_as;
+use wire::response;
+use wire::send;
+use wire::starts;
+use wire::take_through;
+
+const JSON: [u8; 32] = [
+    67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 97, 112,
+    112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110, 13, 10,
+];
+
+/// An App::route that does not match falls through to the default 404: empty,
+/// without content-type, and still through CORS.
+fn missing(t: &mut Tally, port: u16, method: &[u8], path: &[u8], name: &[u8]) uses io, alloc, net, time {
+    let raw = request(&method, &path, b"", b"");
+    let mut c = open(port);
+    send(&mut c, &raw);
+    let head = std::bytes::equal(&method, b"HEAD");
+    let r = response(&mut c, head);
+    close(&mut c);
+    answers(&mut t, &r, 404, b"", b"status or body");
+    lacks(&mut t, &r, b"content-type");
+    lacks(&mut t, &r, b"allow");
+    standard(&mut t, &r);
+    report(&mut t, &name);
+}
+
+fn routing(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let r = ask(port, b"GET", b"/healthz", b"", b"");
+    answers(&mut t, &r, 200, b"", b"status or body");
+    carries(&mut t, &r, b"cache-control", b"no-store");
+    lacks(&mut t, &r, b"content-type");
+    let version = starts(&r, b"HTTP/1.1 ");
+    saw(&mut t, version, b"version", &r);
+    standard(&mut t, &r);
+    report(&mut t, b"g healthz");
+
+    missing(&mut t, port, b"POST", b"/healthz", b"g wrong method on App::route -> 404");
+    missing(&mut t, port, b"GET", b"/nope", b"g unknown path -> 404");
+    missing(&mut t, port, b"GET", b"/healthz/", b"g trailing slash is significant -> 404");
+    missing(&mut t, port, b"HEAD", b"/healthz", b"g HEAD is not GET -> 404");
+    missing(&mut t, port, b"get", b"/healthz", b"g method is case-sensitive -> 404");
+    missing(&mut t, port, b"DELETE", b"/v1/auth/session", b"g DELETE on POST route -> 404");
+
+    let encoded = ask(port, b"GET", b"/%68ealthz", b"", b"");
+    status(&mut t, &encoded, 200, b"percent-encoded path");
+    let query = ask(port, b"GET", b"/healthz?x=1", b"", b"");
+    status(&mut t, &query, 200, b"query string");
+    report(&mut t, b"g percent-decoded path and query string");
+}
+
+/// The body {"n":N}.
+fn numbered(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, b"{\"n\":");
+    append_number(&mut out, n);
+    append(&mut out, b"}");
+    return out;
+}
+
+fn connections(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let get = request(b"GET", b"/healthz", b"", b"");
+    let mut c = open(port);
+    for i in 0usize..3 {
+        send(&mut c, &get);
+        let r = response(&mut c, false);
+        status(&mut t, &r, 200, b"status");
+        lacks(&mut t, &r, b"connection");
+    }
+    let gone = ended(&mut c, 300);
+    check(&mut t, !gone, b"server closed a keep-alive connection");
+    close(&mut c);
+    report(&mut t, b"g keep-alive, three requests");
+
+    let json = JSON;
+    let mut batch: Vec<u8> = vec_new();
+    for i in 0usize..10 {
+        if i % 3 == 0 {
+            append(&mut batch, &get);
+        } else if i % 3 == 1 {
+            let mut path: Vec<u8> = vec_new();
+            append(&mut path, b"/missing");
+            append_number(&mut path, i);
+            let raw = request(b"GET", &path, b"", b"");
+            append(&mut batch, &raw);
+        } else {
+            let body = numbered(i);
+            let raw = request(b"POST", b"/v1/auth/session", &json, &body);
+            append(&mut batch, &raw);
+        }
+    }
+    let mut p = open(port);
+    send(&mut p, &batch);
+    for i in 0usize..10 {
+        let r = response(&mut p, false);
+        status(&mut t, &r, if i % 3 == 1 { 404 } else { 200 }, b"status of a pipelined request");
+        if i % 3 == 2 {
+            let body = numbered(i);
+            answers(&mut t, &r, 200, &body, b"echo of a pipelined request");
+        }
+    }
+    close(&mut p);
+    report(&mut t, b"g pipelining, ten requests in one write");
+}
+
+/// The response takes the version of the request. HTTP/1.0 stays open only
+/// when the client asks.
+fn old_version(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let once = request_as(b"GET", b"/healthz", b"HTTP/1.0", true, b"", b"");
+    let mut c = open(port);
+    send(&mut c, &once);
+    let r = response(&mut c, false);
+    status(&mut t, &r, 200, b"HTTP/1.0");
+    let version = starts(&r, b"HTTP/1.0 ");
+    saw(&mut t, version, b"version", &r);
+    lacks(&mut t, &r, b"connection");
+    let gone = ended(&mut c, 3000);
+    check(&mut t, gone, b"HTTP/1.0 without keep-alive stayed open");
+    close(&mut c);
+    let kept = request_as(b"GET", b"/healthz", b"HTTP/1.0", true, b"Connection: keep-alive\r\n", b"");
+    let mut k = open(port);
+    send(&mut k, &kept);
+    let first = response(&mut k, false);
+    carries(&mut t, &first, b"connection", b"keep-alive");
+    send(&mut k, &kept);
+    let second = response(&mut k, false);
+    status(&mut t, &second, 200, b"second HTTP/1.0 request");
+    close(&mut k);
+    report(&mut t, b"g HTTP/1.0 with and without keep-alive");
+
+    let last = request(b"GET", b"/healthz", b"Connection: close\r\n", b"");
+    let mut d = open(port);
+    send(&mut d, &last);
+    let r2 = response(&mut d, false);
+    status(&mut t, &r2, 200, b"status");
+    carries(&mut t, &r2, b"connection", b"close");
+    let shut = ended(&mut d, 3000);
+    check(&mut t, shut, b"not closed after connection: close");
+    close(&mut d);
+    report(&mut t, b"g Connection: close");
+}
+
+/// The gateway maps every JSON error to one envelope.
+fn envelope(t: &mut Tally, r: &Resp) uses alloc {
+    answers(&mut t, &r, 400, b"{\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Request is invalid.\",\"details\":{}}}", b"envelope");
+}
+
+fn json_type(t: &mut Tally, port: u16, kind: &[u8], good: bool) uses io, alloc, net, time {
+    let mut fields: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    append(&mut name, b"g JSON gate content type ");
+    if kind.len() > 0 {
+        append(&mut fields, b"Content-Type: ");
+        append(&mut fields, &kind);
+        append(&mut fields, b"\r\n");
+        append(&mut name, b"b'");
+        append(&mut name, &kind);
+        append(&mut name, b"'");
+    } else {
+        append(&mut name, b"None");
+    }
+    let r = ask(port, b"POST", b"/v1/auth/session", &fields, b"{\"x\":1}");
+    if good {
+        answers(&mut t, &r, 200, b"{\"x\":1}", b"echo");
+    } else {
+        envelope(&mut t, &r);
+        carries(&mut t, &r, b"content-type", b"application/json");
+    }
+    carries(&mut t, &r, b"cache-control", b"no-store");
+    standard(&mut t, &r);
+    report(&mut t, &name);
+}
+
+fn quoted(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, b"{\"x\":\"");
+    let inside = filled(97, n);
+    append(&mut out, &inside);
+    append(&mut out, b"\"}");
+    return out;
+}
+
+fn bodies(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    json_type(&mut t, port, b"application/json", true);
+    json_type(&mut t, port, b"application/json; charset=utf-8", true);
+    json_type(&mut t, port, b"application/problem+json", true);
+    json_type(&mut t, port, b"text/json", true);
+    json_type(&mut t, port, b"text/plain", false);
+    json_type(&mut t, port, b"application/jsonx", false);
+    json_type(&mut t, port, b"", false);
+
+    let json = JSON;
+    let big = quoted(8190);
+    let refused = ask(port, b"POST", b"/v1/auth/session", &json, &big);
+    envelope(&mut t, &refused);
+    let exact = quoted(8184);
+    check(&mut t, exact.len() == 8192, b"length of the test body");
+    let fits = ask(port, b"POST", b"/v1/auth/session", &json, &exact);
+    answers(&mut t, &fits, 200, &exact, b"8192 bytes");
+    report(&mut t, b"g JSON over 8192 -> 400 envelope; exactly 8192 accepted");
+
+    let policy = b"/v1/niue/retail-limit-policy";
+    let long = filled(122, 8193);
+    let over = ask(port, b"PUT", &policy, b"", &long);
+    answers(&mut t, &over, 413, b"payload reached size limit", b"over the limit");
+    carries(&mut t, &over, b"content-type", b"text/plain; charset=utf-8");
+    standard(&mut t, &over);
+    let under = ask(port, b"PUT", &policy, b"", b"0123456789");
+    answers(&mut t, &under, 200, b"0123456789", b"echo");
+    report(&mut t, b"g PayloadConfig 8192: 413 over, echo under");
+
+    let coded = b"Transfer-Encoding: chunked\r\n";
+    let a = filled(97, 10);
+    let b = filled(98, 50);
+    let d = filled(99, 40);
+    let mut whole: Vec<u8> = vec_new();
+    append(&mut whole, &a);
+    append(&mut whole, &b);
+    append(&mut whole, &d);
+    let mut chunks: Vec<u8> = vec_new();
+    chunk(&mut chunks, &a);
+    chunk(&mut chunks, &b);
+    chunk(&mut chunks, &d);
+    last_chunk(&mut chunks);
+    let decoded = ask(port, b"PUT", &policy, &coded, &chunks);
+    answers(&mut t, &decoded, 200, &whole, b"decoded echo");
+    let half = filled(113, 5000);
+    let mut two: Vec<u8> = vec_new();
+    chunk(&mut two, &half);
+    chunk(&mut two, &half);
+    last_chunk(&mut two);
+    let overflow = ask(port, b"PUT", &policy, &coded, &two);
+    answers(&mut t, &overflow, 413, b"payload reached size limit", b"streamed overflow");
+    report(&mut t, b"g chunked request body: decoded echo; streamed overflow 413");
+
+    // actix-http also queues an empty 400 after this answer. The library does not.
+    let bad = request(b"PUT", &policy, &coded, b"zz\r\nab\r\n0\r\n\r\n");
+    let mut c = open(port);
+    send(&mut c, &bad);
+    let r = response(&mut c, false);
+    answers(&mut t, &r, 400, b"can not decode content-encoding", b"answer");
+    let gone = ended(&mut c, 3000);
+    check(&mut t, gone, b"connection not closed after malformed chunked body");
+    close(&mut c);
+    report(&mut t, b"g malformed chunked body -> 400 EncodingCorrupted text and close");
+
+    let mut cut = open(port);
+    send(&mut cut, b"PUT /v1/niue/retail-limit-policy HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\n0123456789");
+    half_close(&mut cut);
+    let r2 = response(&mut cut, false);
+    answers(&mut t, &r2, 400, b"payload reached EOF before completing: None", b"answer");
+    close(&mut cut);
+    report(&mut t, b"g incomplete body -> 400 PayloadError::Incomplete text");
+}
+
+fn bearer(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let path = b"/v1/auth/whoami";
+    let none = ask(port, b"GET", &path, b"", b"");
+    status(&mut t, &none, 401, b"missing");
+    let good = ask(port, b"GET", &path, b"Authorization: Bearer abc\r\n", b"");
+    answers(&mut t, &good, 200, b"{\"token_bytes\":3}", b"accepted");
+    let two = ask(port, b"GET", &path, b"Authorization: Bearer a\r\nAuthorization: Bearer b\r\n", b"");
+    status(&mut t, &two, 401, b"duplicate");
+    let basic = ask(port, b"GET", &path, b"Authorization: Basic abc\r\n", b"");
+    status(&mut t, &basic, 401, b"basic");
+    let empty = ask(port, b"GET", &path, b"Authorization: Bearer \r\n", b"");
+    status(&mut t, &empty, 401, b"empty token");
+    report(&mut t, b"g bearer rule");
+
+    let r = ask(port, b"GET", b"/v1/audit/events?cursor=a%20b&x=1", b"", b"");
+    let query = body_has(&r, b"query=a%20b\n");
+    let route = body_has(&r, b"route=7\n");
+    saw(&mut t, r.status == 200 && query && route, b"answer", &r);
+    report(&mut t, b"g query parameter (raw value)");
+}
+
+fn refused_preflight(t: &mut Tally, port: u16, fields: &[u8], text: &[u8], name: &[u8]) uses io, alloc, net, time {
+    let r = ask(port, b"OPTIONS", b"/v1/auth/session", &fields, b"");
+    answers(&mut t, &r, 400, &text, b"answer");
+    lacks(&mut t, &r, b"content-type");
+    lacks(&mut t, &r, b"vary");
+    lacks(&mut t, &r, b"access-control-allow-origin");
+    plain(&mut t, &r);
+    report(&mut t, &name);
+}
+
+fn cors(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let origin = b"https://niue-gateway.soramitsu.io";
+    let from = b"Origin: https://niue-gateway.soramitsu.io\r\n";
+    let allowed = ask(port, b"GET", b"/healthz", &from, b"");
+    status(&mut t, &allowed, 200, b"allowed origin");
+    carries(&mut t, &allowed, b"access-control-allow-origin", &origin);
+    lacks(&mut t, &allowed, b"access-control-expose-headers");
+    lacks(&mut t, &allowed, b"access-control-allow-credentials");
+    standard(&mut t, &allowed);
+    let other = ask(port, b"GET", b"/healthz", b"Origin: https://evil.example\r\n", b"");
+    status(&mut t, &other, 200, b"other origin");
+    lacks(&mut t, &other, b"access-control-allow-origin");
+    standard(&mut t, &other);
+    let absent = ask(port, b"GET", b"/nope", &from, b"");
+    status(&mut t, &absent, 404, b"404 with an origin");
+    carries(&mut t, &absent, b"access-control-allow-origin", &origin);
+    report(&mut t, b"g CORS actual requests");
+
+    let r = ask(port, b"OPTIONS", b"/v1/auth/session",
+        b"Origin: https://niue-gateway.soramitsu.io\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type, authorization\r\n", b"");
+    answers(&mut t, &r, 200, b"", b"answer");
+    carries(&mut t, &r, b"access-control-allow-origin", &origin);
+    lists(&mut t, &r, b"access-control-allow-methods", b"GET,POST,PUT,OPTIONS", false);
+    lists(&mut t, &r, b"access-control-allow-headers",
+        b"authorization,content-type,x-request-id,x-correlation-id,idempotency-key", false);
+    carries(&mut t, &r, b"access-control-max-age", b"600");
+    lacks(&mut t, &r, b"content-type");
+    standard(&mut t, &r);
+    report(&mut t, b"g CORS preflight accepted");
+
+    refused_preflight(&mut t, port, b"Origin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n",
+        b"Origin is not allowed to make this request", b"g CORS preflight refused: origin");
+    refused_preflight(&mut t, port, b"Access-Control-Request-Method: POST\r\n",
+        b"Request header `Origin` is required but was not provided", b"g CORS preflight refused: missing origin");
+    refused_preflight(&mut t, port, b"Origin: https://niue-gateway.soramitsu.io\r\nAccess-Control-Request-Method: DELETE\r\n",
+        b"Requested method is not allowed", b"g CORS preflight refused: method");
+    refused_preflight(&mut t, port,
+        b"Origin: https://niue-gateway.soramitsu.io\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: x-evil\r\n",
+        b"One or more request headers are not allowed", b"g CORS preflight refused: header");
+
+    let routed = ask(port, b"OPTIONS", b"/v1/auth/session", &from, b"");
+    status(&mut t, &routed, 404, b"OPTIONS without Access-Control-Request-Method");
+    report(&mut t, b"g OPTIONS that is not a preflight is routed -> 404");
+}
+
+/// The dispatcher answers with an empty response and closes.
+fn refused(t: &mut Tally, port: u16, raw: &[u8], want: u64, name: &[u8]) uses io, alloc, net, time {
+    let mut c = open(port);
+    send(&mut c, &raw);
+    let r = response(&mut c, false);
+    answers(&mut t, &r, want, b"", b"answer");
+    lacks(&mut t, &r, b"vary");
+    plain(&mut t, &r);
+    let gone = ended(&mut c, 3000);
+    check(&mut t, gone, b"not closed");
+    close(&mut c);
+    report(&mut t, &name);
+}
+
+/// A request for /healthz with one large field, or with `count` small ones.
+fn crowded(size: usize, count: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, b"GET /healthz HTTP/1.1\r\nHost: t\r\n");
+    if size > 0 {
+        append(&mut out, b"X-Big: ");
+        let value = filled(97, size);
+        append(&mut out, &value);
+        append(&mut out, b"\r\n");
+    }
+    for i in 0usize..count {
+        append(&mut out, b"X-F");
+        append_number(&mut out, i);
+        append(&mut out, b": v\r\n");
+    }
+    append(&mut out, b"\r\n");
+    return out;
+}
+
+fn dispatcher(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let mut c = open(port);
+    send(&mut c, b"POST /v1/auth/session HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 7\r\nExpect: 100-continue\r\n\r\n");
+    let mut interim: Vec<u8> = vec_new();
+    let came = take_through(&mut c, b"\r\n\r\n", &mut interim);
+    let right = std::bytes::equal(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    check(&mut t, came && right, b"interim response");
+    send(&mut c, b"{\"e\":1}");
+    let r = response(&mut c, false);
+    answers(&mut t, &r, 200, b"{\"e\":1}", b"answer");
+    close(&mut c);
+    report(&mut t, b"g Expect: 100-continue");
+
+    let big = crowded(140000, 0);
+    refused(&mut t, port, &big, 431, b"g head over 131072 bytes -> 431");
+    let many = crowded(0, 96);
+    refused(&mut t, port, &many, 431, b"g 97 fields -> 431");
+    let most = crowded(0, 95);
+    let fits = exchange(port, &most);
+    status(&mut t, &fits, 200, b"96 fields");
+    report(&mut t, b"g 96 fields accepted");
+    refused(&mut t, port, b"GET  /healthz HTTP/1.1\r\nHost: t\r\n\r\n", 400, b"g malformed request line -> 400");
+    refused(&mut t, port, b"GET /healthz HTTP/1.1\r\nHost: t\r\nBad Header: x\r\n\r\n", 400, b"g space in field name -> 400");
+    refused(&mut t, port,
+        b"POST /v1/auth/session HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        400, b"g Content-Length with Transfer-Encoding -> 400");
+    refused(&mut t, port,
+        b"POST /v1/auth/session HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
+        400, b"g conflicting Content-Length -> 400");
+    refused(&mut t, port, b"GET http://127.0.0.1/healthz HTTP/1.1\r\nHost: t\r\n\r\n", 400,
+        b"g absolute-form target -> 400 (library choice; actix routes its path)");
+    refused(&mut t, port, b"GET /healthz HTTP/1.1\r\nHost: t\r\nContent-Length: 99999999999\r\n\r\n", 413,
+        b"g Content-Length above max_body -> 413 (library limit)");
+    refused(&mut t, port, b"GET /healthz HTTP/1.1\r\n\r\n", 400,
+        b"g HTTP/1.1 without Host -> 400 (actix-http 3.18.12)");
+    let twice = request(b"GET", b"/healthz", b"Host: other\r\n", b"");
+    refused(&mut t, port, &twice, 400, b"g two Host fields -> 400");
+    let mut coded: Vec<u8> = vec_new();
+    chunk(&mut coded, b"ab");
+    last_chunk(&mut coded);
+    let older = request_as(b"POST", b"/v1/niue/retail-limit-policy", b"HTTP/1.0", true, b"Transfer-Encoding: chunked\r\n", &coded);
+    refused(&mut t, port, &older, 400, b"g Transfer-Encoding on HTTP/1.0 -> 400 (decoder.rs:297)");
+    let bare = request_as(b"GET", b"/healthz", b"HTTP/1.0", false, b"", b"");
+    let served = exchange(port, &bare);
+    status(&mut t, &served, 200, b"HTTP/1.0 without Host");
+    report(&mut t, b"g HTTP/1.0 without Host is served");
+}
+
+/// The first request must come within five seconds, or the answer is 408.
+fn late_head(t: &mut Tally, port: u16, raw: &[u8], name: &[u8]) uses io, alloc, net, time {
+    let mut c = open(port);
+    let start = os_steady_ms();
+    send(&mut c, &raw);
+    let r = response(&mut c, false);
+    let spent = os_steady_ms() - start;
+    answers(&mut t, &r, 408, b"", b"answer");
+    check(&mut t, spent >= 4500 && spent <= 8000, b"not after 4.5 to 8 seconds");
+    let gone = ended(&mut c, 3000);
+    check(&mut t, gone, b"not closed after 408");
+    close(&mut c);
+    report(&mut t, &name);
+}
+
+fn timeouts(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    late_head(&mut t, port, b"", b"g first-request head timeout (no byte) -> 408 after 5 s");
+    late_head(&mut t, port, b"GET /healthz HTTP/1.1\r\nHo", b"g first-request head timeout (partial head) -> 408 after 5 s");
+    let get = request(b"GET", b"/healthz", b"", b"");
+    let mut c = open(port);
+    send(&mut c, &get);
+    let r = response(&mut c, false);
+    let start = os_steady_ms();
+    let gone = ended(&mut c, 9000);
+    let spent = os_steady_ms() - start;
+    check(&mut t, gone && spent >= 4500 && spent <= 8000, b"not closed after 4.5 to 8 seconds");
+    close(&mut c);
+    report(&mut t, b"g keep-alive idle close after 5 s, no response");
+}
+
+/// Answers of a streaming handler that end with their head (RFC 9112, 6.3). Bytes
+/// after the head would be read as the start of the next response.
+fn head_alone(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    for i in 0usize..2 {
+        let want: u64 = if i == 0 { 204 } else { 304 };
+        let mut path: Vec<u8> = vec_new();
+        append(&mut path, b"/__demo/stream?n=3&size=40&status=");
+        append_number(&mut path, want as usize);
+        let mut both = request(b"GET", &path, b"", b"");
+        let next = request(b"GET", b"/healthz", b"", b"");
+        append(&mut both, &next);
+        let mut c = open(port);
+        send(&mut c, &both);
+        let r = response(&mut c, false);
+        status(&mut t, &r, want, b"status");
+        lacks(&mut t, &r, b"transfer-encoding");
+        lacks(&mut t, &r, b"connection");
+        let after = response(&mut c, false);
+        status(&mut t, &after, 200, b"next answer on the connection");
+        close(&mut c);
+
+        let older = request_as(b"GET", &path, b"HTTP/1.0", true, b"", b"");
+        let mut o = open(port);
+        send(&mut o, &older);
+        let r0 = response(&mut o, false);
+        status(&mut t, &r0, want, b"status for HTTP/1.0");
+        let gone = ended(&mut o, 3000);
+        check(&mut t, gone, b"bytes after the head, or not closed, for HTTP/1.0");
+        close(&mut o);
+    }
+    report(&mut t, b"g streamed 204 and 304: the head alone, then the next answer");
+}
+
+/// The library copies bodies up to 1,024 bytes behind the head and joins longer
+/// ones to it. HEAD must give the same length without the body for both.
+fn pages(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let sizes = [1024usize, 1025, 65536];
+    for i in 0usize..3 {
+        let mut path: Vec<u8> = vec_new();
+        append(&mut path, b"/__demo/page?size=");
+        append_number(&mut path, sizes[i]);
+        let mut length: Vec<u8> = vec_new();
+        append_number(&mut length, sizes[i]);
+        let mut both = request(b"HEAD", &path, b"", b"");
+        let get = request(b"GET", &path, b"", b"");
+        append(&mut both, &get);
+        let mut c = open(port);
+        send(&mut c, &both);
+        let head = response(&mut c, true);
+        status(&mut t, &head, 200, b"HEAD");
+        carries(&mut t, &head, b"content-length", &length);
+        let body = filled(112, sizes[i]);
+        let whole = response(&mut c, false);
+        answers(&mut t, &whole, 200, &body, b"GET after HEAD");
+        carries(&mut t, &whole, b"content-length", &length);
+        close(&mut c);
+    }
+    report(&mut t, b"g pages of 1024, 1025 and 65536 bytes, with HEAD and GET");
+}
+
+pub fn cases(t: &mut Tally, port: u16, fast: bool) uses io, alloc, net, time {
+    routing(&mut t, port);
+    connections(&mut t, port);
+    old_version(&mut t, port);
+    bodies(&mut t, port);
+    bearer(&mut t, port);
+    cors(&mut t, port);
+    dispatcher(&mut t, port);
+    head_alone(&mut t, port);
+    pages(&mut t, port);
+    if !fast { timeouts(&mut t, port); }
+}

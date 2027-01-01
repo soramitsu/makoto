@@ -2,8 +2,7 @@
 
 Status (2026-12-31): `check` passes with nothing open (45 functions, 1145 obligations,
 31 examples); `test --native` passes (34 tests and examples, all agree natively); the
-conformance run against Python 3.12 zlib/gzip passes (counts below). Plain directory,
-untracked.
+conformance run against models of zlib and Python's gzip passes (counts below).
 
 Replaces the part of Rust `flate2` that Niue Pay uses: `niue-core/src/native_fee_status_http.rs`
 answers one route (the public fee-status projection) with an optional gzip body,
@@ -38,8 +37,8 @@ Modules:
 
 Not provided and not needed: Rust `flate2` (miniz_oxide backend) emits dynamic-Huffman blocks
 with lazy matching; this encoder emits fixed-Huffman and stored blocks. The outputs differ
-byte for byte but decode to the same bytes with any conforming inflater (Python zlib/gzip
-here). The 10-byte header is the one Rust writes for `Compression::fast()`:
+byte for byte but decode to the same bytes with any conforming inflater (the reference
+decoder here). The 10-byte header is the one Rust writes for `Compression::fast()`:
 `1f 8b 08 00 00000000 04 ff` (no flags, mtime 0, XFL 4 "fastest", OS 255 "unknown").
 `CHAIN_FAST = 8` plays the role of `Compression::fast()`; `CHAIN_DEFAULT = 128` is a slower,
 tighter setting.
@@ -100,45 +99,76 @@ bits). In addition:
 Bounds are stated multiplied out (`65535 * m <= ...`) because the checker reasons over
 linear integer constraints without integer rounding; `compress_bound` is the integer form.
 
-## Conformance (`conformance/compare.py`, Python 3.12 `zlib` and `gzip`)
+## Conformance (`conformance/`)
 
-    /opt/homebrew/bin/python3.12 -B libraries/flate2/conformance/compare.py --kamotsu $K
+    sh libraries/flate2/conformance/compare.sh
+    SANITIZE=1 sh libraries/flate2/conformance/compare.sh
+    sh libraries/flate2/conformance/bench.sh
 
-1. Makoto gzip and raw DEFLATE at chains 0, 8 and 128 of empty, small, block-boundary
-   (32,767..32,769, 65,534..65,537, 131,070/131,071, 196,606), random, repetitive, run-length,
-   long-period, text and mixed inputs up to 8 MiB decompress in Python to the original, and
-   each output is within the proved bound.
-2. Python raw and gzip output at levels 0..9, all five strategies, memory levels 1/8/9,
-   window bits 9/12/15, with sync and full flushes, and gzip headers with FEXTRA, FNAME,
-   FCOMMENT and FHCRC, inflates in Makoto to the original.
-3. Malformed input is refused with the expected code: wrong magic, method or reserved flags,
-   header CRC, trailer CRC and ISIZE, trailing bytes, a second member, truncated trailer and
-   header fields, reserved block type, stored LEN/NLEN mismatch, literal/length symbols 286
-   and 287, distance code 30, distance too far back, missing end of block, HLIT > 286,
+The [script](conformance/compare.sh) needs the self-hosted tools and a C11 compiler. `BIN`
+selects the tools. It builds the [reference](conformance/reference/src/main.mkt) twice, as is
+and with contracts checked, and links the library into it, so every case runs in one process.
+The reference shares no code with the library:
+
+- [`zlib_model`](conformance/reference/src/zlib_model.mkt) transcribes the deflater of zlib
+  1.2.12 (`deflate.c`, `trees.c`), driven with the output buffer sizes of CPython 3.12.
+- [`inflate_model`](conformance/reference/src/inflate_model.mkt) decodes DEFLATE from
+  RFC 1951 and reads gzip members as CPython's `gzip.decompress` does.
+- [`inputs`](conformance/reference/src/inputs.mkt) repeats CPython's generator with seed
+  20261218.
+
+The checks:
+
+1. Makoto gzip and raw DEFLATE at chains 0, 8 and 128 of 33 inputs: empty, small,
+   block-boundary (32,767..32,769, 65,534..65,537, 131,070/131,071, 196,606), random,
+   repetitive, run-length, long-period, text and mixed, up to 8 MiB. The model decodes each
+   to the original, and each output is within the proved bound. 99 cases for each of the
+   seven checks, and four that a compressible input gets smaller.
+2. 2,769 zlib streams, raw and gzip, at levels 0..9, all five strategies, memory levels
+   1/8/9, window bits 9/12/15, with sync and full flushes, inflate in Makoto to the original
+   and are read to their last byte. So do 60 members with FEXTRA, FNAME, FCOMMENT and FHCRC.
+3. Malformed input is refused with the expected code: 30 streams in
+   [`malformed.tsv`](conformance/cases/malformed.tsv) with wrong magic, method or reserved
+   flags, header CRC, trailer CRC and ISIZE, trailing bytes, a second member, truncated trailer
+   and header fields, reserved block type, stored LEN/NLEN mismatch, literal/length symbols
+   286 and 287, distance code 30, distance too far back, missing end of block, HLIT > 286,
    HDIST > 30, over-subscribed and incomplete code-length codes, a leading repeat code,
-   repeats past the end, no end-of-block code, an empty input; every prefix of a member; every single-bit
-   flip of a member (Makoto and Python agree, except that Makoto refuses reserved FLG bits as
-   RFC 1952 §2.3.1 requires and Python ignores them); outputs one byte over the limit, and a
-   64 MiB bomb against a 1 MiB limit.
-   Six raw streams of more than 1024 bytes (dynamic, fixed, Huffman-only with codes of up to
+   repeats past the end, no end-of-block code, an empty input; 80 prefixes of a member; every
+   single-bit flip of a member. On 701 flips Makoto and Python agree. The others change
+   header fields that nothing checks (48), or reserved FLG bits (3), which Makoto refuses as
+   RFC 1952 §2.3.1 requires and Python ignores.
+4. Outputs one byte over the limit, and a 64 MiB bomb against a 1 MiB limit.
+5. Six raw streams of more than 1024 bytes (dynamic, fixed, Huffman-only with codes of up to
    15 bits, RLE) and two of 120 short blocks of every kind, whole, cut short and with one to
-   three flipped bits, get Python's verdict, bytes and end of stream.
-4. A stream of empty fixed blocks takes at most 10 times the CPU time of a stream of the
-   same size with long blocks.
-5. Ratio and throughput next to zlib.
+   three flipped bits, 1,808 in all, get Python's verdict, bytes and end of stream.
+6. A stream of empty fixed blocks takes at most 10 times the processor time of a stream of
+   the same size with long blocks, the least of three measurements in the plain build.
 
-Last run (2026-12-18, seed 20261218, `--no-build` after `kamotsu build` of the driver):
-`all 5094 checks passed` in 3 min 29 s: 99 inputs x chains for each Makoto -> Python check
-(gzip and raw DEFLATE decompress to the original, within the proved bound, Rust header,
-Makoto round trip), 2,769 Python streams inflated in Makoto, 60 optional-header members,
-30 hand-made defects refused with the expected code (7 of them accepted by Python and
-refused here on purpose, listed above), 80 truncations, 701 single-bit flips where Makoto
-and Python agree and none where they disagree, the limit tests, and a 64 MiB bomb refused at
-a 1 MiB limit in about 50 ms.
+Both builds pass all 6,924 checks. [`expected.txt`](conformance/cases/expected.txt) holds
+the counts and five digests: of the inputs, of the 152,679,909 bytes of zlib streams, of
+Python's readings of the 752 changed members, of the 1,808 copies of long streams and of
+Python's readings of them. They equal those of Python 3.12.16 and zlib 1.2.12, computed from
+the functions `inputs`, `python_compresses`, `malformed` and `long_streams` of
+`conformance/compare.py` at revision `2b547285e`. The same functions made `malformed.tsv`
+and, with seed 7, the benchmark's [`fee-status.json`](conformance/cases/fee-status.json).
+The text input is the first MiB of `std/*.mkt` at revision `924fb0a69`, in
+[`text.gz`](conformance/cases/text.gz). The Python tool read the files of its own standard
+library instead. `SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer. The plain
+build passed every check with them here. The build with contracts checked has not run with
+them.
 
-Run of 2026-12-31 with the decoding table: `all 6918 checks passed`. It adds the long
-streams, 1,332 accepted and 476 refused exactly as Python does, and the empty blocks. Every
-other count is unchanged.
+[`bench.sh`](conformance/bench.sh) prints size and speed next to the installed `gzip`. Ratio
+(output/input) and throughput (MB/s of input per second of processor time) on this Mac under a
+load average of about 250, so the throughput is indicative only:
+
+| input | Makoto chain 8 | Makoto chain 128 | gzip -1 | gzip -6 |
+|---|---|---|---|---|
+| fee-status JSON (2,794 B) | 0.437, 6.5 | 0.437, 6.3 | 0.331, 0.6 | 0.310, 0.6 |
+| Makoto source text 4 MiB | 0.278, 9.0 | 0.258, 7.2 | 0.275, 112 | 0.217, 38 |
+| random 4 MiB | 1.0001, 4.1 | 1.0001, 4.0 | 1.0003, 48 | 1.0003, 42 |
+| zeros 4 MiB | 0.0063, 17 | 0.0063, 17 | 0.0044, 419 | 0.0010, 240 |
+
+The time of `gzip` includes starting it, which is most of it for the JSON.
 
 CPU time of `gunzip` or `inflate` against the decoder without a table, median and range of 7
 interleaved pairs under a load average of about 130:
@@ -157,18 +187,7 @@ whole tables at the start of each block with 1024 bytes or more ahead. On the em
 it took 1.6 times as long as no table, and 3 times in the self-hosted build. The empty-block ratio is 1.1 now (2.7 self-hosted),
 was 41 (69) with those tables and 20 (14) before them.
 
-Ratio (output/input) and throughput (MB/s of input) on this Mac under a load average of
-about 300, so throughput is indicative only. Makoto is the checked native build (runtime
-safety checks kept) running in the driver process; zlib is CPython's `gzip.compress`.
-
-| input | Makoto chain 8 | Makoto chain 128 | zlib level 1 | zlib level 6 |
-|---|---|---|---|---|
-| fee-status JSON (2,794 B) | 0.437, 46.6 | 0.437, 37.3 | 0.331, 84.4 | 0.310, 109.3 |
-| Python stdlib text 4 MiB | 0.315, 42.8 | 0.295, 21.6 | 0.303, 101.3 | 0.248, 30.9 |
-| random 4 MiB | 1.0001, 33.2 | 1.0001, 31.9 | 1.0003, 38.8 | 1.0003, 55.2 |
-| zeros 4 MiB | 0.0063, 91.2 | 0.0063, 82.2 | 0.0044, 417.4 | 0.0010, 422.7 |
-
-The fixed-Huffman encoder costs 25-40% in size against zlib level 6 on text and JSON
+The fixed-Huffman encoder costs 19-41% in size against `gzip -6` on text and JSON
 (level 6 uses dynamic Huffman codes and lazy matching); random data stays within 0.01% of
 its size (stored blocks); long runs are limited by the fixed code's 258-byte matches. The
 fee-status body still shrinks to 44% of the JSON, which is what the route test asserts.

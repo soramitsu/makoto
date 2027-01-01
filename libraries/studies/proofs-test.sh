@@ -177,7 +177,7 @@ want 0 'the goals of a report' goals cover p makoto-linear/4
 { echo t0; awk -F ' ' '{ printf "%s\t%s\tg%s\treplayed\tmakoto-linear/4\t%s\t-\n", $2, $4, $1, $3 }' goals.txt; } | cmp - out || fail 'wrong goals'
 want 1 'a goal without a digest' goals report p makoto-linear/4
 sed 's/"replayed":3/"replayed":2/' cover > bad; want 1 'counts of other goals' goals bad p makoto-linear/4
-for change in 's/"bounds":1/"bounds":2/' 's/"bounds":1/"bound":1/' 's/"bounds":1,//' 's/"open_reasons":{}/"open_reasons":{"x":1}/' \
+for change in 's/"bounds":1/"bounds":2/' 's/"bounds":1/"bound":1/' 's/"bounds":1,//' 's/"bounds":1/"bounds":1,"other":0/' 's/"bounds":1/"bounds":true/' 's/"open_reasons":{}/"open_reasons":{"x":1}/' \
     's/"open_reasons":{}/"open_reasons":[]/' 's/"translation":"bounds"/"translation":"direct"/' 's/"translation":"bounds"/"translation":" "/' \
     's/"translation":"bounds"/"translation":null/' 's/"translation":"bounds"/"translation":"closed_test"/; s/"bounds":1/"closed_test":1/' \
     's/"evidence_profile":"makoto-linear\/4"/"evidence_profile":"makoto-linear\/5"/' 's/"evidence_profile":"makoto-linear\/4"/"evidence_profile":""/'
@@ -211,7 +211,7 @@ do
     ! cmp -s ofuda bad || fail "no change: $change"
     refuse "$change" cover p 3 makoto-linear/4 fs bad evidence checked
 done
-for change in 's/"bounds":1/"bounds":2/' 's/"open_reasons":{}/"open_reasons":{"x":1}/' 's/"open_reasons":{}/"open_reasons":[]/' 's/"translation":"bounds"/"translation":"direct"/' \
+for change in 's/"bounds":1/"bounds":2/' 's/"bounds":1/"bounds":1,"other":0/' 's/"bounds":1/"bounds":true/' 's/"base":"b0"/"base":"b1"/' 's/"open_reasons":{}/"open_reasons":{"x":1}/' 's/"open_reasons":{}/"open_reasons":[]/' 's/"translation":"bounds"/"translation":"direct"/' \
     's/"evidence_profile":"makoto-linear\/4"/"evidence_profile":"x"/' 's/"open_reason":null/"open_reason":[]/'
 do
     sed "$change" cover > bad

@@ -24,15 +24,15 @@ actix-http 3.18.12 (gateway: 3.13.6), actix-cors 0.7.2, actix-router 0.5.4
 | 2026-12-18 23:11 (previous agent) | `check` passed, 5073 obligations; `test --native` 299 agree, 0 disagree, 166 not run natively |
 | 2026-12-19 09:46 (re-run, frozen compiler) | `check` passed, 5073 obligations, nothing open (555 functions, 448 examples) — no source changed |
 | 2026-12-19 10:13 | `aw_response::payload_error(E_INCOMPLETE)` fixed (it gave the `web::Json` text; `web::Bytes` answers with the bare `PayloadError` text). Demo server `conformance/demo` written: `check` passed (5590 obligations), `build` linked; curl smoke test served 4 requests and stopped gracefully |
-| 2026-12-19 10:20 | `conformance/drive.py`: 82 of 82 cases pass (raw sockets, curl, 64 concurrent connections, graceful stop, the three 5-second timeouts) |
-| 2026-12-19 10:25 | `conformance/soak.py`: 200,000 requests, 0 errors, RSS 4.1–4.5 MiB while serving, PASS (details under "Conformance"); 1,000,000-request runs show no leak but slow malloc-zone growth (see "Soak and memory") |
+| 2026-12-19 10:20 | `conformance/drive.py` (now `drive.sh`): 82 of 82 cases pass (raw sockets, curl, 64 concurrent connections, graceful stop, the three 5-second timeouts) |
+| 2026-12-19 10:25 | `conformance/soak.py` (now `soak.sh`): 200,000 requests, 0 errors, RSS 4.1–4.5 MiB while serving, PASS (details under "Conformance"); 1,000,000-request runs show no leak but slow malloc-zone growth (see "Soak and memory") |
 | 2026-12-19 10:29 | `http1` (h1_cors, h1_chunked) and `tokio` (socket, new `tls_names`) were mid-edit by the review-fix lane (a rebuild at 10:28 failed inside `h1_cors`); the runs above used the 10:13 binary |
 | 2026-12-19 10:35–10:56 | Added: `content_type_form` + `form_error` + `E_FORM_CONTENT_TYPE` (`web::Form`, used by the backend's Apple callback); `State::buffered`, `State::take_buffered_into`, `Upgraded::into_stream` (the `websocket` lane's request); `open_tls` now uses `tls_server_no_client_auth`, new `open_mtls` (tokio review fix); `E_MALFORMED` answers with actix's `EncodingCorrupted` texts per extractor (was an empty 400). Dependencies at their final review-fix versions (last edit 10:30:29) |
 | 2026-12-19 10:56 | `check` passed: 5954 obligations, nothing open (592 functions, 479 examples) |
 | 2026-12-19 10:59 | `test --native --world conformance/world.json`: 496 of 496 in the interpreter; natively 319 agree, 0 disagree, 177 not run natively |
 | 2026-12-19 11:00 | demo `build`: 6030 obligations, linked (sha256 261247616a92…); `drive.py` 90 passed, 0 failed; `soak.py 200000 16` PASS (0 errors, RSS 4288–4528 KiB, growth 128 KiB) |
 
-## Commands (the coordinator re-runs these)
+## Commands of the runs above
 
 From `/Users/takemiyamakoto/soramitsudev/makoto/libraries/actix_web`, with
 `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`
@@ -45,11 +45,24 @@ and `export XDG_CACHE_HOME=$PWD/target/xdg-cache`:
   inconclusive and the run exits 3)
 - demo build: `$K --package conformance/demo build` (binary
   `conformance/demo/target/debug/actix_web_demo`)
-- conformance: `/opt/homebrew/bin/python3.12 -I conformance/drive.py conformance/demo/target/debug/actix_web_demo`
-  (about 20 s; `--fast` skips the three 5-second timeout cases)
-- soak: `/opt/homebrew/bin/python3.12 -I conformance/soak.py conformance/demo/target/debug/actix_web_demo 200000 16`
-  (about 20 s; arguments: total requests, client threads, requests per connection)
-- all conformance as one command: `$K --package conformance/demo build && /opt/homebrew/bin/python3.12 -I conformance/drive.py conformance/demo/target/debug/actix_web_demo && /opt/homebrew/bin/python3.12 -I conformance/soak.py conformance/demo/target/debug/actix_web_demo 200000 16`
+
+The peer of the conformance run builds with the self-hosted tools. Build the demo
+server with the `kamotsu` that `toolchain/driver/build.sh` makes, which accepted all
+6,182 obligations on 1 January 2027. `makoto-package` alone refuses
+`stream(conn: &Conn, st: &mut State, req: Request, cfg: &Settings)`, which takes a
+linear value after other parameters. DEMO below is the binary from the demo
+build above. From the repository root, with `BIN=target/toolchain`:
+
+```sh
+sh libraries/tokio/conformance/build.sh plain libraries/actix_web/conformance/peer target/actix-web-peer
+sh libraries/actix_web/conformance/drive.sh DEMO target/actix-web-peer [fast]
+sh libraries/actix_web/conformance/soak.sh DEMO target/actix-web-peer [TOTAL [REQUESTS]]
+sh libraries/actix_web/conformance/memory.sh DEMO target/actix-web-peer [TOTAL...]
+```
+
+`drive.sh` has 92 checks. `fast` skips the three timeouts of 5 seconds.
+`drive.py` stays because `scripts/check-services-frameworks.py` runs it and
+reads its last line, `passed 90, failed 0`.
 
 ## Public API
 
@@ -433,9 +446,11 @@ The demo is also the template a service follows: `main` (accept loop, admit,
 spawn), `serve` (one connection task), `run` (request loop), `dispatch`
 (`match` on the route id), `upgrade_echo` (the 101 hand-off).
 
-### Driver (`conformance/drive.py`)
+### Driver (`conformance/drive.sh`)
 
-Expectations are written from the actix sources (each case names its
+`conformance/peer` is a program of its own that uses only the standard
+library: raw connections, valid and broken requests, and the checks of the
+answers. The script adds the curl cases. Expectations are written from the actix sources (each case names its
 source), not from the Makoto code. Last full run 2026-12-19 11:00:
 **90 passed, 0 failed** (log `target/drive-full.log`). What is covered:
 
@@ -472,6 +487,11 @@ source), not from the Makoto code. Last full run 2026-12-19 11:00:
   `max_body`; first-request 408 after 5 s with no byte and with a partial
   head; keep-alive idle close after 5 s with no response;
 - streaming: chunked on 1.1 then keep-alive continues, close-delimited on 1.0;
+- streamed 204 and 304 (`GET /__demo/stream?status=204`): the head alone, no
+  `transfer-encoding`, then the next answer on the same connection, close on 1.0;
+- bodies of 1024, 1025 and 65,536 bytes (`/__demo/page`), on both sides of the size
+  from which the library joins the body to the head: HEAD gives the length alone, GET
+  the body;
 - 101: status line, `connection: upgrade`, no framing fields, the bytes sent
   with the head handed over, raw echo, close on peer EOF; the same through
   `into_stream` + `take_buffered_into` (route 906) with a pipelined request,
@@ -483,14 +503,17 @@ source), not from the Makoto code. Last full run 2026-12-19 11:00:
 - graceful stop: an in-flight 2 s request completes with `connection: close`,
   an idle keep-alive connection is closed, the listener is gone, exit 0.
 
-### Soak (`conformance/soak.py`)
+### Soak (`conformance/soak.sh`)
 
-Core mode, 16 client threads, a 20-request mix (healthz, JSON echo, 404,
+Core mode, 16 connections, a 20-request mix (healthz, JSON echo, 404,
 405, captures with CORS, 4 KiB bodies, preflights, chunked bodies, 413 at the
 checker's 1024 limit, a requoted capture). RSS sampled every 0.25 s with
 `ps`. Pass: every response right, counters agree, graceful stop, and while
 serving after warm-up (10%) the last-fifth median RSS within 2 MiB of the
 first-fifth median and the slope under 64 KiB per 10,000 requests.
+
+The peer keeps one request in flight on each connection from a single thread.
+The Python client of the runs below had a thread for each connection.
 
 Last 200,000-request run (2026-12-19 11:00, binary sha256 261247616a92…,
 `target/soak-200k.log`): `requests 200000 in 14.8 s (13515/s), connections
@@ -510,7 +533,7 @@ growth 128 KiB, slope 7.1 KiB per 10k requests, min 4288, max 4528:
   `EADDRNOTAVAIL` after 582K requests: the client ran out of ephemeral ports
   (TIME_WAIT); the server answered everything it received. The soak now
   replaces a connection early only when the server sends `connection: close`.
-- No leak: `conformance/memory.py` (`vmmap -summary` of the server) after 100K, 500K and 1M requests
+- No leak: `conformance/memory.sh` (`vmmap -summary` of the server) after 100K, 500K and 1M requests
   over 16 persistent connections shows the default malloc zone's live
   allocations constant (161 allocations, 310 KiB) while its resident size
   grows 1248K → 1440K → 1824K and its fragmentation 76% → 79% → 83%

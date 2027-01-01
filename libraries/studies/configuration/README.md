@@ -30,7 +30,13 @@ admission and compares the ordered IDs, classes and goal hashes with the
 [reference inventory](expected.json). A reopened obligation fails the
 comparison even if more goals now replay overall. `check.sh compare
 target/proofs REPORT` compares an existing coverage report. To exercise the
-comparison logic, run `sh libraries/studies/proofs-test.sh target/proofs`.
+comparison logic, run [check-test.sh](check-test.sh) for the inventory and
+[proofs-test.sh](../proofs-test.sh) for the edits, answers and reports.
+
+```sh
+sh libraries/studies/configuration/check-test.sh target/proofs
+sh libraries/studies/proofs-test.sh target/proofs
+```
 
 The command then proves six original items and changes one expression
 at a time in a separate temporary copy. The [fourteen controls](controls.tsv)
@@ -97,11 +103,13 @@ done
 
 ## Compare the native reader with recorded answers
 
-The [comparison](vectors.py) exports the libraries, builds the [record
-program](vectors.mkt) with a [bootstrapped toolchain](../../../toolchain/README.md#start-without-rust)
-and needs no Rust. `BIN` names the toolchain when it is not in
-`target/toolchain`. Use `--sources DIR` for an existing export and
-`--kamotsu FILE` to build with that executable instead.
+The [comparison](vectors.sh) exports the libraries and builds the [record
+program](vectors.mkt) with a [bootstrapped toolchain](../../../toolchain/README.md#start-without-rust).
+Another [program](vector_cases.mkt) writes the queries and compares the
+answers. `BIN` names the toolchain when it is not in `target/toolchain`, and
+`PYTHON` the interpreter for the exporter. Use `--sources DIR` for an
+existing export, which needs no Python, `--kamotsu FILE` to build with that
+executable instead and `--answers FILE` to keep the answers of the reader.
 
 The [program script](../program.sh) removes the [specification text from
 the code](../erase.awk) first, because the contracts are too slow for the
@@ -109,7 +117,17 @@ longest documents. A native build erases it too. The diagnostic run above
 checks the contracts of this library in its tests and examples.
 
 ```sh
-python3 -B libraries/studies/configuration/vectors.py
+sh libraries/studies/configuration/vectors.sh
+```
+
+The script fixes the SHA-256 of the 2,016 queries, of the recorded answers
+and of the corpus in the exported library. [The table](vector_documents.tsv)
+holds the 101 documents of that corpus, and the program makes the other
+queries. With an export, `vectors-test.sh` changes the queries, the answers,
+the scripts and the library and requires a refusal each time.
+
+```sh
+sh libraries/studies/configuration/vectors-test.sh EXPORT
 ```
 
 The original reference was the Rust crate `toml` 1.1.8+spec-1.1.0 with

@@ -1,0 +1,180 @@
+// The parts of a request that the application and the script need.
+use conn::append;
+use conn::append_number;
+use std::bytes::find;
+
+pub struct Request {
+    /// The head with its empty line.
+    pub head: Vec<u8>,
+    pub body: Vec<u8>,
+    method: usize,
+    target: usize,
+    line: usize,
+}
+
+/// Split the request line. `whole` tells whether it had its three parts.
+pub fn parse(data: &[u8]) -> Request uses alloc {
+    let mut head: Vec<u8> = vec_new();
+    append(&mut head, &data);
+    let line = find(&head, b"\r\n", 0);
+    let method = find(&head, b" ", 0);
+    let target = if method < line { find(&head, b" ", method + 1) } else { line };
+    return Request { head: head, body: vec_new(), method: method, target: target, line: line };
+}
+
+pub fn whole(r: &Request) -> bool {
+    r.target < r.line
+}
+
+pub fn is_method(r: &Request, want: &[u8]) -> bool {
+    let same = std::bytes::equal(&r.head[0..r.method], &want);
+    same
+}
+
+/// The bounds of the path, without the query.
+fn path_end(r: &Request) -> usize {
+    let from = r.method + 1;
+    for i in from..r.target {
+        if r.head[i] == 63 { return i; }
+    }
+    r.target
+}
+
+pub fn is_path(r: &Request, want: &[u8]) -> bool {
+    let end = path_end(&r);
+    let same = std::bytes::equal(&r.head[r.method + 1..end], &want);
+    same
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// The length of the body, or zero without a content-length field.
+pub fn length(r: &Request) -> usize {
+    let name = b"\r\ncontent-length:";
+    let size = r.head.len();
+    let mut at = r.line;
+    while at + name.len() < size
+        decreases size - at
+    {
+        let mut same = true;
+        for i in 0usize..name.len() {
+            if lower(r.head[at + i]) != name[i] { same = false; }
+        }
+        if same {
+            let end = find(&r.head, b"\r\n", at + 2);
+            let mut from = at + name.len();
+            while from < end && r.head[from] == 32
+                decreases end - from
+            {
+                from += 1;
+            }
+            let value = std::decimal::parse_u64(&r.head[from..end]);
+            return match value {
+                Some(n) => n as usize,
+                None => 0,
+            };
+        }
+        at += 1;
+    }
+    0
+}
+
+fn hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { 0 }
+}
+
+/// The decoded value of a query parameter, or nothing without it.
+pub fn param(r: &Request, name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut from = path_end(&r) + 1;
+    while from < r.target
+        decreases r.target - from
+    {
+        let mut end = from;
+        while end < r.target && r.head[end] != 38
+            decreases r.target - end
+        {
+            end += 1;
+        }
+        let value = from + name.len() + 1;
+        if value <= end && r.head[value - 1] == 61 {
+            let same = std::bytes::equal(&r.head[from..value - 1], &name);
+            if same {
+                let mut i = value;
+                while i < end
+                    decreases end - i
+                {
+                    if r.head[i] == 37 && i + 2 < end {
+                        let high = hex(r.head[i + 1]);
+                        let low = hex(r.head[i + 2]);
+                        let byte = [high * 16 + low];
+                        append(&mut out, &byte);
+                        i += 3;
+                    } else {
+                        let byte = [r.head[i]];
+                        append(&mut out, &byte);
+                        i += 1;
+                    }
+                }
+                return out;
+            }
+        }
+        from = end + 1;
+    }
+    return out;
+}
+
+/// A decimal parameter, or `other` without it.
+pub fn number(r: &Request, name: &[u8], other: u64) -> u64 uses alloc {
+    let text = param(&r, &name);
+    let value = std::decimal::parse_u64(&text);
+    match value { Some(n) => n, None => other }
+}
+
+pub fn has(r: &Request, name: &[u8], want: &[u8]) -> bool uses alloc {
+    let text = param(&r, &name);
+    let same = std::bytes::equal(&text, &want);
+    same
+}
+
+/// The lines for the log: the request line, one line for each field with its
+/// name in lower case, and the body.
+pub fn describe(r: &Request) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, b"request ");
+    append(&mut out, &r.head[0..r.line]);
+    append(&mut out, b"\n");
+    let last = r.head.len() - 2;
+    let mut from = r.line + 2;
+    while from < last
+        decreases last - from
+    {
+        let end = find(&r.head, b"\r\n", from);
+        let mut naming = true;
+        append(&mut out, b"field ");
+        for i in from..end {
+            let b = r.head[i];
+            if b == 58 { naming = false; }
+            let shown = if naming { lower(b) } else { b };
+            let byte = [shown];
+            append(&mut out, &byte);
+        }
+        append(&mut out, b"\n");
+        from = end + 2;
+    }
+    append(&mut out, b"length ");
+    append_number(&mut out, r.body.len() as u64);
+    append(&mut out, b"\n");
+    let mut same = true;
+    for i in 0usize..r.body.len() {
+        if r.body[i] != ((i % 26) as u8) + 97 { same = false; }
+    }
+    if same { append(&mut out, b"pattern true\n"); } else { append(&mut out, b"pattern false\n"); }
+    let shown = if r.body.len() < 200 { r.body.len() } else { 200usize };
+    append(&mut out, b"body ");
+    append(&mut out, &r.body[0..shown]);
+    append(&mut out, b"\n\n");
+    return out;
+}

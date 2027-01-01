@@ -1,0 +1,598 @@
+// Write the 2,016 queries for the TOML reader and compare its answers.
+//   vector_cases queries DOCUMENTS
+//   vector_cases compare DOCUMENTS RECORDED ANSWERS
+//
+// A query is a document and the dotted name of a field. `queries` prints each
+// as the length of the name in one byte, the length of the document in two, the
+// name and the document. DOCUMENTS is vector_documents.tsv, the corpus of the
+// library. The other queries are made here.
+//
+// `compare` reads a line for each query from RECORDED, the answers of another
+// TOML reader, and from ANSWERS, those of vectors.mkt. The expected answer is
+// the recorded one unless the query names the reader's own: for the limits of
+// the reader and for TOML outside its profile.
+use std::file_args::read_argument;
+
+// The size of an input file
+const LIMIT: usize = 16777216;
+
+// Answers
+const NONE: u8 = 0;
+const ACCEPTED: u8 = 1;
+const REFUSED: u8 = 2;
+const OK: u8 = 3;
+const ONE: u8 = 4;
+const TWO: u8 = 5;
+
+fn put(out: &mut Vec<u8>, part: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out, part.len());
+    assert room;
+    vec_extend_from_slice(&mut out, &part);
+}
+
+fn byte(out: &mut Vec<u8>, value: u8) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+fn copy(part: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &part);
+    out
+}
+
+fn words(answer: u8) -> Vec<u8> uses alloc {
+    if answer == ACCEPTED { return copy(b"accepted"); }
+    if answer == REFUSED { return copy(b"refused"); }
+    if answer == OK { return copy(b"ok"); }
+    if answer == ONE { return copy(b"ok([()])"); }
+    if answer == TWO { return copy(b"ok([()()])"); }
+    copy(b"none")
+}
+
+fn complain(text: &[u8]) uses io {
+    eprint_bytes(b"vector_cases: ");
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn repeated(value: u8, size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size);
+    assert room;
+    for i in 0usize..size { vec_push(&mut out, value); }
+    out
+}
+
+fn decimal(out: &mut Vec<u8>, value: usize) uses alloc {
+    if value >= 10 { decimal(&mut out, value / 10); }
+    byte(&mut out, 48 + (value % 10) as u8);
+}
+
+// The template with $1 to $5 replaced.
+fn fill(template: &[u8], a: &[u8], b: &[u8], c: &[u8], d: &[u8], e: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < template.len() {
+        if template[i] != 36 { byte(&mut out, template[i]); i += 1; continue; }
+        assert i + 1 < template.len();
+        let k = template[i + 1];
+        if k == 49 { put(&mut out, &a); }
+        else if k == 50 { put(&mut out, &b); }
+        else if k == 51 { put(&mut out, &c); }
+        else if k == 52 { put(&mut out, &d); }
+        else { assert k == 53; put(&mut out, &e); }
+        i += 2;
+    }
+    out
+}
+
+fn pair(template: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> uses alloc { fill(&template, &a, &b, b"", b"", b"") }
+
+// Part k of a list between bars.
+fn part(list: &[u8], k: usize) -> Vec<u8> uses alloc {
+    let mut from = 0usize;
+    let mut left = k;
+    for i in 0usize..list.len() {
+        if list[i] != 124 { continue; }
+        if left == 0 { return copy(&list[from..i]); }
+        left -= 1;
+        from = i + 1;
+    }
+    assert left == 0;
+    copy(&list[from..list.len()])
+}
+
+// ---- Queries ----------------------------------------------------------------
+
+// The bytes of a query are its name, its document and its field. own is the
+// answer that the reader must give instead of the recorded one. stated is what
+// the corpus says about the recorded answer. crate_answer is that of the Rust
+// crate toml 1.1.8 to a path boundary, and NONE for every other query.
+struct Query { name: usize, doc: usize, field: usize, end: usize, own: u8, stated: u8, crate_answer: u8 }
+struct Queries { data: Vec<u8>, rows: Vec<Query> }
+
+fn add_row(q: &mut Queries, name: &[u8], doc: &[u8], field: &[u8], own: u8, stated: u8, crate_answer: u8) uses alloc {
+    assert field.len() <= 255 && doc.len() <= 65535;
+    let start = q.data.len();
+    put(&mut q.data, &name);
+    put(&mut q.data, &doc);
+    put(&mut q.data, &field);
+    let room = vec_try_reserve(&mut q.rows, 1);
+    assert room;
+    let at = start + name.len();
+    vec_push(&mut q.rows, Query {
+        name: start, doc: at, field: at + doc.len(), end: q.data.len(),
+        own: own, stated: stated, crate_answer: crate_answer,
+    });
+}
+
+fn add(q: &mut Queries, name: &[u8], doc: &[u8], field: &[u8]) uses alloc {
+    add_row(&mut q, &name, &doc, &field, NONE, NONE, NONE);
+}
+
+// A limit or an exclusion of the reader. The field x is absent in most of them.
+fn limit(q: &mut Queries, name: &[u8], doc: &[u8], fits: bool) uses alloc {
+    add_row(&mut q, &name, &doc, b"x", if fits { OK } else { REFUSED }, NONE, NONE);
+}
+
+// The value of a hexadecimal digit, or 16
+fn nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    16
+}
+
+// Add the bytes of a field of DOCUMENTS.
+fn plain(text: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < text.len() {
+        if text[i] != 92 { byte(&mut out, text[i]); i += 1; continue; }
+        if i + 1 == text.len() { return false; }
+        let k = text[i + 1];
+        i += 2;
+        if k == 110 { byte(&mut out, 10); }
+        else if k == 114 { byte(&mut out, 13); }
+        else if k == 116 { byte(&mut out, 9); }
+        else if k == 92 { byte(&mut out, 92); }
+        else {
+            if k != 120 || text.len() - i < 2 { return false; }
+            let high = nibble(text[i]);
+            let low = nibble(text[i + 1]);
+            if high == 16 || low == 16 { return false; }
+            byte(&mut out, high * 16 + low);
+            i += 2;
+        }
+    }
+    true
+}
+
+// The corpus of the library states only whether a document is TOML.
+fn documents(q: &mut Queries, text: &[u8]) -> bool uses alloc {
+    let mut from = 0usize;
+    while from < text.len() {
+        let mut ends = [0usize; 4];
+        let mut fields = 0usize;
+        let mut end = from;
+        while end < text.len() && text[end] != 10 {
+            if text[end] == 9 { if fields > 2 { return false; } ends[fields] = end; fields += 1; }
+            end += 1;
+        }
+        if end == text.len() { return false; }
+        if text[from] != 35 {
+            if fields != 3 { return false; }
+            let outcome = copy(&text[ends[2] + 1..end]);
+            let outside = same(&outcome, b"outside");
+            let malformed = same(&outcome, b"malformed");
+            if !outside && !malformed && !same(&outcome, b"accepted") { return false; }
+            let mut doc: Vec<u8> = vec_new();
+            let mut field: Vec<u8> = vec_new();
+            if !plain(&text[ends[0] + 1..ends[1]], &mut doc) || !plain(&text[ends[1] + 1..ends[2]], &mut field)
+                || doc.len() > 65535 || field.len() > 255 { return false; }
+            add_row(&mut q, &text[from..ends[0]], &doc, &field, if outside { REFUSED } else { NONE },
+                if malformed { REFUSED } else { ACCEPTED }, NONE);
+        }
+        from = end + 1;
+    }
+    true
+}
+
+fn values(k: usize) -> Vec<u8> uses alloc {
+    if k < 9 { return part(b"1|0|true|false|\"\"|\"v\"|[]|[[]]|[1, # z\n 2,]", k); }
+    if k < 15 {
+        return part(b"[{a=1,b=2}]|[{a=1,b=}]|[{a=1,b=2}, {a=1,b=2}]|[{a=1,\"\\u0061\"=2}]|[{a.b=1,a.c=2}]|[{a.b=1,a.b=2}]", k - 9);
+    }
+    if k < 22 {
+        return part(b"[{a.b=1,a=2}]|[{a=1,a=2}]|[{a=1,b=2},]x|{x=1,y=2}|[{}, 3]|[{a=1,b=2},,]|[{a=1}, {a=2}, {a=3}]", k - 15);
+    }
+    if k < 28 {
+        return part(b"[{a=1,b=2},3]|[{a=1,b=2} 3]|[{a=1,b=2}] ]|[{a=1,b=2},|[{a=1,b=2,}]|[{a=1,b=2 # comment\r\n}]", k - 22);
+    }
+    if k < 33 {
+        return part(b"[{ a=1, b=[1,,2] }]|[{a={x=1,y=2},b=3}]|[{a={x=1,x=2},b=3}]|[{a=[1],b=2}, {b=2,a=3}]|[{x=1, x.y=2}]", k - 28);
+    }
+    part(b"[{a=1, b=0x}]|[{a=1, b=1}]\n#ok|[{a=1, b=2,, c=3}]", k - 33)
+}
+
+// The second inline binding requires an actual namespace lookup. Valid new
+// keys, duplicates and malformed tails stand side by side.
+fn inline_values(q: &mut Queries) uses alloc {
+    for k in 0usize..36 {
+        let value = values(k);
+        for i in 0usize..3 {
+            let x = part(b"x|\"x\"|\"\\u0078\"", i);
+            let single = pair(b"$1=$2", &x, &value);
+            add(&mut q, b"scalar-and-inline", &single, b"x");
+            let section = pair(b"[g]\n$1=$2", &x, &value);
+            add(&mut q, b"section", &section, b"g.x");
+            let row = pair(b"[[g]]\n$1=$2\n[[g]]\n$1=3", &x, &value);
+            add(&mut q, b"new-row", &row, b"g.x");
+            let twice = pair(b"$1=3\n$1=$2", &x, &value);
+            add(&mut q, b"duplicate", &twice, b"x");
+            let again = pair(b"[[g]]\n$1=3\n$1=$2", &x, &value);
+            add(&mut q, b"same-row-duplicate", &again, b"g.x");
+        }
+    }
+}
+
+// Dot separators, section prefixes, equivalent escaped names and row state.
+fn names(q: &mut Queries) uses alloc {
+    for i in 0usize..8 {
+        let a = part(b"a|abc|abc_123|\"café\"|\"\\U0001F680\"|\"\\u0061\"|'⊥'|\"日本語\"", i);
+        let head = part(b"a|abc|abc_123|café|🚀|a|⊥|日本語", i);
+        for j in 0usize..4 {
+            let b = part(b"x|\"\\u0062\"|x-y_3|\"x\\U0001F680\"", j);
+            let tail = part(b"x|b|x-y_3|x🚀", j);
+            let field = pair(b"$1.$2", &head, &tail);
+            let below = pair(b"$1.x", &field, b"");
+            for k in 0usize..3 {
+                let dot = part(b".| . |\t.\t", k);
+                let dotted = fill(b"$1$2$3 = 42", &a, &dot, &b, b"", b"");
+                add(&mut q, b"dotted", &dotted, &field);
+                let quoted = fill(b"$1$2$3 = 42\n\"$4\".\"$5\"=11", &a, &dot, &b, &head, &tail);
+                add(&mut q, b"quoted-duplicate", &quoted, &field);
+                let implied = fill(b"[$1$2$3]\nx=1\n[$1]\nleaf=true", &a, &dot, &b, b"", b"");
+                add(&mut q, b"promote-implied", &implied, &below);
+            }
+            let member = pair(b"[$1]\n $2 = 2\r\n", &a, &b);
+            add(&mut q, b"quoted-member", &member, &field);
+            let rows = pair(b"[[$1]]\n $2 = true\n[[$1]]\n $2 = false", &a, &b);
+            add(&mut q, b"reopen", &rows, &field);
+            let deeper = pair(b"[[$1]]\n [$1.$2]\nx=1\n[[$1]]\n [$1.$2]\nx=2", &a, &b);
+            add(&mut q, b"reopen-descendant", &deeper, &below);
+            let twice = fill(b"[$1]\n $2 = true\n \"$3\" = false", &a, &b, &tail, b"", b"");
+            add(&mut q, b"same-header-duplicate", &twice, &field);
+        }
+    }
+}
+
+// Decoded names across the boundaries of four and eight bytes, up to the 255
+// bytes of a queried name.
+fn boundaries(q: &mut Queries) uses alloc {
+    let sizes = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+        126, 127, 128, 129, 252, 253, 254, 255];
+    for i in 0usize..27 {
+        let stem = repeated(97, sizes[i]);
+        for j in 0usize..3 {
+            let letter = part(b"a|🚀|é", j);
+            let code = part(b"\\U00000061|\\U0001f680|\\U000000e9", j);
+            let name = pair(b"$1$2", &stem, &letter);
+            if name.len() > 255 { continue; }
+            let once = pair(b"\"$1$2\"=1", &stem, &code);
+            add(&mut q, b"byte-boundaries", &once, &name);
+            let twice = fill(b"\"$1$2\"=1\n\"$3\"=2", &stem, &code, &name, b"", b"");
+            add(&mut q, b"byte-boundary-duplicate", &twice, &name);
+        }
+    }
+}
+
+// The reader holds 512 decoded bytes of a dotted name.
+fn name_limits(q: &mut Queries) uses alloc {
+    for size in 505usize..514 {
+        let a = repeated(97, size);
+        for i in 0usize..4 {
+            let tail = part(b"x|\"é\"|\"\\u0061\"|\"\\U0001F680\"", i);
+            let more = [1usize, 2, 1, 4];
+            let fits = size + more[i] + 1 <= 512;
+            let section = pair(b"[$1]\n$2=1", &a, &tail);
+            limit(&mut q, b"section-limit", &section, fits);
+            let dotted = pair(b"$1.$2=1", &a, &tail);
+            limit(&mut q, b"dotted-limit", &dotted, fits);
+        }
+        let bare = pair(b"$1=1", &a, b"");
+        limit(&mut q, b"bare-limit", &bare, size <= 512);
+        let quoted = pair(b"\"$1\"=1", &a, b"");
+        limit(&mut q, b"quoted-limit", &quoted, size <= 512);
+        let twice = pair(b"\"$1\"=1\n$1=2", &a, b"");
+        limit(&mut q, b"long-duplicate", &twice, false);
+    }
+}
+
+fn exclusions(q: &mut Queries) uses alloc {
+    for i in 0usize..6 {
+        let key = part(b"\"x.y\"|\"x\\u002ey\"|\"x\\U0000002ey\"|\"x\\x2ey\"|\"\"|''", i);
+        for j in 0usize..4 {
+            let shape = part(b"$1=1|[$1]\nx=1|x=[{a=1,$1=2}]|x=[{$1=1}]", j);
+            let doc = pair(&shape, &key, b"");
+            limit(&mut q, b"unrepresentable", &doc, false);
+        }
+    }
+    for i in 0usize..4 {
+        let bad = part(b"\xff|\xc0\x80|\xf4\x90\x80\x80|\xe2", i);
+        for j in 0usize..3 {
+            let shape = part(b"\"$1\"=1|x=[{a=1,b=\"$1\"}]|x=1 # $1", j);
+            let doc = pair(&shape, &bad, b"");
+            add(&mut q, b"bad-utf8", &doc, b"x");
+        }
+    }
+}
+
+// n copies of an item with commas between them in y=[...]
+fn array_of(item: &[u8], n: usize) -> Vec<u8> uses alloc {
+    let mut out = copy(b"y=[");
+    for i in 0usize..n {
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, &item);
+    }
+    put(&mut out, b"]");
+    out
+}
+
+// The field is absent, so the depth of the printed value is no limit here.
+fn sizes(q: &mut Queries) uses alloc {
+    let depths = [1usize, 2, 7, 8, 9, 30, 31, 32, 33, 34];
+    for i in 0usize..10 {
+        let depth = depths[i];
+        let open = repeated(91, depth);
+        let close = repeated(93, depth);
+        let arrays = pair(b"y=$11$2", &open, &close);
+        limit(&mut q, b"array-depth", &arrays, depth <= 32);
+        let mixed = pair(b"y=$1{a=1,b=2}$2", &open, &close);
+        limit(&mut q, b"mixed-depth", &mixed, depth < 32);
+    }
+    for n in 4094usize..4097 {
+        let mut doc: Vec<u8> = vec_new();
+        for i in 0usize..n { put(&mut doc, b"k"); decimal(&mut doc, i); put(&mut doc, b"=1\n"); }
+        limit(&mut q, b"document-nodes", &doc, n <= 4095);
+        let tables = array_of(b"{}", n);
+        limit(&mut q, b"inline-tables", &tables, n <= 4095);
+    }
+    for n in 2047usize..2049 {
+        let tables = array_of(b"{a=1}", n);
+        limit(&mut q, b"inline-key-nodes", &tables, n <= 2047);
+    }
+}
+
+// Inline keys of three to 31 components.
+fn deep(q: &mut Queries) uses alloc {
+    let depths = [3usize, 4, 5, 7, 8, 15, 16, 31];
+    for i in 0usize..8 {
+        let mut stem = copy(b"k0");
+        for k in 1usize..depths[i] - 1 { put(&mut stem, b".k"); decimal(&mut stem, k); }
+        for j in 0usize..3 {
+            let leaf = part(b"a|'a'|\"\\u0061\"", j);
+            for k in 0usize..8 {
+                let more = part(b"|,$1.b=2|,$1.a=2|,$1.b=|,$1=2|,$1.$2.tail=3|,$1.b=[1,,2]|},{$1.$2=2", k);
+                let shape = pair(b"x=[{$1=1$2}]", b"$1.$2", &more);
+                let doc = pair(&shape, &stem, &leaf);
+                let stated = if k < 2 { ONE } else if k < 7 { REFUSED } else { TWO };
+                add_row(&mut q, b"deep inline", &doc, b"x", NONE, stated, NONE);
+            }
+        }
+    }
+}
+
+// One width and number of components. An escape in the source must take no
+// more room than its decoded bytes. The reader stops after 512 bytes, the
+// crate after 80 components and the recorded reader nowhere.
+fn path_boundary(q: &mut Queries, depth: usize, width: usize) uses alloc {
+    let mut stem: Vec<u8> = vec_new();
+    for i in 1usize..depth { put(&mut stem, b"j."); }
+    if width <= stem.len() { return; }
+    let size = width - stem.len();
+    let leaf = repeated(118, size);
+    for i in 0usize..3 {
+        if i == 2 && size < 2 { continue; }
+        // The spelling of the last component and what it decodes to
+        let spelling = part(b"$1|\"\\u0076$1\"|\"\\u03B2$1\"", i);
+        let written = pair(&spelling, &leaf[i..size], b"");
+        let plain_spelling = part(b"$1|v$1|\"β$1\"", i);
+        let stored = pair(&plain_spelling, &leaf[i..size], b"");
+        for k in 0usize..4 {
+            let shape = part(b"x=[{$1$2=1}]|x=[{$1$2=1,$1w=2}]|x=[{$1$2=1,$1$3=2}]|x=[{$1$2=1,$4=2}]", k);
+            let doc = fill(&shape, &stem, &written, &stored, &stem[0..stem.len() - 1], b"");
+            let valid = k < 2;
+            add_row(&mut q, b"path boundary", &doc, b"x", if valid && width <= 512 { ONE } else { REFUSED },
+                if valid { ONE } else { REFUSED }, if valid && depth <= 80 { ONE } else { REFUSED });
+        }
+    }
+}
+
+fn path_boundaries(q: &mut Queries) uses alloc {
+    let depths = [3usize, 79, 80, 81, 127, 128, 255, 256, 257];
+    for i in 0usize..9 {
+        // The shortest path, unless it is one of the other widths
+        let least = 2 * depths[i] - 1;
+        if least < 511 { path_boundary(&mut q, depths[i], least); }
+        for width in 511usize..515 { path_boundary(&mut q, depths[i], width); }
+    }
+}
+
+// The document and the field of a query are its identity.
+fn repeats(q: &Queries, i: usize, k: usize) -> bool {
+    let from = q.rows[i].doc;
+    let other = q.rows[k].doc;
+    let size = q.rows[i].end - from;
+    if size != q.rows[k].end - other || q.rows[i].field - from != q.rows[k].field - other { return false; }
+    same(&q.data[from..from + size], &q.data[other..other + size])
+}
+
+fn distinct(q: &Queries) -> bool {
+    for i in 0usize..q.rows.len() {
+        for k in 0usize..i { if repeats(&q, i, k) { return false; } }
+    }
+    true
+}
+
+fn all_queries(text: &[u8]) -> Option<Queries> uses alloc, io {
+    let mut q = Queries { data: vec_new(), rows: vec_new() };
+    if !documents(&mut q, &text) { complain(b"unreadable table of documents"); return None; }
+    inline_values(&mut q);
+    names(&mut q);
+    boundaries(&mut q);
+    name_limits(&mut q);
+    exclusions(&mut q);
+    sizes(&mut q);
+    deep(&mut q);
+    path_boundaries(&mut q);
+    if q.rows.len() != 2016 || !distinct(&q) { complain(b"unexpected number of queries or a repeated query"); return None; }
+    Some(q)
+}
+
+// ---- Comparison -------------------------------------------------------------
+
+// The start of a text with other bytes than ASCII letters as \xNN.
+fn show(text: &[u8]) uses alloc, io {
+    let digits = b"0123456789abcdef";
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..text.len() {
+        if i == 256 { put(&mut out, b"..."); break; }
+        let c = text[i];
+        if c >= 32 && c < 127 { byte(&mut out, c); continue; }
+        put(&mut out, b"\\x");
+        byte(&mut out, digits[(c / 16) as usize]);
+        byte(&mut out, digits[(c % 16) as usize]);
+    }
+    eprint_bytes(&out);
+}
+
+fn differs(q: &Queries, i: usize, what: &[u8], expected: &[u8], actual: &[u8]) uses alloc, io {
+    eprint_bytes(b"vector_cases: ");
+    show(&q.data[q.rows[i].name..q.rows[i].doc]);
+    eprint_bytes(b", ");
+    show(&q.data[q.rows[i].field..q.rows[i].end]);
+    eprint_bytes(b" in ");
+    show(&q.data[q.rows[i].doc..q.rows[i].field]);
+    eprint_bytes(b"\n  expected ");
+    show(&expected);
+    eprint_bytes(&what);
+    show(&actual);
+    eprint_bytes(b"\n");
+}
+
+// The start of each line and the end of the text. There is a line for each
+// query, and every line has an end.
+fn lines(text: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut out, 2018);
+    assert room;
+    vec_push(&mut out, 0);
+    for i in 0usize..text.len() {
+        if text[i] == 10 && out.len() < 2018 { vec_push(&mut out, i + 1); }
+    }
+    out
+}
+
+fn complete(rows: &[usize], text: &[u8]) -> bool { rows.len() == 2017 && rows[2016] == text.len() }
+
+// The path boundaries by the answer of the reader and that of another one:
+// both accept, both refuse, only the reader accepts, only the other accepts.
+fn count(table: &mut [usize; 4], reader: bool, other: bool) {
+    let k = if reader && other { 0usize } else if !reader && !other { 1 } else if reader { 2 } else { 3 };
+    table[k] += 1;
+}
+
+fn either(own: u8, reference: &[u8]) -> Vec<u8> uses alloc {
+    if own == NONE { return copy(&reference); }
+    words(own)
+}
+
+fn compare(q: &Queries, recorded: &[u8], answers: &[u8]) -> bool uses alloc, io {
+    let rows = lines(&recorded);
+    if !complete(&rows, &recorded) { complain(b"expected 2016 recorded answers"); return false; }
+    let given = lines(&answers);
+    if !complete(&given, &answers) { complain(b"expected 2016 answers of the reader"); return false; }
+    let mut own = 0usize;
+    let mut paths = 0usize;
+    let mut crate_table = [0usize; 4];
+    let mut recorded_table = [0usize; 4];
+    for i in 0usize..2016 {
+        let own_answer = q.rows[i].own;
+        let stated = q.rows[i].stated;
+        let crate_answer = q.rows[i].crate_answer;
+        let reference = copy(&recorded[rows[i]..rows[i + 1] - 1]);
+        let actual = copy(&answers[given[i]..given[i + 1] - 1]);
+        let refused = same(&reference, b"refused");
+        let wanted = words(stated);
+        // ACCEPTED is any answer but a refusal.
+        let agrees = if stated == NONE { true } else if stated == ACCEPTED { !refused } else { same(&reference, &wanted) };
+        if !agrees { differs(&q, i, b" in the corpus and recorded ", &wanted, &reference); return false; }
+        let expected = either(own_answer, &reference);
+        if !same(&actual, &expected) { differs(&q, i, b", the reader answered ", &expected, &actual); return false; }
+        if crate_answer != NONE {
+            paths += 1;
+            count(&mut crate_table, same(&actual, b"ok([()])"), crate_answer == ONE);
+            count(&mut recorded_table, same(&actual, b"ok([()])"), !refused);
+        } else if own_answer != NONE { own += 1; }
+    }
+    if crate_table != [48usize, 298, 74, 36] { complain(b"other differences from the path limit of the crate"); return false; }
+    if recorded_table != [122usize, 228, 0, 106] { complain(b"other differences from the recorded paths"); return false; }
+    if own != 157 || paths != 456 { complain(b"other numbers of limits and exclusions"); return false; }
+    print_uint((2016 - own - paths) as u64);
+    print_str(" recorded answers, ");
+    print_uint(own as u64);
+    print_str(" profile checks and ");
+    print_uint(paths as u64);
+    print_str(" path boundary checks passed.");
+    println();
+    true
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: vector_cases queries DOCUMENTS | compare DOCUMENTS RECORDED ANSWERS\n");
+    2
+}
+
+fn unreadable() -> u8 uses io {
+    complain(b"cannot read an input file");
+    1
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut command = [0u8; 16];
+    let size = os_arg(1, &mut command);
+    if size <= 0 || size > 16 { return usage(); }
+    let write = same(&command[0..size as usize], b"queries");
+    if !write && !same(&command[0..size as usize], b"compare") { return usage(); }
+    let count = if write { 3usize } else { 5 };
+    let mut tail = [0u8; 1];
+    if os_arg(count - 1, &mut tail) == -2 || os_arg(count, &mut tail) != -2 { return usage(); }
+    let text = match read_argument(2, LIMIT) { Some(data) => data, None => { return unreadable(); } };
+    let q = match all_queries(&text) { Some(made) => made, None => { return 1; } };
+    if !write {
+        let recorded = match read_argument(3, LIMIT) { Some(data) => data, None => { return unreadable(); } };
+        let answers = match read_argument(4, LIMIT) { Some(data) => data, None => { return unreadable(); } };
+        return if compare(&q, &recorded, &answers) { 0 } else { 1 };
+    }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..q.rows.len() {
+        let doc = q.rows[i].doc;
+        let field = q.rows[i].field;
+        let end = q.rows[i].end;
+        let used = field - doc;
+        byte(&mut out, (end - field) as u8);
+        byte(&mut out, (used % 256) as u8);
+        byte(&mut out, (used / 256) as u8);
+        put(&mut out, &q.data[field..end]);
+        put(&mut out, &q.data[doc..field]);
+    }
+    print_bytes(&out);
+    0
+}

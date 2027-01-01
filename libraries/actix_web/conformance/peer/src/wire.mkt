@@ -1,0 +1,384 @@
+// A small HTTP/1.1 client on 127.0.0.1. It uses only the standard library.
+
+/// How long one connect, read or write may take.
+const WAIT_MS: u64 = 15000;
+
+pub struct Conn {
+    h: i64,
+    input: Vec<u8>,
+    /// Where the unread input starts.
+    at: usize,
+}
+
+/// A response. `data` holds the head and then the body without its chunk
+/// framing. The status is zero when no whole response arrived.
+pub struct Resp {
+    pub status: u64,
+    pub data: Vec<u8>,
+    pub head: usize,
+}
+
+pub fn append(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let done = std::bytes::append(&mut out, &data);
+    assert done;
+}
+
+pub fn append_number(out: &mut Vec<u8>, n: usize) uses alloc {
+    let done = std::bytes::append_decimal(&mut out, n as u64);
+    assert done;
+}
+
+/// `n` copies of one byte.
+pub fn filled(byte: u8, n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, n);
+    assert room;
+    for i in 0usize..n { vec_push(&mut out, byte); }
+    return out;
+}
+
+pub fn unpredictable(n: usize) -> Vec<u8> uses alloc, rand {
+    let mut out: Vec<u8> = vec_new();
+    let mut piece = [0u8; 256];
+    let mut left = n;
+    while left > 0
+        decreases left
+    {
+        let size = if left < 256 { left } else { 256usize };
+        let drawn = os_random(&mut piece, 256);
+        assert drawn >= 0;
+        append(&mut out, &piece[0..size]);
+        left -= size;
+    }
+    return out;
+}
+
+fn after(ms: u64) -> u64 uses time {
+    let now = os_steady_ms();
+    assert now >= 0;
+    (now as u64) + ms
+}
+
+/// Without a listener the handle is negative and every later step fails.
+pub fn open(port: u16) -> Conn uses net {
+    let h = os_connect(b"127.0.0.1", 9, port, 15000);
+    return Conn { h: h, input: vec_new(), at: 0 };
+}
+
+/// The handle, to use the connection again with `resume`.
+pub fn handle(c: &Conn) -> i64 {
+    c.h
+}
+
+/// True when all input was taken.
+pub fn empty(c: &Conn) -> bool {
+    c.at == c.input.len()
+}
+
+/// A connection without unread input.
+pub fn resume(h: i64) -> Conn {
+    return Conn { h: h, input: vec_new(), at: 0 };
+}
+
+pub fn connected(c: &Conn) -> bool {
+    c.h >= 0
+}
+
+pub fn close(c: &mut Conn) uses net {
+    if c.h >= 0 { let closed = os_net_close(c.h); }
+    c.h = -1;
+}
+
+pub fn half_close(c: &mut Conn) uses net {
+    if c.h >= 0 { let done = os_shutdown(c.h, 1); }
+}
+
+/// Send all bytes. The server may refuse a request before it has read all of
+/// it, so a failed write shows up as a missing response.
+pub fn send(c: &mut Conn, data: &[u8]) uses net, time {
+    if c.h < 0 { return; }
+    let until = after(WAIT_MS);
+    let size = data.len();
+    let mut at = 0usize;
+    while at < size
+        decreases size - at
+    {
+        let n = os_send(c.h, &data, at, size - at, until);
+        if n <= 0 { return; }
+        at += n as usize;
+    }
+}
+
+/// Read once. Return the length, zero at the end of the stream, or a negative
+/// status.
+fn fill(c: &mut Conn, ms: u64) -> i64 uses alloc, net, time {
+    if c.h < 0 { return -9; }
+    if c.at > 65536 {
+        let mut rest: Vec<u8> = vec_new();
+        append(&mut rest, &c.input[c.at..c.input.len()]);
+        let used = mem_replace(&mut c.input, rest);
+        c.at = 0;
+    }
+    let mut piece = [0u8; 65535];
+    let until = after(ms);
+    let n = os_recv(c.h, &mut piece, 0, 65535, until);
+    if n > 0 { append(&mut c.input, &piece[0..n as usize]); }
+    n
+}
+
+/// ECONNRESET on macOS or Linux.
+fn reset(status: i64) -> bool {
+    status == -54 || status == -104
+}
+
+/// The server closed the connection and nothing else arrived.
+pub fn ended(c: &mut Conn, ms: u64) -> bool uses alloc, net, time {
+    if c.input.len() > c.at { return false; }
+    let n = fill(&mut c, ms);
+    let gone = reset(n);
+    n == 0 || gone
+}
+
+/// Move the input through the next `mark` to the end of `out`.
+pub fn take_through(c: &mut Conn, mark: &[u8], out: &mut Vec<u8>) -> bool uses alloc, net, time {
+    let mut found = std::bytes::find(&c.input, &mark, c.at);
+    while found == c.input.len() {
+        let n = fill(&mut c, WAIT_MS);
+        if n <= 0 { return false; }
+        found = std::bytes::find(&c.input, &mark, c.at);
+    }
+    let end = found + mark.len();
+    append(&mut out, &c.input[c.at..end]);
+    c.at = end;
+    true
+}
+
+/// Move the next `n` bytes of the input to the end of `out`.
+pub fn take(c: &mut Conn, n: usize, out: &mut Vec<u8>) -> bool uses alloc, net, time {
+    while c.input.len() - c.at < n {
+        let got = fill(&mut c, WAIT_MS);
+        if got <= 0 { return false; }
+    }
+    let end = c.at + n;
+    append(&mut out, &c.input[c.at..end]);
+    c.at = end;
+    true
+}
+
+fn take_rest(c: &mut Conn, out: &mut Vec<u8>) -> bool uses alloc, net, time {
+    let mut n = 1i64;
+    while n > 0 { n = fill(&mut c, WAIT_MS); }
+    append(&mut out, &c.input[c.at..c.input.len()]);
+    c.at = c.input.len();
+    let gone = reset(n);
+    n == 0 || gone
+}
+
+/// The value of a chunk-size line without its extensions, or usize::MAX.
+fn chunk_size(line: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < line.len() && i < 8
+        decreases line.len() - i
+    {
+        let b = line[i];
+        let mut digit = 16usize;
+        if b >= 48 && b <= 57 { digit = (b - 48) as usize; }
+        if b >= 97 && b <= 102 { digit = (b - 87) as usize; }
+        if b >= 65 && b <= 70 { digit = (b - 55) as usize; }
+        if digit == 16 {
+            if i == 0 || (b != 13 && b != 59) { return usize::MAX; }
+            return n;
+        }
+        n = n * 16 + digit;
+        i += 1;
+    }
+    usize::MAX
+}
+
+fn take_chunks(c: &mut Conn, out: &mut Vec<u8>) -> bool uses alloc, net, time {
+    while true {
+        let mut line: Vec<u8> = vec_new();
+        let sized = take_through(&mut c, b"\r\n", &mut line);
+        if !sized { return false; }
+        let n = chunk_size(&line);
+        if n == usize::MAX { return false; }
+        if n > 0 {
+            let whole = take(&mut c, n, &mut out);
+            if !whole { return false; }
+        }
+        let mut end: Vec<u8> = vec_new();
+        let ended = take(&mut c, 2, &mut end);
+        if !ended || end[0] != 13 || end[1] != 10 { return false; }
+        if n == 0 { return true; }
+    }
+    false
+}
+
+/// Read one response. A response to HEAD has no body.
+pub fn response(c: &mut Conn, to_head: bool) -> Resp uses alloc, net, time {
+    let mut r = Resp { status: 0, data: vec_new(), head: 0 };
+    let headed = take_through(&mut c, b"\r\n\r\n", &mut r.data);
+    if !headed { return r; }
+    r.head = r.data.len();
+    let status = number(&r.data, 9, 12);
+    let chunked = field_is(&r, b"transfer-encoding", b"chunked");
+    let length = field(&r, b"content-length");
+    if (status >= 100 && status < 200) || to_head || status == 204 || status == 304 {
+        r.status = status;
+        return r;
+    }
+    let mut whole = false;
+    if chunked {
+        whole = take_chunks(&mut c, &mut r.data);
+    } else if length[1] > 0 {
+        let n = number(&r.data, length[0], length[1]);
+        whole = take(&mut c, n as usize, &mut r.data);
+    } else {
+        whole = take_rest(&mut c, &mut r.data);
+    }
+    if whole { r.status = status; }
+    return r;
+}
+
+/// The decimal number in data[from..to], or zero.
+pub fn number(data: &[u8], from: usize, to: usize) -> u64 {
+    if to > data.len() || from >= to { return 0; }
+    let value = std::decimal::parse_u64(&data[from..to]);
+    match value { Some(n) => n, None => 0 }
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// The bounds of field `skip` with this name, without spaces around the
+/// value. The name is in lower case. The second bound is zero without one.
+fn nth(r: &Resp, name: &[u8], skip: usize) -> [usize; 2] {
+    let mut left = skip;
+    let first = std::bytes::find(&r.data, b"\r\n", 0);
+    let mut at = first + 2;
+    while at + 2 < r.head
+        decreases r.head - at
+    {
+        let end = std::bytes::find(&r.data, b"\r\n", at);
+        let mut equal = end - at > name.len();
+        if equal { equal = r.data[at + name.len()] == 58; }
+        if equal {
+            for i in 0usize..name.len() {
+                let b = lower(r.data[at + i]);
+                if b != name[i] { equal = false; }
+            }
+        }
+        if equal && left == 0 {
+            let mut from = at + name.len() + 1;
+            let mut to = end;
+            while from < to && (r.data[from] == 32 || r.data[from] == 9) { from += 1; }
+            while to > from && (r.data[to - 1] == 32 || r.data[to - 1] == 9) { to -= 1; }
+            return [from, to];
+        }
+        if equal { left -= 1; }
+        at = end + 2;
+    }
+    [0usize; 2]
+}
+
+pub fn field(r: &Resp, name: &[u8]) -> [usize; 2] {
+    let at = nth(&r, &name, 0);
+    at
+}
+
+pub fn has(r: &Resp, name: &[u8]) -> bool {
+    let at = nth(&r, &name, 0);
+    at[1] > 0
+}
+
+/// The field occurs once with exactly this value.
+pub fn field_is(r: &Resp, name: &[u8], want: &[u8]) -> bool {
+    let at = nth(&r, &name, 0);
+    let again = nth(&r, &name, 1);
+    if at[1] == 0 || again[1] > 0 { return false; }
+    let equal = std::bytes::equal(&r.data[at[0]..at[1]], &want);
+    equal
+}
+
+pub fn body_is(r: &Resp, want: &[u8]) -> bool {
+    let equal = std::bytes::equal(&r.data[r.head..r.data.len()], &want);
+    equal
+}
+
+pub fn body_has(r: &Resp, text: &[u8]) -> bool {
+    let at = std::bytes::find(&r.data, &text, r.head);
+    at < r.data.len()
+}
+
+/// The first line starts with this text.
+pub fn starts(r: &Resp, text: &[u8]) -> bool {
+    let yes = std::bytes::starts_with(&r.data, &text);
+    yes
+}
+
+/// A request with the given version. `fields` holds whole field lines. A body
+/// gets its length unless the fields already say how it is framed.
+pub fn request_as(method: &[u8], path: &[u8], version: &[u8], host: bool, fields: &[u8], body: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &method);
+    append(&mut out, b" ");
+    append(&mut out, &path);
+    append(&mut out, b" ");
+    append(&mut out, &version);
+    append(&mut out, b"\r\n");
+    if host { append(&mut out, b"Host: 127.0.0.1\r\n"); }
+    append(&mut out, &fields);
+    let coded = std::bytes::find(&fields, b"Transfer-Encoding:", 0);
+    if body.len() > 0 && coded == fields.len() {
+        append(&mut out, b"Content-Length: ");
+        append_number(&mut out, body.len());
+        append(&mut out, b"\r\n");
+    }
+    append(&mut out, b"\r\n");
+    append(&mut out, &body);
+    return out;
+}
+
+pub fn request(method: &[u8], path: &[u8], fields: &[u8], body: &[u8]) -> Vec<u8> uses alloc {
+    let out = request_as(&method, &path, b"HTTP/1.1", true, &fields, &body);
+    return out;
+}
+
+/// Send bytes on a new connection and read one response.
+pub fn exchange(port: u16, raw: &[u8]) -> Resp uses alloc, net, time {
+    let mut c = open(port);
+    send(&mut c, &raw);
+    let r = response(&mut c, false);
+    close(&mut c);
+    return r;
+}
+
+/// Send one request on a new connection and read the response.
+pub fn ask(port: u16, method: &[u8], path: &[u8], fields: &[u8], body: &[u8]) -> Resp uses alloc, net, time {
+    let raw = request(&method, &path, &fields, &body);
+    let r = exchange(port, &raw);
+    return r;
+}
+
+pub fn chunk(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let digits = b"0123456789abcdef";
+    let mut started = false;
+    let mut shift = 32u32;
+    while shift > 0
+        decreases shift
+    {
+        shift -= 4;
+        let digit = (data.len() >> shift) % 16;
+        started = started || digit > 0;
+        if started { append(&mut out, &digits[digit..digit + 1]); }
+    }
+    append(&mut out, b"\r\n");
+    append(&mut out, &data);
+    append(&mut out, b"\r\n");
+}
+
+pub fn last_chunk(out: &mut Vec<u8>) uses alloc {
+    append(&mut out, b"0\r\n\r\n");
+}

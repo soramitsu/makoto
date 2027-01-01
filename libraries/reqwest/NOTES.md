@@ -290,8 +290,9 @@ Still here, and why:
 ### Comparison of `rq_names` with tokio's `tls_names` (2026-12-19)
 
 Before the switch, every name case was run through both implementations
-(the conformance driver had a mode for each) and through the Python
-transcription of webpki in `conformance/matrix.py`:
+(the conformance driver had a mode for each) and through a Python
+transcription of webpki (`conformance/matrix.py` at revision 924fb0a69, now
+`tokio/conformance/peer/src/names.mkt`):
 - `dns_id_matches`: 36 labelled pairs, 17,800 random pairs (seed 20261219)
   and 60,000 random pairs with labels up to 64 bytes, names near 253 bytes,
   trailing dots and mixed case (seed 4242): 0 disagreements between the two,
@@ -599,6 +600,95 @@ request.
 
 ## Checks
 
+### Conformance run
+
+```sh
+BIN=target/toolchain sh libraries/reqwest/conformance/run.sh [NAME_PART...]
+```
+
+The script builds its programs and runs 125 cases, one driver process for each
+request or sequence of requests. 123 of them come from the Python driver
+`matrix.py` of revision 924fb0a69. In the other two the server answers with 408
+before it reads the request.
+
+- `conformance/client`, the driver, prints the outcome of its requests and
+  the counters of the pool.
+- `conformance/peer`, the server, is written with the standard library alone.
+  The path of a request chooses the answer, valid or broken. A second port
+  tells the script what the server has seen.
+
+- `conformance/bounded` runs the case "callers bounded by tokio's semaphore". Its
+  tasks hold a `Slot` of a JoinSet and a `Permit`. The self-hosted compiler
+  refuses both outside the module that declares them, so the script does not
+  build it and says that 1 case did not run. `BOUNDED=PROGRAM` names a build by
+  the native `kamotsu` and runs all 125.
+
+`CHECKED=1` checks contracts while the driver runs. `SANITIZE=1` adds the
+address and undefined behavior sanitizers. `PROGRAMS` names a directory with
+earlier builds of `client`, `peer` and `names`. The script needs `openssl`,
+`node` and `python3`. It refuses to start without one of them.
+
+Three peers stay in their own language: `openssl s_server`, `node_server.js`
+(Node's `https`) and `python_server.py` (Python's `http.server` over `ssl`). They
+are HTTP and TLS implementations that share no code with Makoto, so they show
+that the client works with servers that nobody wrote for this test.
+
+The name cases come from `tokio/conformance/peer`, run as `reqwest
+DIRECTORY`. It has its own reading of webpki's rules and of DER, ported from
+the Python model `webpki_match` in the same `matrix.py`. The random pairs
+repeat Python's generator with the seeds 20261219 and 4242. The script checks
+the SHA-256 of the files that it writes:
+
+| File | SHA-256 |
+| --- | --- |
+| `pairs` (20,000) | `63e005066f740de3562c2de51fa6db2b3bc15b5c637d9bc79a6cf7daa525ecdc` |
+| `pairs.want` | `d284f34805411466a2effa22d0c3eae357b7b621e9985e75ca87cf2792a95b1b` |
+| `long` (60,000) | `0fb9f9786486e67eec54a4818b431c2cfd550817b30fff2391fb5b99561ed90f` |
+| `long.want` | `65d821412c99d522568d9748e4a7dbd4c982a8f6418ac00e68e06c6bf27010fb` |
+
+Three refusals have a status that depends on the client's build. `matrix.py` knew
+the first column. `run.sh` prints the statuses that it expects and accepts no
+other.
+
+| Refusal | Native `kamotsu` build | Self-hosted build |
+| --- | --- | --- |
+| certificate without a SAN, partial wildcard | -85, tokio's name check after the handshake | -100 (`EPROTO`, -71 on Linux), OpenSSL in the handshake |
+| the name `localhost.` in `tls_client_handle` | -100 with OpenSSL 3 | -100 with OpenSSL 3, -22 with OpenSSL 4 |
+
+`LINKED_OPENSSL` names the command of the OpenSSL that the client is linked with.
+The default is the one that `pkg-config` finds. `NATIVE=1` says that `PROGRAMS`
+holds a native build. It needs `LINKED_OPENSSL` too.
+
+#### Refused client certificates
+
+The two "mtls:" refusals can fail because of the library, more often on a busy
+machine. `run.sh` then prints a line that names this section and exits 1. In TLS
+1.3 the server judges the client certificate after the client has finished its
+handshake. If the server closes the connection before the client writes its
+request, the write fails with -32 (`EPIPE`) and the library reports `Io`. If the
+write comes first, the library reads the alert and reports `Tls`. `matrix.py`
+fails the same way with its Python server. The self-hosted runtime reads nothing
+more from a connection after a failed write, so the library would have to look
+for the alert before it writes.
+
+#### A server that answers and closes at once
+
+In the two cases with an early 408 the server keeps the connection open until the
+client closes it. A server that closes at once, without reading the request, is not a
+test, because the result differs from run to run. In 400 requests over TLS to such a
+server 47 ended with an error instead of the 408: `Io` with -54 (`ECONNRESET`) from the
+read of the response head, after the request had been written.
+
+The answer is lost on the server's side. It is a second small piece after the session
+tickets of TLS 1.3, so the server's system holds it back until the client acknowledges
+the first piece (Nagle's algorithm), and the reset drops it. With `TCP_NODELAY` on the
+server's socket no answer was lost in 400 requests. Without TLS no answer in one piece
+was lost in 2,100 connections, and 96 of 300 answers in two pieces were lost when the
+request was unread at the close. The packets were not captured.
+
+The "handles:" cases say 512, the limit in the driver's manifest. The
+self-hosted runtime has 127 handles, so a leak shows sooner there.
+
 ### Takeover 2026-12-19 (second agent on this lane)
 
 Brief: finish `send_with` (one deadline per exchange, body limit, no
@@ -707,7 +797,7 @@ obligations; native 465/465, 345 agree; matrix 109 of 109. It needs `/opt/homebr
   failed `openssl s_server -tls1_3` with `EADDRNOTAVAIL` (-49) that way
   before the handle cases were reduced from 4,200 to 1,500 connections.
 
-What the matrix covers (case names as printed by `matrix.py`):
+What the matrix covers (case names as printed by `run.sh`):
 - status, fields, bodies: "plain http GET", "request shape", "POST json
   body", "POST form body", "PUT 3 MiB", the "framing:" cases;
 - timeouts: "timeout:" (head, body, chunk, stalled upload, connect never

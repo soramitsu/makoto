@@ -87,6 +87,15 @@ MAKOTO_INVENTORY="$tmp/other" sh "$tmp/copy/toolchain/recipe/archive.sh" "$tmp/c
 { grep -vxFf "$tmp/list" "$tmp/other" || :; } | cmp - "$tmp/changed" || fail "a changed file is not noticed"
 { cut -c67- "$tmp/other"; echo std/path.mkt; echo formal/saniwa/Saniwa/Wire.lean; } | sort | cmp - "$tmp/paths" || fail "a missing file is not noticed"
 
+# A sparse checkout is not taken for one with fewer files.
+for folder in formal/lean/Makoto formal/saniwa crates/makoto-cgen/vendor/mimalloc; do
+    mv "$tmp/copy/$folder" "$tmp/away"
+    if sh "$tmp/copy/toolchain/recipe/archive.sh" "$tmp/bad" "$main" "$other" > "$tmp/out" 2>&1; then fail "accepted a checkout without $folder"; fi
+    grep -q 'no file to carry below' "$tmp/out" || { cat "$tmp/out" >&2; fail "another reason for a checkout without $folder"; }
+    [ ! -e "$tmp/bad" ] || fail "left a file for a checkout without $folder"
+    mv "$tmp/away" "$tmp/copy/$folder"
+done
+
 # The programs that this one starts are a member of their own.
 printf 'proof-stage %064d\n' 7 > "$tmp/stages"
 archive "$tmp/three" --stages "$tmp/stages" "$main" "$other"

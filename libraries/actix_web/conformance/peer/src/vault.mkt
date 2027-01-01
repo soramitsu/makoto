@@ -1,0 +1,184 @@
+// The routes of kyc-vault: resources, DefaultHeaders, streams and upgrades.
+use check::Tally;
+use check::answers;
+use check::carries;
+use check::check;
+use check::dated;
+use check::lacks;
+use check::plain;
+use check::report;
+use check::saw;
+use check::standard;
+use check::status;
+use check::vault_defaults;
+use check::varies;
+use wire::append;
+use wire::ask;
+use wire::body_has;
+use wire::close;
+use wire::ended;
+use wire::filled;
+use wire::half_close;
+use wire::open;
+use wire::request;
+use wire::request_as;
+use wire::response;
+use wire::send;
+use wire::starts;
+use wire::take;
+use wire::unpredictable;
+
+/// The checks of every answer of this service.
+fn usual(t: &mut Tally, r: &wire::Resp) uses alloc, time {
+    standard(&mut t, &r);
+    vault_defaults(&mut t, &r);
+}
+
+fn resources(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let put = ask(port, b"PUT", b"/v1/audit/events", b"", b"");
+    answers(&mut t, &put, 405, b"", b"answer");
+    carries(&mut t, &put, b"allow", b"POST, GET");
+    usual(&mut t, &put);
+    report(&mut t, b"v PUT on a two-method resource -> 405 Allow: POST, GET + DefaultHeaders");
+
+    let none = ask(port, b"GET", b"/nope", b"", b"");
+    status(&mut t, &none, 404, b"unknown path");
+    usual(&mut t, &none);
+    let health = ask(port, b"GET", b"/healthz", b"", b"");
+    status(&mut t, &health, 200, b"healthz");
+    usual(&mut t, &health);
+    report(&mut t, b"v DefaultHeaders on 404 and 200, never duplicated");
+
+    let asked = request(b"HEAD", b"/v1/capabilities", b"", b"");
+    let mut c = open(port);
+    send(&mut c, &asked);
+    let head = response(&mut c, true);
+    close(&mut c);
+    status(&mut t, &head, 405, b"HEAD");
+    carries(&mut t, &head, b"allow", b"GET");
+    let post = ask(port, b"POST", b"/v1/kyc/submissions/me", b"", b"");
+    status(&mut t, &post, 405, b"POST me");
+    carries(&mut t, &post, b"allow", b"GET");
+    let me = ask(port, b"GET", b"/v1/kyc/submissions/me", b"", b"");
+    let literal = body_has(&me, b"route=207\n");
+    saw(&mut t, me.status == 200 && literal, b"me", &me);
+    let one = ask(port, b"GET", b"/v1/kyc/submissions/sub-1", b"", b"");
+    let route = body_has(&one, b"route=210\n");
+    let capture = body_has(&one, b"cap0=sub-1\n");
+    saw(&mut t, one.status == 200 && route && capture, b"id", &one);
+    let decision = ask(port, b"GET", b"/v1/kyc/submissions/sub-1/decision", b"", b"");
+    status(&mut t, &decision, 405, b"decision GET");
+    carries(&mut t, &decision, b"allow", b"POST");
+    report(&mut t, b"v resource routing: literal before capture, 405 per resource");
+}
+
+fn streams(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let mut want: Vec<u8> = vec_new();
+    for i in 0u8..5 {
+        let part = filled(97 + i, 100);
+        append(&mut want, &part);
+    }
+    let get = request(b"GET", b"/v1/kyc/submissions/s/decrypt-stream?n=5&size=100", b"", b"");
+    let mut c = open(port);
+    send(&mut c, &get);
+    let r = response(&mut c, false);
+    answers(&mut t, &r, 200, &want, b"stream");
+    carries(&mut t, &r, b"transfer-encoding", b"chunked");
+    lacks(&mut t, &r, b"content-length");
+    usual(&mut t, &r);
+    let health = request(b"GET", b"/healthz", b"", b"");
+    send(&mut c, &health);
+    let next = response(&mut c, false);
+    status(&mut t, &next, 200, b"request after the stream");
+    close(&mut c);
+    report(&mut t, b"v streamed body, chunked, keep-alive after");
+
+    let older = request_as(b"GET", b"/v1/kyc/submissions/s/decrypt-stream?n=3&size=7", b"HTTP/1.0", true, b"", b"");
+    let mut d = open(port);
+    send(&mut d, &older);
+    let r2 = response(&mut d, false);
+    answers(&mut t, &r2, 200, b"aaaaaaabbbbbbbccccccc", b"stream on HTTP/1.0");
+    let version = starts(&r2, b"HTTP/1.0 ");
+    saw(&mut t, version, b"version", &r2);
+    lacks(&mut t, &r2, b"transfer-encoding");
+    close(&mut d);
+    report(&mut t, b"v streamed body on HTTP/1.0 is close-delimited");
+
+    let head = request(b"HEAD", b"/__demo/stream?n=4&size=10", b"", b"");
+    let mut h = open(port);
+    send(&mut h, &head);
+    let r3 = response(&mut h, true);
+    status(&mut t, &r3, 404, b"HEAD on a GET-only App route");
+    close(&mut h);
+    report(&mut t, b"v HEAD /__demo/stream -> 404 (App::route GET only)");
+}
+
+/// Ask for an upgrade with `early` in the same write, and expect those bytes
+/// back before anything sent later.
+fn upgrade(t: &mut Tally, port: u16, path: &[u8], early: &[u8], later: &[u8]) uses alloc, net, time {
+    let mut raw = request(b"GET", &path,
+        b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", b"");
+    append(&mut raw, &early);
+    let mut c = open(port);
+    send(&mut c, &raw);
+    let r = response(&mut c, false);
+    status(&mut t, &r, 101, b"status");
+    carries(&mut t, &r, b"connection", b"upgrade");
+    carries(&mut t, &r, b"upgrade", b"websocket");
+    lacks(&mut t, &r, b"content-length");
+    lacks(&mut t, &r, b"transfer-encoding");
+    dated(&mut t, &r);
+    varies(&mut t, &r);
+    vault_defaults(&mut t, &r);
+    let mut first: Vec<u8> = vec_new();
+    let came = take(&mut c, early.len(), &mut first);
+    let same = std::bytes::equal(&first, &early);
+    check(&mut t, came && same, b"bytes after the head");
+    send(&mut c, &later);
+    let mut second: Vec<u8> = vec_new();
+    let answered = take(&mut c, later.len(), &mut second);
+    let equal = std::bytes::equal(&second, &later);
+    check(&mut t, answered && equal, b"echo after the upgrade");
+    half_close(&mut c);
+    let gone = ended(&mut c, 3000);
+    check(&mut t, gone, b"not closed after the end of the client's stream");
+    close(&mut c);
+}
+
+fn upgrades(t: &mut Tally, port: u16) uses io, alloc, net, time, rand {
+    upgrade(&mut t, port, b"/v1/kyc/submissions/me/status/ws", b"early", b"\x81\x05hello");
+    report(&mut t, b"v 101 hand-off: head, buffered bytes, raw echo");
+
+    // The path of the websocket library: Upgraded::into_stream and
+    // State::take_buffered_into.
+    let mut early: Vec<u8> = vec_new();
+    append(&mut early, b"GET /healthz HTTP/1.1\r\nHost: t\r\n\r\n\x81\x02hi");
+    let noise = unpredictable(3000);
+    append(&mut early, &noise);
+    let big = unpredictable(100000);
+    upgrade(&mut t, port, b"/__demo/ws-stream", &early, &big);
+    report(&mut t, b"v 101 hand-off through into_stream: buffered bytes first, then the stream");
+}
+
+pub fn cases(t: &mut Tally, port: u16) uses io, alloc, net, time, rand {
+    resources(&mut t, port);
+    streams(&mut t, port);
+    upgrades(&mut t, port);
+
+    let good = ask(port, b"OPTIONS", b"/v1/audit/events",
+        b"Origin: https://niue-ndb.soramitsu.io\r\nAccess-Control-Request-Method: POST\r\n", b"");
+    status(&mut t, &good, 200, b"preflight");
+    carries(&mut t, &good, b"access-control-allow-origin", b"https://niue-ndb.soramitsu.io");
+    usual(&mut t, &good);
+    let bad = ask(port, b"OPTIONS", b"/v1/audit/events",
+        b"Origin: https://niue-ndb.soramitsu.io\r\nAccess-Control-Request-Method: PUT\r\n", b"");
+    answers(&mut t, &bad, 400, b"Requested method is not allowed", b"refused preflight");
+    plain(&mut t, &bad);
+    vault_defaults(&mut t, &bad);
+    report(&mut t, b"v preflight answers carry DefaultHeaders (DefaultHeaders wraps Cors)");
+
+    let blob = unpredictable(5242880);
+    let echo = ask(port, b"POST", b"/v1/kyc/submissions", b"", &blob);
+    answers(&mut t, &echo, 200, &blob, b"5 MiB echo");
+    report(&mut t, b"v 5 MiB body under MAX_BODY_BYTES");
+}
