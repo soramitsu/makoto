@@ -24724,6 +24724,42 @@ before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
 
+### Evidence audit tools on 2027-01-01
+
+On macOS ARM64 the self-hosted build initially left 41 of 5,578 schema
+obligations open. After checking the token ranges, declaration offsets,
+table layout and writer indices explicitly, `makoto-linear/4` replayed
+all 5,576 obligations of the revised schema tool and all 6,686 of the
+decoder. Their interpreter runs passed 1,225 and 1,436 tests and examples
+respectively. The source changes regenerated the obligations. The schema
+produced the same Lean declarations byte for byte.
+
+Start from a disposable checkout with the installed Makoto tools and the
+pinned Lean toolchain on the path. Set `MAKOTO_SEED` to the absolute path
+of the snapshot compiler. For the two independent Lean comparisons, build
+the audit modules first as in [the audit suite](../formal/lean/audit/NativeProof/check.sh).
+
+```sh
+audit=formal/lean/audit/NativeProof
+(cd formal/lean && lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word &&
+  lake env bash audit/NativeProof/check_modules.sh)
+for package in evidence_schema evidence_decoder; do
+  kamotsu --package "$audit/$package" build
+  kamotsu --package "$audit/$package" test
+done
+bash "$audit/evidence_decoder.sh" --schema-only
+bash "$audit/evidence_decoder.sh"
+bash "$audit/evidence_decoder.sh" --wire
+bash "$audit/evidence_wire.sh" --controls
+bash "$audit/evidence_read.sh"
+```
+
+The decoder audit exercised 1,393 inputs and 25 changed checkers. The
+changed checkers alone accepted 123 inputs. The independent Lean encoder
+matched 198 encodings, the wire tests checked 635 controls and both
+typed readers agreed on 1,405 controls. No archived releases were supplied
+to this run. Rechecking a particular release still requires its Ofuda.
+
 ### Pinned library survey on 2026-12-27
 
 The [167-package survey](../libraries/conformance/driver-proofs/survey.csv)
