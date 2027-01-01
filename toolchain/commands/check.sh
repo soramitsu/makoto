@@ -20,8 +20,8 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)
 fail() { echo "check.sh: $*" >&2; exit 1; }
 
-# The reference host had at least four online processors. Test the fallback
-# for an invalid KAMOTSU_JOBS against the host count in both output formats.
+# The reference host had at least four online processors. Test the default
+# and the fallback for an invalid KAMOTSU_JOBS against the host count.
 plan_transcript() {
     case $(uname -s) in
         MINGW*|MSYS*|CYGWIN*) online=$NUMBER_OF_PROCESSORS ;;
@@ -32,10 +32,40 @@ plan_transcript() {
         ''|*[!0-9]*) fail "unknown processor count: $online" ;;
     esac
     if [ "$online" -gt 4 ]; then online=4; fi
-    origin='default: available parallelism, at most 4 (KAMOTSU_JOBS is not a positive integer)'
-    sed -e "s/^    producer jobs  4  ($origin)$/    producer jobs  $online  ($origin)/" \
+    default='default: available parallelism, at most 4'
+    origin="$default (KAMOTSU_JOBS is not a positive integer)"
+    sed -e "s/\"jobs\":{\"origin\":\"$default\",\"value\":4}/\"jobs\":{\"origin\":\"$default\",\"value\":$online}/g" \
+        -e "s/^    producer jobs  4  ($origin)$/    producer jobs  $online  ($origin)/" \
         -e "s/\"jobs\":{\"origin\":\"$origin\",\"value\":4}/\"jobs\":{\"origin\":\"$origin\",\"value\":$online}/g" "$1"
 }
+
+# The reference machine's five native digests occur in the change notes
+# and in a resolved plan. Measure them in a separate release record here.
+# Keep the old values supplied by the tests and compare every new value.
+native_transcript() ( # PROGRAM TRANSCRIPT
+    work=$tmp log=$tmp
+    . "$here/tests/lib.sh"
+    profile=makoto-linear/3
+    package "$tmp/probe" probe -
+    "$1" --package "$tmp/probe" plan --release --resolve-tools --emit "$tmp/record.json" \
+        > "$tmp/plan" 2> "$tmp/plan.err" || { cat "$tmp/plan.err" >&2; fail 'cannot measure native tools'; }
+    hash='sha256:[0-9a-f]\{64\}'
+    for key in compiler inspector linker recipe sdk; do
+        digest=$(sed -n "s/.*\"$key\":\"\($hash\)\".*/\1/p" "$tmp/record.json")
+        [ "${#digest}" -eq 71 ] || fail "missing $key identity in the native record"
+        case $key in
+            inspector) label='native import inspector' ;;
+            recipe) label='native recipe' ;;
+            sdk) label=SDK ;;
+            *) label=$key ;;
+        esac
+        printf '%s\n' "s/^\(!    = note: $label: $hash → \)$hash /\1$digest /" >> "$tmp/tools.sed"
+        if [ "$key" = recipe ]; then
+            printf '%s\n' "s/\"recipe\":{\"digest\":\"$hash\"/\"recipe\":{\"digest\":\"$digest\"/" >> "$tmp/tools.sed"
+        fi
+    done
+    sed -f "$tmp/tools.sed" "$2"
+)
 absolute() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
 
 # One part. `tool`, `work` and `log` are for tests/lib.sh.
@@ -68,10 +98,10 @@ part() { # MODE PROGRAM NAME
         -f "$here/tests/transcript.awk" "$tmp/log/index" > "$tmp/got"
     if [ "$1" = record ]; then cat "$tmp/got"; return; fi
     expected=$here/tests/$3.txt
-    if [ "$3" = plan ]; then
-        plan_transcript "$expected" > "$tmp/expected"
-        expected=$tmp/expected
-    fi
+    case $3 in
+        plan|hostile) plan_transcript "$expected" > "$tmp/expected"; expected=$tmp/expected ;;
+        approval|strict) native_transcript "$2" "$expected" > "$tmp/expected"; expected=$tmp/expected ;;
+    esac
     diff "$expected" "$tmp/got" >&2 || fail "$3 differs"
     echo "commands $3: $(grep -c '^\$ ' "$tmp/got") commands"
 }
