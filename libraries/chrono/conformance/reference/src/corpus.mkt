@@ -1,0 +1,587 @@
+// The cases of CPython's generator with one seed. Its order of draws counts,
+// so every draw has a line of its own.
+use std::bytes::equal;
+use std::hex::decode;
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::below64;
+use std::mt19937::fraction53;
+use std::utf8::valid;
+use calendar::NS;
+use calendar::SECS_MIN;
+use calendar::SECS_MAX;
+use calendar::DATE_DAY_MIN;
+use calendar::DATE_DAY_MAX;
+use calendar::YEAR_MIN;
+use calendar::YEAR_MAX;
+use calendar::days_from_civil;
+use calendar::floor_mod;
+use calendar::valid_instant;
+use model::add_rfc3339;
+use output::add;
+use output::add_byte;
+use output::add_int;
+use output::add_padded;
+use output::add_entry;
+
+const SEED: u32 = 20261218;
+// The first fraction53 values that are not below a probability.
+const P10: u64 = 900719925474100;
+const P15: u64 = 1351079888211149;
+const P30: u64 = 2702159776422298;
+const P60: u64 = 5404319552844595;
+const P80: u64 = 7205759403792794;
+
+const EPOCH_ORDINAL: i64 = 719163;
+const CIVIL_DAY_MIN: i64 = -365243219528;
+const CIVIL_DAY_MAX: i64 = 365241780837;
+const DELTA_SECS: i64 = 9223372036854775;
+// Years 1 to 9999, in seconds.
+const YEAR_1: i64 = -62135596800;
+const YEAR_9999: i64 = 253402300799;
+const DAY_RECORD: usize = 11;
+const INSTANT_RECORD: usize = 24;
+
+struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+// randrange(upper) and the index of choice.
+fn draw(r: &mut Random, upper: usize) -> usize {
+    below(&mut r.state, &mut r.cursor, upper)
+}
+
+// randrange(low, high).
+fn range(r: &mut Random, low: i64, high: i64) -> i64 {
+    let width = (high as i128 - low as i128) as u64;
+    match below64(&mut r.state, &mut r.cursor, width) {
+        Some(n) => (low as i128 + n as i128) as i64,
+        None => {
+            assert false;
+            0
+        },
+    }
+}
+
+// random() < p.
+fn chance(r: &mut Random, limit: u64) -> bool {
+    let value = fraction53(&mut r.state, &mut r.cursor);
+    value < limit
+}
+
+// ---- Records ----
+
+fn put(out: &mut Vec<u8>, value: u64, size: usize) uses alloc {
+    let mut left = value;
+    for i in 0usize..size {
+        add_byte(&mut out, (left % 256) as u8);
+        left = left / 256;
+    }
+}
+
+fn put_signed(out: &mut Vec<u8>, value: i64) uses alloc {
+    if value < 0 {
+        add_byte(&mut out, 1);
+        put(&mut out, (0 - value as i128) as u64, 8);
+    } else {
+        add_byte(&mut out, 0);
+        put(&mut out, value as u64, 8);
+    }
+}
+
+fn day(z: &mut Records, value: i64) uses alloc {
+    add(&mut z.bytes, b"\x00\x09");
+    put_signed(&mut z.bytes, value);
+    z.counts[0] += 1;
+}
+
+fn instant(z: &mut Records, secs: i64, nanos: i64, offset: i64) uses alloc {
+    add(&mut z.bytes, b"\x01\x16");
+    put_signed(&mut z.bytes, secs);
+    put(&mut z.bytes, nanos as u64, 4);
+    put_signed(&mut z.bytes, offset);
+    z.counts[1] += 1;
+}
+
+// The texts, and where the records of the first ones start.
+fn text(z: &mut Records, starts: &mut Vec<usize>, data: &[u8]) uses alloc {
+    let from = z.bytes.len();
+    let ready = vec_try_reserve(&mut starts, 1);
+    assert ready && data.len() < 256;
+    vec_push(&mut starts, from);
+    add_byte(&mut z.bytes, 2);
+    add_byte(&mut z.bytes, data.len() as u8);
+    add(&mut z.bytes, &data);
+    z.counts[2] += 1;
+}
+
+// An instant or a duration.
+#[derive(Copy)]
+struct Moment {
+    secs: i64,
+    nanos: i64,
+}
+
+fn duration(z: &mut Records, n: i64, a: Moment, b: Moment) uses alloc {
+    add(&mut z.bytes, b"\x03\x23");
+    put_signed(&mut z.bytes, n);
+    put_signed(&mut z.bytes, a.secs);
+    put(&mut z.bytes, a.nanos as u64, 4);
+    put_signed(&mut z.bytes, b.secs);
+    put(&mut z.bytes, b.nanos as u64, 4);
+    z.counts[3] += 1;
+}
+
+// ---- Days and instants ----
+
+fn add_days(z: &mut Records, r: &mut Random) uses alloc {
+    // Every day from 1970 to 2200.
+    let end = days_from_civil(2201, 1, 1) as usize;
+    for i in 0usize..end { day(&mut z, i as i64); }
+    let mut edges = [0i64, 0, 0, 0, -719163, -719162, 0, 0, 0, 0, 0, 0];
+    edges[0] = DATE_DAY_MIN;
+    edges[1] = DATE_DAY_MAX;
+    edges[2] = CIVIL_DAY_MIN;
+    edges[3] = CIVIL_DAY_MAX;
+    edges[6] = days_from_civil(0, 1, 1);
+    edges[7] = days_from_civil(10000, 1, 1);
+    edges[8] = days_from_civil(-1, 12, 31);
+    edges[9] = days_from_civil(1000000, 1, 1);
+    edges[10] = days_from_civil(-1000000, 1, 1);
+    edges[11] = days_from_civil(-999999, 1, 1);
+    for i in 0usize..12 {
+        for k in 0usize..3 { day(&mut z, edges[i] + k as i64 - 1); }
+    }
+    for i in 0usize..5000 {
+        let near = range(&mut r, 1 - EPOCH_ORDINAL, 2932897 - EPOCH_ORDINAL);
+        day(&mut z, near);
+        let civil = range(&mut r, CIVIL_DAY_MIN - 10, CIVIL_DAY_MAX + 10);
+        day(&mut z, civil);
+        let chrono = range(&mut r, DATE_DAY_MIN - 10, DATE_DAY_MAX + 10);
+        day(&mut z, chrono);
+    }
+}
+
+fn some_nanos(r: &mut Random) -> i64 {
+    let pool = [
+        0i64, 1, 999, 1000, 999999, 1000000, 123000000, 123456000, 123456789, 999999999,
+        1000000000, 1000000001, 1500000000, 1999999999, 2000000000, 4294967295,
+    ];
+    let k = draw(&mut r, 16);
+    pool[k]
+}
+
+fn some_offset(r: &mut Random) -> i64 {
+    let pool = [0i64, -660, 660, 330, -1439, 1439, -1440, 1440, 1, -1, 100001, -100001, 525, -345];
+    let k = draw(&mut r, 14);
+    pool[k]
+}
+
+fn end_of_minute(secs: i64) -> i64 { secs - floor_mod(secs, 60) + 59 }
+
+fn add_instants(z: &mut Records, r: &mut Random) uses alloc {
+    let mut edges = [0i64, 0, 0, -1, 59, -1, 86399, -86401, 1709190309, 4102444799];
+    edges[0] = SECS_MIN;
+    edges[1] = SECS_MAX;
+    let nanos = [
+        0i64, 1, 999, 1000, 999999, 1000000, 123000000, 123456000, 123456789, 999999999,
+        1000000000, 1000000001, 1500000000, 1999999999, 2000000000, 4294967295,
+    ];
+    let offsets = [0i64, -660, 1439, -1439, 1440];
+    for i in 0usize..10 {
+        for shift in 0usize..3 {
+            for k in 0usize..16 {
+                for o in 0usize..5 { instant(&mut z, edges[i] + shift as i64 - 1, nanos[k], offsets[o]); }
+            }
+        }
+    }
+    let end = days_from_civil(2201, 1, 1) * 86400;
+    for i in 0usize..30000 {
+        let mut s = range(&mut r, 0, end);
+        let last = chance(&mut r, P10);
+        if last { s = end_of_minute(s); }
+        let mut n = [0i64; 5];
+        n[0] = range(&mut r, 0, NS);
+        n[1] = range(&mut r, 0, 1000) * 1000000;
+        n[2] = range(&mut r, 0, 1000000) * 1000;
+        n[3] = some_nanos(&mut r);
+        let which = draw(&mut r, 5);
+        let first = some_offset(&mut r);
+        instant(&mut z, s, n[which], first);
+        let wide = range(&mut r, SECS_MIN - 100, SECS_MAX + 100);
+        let edge = some_nanos(&mut r);
+        let second = some_offset(&mut r);
+        instant(&mut z, wide, edge, second);
+        let plain = range(&mut r, YEAR_1, YEAR_9999);
+        let micros = range(&mut r, 0, 1000000) * 1000;
+        let third = some_offset(&mut r);
+        instant(&mut z, plain, micros, third);
+    }
+}
+
+// ---- Texts ----
+
+// The number of malformed texts.
+const MALFORMED: usize = 160;
+
+fn malformed() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b"~2024~2024-02-29~2024-02-29T07:05:09~2024-02-29T07:05:09Z ~ 2024-02-29T07:05:09Z~");
+    add(&mut out, b"2024-02-29T07:05:09+05~2024-02-29T07:05:09+0530~2024-02-29T07:05:09+05:3~2024-02-29T07:05:09+05:60~");
+    add(&mut out, b"2024-02-29T07:05:09+05:59~2024-02-29T07:05:09+23:59~2024-02-29T07:05:09+24:00~");
+    add(&mut out, b"2024-02-29T07:05:09-24:00~2024-02-29T07:05:09\xe2\x88\x9211:00~2024-02-29T07:05:09.Z~");
+    add(&mut out, b"2024-02-29T07:05:09.1234567891234Z~2024-02-29T07:05:60Z~2016-12-31T23:59:60Z~2016-12-31T23:59:60.5Z~");
+    add(&mut out, b"2024-02-29T07:05:61Z~2023-02-29T07:05:09Z~2024-13-01T00:00:00Z~2024-00-10T00:00:00Z~");
+    add(&mut out, b"2024-01-00T00:00:00Z~2024-02-29T24:00:00Z~2024-02-29T23:60:00Z~2024-02-29X07:05:09Z~");
+    add(&mut out, b"2024-02-29_07:05:09Z~0000-01-01T00:00:00Z~9999-12-31T23:59:59.999999999-23:59~2024-2-29T7:5:9Z~");
+    add(&mut out, b"2024-02-29 07:05:09 UTC~2024-02-29 07:05:09utc~2024-02-29 07:05:09 +05 30~2024-02-29T07:05:09 Z~");
+    add(&mut out, b"+2024-02-29T07:05:09Z~-0001-12-31T23:59:59Z~+262142-12-31T23:59:59Z~+262143-01-01T00:00:00Z~");
+    add(&mut out, b"-262143-01-01T00:00:00Z~-262144-12-31T23:59:59Z~-262143-01-01T00:00:00+00:01~");
+    add(&mut out, b"262142-12-31T23:59:59-00:01~2024 - 02 - 29T 07 : 05 : 09Z~2024-02-29T07:05:09\xe3\x80\x80Z~");
+    add(&mut out, b"2024-02-29T07:05:09\xc2\xa0+05:30~2024-02-29T07:05:09+05\xe2\x80\x83:\xe2\x80\x8330~");
+    add(&mut out, b"2024-02-29T07:05:09.+05:30~2024-02-29t07:05:09z~2024-02-29T07:05:09.000000000000000000001Z~");
+    add(&mut out, b"99999999999999999999-01-01T00:00:00Z~+99999999999999999999-01-01T00:00:00Z~");
+    add(&mut out, b"2024-02-29T07:05:09-00:00~2024-02-29T07:05:09+00:00junk~2024-02-29T07:05:09+5:30~");
+    add(&mut out, b"2024-02-29T07:05:09+055:30~2024-02-29\xc2\x85T07:05:09Z~2024-02-29  07:05:09Z~1970-01-01T00:00:00Z~");
+    add(&mut out, b"1969-12-31T23:59:59.999999999Z~2024-02-29T07:05:09.5\xe2\x88\x92\xe2\x88\x92~2024-02-29~ 2024-2-9~");
+    add(&mut out, b"2024-02-09 ~+2024-02-09~-0001-01-01~2024-2-9~2024-002-09~02024-02-09~2024--02-09~2024-02-30~");
+    add(&mut out, b"1900-02-29~2000-02-29~+0002000-02-29~-262143-01-01~-262144-12-31~262142-12-31~262143-01-01~");
+    add(&mut out, b"\xe2\x80\xa82024-\xe2\x80\xa82-\xe2\x80\xa89~2024-02-9\x09~2024/02/09~20240209~2024-02~-~+~+-1-1-1~");
+    add(&mut out, b"2147483647-1-1~+2147483647-01-01~+2147483648-01-01~-2147483648-01-01~-2147483649-01-01~");
+    add(&mut out, b"+2147483648-01-01T00:00:00Z~-9223372036854775808-1-1~+9223372036854775807-1-1~");
+    add(&mut out, b"+9223372036854775808-1-1~2024-02-09\xe2\x80\xa8~ 2024 - 2 - 9 ~2024-2-9 x~9999999-9-9~");
+    add(&mut out, b"-0000000123456-1-2~2015-2 -18~2024-02-29T07:05:09 utc  ~2024-02-29T07:05:09+05:3x~");
+    add(&mut out, b"2024-02-29T07:05:09+05:~2024-02-29T07:05:09+99:59~2024-02-29T07:05:09+5~2024-02-29T07:05:09.~.~");
+    add(&mut out, b"2024-02-29T07:05:09\xe2\x88\x9205:30~2024-02-29T07:05:09\xe2\x88\x92~2024-02-29T07:05:09+\xc3\xa9~");
+    add(&mut out, b"2024-02-29T07:05:09+0\xc3\xa9~2024-02-29T07:05:09+05\xc3\xa9~2024-02-29T07:05:09+05:\xc3\xa9~");
+    add(&mut out, b"2024-02-29T07:05:09+05::::30~2024-02-29T07:05:09+05 : 30~2024-02-29T07:05:09+05:70~");
+    add(&mut out, b"2024-02-29T07:05:09+05:7~2024-02-29T07:05:09Zz~2024-02-29T07:05:09\x1cZ~");
+    add(&mut out, b"2024-02-29T07:05:09\xe2\x80\x8bZ~2024-02-29T07:05:09\xe1\xa0\x8eZ~2024-02-29T07:05:09\xc2\x85Z~");
+    add(&mut out, b"2024-02-29T07:05:09\xe1\x9a\x80Z~2024-02-29T07:05:09\xe2\x81\x9fZ~2024-02-29T07:05:09\xe2\x80\xafZ~");
+    add(&mut out, b"2024-02-29T07:05:09\xe2\x80\xa9Z~2024-02-29T07:05:09.5UTC~2024-02-29T07:05:09.5UT~");
+    add(&mut out, b"2024-02-29T07:05:09.5U~2024-02-29T07:05:09.5utcx~+262142-12-31T23:59:59+00:00~");
+    add(&mut out, b"+262142-12-31T23:59:59-00:00~-262143-01-01T00:00:00+00:00~-262143-01-01T00:00:00+23:59~");
+    add(&mut out, b"-262143-01-01T23:59:59+23:59~+262142-12-31T00:00:00-23:59~+262142-12-31T00:00:00-24:00~");
+    add(&mut out, b"+262142-12-31T23:59:60.5-00:01~2024-02-29T07:05:09+24~2024-02-29T7:5:9.123456789123+1:2~");
+    add(&mut out, b"2024-02-29T07:05:09.0000000000~2024-02-29T07:05:09.0000000001Z~12345-01-01T00:00:00Z~");
+    add(&mut out, b"2024-02-29T07:05:009Z~2024-02-29T007:05:09Z~2024-02-029T07:05:09Z~2024-002-29~2024-02-29\xc2\xa0~");
+    add(&mut out, b"2024\xe3\x80\x80-02-29~2024-\xe3\x80\x8002-29~-0-1-1~+0-1-1~0-1-1~2024-02-29T07:05:09-\xe2\x88\x92~");
+    add(&mut out, b"\xe2\x88\x92~2024-1-1T1:1:1Z~2024-1-1T1:1:1 Z~2024-1-1T1:1:1  +0100~");
+    return out;
+}
+
+fn signed_at(b: &[u8], from: usize) -> i64 {
+    let mut value: i64 = 0;
+    for i in 0usize..8 { value = value * 256 + b[from + 8 - i] as i64; }
+    if b[from] == 0 { value } else { 0 - value }
+}
+
+fn nanos_at(b: &[u8], from: usize) -> i64 {
+    b[from] as i64 + b[from + 1] as i64 * 256 + b[from + 2] as i64 * 65536 + b[from + 3] as i64 * 16777216
+}
+
+// Some of the ten RFC 3339 forms of the first 20,000 instants, and always
+// the form AutoSi.
+fn add_written(z: &mut Records, r: &mut Random, starts: &mut Vec<usize>) uses alloc {
+    let first = z.counts[0] * DAY_RECORD + 2;
+    for i in 0usize..20000 {
+        let from = first + i * INSTANT_RECORD;
+        let secs = signed_at(&z.bytes, from);
+        let nanos = nanos_at(&z.bytes, from + 9);
+        let wide = signed_at(&z.bytes, from + 13);
+        let offset = if wide < -1439 || wide > 1439 { 0 } else { wide };
+        if valid_instant(secs, nanos) {
+            for form in 0usize..11 {
+                let mut wanted = form == 10;
+                if form < 10 { wanted = chance(&mut r, P15); }
+                if wanted {
+                    let mut t: Vec<u8> = vec_new();
+                    if form == 10 { add_rfc3339(&mut t, secs, nanos, offset, 4, false); }
+                    else { add_rfc3339(&mut t, secs, nanos, offset, form % 5, form >= 5); }
+                    text(&mut z, &mut starts, &t);
+                }
+            }
+        }
+    }
+}
+
+fn add_malformed(z: &mut Records, starts: &mut Vec<usize>) uses alloc {
+    let list = malformed();
+    let mut from: usize = 0;
+    for i in 0usize..list.len() {
+        if list[i] == 126 {
+            text(&mut z, &mut starts, &list[from..i]);
+            from = i + 1;
+        }
+    }
+}
+
+// The number of a month or a day, without zeros or with two or three digits.
+fn add_part(t: &mut Vec<u8>, r: &mut Random, value: i64) uses alloc {
+    let width = draw(&mut r, 3) + 1;
+    add_padded(&mut t, value, width);
+}
+
+fn add_dates(z: &mut Records, r: &mut Random, starts: &mut Vec<usize>) uses alloc {
+    let spaces = b"~ ~  ~\t~\xe3\x80\x80~\xc2\xa0~\xe2\x80\xa8~\xe2\x80\x8b~x~";
+    let simple = [0i64, 1, 9999, 10000];
+    let lasts = [0i64, 28, 29, 30, 31];
+    for i in 0usize..15000 {
+        let mut years = [0i64; 4];
+        years[0] = range(&mut r, 0, 10000);
+        years[1] = range(&mut r, YEAR_MIN - 3, YEAR_MAX + 4);
+        years[2] = range(&mut r, -2147483651, 2147483651);
+        let k = draw(&mut r, 4);
+        years[3] = simple[k];
+        let which = draw(&mut r, 4);
+        let y = years[which];
+        let mut month = range(&mut r, 0, 14);
+        let any = range(&mut r, 0, 33);
+        let last = draw(&mut r, 5);
+        let mut date = if last == 0 { any } else { lasts[last] };
+        let sound = chance(&mut r, P60);
+        if sound {
+            month = range(&mut r, 1, 13);
+            date = range(&mut r, 1, 29);
+        }
+        // The parts are written first, because the spaces are drawn last.
+        let mut year: Vec<u8> = vec_new();
+        if y < 0 {
+            let form = draw(&mut r, 3);
+            let width: usize = if form == 0 { 1 } else if form == 1 { 4 } else { 7 };
+            add_byte(&mut year, 45);
+            add_padded(&mut year, 0 - y, width);
+        } else {
+            let form = draw(&mut r, 5);
+            let width: usize = if form == 0 || form == 2 { 1 } else if form == 4 { 5 } else { 4 };
+            if form == 2 || form == 3 { add_byte(&mut year, 43); }
+            add_padded(&mut year, y, width);
+        }
+        let mut months: Vec<u8> = vec_new();
+        add_part(&mut months, &mut r, month);
+        let mut days: Vec<u8> = vec_new();
+        add_part(&mut days, &mut r, date);
+        let mut t: Vec<u8> = vec_new();
+        for part in 0usize..6 {
+            if part == 2 || part == 4 { add_byte(&mut t, 45); }
+            let spaced = chance(&mut r, P30);
+            if spaced {
+                let space = draw(&mut r, 9);
+                add_entry(&mut t, &spaces, space);
+            }
+            if part == 0 { add(&mut t, &year); }
+            if part == 2 { add(&mut t, &months); }
+            if part == 4 { add(&mut t, &days); }
+        }
+        text(&mut z, &mut starts, &t);
+    }
+}
+
+// Change a text in one of eight ways. An empty text can only grow or be
+// replaced.
+fn mutated(r: &mut Random, t: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut new: Vec<u8> = vec_new();
+    let kind = draw(&mut r, 8);
+    let size = t.len();
+    let mut at = size;
+    let mut dropped: usize = 0;
+    if kind == 0 && size > 0 {
+        at = draw(&mut r, size);
+        dropped = size - at;
+    } else if kind == 1 && size > 0 {
+        let some = b"0123456789-:T tzZ+.";
+        let c = draw(&mut r, 19);
+        add_byte(&mut new, some[c]);
+        at = draw(&mut r, size);
+        dropped = 1;
+    } else if kind == 2 {
+        let few = b" 0:-.+Z";
+        at = draw(&mut r, size + 1);
+        let c = draw(&mut r, 7);
+        add_byte(&mut new, few[c]);
+    } else if kind == 3 && size > 0 {
+        at = draw(&mut r, size);
+        dropped = 1;
+    } else if kind == 4 {
+        let strings = b"\xe2\x88\x92~\xe3\x80\x80~\xc2\xa0~\xe2\x80\x89~UTC~utc~\xc3\xa9~\xc2\x85~\xe1\x9a\x80~\xe2\x80\xa8~\xe2\x80\xa9~\xe2\x80\xaf~\xe2\x81\x9f~\xe1\xa0\x8e~\xe2\x80\x8b~\x1c~\x0b~\xe2\x80\x83~";
+        at = draw(&mut r, size + 1);
+        let which = draw(&mut r, 18);
+        add_entry(&mut new, &strings, which);
+    } else if kind == 5 && size > 0 {
+        let c = draw(&mut r, 95) + 32;
+        add_byte(&mut new, c as u8);
+        at = draw(&mut r, size);
+        dropped = 1;
+    } else if kind == 6 {
+        let which = draw(&mut r, 5);
+        add_entry(&mut new, b"0~00~000000000000~ ~Z~", which);
+    } else {
+        let all = b"0123456789-:T .Z+";
+        let count = draw(&mut r, 40);
+        for i in 0usize..count {
+            let c = draw(&mut r, 17);
+            add_byte(&mut new, all[c]);
+        }
+        at = 0;
+        dropped = size;
+    }
+    add(&mut out, &t[0..at]);
+    add(&mut out, &new);
+    add(&mut out, &t[at + dropped..size]);
+    return out;
+}
+
+// Changes of the malformed texts and of the first 2,000 texts.
+fn add_mutated(z: &mut Records, r: &mut Random, starts: &mut Vec<usize>, first_malformed: usize) uses alloc {
+    for i in 0usize..40000 {
+        let k = draw(&mut r, MALFORMED + 2000);
+        let which = if k < MALFORMED { first_malformed + k } else { k - MALFORMED };
+        let from = starts[which] + 2;
+        let size = z.bytes[from - 1] as usize;
+        let mut source: Vec<u8> = vec_new();
+        add(&mut source, &z.bytes[from..from + size]);
+        let t = mutated(&mut r, &source);
+        if t.len() < 256 && valid(&t) { text(&mut z, &mut starts, &t); }
+    }
+}
+
+pub fn text_of(word: &[u8]) -> Vec<u8> uses alloc {
+    if equal(&word, b"-") { return vec_new(); }
+    let bytes = match decode(&word) {
+        Some(data) => data,
+        None => {
+            assert false;
+            return vec_new();
+        },
+    };
+    return bytes;
+}
+
+// The last column of each line, or - for the empty text.
+fn add_known(z: &mut Records, starts: &mut Vec<usize>, known: &[u8]) uses alloc {
+    let mut from: usize = 0;
+    for i in 0usize..known.len() {
+        if known[i] == 9 { from = i + 1; }
+        if known[i] == 10 {
+            let t = text_of(&known[from..i]);
+            text(&mut z, &mut starts, &t);
+        }
+    }
+}
+
+// ---- Durations ----
+
+const EDGES: usize = 26;
+
+fn number_edge(k: usize) -> i64 {
+    let edges = [
+        0i64, 1, -1, DELTA_SECS, DELTA_SECS + 1, -DELTA_SECS, -DELTA_SECS - 1,
+        153722867280912, 153722867280913, -153722867280912, -153722867280913,
+        2562047788015, 2562047788016, -2562047788015, -2562047788016,
+        106751991167, 106751991168, -106751991167, -106751991168,
+        i64::MAX, i64::MIN, i64::MIN + 1, SECS_MAX * 1000 + 999, SECS_MAX * 1000 + 1000,
+        SECS_MIN * 1000, SECS_MIN * 1000 - 1,
+    ];
+    edges[k]
+}
+
+fn first_edge(k: usize) -> Moment {
+    let mut secs = [0i64, 0, 0, 0, 59, 59, 86399, 86399, -1, 0, 58];
+    secs[0] = SECS_MIN;
+    secs[1] = SECS_MAX;
+    secs[2] = SECS_MAX;
+    secs[3] = SECS_MIN;
+    let nanos = [0i64, 0, 999999999, 1, 1000000000, 1000000001, 1000000000, 1999999999, 1000000000, 0, 1000000000];
+    Moment { secs: secs[k], nanos: nanos[k] }
+}
+
+fn second_edge(k: usize) -> Moment {
+    let secs = [
+        0i64, 0, -1, 1, -1, 0, -1, DELTA_SECS, DELTA_SECS, -DELTA_SECS - 1, -DELTA_SECS - 1,
+        86400, -86400, SECS_MAX - SECS_MIN, SECS_MIN - SECS_MAX, 0, 59, 60,
+    ];
+    let nanos = [
+        0i64, 1, 999999999, 0, 0, 500000000, 500000000, 807000000, 807000001, 193000000, 192999999,
+        0, 0, 0, 0, 1000000000, 1000000000, 0,
+    ];
+    Moment { secs: secs[k], nanos: nanos[k] }
+}
+
+// Whole microseconds, any nanoseconds, or a leap second.
+fn duration_nanos(r: &mut Random) -> i64 {
+    let mut n = [0i64; 3];
+    n[0] = range(&mut r, 0, 1000000) * 1000;
+    n[1] = range(&mut r, 0, NS);
+    n[2] = NS + range(&mut r, 0, NS);
+    let which = draw(&mut r, 3);
+    n[which]
+}
+
+fn some_number(r: &mut Random) -> i64 {
+    let mut n = [0i64; 3];
+    n[0] = range(&mut r, -1000000, 1000000);
+    n[1] = range(&mut r, i64::MIN, i64::MAX);
+    let which_edge = draw(&mut r, EDGES);
+    let edge = number_edge(which_edge);
+    let near = edge as i128 + range(&mut r, -2, 3) as i128;
+    n[2] = if near < i64::MIN as i128 { i64::MIN } else if near > i64::MAX as i128 { i64::MAX } else { near as i64 };
+    let which = draw(&mut r, 3);
+    n[which]
+}
+
+fn add_durations(z: &mut Records, r: &mut Random) uses alloc {
+    for i in 0usize..EDGES {
+        for a in 0usize..11 {
+            for b in 0usize..18 {
+                let wanted = chance(&mut r, P30);
+                if wanted { duration(&mut z, number_edge(i), first_edge(a), second_edge(b)); }
+            }
+        }
+    }
+    for i in 0usize..30000 {
+        let n = some_number(&mut r);
+        let mut secs = range(&mut r, YEAR_1, YEAR_9999);
+        let nanos = duration_nanos(&mut r);
+        if nanos >= NS { secs = end_of_minute(secs); }
+        let from = draw(&mut r, 11);
+        let mut a = first_edge(from);
+        let own_a = draw(&mut r, 2) == 0;
+        if own_a { a = Moment { secs: secs, nanos: nanos }; }
+        let mut s = [0i64; 4];
+        s[0] = range(&mut r, -1000000, 1000000);
+        s[1] = range(&mut r, -100000000000, 100000000000);
+        s[2] = range(&mut r, -DELTA_SECS - 2, DELTA_SECS + 2);
+        s[3] = range(&mut r, YEAR_1, YEAR_9999);
+        let which = draw(&mut r, 4);
+        let mut other = s[which];
+        let part = duration_nanos(&mut r);
+        if part >= NS {
+            let last = chance(&mut r, P80);
+            if last { other = end_of_minute(other); }
+        }
+        let to = draw(&mut r, 18);
+        let mut b = second_edge(to);
+        let own_b = draw(&mut r, 2) == 0;
+        if own_b { b = Moment { secs: other, nanos: part }; }
+        duration(&mut z, n, a, b);
+    }
+}
+
+pub fn records(known: &[u8]) -> Records {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    seed(&mut r.state, SEED);
+    let mut z = Records { bytes: vec_new(), counts: [0usize; 4] };
+    let mut starts: Vec<usize> = vec_new();
+    add_days(&mut z, &mut r);
+    add_instants(&mut z, &mut r);
+    add_written(&mut z, &mut r, &mut starts);
+    let first_malformed = starts.len();
+    add_malformed(&mut z, &mut starts);
+    add_dates(&mut z, &mut r, &mut starts);
+    add_mutated(&mut z, &mut r, &mut starts, first_malformed);
+    add_known(&mut z, &mut starts, &known);
+    add_durations(&mut z, &mut r);
+    return z;
+}

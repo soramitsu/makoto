@@ -126,10 +126,9 @@ build. With `SAMPLE=N` as well, only one more build has them. It reads every
 Nth record of each kind, the last and longest ones, and all refusals, which
 the shared [sampler](../conformance/sample/src/main.mkt) chooses.
 
-The sanitizers have read 92,265 of the 275,065 records with `SAMPLE=10`: every
-tenth text, all refusals and all byte records. An earlier sanitized run read
-the first 117,787 records. Neither found an error. The full set has not run
-with the sanitizers.
+The sanitizers have read 92,265 of the 275,065 records: every tenth text, all
+refusals and all byte records. An earlier sanitized run read the first 117,787
+records. Neither found an error. The full set has not run with the sanitizers.
 
 Each run (seed 20261218): 250,059 text records (207,800 accepted, 42,259
 refused, 50,617 canonical) and 25,006 byte records; deliberate differences

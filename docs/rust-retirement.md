@@ -173,7 +173,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 35 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 34 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -200,6 +200,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 35 now.
 | `serde_urlencoded` | `compare.py`, `compare_text.py` | [compare.sh](../libraries/serde_urlencoded/conformance/compare.sh) with a [Makoto reference](../libraries/serde_urlencoded/conformance/reference) that also runs the crates' own expectations | |
 | `ipaddr` | `compare.py` | [compare.sh](../libraries/ipaddr/conformance/compare.sh) with a [Makoto reference](../libraries/ipaddr/conformance/reference) that transcribes Python's `ipaddress` | |
 | `norito_json` | `compare.py`, `corpus.py`, `norito_ref.py`, `norito_ref_db4e1e46.py` | [compare.sh](../libraries/norito_json/conformance/compare.sh) with a [Makoto reference](../libraries/norito_json/conformance/reference) that holds both models and the wrong ones | |
+| `chrono` | `compare.py` | [compare.sh](../libraries/chrono/conformance/compare.sh) with a [Makoto reference](../libraries/chrono/conformance/reference) that transcribes chrono, and the expectations of chrono's tests | |
 
 ## Python tools in formal verification
 

@@ -1,0 +1,382 @@
+// Records for the chrono harness, and what chrono 0.4.45 says about them. No
+// code is shared with the library.
+//
+//   chrono_reference records ENTRIES        the records
+//   chrono_reference lines ENTRIES          the lines the harness must print
+//   chrono_reference report ENTRIES ITEMS   compare the harness output
+//
+// ENTRIES and ITEMS hold the expectations of chrono's own tests.
+mod calendar;
+mod output;
+mod chrono;
+mod separate;
+mod model;
+mod corpus;
+
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::fs::read;
+use output::add;
+use output::add_byte;
+use output::add_int;
+use output::add_entry;
+use chrono::Reading;
+use chrono::RELAXED;
+use chrono::STRICT;
+use chrono::DATE_RELAXED;
+use model::add_reading;
+use corpus::Records;
+use corpus::text_of;
+
+const TABLE_LIMIT: usize = 1048576;
+const SHOWN: usize = 15;
+
+struct Counts {
+    // By entry and kind.
+    kinds: [usize; 32],
+    mismatches: usize,
+    failures: usize,
+}
+
+// ---- Lines ----
+
+fn text_line(out: &mut Vec<u8>, text: &[u8], texts: &[u8]) uses alloc {
+    add_byte(&mut out, 80);
+    for entry in 0usize..4 {
+        let r = chrono::read(&text, entry);
+        add_byte(&mut out, 32);
+        add_reading(&mut out, r);
+    }
+    for entry in 0usize..4 {
+        let r = chrono::read(&text, entry);
+        add_byte(&mut out, 32);
+        add_int(&mut out, r.kind as i64);
+        add_byte(&mut out, 124);
+        add_entry(&mut out, &texts, r.kind);
+        add_byte(&mut out, 124);
+    }
+    // The size of the longest text.
+    add(&mut out, b" 44");
+}
+
+fn line(mode: u8, payload: &[u8], texts: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if mode == 0 { model::day_line(&mut out, &payload); }
+    else if mode == 1 { model::instant_line(&mut out, &payload); }
+    else if mode == 2 { text_line(&mut out, &payload, &texts); }
+    else { model::duration_line(&mut out, &payload); }
+    return out;
+}
+
+fn print_lines(z: &Records) uses io, alloc {
+    let texts = chrono::kind_texts();
+    let mut i: usize = 0;
+    while i < z.bytes.len()
+        decreases z.bytes.len() - i
+    {
+        let end = i + 2 + z.bytes[i + 1] as usize;
+        let mut out = line(z.bytes[i], &z.bytes[i + 2..end], &texts);
+        add_byte(&mut out, 10);
+        print_bytes(&out);
+        i = end;
+    }
+}
+
+// ---- The report ----
+
+fn input() -> Vec<u8> uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut more = true;
+    let mut left: usize = 268435456;
+    while more && left > 0
+        decreases left
+    {
+        match read_byte() {
+            Some(b) => { add_byte(&mut out, b); }
+            None => { more = false; }
+        }
+        left -= 1;
+    }
+    return out;
+}
+
+// The end of the line that starts at a position, or the end of the bytes.
+fn line_end(data: &[u8], from: usize) -> usize {
+    for i in from..data.len() { if data[i] == 10 { return i; } }
+    data.len()
+}
+
+fn print_problem(count: usize, title: &[u8], subject: &[u8], got: &[u8], want: &[u8]) uses io {
+    if count > SHOWN { return; }
+    print_bytes(&title);
+    print_str(" ");
+    print_bytes(&subject);
+    print_str("\n  got  ");
+    print_bytes(&got);
+    print_str("\n  want ");
+    print_bytes(&want);
+    println();
+}
+
+fn written(r: Reading) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add_reading(&mut out, r);
+    return out;
+}
+
+fn same(a: Reading, b: Reading) -> bool {
+    if a.kind != 0 || b.kind != 0 { return a.kind != 0 && b.kind != 0; }
+    a.a == b.a && a.b == b.b && a.c == b.c
+}
+
+// Two readings of one text by one entry, or of the strict and the relaxed one.
+fn compare(c: &mut Counts, title: &[u8], text: &[u8], a: Reading, b: Reading) uses io, alloc {
+    let agree = same(a, b);
+    if !agree {
+        c.failures += 1;
+        let got = written(a);
+        let want = written(b);
+        print_problem(c.failures, &title, &text, &got, &want);
+    }
+}
+
+fn check_text(c: &mut Counts, text: &[u8]) uses io, alloc {
+    for entry in 0usize..4 {
+        let r = chrono::read(&text, entry);
+        c.kinds[entry * 8 + r.kind] += 1;
+        if entry != DATE_RELAXED {
+            let other = separate::read(&text, entry);
+            compare(&mut c, b"The separate parser differs:", &text, other, r);
+        }
+    }
+    // The relaxed entry takes every text of the strict one.
+    let strict = chrono::read(&text, STRICT);
+    if strict.kind == 0 {
+        let relaxed = chrono::read(&text, RELAXED);
+        compare(&mut c, b"The relaxed entry differs from the strict one:", &text, relaxed, strict);
+    }
+}
+
+// Whether the harness printed the line of every record and nothing else.
+fn check_lines(c: &mut Counts, z: &Records, got: &[u8]) -> bool uses io, alloc {
+    let texts = chrono::kind_texts();
+    let mut i: usize = 0;
+    let mut from: usize = 0;
+    while i < z.bytes.len()
+        decreases z.bytes.len() - i
+    {
+        let mode = z.bytes[i];
+        let end = i + 2 + z.bytes[i + 1] as usize;
+        let last = line_end(&got, from);
+        if last == got.len() { return false; }
+        let want = line(mode, &z.bytes[i + 2..end], &texts);
+        if !equal(&got[from..last], &want) {
+            c.mismatches += 1;
+            print_problem(c.mismatches, b"The library differs.", b"", &got[from..last], &want);
+        }
+        if mode == 2 { check_text(&mut c, &z.bytes[i + 2..end]); }
+        from = last + 1;
+        i = end;
+    }
+    from == got.len()
+}
+
+// ---- chrono's own tests ----
+
+// A column of a line, from 0. The columns end with a tab.
+fn column(row: &[u8], which: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut left = which;
+    for i in 0usize..row.len() {
+        if row[i] == 9 {
+            if left == 0 { return out; }
+            left -= 1;
+        } else if left == 0 {
+            add_byte(&mut out, row[i]);
+        }
+    }
+    return out;
+}
+
+fn entry_of(name: &[u8]) -> usize {
+    if equal(&name, b"strict") { return 0; }
+    if equal(&name, b"relaxed") { return 1; }
+    if equal(&name, b"date") { return 2; }
+    assert equal(&name, b"date_relaxed");
+    3
+}
+
+// The columns are the entry, a kind or "error" for any, the value and the
+// text. A value of - is not known. A star stands for an offset that a test
+// with DateTime<Utc> doesn't show.
+fn check_entry(c: &mut Counts, row: &[u8]) uses io, alloc {
+    let name = column(&row, 0);
+    let kind = column(&row, 1);
+    let value = column(&row, 2);
+    let word = column(&row, 3);
+    let text = text_of(&word);
+    let r = chrono::read(&text, entry_of(&name));
+    let found = written(r);
+    let mut right = r.kind != 0;
+    if !equal(&kind, b"error") {
+        let mut number: Vec<u8> = vec_new();
+        add_int(&mut number, r.kind as i64);
+        right = equal(&number, &kind);
+    }
+    if right && !equal(&value, b"-") {
+        let size = value.len();
+        if value[size - 1] == 42 { right = starts_with(&found, &value[0..size - 1]); } else { right = equal(&found, &value); }
+    }
+    if !right {
+        c.failures += 1;
+        print_problem(c.failures, b"A test of an entry in chrono differs:", &text, &found, &row);
+    }
+}
+
+// The second column, or - for no items.
+fn items_of(row: &[u8]) -> Vec<u8> uses alloc {
+    let items = column(&row, 1);
+    if equal(&items, b"-") { return vec_new(); }
+    return items;
+}
+
+// The columns are the result, the items and the text. The result is a kind,
+// 0 with the nine fields, or ok.
+fn check_items(c: &mut Counts, row: &[u8]) uses io, alloc {
+    let want = column(&row, 0);
+    let items = items_of(&row);
+    let word = column(&row, 2);
+    let text = text_of(&word);
+    let z = chrono::parse(&text, &items);
+    let mut found: Vec<u8> = vec_new();
+    add_int(&mut found, z.kind as i64);
+    if z.kind == 0 {
+        for i in 0usize..9 {
+            add_byte(&mut found, 44);
+            if z.known[i] { add_int(&mut found, z.fields[i]); }
+        }
+    }
+    let accepted = z.kind == 0 && equal(&want, b"ok");
+    if !accepted && !equal(&want, &found) {
+        c.failures += 1;
+        print_problem(c.failures, b"A test of items in chrono differs:", &text, &found, &row);
+    }
+}
+
+// Check the rows of a table. Returns their number.
+fn check_table(c: &mut Counts, table: &[u8], entries: bool) -> usize uses io, alloc {
+    let mut from: usize = 0;
+    let mut rows: usize = 0;
+    while from < table.len()
+        decreases table.len() - from
+    {
+        let end = line_end(&table, from);
+        if entries { check_entry(&mut c, &table[from..end]); } else { check_items(&mut c, &table[from..end]); }
+        rows += 1;
+        from = if end < table.len() { end + 1 } else { end };
+    }
+    rows
+}
+
+fn print_kinds(c: &Counts) uses io, alloc {
+    let names = b"strict~relaxed~%Y-%m-%d~NaiveDate::from_str~";
+    for entry in 0usize..4 {
+        let mut name: Vec<u8> = vec_new();
+        add_entry(&mut name, &names, entry);
+        print_str("  ");
+        print_bytes(&name);
+        print_str(": ");
+        print_uint(c.kinds[entry * 8] as u64);
+        print_str(" accepted");
+        for kind in 1usize..8 {
+            let count = c.kinds[entry * 8 + kind];
+            if count > 0 {
+                print_str(", kind ");
+                print_uint(kind as u64);
+                print_str(" ");
+                print_uint(count as u64);
+            }
+        }
+        println();
+    }
+}
+
+fn report(z: &Records, entries: &[u8], items: &[u8]) -> bool uses io, alloc {
+    let got = input();
+    let mut c = Counts { kinds: [0usize; 32], mismatches: 0, failures: 0 };
+    let whole = check_lines(&mut c, &z, &got);
+    if !whole {
+        eprint_bytes(b"The harness did not print one line for each record.\n");
+        return false;
+    }
+    print_str("records: ");
+    print_uint(z.counts[0] as u64);
+    print_str(" days, ");
+    print_uint(z.counts[1] as u64);
+    print_str(" instants, ");
+    print_uint(z.counts[2] as u64);
+    print_str(" texts, ");
+    print_uint(z.counts[3] as u64);
+    print_str(" durations\n");
+    print_kinds(&c);
+    let entry_rows = check_table(&mut c, &entries, true);
+    let item_rows = check_table(&mut c, &items, false);
+    print_str("expectations of chrono's tests: ");
+    print_uint(entry_rows as u64);
+    print_str(" for the entries, ");
+    print_uint(item_rows as u64);
+    print_str(" for lists of items\n");
+    print_str("lines that differ: ");
+    print_uint(c.mismatches as u64);
+    print_str(", other differences: ");
+    print_uint(c.failures as u64);
+    println();
+    c.mismatches == 0 && c.failures == 0
+}
+
+// ---- Arguments ----
+
+fn argument(which: usize) -> Vec<u8> uses env, alloc {
+    let mut buffer = [0u8; 4096];
+    let n = os_arg(which, &mut buffer);
+    let mut out: Vec<u8> = vec_new();
+    if n > 0 && n <= 4096 { add(&mut out, &buffer[0..n as usize]); }
+    return out;
+}
+
+// A table that is not empty, or nothing.
+fn table(which: usize) -> Vec<u8> uses io, env, fs, alloc {
+    let path = argument(which);
+    let data = match read(&path, TABLE_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(_) => { return vec_new(); },
+    };
+    return data;
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mode = argument(1);
+    let whole = equal(&mode, b"report");
+    let lines = equal(&mode, b"lines");
+    let last: usize = if whole { 4 } else { 3 };
+    let extra = argument(last);
+    if (!whole && !lines && !equal(&mode, b"records")) || extra.len() > 0 {
+        eprint_bytes(b"usage: chrono_reference records ENTRIES | lines ENTRIES | report ENTRIES ITEMS\n");
+        return 2;
+    }
+    let entries = table(2);
+    let last_table: usize = if whole { 3 } else { 2 };
+    let items = table(last_table);
+    if entries.len() == 0 || items.len() == 0 {
+        eprint_bytes(b"A table can't be read.\n");
+        return 2;
+    }
+    let z = corpus::records(&entries);
+    if whole {
+        let passed = report(&z, &entries, &items);
+        if passed { return 0; }
+        return 1;
+    }
+    if lines { print_lines(&z); } else { print_bytes(&z.bytes); }
+    0
+}

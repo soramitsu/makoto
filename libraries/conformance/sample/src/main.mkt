@@ -8,7 +8,8 @@
 // line contains REFUSAL, unless that is empty.
 //
 // The choice is every STEPth record of each kind, starting with the first,
-// the last and the longest ones of each kind, and all refusals.
+// the last and the longest ones of each kind, and all refusals. A kind whose
+// records all have one length has no longest ones.
 use std::bytes::find;
 use std::decimal::parse_u64;
 use std::fs::read;
@@ -21,6 +22,7 @@ struct Kinds {
     count: [usize; 256],
     last: [usize; 256],
     longest: [usize; 256],
+    shortest: [usize; 256],
 }
 
 fn argument(i: usize) -> Vec<u8> uses env, alloc {
@@ -79,6 +81,7 @@ fn survey(records: &[u8], head: usize, kinds: &mut Kinds) -> usize {
         kinds.count[kind] += 1;
         kinds.last[kind] = n;
         if end - at > kinds.longest[kind] { kinds.longest[kind] = end - at; }
+        if kinds.count[kind] == 1 || end - at < kinds.shortest[kind] { kinds.shortest[kind] = end - at; }
         n += 1;
         at = end;
     }
@@ -111,7 +114,8 @@ fn choose(records: &[u8], lines: &[u8], head: usize, refusal: &[u8], step: usize
         let kind = kind_of(&records, at, head);
         let found = contains(&lines[from..stop], &refusal);
         if found { out.refusals += 1; }
-        if found || seen[kind] % step == 0 || n == kinds.last[kind] || end - at == kinds.longest[kind] {
+        let longest = end - at == kinds.longest[kind] && end - at > kinds.shortest[kind];
+        if found || seen[kind] % step == 0 || n == kinds.last[kind] || longest {
             add(&mut out.records, &records[at..end]);
             add(&mut out.lines, &lines[from..stop + 1]);
             out.chosen += 1;
@@ -153,7 +157,7 @@ fn main() -> u8 uses io, env, fs, alloc {
     let lines_path = argument(5);
     let records = file(&records_path);
     let lines = file(&lines_path);
-    let mut kinds = Kinds { count: [0usize; 256], last: [0usize; 256], longest: [0usize; 256] };
+    let mut kinds = Kinds { count: [0usize; 256], last: [0usize; 256], longest: [0usize; 256], shortest: [0usize; 256] };
     let total = survey(&records, head, &mut kinds);
     if total == 0 {
         eprint_bytes(b"The records are missing or cut.\n");

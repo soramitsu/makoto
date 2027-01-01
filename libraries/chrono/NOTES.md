@@ -60,7 +60,7 @@ from `/Users/takemiyamakoto/soramitsudev/makoto/libraries/chrono`.
 | proofs | `$K check` | passed: 2,739 obligations (makoto-linear/4), 134 functions, 138 spec functions, 37 lemmas, 163 examples (13:21) |
 | native | `$K test --native` | 167 agree with the interpreter, 0 disagree, 0 `differs` notes, exit 0 (13:23) |
 | harness build | `$K --package conformance build` | passed, 2,823 obligations, binary `conformance/target/debug/chrono_vectors` (13:24) |
-| conformance | `/opt/homebrew/bin/python3.12 -I -B conformance/compare.py` | 0 harness/model mismatches, 0 failures (counts below; 13:25-13:26) |
+| conformance | `sh conformance/compare.sh` with the self-hosted tools | 0 differences in the plain build and with contracts checked (counts below) |
 | clash probe | `$K --package target/probe_clash check` (scratch, removed afterwards; links chrono and niue_calendar; calls `chrono_parse::parse_rfc3339`, `zone::local_day`, `civil::is_leap_year` and `chrono_civil::is_leap_year`) | before the rename: `error[K0003]: module 'civil' is owned by both 'niue_calendar' and 'chrono'`, exit 1 (12:22); after: check passed, 3,759 obligations, exit 0 (13:27) |
 
 The same sources were checked, tested and passed conformance in a staging
@@ -261,64 +261,68 @@ line, so both agree; the two now link side by side).
 
 ## Conformance
 
-`conformance/` (`chrono_vectors`) reads `[mode][len][payload]` records (day
-numbers; instants with an offset; texts; duration and arithmetic records)
-and prints every result; a text record prints the four parsers' outcomes and
-each entry's kind with its text (`k|text|`). `compare.py`:
+`conformance/` (`chrono_vectors`) reads `[mode][len][payload]` records (day numbers; instants
+with an offset; texts; duration and arithmetic records) and prints every result. A text record
+prints the four parsers' outcomes and each entry's kind with its text (`k|text|`).
 
-* compares each line with a Python transcription of the chrono code it
-  ports. For texts that is `chrono_*`, a line-by-line transcription of
-  chrono 0.4.45 `format/scan.rs` (`number`, `nanosecond`, `char`,
-  `colon_or_space`, `timezone_offset`), `format/parse.rs` (`parse`,
-  `parse_internal` for Literal, Space, the Numeric items Year..Nanosecond,
-  Fixed Nanosecond, the TimezoneOffset family and RFC3339; `parse_rfc3339`;
-  `parse_rfc3339_relaxed`; `FromStr for DateTime<FixedOffset>`) and
-  `format/parsed.rs` (setters, `set_if_consistent`, `to_naive_date`,
-  `to_naive_time`, `to_naive_datetime_with_offset`, `to_datetime`), with
+```
+sh libraries/chrono/conformance/compare.sh
+SANITIZE=1 SAMPLE=10 sh libraries/chrono/conformance/compare.sh
+```
+
+The [script](conformance/compare.sh) needs the self-hosted tools and a C11 compiler. `BIN`
+selects the tools. `SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer to every
+build. With `SAMPLE=N` as well, only one more build has them. It reads every Nth record of
+each kind, the last and longest ones, and all texts that the four parsers refuse, which the
+shared [sampler](../conformance/sample/src/main.mkt) chooses. `SAMPLE=10` ran here: 73,244
+records, of which 50,907 are texts, with all 45,839 refused ones.
+
+The script runs the harness as is and with contracts checked, and compares every
+line with the [reference](conformance/reference/src/main.mkt), which shares no code with the
+library:
+
+* [`chrono`](conformance/reference/src/chrono.mkt) transcribes chrono 0.4.45: `format/scan.rs`
+  (`number`, `nanosecond`, `char`, `colon_or_space`, `timezone_offset`), `format/parse.rs`
+  (`parse`, `parse_internal` for Literal, Space, the Numeric items Year..Nanosecond, Fixed
+  Nanosecond and the TimezoneOffset family; `parse_rfc3339`; `parse_rfc3339_relaxed`;
+  `FromStr for DateTime<FixedOffset>`) and `format/parsed.rs` (setters, `set_if_consistent`,
+  `to_naive_date`, `to_naive_time`, `to_naive_datetime_with_offset`, `to_datetime`), with
   kinds and `Display` texts;
-* checks the earlier independent models (`model_strict`, `model_relaxed`,
-  `model_parse_date`) against the transcription on every text;
-* takes chrono's own test expectations from the crate sources in the cargo
-  registry as known answers: entry level (harness and transcription):
-  `test_rfc3339` (with explicit kinds), the `parse_from_rfc3339` asserts of
-  `test_datetime_rfc3339`, `test_datetime_from_str`, the valid and invalid
-  lists of `test_parse_datetime_utc` and `test_date_from_str`, and the
-  `"%Y-%m-%d"` case of `test_date_parse_from_str`; item level
-  (transcription): every `check` / `parses` in `test_parse_whitespace_and_literal`
-  .. `test_parse_practical_examples` whose items the transcription has
-  (the rest use names, AM/PM, ordinals, timestamps, weeks: counted as
-  skipped). `test_issue_1010` uses `NaiveDateTime::parse_from_str` with an
-  arbitrary format, outside the entries: not used;
-* checks the models against Python 3.12 `datetime` / `calendar` where Python
-  can represent the values (years 1..=9999, microseconds, no leap second).
-  Deliberate differences counted against Python: leap seconds, year 0,
-  `z` / U+2212, texts Python accepts that RFC 3339 does not.
+* [`separate`](conformance/reference/src/separate.mkt) parses the strict, the relaxed and the
+  `%Y-%m-%d` texts again without following chrono's code, and must agree on every text;
+* [`model`](conformance/reference/src/model.mkt) and
+  [`calendar`](conformance/reference/src/calendar.mkt) write the lines for days, instants and
+  durations;
+* [`corpus`](conformance/reference/src/corpus.mkt) repeats CPython's generator with seed
+  20261218.
 
-```
-$K --package conformance build
-/opt/homebrew/bin/python3.12 -I -B conformance/compare.py [--quick]
-```
+The expectations of chrono's own tests are in two tables. [`entries.tsv`](conformance/cases/entries.tsv)
+has 165 for the four entries: `test_rfc3339` (with explicit kinds), the `parse_from_rfc3339`
+asserts of `test_datetime_rfc3339`, `test_datetime_from_str`, the valid and invalid lists of
+`test_parse_datetime_utc` and `test_date_from_str`, and the `"%Y-%m-%d"` case of
+`test_date_parse_from_str`. The texts are also records, so the library answers them too.
+[`items.tsv`](conformance/cases/items.tsv) has 521 for lists of items, which check the
+transcription: every `check` / `parses` in `test_parse_whitespace_and_literal` ..
+`test_parse_practical_examples` whose items the transcription has. Another 159 use names,
+AM/PM, ordinals, timestamps or weeks. `test_issue_1010` uses `NaiveDateTime::parse_from_str`
+with an arbitrary format, outside the entries.
 
-Full run (seed 20261218): 99,407 day records (every day 1970-01-01 ..=
-2200-12-31, chrono's and the calendar's range edges, random days over the
-whole range), 92,400 instant records (range edges with every nanosecond edge
-and offsets 0, -660, +-1439, +-1440, leap seconds, random instants
-1970..2200 and over the whole range), 96,742 text records (every RFC 3339
-form of 20,000 instants, a hand-written malformed corpus, 40,000 mutations
-including Unicode whitespace and near misses, 15,000 generated dates, and
-the 165 entry-level known answers), 31,523 duration records. Accepted:
-strict 33,809, relaxed 48,389, `%Y-%m-%d` 1,316, `NaiveDate::from_str`
-2,514. Kinds seen (kind: texts): strict {0: 33,809, 1: 534, 4: 39,363, 5:
-19,129, 6: 3,907}; relaxed {0: 48,389, 1: 5,590, 2: 41, 4: 29,923, 5: 8,148,
-6: 4,651}; `%Y-%m-%d` {0: 1,316, 1: 4,000, 4: 20,070, 5: 1,903, 6: 69,453};
-`NaiveDate::from_str` {0: 2,514, 1: 5,086, 4: 17,334, 5: 1,918, 6: 69,890}.
-chrono known answers: 165 entry level (harness and transcription), 521 item
-level (transcription), 159 item level skipped (items the entries do not
-use). Checked against Python: 89,471 days, 42,269 instants, 15,978 duration
-records. Deliberate differences: leap-second 605, year-0 1,
-z-or-minus-sign 10, python-accepts-non-rfc3339 1,826. Mismatches 0,
-failures 0. `--quick`: 3,817 / 11,400 / 9,054 / 4,581 records, 0 mismatches, 0 failures
-(13:27).
+The reference is a port of `conformance/compare.py` at revision `924fb0a69`. Its functions
+`entry_known_answers` and `item_known_answers` read both tables from the sources of chrono
+0.4.45. The script pins the SHA-256 of the records and of the expected lines that
+`corpus` and the `model_*` functions gave there. That tool also compared the same expected
+values with Python 3.12 `datetime` and `calendar` where Python can represent them (years
+1..=9999, microseconds, no leap second): 89,471 days, 42,269 instants, 15,978 duration records
+and every strict text. Deliberate differences: 605 leap seconds, year 0 once, `z` or U+2212
+in 10 texts, and 1,826 texts that Python accepts and RFC 3339 does not.
+
+The records: 99,407 day records (every day 1970-01-01 ..= 2200-12-31, chrono's and the
+calendar's range edges, random days over the whole range), 92,400 instant records (range edges
+with every nanosecond edge and offsets 0, -660, +-1439, +-1440, leap seconds, random instants
+1970..2200 and over the whole range), 96,742 text records (RFC 3339 forms of 20,000 instants, a
+hand-written malformed corpus, 40,000 mutations including Unicode whitespace and near misses,
+15,000 generated dates, and the 165 texts of chrono's tests), 31,523 duration records.
+[`expected.txt`](conformance/cases/expected.txt) has the texts accepted and refused by kind.
 
 ## For fi_cases
 

@@ -12,8 +12,9 @@ SANITIZE=1 SAMPLE=10 sh libraries/uuid/conformance/compare.sh
 
 The [sampler](src/main.mkt) takes every Nth record of each kind, starting with
 the first, the last and the longest ones of each kind, and every record whose
-line contains a given word, such as a refusal. It stops with status 1 if a
-record is cut or the number of lines is not the number of records.
+line contains a given word, such as a refusal. A kind whose records all have
+one length has no longest ones. The sampler stops with status 1 if a record is
+cut or the number of lines is not the number of records.
 
 To run the script alone:
 
