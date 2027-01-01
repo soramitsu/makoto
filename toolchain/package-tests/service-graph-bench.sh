@@ -51,7 +51,7 @@ shapes() { # SHAPE ...
                 each = int(65536 / (16 * (f[1] + f[2]) + f[4])); if (each < 1) each = 1
                 items = 16 * each
                 equal("items", items); equal("first_side[0]", 0); equal("first_side[1]", 1)
-                a = get("paired_batch_ns[0][0]"); b = get("paired_batch_ns[0][1]"); c = get("paired_batch_ns[1][0]"); d = get("paired_batch_ns[1][1]")
+                a = 0 + get("paired_batch_ns[0][0]"); b = 0 + get("paired_batch_ns[0][1]"); c = 0 + get("paired_batch_ns[1][0]"); d = 0 + get("paired_batch_ns[1][1]")
                 if (a <= 0 || b <= 0 || c <= 0 || d <= 0) { print "workload " w ": no time"; bad = 1; continue }
                 equal("learned_wins", (a > b) + (c > d))
                 near("exact_ns_per_item", (a + c) / (2 * items))
