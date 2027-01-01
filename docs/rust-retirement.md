@@ -173,7 +173,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 34 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 30 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -201,6 +201,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 34 now.
 | `ipaddr` | `compare.py` | [compare.sh](../libraries/ipaddr/conformance/compare.sh) with a [Makoto reference](../libraries/ipaddr/conformance/reference) that transcribes Python's `ipaddress` | |
 | `norito_json` | `compare.py`, `corpus.py`, `norito_ref.py`, `norito_ref_db4e1e46.py` | [compare.sh](../libraries/norito_json/conformance/compare.sh) with a [Makoto reference](../libraries/norito_json/conformance/reference) that holds both models and the wrong ones | |
 | `chrono` | `compare.py` | [compare.sh](../libraries/chrono/conformance/compare.sh) with a [Makoto reference](../libraries/chrono/conformance/reference) that transcribes chrono, and the expectations of chrono's tests | |
+| `websocket` | `client_peer.py`, `server_peer.py`, `wsref.py`, `node_interop.py` | [run.sh](../libraries/websocket/conformance/run.sh) with a [Makoto peer](../libraries/websocket/conformance/peer) that has its own framing, SHA-1 and Base64 | `node_client.mjs`, because the WebSocket client of Node shares no code with Makoto |
 
 ## Python tools in formal verification
 

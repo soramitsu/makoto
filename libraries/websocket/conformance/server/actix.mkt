@@ -1,0 +1,213 @@
+// MODE 4: the echo server over an actix_web connection, a program of its own.
+//
+// ../actix.sh puts this file behind the shared part of main.mkt in a copy of the
+// package. Building it needs the native kamotsu. The self-hosted compiler refuses it:
+// - `Conn::upgrade` consumes the connection and the request. The request exists only
+//   inside a `match`, and the compiler lets no other linear value be used there.
+// - A linear struct (`Conn`) can be a parameter only in the module that declares it,
+//   and no function can return a linear enum (`Io`).
+//
+// The actix_web library reads the request and writes the 101
+// (`aw_conn::Conn::upgrade`), then the bytes it holds move to the WebSocket window
+// (`State::take_buffered_into`) and the stream to `ws_io::Io`
+// (`Upgraded::into_stream`), as the vault will do it. A failed handshake is
+// answered with the vault's JSON 400 through actix_web.
+//
+// Arguments and output are those of main.mkt. MODE must be 4.
+
+use ws_handshake::check_request;
+use ws_handshake::accept_key;
+use ws_handshake::HS_OK;
+
+/// The stream `Upgraded::into_stream` handed over, as a `ws_io::Io`.
+fn to_io(r: Result<Result<socket::TcpStream, socket::TlsStream>, i64>) -> Io {
+    match r {
+        Ok(inner) => {
+            match inner {
+                Ok(t) => {
+                    return Io::Tcp(t);
+                }
+                Err(t) => {
+                    return Io::Tls(t);
+                }
+            }
+        }
+        Err(_) => {
+            return Io::Gone;
+        }
+    }
+}
+
+/// actix_web reads the request head; the WebSocket library judges it and
+/// computes the accept value; actix_web writes the 101 and hands over the bytes and
+/// the stream.
+partial fn session(conn: aw_conn::Conn, srv: &aw_server::Server, cfg: &aw_config::Settings, inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], idx: u64) -> u64
+    uses io, alloc, net, thread, time, rand
+{
+    let mut st: aw_conn::State = aw_conn::state(&srv);
+    let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
+    match got {
+        None => {
+            let c: i64 = conn.close(&st, &cfg);
+            line(idx, L_HANDSHAKE, -71);
+            print_str(" http");
+            println();
+            return 0;
+        }
+        Some(req) => {
+            let head: [usize; 6] = [req.data.method_s, req.data.method_e, req.data.target_s, req.data.target_e, req.data.minor, req.data.count];
+            let mut key: [usize; 2] = [0usize; 2];
+            let v: i64 = check_request(&req.data.head, &head, &req.data.fields, req.data.count, false, &mut key);
+            let mut acc: [u8; 28] = [0u8; 28];
+            let mut an: usize = 0;
+            if v == HS_OK {
+                an = accept_key(&req.data.head, key[0], key[1], &mut acc);
+            }
+            if v != HS_OK || an != 28 {
+                let body: [u8; 76] = [
+                    123, 34, 99, 111, 100, 101, 34, 58, 34, 87, 69, 66, 83, 79, 67, 75, 69, 84, 95, 85,
+                    80, 71, 82, 65, 68, 69, 95, 82, 69, 81, 85, 73, 82, 69, 68, 34, 44, 34, 109, 101,
+                    115, 115, 97, 103, 101, 34, 58, 34, 119, 101, 98, 115, 111, 99, 107, 101, 116, 32,
+                    117, 112, 103, 114, 97, 100, 101, 32, 114, 101, 113, 117, 105, 114, 101, 100, 34, 125,
+                ];
+                let resp: aw_response::Response = aw_response::json(400, &body);
+                let ok: bool = conn.respond(&mut st, req, resp, &cfg);
+                let c: i64 = conn.close(&st, &cfg);
+                line(idx, L_HANDSHAKE, v);
+                println();
+                return 0;
+            }
+            let mut resp: aw_response::Response = aw_response::new(101);
+            let a: bool = resp.header(b"upgrade", b"websocket");
+            let b: bool = resp.header(b"sec-websocket-accept", &acc);
+            let up: Option<aw_conn::Upgraded> = conn.upgrade(&mut st, req, resp, &cfg);
+            match up {
+                None => {
+                    line(idx, L_HANDSHAKE, -72);
+                    println();
+                    return 0;
+                }
+                Some(u) => {
+                    let held: usize = st.buffered();
+                    let n: usize = st.take_buffered_into(&mut inb);
+                    let io: Io = to_io(u.into_stream());
+                    if n != held {
+                        line(idx, L_HANDSHAKE, -73);
+                        println();
+                        let c1: i64 = io_close(io);
+                        return 0;
+                    }
+                    let c0: Conn = ws_conn::open(true, MAX_MESSAGE, MAX_FRAME, n);
+                    let m: u64 = echo_loop(&io, c0, &mut inb, &mut msg, &mut ctl, &mut wbuf, 0, idx);
+                    let c2: i64 = io_close(io);
+                    return m;
+                }
+            }
+        }
+    }
+}
+
+/// One connection, over TLS when `cert` is not empty.
+partial fn serve(s: socket::TcpStream, srv: &aw_server::Server, cfg: &aw_config::Settings, cert: &[u8], key: &[u8], alpn: &[u8], inb: &mut [u8], msg: &mut [u8], ctl: &mut [u8], wbuf: &mut [u8], idx: u64) -> u64
+    uses io, alloc, net, thread, time, rand
+{
+    let opened: Option<aw_conn::Conn> = if cert.len() > 0 {
+        aw_conn::open_tls(Some(s), &cert, &key, &alpn, IDLE_MS)
+    } else {
+        aw_conn::open(Some(s))
+    };
+    match opened {
+        Some(conn) => {
+            return session(conn, &srv, &cfg, &mut inb, &mut msg, &mut ctl, &mut wbuf, idx);
+        }
+        None => {
+            line(idx, L_HANDSHAKE, -70);
+            print_str(" tls");
+            println();
+            return 0;
+        }
+    }
+}
+
+/// Serve `count` connections one after the other.
+partial fn serve_all(listener: &socket::TcpListener, count: u64, srv: &aw_server::Server, cert: &[u8], key: &[u8]) -> u8
+    uses io, alloc, net, thread, time, rand
+{
+    let bound: Result<u16, socket::NetError> = listener.local_port();
+    let port: u16 = match bound { Ok(p) => p, Err(_) => 0 };
+    print_str("port ");
+    print_uint(port as u64);
+    println();
+    let mut inb: Vec<u8> = zeros(INB);
+    let mut msg: Vec<u8> = zeros(MSG);
+    let mut wbuf: Vec<u8> = zeros(WBUF);
+    let mut ctl: [u8; 125] = [0u8; 125];
+    if port == 0 || inb.len() != INB || msg.len() != MSG || wbuf.len() != WBUF {
+        print_str("no port or out of memory");
+        println();
+        return 1;
+    }
+    let cfg: aw_config::Settings = aw_config::defaults();
+    let alpn: [u8; 9] = [8, 104, 116, 116, 112, 47, 49, 46, 49];
+    let mut clock: deadline::Clock = deadline::clock();
+    let mut served: u64 = 0;
+    while served < count {
+        let d: u64 = clock.after(60000);
+        let conn: Result<socket::TcpStream, socket::NetError> = listener.accept(d);
+        match conn {
+            Ok(s) => {
+                let n: u64 = serve(s, &srv, &cfg, &cert, &key, &alpn, &mut inb, &mut msg, &mut ctl, &mut wbuf, served);
+            }
+            Err(e) => {
+                print_str("accept failed ");
+                print_int(e.status);
+                println();
+                return 1;
+            }
+        }
+        served = served + 1;
+    }
+    print_str("done ");
+    print_uint(served);
+    println();
+    0
+}
+
+partial fn main() -> u8
+    uses io, env, fs, alloc, net, time, thread, rand
+{
+    let count: u64 = arg_number(1);
+    let port_arg: u64 = arg_number(2);
+    let mode: u64 = arg_number(3);
+    let cert_path: Vec<u8> = arg_bytes(4);
+    let key_path: Vec<u8> = arg_bytes(5);
+    let cert: Vec<u8> = read_file(&cert_path);
+    let key: Vec<u8> = read_file(&key_path);
+    let named: bool = cert_path.len() > 0 || key_path.len() > 0;
+    if mode != 4 || (named && (cert.len() == 0 || key.len() == 0)) {
+        print_str("MODE is not 4, or the certificate or key cannot be read");
+        println();
+        return 1;
+    }
+    let made: Option<aw_server::Server> = aw_server::new(16);
+    let srv: aw_server::Server = match made {
+        Some(v) => v,
+        None => {
+            return 1;
+        }
+    };
+    let port: u16 = if port_arg <= 65535 { port_arg as u16 } else { 0 };
+    let opened: Result<socket::TcpListener, socket::NetError> = socket::listen(b"127.0.0.1", port, 128);
+    let listener: socket::TcpListener = match opened {
+        Ok(l) => l,
+        Err(e) => {
+            print_str("listen failed ");
+            print_int(e.status);
+            println();
+            return 1;
+        }
+    };
+    let code: u8 = serve_all(&listener, count, &srv, &cert, &key);
+    let c: i64 = listener.close();
+    code
+}

@@ -1,0 +1,176 @@
+// A hand-written RFC 6455 peer for the Makoto WebSocket server and client.
+// It uses only the standard library and connects only to 127.0.0.1.
+//
+//   websocket_peer port
+//       print a free loopback port
+//   websocket_peer count server SEED RANDOM LIMIT MODE
+//   websocket_peer count client SEED RANDOM LIMIT
+//       print the number of cases and the number left out
+//   websocket_peer server PORT SEED RANDOM LIMIT MODE [CA]
+//       play the cases against the server on PORT, over TLS when the PEM
+//       file CA is given
+//   websocket_peer client READY SEED RANDOM LIMIT
+//       listen, write the port to the new file READY, and play the cases
+//       against the client that connects
+//
+// RANDOM is the number of random cases, drawn as Python's random.Random(SEED)
+// draws them. LIMIT leaves out the cases with a message of more bytes.
+// MODE is the mode of the server program.
+mod accept;
+mod client;
+mod frame;
+mod http;
+mod link;
+mod random;
+mod run;
+mod server;
+mod text;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+/// The argument at `i`, or nothing.
+fn argument(i: usize) -> Vec<u8> uses env, alloc {
+    let got = path_argument(i);
+    let word: Vec<u8> = match got {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return word;
+}
+
+/// Add every argument up to the first empty or missing one.
+fn arguments(args: &mut Vec<Vec<u8>>) uses env, alloc {
+    let room = vec_try_reserve(&mut args, 8);
+    assert room;
+    for i in 1usize..9 {
+        let word = argument(i);
+        if word.len() == 0 { return; }
+        vec_push(&mut args, word);
+    }
+}
+
+fn is(args: &[Vec<u8>], i: usize, word: &[u8]) -> bool {
+    if i >= args.len() { return false; }
+    let equal = frame::same(&args[i], &word);
+    equal
+}
+
+/// A decimal argument up to `most`. A missing or bad one stops the program.
+fn count_arg(args: &[Vec<u8>], i: usize, most: u64) -> u64 {
+    assert i < args.len();
+    let value = canonical_u64(&args[i]);
+    let n: u64 = match value { Some(v) => v, None => u64::MAX };
+    assert n <= most;
+    n
+}
+
+fn listen() -> i64 uses net {
+    let h = os_listen(b"127.0.0.1", 9, 0, 16);
+    assert h >= 0;
+    h
+}
+
+fn port_of(h: i64) -> u16 uses net {
+    let port = os_local_port(h);
+    assert port > 0;
+    port as u16
+}
+
+/// The contents of the file that argument `i` names, or nothing.
+fn file(i: usize) -> Vec<u8> uses env, fs, alloc {
+    let got = read_argument(i, 1048576);
+    let data: Vec<u8> = match got {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return data;
+}
+
+/// The number of cases and the number left out.
+struct Tally {
+    cases: u64,
+    over: u64,
+}
+
+fn against_server(args: &[Vec<u8>], live: bool) -> Tally uses io, env, fs, alloc, net, time, rand {
+    let port = if live { count_arg(&args, 1, 65535) } else { 0u64 };
+    let key = count_arg(&args, 2, 4294967294);
+    let extra = count_arg(&args, 3, 1000000);
+    let limit = count_arg(&args, 4, 4294967294);
+    let mode = count_arg(&args, 5, 4);
+    let ca = file(7);
+    assert args.len() < 7 || ca.len() > 0;
+    let target = server::Target { port: port as u16, mode: mode, ca: ca };
+    let mut r = run::run(live, limit as usize);
+    if mode == 3 {
+        server::deadline_cases(&mut r, &target);
+    } else {
+        server::cases(&mut r, &target, key as u32, extra as usize);
+    }
+    return Tally { cases: run::count(&r), over: run::over(&r) };
+}
+
+fn against_client(args: &[Vec<u8>], live: bool) -> Tally uses io, fs, alloc, net, time, rand {
+    let key = count_arg(&args, 2, 4294967294);
+    let extra = count_arg(&args, 3, 1000000);
+    let limit = count_arg(&args, 4, 4294967294);
+    let listener = listen();
+    let port = port_of(listener);
+    if live {
+        let mut text = text::numbered(b"", port as usize);
+        text::append(&mut text, b"\n");
+        let written = std::fs::write_new(&args[1], &text);
+        assert written == Ok(());
+    }
+    let mut host = client::Host { listener: listener, port: port, keys: vec_new() };
+    let mut r = run::run(live, limit as usize);
+    client::cases(&mut r, &mut host, key as u32, extra as usize);
+    let closed = os_net_close(listener);
+    return Tally { cases: run::count(&r), over: run::over(&r) };
+}
+
+fn show(t: &Tally) uses io {
+    print_uint(t.cases);
+    print_str(" ");
+    print_uint(t.over);
+    println();
+}
+
+fn main() -> u8 uses io, env, fs, alloc, net, time, rand {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arguments(&mut args);
+    if is(&args, 0, b"port") && args.len() == 1 {
+        let h = listen();
+        let port = port_of(h);
+        let closed = os_net_close(h);
+        print_uint(port as u64);
+        println();
+        return 0;
+    }
+    let counting = is(&args, 0, b"count");
+    if counting && is(&args, 1, b"server") && args.len() == 6 {
+        let t = against_server(&args, false);
+        show(&t);
+        return 0;
+    }
+    if counting && is(&args, 1, b"client") && args.len() == 5 {
+        let t = against_client(&args, false);
+        show(&t);
+        return 0;
+    }
+    if is(&args, 0, b"server") && (args.len() == 6 || args.len() == 7) {
+        let t = against_server(&args, true);
+        return 0;
+    }
+    if is(&args, 0, b"client") && args.len() == 5 {
+        let t = against_client(&args, true);
+        return 0;
+    }
+    print_str("usage: websocket_peer port\n");
+    print_str("       websocket_peer count server SEED RANDOM LIMIT MODE\n");
+    print_str("       websocket_peer count client SEED RANDOM LIMIT\n");
+    print_str("       websocket_peer server PORT SEED RANDOM LIMIT MODE [CA]\n");
+    print_str("       websocket_peer client READY SEED RANDOM LIMIT\n");
+    2
+}

@@ -17,11 +17,18 @@ server=
 trap '[ -z "$server" ] || kill "$server" 2>/dev/null || :; rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
+# macOS can leave the TCP sockets out of netstat's list, depending on the program
+# that started this script. lsof finds them then.
+listens() {
+    netstat -an | grep -Eq "127\.0\.0\.1[.:]$port .*LISTEN" ||
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN > /dev/null 2>&1
+}
+
 port=$("$peer" port)
 "$echo" "$((waves * 64))" "$port" > "$work/server" 2>&1 &
 server=$!
 looks=0
-until netstat -an | grep -Eq "127\.0\.0\.1[.:]$port .*LISTEN"; do
+until listens; do
     looks=$((looks + 1))
     if [ "$looks" -gt 600 ] || ! kill -0 "$server" 2>/dev/null; then
         cat "$work/server" >&2
