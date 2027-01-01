@@ -43,4 +43,5 @@ case "${1:-}" in
         fi;;
     *) echo 'Unknown source selection' >&2; exit 2;;
 esac
-"$S1_CALLS" sources "$roots" "$tmp/basis" "$s1"
+printf '%s' "$roots" >"$tmp/roots"
+"$S1_CALLS" sources-file "$tmp/roots" "$tmp/basis" "$s1"

@@ -653,6 +653,22 @@ printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
 printf 'import Base\n' >Local.lean
 "$bin" sources Root basis "$work" >bundle.json
 test "$(jq -r 'keys_unsorted | join(" ")' bundle.json)" = 'Root Local Base'
+# Keep a distinct root beyond the argument buffer. It must be read even
+# after the walk has already visited all the repeated roots.
+awk 'BEGIN {for (i=0;i<1024;i++) print "Root"}' >roots
+"$bin" sources-file roots basis "$work" >from-file
+cmp bundle.json from-file
+echo Tail >>roots
+reject sources-file roots basis "$work"
+printf 'import Local\n' >Tail.lean
+"$bin" sources-file roots basis "$work" >from-file
+"$bin" sources 'Root Tail' basis "$work" >from-args
+cmp from-args from-file
+: >empty-roots
+reject sources-file empty-roots basis "$work"
+reject sources-file absent-roots basis "$work"
+printf '../Other\n' >>roots
+reject sources-file roots basis "$work"
 reject sources ../Other basis "$work"
 reject sources Missing basis "$work"
 reject sources Root duplicate "$work"

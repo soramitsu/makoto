@@ -85,7 +85,8 @@ replay() {
 
 closure() {
     sh "$package/sources.sh" --basis >"$job/basis"
-    calls sources "$1" "$job/basis" "$here" >"$job/sources"
+    printf '%s' "$1" >"$job/closure-roots"
+    calls sources-file "$job/closure-roots" "$job/basis" "$here" >"$job/sources"
     host wire "$job/sources" >"$job/wire"
 }
 check_core() { calls core "$task" "$1" "$2" >/dev/null; }
