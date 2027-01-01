@@ -66,6 +66,10 @@ find formal/saniwa -name .lake -prune -o -type f ! -name ScreenTest.lean -print 
 # The text of the first two is part of the name of a receipt.
 for path in ln_base.mkt ln_toolchain.mkt producer.sb; do echo "lean/$path toolchain/lean/$path"; done >> "$tmp/lean"
 cat "$tmp/std" "$tmp/runtime" "$tmp/recipe" "$tmp/mimalloc" "$tmp/lean" | sort > "$tmp/carried"
+# A checkout without one of these folders gives an empty list and no error.
+for part in mimalloc lean/Makoto lean/saniwa; do
+    grep -q "^$part/" "$tmp/carried" || { echo "archive.sh: no file to carry below $part/" >&2; exit 1; }
+done
 if [ -n "$(cut -d' ' -f1 "$tmp/carried" | uniq -d)" ]; then echo "archive.sh: two carried files have one name" >&2; exit 1; fi
 if grep -q '[^A-Za-z0-9_./ -]' "$tmp/carried"; then echo "archive.sh: unsupported character in a path" >&2; exit 1; fi
 
