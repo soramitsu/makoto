@@ -629,7 +629,8 @@ static int win_set_mode(win_handle h, m_u32 mode) {
     if (!mark) return -EIO;
     if (mode & 0100) {
         win_dword done = 0;
-        win_handle to = CreateFileW(mark, 0x40000000, 0, NULL, 2, 0, NULL);
+        // FILE_SHARE_DELETE matches the open file's DELETE access for rollback.
+        win_handle to = CreateFileW(mark, 0x40000000, 4, NULL, 2, 0, NULL);
         rc = to == WIN_BAD ? win_error() : WriteFile(to, "100755", 6, &done, NULL) && done == 6 ? 0 : -EIO;
         if (to != WIN_BAD) CloseHandle(to);
     } else rc = DeleteFileW(mark) || win_unmarked(GetLastError()) ? 0 : win_error();
