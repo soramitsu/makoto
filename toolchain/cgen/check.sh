@@ -1008,10 +1008,10 @@ part_same() {
         fault=$(sed -n 's/^error\[K0501\]: the program faulted: `\(.*\)`$/\1/p' "$tmp/notes")
         if [ -n "$fault" ]; then
             case $code in 10[1-6]) ;; *) fail "$2: the interpreter faults with status $code" ;; esac
-            echo "$fault <generated>" > "$tmp/told"
+            echo "$fault <generated>" > "$tmp/expected-stderr"
         else
             ! grep '^error' "$tmp/notes" || fail "$2: the interpreter does not finish"
-            : > "$tmp/told"
+            : > "$tmp/expected-stderr"
         fi
         wanted=$code
         for mode in checked release; do
@@ -1026,7 +1026,7 @@ part_same() {
             "$tmp/program" > "$tmp/stdout" 2> "$tmp/stderr" || code=$?
             [ "$code" = "$wanted" ] || fail "$2 $mode: status $code, the interpreter has $wanted"
             cmp "$tmp/said" "$tmp/stdout" || fail "$2 $mode: standard output"
-            cmp "$tmp/told" "$tmp/stderr" || fail "$2 $mode: standard error"
+            cmp "$tmp/expected-stderr" "$tmp/stderr" || fail "$2 $mode: standard error"
             ran=$((ran+1))
         done
     }
