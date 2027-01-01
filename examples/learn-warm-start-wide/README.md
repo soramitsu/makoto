@@ -6,11 +6,14 @@ Each [search](src/wide.mkt) starts at `input` and moves down until
 hundreds of bits long. The [contract](src/wide.spec.mkt) accepts any
 candidate at or below both arguments.
 
-Run from the repository root with a release build.
+Run these commands from the repository root. The first two build
+Kamotsu from its Makoto source with a C11 compiler. Skip them if
+`target/makoto` has it already.
 
 ```sh
-cargo build --locked --release -p kamotsu
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+k=target/makoto/bin/kamotsu
 out="$(mktemp -d)/learned"
 "$k" --package examples/learn-warm-start-wide learn --warm-start \
   --item wide::trim_signed --samples 32 --max-error 0 --out "$out"

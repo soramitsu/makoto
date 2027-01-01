@@ -199,7 +199,8 @@ The separate `kamotsu learn` command supports proof replay.
 
 If `x::y(input, target)` searches until `objective(input, candidate) <= target`
 and returns the candidate, use the [warm-start example](../examples/learn-warm-start/README.md).
-From your package directory, run
+With the [self-hosted Kamotsu](../README.md#trying-it) on your path, run this
+from your package directory.
 
 ```sh
 kamotsu learn --item x::y --warm-start --out learned

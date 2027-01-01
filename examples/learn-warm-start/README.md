@@ -5,12 +5,15 @@ until the residual falls to the requested target. For input 200, target 30
 allows a setting of 170. A tighter target of 5 needs at least 195. The
 [contract](src/x.spec.mkt) accepts any setting that meets the threshold.
 
-Run these commands from the repository root. The learner generates the
-input pairs, runs the original search and writes a new checked package.
+Run these commands from the repository root. The first two build
+Kamotsu from its Makoto source with a C11 compiler. Skip them if
+`target/makoto` has it already. The learner generates the input pairs,
+runs the original search and writes a new checked package.
 
 ```sh
-cargo build --release --locked -p kamotsu
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+k=target/makoto/bin/kamotsu
 out="$(mktemp -d)/learned"
 "$k" --package examples/learn-warm-start learn --item x::y --warm-start --out "$out"
 "$k" --package "$out" test
