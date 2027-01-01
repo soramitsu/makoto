@@ -15,8 +15,11 @@
 # all of them. review-windows-release needs Windows, service-seeds-linux needs
 # Linux, and service-gate-reader needs a kamotsu of language 0.1.
 #
-# The transcripts come from kamotsu of revision 48cecfbf, not from this
-# program:
+# The original transcripts came from kamotsu at 48cecfbf. The archived S0
+# build below supplied service-seeds, lean-state-{helpers,large,native,nested},
+# soundness-open and superoptimize-lean. It also reproduced service-sanitizers.
+# Its build fingerprint is
+# c3fd7ea60f02935df12115952193edc7fa47be0f4df50f890c3e128f4facc7f2.
 #   check.sh --record KAMOTSU PART |
 #       awk -f ../commands/tests/corrections.awk | awk -f corrections.awk > PART.txt
 # The two files list the lines that differ from it on purpose, with the
@@ -104,8 +107,11 @@ part() { # MODE PROGRAM NAME
         echo "package-tests $3: $count commands, assertions only, no transcript"
         return ;;
     esac
-    [ -f "$here/$3.txt" ] || fail "$3 has no transcript"
-    diff "$here/$3.txt" "$tmp/got" >&2 || fail "$3 differs"
+    # The musl scheduler must run exactly the cases of every other host.
+    expected=$here/$3.txt
+    if [ "$3" = service-seeds-linux ]; then expected=$here/service-seeds.txt; fi
+    [ -f "$expected" ] || fail "$3 has no transcript"
+    diff "$expected" "$tmp/got" >&2 || fail "$3 differs"
     echo "package-tests $3: $count commands"
 }
 
