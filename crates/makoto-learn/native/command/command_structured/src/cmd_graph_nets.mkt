@@ -1,0 +1,1046 @@
+use cmd_columns::mark;
+use cmd_ends::{Ending, Sizes, graph_ends};
+use cmd_entries::{Entries, add, add_all, add_text, add_uint, none};
+use cmd_form::Variant;
+use cmd_graph_rows::{load, plain_byte};
+use cmd_graphs::put_aggregates;
+use cmd_guard_emit::bare;
+use cmd_hidden_emit::{Listing, Record, emit_multi, emit_rows, small_graphs};
+use cmd_net_record::{
+    add_bool,
+    add_gate,
+    add_layers,
+    add_matrix,
+    add_names,
+    add_null,
+    add_readout,
+    add_readouts,
+    add_row,
+    add_vector_layers,
+    put_numeric,
+};
+use cmd_options::{Hidden, Length, Structure};
+use cmd_outcome::{Layout, places, twin};
+use cmd_parameters::divisor;
+use cmd_pool::spread;
+use cmd_rows_emit::Rows;
+use cmd_sequence_end::{Readout, describe};
+use cmd_structured::{
+    Inputs,
+    Offer,
+    answers,
+    found,
+    learned,
+    limits,
+    propose,
+    row_labels,
+    scalar,
+    started,
+    wanted,
+};
+use cmd_table::Type;
+use learn_config::{Architecture, Config};
+use learn_emit::emit;
+use learn_failure::{cloned, closed, plain, put, refuse};
+use learn_feature_graph::{Graph, Network};
+use learn_general::search;
+use learn_hidden_graph::{MultiNetwork, Scope};
+use learn_length_gate::Gate;
+use learn_sample::Sample;
+use ml_buffer::Buffer;
+
+/// The greatest width of a hidden state.
+const WIDTH: usize = 4;
+/// The most graphs for the first fit of a network with a byte at each vertex.
+const SAMPLED: usize = 512;
+
+/// The name of a function in its own module.
+fn local(name: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let from = bare(&name);
+    if from > name.len() {
+        return Ok(vec_new());
+    }
+    cloned::<u8>(&name[from..])
+}
+
+/// The entries that all networks of a graph have.
+fn common(
+    t: &Training,
+    encoder: &[u8],
+    width: usize,
+    depth: usize,
+    hops: usize,
+    rows: usize,
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = none();
+    if t.structure == Structure::Auto {
+        add_text(&mut e, "architecture", "auto")?;
+    } else {
+        add_text(&mut e, "architecture", "gnn")?;
+    }
+    add_text(&mut e, "encoder", &encoder)?;
+    add_text(&mut e, "family", "gnn")?;
+    add_uint(&mut e, "hidden_width", width as u64)?;
+    add_uint(&mut e, "hops", depth as u64)?;
+    add_uint(&mut e, "max_hops", hops as u64)?;
+    add_uint(&mut e, "training_rows", rows as u64)?;
+    add_text(&mut e, "aggregation", "incoming_sum")?;
+    add_text(&mut e, "activation", "clamp_u8")?;
+    Ok(e)
+}
+
+/// The numbers of the features.
+fn channels(e: &mut Entries, z: Sizes) -> Result<(), Error>
+    uses alloc
+{
+    add_uint(&mut e, "node_channels", z.nodes as u64)?;
+    add_uint(&mut e, "edge_channels", z.edges as u64)
+}
+
+fn hidden_entries(t: &Training, m: &learn_hidden_graph::Network, z: Sizes, rows: usize) -> Result<
+    Entries,
+    Error,
+>
+    uses alloc
+{
+    let mut e = common(&t, "hidden-graph", z.width, m.layers.len(), z.hops, rows)?;
+    channels(&mut e, z)?;
+    add_vector_layers(&mut e, &m.layers)?;
+    add_matrix(&mut e, "node_weights", &m.node_weights)?;
+    add_matrix(&mut e, "edge_weights", &m.edge_weights)?;
+    add_readout(&mut e, &m.readout, m.bias)?;
+    Ok(e)
+}
+
+fn feature_entries(t: &Training, m: &Network, z: Sizes, rows: usize) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = common(&t, "feature-graph", 1, m.layers.len(), z.hops, rows)?;
+    channels(&mut e, z)?;
+    add_layers(&mut e, &m.layers)?;
+    add_row(&mut e, "node_weights", &m.node_weights)?;
+    add_row(&mut e, "edge_weights", &m.edge_weights)?;
+    Ok(e)
+}
+
+/// The entries of a network that reads one byte of each vertex.
+fn byte_entries(t: &Training, m: &learn_graph::Network, hops: usize, rows: usize) -> Result<
+    Entries,
+    Failure,
+>
+    uses alloc
+{
+    let readout = m.readout_model()?;
+    let mut b = Buffer::new();
+    match readout {
+        Some(x) => {
+            put_numeric(&x, &mut b);
+        }
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    }
+    made(layered(&t, &m, b, hops, rows))
+}
+
+fn layered(
+    t: &Training,
+    m: &learn_graph::Network,
+    readout: Buffer,
+    hops: usize,
+    rows: usize,
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = common(&t, "graph", 1, m.layers.len(), hops, rows)?;
+    add_layers(&mut e, &m.layers)?;
+    add(&mut e, "readout", readout)?;
+    Ok(e)
+}
+
+/// The entries of an ordinary model, with the features that it reads.
+fn numeric_entries(
+    x: &cmd_encoding::Features,
+    m: &learn_model::Model,
+    family: &[u8],
+    active: &[Vec<u8>],
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = none();
+    let mut b = Buffer::new();
+    put_numeric(&m, &mut b);
+    add_all(&mut e, b)?;
+    add_text(&mut e, "family", &family)?;
+    add_text(&mut e, "architecture", "auto")?;
+    add_text(&mut e, "encoder", "graph")?;
+    add_names(&mut e, "features", &x.names)?;
+    add_names(&mut e, "active_features", &active)?;
+    Ok(e)
+}
+
+fn output_entries(
+    t: &Training,
+    m: &MultiNetwork,
+    c: &Candidate,
+    o: &Outputs,
+    z: Sizes,
+    rows: usize,
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = common(&t, "hidden-graph", z.width, m.layers.len(), z.hops, rows)?;
+    channels(&mut e, z)?;
+    add_vector_layers(&mut e, &m.layers)?;
+    add_matrix(&mut e, "node_weights", &m.node_weights)?;
+    add_matrix(&mut e, "edge_weights", &m.edge_weights)?;
+    let ends = match c.readout {
+        Some(_) => true,
+        None => false,
+    };
+    if ends {
+        describe(&c.readout, "clipped-sum", &mut e)?;
+    } else if o.rooted {
+        add_text(&mut e, "output_scope", "root")?;
+    } else {
+        add_text(&mut e, "output_scope", "nodes")?;
+    }
+    add_uint(&mut e, "output_channels", z.channels as u64)?;
+    match o.record {
+        Some(r) => {
+            add_names(&mut e, "output_fields", &r.fields)?;
+        }
+        None => {
+            add_null(&mut e, "output_fields")?;
+        }
+    }
+    match o.capacity {
+        Some(n) => {
+            add_uint(&mut e, "node_capacity", n as u64)?;
+        }
+        None => {
+            add_null(&mut e, "node_capacity")?;
+        }
+    }
+    let variable = match o.rows {
+        Some(_) => true,
+        None => false,
+    };
+    add_bool(&mut e, "variable_length", variable)?;
+    add_readouts(&mut e, &m.readout, &m.bias)?;
+    add_gate(&mut e, c.gate)?;
+    Ok(e)
+}
+
+/// Let an error of the entries be one of the fit.
+fn made(x: Result<Entries, Error>) -> Result<Entries, Failure> {
+    match x {
+        Ok(e) => Ok(e),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// The offer of a network with one result at the root.
+fn offer(
+    width: usize,
+    depth: usize,
+    e: Entries,
+    predictions: Vec<i64>,
+    code: Vec<u8>,
+    variant: Option<Variant>,
+) -> Result<Option<Offer>, Failure>
+    uses alloc
+{
+    let family = cloned::<u8>("gnn")?;
+    let x = Offer {
+        family: family,
+        capacity: width *% depth,
+        width: Some(width as u64),
+        hops: Some(depth as u64),
+        subtree: None,
+        divisor: None,
+        params: e,
+        predictions: predictions,
+        code: code,
+        helper: vec_new(),
+        variant: variant,
+    };
+    Ok(Some(x))
+}
+
+/// The results of a network at the roots, one byte each.
+fn collect(y: Option<u8>, text: &[u8], out: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    match y {
+        Some(x) => put(&mut out, x as i64),
+        None => {
+            let e = refuse(Error::Domain, &text);
+            Err(e)
+        }
+    }
+}
+
+/// Networks with several bytes at each vertex and one at the end.
+fn propose_hidden(t: &Training, f: &mut Option<Fit>, graphs: &[Graph], z: Sizes) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let teacher = local(&t.teacher)?;
+    for width in 2..WIDTH + 1 {
+        if wanted(t.hidden, width, found(&f)) {
+            let labels = answers(&f)?;
+            let size = Sizes {
+                nodes: z.nodes,
+                edges: z.edges,
+                hops: z.hops,
+                width: width,
+                channels: 1,
+            };
+            let models = learn_hidden_graph_fit::fit(
+                &graphs,
+                &labels,
+                z.nodes,
+                z.edges,
+                z.hops,
+                width,
+            )?;
+            for k in 0..models.len() {
+                if k < models.len() {
+                    propose_vector(&t, &mut f, &graphs, &models[k], size, &teacher)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn propose_vector(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[Graph],
+    m: &learn_hidden_graph::Network,
+    z: Sizes,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut own: Vec<i64> = vec_new();
+    for i in 0..graphs.len() {
+        let y = m.predict(&graphs[i])?;
+        collect(y, "invalid vector graph prediction", &mut own)?;
+    }
+    let code = cmd_hidden_emit::emit(&m, &t.args, &t.prefix, &teacher)?;
+    let e = made(hidden_entries(&t, &m, z, graphs.len()))?;
+    let other = small_graphs(&m, &t.args, &t.prefix, &teacher)?;
+    let x = offer(z.width, m.layers.len(), e, own, code, other)?;
+    propose(&mut f, x)
+}
+
+/// Networks with a byte at each vertex, for any features of vertices and edges.
+fn propose_features(t: &Training, f: &mut Option<Fit>, graphs: &[Graph], z: Sizes) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let teacher = local(&t.teacher)?;
+    let labels = answers(&f)?;
+    let models = learn_feature_graph_fit::fit(&graphs, &labels, z.nodes, z.edges, z.hops)?;
+    for k in 0..models.len() {
+        if k < models.len() {
+            propose_feature(&t, &mut f, &graphs, &models[k], z, &teacher)?;
+        }
+    }
+    Ok(())
+}
+
+fn propose_feature(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[Graph],
+    m: &Network,
+    z: Sizes,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut own: Vec<i64> = vec_new();
+    for i in 0..graphs.len() {
+        let y = m.predict(&graphs[i])?;
+        collect(y, "invalid feature network prediction", &mut own)?;
+    }
+    let code = cmd_feature_emit::emit(&m, &t.args, &t.prefix, &teacher)?;
+    let e = made(feature_entries(&t, &m, z, graphs.len()))?;
+    let other = cmd_feature_emit::alternative(&m, &t.args, &t.prefix, &teacher)?;
+    let x = offer(1, m.layers.len(), e, own, code, other)?;
+    propose(&mut f, x)
+}
+
+// Graphs with one feature.
+
+fn word(bytes: &[u8], at: usize) -> usize {
+    let mut x: usize = 0;
+    for j in 0..4usize {
+        let k = at +% 3 -% j;
+        let own: u8 = if k < bytes.len() { bytes[k] } else { 0 };
+        x = x *% 256 +% (own as usize);
+    }
+    x
+}
+
+/// The graph of a row as the host reads it: the vertices, the senders, the receivers and the root.
+fn graph_of(row: &[u8]) -> Result<learn_graph::Graph, Failure>
+    uses alloc
+{
+    let n = word(&row, 0);
+    let mut nodes: Vec<u8> = vec_new();
+    for i in 0..n {
+        let k = i +% 4;
+        if k >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut nodes, row[k])?;
+    }
+    let from = n +% 4;
+    let m = word(&row, from);
+    let to = from +% 4 +% 4 *% m;
+    let mut edges: Vec<[usize; 2]> = vec_new();
+    for i in 0..m {
+        if i >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        let a = word(&row, from +% 4 +% 4 *% i);
+        let b = word(&row, to +% 4 +% 4 *% i);
+        put(&mut edges, [a, b])?;
+    }
+    let root = word(&row, to +% 4 +% 4 *% m);
+    Ok(learn_graph::Graph { nodes: nodes, edges: edges, root: root })
+}
+
+fn pairs(all: &[[usize; 2]]) -> Result<Vec<[usize; 2]>, Failure>
+    uses alloc
+{
+    let mut out: Vec<[usize; 2]> = vec_new();
+    for i in 0..all.len() {
+        put(&mut out, all[i])?;
+    }
+    Ok(out)
+}
+
+fn copied(g: &learn_graph::Graph) -> Result<learn_graph::Graph, Failure>
+    uses alloc
+{
+    let nodes = cloned::<u8>(&g.nodes)?;
+    let edges = pairs(&g.edges)?;
+    Ok(learn_graph::Graph { nodes: nodes, edges: edges, root: g.root })
+}
+
+fn attributed(graphs: &[learn_graph::Graph]) -> Result<Vec<Graph>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Graph> = vec_new();
+    for i in 0..graphs.len() {
+        let mut nodes: Vec<Vec<u8>> = vec_new();
+        for j in 0..graphs[i].nodes.len()
+            invariant i < graphs.len()
+        {
+            let mut own: Vec<u8> = vec_new();
+            put(&mut own, graphs[i].nodes[j])?;
+            put(&mut nodes, own)?;
+        }
+        let edges = pairs(&graphs[i].edges)?;
+        let root = graphs[i].root;
+        put(&mut out, Graph { nodes: nodes, edges: edges, edge_features: vec_new(), root: root })?;
+    }
+    Ok(out)
+}
+
+/// The numeric model on the sums and extremes of the neighbors.
+fn propose_numeric(
+    t: &Training,
+    f: &mut Option<Fit>,
+    rows: &[Sample],
+    x: &cmd_encoding::Features,
+    m: &learn_model::Model,
+    trial: learn_general::Trial,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut used: Vec<bool> = vec_new();
+    for _ in 0..x.bounds.len() {
+        put(&mut used, false)?;
+    }
+    mark(&m, &mut used);
+    let mut code = Buffer::new();
+    let columns = put_aggregates(Type::U8, &t.args, &t.prefix, &used, &teacher, false, &mut code)?;
+    let mut name = Buffer::new();
+    name.text(&t.prefix);
+    name.text("out");
+    let name = closed(name)?;
+    let done = emit(&m, &columns, &x.bounds, t.output, &name)?;
+    match done {
+        Some(x) => {
+            code.text(&x.statements);
+            code.byte(40);
+            code.text(&x.value);
+            code.text(") as u8");
+        }
+        None => {
+            let e = refuse(Error::Domain, "unsafe graph readout");
+            return Err(e);
+        }
+    }
+    let code = closed(code)?;
+    let mut own: Vec<i64> = vec_new();
+    for i in 0..rows.len() {
+        let y = m.predict(&rows[i].x, t.output)?;
+        match y {
+            Some(z) => {
+                put(&mut own, z)?;
+            }
+            None => {
+                let e = refuse(Error::Domain, "invalid graph prediction");
+                return Err(e);
+            }
+        }
+    }
+    let mut family = Buffer::new();
+    trial.architecture.name(&mut family);
+    let family = closed(family)?;
+    let mut active: Vec<Vec<u8>> = vec_new();
+    for i in 0..x.names.len() {
+        if i < used.len() && used[i] {
+            let one = cloned::<u8>(&x.names[i])?;
+            put(&mut active, one)?;
+        }
+    }
+    let e = made(numeric_entries(&x, &m, &family, &active))?;
+    let x = Offer {
+        family: family,
+        capacity: trial.capacity,
+        width: None,
+        hops: None,
+        subtree: None,
+        divisor: divisor(&m),
+        params: e,
+        predictions: own,
+        code: code,
+        helper: vec_new(),
+        variant: None,
+    };
+    propose(&mut f, Some(x))
+}
+
+/// Compare with ordinary models of the vertices next to the root.
+fn propose_reductions(
+    t: &Training,
+    f: &mut Option<Fit>,
+    x: &cmd_encoding::Features,
+    cells: &[i64],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let labels = answers(&f)?;
+    let n = x.bounds.len();
+    let mut rows: Vec<Sample> = vec_new();
+    for i in 0..labels.len() {
+        let mut own: Vec<i64> = vec_new();
+        for j in 0..n {
+            let k = i *% n +% j;
+            put(&mut own, if k < cells.len() { cells[k] } else { 0 })?;
+        }
+        let y = if i < labels.len() { labels[i] } else { 0 };
+        put(&mut rows, Sample { x: own, y: y })?;
+    }
+    let config = Config {
+        architecture: Architecture::Auto,
+        objective: t.objective,
+        max_error: t.max_error,
+    };
+    let teacher = local(&t.teacher)?;
+    let all = search(&rows, &x.bounds, t.output, config)?;
+    for k in 0..all.ranked.len() {
+        if k < all.ranked.len() {
+            let i = all.ranked[k].trial;
+            if i < all.trials.len() {
+                let trial = all.trials[i];
+                propose_numeric(&t, &mut f, &rows, &x, &all.ranked[k].model, trial, &teacher)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn propose_byte(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[learn_graph::Graph],
+    m: &learn_graph::Network,
+    hops: usize,
+    rows: usize,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut own: Vec<i64> = vec_new();
+    for i in 0..graphs.len() {
+        let y = m.predict(&graphs[i], t.output)?;
+        match y {
+            Some(z) => {
+                put(&mut own, z)?;
+            }
+            None => {
+                let e = refuse(Error::Domain, "invalid graph network prediction");
+                return Err(e);
+            }
+        }
+    }
+    let code = cmd_graph_emit::emit(&m, &t.args, &t.prefix, &teacher)?;
+    let e = byte_entries(&t, &m, hops, rows)?;
+    let mut other: Option<Variant> = None;
+    if m.layers.len() >= 2 && cmd_graph_emit::final_state_only(&m) {
+        // The same network, whose vertices have one feature with the weight 1.
+        let mut one: Vec<i32> = vec_new();
+        put(&mut one, 1)?;
+        let mut layers: Vec<learn_graph_layer::Layer> = vec_new();
+        for i in 0..m.layers.len() {
+            put(&mut layers, m.layers[i])?;
+        }
+        let same = Network { node_weights: one, edge_weights: vec_new(), layers: layers };
+        other = cmd_feature_emit::alternative(&same, &t.args, &t.prefix, &teacher)?;
+    }
+    let x = offer(1, m.layers.len(), e, own, code, other)?;
+    propose(&mut f, x)
+}
+
+/// Networks with a byte at each vertex. The first fit uses some of the graphs, and the comparison
+/// all of them.
+fn propose_bytes(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[learn_graph::Graph],
+    hops: usize,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let labels = answers(&f)?;
+    let chosen = spread(graphs.len(), SAMPLED)?;
+    let mut some: Vec<learn_graph::Graph> = vec_new();
+    let mut own: Vec<i64> = vec_new();
+    for i in 0..chosen.len() {
+        let k = if i < chosen.len() { chosen[i] } else { graphs.len() };
+        if k < graphs.len() && k < labels.len() {
+            let g = copied(&graphs[k])?;
+            put(&mut some, g)?;
+            put(&mut own, labels[k])?;
+        }
+    }
+    let teacher = local(&t.teacher)?;
+    let models = learn_graph_fit::fit(&some, &own, t.output, hops)?;
+    for k in 0..models.len() {
+        if k < models.len() {
+            propose_byte(&t, &mut f, &graphs, &models[k], hops, some.len(), &teacher)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the rows were generated.
+fn generated(from: &Source) -> bool {
+    match from {
+        Source::Drawn(_) => true,
+        _ => false,
+    }
+}
+
+fn plain_graphs(
+    t: &Training,
+    all: &Option<Training>,
+    form: Option<cmd_encoding::Form>,
+    from: Source,
+    hops: usize,
+) -> Result<Option<Fit>, Failure>
+    uses io, alloc
+{
+    let drawn = generated(&from);
+    let mut data = cmd_dynamic::load(form, from)?;
+    let mut graphs: Vec<learn_graph::Graph> = vec_new();
+    let mut nodes: Vec<usize> = vec_new();
+    let arguments = mem_replace(&mut data.arguments, vec_new());
+    for i in 0..arguments.len() {
+        if i < arguments.len() {
+            let g = graph_of(&arguments[i])?;
+            put(&mut nodes, g.nodes.len())?;
+            put(&mut graphs, g)?;
+        }
+    }
+    let digest = mem_replace(&mut data.digest, vec_new());
+    let rows = Inputs {
+        arguments: arguments,
+        nodes: nodes,
+        limits: None,
+        digest: digest,
+        generated: drawn,
+    };
+    let mut f = started(&all, Some(rows), None, Type::U8)?;
+    let fixed = match t.hidden {
+        Hidden::Fixed(_) => true,
+        _ => false,
+    };
+    if t.structure == Structure::Auto && !fixed {
+        propose_reductions(&t, &mut f, &data.features, &data.pool.cells)?;
+    }
+    if scalar(t.hidden) {
+        propose_bytes(&t, &mut f, &graphs, hops)?;
+    }
+    let mut more = false;
+    for width in 2..WIDTH + 1 {
+        more = more || wanted(t.hidden, width, found(&f));
+    }
+    if more {
+        let wide = attributed(&graphs)?;
+        let z = Sizes { nodes: 1, edges: 0, hops: hops, width: 1, channels: 1 };
+        propose_hidden(&t, &mut f, &wide, z)?;
+    }
+    Ok(f)
+}
+
+// Results with several bytes.
+
+/// What the results of a function are, apart from their bytes.
+struct Outputs {
+    rooted: bool,
+    capacity: Option<usize>,
+    record: Option<Record>,
+    rows: Option<Rows>,
+}
+
+/// A network and what else its results need.
+struct Candidate {
+    gate: Option<Gate>,
+    readout: Option<Readout>,
+    predictions: Vec<i64>,
+}
+
+fn propose_output(
+    t: &Training,
+    f: &mut Option<Fit>,
+    m: &MultiNetwork,
+    c: Candidate,
+    o: &Outputs,
+    z: Sizes,
+    rows: usize,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut c = c;
+    let e = made(output_entries(&t, &m, &c, &o, z, rows))?;
+    let own = mem_replace(&mut c.predictions, vec_new());
+    let gate = c.gate;
+    let readout = mem_replace(&mut c.readout, None);
+    let mut done = match o.rows {
+        Some(r) => {
+            let l = Listing { rows: r, gate: gate, end: readout, total: t.total };
+            emit_rows(&m, &t.args, &t.prefix, &teacher, &l)?
+        }
+        None => {
+            let record = twin(&o.record)?;
+            emit_multi(&m, &t.args, &t.prefix, &teacher, o.capacity, record)?
+        }
+    };
+    let code = mem_replace(&mut done.standard, vec_new());
+    let other = mem_replace(&mut done.variant, None);
+    let x = offer(z.width, m.layers.len(), e, own, code, other)?;
+    propose(&mut f, x)
+}
+
+/// Append the bytes of a graph with `size` rows.
+fn listed(own: Option<Vec<u8>>, size: usize, channels: usize, out: &mut Vec<i64>) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    match own {
+        Some(x) => {
+            if x.len() != size *% channels {
+                let e = refuse(Error::Domain, "wrong predicted graph length");
+                return Err(e);
+            }
+            for i in 0..x.len() {
+                put(&mut out, if i < x.len() { x[i] as i64 } else { 0 })?;
+            }
+            Ok(())
+        }
+        None => {
+            let e = refuse(Error::Domain, "invalid graph emission model");
+            Err(e)
+        }
+    }
+}
+
+/// Networks that say for each vertex how many copies of a row it has.
+fn propose_gated(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    o: &Outputs,
+    z: Sizes,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let models = learn_length_fit::fit_graph(
+        &graphs,
+        &labels,
+        z.nodes,
+        z.edges,
+        z.hops,
+        z.width,
+        z.channels,
+    )?;
+    for k in 0..models.len() {
+        if k < models.len() {
+            let mut own: Vec<i64> = vec_new();
+            for i in 0..graphs.len()
+                invariant k < models.len()
+            {
+                let y = models[k].predict_flat(&graphs[i])?;
+                let size = if i < labels.len() { labels[i].len() } else { 0 };
+                listed(y, size, z.channels, &mut own)?;
+            }
+            let c = Candidate { gate: Some(models[k].gate), readout: None, predictions: own };
+            propose_output(&t, &mut f, &models[k].network, c, &o, z, graphs.len(), &teacher)?;
+        }
+    }
+    Ok(())
+}
+
+/// Networks with one row at the root or at each vertex.
+fn propose_aligned(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    o: &Outputs,
+    z: Sizes,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let scope = if o.rooted { Scope::Root } else { Scope::Nodes };
+    let models = learn_hidden_graph_fit::fit_multi(
+        &graphs,
+        &labels,
+        z.nodes,
+        z.edges,
+        z.hops,
+        z.width,
+        scope,
+    )?;
+    for k in 0..models.len() {
+        if k < models.len() {
+            let mut own: Vec<i64> = vec_new();
+            for i in 0..graphs.len()
+                invariant k < models.len()
+            {
+                let y = models[k].predict(&graphs[i], scope)?;
+                match y {
+                    Some(all) => {
+                        flatten(&all, &mut own)?;
+                    }
+                    None => {
+                        let e = refuse(Error::Domain, "invalid graph output model");
+                        return Err(e);
+                    }
+                }
+            }
+            let c = Candidate { gate: None, readout: None, predictions: own };
+            propose_output(&t, &mut f, &models[k], c, &o, z, graphs.len(), &teacher)?;
+        }
+    }
+    Ok(())
+}
+
+fn flatten(rows: &[Vec<u8>], out: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        for j in 0..rows[i].len()
+            invariant i < rows.len()
+        {
+            put(&mut out, rows[i][j] as i64)?;
+        }
+    }
+    Ok(())
+}
+
+/// Networks whose hidden state at the root gives a sequence.
+fn propose_ends(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    o: &Outputs,
+    z: Sizes,
+    teacher: &[u8],
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let stop = cloned::<u8>(&t.stop)?;
+    let most = limits(&f)?;
+    let last = if t.args.len() > 0 { cloned::<u8>(&t.args[t.args.len() - 1])? } else { vec_new() };
+    let e = Ending { length: learned(&f), stop: stop, limits: most, limit: last };
+    let mut models = graph_ends(&graphs, &labels, z, &e)?;
+    for k in 0..models.len() {
+        if k < models.len() {
+            let own = mem_replace(&mut models[k].predictions, vec_new());
+            let readout = mem_replace(&mut models[k].readout, None);
+            let network = mem_replace(&mut models[k].network, None);
+            let c = Candidate { gate: None, readout: readout, predictions: own };
+            match network {
+                Some(m) => {
+                    propose_output(&t, &mut f, &m, c, &o, z, graphs.len(), &teacher)?;
+                }
+                None => {
+                    return Err(plain(Error::Shape));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn propose_outputs(
+    t: &Training,
+    f: &mut Option<Fit>,
+    graphs: &[Graph],
+    o: &Outputs,
+    z: Sizes,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let teacher = local(&t.teacher)?;
+    let labels = row_labels(&f, z.channels)?;
+    for width in 1..WIDTH + 1 {
+        if wanted(t.hidden, width, found(&f)) {
+            let size = Sizes {
+                nodes: z.nodes,
+                edges: z.edges,
+                hops: z.hops,
+                width: width,
+                channels: z.channels,
+            };
+            if t.length == Length::Aligned {
+                propose_aligned(&t, &mut f, &graphs, &labels, &o, size, &teacher)?;
+            } else if t.length == Length::Learned {
+                propose_gated(&t, &mut f, &graphs, &labels, &o, size, &teacher)?;
+            } else {
+                propose_ends(&t, &mut f, &graphs, &labels, &o, size, &teacher)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the results are, and the bytes of a row, if they are not one byte.
+fn outputs(l: &Option<Layout>) -> Result<Option<Outputs>, Failure>
+    uses alloc
+{
+    match l {
+        Some(own) => {
+            let record = twin(&own.record)?;
+            let rooted = places(&own) == None;
+            let x = Outputs {
+                rooted: rooted,
+                capacity: own.capacity,
+                record: record,
+                rows: own.rows,
+            };
+            Ok(Some(x))
+        }
+        None => Ok(None),
+    }
+}
+
+fn breadth(l: &Option<Layout>) -> usize {
+    match l {
+        Some(own) => own.width,
+        None => 1,
+    }
+}
+
+fn wide_graphs(
+    t: &Training,
+    all: &Option<Training>,
+    form: Form,
+    from: Source,
+    hops: usize,
+) -> Result<Option<Fit>, Failure>
+    uses io, alloc
+{
+    let o = outputs(&form.layout)?;
+    let z = Sizes {
+        nodes: form.nodes,
+        edges: form.edges,
+        hops: hops,
+        width: 1,
+        channels: breadth(&form.layout),
+    };
+    let form = Some(form);
+    let mut data = load(&form, from)?;
+    let graphs = mem_replace(&mut data.graphs, vec_new());
+    let rows = mem_replace(&mut data.inputs, None);
+    let mut l: Option<Layout> = None;
+    match form {
+        Some(x) => {
+            let mut x = x;
+            l = mem_replace(&mut x.layout, None);
+        }
+        None => {}
+    }
+    let mut f = started(&all, rows, l, Type::U8)?;
+    match o {
+        Some(own) => {
+            propose_outputs(&t, &mut f, &graphs, &own, z)?;
+        }
+        None => {
+            if scalar(t.hidden) {
+                propose_features(&t, &mut f, &graphs, z)?;
+            }
+            propose_hidden(&t, &mut f, &graphs, z)?;
+        }
+    }
+    Ok(f)
+}
+
+pub fn train_graphs(
+    t: &Option<Training>,
+    f: Option<Form>,
+    simple: Option<cmd_encoding::Form>,
+    from: Source,
+    hops: usize,
+) -> Result<Option<Fit>, Failure> {
+    match f {
+        Some(form) => match t {
+            Some(own) => {
+                if plain_byte(&form) {
+                    return plain_graphs(&own, &t, simple, from, hops);
+                }
+                wide_graphs(&own, &t, form, from, hops)
+            }
+            None => Ok(None),
+        },
+        None => Err(plain(Error::Shape)),
+    }
+}

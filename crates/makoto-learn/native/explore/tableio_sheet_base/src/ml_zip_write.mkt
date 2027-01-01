@@ -1,0 +1,135 @@
+use ml_buffer::Buffer;
+use ml_crc::crc32;
+use ml_deflate::Level;
+use ml_vec::push;
+use ml_zip::{is_unsafe, same_name};
+
+pub fn zip() -> Zip {
+    Zip { data: vec_new(), files: vec_new() }
+}
+
+/// Append the lowest `n` bytes of a number, the least significant first.
+fn put(b: &mut Buffer, v: u64, n: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut left: u64 = v;
+    for _i in 0..n
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte((left & 255) as% u8);
+        left = left / 256;
+    }
+}
+
+/// The bytes of a local header without the name behind it.
+const HEADER: usize = 30;
+
+/// The largest number that fits 32 bits, which would say that a longer field holds the true one.
+const FULL: usize = 0xffffffff;
+
+/// The name behind a header.
+fn name_of(z: &Zip, header: Span) -> Span
+    ensures result.start <= result.end && result.end <= z.data.len()
+{
+    if header.start < FULL && header.start +% HEADER <= header.end && header.end <= z.data.len() {
+        Span { start: header.start +% HEADER, end: header.end }
+    } else {
+        Span { start: 0, end: 0 }
+    }
+}
+
+/// Whether a file with this name is there.
+fn has(z: &Zip, name: &[u8]) -> bool {
+    for i in 0..z.files.len() {
+        let at = name_of(&z, z.files[i]);
+        if same_name(&z.data[at.start..at.end], &name) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn add(z: &mut Zip, name: &[u8], data: &[u8]) -> Result<(), Error> {
+    if is_unsafe(&name) || has(&z, &name) {
+        return Err(Error::Domain);
+    }
+    if name.len() > 65535 || data.len() >= FULL || z.files.len() >= 65534 {
+        return Err(Error::Limit);
+    }
+    let packed = ml_deflate::compress(&data, Level::Default)?;
+    let deflated = packed.len() < data.len();
+    let start: usize = z.data.len();
+    let before = mem_replace(&mut z.data, vec_new());
+    let mut b = Buffer { data: before, full: false };
+    put(&mut b, 0x04034b50, 4);
+    // Version 2.0 of the format, and names in UTF-8.
+    put(&mut b, 20, 2);
+    put(&mut b, 0x0800, 2);
+    put(&mut b, if deflated { 8 } else { 0 }, 2);
+    // Midnight on 1 January 1980.
+    put(&mut b, 0, 2);
+    put(&mut b, 33, 2);
+    put(&mut b, crc32(&data) as u64, 4);
+    put(&mut b, (if deflated { packed.len() } else { data.len() }) as u64, 4);
+    put(&mut b, data.len() as u64, 4);
+    put(&mut b, name.len() as u64, 2);
+    put(&mut b, 0, 2);
+    b.text(&name);
+    if deflated {
+        b.text(&packed);
+    } else {
+        b.text(&data);
+    }
+    z.data = b.finish()?;
+    if z.data.len() >= FULL {
+        return Err(Error::Limit);
+    }
+    push(&mut z.files, Span { start: start, end: start +% HEADER +% name.len() })
+}
+
+/// The directory of the archive: for each file what its header says, with the place of the header.
+fn directory(z: &Zip) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for k in 0..z.files.len() {
+        let header = z.files[k];
+        let at = name_of(&z, header);
+        put(&mut b, 0x02014b50, 4);
+        put(&mut b, 20, 2);
+        if at.start >= HEADER {
+            b.text(&z.data[at.start - 26..at.start]);
+        }
+        // No comment, one volume, no attributes.
+        put(&mut b, 0, 10);
+        put(&mut b, header.start as u64, 4);
+        b.text(&z.data[at.start..at.end]);
+    }
+    b.finish()
+}
+
+pub fn finish(z: Zip) -> Result<Vec<u8>, Error> {
+    let mut y = z;
+    let last = directory(&y)?;
+    let start: usize = y.data.len();
+    if last.len() >= FULL {
+        return Err(Error::Limit);
+    }
+    let count: u64 = y.files.len() as u64;
+    let before = mem_replace(&mut y.data, vec_new());
+    let mut b = Buffer { data: before, full: false };
+    b.text(&last);
+    put(&mut b, 0x06054b50, 4);
+    put(&mut b, 0, 4);
+    put(&mut b, count, 2);
+    put(&mut b, count, 2);
+    put(&mut b, last.len() as u64, 4);
+    put(&mut b, start as u64, 4);
+    put(&mut b, 0, 2);
+    let out = b.finish()?;
+    if out.len() < 22 {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}

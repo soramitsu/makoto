@@ -19,6 +19,8 @@ use lex::ident;
 use lex::next;
 use lex::same_token;
 use lex::skip;
+use lex::numeric_end;
+use number::decimal_body_end;
 use number::number_type;
 use number::number_value;
 use tokens::closing;
@@ -413,8 +415,8 @@ fn type_index(catalog: &[u64]) -> usize {
 fn indexed_import(catalog: &[u64], s: &[u8], name: usize, caller: usize, path: usize, start: usize) -> bool {
     if path >= s.len() { return false; }
     let mut i: usize = start;
-    while i < catalog.len() && i < 32768
-        decreases 32768 - i
+    while i < catalog.len() && i < 16384
+        decreases 16384 - i
     {
         let right: usize = i + 1;
         if right >= catalog.len() { return false; }
@@ -435,8 +437,8 @@ fn indexed_import(catalog: &[u64], s: &[u8], name: usize, caller: usize, path: u
 
 fn indexed_record(catalog: &[u64], s: &[u8], name: usize, member: usize, start: usize) -> usize {
     let mut i: usize = start;
-    while i < catalog.len() && i < 32768
-        decreases 32768 - i
+    while i < catalog.len() && i < 16384
+        decreases 16384 - i
     {
         let right: usize = i + 1;
         if right >= catalog.len() { return 0; }
@@ -635,8 +637,8 @@ pub fn linear_in(catalog: &[u64], s: &[u8], code: usize) -> bool {
     let name = code - 100;
     let mut slot = type_index(&catalog);
     if slot != 0 {
-        while slot < catalog.len() && slot < 32768
-            decreases 32768 - slot
+        while slot < catalog.len() && slot < 16384
+            decreases 16384 - slot
         {
             let right = slot + 1;
             if right >= catalog.len() { return false; }
@@ -668,8 +670,8 @@ pub fn owned_record_in(catalog: &[u64], s: &[u8], code: usize) -> bool {
     let index: usize = type_index(&catalog);
     if index != 0 {
         let mut slot: usize = index;
-        while slot < catalog.len() && slot < 32768
-            decreases 32768 - slot
+        while slot < catalog.len() && slot < 16384
+            decreases 16384 - slot
         {
             let right: usize = slot + 1;
             if right >= catalog.len() { return true; }
@@ -728,6 +730,12 @@ pub fn result_payload(code: usize, success: bool) -> usize {
     if code >= 2440000100 && code <= 2456777316 {
         if success { return 56; }
         return code - 2440000000;
+    }
+    // Quotient 96 holds signed words. Its two disjoint bands retain
+    // the declaration identity of a record or a packed Copy enum.
+    if (code >= 3840000100 && code <= 3856777316) || (code >= 3860000100 && code <= 3876777316) {
+        if success { return 91; }
+        return code - 3840000000;
     }
     let part: usize = code / 40000000;
     if part < 6 || (part > 44 && part != 57 && part < 105) || part > 16777321 { return 0; }
@@ -805,7 +813,44 @@ pub fn byte_outcome(catalog: &[u64], s: &[u8], kind: usize) -> bool {
 }
 
 pub fn vector_outcome(catalog: &[u64], s: &[u8], kind: usize) -> bool {
-    return (kind >= 2440000100 && kind <= 2456777316) || byte_outcome(&catalog, &s, kind);
+    let payload = result_payload(kind, true);
+    return payload == 56 || payload == 91 || byte_outcome(&catalog, &s, kind);
+}
+
+// An error may own a single byte message after a Copy enum. Do not
+// extend byte_record: its callers can extract a standalone vector while
+// discarding the other fields. The error must move as a whole.
+fn message_record(catalog: &[u64], s: &[u8], key: usize) -> bool {
+    if key < 100 || key > 16777316 || key - 100 >= s.len() { return false; }
+    if !owned_record_in(&catalog, &s, key) || linear_in(&catalog, &s, key) { return false; }
+    let open = next(&s, key - 100);
+    if !at(&s, open, b"{") { return false; }
+    let mut tag = next(&s, open);
+    if at(&s, tag, b"pub") { tag = next(&s, tag); }
+    if !ident(&s, tag) || !at(&s, next(&s, tag), b":") { return false; }
+    let ann = param_annotation(&s, tag);
+    let kind = record_code(&catalog, &s, ann);
+    // A packed enum adds 20,000,000 to the declaration key. The
+    // declaration lookup checks the original Copy attribute.
+    if !is_enum(kind) || owned_record_in(&catalog, &s, kind - 20000000) { return false; }
+    let comma = next(&s, ann);
+    if !at(&s, comma, b",") { return false; }
+    let mut field = next(&s, comma);
+    if at(&s, field, b"pub") { field = next(&s, field); }
+    if !ident(&s, field) || same_token(&s, field, tag) || !at(&s, next(&s, field), b":") { return false; }
+    let vec = param_annotation(&s, field);
+    let left = next(&s, vec);
+    let item = next(&s, left);
+    let right = next(&s, item);
+    if !at(&s, vec, b"Vec") || !at(&s, left, b"<") || !at(&s, item, b"u8") || !at(&s, right, b">") { return false; }
+    let mut end = next(&s, right);
+    if at(&s, end, b",") { end = next(&s, end); }
+    return at(&s, end, b"}") && !at(&s, next(&s, end), b"invariant");
+}
+
+pub fn message_result(catalog: &[u64], s: &[u8], kind: usize) -> bool {
+    if (kind < 240000100 || kind > 256777316) && (kind < 3840000100 || kind > 3856777316) { return false; }
+    return message_record(&catalog, &s, result_payload(kind, false));
 }
 
 pub fn byte_record(s: &[u8], key: usize) -> bool {
@@ -983,8 +1028,8 @@ fn packed_result(ok: usize, err: usize) -> usize {
     return code;
 }
 
-// A successful vector may own bytes or words. Words require a
-// nominal scalar error. Nested byte buffers carry a signed error.
+// A successful vector may own bytes or words. Only signed words can
+// pair with an owned message. Nested byte buffers carry a signed error.
 fn vector_result(catalog: &[u64], s: &[u8], head: usize) -> usize {
     let close = queue_close(&s, head);
     if close < s.len() {
@@ -999,9 +1044,15 @@ fn vector_result(catalog: &[u64], s: &[u8], head: usize) -> usize {
     let middle: usize = next(&s, end);
     let failure: usize = next(&s, middle);
     if !at(&s, angle, b"<") || !at(&s, end, b">") || !at(&s, middle, b",") { return 0; }
-    if at(&s, item, b"u64") {
+    if at(&s, item, b"u64") || at(&s, item, b"i64") {
         let error = record_code(&catalog, &s, failure);
-        if !at(&s, next(&s, failure), b">") || !scalar_record(&s, error) || linear_in(&catalog, &s, error) { return 0; }
+        if !at(&s, next(&s, failure), b">") || linear_in(&catalog, &s, error) { return 0; }
+        if is_enum(error) {
+            if !at(&s, item, b"i64") || owned_record_in(&catalog, &s, error - 20000000) { return 0; }
+            return packed_result(91, error);
+        }
+        if !scalar_record(&s, error) && (!at(&s, item, b"i64") || !message_record(&catalog, &s, error)) { return 0; }
+        if at(&s, item, b"i64") { return packed_result(91, error); }
         return packed_result(56, error);
     }
     if !at(&s, item, b"u8") { return 0; }
@@ -1070,7 +1121,7 @@ pub fn result_code_in(catalog: &[u64], s: &[u8], open: usize) -> usize {
     let mut err: usize = scalar_word(&s, failure);
     if err == 0 {
         err = record_code(&catalog, &s, failure);
-        if ok == 1 && byte_record(&s, err) && at(&s, close, b">") && !linear_in(&catalog, &s, err) {
+        if ok == 1 && (byte_record(&s, err) || message_record(&catalog, &s, err)) && at(&s, close, b">") && !linear_in(&catalog, &s, err) {
             return packed_result(1, err);
         }
         if !is_enum(err) && (err < 100 || err > 16777316 || linear_in(&catalog, &s, err)) { return 0; }
@@ -1164,8 +1215,8 @@ fn local_form(catalog: &[u64], s: &[u8], ann: usize, pair: bool) -> usize {
     if at(&s, name, b"Vec") || at(&s, name, b"Result") || at(&s, name, b"Ok") || at(&s, name, b"Err") { return s.len(); }
     let mut slot: usize = type_index(&catalog);
     if slot != 0 {
-        while slot < catalog.len() && slot < 32768
-            decreases 32768 - slot
+        while slot < catalog.len() && slot < 16384
+            decreases 16384 - slot
         {
             let right: usize = slot + 1;
             if right >= catalog.len() { return s.len(); }
@@ -2493,7 +2544,7 @@ pub fn after_type_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
         let comma = optional_separator(&s, next(&s, q));
         return next(&s, next(&s, next(&s, comma)));
     }
-    if result_payload(t, true) == 15 || result_payload(t, true) == 56 {
+    if result_payload(t, true) == 15 || result_payload(t, true) == 56 || result_payload(t, true) == 91 {
         let item: usize = next(&s, next(&s, next(&s, q)));
         return next(&s, next(&s, next(&s, next(&s, next(&s, item)))));
     }
@@ -2610,8 +2661,8 @@ pub fn indexed_name(catalog: &[u64], s: &[u8], scope: usize, name: usize, is_con
         file = section(&catalog, &s, scope);
     } else if scope == 0 { file = s.len(); }
     let mut i: usize = start;
-    while i < catalog.len() && i < 32768
-        decreases 32768 - i
+    while i < catalog.len() && i < 16384
+        decreases 16384 - i
     {
         let right: usize = i + 1;
         if right >= catalog.len() { return s.len(); }
@@ -2941,9 +2992,31 @@ pub fn pair_source(catalog: &[u64], s: &[u8], decl: usize) -> usize {
     return f;
 }
 
+// A closed literal has no arguments, effects, contracts or other
+// statements. Keep this result kind out of all scalar type readers.
+fn literal_result(s: &[u8], fn_name: usize, form: usize) -> bool {
+    let brace = next(&s, form);
+    if !at(&s, first_param(&s, fn_name), b")") || !at(&s, brace, b"{") { return false; }
+    let mut literal = next(&s, brace);
+    let explicit = at(&s, literal, b"return");
+    if explicit { literal = next(&s, literal); }
+    if at(&s, literal, b"-") { literal = next(&s, literal); }
+    if decimal_body_end(&s, literal, false) == 0 { return false; }
+    let mut stop = skip(&s, numeric_end(&s, literal, false));
+    if explicit {
+        if !at(&s, stop, b";") { return false; }
+        stop = next(&s, stop);
+    }
+    return at(&s, stop, b"}");
+}
+
 pub fn result_type_in(catalog: &[u64], s: &[u8], fn_name: usize) -> usize {
     let p: usize = after_params(&s, fn_name);
     if at(&s, p, b"->") {
+        if at(&s, next(&s, p), b"f64") {
+            if fn_name < s.len() && literal_result(&s, fn_name, next(&s, p)) { return 16777510; }
+            return 0;
+        }
         let t: usize = type_code_in(&catalog, &s, next(&s, p));
         if t == 0 && at(&s, next(&s, p), b"(") {
             let pair = paired_arrays(&catalog, &s, next(&s, p));
@@ -2994,6 +3067,7 @@ fn after_result(catalog: &[u64], s: &[u8], fn_name: usize) -> usize {
     let p: usize = after_params(&s, fn_name);
     if at(&s, p, b"->") {
         let form = next(&s, p);
+        if at(&s, form, b"f64") { return next(&s, form); }
         if at(&s, form, b"(") && returned_pair(result_type_in(&catalog, &s, fn_name)) != 0 { return next(&s, closing(&s, form)); }
         return after_type_in(&catalog, &s, form);
     }
@@ -3670,6 +3744,11 @@ pub fn buffer_conversion(catalog: &[u64], s: &[u8], name: usize, arg: usize) -> 
     let target = result_type_in(&catalog, &s, name);
     if target == 89 { return buffer_entry(&catalog, &s, name, arg) < s.len(); }
     if owned_outcome(&catalog, &s, target) { return shared_conversion(&catalog, &s, name, arg, target); }
+    // An owned message can move intact through a unary transformation.
+    // No sibling argument may retain a loan of its byte vector.
+    if target == arg && message_record(&catalog, &s, arg) {
+        return param_type_in(&catalog, &s, name, 0) == arg && param_type_in(&catalog, &s, name, 1) == 0;
+    }
     if !byte_record(&s, arg) { return child_conversion(&catalog, &s, name, arg, target); }
     if target == arg {
         return linear_buffer(&catalog, &s, param_type_in(&catalog, &s, name, 0)) == arg
@@ -4132,6 +4211,7 @@ pub fn signature(catalog: &[u64], s: &[u8], name: usize, proto: bool, inner: boo
     if linear_in(&catalog, &s, t) && linear_buffer(&catalog, &s, t) == 0 && !scalar_record(&s, t) { return false; }
     if t == 0 || (t > 6 && t != 18 && t != 27 && t != 28 && t != 39 && !returned_array(t) && t != 15 && t < 41) { return false; }
     if t == 2180000000 || t == 2180000001 { return false; }
+    if (result_payload(t, true) == 91 || message_result(&catalog, &s, t)) && !has_alloc(&catalog, &s, name) { return false; }
     if gate_key(t) != 0 || vector_pair(t) != 0 || row_key(t) != 0 { return false; }
     if (record_enum(t) || (owned_option(&catalog, &s, t) && !retained_option(&catalog, &s, t)) || owned_outcome(&catalog, &s, t) || slot_option(t) || t == 54 || t == 91 || t == 64 || t == 3760000085 || t == 3920000018 || t == 800000018) && !has_alloc(&catalog, &s, name) { return false; }
     if t == 56 && !has_alloc(&catalog, &s, name) {

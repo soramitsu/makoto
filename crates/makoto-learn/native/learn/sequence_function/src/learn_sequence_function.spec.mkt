@@ -1,0 +1,750 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_decoder::{Decoder, Head};
+use learn_sequence_guard::{GuardedRows, is_taken};
+use learn_sequence_rows::{FIVE, NONE, Row, Rows, START};
+use learn_sequence_program::{Function, GO};
+
+// Decoders with a learned stop function over the current row, the fixed encoder context and the
+// complete zero-based position. Neither a program nor a table guarantees accuracy on inputs outside
+// the training data.
+//
+// Each row is tested before it is emitted. The complete previous model row drives the next row.
+// `decoder.length` is unused. The safety limit always applies, and without one it is
+// `learn_sequence_guard::DEFAULT_LIMIT`.
+
+/// The accepted rows of a decoder. Every step takes the decoder and the function, which must be the
+/// same ones each time. The position is never truncated.
+#[derive(Copy)]
+pub struct FunctionRows {
+    pub inner: GuardedRows,
+    /// Whether the number of rows is known, so that no row needs a test.
+    pub counted: bool,
+}
+
+/// At most `limit` rows for a context. Assumes that the function and the decoder are valid for its
+/// width.
+pub fn started(function: &Function, decoder: &Decoder, context: &[u8], limit: usize) -> FunctionRows
+    ensures !result.inner.done && result.inner.index == 0;
+
+example started(
+    Function { steps: [], keys: [] },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    0,
+) == FunctionRows {
+    inner: GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 0,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: false,
+    },
+    counted: true,
+};
+example started(
+    Function { steps: [], keys: [] },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    0,
+) != FunctionRows {
+    inner: GuardedRows {
+        inner: Rows {
+            inputs: START,
+            context_width: 0,
+            row: NONE,
+            alternates: false,
+            other: NONE,
+            remaining: 1,
+        },
+        context: [0, 0, 0, 0],
+        index: 0,
+        done: true,
+    },
+    counted: false,
+};
+
+/// Take the next row. `None` at the first row that the function stops, and from then on.
+pub fn taken(rows: &mut FunctionRows, decoder: &Decoder, function: &Function) -> Option<Row>
+    ensures old(rows).inner.done ==> result == None
+    ensures rows.inner.inner.remaining <= old(rows).inner.inner.remaining
+    ensures is_taken(result) ==> rows.inner.inner.remaining < old(rows).inner.inner.remaining;
+
+example taken(
+    FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    } => FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Function { steps: [], keys: [] },
+) == None;
+example taken(
+    FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    } => FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Function { steps: [], keys: [] },
+) != Some(FIVE);
+
+/// Collect the remaining rows with checked sizes. `None` if they do not fit into memory.
+pub fn collected(rows: &mut FunctionRows, decoder: &Decoder, function: &Function) -> Option<Vec<u8>>
+    uses alloc
+    ensures old(rows).inner.done
+        ==> match result {
+            Some(v) => v.len() == 0,
+            None => true,
+        };
+
+example collected(
+    FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    } => FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Function { steps: [], keys: [] },
+) == Some([]);
+example collected(
+    FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    } => FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: true,
+        },
+        counted: false,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    Function { steps: [], keys: [] },
+) != Some([5]);
+
+/// The accepted rows for a context as contiguous bytes.
+pub fn generate(function: &Function, decoder: &Decoder, context: &[u8], limit: usize) -> Option<Vec<
+    u8,
+>>
+    uses alloc
+    ensures context.len() > 4 ==> result == None;
+
+example generate(
+    Function { steps: [], keys: [] },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [0, 0, 0, 0, 0],
+    1,
+) == None;
+example generate(
+    Function { steps: [], keys: [] },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [0, 0, 0, 0, 0],
+    1,
+) != Some([]);
+
+/// A graph encoder with clipped-sum pooling and a learned stop test.
+pub struct GraphModel {
+    pub network: learn_hidden_graph::MultiNetwork,
+    pub decoder: Decoder,
+    pub function: Function,
+}
+
+impl GraphModel {
+    pub fn valid(&self) -> bool
+        ensures result ==> 0 < self.network.node_weights.len();
+
+    /// Encode one graph and generate rows on demand until the first stop or the safety limit.
+    /// `None` for an invalid model or input. The error is a refused allocation.
+    pub fn stream(&self, graph: &Graph, limit: Option<usize>) -> Result<
+        Option<FunctionRows>,
+        Failure,
+    >
+        uses alloc
+        ensures graph.root >= graph.nodes.len()
+            ==> match result {
+                Ok(x) => match x {
+                    Some(_) => false,
+                    None => true,
+                },
+                Err(_) => false,
+            };
+
+    /// The accepted rows as contiguous bytes. `None` also if they do not fit into memory.
+    pub fn predict_flat(&self, graph: &Graph, limit: Option<usize>) -> Result<
+        Option<Vec<u8>>,
+        Failure,
+    >
+        uses alloc
+        ensures graph.root >= graph.nodes.len() ==> result == Ok(None);
+
+    pub fn predict(&self, graph: &Graph, limit: Option<usize>) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    >
+        uses alloc
+        ensures graph.root >= graph.nodes.len() ==> result == Ok(None);
+
+    /// Whether both have the same network, decoder and stop test.
+    pub fn same(&self, other: &GraphModel) -> bool
+        ensures self.function.steps.len() != other.function.steps.len() ==> !result;
+}
+
+example GraphModel::valid(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+) == false;
+example GraphModel::valid(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+) != true;
+example GraphModel::stream(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Some(1),
+) == Ok(None);
+example GraphModel::stream(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Some(1),
+) != Ok(
+    Some(FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: false,
+        },
+        counted: false,
+    }),
+);
+example GraphModel::predict_flat(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Some(1),
+) == Ok(None);
+example GraphModel::predict_flat(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Some(1),
+) != Ok(Some([]));
+example GraphModel::predict(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Some(1),
+) == Ok(None);
+example GraphModel::predict(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    Some(1),
+) != Ok(Some([]));
+example GraphModel::same(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+) == true;
+example GraphModel::same(
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    GraphModel {
+        network: learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [GO], keys: [] },
+    },
+) != true;
+
+/// A postorder tree encoder with a learned stop test.
+pub struct TreeModel {
+    pub network: learn_hidden_fold::MultiNetwork,
+    pub decoder: Decoder,
+    pub function: Function,
+}
+
+impl TreeModel {
+    pub fn valid(&self) -> bool
+        ensures result ==> 0 < self.network.bias.len();
+
+    /// Encode one postorder tree and generate rows on demand until the first stop or the safety
+    /// limit. `None` for an invalid model or input.
+    pub fn stream(&self, nodes: &[Node], limit: Option<usize>) -> Result<
+        Option<FunctionRows>,
+        Failure,
+    >
+        uses alloc
+        ensures nodes.len() == 0
+            ==> match result {
+                Ok(x) => match x {
+                    Some(_) => false,
+                    None => true,
+                },
+                Err(_) => false,
+            };
+
+    /// The accepted rows as contiguous bytes. `None` also if they do not fit into memory.
+    pub fn predict_flat(&self, nodes: &[Node], limit: Option<usize>) -> Result<
+        Option<Vec<u8>>,
+        Failure,
+    >
+        uses alloc
+        ensures nodes.len() == 0 ==> result == Ok(None);
+
+    pub fn predict(&self, nodes: &[Node], limit: Option<usize>) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    >
+        uses alloc
+        ensures nodes.len() == 0 ==> result == Ok(None);
+
+    /// The accepted rows of every tree. Both the test and the decoder restart for each
+    /// consecutive tree. With limits there must be one per tree.
+    pub fn predict_forest_flat(
+        &self,
+        nodes: &[Node],
+        roots: &[usize],
+        limits: &Option<Vec<usize>>,
+    ) -> Result<Option<Vec<Vec<u8>>>, Failure>
+        uses alloc
+        ensures nodes.len() == 0 ==> result == Ok(None);
+
+    /// Whether both have the same network, decoder and stop test.
+    pub fn same(&self, other: &TreeModel) -> bool
+        ensures self.function.steps.len() != other.function.steps.len() ==> !result;
+}
+
+example TreeModel::valid(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+) == false;
+example TreeModel::valid(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+) != true;
+example TreeModel::stream(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    Some(1),
+) == Ok(None);
+example TreeModel::stream(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    Some(1),
+) != Ok(
+    Some(FunctionRows {
+        inner: GuardedRows {
+            inner: Rows {
+                inputs: START,
+                context_width: 0,
+                row: NONE,
+                alternates: false,
+                other: NONE,
+                remaining: 1,
+            },
+            context: [0, 0, 0, 0],
+            index: 0,
+            done: false,
+        },
+        counted: false,
+    }),
+);
+example TreeModel::predict_flat(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    Some(1),
+) == Ok(None);
+example TreeModel::predict_flat(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    Some(1),
+) != Ok(Some([]));
+example TreeModel::predict(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    Some(1),
+) == Ok(None);
+example TreeModel::predict(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    Some(1),
+) != Ok(Some([]));
+example TreeModel::predict_forest_flat(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    [],
+    None,
+) == Ok(None);
+example TreeModel::predict_forest_flat(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    [],
+    [],
+    None,
+) != Ok(Some([]));
+example TreeModel::same(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+) == true;
+example TreeModel::same(
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [], keys: [] },
+    },
+    TreeModel {
+        network: learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        },
+        decoder: Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+        function: Function { steps: [GO], keys: [] },
+    },
+) != true;

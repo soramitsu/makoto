@@ -1,0 +1,103 @@
+use ml_error::Error;
+
+/// Householder reflections, one at a time and in blocks. The factorizations of this package
+/// that use orthogonal matrices are built from these functions.
+///
+/// A reflection is `H = I - tau v v^T` with `v[0] = 1`. A table with `m` rows and `n` columns
+/// holds `k` of them, `k` at most `m` and `n`: column `j` has the elements of the `j`-th `v`
+/// below the diagonal, and its 1 stands for row `j`. They multiply to `Q = H_0 H_1 .. `.
+///
+/// The reflections are taken 32 at a time. Those of the columns `top` to `end` are
+/// `I - V T V^T`, where the columns of `V` are the vectors and `T` is an upper triangle:
+/// `t[j][j]` is the `tau` of the `j`-th of them, and above it
+/// `t[i][j] = -tau (t[i][i] g[i][j] + t[i][i+1] g[i+1][j] + ..)`, where `g = V^T V`. The
+/// triangles are kept in a table with `k` rows and 32 columns, in the rows `top` to `end`.
+///
+/// To apply a block to a matrix `C`, `W = V^T C`, then `-T W` or `-T^T W`, and then its product
+/// with `V` is added to `C`. All these are sums in index order. A block of reflections does not
+/// round like the same reflections one after the other, so the number 32 is part of every
+/// result that is computed with them.
+
+/// The reflections in a block.
+pub const PANEL: usize = 32;
+
+/// What `reflection` found.
+#[derive(Copy)]
+pub struct Reflection {
+    pub tau: f64,
+    /// The first element of the reflected vector. The others are zero.
+    pub beta: f64,
+}
+
+/// The reflection that turns `x` into a multiple of the first unit vector. `x` holds the vector
+/// before and `v` after. `beta` is the norm of `x` with the sign opposite to `x[0]`,
+/// `tau = (beta - x[0]) / beta`, and `v[i] = x[i] / (x[0] - beta)`. When all elements but the
+/// first are zero, nothing is reflected: `tau` is 0 and `beta` is `x[0]`.
+pub fn reflection(x: &mut [f64]) -> Reflection
+    ensures x.len() == old(x).len();
+
+/// `A = A - tau v (v^T A)` for the columns `left` to `right` of a table of `v.len()` rows. `w`
+/// is overwritten with `v^T A` in those columns.
+pub fn reflect_rows(
+    a: &mut [f64],
+    cols: usize,
+    left: usize,
+    right: usize,
+    tau: f64,
+    v: &[f64],
+    w: &mut [f64],
+)
+    requires a.len() == v.len() * cols && w.len() == cols && left <= right && right <= cols
+    ensures a.len() == old(a).len()
+    ensures w.len() == old(w).len();
+
+/// Factor `a = Q R` in place in blocks. `R` is left on and above the diagonal, the reflections
+/// below it, and their triangles in `blocks`.
+pub fn reduce(a: &mut [f64], m: usize, n: usize, k: usize, blocks: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32
+    ensures a.len() == old(a).len()
+    ensures blocks.len() == old(blocks).len();
+
+/// Fill `blocks` for reflections that were made one at a time and have the factors `taus`.
+pub fn form_blocks(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    taus: &[f64],
+    blocks: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires a.len() == m * n && k <= m && k <= n && taus.len() == k && blocks.len() == k * 32
+    ensures blocks.len() == old(blocks).len();
+
+/// `C = Q C`, or `C = Q^T C`, for a table `c` with `m` rows and `p` columns.
+pub fn multiply(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    blocks: &[f64],
+    transposed: bool,
+    c: &mut [f64],
+    p: usize,
+) -> Result<(), Error>
+    uses alloc
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32 && c.len() == m * p
+    ensures c.len() == old(c).len();
+
+/// The first `k` columns of `Q`, in a table with `m` rows and `k` columns. It gives the bits
+/// of `multiply` for the first columns of the identity, but for the sign of zeros, with half
+/// the work.
+pub fn fill_columns(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    blocks: &[f64],
+    q: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32 && q.len() == m * k
+    ensures q.len() == old(q).len();

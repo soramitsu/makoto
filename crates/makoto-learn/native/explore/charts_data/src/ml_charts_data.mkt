@@ -1,0 +1,293 @@
+use ml_buffer::Buffer;
+use ml_charts_text::count;
+use ml_random::{Rng, sample, seeded};
+use ml_real::is_finite;
+use ml_sort::argsort;
+use ml_vec::{copied, filled, push};
+
+pub fn numbers(name: &[u8], values: &[f64]) -> Result<Numbers, Error> {
+    let mut out: Vec<f64> = vec_new();
+    let mut missing: usize = 0;
+    let mut infinite: usize = 0;
+    for i in 0..values.len() {
+        let x = values[i];
+        if is_finite(x) {
+            push(&mut out, x)?;
+        } else {
+            push(&mut out, 0.0 / 0.0)?;
+            if x == x {
+                infinite = infinite +% 1;
+            } else {
+                missing = missing +% 1;
+            }
+        }
+    }
+    Ok(
+        Numbers {
+            name: copied(&name)?,
+            values: out,
+            used: values.len() -% missing -% infinite,
+            missing: missing,
+            infinite: infinite,
+            dates: false,
+        },
+    )
+}
+
+pub fn present(x: &Numbers) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.values.len() {
+        if x.values[i] == x.values[i] {
+            push(&mut out, x.values[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn as_numbers(counts: &[usize]) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..counts.len() {
+        push(&mut out, counts[i] as% f64)?;
+    }
+    Ok(out)
+}
+
+pub fn drawn_rows(n: usize, most: usize) -> Result<Vec<bool>, Error> {
+    if n <= most {
+        return filled(n, true);
+    }
+    let mut keep = filled(n, false)?;
+    let mut g: Rng = seeded(1);
+    let rows = sample(n, most, &mut g)?;
+    mark_all(&mut keep, &rows);
+    Ok(keep)
+}
+
+fn mark_all(keep: &mut [bool], rows: &[usize])
+    ensures keep.len() == old(keep).len()
+{
+    for i in 0..rows.len()
+        invariant keep.len() == old(keep).len()
+    {
+        if rows[i] < keep.len() {
+            keep[rows[i]] = true;
+        }
+    }
+}
+
+/// Count the codes, and return how many are no positions in `counts`.
+fn tally(codes: &[usize], counts: &mut [usize]) -> usize {
+    let mut missing: usize = 0;
+    for i in 0..codes.len() {
+        let k = codes[i];
+        if k < counts.len() {
+            counts[k] = counts[k] +% 1;
+        } else {
+            missing = missing +% 1;
+        }
+    }
+    missing
+}
+
+pub fn levels(name: &[u8], names: Vec<Vec<u8>>, codes: &[usize]) -> Result<Levels, Error> {
+    let n = names.len();
+    let mut counts = filled(n, 0usize)?;
+    let missing = tally(&codes, &mut counts);
+    let mut own: Vec<usize> = vec_new();
+    for i in 0..codes.len() {
+        push(&mut own, if codes[i] < n { codes[i] } else { n })?;
+    }
+    Ok(
+        Levels {
+            name: copied(&name)?,
+            names: names,
+            counts: counts,
+            codes: own,
+            missing: missing,
+            others: 0,
+        },
+    )
+}
+
+/// Write the place of each position of `order` into `places`. False if one has no place or two.
+fn turned(order: &[usize], places: &mut [usize], none: usize) -> bool {
+    for i in 0..order.len() {
+        let k = order[i];
+        if k >= places.len() {
+            return false;
+        }
+        if places[k] != none {
+            return false;
+        }
+        places[k] = i;
+    }
+    true
+}
+
+fn looked_up(xs: &[usize], i: usize, none: usize) -> usize {
+    if i < xs.len() { xs[i] } else { none }
+}
+
+pub fn reordered(l: &Levels, order: &[usize]) -> Result<Levels, Error> {
+    let none = order.len();
+    let mut places = filled(l.names.len(), none)?;
+    let fits = turned(&order, &mut places, none);
+    if !fits {
+        return Err(Error::Domain);
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0..order.len() {
+        if order[i] < l.names.len() {
+            push(&mut names, copied(&l.names[order[i]])?)?;
+        }
+    }
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..l.codes.len() {
+        push(&mut codes, looked_up(&places, l.codes[i], none))?;
+    }
+    let mut made = levels(&l.name, names, &codes)?;
+    made.others = l.others;
+    Ok(made)
+}
+
+pub fn by_count(l: &Levels) -> Result<Vec<usize>, Error> {
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0..l.counts.len()
+        invariant keys.len() == i
+    {
+        push(&mut keys, u64::MAX -% l.counts[i] as u64)?;
+    }
+    argsort(&keys)
+}
+
+pub fn occurring(l: &Levels) -> Result<Levels, Error> {
+    let mut order: Vec<usize> = vec_new();
+    for i in 0..l.counts.len() {
+        if l.counts[i] > 0 {
+            push(&mut order, i)?;
+        }
+    }
+    reordered(&l, &order)
+}
+
+/// Mark the first `most` positions of `order`.
+fn chosen(order: &[usize], most: usize, marks: &mut [bool]) {
+    for i in 0..order.len() {
+        if i < most && order[i] < marks.len() {
+            marks[order[i]] = true;
+        }
+    }
+}
+
+pub fn gathered(l: Levels, most: usize) -> Result<Levels, Error> {
+    if most < 2 {
+        return Err(Error::Domain);
+    }
+    let n = l.names.len();
+    if n <= most {
+        return Ok(l);
+    }
+    let order = by_count(&l)?;
+    let mut keep = filled(n, false)?;
+    chosen(&order, most - 1, &mut keep);
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut places: Vec<usize> = vec_new();
+    for i in 0..n {
+        if i < keep.len() && keep[i] && i < l.names.len() {
+            push(&mut places, names.len())?;
+            push(&mut names, copied(&l.names[i])?)?;
+        } else {
+            push(&mut places, most - 1)?;
+        }
+    }
+    let mut last = Buffer::new();
+    count(&mut last, n - (most - 1));
+    last.text(" others");
+    push(&mut names, last.finish()?)?;
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..l.codes.len() {
+        push(&mut codes, looked_up(&places, looked_up(&l.codes, i, n), most))?;
+    }
+    let mut made = levels(&l.name, names, &codes)?;
+    made.others = n - (most - 1);
+    Ok(made)
+}
+
+/// Turn counts into the places where each group begins, and return their sum.
+fn heaped(counts: &mut [usize]) -> usize {
+    let mut sum: usize = 0;
+    for i in 0..counts.len() {
+        let n = counts[i];
+        counts[i] = sum;
+        sum = sum +% n;
+    }
+    sum
+}
+
+/// Put each number at the next free place of its level.
+fn place_all(xs: &[f64], codes: &[usize], next: &mut [usize], out: &mut [f64]) {
+    for i in 0..codes.len() {
+        let k = codes[i];
+        if i < xs.len() && k < next.len() {
+            let x = xs[i];
+            let at = next[k];
+            if x == x && at < out.len() {
+                out[at] = x;
+                next[k] = at + 1;
+            }
+        }
+    }
+}
+
+pub fn split(x: &Numbers, l: &Levels) -> Result<Split, Error> {
+    let n = x.values.len();
+    if l.codes.len() != n {
+        return Err(Error::Shape);
+    }
+    let levels = l.names.len();
+    let mut s = Split {
+        values: vec_new(),
+        starts: vec_new(),
+        without_level: 0,
+        without_number: 0,
+        without_both: 0,
+    };
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0..n {
+        if i < l.codes.len() && i < x.values.len() {
+            let k = l.codes[i];
+            let there = x.values[i] == x.values[i];
+            if there && k < levels {
+                push(&mut seen, k)?;
+            } else {
+                if there {
+                    s.without_level = s.without_level +% 1;
+                } else {
+                    if k < levels {
+                        s.without_number = s.without_number +% 1;
+                    } else {
+                        s.without_both = s.without_both +% 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut next = filled(levels, 0usize)?;
+    tally(&seen, &mut next);
+    let total = heaped(&mut next);
+    s.starts = copied(&next)?;
+    push(&mut s.starts, total)?;
+    let mut out = filled(total, 0.0)?;
+    place_all(&x.values, &l.codes, &mut next, &mut out);
+    s.values = out;
+    Ok(s)
+}
+
+pub fn part(s: &Split, k: usize) -> Result<Vec<f64>, Error> {
+    let end = looked_up(&s.starts, k +% 1, 0);
+    let from = looked_up(&s.starts, k, end);
+    if from <= end && end <= s.values.len() {
+        return copied(&s.values[from..end]);
+    }
+    Ok(vec_new())
+}

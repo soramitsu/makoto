@@ -1,0 +1,196 @@
+use ml_neighbors_heap::{arrange, unwind};
+use ml_neighbors_scan::{gather, scan_all};
+use ml_neighbors_walk::{walk, walk_around};
+use ml_vec::{filled, row_fits};
+
+fn unwind_all(ds: &mut [f64], rows: &mut [usize], count: usize, k: usize)
+    requires ds.len() == count * k && rows.len() == count * k
+    ensures ds.len() == old(ds).len()
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..count
+        invariant ds.len() == count * k
+        invariant rows.len() == count * k
+    {
+        proof {
+            row_fits(i as int, count as int, k as int);
+        }
+        unwind(&mut ds[i * k..i * k + k], &mut rows[i * k..i * k + k]);
+    }
+}
+
+/// The queries one after the other in a tree.
+fn walk_all(
+    s: &Store,
+    t: &Tree,
+    queries: &[f64],
+    count: usize,
+    dims: usize,
+    owner: &[usize],
+    own: bool,
+    ds: &mut [f64],
+    rows: &mut [usize],
+    k: usize,
+) -> bool
+    requires stored(s) && fits(t, s.dims as int) && t.nodes > 0 && dims == s.dims
+    requires queries.len() == count * dims && owner.len() == count
+    requires ds.len() == count * k && rows.len() == count * k && k > 0
+    ensures ds.len() == old(ds).len()
+    ensures rows.len() == old(rows).len()
+{
+    let mut whole: bool = true;
+    for i in 0..count
+        invariant ds.len() == count * k
+        invariant rows.len() == count * k
+    {
+        let o = owner[i];
+        if o < count {
+            proof {
+                row_fits(i as int, count as int, dims as int);
+                row_fits(o as int, count as int, k as int);
+            }
+            let done = walk(
+                &t,
+                &s,
+                &queries[i * dims..i * dims + dims],
+                if own { usize::MAX } else { o },
+                &mut ds[o * k..o * k + k],
+                &mut rows[o * k..o * k + k],
+            );
+            whole = whole && done;
+        }
+    }
+    whole
+}
+
+pub fn nearest_all(
+    s: &Store,
+    t: &Tree,
+    a: &Asked,
+    own: bool,
+    ds: &mut [f64],
+    rows: &mut [usize],
+    k: usize,
+) -> bool {
+    let mut whole: bool = true;
+    if t.nodes == 0 {
+        scan_all(&s, &a.rows, a.count, &a.owner, own, &mut ds, &mut rows, k);
+    } else {
+        whole = walk_all(&s, &t, &a.rows, a.count, s.dims, &a.owner, own, &mut ds, &mut rows, k);
+    }
+    unwind_all(&mut ds, &mut rows, a.count, k);
+    whole
+}
+
+/// The points around one query, in order, appended to the lists.
+fn gather_one(
+    s: &Store,
+    t: &Tree,
+    q: &[f64],
+    skipped: usize,
+    radius: f64,
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+    requires stored(s) && fits(t, s.dims as int) && q.len() == s.dims
+{
+    let mut near: Vec<f64> = vec_new();
+    let mut found: Vec<usize> = vec_new();
+    if t.nodes == 0 {
+        gather(&s, 0, s.panels, &q, skipped, radius, &mut near, &mut found)?;
+    } else {
+        walk_around(&t, &s, &q, skipped, radius, &mut near, &mut found)?;
+    }
+    if near.len() != found.len() {
+        return Err(Error::Shape);
+    }
+    arrange(&mut near, &mut found);
+    ml_vec::extend(&mut ds, &near)?;
+    ml_vec::extend(&mut rows, &found)
+}
+
+/// The query that belongs to each row of the answer, the inverse of `owner`.
+fn invert(owner: &[usize], place: &mut [usize])
+    requires owner.len() == place.len()
+    ensures place.len() == old(place).len()
+{
+    for i in 0..owner.len()
+        invariant place.len() == old(place).len()
+    {
+        let o = owner[i];
+        if o < place.len() {
+            place[o] = i;
+        }
+    }
+}
+
+/// The lists for the rows of the answer in turn. `offsets[i + 1]` receives the end of list `i`.
+fn gather_all(
+    s: &Store,
+    t: &Tree,
+    queries: &[f64],
+    count: usize,
+    dims: usize,
+    place: &[usize],
+    own: bool,
+    radius: f64,
+    offsets: &mut [usize],
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+    requires stored(s) && fits(t, s.dims as int) && dims == s.dims && queries.len() == count * dims
+    requires place.len() == count && offsets.len() == count + 1
+    ensures offsets.len() == old(offsets).len()
+{
+    for i in 0..count
+        invariant offsets.len() == count + 1
+    {
+        let p = place[i];
+        if p < count {
+            proof {
+                row_fits(p as int, count as int, dims as int);
+            }
+            let skipped = if own { usize::MAX } else { i };
+            gather_one(
+                &s,
+                &t,
+                &queries[p * dims..p * dims + dims],
+                skipped,
+                radius,
+                &mut ds,
+                &mut rows,
+            )?;
+        }
+        offsets[i + 1] = rows.len();
+    }
+    Ok(())
+}
+
+pub fn around_all(
+    s: &Store,
+    t: &Tree,
+    a: &Asked,
+    own: bool,
+    radius: f64,
+    offsets: &mut [usize],
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error> {
+    let mut place = filled(a.count, 0usize)?;
+    invert(&a.owner, &mut place);
+    gather_all(
+        &s,
+        &t,
+        &a.rows,
+        a.count,
+        s.dims,
+        &place,
+        own,
+        radius,
+        &mut offsets,
+        &mut ds,
+        &mut rows,
+    )
+}

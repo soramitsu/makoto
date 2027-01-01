@@ -1,0 +1,140 @@
+use ml_error::Error;
+use ml_model_choice::{Band, Place};
+
+/// Local polynomial regression: the curve at `x` is the value there of the constant, the straight
+/// line or the parabola fitted by least squares to the observations nearer to `x` than the
+/// bandwidth `h`, with the weights `w K((x_i - x) / h)`.
+///
+/// The degree 0 gives the local weighted mean (Nadaraya and Watson), which is drawn towards the
+/// data at the ends of the range and in slopes. The degree 1 follows a slope and the ends. The
+/// degree 2 also follows a bend, and is less smooth for the same bandwidth.
+///
+/// A window with `k` different predictors of positive weight determines a polynomial of a degree
+/// up to `k - 1`. Where that is below the degree asked for, the lower one is used, and `lowered`
+/// counts these places. Where a window holds no observation there is no value.
+///
+/// **Standard errors** are not Bayesian here. The curve is a weighted sum of the responses, and
+/// its error is that of this sum for fixed predictors: `s sqrt(sum l_i^2 / w_i)`. Limits from it
+/// are for the *mean of the fitted curve*, which differs from the true one where that bends
+/// within a window. So they hold the true curve less often than their level says when the
+/// bandwidth is wide.
+///
+/// A place whose window holds up to 128 different predictors is computed from them with
+/// polynomials that are orthogonal on the window. For wider windows the sums come from a tree of
+/// blocks of 32 predictors, `ml_model_local_tree`, so a place costs a time that grows with the
+/// logarithm of the number of predictors in the window, and not with that number.
+
+#[derive(Copy)]
+pub enum LocalKernel {
+    /// `1 - u^2`.
+    Epanechnikov,
+    /// `(1 - u^2)^2`.
+    Biweight,
+}
+
+/// How the bandwidth is chosen.
+#[derive(Copy)]
+pub enum Width {
+    /// This bandwidth, in the units of the predictor. Infinite for one polynomial through all.
+    Fixed(f64),
+    /// The bandwidth that gives this sum of the leverages.
+    Freedom(f64),
+    /// The least generalized cross-validation score, as `ml_model_choice::Smoothing::Generalized`.
+    Generalized,
+    /// The least mean square error of predicting each observation from the others.
+    LeaveOneOut,
+}
+
+#[derive(Copy)]
+pub struct Options {
+    /// 0, 1 or 2.
+    pub degree: usize,
+    pub kernel: LocalKernel,
+    pub width: Width,
+}
+
+/// The degree 1, the kernel of Epanechnikov and `Width::LeaveOneOut`.
+pub fn defaults() -> Options
+    ensures result.degree == 1;
+
+/// From this many different predictors on, the search for a bandwidth uses `SAMPLE` of them, at
+/// even steps in their order, with the rows that belong to them. The curve at each of these is
+/// that of all data.
+pub const SAMPLE: usize = 5000;
+
+#[derive(Copy)]
+pub struct Statistics {
+    /// The number of observations of positive weight, `n`.
+    pub observations: usize,
+    pub distinct: usize,
+    /// The bandwidth in use.
+    pub bandwidth: f64,
+    /// The sum of the leverages, `p`.
+    pub freedom: f64,
+    /// `n - 2 p` plus the sum of the squares `w_i l_j^2 / w_j` over all pairs of rows: the factor
+    /// of the variance in the mean of `residual_squares`, when the curve has no systematic error.
+    pub residual_freedom: f64,
+    pub residual_squares: f64,
+    /// `residual_squares / residual_freedom`.
+    pub variance: f64,
+    pub generalized: f64,
+    /// Infinite when a leverage is 1 to within 1e-9: the other observations say nothing about a
+    /// place that no other window reaches.
+    pub leave_one_out: f64,
+    /// At how many of the different predictors the degree was lowered or no value was found.
+    pub lowered: usize,
+    pub trials: usize,
+    /// Whether the search ended at an end of its range.
+    pub edge: bool,
+}
+
+pub struct Local {
+    /// The different predictors in increasing order, as in `ml_model_points::Points`.
+    pub xs: Vec<f64>,
+    /// The curve at each of them, its slope, and the standard error of the value.
+    pub values: Vec<f64>,
+    pub slopes: Vec<f64>,
+    pub errors: Vec<f64>,
+    /// The weighted means of the responses at each of `xs`, and the sums of the weights. With them
+    /// `at` computes the curve elsewhere.
+    pub means: Vec<f64>,
+    pub weights: Vec<f64>,
+    pub degree: usize,
+    pub kernel: LocalKernel,
+    /// The curve at each row of the data, `y` minus that, and the leverages.
+    pub fitted: Vec<f64>,
+    pub residuals: Vec<f64>,
+    pub leverages: Vec<f64>,
+    pub statistics: Statistics,
+}
+
+/// Fit the curve. `weights` are as for `ml_model_smooth::fit`.
+///
+/// The search goes from the bandwidth that leaves nearly one polynomial down to one that gives
+/// 95 of 100 possible degrees of freedom, in steps of a factor `2^(1/4)`, and then around the
+/// lowest scores. `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN
+/// in the data, a negative weight, fewer than two different predictors of positive weight, a degree
+/// above 2, a bandwidth that is not positive, and degrees of freedom that are not above
+/// `degree + 1` and below the number of different predictors.
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], o: &Options) -> Result<Local, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => c.fitted.len() == xs.len()
+            && c.residuals.len() == xs.len()
+            && c.leverages.len() == xs.len(),
+        Err(_) => true,
+    };
+
+/// The curve at `x`, computed from the data in its window, one after the other. `slope` is that of
+/// the local polynomial, 0 for the degree 0. `bend` is its second derivative, `slope_error` is NaN.
+/// NaN in every part where the window is empty.
+pub fn at(c: &Local, x: f64) -> Place;
+
+/// The curve at each of `xs` with limits of the given level, by the quantile of Student's t
+/// distribution with `residual_freedom`. See above for what they mean.
+pub fn band(c: &Local, xs: &[f64], level: f64) -> Result<Band, Error>
+    uses alloc
+    ensures match result {
+        Ok(b) => b.values.len() == xs.len() && b.low.len() == xs.len() && b.high.len() == xs.len(),
+        Err(_) => true,
+    };

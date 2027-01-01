@@ -1,0 +1,110 @@
+use learn_extrema_multiscale::{Model, RowModel, TrainingGroup};
+use learn_extrema_online::{Mode, online};
+use learn_extrema_pilot::{Group, PilotModel};
+use learn_extrema_series::complete_numbers;
+use learn_extrema_types::Direction;
+use learn_failure::put;
+use ml_trig::sin;
+
+/// The numbers `sin(i / width)`.
+fn wave(len: usize, width: f64) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..len {
+        put(&mut v, sin((i as% f64) / width))?;
+    }
+    Ok(v)
+}
+
+/// The recordings of a training group: a single one.
+fn single(row: Vec<f64>) -> Result<Vec<Vec<f64>>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Vec<f64>> = vec_new();
+    put(&mut v, row)?;
+    Ok(v)
+}
+
+fn events(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Each group might contain several stations observing one earthquake.
+    let samples = [0.0f64, 0.1, 1.4, 3.0, 2.0, 0.1, 0.0, 0.0];
+    let mut past: Vec<f64> = vec_new();
+    for i in 0..8usize {
+        put(&mut past, samples[i])?;
+    }
+    let recordings = single(past)?;
+    let rates = [200u32];
+    let seeds = [11u64, 12];
+    let group = TrainingGroup::measure(Direction::Max, 4, &rates, &recordings, &seeds)?;
+    let mut groups: Vec<TrainingGroup> = vec_new();
+    put(&mut groups, group)?;
+    let model = Model::fit(&groups)?;
+    let fresh = [0.0f64, 1.0, 3.0, 9.0, 6.0, 2.0, 1.0, 0.0];
+    let mut run = model.begin(8, 100, Some(17))?;
+    let got = complete_numbers(&mut run, &fresh)?;
+    r.expect("four calls", got.calls == 4);
+    Ok(())
+}
+
+fn rows(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let past = wave(4096, 100.0)?;
+    let recordings = single(past)?;
+    let seeds = [11u64, 12];
+    let group = TrainingGroup::measure_rows_up_to(Direction::Max, 64, &recordings, &seeds, 2048)?;
+    let mut groups: Vec<TrainingGroup> = vec_new();
+    put(&mut groups, group)?;
+    let short = RowModel::fit_up_to(&groups, 64)?;
+    let wide = RowModel::fit(&groups)?;
+    let fixed = RowModel::fixed_stride(Direction::Max, 64, 1024)?;
+    r.expect("the limits", short.start_rows() <= 64 && wide.start_rows() <= 2048);
+    r.expect("a fixed stride", fixed.start_rows() == 1024);
+    Ok(())
+}
+
+fn stages(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let s = online(Direction::Max, 64, 1024, Mode::Local)?;
+    let values = wave(8192, 20.0)?;
+    let got = learn_extrema_online::search_numbers(s, &values, Some(7))?;
+    r.expect("16 uniform calls of 64", got.found.uniform_calls == 16 && got.found.calls == 64);
+    let n: usize = got.decisions.len();
+    if n == 0 {
+        r.expect("a stage", false);
+        return Ok(());
+    }
+    r.expect("the first stage", got.decisions[0].calls == 24);
+    r.expect("the last stage", got.decisions[n - 1].next == 1);
+    Ok(())
+}
+
+fn pilots(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let past = wave(4096, 100.0)?;
+    let recordings = single(past)?;
+    let seeds = [101u64, 102, 103];
+    let group = Group::measure(Direction::Max, 64, &recordings, &seeds)?;
+    let groups: [Group; 1] = [group];
+    let model = PilotModel::fit(&groups)?;
+    let values = wave(8000, 50.0)?;
+    let got = learn_extrema_pilot::search_numbers(&model, &values, Some(7))?;
+    r.expect("16 uniform calls of 64", got.found.uniform_calls == 16 && got.found.calls == 64);
+    r.expect("a power of two", got.stride > 0 && got.stride & (got.stride -% 1) == 0);
+    Ok(())
+}
+
+pub fn documented_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    events(&mut r)?;
+    rows(&mut r)?;
+    stages(&mut r)?;
+    pilots(&mut r)
+}

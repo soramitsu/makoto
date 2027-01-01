@@ -1,0 +1,135 @@
+use ml_bounds::common;
+use ml_geometry::rect;
+use ml_plot_scale::{Scale, place};
+use ml_plot_theme::tint;
+use ml_real::{is_finite, max, min};
+use ml_vec::push;
+
+pub fn x_at(on: &Stage, x: f64) -> f64 {
+    let t = place(&on.x, x);
+    if on.turned {
+        return on.plot.bottom + t * (on.plot.top - on.plot.bottom);
+    }
+    on.plot.left + t * (on.plot.right - on.plot.left)
+}
+
+pub fn y_at(on: &Stage, y: f64) -> f64 {
+    let t = place(&on.y, y);
+    if on.turned {
+        return on.plot.left + t * (on.plot.right - on.plot.left);
+    }
+    on.plot.bottom + t * (on.plot.top - on.plot.bottom)
+}
+
+pub fn x_end(on: &Stage, x: f64) -> f64 {
+    let p = x_at(&on, x);
+    if p == p { p } else { beyond(&on.x, x, x_at(&on, on.x.from), x_at(&on, on.x.to)) }
+}
+
+pub fn y_end(on: &Stage, y: f64) -> f64 {
+    let p = y_at(&on, y);
+    if p == p { p } else { beyond(&on.y, y, y_at(&on, on.y.from), y_at(&on, on.y.to)) }
+}
+
+pub fn foot(on: &Stage, y: f64) -> f64 {
+    let p = y_at(&on, y);
+    if p == p { p } else { y_at(&on, min(on.y.from, on.y.to)) }
+}
+
+/// How far outside of the page an end without a place is drawn.
+const FAR: f64 = 1e5;
+
+/// A page coordinate far beyond the lower end of a logarithmic axis between the coordinates `a` and `b`,
+/// for a number `x` that is not above 0.
+fn beyond(m: &Mapping, x: f64, a: f64, b: f64) -> f64 {
+    match m.scale {
+        Scale::Log => {
+            if !is_finite(x) || x > 0.0 {
+                return 0.0 / 0.0;
+            }
+            let low = if m.from < m.to { a } else { b };
+            let high = if m.from < m.to { b } else { a };
+            if low < high { low - FAR } else { low + FAR }
+        }
+        _ => 0.0 / 0.0,
+    }
+}
+
+pub fn laid(on: &Stage, a: f64, b: f64) -> Point {
+    if on.turned { Point { x: b, y: a } } else { Point { x: a, y: b } }
+}
+
+pub fn spot(on: &Stage, x: f64, y: f64) -> Point {
+    laid(&on, x_at(&on, x), y_at(&on, y))
+}
+
+pub fn spots(on: &Stage, xs: &[f64], ys: &[f64]) -> Result<Vec<Point>, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, spot(&on, xs[i], ys[i]))?;
+    }
+    Ok(out)
+}
+
+/// A distance that nobody sees, and more than rounding makes.
+const HAIR: f64 = 0.001;
+
+pub fn visible(on: &Stage, p: Point) -> bool {
+    let r = on.plot;
+    p.x >= r.left - HAIR && p.x <= r.right + HAIR && p.y >= r.bottom - HAIR && p.y <= r.top + HAIR
+}
+
+pub fn block(on: &Stage, a0: f64, a1: f64, b0: f64, b1: f64) -> Option<Rect> {
+    if !(f64_abs(a0) + f64_abs(a1) + f64_abs(b0) + f64_abs(b1) < 1e150) {
+        return None;
+    }
+    let p = laid(&on, a0, b0);
+    let q = laid(&on, a1, b1);
+    common(rect(p.x, p.y, q.x, q.y), on.plot)
+}
+
+pub fn color_of(m: &Mark, on: &Stage, t: &Theme, weight: f64) -> Rgba {
+    let c = match m.look.color {
+        Some(c) => c,
+        None => on.color,
+    };
+    let w = match m.look.weight {
+        Some(w) => w,
+        None => weight,
+    };
+    if w == 1.0 { c } else { tint(&t, c, w) }
+}
+
+pub fn width_of(m: &Mark, usual: f64) -> f64 {
+    match m.look.width {
+        Some(w) => w,
+        None => usual,
+    }
+}
+
+pub fn pattern_of(m: &Mark, on: &Stage) -> Pattern {
+    match m.look.pattern {
+        Some(p) => p,
+        None => on.pattern,
+    }
+}
+
+pub fn marker_of(m: &Mark, on: &Stage) -> Marker {
+    match m.look.marker {
+        Some(k) => k,
+        None => on.marker,
+    }
+}
+
+pub fn size_of(m: &Mark, usual: f64, n: usize) -> f64 {
+    if let Some(s) = m.look.size {
+        return s;
+    }
+    if n <= 60 {
+        return usual;
+    }
+    max(usual * f64_sqrt(f64_sqrt(60.0 / n as% f64)), 0.7)
+}

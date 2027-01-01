@@ -283,6 +283,64 @@ loopback:
 
 ## Conformance
 
+```sh
+BIN=target/toolchain sh libraries/tokio/conformance/run.sh
+```
+
+The script builds `names/`, `tls/` and the peer, makes the test certificates
+and runs the checks below. `CHECKED=1` checks contracts while the programs
+run. `SANITIZE=1` adds the address and undefined behavior sanitizers. It needs
+`openssl` and `curl`.
+
+- `names_corpus.sh NAMES PEER [SEED CASES]` compares the name and certificate
+  checks of `tls_names` with `peer/`, a reference that uses only the standard
+  library. It was ported from the Python model of webpki in
+  `names_corpus.py` at revision 924fb0a69 and draws the same random cases.
+  `peer/webpki.txt` is webpki's own table. `cases/inet_pton.gz` holds the
+  answers of macOS's `inet_pton` for the 20,037 hosts of the default corpus
+  (seed 1), which the same Python file recorded through `socket.inet_pton`.
+- `tls_matrix.sh TLS PEER CERTIFICATES` runs 46 cases against the `openssl`
+  command, curl and the program itself. See below.
+- `echo_clients.sh ECHO PEER [WAVES]` runs waves of 64 concurrent clients
+  against `echo/`.
+
+`build.sh` builds one program for the scripts of `tokio`, `actix_web`, `tonic`,
+`reqwest` and `websocket`. The package driver refuses the `[runtime]` table of
+a manifest. `build.sh` leaves it out of the copy that it builds, so the
+programs run with the fixed settings of the self-hosted runtime: a thread for
+each task and at most 127 handles.
+
+The self-hosted compiler refuses `echo/` and `sync/`, because a task cannot
+capture a `TcpStream` or a `Slot`. Both need the native `kamotsu`. `run.sh` says
+that they did not run. With `ECHO=PROGRAM` it runs the clients against a native
+build of `echo/`, which passed with 3 waves of 64 clients. `sync/` was not run
+when the scripts were written.
+
+The TLS cases need `curl` and the OpenSSL that `pkg-config` names. The curl of
+macOS (LibreSSL 3.3.6) cannot read the request for a client certificate that
+OpenSSL 4 sends, also when `openssl s_server` sends it. The case "curl
+--http1.1 (client cert, TLS 1.3 negotiated)" does not run then and the script
+prints NOT RUN. Set `PKG_CONFIG_PATH` to the `pkgconfig` directory of OpenSSL
+3.5 to run all 46.
+
+On the current sources one of the 46 cases fails, "tls_server_no_client_auth:
+s_client without cert", with status -22, and `run.sh` exits 1.
+`TcpStream::tls_server_no_client_auth` always returns -EINVAL, because it calls
+`os_tls_server` with no client roots and the runtime refuses that. A fix that
+calls `os_tls_server_no_client_auth` is prepared but not applied.
+
+Two expectations differ from those of `tls_matrix.py`:
+
+- A certificate without a SAN and a partial wildcard (four cases) were refused
+  by `tls_names` after the handshake, with status 0. The runtime now makes
+  OpenSSL refuse them in the handshake, with status -100. Either status passes.
+- `openssl s_client -verify_hostname localhost.` ended with verify code 62.
+  OpenSSL 4 refuses the option and prints nothing. Either passes.
+
+The rest of this section and the tables of checks further down record the
+runs of 2026-12-18 and 2026-12-19. The Python programs that they name are at
+revision 924fb0a69.
+
 Toolchain `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`,
 run from `libraries/tokio` on 2026-12-18 (shared machine, load ~340-385).
 

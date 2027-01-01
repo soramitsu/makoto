@@ -1,0 +1,63 @@
+// The signature and nonce readers of iroha_data_model 9df9eeff, before they
+// were rewritten. Only pub and the postconditions were added. The SHA-256 of
+// each function without them is
+//   decode_signature 85f432ad3fceebcee79417d7aebc08ecd6962ab9e87729a5d0c2e26a983d5c0c
+//   optional_nonzero ffc7178049600ee2fbfb7840b56c0732b400288974eaf9bd5bf7b07eaf82e1bc
+use payload::Layout;
+
+pub fn decode_signature(data: &[u8]) -> Option<[u8; 64]>
+    ensures data.len() == 0 ==> result == None
+{
+    let bytes = match payload::read_field(&data, 0, data.len(), Layout::Compact) {
+        Some(s) => s,
+        None => {
+            return None;
+        }
+    };
+    if bytes.end != data.len() {
+        return None;
+    }
+    let count = match payload::read_word(&data, bytes.start, bytes.end, 8) {
+        Some(w) => w,
+        None => {
+            return None;
+        }
+    };
+    if count.value != 64 {
+        return None;
+    }
+    let mut sig = [0u8; 64];
+    let end = payload::read_array(&data, count.next, bytes.end, Layout::Compact, &mut sig);
+    if end != Some(bytes.end) {
+        return None;
+    }
+    Some(sig)
+}
+
+pub fn optional_nonzero(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    layout: Layout,
+    width: usize,
+) -> Option<u64>
+    ensures data.len() == 0 ==> result == None
+{
+    let field = match payload::read_option(&data, start, end, layout) {
+        Some(value) => value,
+        None => {
+            return None;
+        }
+    };
+    if field.end != end {
+        return None;
+    }
+    // Zero denotes an absent option internally. A present zero must be rejected.
+    if field.tag == 0 {
+        return Some(0);
+    }
+    match payload::read_nonzero(&data, field.start, field.end, width) {
+        Some(word) => if word.next == end { Some(word.value) } else { None },
+        None => None,
+    }
+}

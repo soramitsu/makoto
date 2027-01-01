@@ -1,0 +1,484 @@
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use cells::lifetime;
+use listing::digits_end;
+use listing::line_end;
+use listing::name_end;
+use note::marks;
+use note::push;
+use note::push_mark;
+use note::refuse;
+use note::refuse_line;
+
+const LIMIT: usize = 1099511627776;
+
+pub fn tally(rows: &mut Counts, name: &[u8]) -> Option<()> {
+    let id = intern(&mut rows.names,&name)?;
+    if id == rows.values.len() { push(&mut rows.values,0)?; }
+    if id >= rows.values.len() { return None; }
+    let n = rows.values[id];
+    if n > LIMIT { return None; }
+    rows.values[id] = n+1;
+    Some(())
+}
+
+fn push_span(rows: &mut Vec<[usize;3]>, row: [usize;3]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+pub fn combined(lists: &[Listing]) -> Option<Bodies> {
+    let mut out = Bodies { names: pool(), spans: vec_new(), twice: vec_new() };
+    for t in 0usize..lists.len() {
+        for f in 0usize..lists[t].bodies.len() {
+            let name = entry(&lists[t].names,f)?;
+            let span = lists[t].bodies[f];
+            let id = intern(&mut out.names,&name)?;
+            if id == out.spans.len() {
+                push_span(&mut out.spans,[t,span[0],span[1]])?;
+                push_mark(&mut out.twice,false)?;
+            } else {
+                if id >= out.spans.len() || id >= out.twice.len() { return None; }
+                out.spans[id] = [t,span[0],span[1]];
+                out.twice[id] = true;
+            }
+        }
+    }
+    if out.twice.len() != out.spans.len() { return None; }
+    Some(out)
+}
+
+// The position after a literal, if the text has it at p.
+fn after(text: &[u8], p: usize, literal: &[u8]) -> Option<usize>
+    ensures match result { Some(q) => q == p+literal.len() && q <= text.len(), None => true, }
+{
+    if p > text.len() || text.len()-p < literal.len() { return None; }
+    let end = p+literal.len();
+    if !equal(&text[p..end],&literal) { return None; }
+    Some(end)
+}
+
+// A local name with a number, as in %12.
+fn local(text: &[u8], p: usize) -> Option<usize>
+    ensures match result { Some(q) => p < q && q <= text.len(), None => true, }
+{
+    let start = after(&text,p,b"%")?;
+    let end = digits_end(&text,start);
+    if end <= start { return None; }
+    Some(end)
+}
+
+// A local or global name without dots.
+fn place(text: &[u8], p: usize) -> Option<usize>
+    ensures match result { Some(q) => p < q && q <= text.len(), None => true, }
+{
+    if p >= text.len() || (text[p] != 37 && text[p] != 64) { return None; }
+    let end = name_end(&text,p+1,false);
+    if end <= p+1 { return None; }
+    Some(end)
+}
+
+pub fn vectors(text: &[u8], model: &Listing) -> Option<Pool> {
+    if model.bodies.len() > text.len() { return None; }
+    let mut out = pool();
+    let mark = b"  call void @create_lbits(ptr noundef @zghz3";
+    for f in 0usize..model.bodies.len() {
+        let span = model.bodies[f];
+        if span[0] > span[1] || span[1] > text.len() { return None; }
+        let end = span[1];
+        let mut p = span[0];
+        while p < end
+            invariant span[0] <= p
+            decreases end-p
+        {
+            let at = find(&text[span[0]..end],&mark,p-span[0]);
+            if at >= end-span[0] || end-span[0]-at <= mark.len() { break; }
+            let start = span[0]+at+mark.len();
+            if start < p || start > end { return None; }
+            let stop = digits_end(&text,start);
+            if stop > start && stop < end && text[stop] == 41 { intern(&mut out,&text[start..stop])?; }
+            if start <= p { return None; }
+            p = start;
+        }
+    }
+    Some(out)
+}
+
+pub fn descriptor(line: &[u8]) -> Option<[usize;4]> {
+    let start = after(&line,0,b"  ")?;
+    let end = local(&line,start)?;
+    let from = after(&line,end,b" = load [2 x i64], ptr ")?;
+    let stop = place(&line,from)?;
+    let last = after(&line,stop,b", align 8")?;
+    if last != line.len() || from <= end { return None; }
+    let parts = [start,end,from,stop];
+    Some(parts)
+}
+
+// The first scratch cell in a line that is in the pool, and how many are.
+struct Found { count: usize, first: [usize;2] }
+
+fn cells_in(line: &[u8], cells: &Pool) -> Found {
+    let mut out = Found { count: 0, first: [0,0] };
+    let mut p = 0usize;
+    while p < line.len()
+        invariant out.count <= p
+        decreases line.len()-p
+    {
+        if line[p] == 64 && starts_with(&line[p..line.len()],b"@zghz3") && line.len()-p > 6 {
+            let end = digits_end(&line,p+6);
+            if end > p+6 && end <= line.len() {
+                match locate(&cells,&line[p+6..end]) {
+                    Some(_) => {
+                        if out.count == 0 { out.first = [p,end]; }
+                        out.count = out.count+1;
+                    },
+                    None => (),
+                }
+            }
+        }
+        p += 1;
+    }
+    out
+}
+
+// The function in a call that passes one place as its first argument.
+fn receiver(line: &[u8]) -> Option<[usize;4]>
+    ensures match result {
+        Some(r) => r[0] < r[1] && r[1] <= r[2] && r[2] < r[3] && r[3] <= line.len(),
+        None => true,
+    }
+{
+    let start = after(&line,0,b"  call void @")?;
+    let end = name_end(&line,start,false);
+    let first = after(&line,end,b"(ptr noundef ")?;
+    let stop = place(&line,first)?;
+    if end <= start || stop >= line.len() || (line[stop] != 44 && line[stop] != 41) { return None; }
+    let parts = [start,end,first,stop];
+    Some(parts)
+}
+
+// One line that mentions a cell. The result counts a load.
+fn mention(line: &[u8], cells: &Pool, calls: &mut Counts) -> Option<bool> uses alloc,io {
+    let found = cells_in(&line,&cells);
+    if found.count == 0 { return Some(false); }
+    if found.count == 1 {
+        match descriptor(&line) {
+            Some(r) => { if r[2] == found.first[0] && r[3] == found.first[1] { return Some(true); } },
+            None => (),
+        }
+        match receiver(&line) {
+            Some(r) => {
+                if r[2] == found.first[0] && r[3] == found.first[1] {
+                    tally(&mut calls,&line[r[0]..r[1]])?;
+                    return Some(false);
+                }
+            },
+            None => (),
+        }
+    }
+    refuse_line(b"escaping scratch address ",&line);
+    None
+}
+
+pub fn receivers(text: &[u8], model: &Listing, cells: &Pool) -> Option<First> {
+    if model.bodies.len() > text.len() { return None; }
+    let mut out = First { calls: Counts { names: pool(), values: vec_new() }, loads: 0 };
+    for f in 0usize..model.bodies.len() {
+        let name = entry(&model.names,f)?;
+        if lifetime(&name) { continue; }
+        let span = model.bodies[f];
+        if span[0] > span[1] || span[1] > text.len() { return None; }
+        let mut p = span[0];
+        while p < span[1]
+            decreases span[1]-p
+        {
+            let end = line_end(&text,p);
+            if end < p || end > span[1] { return None; }
+            if find(&text[p..end],b"@zghz3",0) < end-p {
+                let load = mention(&text[p..end],&cells,&mut out.calls)?;
+                if out.loads > LIMIT { return None; }
+                if load { out.loads = out.loads+1; }
+            }
+            if end >= span[1] { break; }
+            p = end+1;
+        }
+    }
+    Some(out)
+}
+
+fn word_byte(c: u8) -> bool {
+    c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// How often a token occurs with a word boundary after it.
+fn mentions(line: &[u8], token: &[u8]) -> usize
+    ensures result <= line.len()
+{
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < line.len()
+        invariant n <= p && p <= line.len()
+        decreases line.len()-p
+    {
+        if token.len() > 0 && line.len()-p >= token.len() && line[p] == token[0] &&
+            starts_with(&line[p..line.len()],&token) {
+            let end = p+token.len();
+            if end >= line.len() || !word_byte(line[end]) { n += 1; }
+        }
+        p += 1;
+    }
+    n
+}
+
+// The lines of a body that use a token.
+fn uses_of(body: &[u8], token: &[u8]) -> Option<Vec<[usize;2]>> uses alloc {
+    let mut out: Vec<[usize;2]> = vec_new();
+    let mut p = 0usize;
+    while p < body.len()
+        decreases body.len()-p
+    {
+        let end = line_end(&body,p);
+        if end < p || end > body.len() { return None; }
+        if mentions(&body[p..end],&token) > 0 {
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,[p,end]);
+        }
+        if end >= body.len() { break; }
+        p = end+1;
+    }
+    Some(out)
+}
+
+// The slot in the line that spills the first argument.
+fn spilled(line: &[u8]) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] < r[1] && r[1] <= line.len(), None => true, }
+{
+    let start = after(&line,0,b"  store ptr %0, ptr ")?;
+    let end = local(&line,start)?;
+    let last = after(&line,end,b", align 8")?;
+    if last != line.len() { return None; }
+    let r = [start,end];
+    Some(r)
+}
+
+fn glued(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,&b);
+    put(&mut out,&c);
+    finish(out)
+}
+
+// The result of a load of a pointer or a number from one place.
+fn loaded(line: &[u8], kind: &[u8], from: &[u8]) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] < r[1] && r[1] <= line.len(), None => true, }
+{
+    let start = after(&line,0,b"  ")?;
+    let end = local(&line,start)?;
+    let a = after(&line,end,b" = load ")?;
+    let b = after(&line,a,&kind)?;
+    let c = after(&line,b,b", ptr ")?;
+    let d = after(&line,c,&from)?;
+    let last = after(&line,d,b", align 8")?;
+    if last != line.len() { return None; }
+    let r = [start,end];
+    Some(r)
+}
+
+fn stored(line: &[u8], to: &[u8]) -> bool {
+    match after(&line,0,b"  store i64 ") {
+        Some(start) => {
+            let mut p = start;
+            while p < line.len() && (line[p] == 37 || (line[p] >= 48 && line[p] <= 57))
+                invariant start <= p
+                decreases line.len()-p
+            {
+                p += 1;
+            }
+            if p <= start { return false; }
+            match after(&line,p,b", ptr ") {
+                Some(q) => {
+                    match after(&line,q,&to) {
+                        Some(r) => {
+                            match after(&line,r,b", align 8") { Some(last) => last == line.len(), None => false, }
+                        },
+                        None => false,
+                    }
+                },
+                None => false,
+            }
+        },
+        None => false,
+    }
+}
+
+// A field address of the descriptor: the result and the field number.
+fn element(line: &[u8], out: &[u8]) -> Option<[usize;3]>
+    ensures match result { Some(r) => r[0] < r[1] && r[1] <= line.len() && r[2] <= 1, None => true, }
+{
+    let start = after(&line,0,b"  ")?;
+    let end = local(&line,start)?;
+    let a = after(&line,end,b" = getelementptr inbounds nuw %struct.lbits, ptr ")?;
+    let b = after(&line,a,&out)?;
+    let c = after(&line,b,b", i32 0, i32 ")?;
+    if line.len()-c != 1 || (line[c] != 48 && line[c] != 49) { return None; }
+    let field = if line[c] == 49 { 1usize } else { 0usize };
+    let r = [start,end,field];
+    Some(r)
+}
+
+fn part(text: &[u8], r: [usize;2]) -> Option<Vec<u8>> uses alloc {
+    if r[0] > r[1] || r[1] > text.len() { return None; }
+    std::bytes::copy(&text[r[0]..r[1]])
+}
+
+// Every use of one field address. The length may change. The payload is
+// only read.
+fn field(body: &[u8], ptr: &[u8], own: &[u8], payload: bool, fields: &mut [usize;2]) -> Option<()> uses alloc,io {
+    let rows = uses_of(&body,&ptr)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let line = part(&body,r)?;
+        if equal(&line,&own) { continue; }
+        if payload {
+            if loaded(&line,b"ptr",&ptr) == None {
+                refuse_line(b"payload rebinding ",&line);
+                return None;
+            }
+            if fields[1] > LIMIT { return None; }
+            fields[1] = fields[1]+1;
+        } else {
+            if loaded(&line,b"i64",&ptr) == None && !stored(&line,&ptr) {
+                refuse_line(b"length use ",&line);
+                return None;
+            }
+            if fields[0] > LIMIT { return None; }
+            fields[0] = fields[0]+1;
+        }
+    }
+    Some(())
+}
+
+struct Todo { names: Vec<usize>, calls: Counts, fields: [usize;2] }
+
+fn again(todo: &mut Todo, all: &Bodies, name: &[u8]) -> Option<()> uses alloc,io {
+    match locate(&all.names,&name) {
+        Some(id) => push(&mut todo.names,id),
+        None => { refuse(b"undefined function ",&name); None },
+    }
+}
+
+// Every use of the descriptor's address after one load from its slot.
+fn follow(body: &[u8], out: &[u8], own: &[u8], todo: &mut Todo, all: &Bodies) -> Option<()> uses alloc,io {
+    let rows = uses_of(&body,&out)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        let line = part(&body,r)?;
+        if equal(&line,&own) { continue; }
+        if mentions(&line,&out) != 1 { refuse(b"repeated pointer",b""); return None; }
+        match receiver(&line) {
+            Some(c) => {
+                if equal(&line[c[2]..c[3]],&out) {
+                    let name = part(&line,[c[0],c[1]])?;
+                    again(&mut todo,&all,&name)?;
+                    tally(&mut todo.calls,&name)?;
+                    continue;
+                }
+            },
+            None => (),
+        }
+        match element(&line,&out) {
+            Some(e) => {
+                let ptr = part(&line,[e[0],e[1]])?;
+                field(&body,&ptr,&line,e[2] == 1,&mut todo.fields)?;
+            },
+            None => { refuse_line(b"unclassified output address ",&line); return None; },
+        }
+    }
+    Some(())
+}
+
+// The address arrives as the first argument and is kept in one slot.
+fn examine(body: &[u8], name: &[u8], todo: &mut Todo, all: &Bodies) -> Option<()> uses alloc,io {
+    let first = uses_of(&body,b"%0")?;
+    if first.len() != 1 { refuse(b"argument use in ",&name); return None; }
+    let initial = part(&body,first[0])?;
+    let place = match spilled(&initial) { Some(r) => r, None => { refuse(b"argument use in ",&name); return None; }, };
+    let slot = part(&initial,place)?;
+    let spill = uses_of(&body,&slot)?;
+    let wanted = glued(b"  ",&slot,b" = alloca ptr, align 8")?;
+    let mut good = false;
+    if spill.len() >= 2 {
+        let line = part(&body,spill[0])?;
+        good = equal(&line,&wanted) && spill[1][0] == first[0][0];
+    }
+    if !good { refuse(b"output spill ",&name); return None; }
+    for i in 2usize..spill.len() {
+        if i >= spill.len() { return None; }
+        let r = spill[i];
+        let fetch = part(&body,r)?;
+        match loaded(&fetch,b"ptr",&slot) {
+            Some(o) => {
+                let out = part(&fetch,o)?;
+                follow(&body,&out,&fetch,&mut todo,&all)?;
+            },
+            None => { refuse(b"slot use in ",&name); return None; },
+        }
+    }
+    Some(())
+}
+
+pub fn forwarded(texts: &[Vec<u8>], all: &Bodies, first: &Pool) -> Option<Reach> {
+    let mut todo = Todo { names: vec_new(), calls: Counts { names: pool(), values: vec_new() }, fields: [0usize;2] };
+    let mut seen = marks(all.spans.len())?;
+    let mut closure: Vec<usize> = vec_new();
+    for i in 0usize..size(&first) {
+        let name = entry(&first,i)?;
+        again(&mut todo,&all,&name)?;
+    }
+    let mut fuel = 1152921504606846976usize;
+    while fuel > 0 && todo.names.len() > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let last = todo.names.len()-1;
+        let id = vec_remove(&mut todo.names,last);
+        if id >= seen.len() || id >= all.spans.len() { return None; }
+        if seen[id] { continue; }
+        seen[id] = true;
+        push(&mut closure,id)?;
+        let name = entry(&all.names,id)?;
+        let span = all.spans[id];
+        if span[0] >= texts.len() || span[1] > span[2] || span[2] > texts[span[0]].len() { return None; }
+        examine(&texts[span[0]][span[1]..span[2]],&name,&mut todo,&all)?;
+    }
+    if todo.names.len() > 0 || closure.len() > all.spans.len() { return None; }
+    let mut fields = [0usize;2];
+    fields[0] = todo.fields[0];
+    fields[1] = todo.fields[1];
+    let mut calls = Counts { names: pool(), values: vec_new() };
+    for i in 0usize..todo.calls.values.len() {
+        if i >= todo.calls.values.len() { return None; }
+        let name = entry(&todo.calls.names,i)?;
+        let id = intern(&mut calls.names,&name)?;
+        if id != i { return None; }
+        push(&mut calls.values,todo.calls.values[i])?;
+    }
+    if closure.len() > all.spans.len() { return None; }
+    Some(Reach { closure: closure, calls: calls, fields: fields })
+}

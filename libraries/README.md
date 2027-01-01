@@ -86,7 +86,7 @@ It keeps the four original tests and adds 18 examples and a sign-extension
 test at the machine-word limit. Zero encodes in one byte. A zero return
 from `signed_le::encoded_len` means the required sign byte would make the
 length exceed `usize::MAX`. In that case `write` returns `None` and preserves
-the destination. The [wide slice check](conformance/num_bigint/check.py)
+the destination. The [wide slice check](conformance/num_bigint/check.sh)
 exercises this distinction under the 0.2 length bound.
 
 The release also holds a comparison with the Rust `num-bigint` 0.5.1 that
@@ -111,9 +111,9 @@ Each keeps its original manifest, public executable signatures and tests.
 | [`sm4`](patches/sm4-e7db59fb-proofs.patch) | 284 | 6 | All 32 round keys and the block transformation in both key orders |
 | `subtle` | 66 | 14 | Byte equality, initialized ranges, invalid extents and selection by a choice bit |
 
-For example, run `python3 -B scripts/check-services-libraries.py --package arrayvec --native`
+For example, run `sh scripts/check-services-libraries.sh --package arrayvec --native`
 to test the pinned export, verify its local unreviewed release and compare
-the cold locked rebuild. For every catalog entry the [runner](studies/qualification.py)
+the cold locked rebuild. For every catalog entry the [runner](studies/qualify.sh)
 matches the ordered goals to the receipt and checks the evidence directory
 against the receipt's addresses. Each certificate must agree with the coverage
 report on the proof base, ID, goal digest, rule and evidence profile. The
@@ -123,7 +123,7 @@ distinct profile under the package profile.
 The runner also changes the arithmetic evidence
 for one bounds check in each new export and recomputes its digest. The
 verifier must reject the modified weights at that goal. The
-[source checks](../scripts/check-services-libraries.py) also change
+[source checks](../scripts/check-services-libraries.sh) also change
 Subtle byte equality and the accumulation of differences across a range,
 hex digit order and error positions, HTTP case folding and acceptance,
 ChaCha20 rotation and subkey selection, SM4 round-key selection and
@@ -138,7 +138,7 @@ The decimal writer reserves one output byte per digit as it divides by
 ten. It writes the quotient first and the sign last. The largest magnitude
 requires 39 recursive levels. The runner changes the digit, write position,
 sign, carry, recursive limit and a short-buffer assertion in separate copies.
-Each [edit](conformance/itoa/check.py) must reopen the expected obligations.
+Each [edit](conformance/itoa/controls.tsv) must reopen the expected obligations.
 
 The releases of `itoa`, `sm3`, `http` and `sm4` also hold comparisons with
 Rust crates, in `conformance/compare.py`. They build those crates with
@@ -149,7 +149,7 @@ releases, use the service check.
 ```sh
 for name in itoa sm3 http sm4
 do
-    python3 -B scripts/check-services-libraries.py --package "$name" --native
+    sh scripts/check-services-libraries.sh --package "$name" --native
 done
 ```
 
@@ -209,14 +209,16 @@ kamotsu --package "$work/services/getrandom" test --native \
 ```
 
 To check all ten services exports and fifteen compatibility libraries, build the
-release compiler and run `python3 -B scripts/check-services-libraries.py`.
+[Makoto tools](../toolchain/README.md#start-without-rust), run
+`sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto`
+and then run `sh scripts/check-services-libraries.sh`.
 The following commands split the same run into four jobs.
 
 ```sh
-python3 -B scripts/check-services-libraries.py --standalone
-python3 -B scripts/check-services-libraries.py --package iroha_config
-python3 -B scripts/check-services-libraries.py --package iroha
-python3 -B scripts/check-services-libraries.py --package iroha_p2p
+sh scripts/check-services-libraries.sh --standalone
+sh scripts/check-services-libraries.sh --package iroha_config
+sh scripts/check-services-libraries.sh --package iroha
+sh scripts/check-services-libraries.sh --package iroha_p2p
 ```
 
 Add `--native` for checked native cases. The WebSocket run includes 14

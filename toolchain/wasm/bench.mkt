@@ -1,0 +1,40 @@
+// makoto-wasm-bench copy.wasm COUNT
+// Read the fixture once. Each run loads and validates the module, creates
+// fresh linear memory, runs generate and checks the bytes it wrote.
+use wasm_exec::Files;
+use wasm_vec::put_bytes;
+
+fn copy_once(tool: &[u8], inputs: &Files, outputs: &Files) uses alloc {
+    let mut x = wasm_exec::machine(wasm_exec::MAX_FUEL);
+    let mut made = wasm_exec::no_files();
+    let problem = wasm_run::run(&tool,&inputs,&outputs,&mut x,&mut made);
+    assert problem.len() == 0;
+    assert wasm_exec::file_count(&made) == 1;
+    assert std::bytes::equal(&made.names,&outputs.names);
+    assert std::bytes::equal(&made.data,&inputs.data);
+    assert wasm_exec::MAX_FUEL-x.fuel == 5;
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let tool = match std::file_args::read_argument(1,wasm_run::MAX_TOOL) {
+        Some(data) => data,
+        None => { eprint_bytes(b"cannot read copy.wasm\n"); return 2; },
+    };
+    let arg = match std::file_args::path_argument(2) {
+        Some(part) => part,
+        None => { eprint_bytes(b"usage: makoto-wasm-bench copy.wasm COUNT\n"); return 2; },
+    };
+    let count = match std::decimal::parse_u64(&arg) { Some(n) => n, None => 0u64, };
+    if count == 0 { eprint_bytes(b"expected a positive count\n"); return 2; }
+    let mut inputs = wasm_exec::no_files();
+    let mut outputs = wasm_exec::no_files();
+    wasm_exec::add_file(&mut inputs,b"input.txt",b"pub fn answer() -> u8 { 42 }\n");
+    wasm_exec::add_file(&mut outputs,b"src/out.mkt",b"");
+    for i in 0usize..count as usize { copy_once(&tool,&inputs,&outputs); }
+    let mut out: Vec<u8> = vec_new();
+    let runs = std::bytes::append_decimal(&mut out,count);
+    assert runs;
+    put_bytes(&mut out,b" runs, fuel 5 per run\n");
+    print_bytes(&out);
+    0
+}

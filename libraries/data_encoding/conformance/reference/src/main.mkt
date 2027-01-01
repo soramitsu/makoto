@@ -1,0 +1,558 @@
+// Records for the data_encoding harness and the lines it must print. The
+// decoder below is a transcription of data-encoding 2.11.1 (decode_base_mut,
+// decode_pad_mut, check_pad, check_trail) and shares no code with the
+// library. The random records repeat CPython's generator with seed 20261218.
+//
+//   data_encoding_reference records    records for the harness
+//   data_encoding_reference check      compare the harness output, print the counts
+//
+// Every text also goes through a transcription of CPython 3.12's b32decode.
+// Both decoders must agree on the bytes and on acceptance. The exceptions
+// are counted: Python ignores the unused bits of the last symbol and refuses
+// several padded blocks in one input.
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::mt19937::seed;
+use std::mt19937::below;
+
+const SAMPLES: usize = 20000;
+const EQUALS: u8 = 61;
+// The letters that the harness prints for the errors.
+const LENGTH: u8 = 76;
+const PADDING: u8 = 80;
+const SYMBOL: u8 = 83;
+const TRAILING: u8 = 84;
+
+struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+// The kind is 0 for a decoded text, or the letter of the error at a position.
+struct Outcome {
+    kind: u8,
+    at: usize,
+}
+
+struct Run {
+    check: bool,
+    failed: bool,
+    encoded: usize,
+    // Texts to decode, each after its length. They follow the other records.
+    texts: Vec<u8>,
+    decoded: usize,
+    plain: usize,
+    padded: usize,
+    trailing: usize,
+    concatenated: usize,
+    equals: usize,
+}
+
+fn draw(r: &mut Random, upper: usize) -> usize {
+    below(&mut r.state, &mut r.cursor, upper)
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+fn add_byte(out: &mut Vec<u8>, byte: u8) uses alloc {
+    let one = [byte];
+    add(&mut out, &one);
+}
+
+fn copied(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &data);
+    return out;
+}
+
+// ---- RFC 4648 base32 ----
+
+fn symbol(value: u32) -> u8 {
+    if value < 26 { 65 + value as u8 } else { 24 + value as u8 }
+}
+
+// The value of a symbol, or 32.
+fn value_of(c: u8) -> u32 {
+    if c >= 65 && c <= 90 { return (c - 65) as u32; }
+    if c >= 50 && c <= 55 { return (c - 24) as u32; }
+    32
+}
+
+fn encode(data: &[u8], pad: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut pending: u32 = 0;
+    let mut bits: u32 = 0;
+    for i in 0usize..data.len() {
+        pending = pending * 256 + data[i] as u32;
+        bits += 8;
+        while bits >= 5
+            decreases bits
+        {
+            bits -= 5;
+            add_byte(&mut out, symbol(pending >> bits));
+            pending = pending % (1u32 << bits);
+        }
+    }
+    if bits > 0 { add_byte(&mut out, symbol(pending << (5 - bits))); }
+    while pad && out.len() % 8 != 0
+        decreases (8 - out.len() % 8) % 8
+    {
+        add_byte(&mut out, EQUALS);
+    }
+    return out;
+}
+
+// Eight bits at a time, high bits first. The rest is dropped.
+fn symbols_to_bytes(text: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut pending: u32 = 0;
+    let mut bits: u32 = 0;
+    for i in 0usize..text.len() {
+        pending = pending * 32 + value_of(text[i]);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            add_byte(&mut out, (pending >> bits) as u8);
+            pending = pending % (1u32 << bits);
+        }
+    }
+}
+
+// ---- data-encoding ----
+
+fn accepted() -> Outcome {
+    Outcome { kind: 0, at: 0 }
+}
+
+fn bad_symbol(text: &[u8]) -> usize {
+    for i in 0usize..text.len() { if value_of(text[i]) == 32 { return i; } }
+    text.len()
+}
+
+fn base_decode(text: &[u8], out: &mut Vec<u8>) -> Outcome uses alloc {
+    let n = text.len();
+    let bad = bad_symbol(&text);
+    if bad < n { return Outcome { kind: SYMBOL, at: bad }; }
+    let unused = 5 * n % 8;
+    if unused > 0 && value_of(text[n - 1]) % (1u32 << (unused as u32)) != 0 {
+        return Outcome { kind: TRAILING, at: n - 1 };
+    }
+    symbols_to_bytes(&text, &mut out);
+    accepted()
+}
+
+fn decode_plain(text: &[u8], out: &mut Vec<u8>) -> Outcome uses alloc {
+    let rest = text.len() % 8;
+    if rest == 1 || rest == 3 || rest == 6 { return Outcome { kind: LENGTH, at: text.len() - 1 }; }
+    base_decode(&text, &mut out)
+}
+
+fn decode_padded(text: &[u8], out: &mut Vec<u8>) -> Outcome uses alloc {
+    let n = text.len();
+    if n % 8 != 0 { return Outcome { kind: LENGTH, at: n - n % 8 }; }
+    let mut start: usize = 0;
+    while start < n
+        decreases n - start
+    {
+        let bad = bad_symbol(&text[start..n]);
+        if bad == n - start {
+            symbols_to_bytes(&text[start..n], &mut out);
+            return accepted();
+        }
+        // Decode the blocks before the one with the first other byte.
+        let whole = bad / 8 * 8;
+        symbols_to_bytes(&text[start..start + whole], &mut out);
+        start += whole;
+        let length = stripped(&text[start..start + 8]);
+        if length == 0 || 5 * length % 8 >= 5 { return Outcome { kind: PADDING, at: start + length }; }
+        let found = base_decode(&text[start..start + length], &mut out);
+        if found.kind != 0 { return Outcome { kind: found.kind, at: start + found.at }; }
+        start += 8;
+    }
+    accepted()
+}
+
+// The length without the final equals signs.
+fn stripped(text: &[u8]) -> usize {
+    let mut n = text.len();
+    while n > 0 && text[n - 1] == EQUALS
+        decreases n
+    {
+        n -= 1;
+    }
+    n
+}
+
+// ---- CPython 3.12 base64.b32decode ----
+
+fn python(text: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if text.len() % 8 != 0 { return false; }
+    let n = stripped(&text);
+    let pads = text.len() - n;
+    if bad_symbol(&text[0..n]) < n { return false; }
+    if !(pads == 0 || pads == 1 || pads == 3 || pads == 4 || pads == 6) { return false; }
+    // The padding shifts zero bits in. Only whole bytes of the text remain.
+    symbols_to_bytes(&text[0..n], &mut out);
+    true
+}
+
+fn has_equals(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if text[i] == EQUALS { return true; } }
+    false
+}
+
+fn python_plain(text: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if has_equals(&text) { return false; }
+    let mut padded = copied(&text);
+    while padded.len() % 8 != 0
+        decreases (8 - padded.len() % 8) % 8
+    {
+        add_byte(&mut padded, EQUALS);
+    }
+    python(&padded, &mut out)
+}
+
+// ---- Expected lines ----
+
+fn text_of(out: &mut Writer) -> Vec<u8> uses alloc {
+    let done = take(&mut out);
+    let text: Vec<u8> = match done {
+        Some(bytes) => bytes,
+        None => { assert false; return vec_new(); }
+    };
+    return text;
+}
+
+fn encoded_part(line: &mut Writer, data: &[u8], pad: bool) uses alloc {
+    let text = encode(&data, pad);
+    put(&mut line, b"ok ");
+    number(&mut line, text.len() as u64);
+    put(&mut line, b" ");
+    put(&mut line, &text);
+}
+
+fn decoded_part(line: &mut Writer, found: &Outcome, bytes: &[u8]) uses alloc {
+    if found.kind != 0 {
+        let kind = [found.kind];
+        put(&mut line, b"err ");
+        put(&mut line, &kind);
+        put(&mut line, b" ");
+        number(&mut line, found.at as u64);
+        return;
+    }
+    put(&mut line, b"ok ");
+    number(&mut line, bytes.len() as u64);
+    put(&mut line, b" ");
+    for i in 0usize..bytes.len() {
+        number(&mut line, bytes[i] as u64);
+        put(&mut line, b",");
+    }
+}
+
+// Compare one line of standard input.
+fn answered(want: &[u8]) -> bool uses io, alloc {
+    let mut got: Vec<u8> = vec_new();
+    let mut left: usize = 4096;
+    while left > 0
+        decreases left
+    {
+        match read_byte() {
+            Some(b) => {
+                if b == 10 { left = 0; } else { add_byte(&mut got, b); left -= 1; }
+            }
+            None => { left = 0; }
+        }
+    }
+    if equal(&got, &want) { return true; }
+    eprint_bytes(b"got  ");
+    eprint_bytes(&got);
+    eprint_bytes(b"\nwant ");
+    eprint_bytes(&want);
+    eprint_bytes(b"\n");
+    false
+}
+
+fn fail(run: &mut Run, reason: &[u8], data: &[u8]) uses io, alloc {
+    let mut line = writer();
+    put(&mut line, &reason);
+    put(&mut line, b" for the bytes");
+    for i in 0usize..data.len() {
+        put(&mut line, b" ");
+        number(&mut line, data[i] as u64);
+    }
+    put(&mut line, b"\n");
+    let text = text_of(&mut line);
+    eprint_bytes(&text);
+    run.failed = true;
+}
+
+fn encode_record(run: &mut Run, data: &[u8]) uses io, alloc {
+    if run.failed { return; }
+    run.encoded += 1;
+    if !run.check {
+        let head = [0u8, data.len() as u8];
+        print_bytes(&head);
+        print_bytes(&data);
+        return;
+    }
+    let mut line = writer();
+    put(&mut line, b"E ");
+    encoded_part(&mut line, &data, true);
+    put(&mut line, b" | ");
+    encoded_part(&mut line, &data, false);
+    let want = text_of(&mut line);
+    let matched = answered(&want);
+    if !matched { fail(&mut run, b"The encodings differ", &data); }
+}
+
+fn later(run: &mut Run, text: &[u8]) uses alloc {
+    if text.len() > 255 { return; }
+    run.decoded += 1;
+    add_byte(&mut run.texts, text.len() as u8);
+    add(&mut run.texts, &text);
+}
+
+// The model and Python agree up to the documented differences.
+fn agrees(run: &mut Run, text: &[u8], pad: bool, found: &Outcome, bytes: &[u8]) -> bool uses alloc {
+    let mut other: Vec<u8> = vec_new();
+    let taken = if pad { python(&text, &mut other) } else { python_plain(&text, &mut other) };
+    if found.kind == 0 {
+        if pad { run.padded += 1; } else { run.plain += 1; }
+        if taken { return equal(&bytes, &other); }
+        run.concatenated += 1;
+        return pad && has_equals(&text[0..stripped(&text)]);
+    }
+    if taken { run.trailing += 1; }
+    !taken || found.kind == TRAILING
+}
+
+fn decode_record(run: &mut Run, text: &[u8]) uses io, alloc {
+    if run.failed { return; }
+    if !run.check {
+        let head = [1u8, text.len() as u8];
+        print_bytes(&head);
+        print_bytes(&text);
+        return;
+    }
+    let mut one: Vec<u8> = vec_new();
+    let mut two: Vec<u8> = vec_new();
+    let plain = decode_plain(&text, &mut one);
+    let padded = decode_padded(&text, &mut two);
+    let mut line = writer();
+    put(&mut line, b"D ");
+    decoded_part(&mut line, &plain, &one);
+    put(&mut line, b" | ");
+    decoded_part(&mut line, &padded, &two);
+    let want = text_of(&mut line);
+    let matched = answered(&want);
+    if !matched {
+        fail(&mut run, b"The decoded results differ", &text);
+        return;
+    }
+    let first = agrees(&mut run, &text, false, &plain, &one);
+    let second = agrees(&mut run, &text, true, &padded, &two);
+    if !first || !second { fail(&mut run, b"The reference and Python disagree", &text); }
+    // Python would accept these, but the unpadded alphabet has no equals sign.
+    let mut unused: Vec<u8> = vec_new();
+    if has_equals(&text) {
+        let read = python(&text, &mut unused);
+        if read { run.equals += 1; }
+    }
+}
+
+// ---- Corpus ----
+
+fn random_data(r: &mut Random, n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let byte = draw(&mut r, 256);
+        add_byte(&mut out, byte as u8);
+    }
+    return out;
+}
+
+fn insert(out: &mut Vec<u8>, at: usize, byte: u8) uses alloc {
+    add_byte(&mut out, byte);
+    let mut i = out.len() - 1;
+    while i > at
+        decreases i
+    {
+        slice_swap(&mut out, i - 1, i);
+        i -= 1;
+    }
+}
+
+fn mutate(r: &mut Random, text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copied(&text);
+    let n = out.len();
+    let kind = draw(&mut r, 10);
+    if kind == 0 && n > 0 {
+        // Python evaluates the new byte before its index.
+        let byte = draw(&mut r, 256);
+        let i = draw(&mut r, n);
+        out[i] = byte as u8;
+    } else if kind == 1 && n > 0 {
+        let i = draw(&mut r, n);
+        out[i] = out[i] | 32;
+    } else if kind == 2 && n > 0 {
+        let i = draw(&mut r, n);
+        out[i] = EQUALS;
+    } else if kind == 3 {
+        let i = draw(&mut r, n + 1);
+        let from = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=01890a";
+        let which = draw(&mut r, 39);
+        let byte = from[which];
+        insert(&mut out, i, byte);
+    } else if kind == 4 && n > 0 {
+        let i = draw(&mut r, n);
+        let mut shorter = copied(&text[0..i]);
+        add(&mut shorter, &text[i + 1..n]);
+        return shorter;
+    } else if kind == 5 && n > 0 {
+        let i = draw(&mut r, n);
+        return copied(&text[0..i]);
+    } else if kind == 6 {
+        let count = 1 + draw(&mut r, 8);
+        for i in 0usize..count { add_byte(&mut out, EQUALS); }
+    } else if kind == 7 && n > 0 {
+        // Set the lowest bit of the last symbol.
+        let last = stripped(&text);
+        if last > 0 { out[last - 1] = symbol((value_of(text[last - 1]) % 32) | 1); }
+    } else if kind == 8 {
+        let from = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=";
+        let count = draw(&mut r, 40);
+        let mut fresh: Vec<u8> = vec_new();
+        for i in 0usize..count {
+            let which = draw(&mut r, 33);
+            add_byte(&mut fresh, from[which]);
+        }
+        return fresh;
+    } else {
+        return copied(&text[0..stripped(&text)]);
+    }
+    if out.len() > 255 { return copied(&out[0..255]); }
+    return out;
+}
+
+fn variants(run: &mut Run, r: &mut Random, text: &[u8]) uses alloc {
+    later(&mut run, &text);
+    let once = mutate(&mut r, &text);
+    later(&mut run, &once);
+    let first = mutate(&mut r, &text);
+    let twice = mutate(&mut r, &first);
+    later(&mut run, &twice);
+}
+
+fn corpus(run: &mut Run) uses io, alloc {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    seed(&mut r.state, 20261218);
+    for n in 0usize..256 {
+        let data = random_data(&mut r, n);
+        encode_record(&mut run, &data);
+    }
+    for i in 0usize..SAMPLES {
+        let short = draw(&mut r, 16);
+        let medium = draw(&mut r, 64);
+        let long = draw(&mut r, 156);
+        let sizes = [short, medium, long];
+        let which = draw(&mut r, 3);
+        let n = sizes[which];
+        let data = random_data(&mut r, n);
+        encode_record(&mut run, &data);
+        let padded = encode(&data, true);
+        let plain = encode(&data, false);
+        variants(&mut run, &mut r, &padded);
+        variants(&mut run, &mut r, &plain);
+    }
+    // Several padded blocks in one input.
+    for i in 0usize..SAMPLES / 10 {
+        let count = 1 + draw(&mut r, 4);
+        let mut text: Vec<u8> = vec_new();
+        for j in 0usize..count {
+            let n = draw(&mut r, 12);
+            let data = random_data(&mut r, n);
+            let block = encode(&data, true);
+            add(&mut text, &block);
+        }
+        later(&mut run, &text);
+        let changed = mutate(&mut r, &text);
+        later(&mut run, &changed);
+    }
+    for pads in 0usize..9 {
+        for symbols in 0usize..9 - pads {
+            let mut low = [65u8; 8];
+            let mut high = [55u8; 8];
+            for i in symbols..symbols + pads {
+                low[i] = EQUALS;
+                high[i] = EQUALS;
+            }
+            later(&mut run, &low[0..symbols + pads]);
+            later(&mut run, &high[0..symbols + pads]);
+        }
+    }
+    for i in 0usize..256 {
+        let byte = i as u8;
+        let pair = [byte, byte];
+        let block = [77u8, 89, byte, EQUALS, EQUALS, EQUALS, EQUALS, EQUALS];
+        later(&mut run, &pair);
+        later(&mut run, &block);
+    }
+    decode_all(&mut run);
+}
+
+fn decode_all(run: &mut Run) uses io, alloc {
+    let texts = mem_replace(&mut run.texts, vec_new());
+    let mut at: usize = 0;
+    while at < texts.len()
+        decreases texts.len() - at
+    {
+        let end = at + 1 + texts[at] as usize;
+        decode_record(&mut run, &texts[at + 1..end]);
+        at = end;
+    }
+}
+
+fn count(name: &[u8], value: usize) uses io {
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(value as u64);
+    println();
+}
+
+fn main() -> u8 uses io, env, alloc {
+    let mut mode = [0u8; 8];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut mode);
+    let more = os_arg(2, &mut extra);
+    let check = n == 5 && equal(&mode[0..5], b"check");
+    if more != -2 || !(check || (n == 7 && equal(&mode[0..7], b"records"))) {
+        eprint_bytes(b"usage: data_encoding_reference records | check\n");
+        return 2;
+    }
+    let mut run = Run {
+        check: check, failed: false, encoded: 0, texts: vec_new(), decoded: 0,
+        plain: 0, padded: 0, trailing: 0, concatenated: 0, equals: 0,
+    };
+    corpus(&mut run);
+    if run.failed { return 1; }
+    if !check { return 0; }
+    if read_byte() != None {
+        eprint_bytes(b"The harness printed more than one line per record.\n");
+        return 1;
+    }
+    count(b"encode records", run.encoded);
+    count(b"decode records", run.decoded);
+    count(b"unpadded accepted", run.plain);
+    count(b"padded accepted", run.padded);
+    count(b"trailing", run.trailing);
+    count(b"concatenated", run.concatenated);
+    count(b"nopad-equals", run.equals);
+    0
+}

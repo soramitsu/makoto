@@ -1,0 +1,196 @@
+use ml_geometry::{Affine, compose, quarter, rect, scaled, shifted};
+use ml_paint::{Rule, dashed, faded, fill, grey, hex, line, outlined, pen, stroke};
+
+pub fn paper(width: f64, height: f64) -> Scene {
+    let mut s = Scene::new(width, height);
+    s.background(grey(1.0));
+    s
+}
+
+pub fn lines() -> Scene {
+    let mut s = paper(300.0, 200.0);
+    s.describe("Lines & <caps>", "Every cap, join and dash");
+    for i in 0..3usize {
+        let y = 180.0 - 22.0 * i as% f64;
+        let mut p = Path::new();
+        p.move_to(20.0, y);
+        p.line_to(90.0, y);
+        let mut t = pen(hex(0x0072B2), 12.0);
+        t.cap = cap(i);
+        s.draw(&p, line(t));
+        s.draw(&p, stroke(grey(1.0), 0.75));
+        let mut v = Path::new();
+        let x = 120.0 + 60.0 * i as% f64;
+        v.move_to(x, 130.0);
+        v.line_to(x + 18.0, 180.0);
+        v.line_to(x + 36.0, 130.0);
+        let mut u = pen(hex(0xD55E00), 10.0);
+        u.join = join(i);
+        s.draw(&v, line(u));
+        s.draw(&v, stroke(grey(1.0), 0.75));
+    }
+    // The same corner beyond the miter limit is beveled.
+    let mut sharp = Path::new();
+    sharp.move_to(20.0, 90.0);
+    sharp.line_to(60.0, 96.0);
+    sharp.line_to(20.0, 102.0);
+    let mut t = pen(grey(0.0), 4.0);
+    s.draw(&sharp, line(t));
+    let mut far = Path::new();
+    far.add(&sharp, shifted(60.0, 0.0));
+    t.miter = 20.0;
+    s.draw(&far, line(t));
+    dashes(&mut s);
+    let mut c = Path::new();
+    c.move_to(160.0, 80.0);
+    c.curve_to(180.0, 120.0, 260.0, 40.0, 280.0, 100.0);
+    s.draw(&c, stroke(hex(0x009E73), 2.0));
+    s
+}
+
+pub fn cap(i: usize) -> Cap {
+    match i {
+        0 => Cap::Butt,
+        1 => Cap::Round,
+        _ => Cap::Square,
+    }
+}
+
+pub fn join(i: usize) -> Join {
+    match i {
+        0 => Join::Miter,
+        1 => Join::Round,
+        _ => Join::Bevel,
+    }
+}
+
+fn dashes(s: &mut Scene)
+    uses alloc
+{
+    let two = [8.0, 4.0];
+    let one = [6.0];
+    let four = [10.0, 3.0, 2.0, 3.0];
+    let dots = [0.0, 5.0];
+    for i in 0..5usize {
+        let mut p = Path::new();
+        let y = 70.0 - 12.0 * i as% f64;
+        p.move_to(20.0, y);
+        p.line_to(140.0, y);
+        let mut t = pen(grey(0.2), 2.0);
+        match i {
+            0 => {
+                t.dash = dashed(&two, 0.0);
+            }
+            1 => {
+                t.dash = dashed(&two, -4.0);
+            }
+            2 => {
+                t.dash = dashed(&one, 0.0);
+            }
+            3 => {
+                t.dash = dashed(&four, 5.0);
+            }
+            _ => {
+                t.dash = dashed(&dots, 0.0);
+                t.cap = Cap::Round;
+            }
+        }
+        s.draw(&p, line(t));
+    }
+}
+
+pub fn star() -> Path {
+    let mut p = Path::new();
+    p.move_to(0.0, 20.0);
+    p.line_to(11.756, -16.18);
+    p.line_to(-19.021, 6.18);
+    p.line_to(19.021, 6.18);
+    p.line_to(-11.756, -16.18);
+    p.close();
+    p
+}
+
+pub fn areas() -> Scene {
+    let mut s = paper(200.0, 150.0);
+    let shape = star();
+    let mut a = Path::new();
+    a.add(&shape, shifted(40.0, 110.0));
+    s.draw(&a, outlined(hex(0xF0E442), pen(grey(0.0), 1.0)));
+    let mut b = Path::new();
+    b.add(&shape, shifted(100.0, 110.0));
+    let mut odd = outlined(hex(0xF0E442), pen(grey(0.0), 1.0));
+    if let Some(f) = odd.fill {
+        let mut g = f;
+        g.rule = Rule::EvenOdd;
+        odd.fill = Some(g);
+    }
+    s.draw(&b, odd);
+    // A square with a square hole that runs the other way.
+    let mut h = Path::new();
+    h.rect(rect(140.0, 90.0, 180.0, 130.0));
+    h.move_to(150.0, 100.0);
+    h.line_to(150.0, 120.0);
+    h.line_to(170.0, 120.0);
+    h.line_to(170.0, 100.0);
+    h.close();
+    s.draw(&h, fill(hex(0xCC79A7)));
+    // Half of a translucent line lies over the fill of its own path.
+    let mut q = Path::new();
+    q.rect(rect(20.0, 20.0, 80.0, 70.0));
+    s.draw(&q, outlined(faded(hex(0x0072B2), 0.5), pen(faded(hex(0xD55E00), 0.5), 12.0)));
+    let mut o = Path::new();
+    o.rect(rect(50.0, 40.0, 130.0, 60.0));
+    s.draw(&o, fill(faded(grey(0.0), 0.25)));
+    s
+}
+
+pub fn groups() -> Scene {
+    let mut s = paper(200.0, 200.0);
+    let mut square = Path::new();
+    square.rect(rect(0.0, 0.0, 40.0, 40.0));
+    // Two overlapping squares, blended one by one and as a whole.
+    let blue = hex(0x0072B2);
+    s.begin(shifted(10.0, 140.0), 1.0);
+    s.draw(&square, fill(faded(blue, 0.5)));
+    s.begin(shifted(15.0, 10.0), 1.0);
+    s.draw(&square, fill(faded(blue, 0.5)));
+    s.end();
+    s.end();
+    s.begin(shifted(90.0, 140.0), 0.5);
+    s.draw(&square, fill(blue));
+    s.begin(shifted(15.0, 10.0), 1.0);
+    s.draw(&square, fill(blue));
+    s.end();
+    s.end();
+    // A shear within a quarter turn. The marker line shows the direction of x.
+    let shear = Affine { a: 1.0, b: 0.0, c: 0.5, d: 1.0, e: 0.0, f: 0.0 };
+    s.begin(compose(shear, compose(ml_geometry::turned(quarter(1)), shifted(60.0, 70.0))), 1.0);
+    s.draw(&square, fill(hex(0x56B4E9)));
+    let mut axis = Path::new();
+    axis.move_to(0.0, 0.0);
+    axis.line_to(40.0, 0.0);
+    s.draw(&axis, stroke(hex(0xD55E00), 3.0));
+    s.end();
+    // Stripes within a star, by both rules.
+    let shape = star();
+    for i in 0..2usize {
+        let x = 95.0 + 55.0 * i as% f64;
+        let rule: Rule = if i == 0 { Rule::NonZero } else { Rule::EvenOdd };
+        s.begin_clip(compose(scaled(1.2, 1.2), shifted(x, 95.0)), 1.0, &shape, rule);
+        for k in 0..12usize {
+            let mut bar = Path::new();
+            let y = -24.0 + 4.0 * k as% f64;
+            bar.rect(rect(-24.0, y, 24.0, y + 2.0));
+            s.draw(&bar, fill(hex(0x009E73)));
+        }
+        s.end();
+    }
+    // One unit is 100 points in this group, so its coordinates need more digits.
+    s.begin(compose(scaled(100.0, 100.0), shifted(20.0, 10.0)), 1.0);
+    let mut wave = Path::new();
+    wave.move_to(0.0, 0.0);
+    wave.curve_to(0.33333333, 0.6, 0.66666667, -0.3, 1.0, 0.31234567);
+    s.draw(&wave, stroke(grey(0.0), 0.01));
+    s.end();
+    s
+}

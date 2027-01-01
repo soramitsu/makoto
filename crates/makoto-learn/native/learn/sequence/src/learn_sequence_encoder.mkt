@@ -1,0 +1,372 @@
+use learn_failure::put;
+use learn_graph_layer::clip;
+use learn_hidden_fold::schema;
+use learn_hidden_readout::Vector;
+use learn_matrix::{is_identity, is_zero, within};
+
+pub fn graph_encoder(net: &learn_hidden_graph::MultiNetwork) -> bool {
+    if !net.valid() {
+        return false;
+    }
+    net.readout.len() == net.node_weights.len() && is_identity(&net.readout) && within(&net.bias, 0)
+}
+
+pub fn tree_encoder(net: &learn_hidden_fold::MultiNetwork) -> bool {
+    if !net.valid() {
+        return false;
+    }
+    net.readout.len() == net.payload.len()
+        && is_identity(&net.readout)
+        && within(&net.output_bias, 0)
+}
+
+fn plus(a: u8, b: u8) -> u8 {
+    if a > 255 - b { 255 } else { a + b }
+}
+
+/// Add a row to the first `width` channels, clipping each at 255.
+fn added(state: Context, row: &[u8], width: usize) -> Context {
+    let mut out: Context = state;
+    for c in 0..4usize {
+        if c < width && c < row.len() {
+            out[c] = plus(out[c], row[c]);
+        }
+    }
+    out
+}
+
+fn full(state: Context, width: usize) -> bool {
+    for c in 0..4usize {
+        if c < width && state[c] != 255 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The sum of the features of all senders, and of all edges if `weighted` is set.
+fn summed(
+    nodes: &[Vec<u8>],
+    edges: &[[usize; 2]],
+    features: &[Vec<u8>],
+    weighted: bool,
+    width: usize,
+) -> Context {
+    let mut out: Context = [0, 0, 0, 0];
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        if u < nodes.len() {
+            out = added(out, &nodes[u], width);
+        }
+        if weighted && i < features.len() {
+            out = added(out, &features[i], width);
+        }
+        if full(out, width) {
+            return out;
+        }
+    }
+    out
+}
+
+/// Whether the pooled state of one layer is the sum over all edges.
+fn plain_sum(net: &learn_hidden_graph::MultiNetwork, unweighted: bool) -> bool
+    ensures result ==> net.layers.len() == 1
+{
+    if net.layers.len() != 1 {
+        return false;
+    }
+    if !is_identity(&net.node_weights) || !is_identity(&net.layers[0].incoming) {
+        return false;
+    }
+    if !unweighted && !is_identity(&net.edge_weights) {
+        return false;
+    }
+    is_zero(&net.layers[0].own) && within(&net.layers[0].bias, 0)
+}
+
+/// The clipped sum of some states.
+fn pooled(states: &[Vector]) -> Context
+    ensures states.len() == 0 ==> result == [0, 0, 0, 0]
+{
+    let mut out: Context = [0, 0, 0, 0];
+    for i in 0..states.len()
+        invariant states.len() == 0 ==> out == [0, 0, 0, 0]
+    {
+        let row: Context = bytes(states[i]);
+        out = added(out, &row, 4);
+    }
+    out
+}
+
+fn bytes(state: Vector) -> Context {
+    [state[0] as% u8, state[1] as% u8, state[2] as% u8, state[3] as% u8]
+}
+
+pub fn pool(net: &learn_hidden_graph::MultiNetwork, graph: &Graph) -> Result<Context, Failure> {
+    let unweighted: bool = is_zero(&net.edge_weights);
+    if plain_sum(&net, unweighted) {
+        let mut width: usize = net.node_width();
+        if !unweighted && net.edge_width() > width {
+            width = net.edge_width();
+        }
+        if net.node_weights.len() < width {
+            width = net.node_weights.len();
+        }
+        return Ok(summed(&graph.nodes, &graph.edges, &graph.edge_features, !unweighted, width));
+    }
+    let states = net.vertex_states(&graph)?;
+    Ok(pooled(&states))
+}
+
+pub fn pools(net: &learn_hidden_graph::MultiNetwork, graphs: &[Graph]) -> Result<
+    Vec<Context>,
+    Failure,
+> {
+    let mut out: Vec<Context> = vec_new();
+    for i in 0..graphs.len()
+        invariant out.len() == i
+    {
+        let one = pool(&net, &graphs[i])?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+// A valid row has at most 16 weights up to 2, and the payloads fit 33 bits.
+fn projected(weights: &[i32], payload: &[i64], bias: i32) -> u8 {
+    let mut sum: i64 = bias as i64;
+    for j in 0..weights.len() {
+        if j < payload.len() {
+            sum = sum +% (weights[j] as i64) *% payload[j];
+        }
+    }
+    if sum < 0 {
+        return 0;
+    }
+    if sum > 255 { 255 } else { sum as% u8 }
+}
+
+/// The state of a leaf, which needs only its payload projection.
+fn leaf(net: &learn_hidden_fold::MultiNetwork, payload: &[i64]) -> Context {
+    let mut out: Context = [0, 0, 0, 0];
+    for c in 0..4usize {
+        if c < net.payload.len() && c < net.bias.len() {
+            out[c] = projected(&net.payload[c], &payload, net.bias[c]);
+        }
+    }
+    out
+}
+
+pub fn tree_context(net: &learn_hidden_fold::MultiNetwork, nodes: &[Node]) -> Result<
+    Option<Context>,
+    Failure,
+> {
+    if nodes.len() == 0 {
+        return Ok(None);
+    }
+    if nodes.len() == 1 {
+        // Avoid materializing the forest and decoder result lists for a single input.
+        if !schema(&nodes, net.fields(), net.children.len()) {
+            return Ok(None);
+        }
+        return Ok(Some(leaf(&net, &nodes[0].payload)));
+    }
+    let root: [usize; 1] = [nodes.len() - 1];
+    let checked = forest(&nodes, &root, net.fields(), net.children.len(), net.payload.len())?;
+    match checked {
+        Some(f) => {
+            let mut own = f;
+            let all = own.contexts(&net, &nodes, &root)?;
+            if all.len() == 0 {
+                return Ok(None);
+            }
+            Ok(Some(all[all.len() - 1]))
+        }
+        None => Ok(None),
+    }
+}
+
+fn in_range(row: &[i64]) -> bool {
+    for i in 0..row.len() {
+        if row[i] < -2147483648 || row[i] > 4294967295 {
+            return false;
+        }
+    }
+    true
+}
+
+fn negative(row: &[i64], width: usize) -> bool {
+    for i in 0..row.len() {
+        if i < width && row[i] < 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The numbers of a payload, clipped to bytes and added to a state.
+fn collected(state: Context, payload: &[i64], width: usize) -> Context {
+    let mut out: Context = state;
+    for c in 0..4usize {
+        if c < width && c < payload.len() {
+            let x: i64 = payload[c];
+            let b: u8 = if x < 0 { 0 } else if x > 255 { 255 } else { x as% u8 };
+            out[c] = plus(out[c], b);
+        }
+    }
+    out
+}
+
+/// Take the children of a node off the stack of completed subtrees, from the last one on. False
+/// when they are not on top of it.
+fn taken(pending: &mut Vec<usize>, children: &[Option<usize>]) -> bool {
+    let n: usize = children.len();
+    for k in 0..n {
+        match children[n - 1 - k] {
+            Some(j) => {
+                let top = ml_vec::pop(&mut pending);
+                match top {
+                    Some(t) => {
+                        if t != j {
+                            return false;
+                        }
+                    }
+                    None => {
+                        return false;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    true
+}
+
+/// Whether tree `t` ends at node `i`.
+fn ends(roots: &[usize], t: usize, i: usize) -> bool {
+    t < roots.len() && roots[t] == i
+}
+
+pub fn forest(nodes: &[Node], roots: &[usize], fields: usize, links: usize, width: usize) -> Result<
+    Option<Forest>,
+    Failure,
+> {
+    if nodes.len() == 0 || roots.len() == 0 {
+        return Ok(None);
+    }
+    if roots[roots.len() - 1] != nodes.len() - 1 {
+        return Ok(None);
+    }
+    scan(&nodes, &roots, fields, links, width)
+}
+
+fn scan(nodes: &[Node], roots: &[usize], fields: usize, links: usize, width: usize) -> Result<
+    Option<Forest>,
+    Failure,
+>
+    uses alloc
+{
+    let mut pending: Vec<usize> = vec_new();
+    let mut contexts: Vec<Context> = vec_new();
+    let mut total: Context = [0, 0, 0, 0];
+    let mut unsigned: bool = true;
+    for i in 0..nodes.len() {
+        if nodes[i].payload.len() != fields || nodes[i].children.len() != links {
+            return Ok(None);
+        }
+        if !in_range(&nodes[i].payload) {
+            return Ok(None);
+        }
+        let joined = taken(&mut pending, &nodes[i].children);
+        if !joined {
+            return Ok(None);
+        }
+        // With nonnegative payloads, clipping each addition yields the same root as clipping at
+        // every internal node. Accumulate during validation and avoid allocating all
+        // intermediate states.
+        if negative(&nodes[i].payload, width) {
+            unsigned = false;
+        }
+        total = collected(total, &nodes[i].payload, width);
+        if ends(&roots, contexts.len(), i) {
+            if pending.len() != 0 {
+                return Ok(None);
+            }
+            put(&mut contexts, total)?;
+            total = [0, 0, 0, 0];
+        } else {
+            put(&mut pending, i)?;
+        }
+    }
+    if contexts.len() != roots.len() {
+        return Ok(None);
+    }
+    if unsigned {
+        return Ok(Some(Forest { totals: Some(contexts) }));
+    }
+    Ok(Some(Forest { totals: None }))
+}
+
+fn all_identities(children: &[Vec<Vec<i32>>]) -> bool {
+    for l in 0..children.len() {
+        if !is_identity(&children[l]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The states of the listed nodes as bytes.
+fn chosen(states: &[Vector], roots: &[usize]) -> Result<Vec<Context>, Failure>
+    uses alloc
+    ensures states.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        }
+{
+    let mut out: Vec<Context> = vec_new();
+    for i in 0..roots.len()
+        invariant states.len() == 0 ==> out.len() == 0
+    {
+        if roots[i] < states.len() {
+            put(&mut out, bytes(states[roots[i]]))?;
+        }
+    }
+    Ok(out)
+}
+
+fn rooted(net: &learn_hidden_fold::MultiNetwork, nodes: &[Node], roots: &[usize]) -> Result<
+    Vec<Context>,
+    Failure,
+>
+    uses alloc
+    ensures nodes.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        }
+{
+    let states = net.states(&nodes)?;
+    chosen(&states, &roots)
+}
+
+impl Forest {
+    pub fn contexts(
+        &mut self,
+        net: &learn_hidden_fold::MultiNetwork,
+        nodes: &[Node],
+        roots: &[usize],
+    ) -> Result<Vec<Context>, Failure> {
+        if within(&net.bias, 0) && is_identity(&net.payload) && all_identities(&net.children) {
+            let totals = mem_replace(&mut self.totals, None);
+            match totals {
+                Some(all) => {
+                    return Ok(all);
+                }
+                None => {}
+            }
+        }
+        rooted(&net, &nodes, &roots)
+    }
+}

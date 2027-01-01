@@ -1,0 +1,298 @@
+// Checks of `ml_decompose_independent`. The program writes its data and results as bits, and
+// `verify.py` checks them against the definitions.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_decompose;
+mod ml_decompose_centre;
+mod ml_decompose_independent;
+mod ml_decompose_independent_step;
+mod ml_decompose_print;
+mod ml_decompose_samples;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_hyper;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_independent::{Config, Method, defaults, fit, transform};
+use ml_decompose_independent_step::Contrast;
+use ml_decompose_print::{begin, count, list, number, table};
+use ml_decompose_samples::normals;
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_log::ln;
+use ml_matrix::{Matrix, copied, zeros};
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 40, 2, 0, 1)?;
+    put_case(&mut b, 0, 40, 2, 4, 1)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 40, 2, 0, 1)?;
+    put_case(&mut b, 0, 40, 2, 4, 1)?;
+    // Options 0 to 5 are three contrasts together, and then one by one.
+    for option in 0..6usize {
+        put_case(&mut b, 0, 3000, 4, option, 3)?;
+        put_case(&mut b, 1, 3000, 3, option, 3)?;
+        put_case(&mut b, 2, 200, 3, option, 5)?;
+        put_case(&mut b, 3, 60, 5, option, 2)?;
+        put_case(&mut b, 4, 500, 4, option, 2)?;
+        put_case(&mut b, 5, 300, 1, option, 1)?;
+    }
+    let text = b.finish()?;
+    save(&directory, &text)?;
+    edges(&mut r)
+}
+
+/// Write `text` to `results.txt` in the directory.
+fn save(directory: &[u8], text: &[u8]) -> Result<(), Error>
+    uses alloc, fs
+{
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    Ok(())
+}
+
+/// One number of the source `which`, with the mean 0 and the variance 1.
+///
+/// - 0: even between two ends
+/// - 1: two-sided exponential
+/// - 2: the triangular distribution of a sum of two, bent to one side
+/// - 3: -1 or 1 with a little noise
+fn draw(which: usize, g: &mut Rng) -> f64 {
+    let u = uniform(&mut g);
+    let v = uniform(&mut g);
+    if which == 0 {
+        return (u - 0.5) * 3.4641016151377544;
+    }
+    if which == 1 {
+        let size = -ln(1.0 - v) / 1.4142135623730951;
+        return if u < 0.5 { -size } else { size };
+    }
+    if which == 2 {
+        return -ln(1.0 - u) - 1.0;
+    }
+    let side = if u < 0.5 { -1.0 } else { 1.0 };
+    0.98 * side + 0.19899748742132398 * (v - 0.5) * 3.4641016151377544
+}
+
+fn fill_sources(x: &mut [f64], cols: usize, g: &mut Rng) {
+    if cols == 0 {
+        return;
+    }
+    for i in 0..x.len() {
+        let v = draw(i % cols % 4, &mut g);
+        x[i] = v;
+    }
+}
+
+/// - 0: sources of the four distributions, mixed by a table of normal numbers
+/// - 1: the same with columns in units from 1e-5 to 1e5 and a large mean
+/// - 2: the same with a normal number added everywhere
+/// - 3: normal numbers alone, which hold no sources
+/// - 4: the same as 0 with one column that is the sum of two others, of a rank one lower
+/// - 5: one column
+fn drawn(kind: usize, s: &Matrix, a: &Matrix, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let (rows, cols) = (s.rows, a.cols);
+    let e = normals(rows, cols, &mut g)?;
+    if kind == 3 {
+        return Ok(e);
+    }
+    let mut x = multiply(&s, &a)?;
+    change(&mut x.data, &e.data, cols, kind);
+    Ok(x)
+}
+
+fn change(x: &mut [f64], e: &[f64], cols: usize, kind: usize) {
+    if cols == 0 {
+        return;
+    }
+    for i in 0..x.len() {
+        let j = i % cols;
+        if kind == 1 {
+            x[i] = 1000.0 + x[i];
+            x[i] = x[i] * (if j == 0 { 1e5 } else { if j == 1 { 1e-5 } else { 1.0 } });
+        }
+        if kind == 2 && i < e.len() {
+            x[i] = x[i] + 0.2 * e[i];
+        }
+        if kind == 4 && j == cols -% 1 && j >= 2 && i >= j {
+            x[i] = x[i - j] + x[i - j + 1];
+        }
+    }
+}
+
+fn put_case(
+    b: &mut Buffer,
+    kind: usize,
+    rows: usize,
+    cols: usize,
+    option: usize,
+    starts: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (rows as u64) *% 1009 +% cols as u64;
+    let mut g = seeded(seed);
+    let mut s = zeros(rows, cols)?;
+    fill_sources(&mut s.data, cols, &mut g);
+    let a = normals(cols, cols, &mut g)?;
+    let x = drawn(kind, &s, &a, &mut g)?;
+    let mut o = defaults();
+    let which = option % 3;
+    o.contrast = if which == 0 {
+        Contrast::LogCosh
+    } else {
+        if which == 1 { Contrast::Gauss } else { Contrast::Quartic }
+    };
+    o.method = if option < 3 { Method::Symmetric } else { Method::Deflation };
+    o.starts = starts;
+    begin(&mut b, "independent", kind as u64, rows as u64, cols as u64, option as u64);
+    let f = fit(&x, &o, &mut g)?;
+    table(&mut b, "data", &x);
+    table(&mut b, "truth", &a);
+    list(&mut b, "mean", &f.mean);
+    table(&mut b, "sources", &f.sources);
+    table(&mut b, "mixing", &f.mixing);
+    table(&mut b, "unmixing", &f.unmixing);
+    list(&mut b, "each", &f.each);
+    list(&mut b, "objective", &f.objective);
+    let mut begins = filled(f.begins.len(), 0.0)?;
+    for i in 0..f.begins.len() {
+        if i < begins.len() {
+            begins[i] = f.begins[i] as% f64;
+        }
+    }
+    list(&mut b, "begins", &begins);
+    number(&mut b, "fall", f.fall);
+    list(&mut b, "finals", &f.finals);
+    number(&mut b, "slope", f.slope);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+    count(&mut b, "rank", f.rank);
+    let few = block(&x, 0, 0, 4, cols)?;
+    let t = transform(&f, &few)?;
+    table(&mut b, "transformed", &t);
+    Ok(())
+}
+
+// Inputs that are refused, and special ones
+
+fn failure(x: &Matrix, config: &Config) -> u8
+    uses alloc
+{
+    let mut g = seeded(1);
+    let f = fit(&x, &config, &mut g);
+    match f {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(6);
+    let mut x = zeros(50, 3)?;
+    fill_sources(&mut x.data, 3, &mut g);
+    let mut o = defaults();
+    o.components = 4;
+    r.expect("more components than the rank are refused", failure(&x, &o) == 6);
+    o.components = 0;
+    o.starts = 0;
+    r.expect("no starts are refused", failure(&x, &o) == 7);
+    let all = defaults();
+    let mut still = copied(&x)?;
+    still.data = filled(150, 1.5)?;
+    r.expect("constant columns are refused", failure(&still, &all) == 6);
+    still.data = filled(150, NAN)?;
+    r.expect("a NaN is refused", failure(&still, &all) == 6);
+    let mut short = defaults();
+    short.limit = 1;
+    let s = fit(&x, &short, &mut g)?;
+    r.expect("a search that is cut off is reported", !s.converged && s.iterations == 1);
+    let mut two = defaults();
+    two.components = 2;
+    let t = fit(&x, &two, &mut g)?;
+    r.expect("two of three components", t.sources.cols == 2 && t.rank == 3 && t.converged);
+    Ok(())
+}

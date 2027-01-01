@@ -1,0 +1,282 @@
+use ml_buffer::Buffer;
+use ml_charts_calendar::write_day;
+use ml_draw::{exponential, normal, uniform};
+use ml_random::{Rng, below, seeded};
+use ml_table::{add, add_integers, add_reals, empty, sealed, texts};
+use ml_table_encode::to_category;
+use ml_texts::{Texts, append, none, readable};
+use ml_vec::push;
+
+/// What is known of one bird.
+struct Birds {
+    kind: Vec<usize>,
+    male: Vec<bool>,
+    days: Vec<f64>,
+    bill: Vec<f64>,
+    depth: Vec<f64>,
+    flipper: Vec<f64>,
+    mass: Vec<f64>,
+    parasites: Vec<i64>,
+    hours: Vec<f64>,
+}
+
+/// The mean of a measure for species 0, 1 and 2.
+fn of_kind(kind: usize, a: f64, b: f64, c: f64) -> f64 {
+    match kind {
+        0 => a,
+        1 => b,
+        _ => c,
+    }
+}
+
+fn hole(x: f64, u: f64, share: f64) -> f64 {
+    if u < share { 0.0 / 0.0 } else { x }
+}
+
+fn add_bird(b: &mut Birds, g: &mut Rng, i: usize, rows: usize) -> Result<(), Error>
+    uses alloc
+{
+    let r = below(&mut g, 100);
+    let kind: usize = if r < 44 { 0 } else { if r < 64 { 1 } else { 2 } };
+    let sex = uniform(&mut g);
+    let size = normal(&mut g);
+    let a = normal(&mut g);
+    let c = normal(&mut g);
+    let d = normal(&mut g);
+    let e = normal(&mut g);
+    let wait = exponential(&mut g);
+    let many = exponential(&mut g);
+    let lost = uniform(&mut g);
+    let other = uniform(&mut g);
+    let up: f64 = if sex < 0.5 { 1.0 } else { -1.0 };
+    let part = i as% f64 / rows as% f64;
+    // Three seasons of about 60 days, a year apart.
+    let season = f64_floor(3.0 * part);
+    let day = 13829.0 + 365.0 * season + f64_floor(60.0 * (3.0 * part - season));
+    push(&mut b.kind, kind)?;
+    push(&mut b.male, sex < 0.5)?;
+    push(&mut b.days, day)?;
+    push(
+        &mut b.bill,
+        hole(of_kind(kind, 38.8, 48.8, 47.5) + 1.7 * up + 1.2 * size + 1.6 * a, lost, 0.006),
+    )?;
+    push(
+        &mut b.depth,
+        hole(of_kind(kind, 18.3, 18.4, 15.0) + 0.75 * up + 0.35 * size + 0.6 * c, lost, 0.006),
+    )?;
+    push(
+        &mut b.flipper,
+        hole(
+            f64_floor(of_kind(kind, 190.0, 196.0, 217.0) + 3.3 * up + 3.6 * size + 3.4 * d),
+            lost,
+            0.006,
+        ),
+    )?;
+    push(
+        &mut b.mass,
+        hole(
+            25.0
+                * f64_floor(
+                    (of_kind(kind, 3700.0, 3730.0, 5080.0) + 330.0 * up + 210.0 * size + 190.0 * e)
+                        / 25.0,
+                ),
+            lost,
+            0.04,
+        ),
+    )?;
+    push(&mut b.parasites, f64_floor(2.6 * many * of_kind(kind, 1.0, 0.5, 1.6)) as% i64)?;
+    push(&mut b.hours, hole(6.5 * wait, other, 0.17))
+}
+
+fn kind_names(xs: &[usize]) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t: Texts = none();
+    for i in 0..xs.len()
+        invariant readable(t)
+    {
+        match xs[i] {
+            0 => append(&mut t, "Adelie")?,
+            1 => append(&mut t, "Chinstrap")?,
+            _ => append(&mut t, "Gentoo")?,
+        }
+    }
+    Ok(t)
+}
+
+fn island_names(xs: &[usize], seed: u64) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut g: Rng = seeded(seed);
+    let mut t: Texts = none();
+    for i in 0..xs.len()
+        invariant readable(t)
+    {
+        let r = below(&mut g, 3);
+        match xs[i] {
+            0 => match r {
+                0 => append(&mut t, "Biscoe")?,
+                1 => append(&mut t, "Dream")?,
+                _ => append(&mut t, "Torgersen")?,
+            },
+            1 => append(&mut t, "Dream")?,
+            _ => append(&mut t, "Biscoe")?,
+        }
+    }
+    Ok(t)
+}
+
+fn sex_names(xs: &[bool]) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t: Texts = none();
+    for i in 0..xs.len()
+        invariant readable(t)
+    {
+        if xs[i] {
+            append(&mut t, "male")?;
+        } else {
+            append(&mut t, "female")?;
+        }
+    }
+    Ok(t)
+}
+
+fn day_names(xs: &[f64]) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t: Texts = none();
+    for i in 0..xs.len()
+        invariant readable(t)
+    {
+        let mut b = Buffer::new();
+        write_day(&mut b, xs[i]);
+        let own = b.finish()?;
+        append(&mut t, &own)?;
+    }
+    Ok(t)
+}
+
+/// About one of 30 sexes is not known.
+fn known(n: usize, seed: u64) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..n {
+        let u = uniform(&mut g);
+        push(&mut out, u > 0.033)?;
+    }
+    Ok(out)
+}
+
+pub fn survey(rows: usize, seed: u64) -> Result<Table, Error> {
+    let made = survey_columns(rows, seed);
+    match made {
+        Ok(t) => sealed(t),
+        Err(e) => Err(e),
+    }
+}
+
+/// The columns of `survey`, before the table is checked as a whole.
+fn survey_columns(rows: usize, seed: u64) -> Result<Table, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut b = Birds {
+        kind: vec_new(),
+        male: vec_new(),
+        days: vec_new(),
+        bill: vec_new(),
+        depth: vec_new(),
+        flipper: vec_new(),
+        mass: vec_new(),
+        parasites: vec_new(),
+        hours: vec_new(),
+    };
+    for i in 0..rows {
+        add_bird(&mut b, &mut g, i, rows)?;
+    }
+    let mut t = empty();
+    let kinds = texts("Species", kind_names(&b.kind)?)?;
+    add(&mut t, to_category(&kinds)?)?;
+    let islands = texts("Island", island_names(&b.kind, seed +% 1)?)?;
+    add(&mut t, to_category(&islands)?)?;
+    let sexes = texts("Sex", sex_names(&b.male)?)?;
+    let keep = known(rows, seed +% 2)?;
+    let some = ml_table::masked(sexes, &keep)?;
+    add(&mut t, to_category(&some)?)?;
+    add(&mut t, texts("Date of the visit", day_names(&b.days)?)?)?;
+    add_reals(&mut t, "Bill length (mm)", ml_vec::copied(&b.bill)?)?;
+    add_reals(&mut t, "Bill depth (mm)", ml_vec::copied(&b.depth)?)?;
+    add_reals(&mut t, "Flipper length (mm)", ml_vec::copied(&b.flipper)?)?;
+    add_reals(&mut t, "Body mass (g)", ml_vec::copied(&b.mass)?)?;
+    add_integers(&mut t, "Parasites", ml_vec::copied::<i64>(&b.parasites)?)?;
+    add_reals(&mut t, "Hours since the last meal", ml_vec::copied(&b.hours)?)?;
+    Ok(t)
+}
+
+pub fn block(rows: usize, cols: usize, seed: u64) -> Result<Table, Error> {
+    let made = block_columns(rows, cols, seed);
+    match made {
+        Ok(t) => sealed(t),
+        Err(e) => Err(e),
+    }
+}
+
+/// The columns of `block`, before the table is checked as a whole.
+fn block_columns(rows: usize, cols: usize, seed: u64) -> Result<Table, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    // Four hidden quantities, on which the columns depend in turn.
+    let mut hidden: Vec<f64> = vec_new();
+    for i in 0..4 *% rows {
+        let x = normal(&mut g);
+        push(&mut hidden, x)?;
+    }
+    let mut t = empty();
+    for j in 0..cols
+        invariant sound(t)
+    {
+        let xs = one(&hidden, rows, j, seed +% 9 +% j as u64)?;
+        let mut b = Buffer::new();
+        b.text("Quantity ");
+        b.uint(j as u64 +% 1);
+        let name = b.finish()?;
+        add_reals(&mut t, &name, xs)?;
+    }
+    Ok(t)
+}
+
+fn one(hidden: &[f64], rows: usize, j: usize, seed: u64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let share = 0.35 + 0.5 * (j % 7) as% f64 / 7.0;
+    let side: f64 = if j % 5 == 3 { -1.0 } else { 1.0 };
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows {
+        let k = 4 *% i +% j % 4;
+        let h = if k < hidden.len() { hidden[k] } else { 0.0 };
+        let z = normal(&mut g);
+        push(&mut out, 20.0 + 3.0 * (side * share * h + (1.0 - share) * z))?;
+    }
+    Ok(out)
+}

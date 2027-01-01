@@ -1,0 +1,474 @@
+use grouped_effects::decode;
+use grouped_effects::effects;
+use grouped_effects::entry;
+use trial_records::describe;
+use trial_records::extent;
+use trial_records::concrete;
+use instruction_operands::Instruction;
+use instruction_operands::register_name;
+use instruction_effects::Effect;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use solver_terms::Terms;
+use solver_terms::terms;
+use solver_terms::graph;
+use solver_terms::argument;
+use solver_terms::constant;
+use solver_terms::is;
+use std::binary_io::read_exact;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::words64_le;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+fn say(text: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+// Family 0 has one trial for each instruction, 1 has sixteen and 2 is the
+// single BSL of the upper lane control.
+fn numbered(index: usize, limit: u64) -> Option<u64> uses alloc,env {
+    let text = path_argument(index)?;
+    let value = parse_u64(&text)?;
+    if value > limit { return None; }
+    Some(value)
+}
+
+fn size(address: u64, word: u32, runtime: bool) -> Option<usize> uses alloc {
+    if runtime {
+        let ins = instruction_operands::decode(address,word)?;
+        return Some(ins.count);
+    }
+    let ins = decode(address,word)?;
+    Some(ins.count)
+}
+
+fn decoded(address: u64, word: u32, runtime: bool) -> bool uses alloc {
+    match size(address,word,runtime) { Some(count) => count <= 4, None => false, }
+}
+
+fn lifted(t: &mut Terms, address: u64, word: u32, runtime: bool) -> Option<Effect> uses alloc,io {
+    if runtime {
+        let ins = instruction_operands::decode(address,word)?;
+        return instruction_effects::effects(&mut t,&ins,true);
+    }
+    let ins = decode(address,word)?;
+    effects(&mut t,&ins)
+}
+
+fn lifted_operands(address: u64, word: u32, runtime: bool) -> Option<Instruction> uses alloc {
+    if runtime { return instruction_operands::decode(address,word); }
+    decode(address,word)
+}
+
+fn unsupported(address: u64, reason: &[u8]) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,&reason);
+    put(&mut out,b" at 0x");
+    hexadecimal(&mut out,address,1);
+    let text = finish(out)?;
+    say(&text)
+}
+
+// A table holds one section for each region: the length of its name in a
+// byte, the name, the number of words in four bytes, then address and word.
+fn section(out: &mut Writer, name: &[u8], count: usize) uses alloc {
+    let size = [(name.len()%256) as u8];
+    put(&mut out,&size);
+    put(&mut out,&name);
+    let length = [(count%256) as u8,(count/256%256) as u8,(count/65536%256) as u8,0u8];
+    put(&mut out,&length);
+}
+
+fn cell(out: &mut Writer, address: u64, data: &[u8], at: usize) uses alloc {
+    let place = [address];
+    words64_le(&mut out,&place);
+    let word = load32(&data,at) as u64;
+    let bytes = [(word%256) as u8,(word/256%256) as u8,(word/65536%256) as u8,(word/16777216%256) as u8];
+    put(&mut out,&bytes);
+}
+
+// The address and body of the batch, then those of its scalar fallback.
+fn grouped(out: &mut Writer, first: usize) -> Option<()> uses alloc,env,fs {
+    let code = read_argument(first,7812)?;
+    if code.len() != 7812 { return None; }
+    let batch = load64(&code,0);
+    let scalar = load64(&code,1696);
+    if batch > 1099511627776 || scalar > 1099511627776 { return None; }
+    section(&mut out,b"batch",422);
+    for i in 0usize..422 { cell(&mut out,batch+4*(i as u64),&code,8+4*i); }
+    section(&mut out,b"scalar",1527);
+    for i in 0usize..1527 { cell(&mut out,scalar+4*(i as u64),&code,1704+4*i); }
+    Some(())
+}
+
+// The offsets that vector_checks caller-plan gives for the linked caller.
+fn caller(out: &mut Writer, first: usize) -> Option<()> uses alloc,env,fs {
+    if first > 8 { return None; }
+    let raw = read_argument(first,1048576)?;
+    let image = read_argument(first+1,1048576)?;
+    let doc = compact(&raw)?;
+    let rows = member_offsets(&doc,field(&doc,0,b"regions"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        if i >= rows.len() { return None; }
+        let places = array_offsets(&doc,rows[i].value)?;
+        if name.len() == 0 || name.len() > 255 || places.len() > 65536 { return None; }
+        section(&mut out,&name,places.len());
+        for k in 0usize..places.len() {
+            if k >= places.len() { return None; }
+            let at = unsigned(&doc,places[k])?;
+            if at > 1048576 { return None; }
+            let place = at as usize;
+            if place+4 > image.len() { return None; }
+            cell(&mut out,4294967296+at,&image,place);
+        }
+    }
+    Some(())
+}
+
+fn single(out: &mut Writer, first: usize) -> Option<()> uses alloc,env {
+    if first > 8 { return None; }
+    let name = path_argument(first)?;
+    let address = numbered(first+1,1099511627776)?;
+    let digits = path_argument(first+2)?;
+    let word = std::hex::decode(&digits)?;
+    if word.len() != 4 || name.len() > 255 { return None; }
+    section(&mut out,&name,1);
+    cell(&mut out,address,&word,0);
+    Some(())
+}
+
+fn table(first: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    if first > 7 { return None; }
+    let kind = path_argument(first)?;
+    let mut out = writer();
+    if equal(&kind,b"grouped") { grouped(&mut out,first+1)?; }
+    else if equal(&kind,b"caller") { caller(&mut out,first+1)?; }
+    else if equal(&kind,b"word") { single(&mut out,first+1)?; }
+    else { return None; }
+    finish(out)
+}
+
+fn header(family: u64, all: &[u8]) -> Option<()> uses alloc,io {
+    let mut count = 0usize;
+    let mut at = 0usize;
+    for i in 0usize..256 {
+        if at >= all.len() || all.len() > 16777216 || count > 255 { break; }
+        let next = at+1+(all[at] as usize);
+        if next > all.len() { return None; }
+        let words = load32(&all,next) as usize;
+        if words > 1398101 { return None; }
+        at = next+4+12*words;
+        count = count+1;
+    }
+    if at != all.len() || count == 0 || count > 255 { return None; }
+    let head = [(family%256) as u8,(count%256) as u8];
+    print_bytes(&head);
+    Some(())
+}
+
+// Print the program, or with a plan the effects of all trials.
+fn regions(all: &[u8], family: u64, runtime: bool, plan: &[u8], observe: bool) -> Option<()> uses alloc,io {
+    if !observe { header(family,&all)?; }
+    let trials = if family == 1 { 16usize } else { 1usize };
+    let mut used = 0usize;
+    let mut at = 0usize;
+    for i in 0usize..256 {
+        if at >= all.len() || all.len() > 16777216 { break; }
+        let next = at+5+(all[at] as usize);
+        if next > all.len() { return None; }
+        if !observe { print_bytes(&all[at..next]); }
+        let count = load32(&all,next-4) as usize;
+        if count > (all.len()-next)/12 { return None; }
+        for k in 0usize..count {
+            let place = next+12*k;
+            let address = load64(&all,place);
+            let word = load32(&all,place+8);
+            if !decoded(address,word,runtime) { return unsupported(address,b"incomplete decode"); }
+            let mut t = terms();
+            let e = lifted(&mut t,address,word,runtime)?;
+            if e.problem.len() > 0 { return unsupported(address,&e.problem); }
+            if !observe {
+                let ins = lifted_operands(address,word,runtime)?;
+                let row = describe(&ins,&e)?;
+                print_bytes(&row);
+            } else {
+                let size = extent(&e);
+                for trial in 0usize..trials {
+                    if used > plan.len() || plan.len()-used < size { return say(b"short instruction plan"); }
+                    let row = concrete(&mut t,&e,&plan,used)?;
+                    print_bytes(&row);
+                    used = used+size;
+                }
+            }
+        }
+        at = next+12*count;
+    }
+    if at != all.len() { return None; }
+    if observe && used != plan.len() { return say(b"trailing instruction plan"); }
+    Some(())
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+}
+
+fn named(out: &mut Writer, reg: usize) -> Option<()> uses alloc {
+    let name = register_name(reg)?;
+    if equal(&name,b"lr") { quoted(&mut out,b"x30"); }
+    else if equal(&name,b"fp") { quoted(&mut out,b"x29"); }
+    else { quoted(&mut out,&name); }
+    Some(())
+}
+
+fn comma(out: &mut Writer, n: usize) uses alloc { put(&mut out,b","); number(&mut out,n as u64); }
+
+fn truth(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out,b",true"); } else { put(&mut out,b",false"); }
+}
+
+// The decoded fields in the order of Capstone's operand detail.
+fn fields(out: &mut Writer, ins: &Instruction, k: usize) -> Option<()> uses alloc {
+    if k >= 4 { return None; }
+    if k > 0 { put(&mut out,b","); }
+    put(&mut out,b"[");
+    let kind = ins.kind[k];
+    if kind == 1 { named(&mut out,ins.reg[k])?; }
+    else if kind == 2 { integer(&mut out,ins.value[k] as% i64); }
+    else if kind == 3 {
+        put(&mut out,b"[");
+        named(&mut out,ins.reg[k])?;
+        put(&mut out,b",");
+        if ins.index == 0 { put(&mut out,b"null"); } else { named(&mut out,ins.index-1)?; }
+        put(&mut out,b",");
+        integer(&mut out,ins.value[k] as% i64);
+        put(&mut out,b"]");
+    } else { return None; }
+    comma(&mut out,ins.extend[k]);
+    comma(&mut out,ins.shift[k]);
+    comma(&mut out,ins.amount[k]);
+    // The decoder leaves out the width of a doubleword element.
+    let bits = if ins.element[k] > 0 && ins.lanes[k] == 0 { 64usize } else { ins.lanes[k]%128 };
+    let count = ins.lanes[k]/128;
+    comma(&mut out,if count == 0 && bits != 0 { 1 } else { count });
+    comma(&mut out,bits);
+    if ins.element[k] == 0 { put(&mut out,b",-1]"); }
+    else { comma(&mut out,ins.element[k]-1); put(&mut out,b"]"); }
+    Some(())
+}
+
+// LD1R with a post index is the only word that needs its effect here: how
+// much the interpretation adds to the base register.
+fn increment(t: &mut Terms, e: &Effect) -> Option<u64> uses alloc {
+    if e.base == 0 { return None; }
+    let after = change(&e,e.base-1)?;
+    let before = entry(&mut t,e.base-1)?;
+    if !is(&t,after,b"bvadd") { return None; }
+    let start = argument(&t,after,0)?;
+    let step = argument(&t,after,1)?;
+    if start != before { return None; }
+    let value = constant(&t,step)?;
+    if value[1] != 0 { return None; }
+    Some(value[0])
+}
+
+fn observation(out: &mut Writer, address: u64, word: u32) -> Option<()> uses alloc,io {
+    let ins = decode(address,word)?;
+    let mut t = terms();
+    let e = effects(&mut t,&ins)?;
+    if e.problem.len() > 0 { return unsupported(address,&e.problem); }
+    put(&mut out,b"[");
+    number(&mut out,address);
+    put(&mut out,b",");
+    number(&mut out,word as u64);
+    put(&mut out,b",");
+    quoted(&mut out,&ins.mnemonic);
+    put(&mut out,b",[");
+    if ins.count > 4 { return None; }
+    for k in 0usize..ins.count { fields(&mut out,&ins,k)?; }
+    put(&mut out,b"]");
+    truth(&mut out,ins.update_flags);
+    comma(&mut out,ins.condition);
+    truth(&mut out,ins.writeback);
+    truth(&mut out,ins.post_index);
+    if equal(&ins.mnemonic,b"ld1r") {
+        let step = increment(&mut t,&e)?;
+        put(&mut out,b",");
+        number(&mut out,step);
+    } else { put(&mut out,b",null"); }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The mnemonics that each Sail clause of the grouped code can have.
+fn spelled(out: &mut Writer) uses alloc {
+    put(&mut out,b"{\"6\":\"adc\",\"7\":\"adcs\",\"11\":\"add\",\"14\":\"add\",\"15\":\"adds cmn\",\"16\":\"sub\",");
+    put(&mut out,b"\"17\":\"cmp subs\",\"18\":\"add mov\",\"19\":\"cmn\",\"20\":\"sub\",\"21\":\"cmp\",");
+    put(&mut out,b"\"32\":\"addp\",\"35\":\"adrp\",\"40\":\"and\",\"41\":\"tst\",\"43\":\"mov\",\"44\":\"and\",");
+    put(&mut out,b"\"47\":\"orr mov\",\"54\":\"mvn\",\"55\":\"orr mov\",\"67\":\"b\",\"68\":\"bl\",");
+    put(&mut out,b"\"69\":\"b.eq b.hi b.hs b.lo b.ne b.ls\",\"78\":\"lsl lsr\",\"83\":\"movi\",\"94\":\"ret\",");
+    put(&mut out,b"\"117\":\"cbnz\",\"118\":\"cbz\",\"120\":\"ccmp\",\"122\":\"ccmp\",\"138\":\"cmeq\",");
+    put(&mut out,b"\"187\":\"csel\",\"188\":\"cinc cset csinc\",\"201\":\"dup\",\"205\":\"ext\",\"295\":\"fmov\",");
+    put(&mut out,b"\"485\":\"ld1r\",\"603\":\"ldp\",\"605\":\"ldp\",\"607\":\"stp\",\"608\":\"stp\",");
+    put(&mut out,b"\"611\":\"ldp\",\"616\":\"stp\",\"617\":\"stp\",\"620\":\"ldr\",\"623\":\"str\",\"630\":\"ldr\",");
+    put(&mut out,b"\"633\":\"ldrb\",\"648\":\"str\",\"654\":\"strh\",\"655\":\"ldr\",\"656\":\"ldrb\",");
+    put(&mut out,b"\"678\":\"ldur\",\"680\":\"ldur\",\"687\":\"stur\",\"688\":\"sturb\",\"696\":\"movk\",");
+    put(&mut out,b"\"697\":\"mov\",\"698\":\"mov\",\"707\":\"mvn\",\"968\":\"ushll ushll2\",\"1009\":\"tbnz\",");
+    put(&mut out,b"\"9\":\"sbcs\",\"13\":\"sub\",\"45\":\"bic\",\"88\":\"bsl\",\"89\":\"eor\",\"130\":\"cmeq\",");
+    put(&mut out,b"\"140\":\"cmtst\",\"146\":\"cmhi\",\"665\":\"ldr\",\"691\":\"msub\",\"763\":\"uaddlv\",");
+    put(&mut out,b"\"766\":\"uaddw uaddw2\",\"782\":\"udiv\",\"844\":\"umaxv\",\"1010\":\"tbz\",");
+    put(&mut out,b"\"1022\":\"mov umov\"}");
+}
+
+// Answer the plan of vector_operands with the operands of every word.
+fn operands() -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(2,4194304)?;
+    let doc = compact(&raw)?;
+    let mut out = writer();
+    put(&mut out,b"{\"scope\":\"vector\",\"words\":");
+    put_json(&mut out,&doc,field(&doc,0,b"words"))?;
+    put(&mut out,b",\"spellings\":");
+    spelled(&mut out);
+    put(&mut out,b",\"lsl\":1,\"observations\":[");
+    let rows = array_offsets(&doc,field(&doc,0,b"regions"))?;
+    let mut comma_first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 { return None; }
+        let base = unsigned(&doc,row[0])?;
+        let text = string(&doc,row[1])?;
+        let code = std::hex::decode(&text)?;
+        if code.len()%4 != 0 || code.len() > 1048576 || base > 1099511627776 || base%4 != 0 { return None; }
+        for k in 0usize..code.len()/4 {
+            if !comma_first { put(&mut out,b","); }
+            comma_first = false;
+            let address = base+4*(k as u64);
+            observation(&mut out,address,load32(&code,4*k))?;
+        }
+    }
+    put(&mut out,b"]}\n");
+    let text = finish(out)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn keys(out: &mut Writer, list: &[usize]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        let text = key_name(list[i])?;
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The refusal, or registers read, registers written, access directions,
+// the branch flag and one graph of the terms, as effect_rows prints them.
+fn shown(t: &mut Terms, e: &Effect) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if e.problem.len() > 0 { quoted(&mut out,&e.problem); return finish(out); }
+    let mut roots: Vec<usize> = vec_new();
+    put(&mut out,b"[");
+    keys(&mut out,&e.inputs)?;
+    put(&mut out,b",");
+    keys(&mut out,&e.changes)?;
+    put(&mut out,b",[");
+    for i in 0usize..e.inputs.len() {
+        let a = entry(&mut t,e.inputs[i])?;
+        push(&mut roots,a)?;
+    }
+    for i in 0usize..e.changes.len() {
+        let a = change(&e,e.changes[i])?;
+        push(&mut roots,a)?;
+    }
+    for i in 0usize..e.writes.len() {
+        if i >= e.addresses.len() || i >= e.values.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,e.writes[i] as u64);
+        push(&mut roots,e.addresses[i])?;
+        push(&mut roots,e.values[i])?;
+    }
+    put(&mut out,b"],");
+    number(&mut out,if e.conditional { 1 } else { 0 });
+    put(&mut out,b",");
+    let mut bounds = [0usize];
+    bounds[0] = roots.len();
+    let text = graph(&mut t,&roots,&bounds)?;
+    put(&mut out,&text);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn row(address: u64, word: u32) -> Option<Vec<u8>> uses alloc {
+    let ins = decode(address,word)?;
+    let mut t = terms();
+    let e = effects(&mut t,&ins)?;
+    shown(&mut t,&e)
+}
+
+fn shown_row(address: u64, word: u32) -> bool uses alloc,io {
+    match row(address,word) { Some(text) => { print_bytes(&text); true }, None => false, }
+}
+
+fn rows() -> Option<()> uses alloc,env,fs,io {
+    let raw = read_argument(2,16777216)?;
+    if raw.len()%4 != 0 { return None; }
+    for i in 0usize..raw.len()/4 {
+        if !shown_row(4294971392+4*(i as u64),load32(&raw,4*i)) { print_bytes(b"null"); }
+        print_bytes(b"\n");
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"operands") { return operands(); }
+    if equal(&mode,b"rows") { return rows(); }
+    let observe = equal(&mode,b"effects");
+    if !observe && !equal(&mode,b"program") { return None; }
+    let family = numbered(2,2)?;
+    // The runtime rules are those of the caller around the batch.
+    let first = if observe { 4usize } else { 3usize };
+    let kind = path_argument(first)?;
+    let runtime = equal(&kind,b"caller");
+    let all = table(first)?;
+    if !observe { return regions(&all,family,runtime,b"",false); }
+    let plan = read_argument(3,268435456)?;
+    regions(&all,family,runtime,&plan,true)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

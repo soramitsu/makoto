@@ -1,0 +1,62 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_trees::Tree;
+use ml_trees_tally::Criterion;
+
+/// Classification and regression trees (CART): every threshold of every column is tried in
+/// every node.
+///
+/// `ml_trees_grow` states which split is taken and what decides a tie. Two splits are compared
+/// without rounding for the Gini impurity and the squared error, on sums that are exact. The
+/// result is therefore a function of the set of weighted rows: another order of the rows gives
+/// the same tree to the last bit. So does another order of the columns, except where columns
+/// tie, and any increasing change of the values of a column gives the same division of the
+/// rows. A row of weight 0 is as good as absent.
+///
+/// The sums are exact because weights and targets are taken as whole numbers of a small unit
+/// (`ml_trees_units`). Weights that are whole numbers, and targets of at least 2^-20 times the
+/// magnitude of the largest, are represented exactly.
+///
+/// The entropy involves logarithms, which are rounded. Its two scores are equal when they
+/// differ by less than about 2^-47 of `W ln W`, for a node of weight `W`, so that true ties are
+/// ties here. The tree still does not depend on the order of the rows.
+
+/// The shape of a tree. `ml_trees_grow::Plan` describes the limits.
+#[derive(Copy)]
+pub struct TreeConfig {
+    /// For classes. `Squared` is the same as `Gini` there, and numbers always use `Squared`.
+    pub criterion: Criterion,
+    /// `ml_trees_grow::NO_LIMIT` for no limit, and 0 for a tree of one leaf.
+    pub max_depth: usize,
+    pub min_split: usize,
+    pub min_leaf: usize,
+    pub min_decrease: f64,
+}
+
+/// The Gini impurity, no limit to the depth, nodes of 2 rows split into leaves of 1 row, and
+/// no least decrease. The tree divides the training rows as far as the columns can.
+pub fn tree_default() -> TreeConfig;
+
+/// Grow a classification tree. `labels[i]`, below `classes`, is the class of row `i` of `x`.
+/// `weights` holds a weight for each row, or nothing for a weight of 1 in all of them. NaN in
+/// `x` stands for a missing value.
+///
+/// `Error::Shape` when the lengths differ, and `Error::Domain` for an infinity in `x`, a label
+/// that is not below `classes`, a weight that is negative or not finite, a matrix without
+/// columns, and rows whose weights are all 0.
+pub fn fit_classes(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    config: &TreeConfig,
+) -> Result<Tree, Error>
+    uses alloc;
+
+/// Grow a regression tree for the finite targets `y`, with the arguments and errors of
+/// `fit_classes`.
+pub fn fit_values(x: &Matrix, y: &[f64], weights: &[f64], config: &TreeConfig) -> Result<
+    Tree,
+    Error,
+>
+    uses alloc;

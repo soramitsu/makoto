@@ -1,0 +1,233 @@
+use ml_stats::present_pairs;
+use ml_stats_kendall::dense_ranks;
+use ml_stats_order::order;
+use ml_stats_rank::{Ties, ranks};
+use ml_sum::{Pair, accumulate, accumulate_product, pair_add, pair_div, pair_mul, total};
+use ml_vec::filled;
+use ml_vector::all_finite;
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+fn plain(x: f64) -> Pair {
+    Pair { hi: x, lo: 0.0 }
+}
+
+/// Counts of the values so far in a tree of partial sums, whose element `k` holds the counts of the last
+/// `k & -k` levels up to `k`.
+fn insert(tree: &mut [u32], level: usize)
+    ensures tree.len() == old(tree).len()
+{
+    let mut k = level;
+    for _i in 0..64usize
+        invariant tree.len() == old(tree).len()
+    {
+        if k == 0 || k >= tree.len() {
+            return;
+        }
+        tree[k] = tree[k] +% 1;
+        k = k +% (k & (0 -% k));
+    }
+}
+
+/// How many values are at the levels 1 to `level`.
+fn up_to(tree: &[u32], level: usize) -> u64 {
+    let mut k = level;
+    let mut s: u64 = 0;
+    for _i in 0..64usize {
+        if k == 0 || k >= tree.len() {
+            return s;
+        }
+        s = s +% (tree[k] as u64);
+        k = k -% (k & (0 -% k));
+    }
+    s
+}
+
+/// The level of the pair at place `k` of the order, counted from 1.
+fn level_at(levels: &[u32], places: &[usize], k: usize) -> usize {
+    if k < places.len() {
+        let i = places[k];
+        if i < levels.len() {
+            return levels[i] as usize;
+        }
+    }
+    0
+}
+
+/// Add `count` to element `places[k]`.
+fn add_at(q: &mut [f64], places: &[usize], k: usize, count: f64)
+    ensures q.len() == old(q).len()
+{
+    if k < places.len() {
+        let i = places[k];
+        if i < q.len() {
+            q[i] = q[i] + count;
+        }
+    }
+}
+
+/// For the pairs at the places `from` to `to`, which have the same `x`: count twice those before them that are lower in
+/// `y` and those with the same `y`, add half, and then insert them.
+fn walk_group(
+    levels: &[u32],
+    places: &[usize],
+    from: usize,
+    to: usize,
+    tree: &mut [u32],
+    q: &mut [f64],
+)
+    ensures tree.len() == old(tree).len()
+    ensures q.len() == old(q).len()
+{
+    if from > to {
+        return;
+    }
+    for k in from..to
+        invariant q.len() == old(q).len()
+    {
+        let v = level_at(&levels, &places, k);
+        let both = up_to(&tree, v) +% up_to(&tree, v -% 1);
+        add_at(&mut q, &places, k, 0.5 * (both as% f64));
+    }
+}
+
+fn insert_group(levels: &[u32], places: &[usize], from: usize, to: usize, tree: &mut [u32])
+    ensures tree.len() == old(tree).len()
+{
+    if from > to {
+        return;
+    }
+    for k in from..to
+        invariant tree.len() == old(tree).len()
+    {
+        insert(&mut tree, level_at(&levels, &places, k));
+    }
+}
+
+/// The places of equal `x` that begin at `from`, up to but without the result.
+fn run(xs: &[f64], places: &[usize], from: usize) -> usize
+    requires from < places.len()
+    ensures result > from && result <= places.len()
+{
+    let mut end = from + 1;
+    for k in from + 1..places.len()
+        invariant end > from && end <= places.len() && end <= k
+    {
+        let (i, j) = (places[from], places[k]);
+        if i < xs.len() && j < xs.len() && end == k && xs[i] == xs[j] {
+            end = k + 1;
+        } else {
+            return end;
+        }
+    }
+    end
+}
+
+/// Within a group of equal `x`, count half of each pair that is lower in `y` and a quarter of each with the same `y`.
+fn within_group(levels: &[u32], places: &[usize], from: usize, to: usize, q: &mut [f64]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures q.len() == old(q).len()
+{
+    let mut own: Vec<f64> = vec_new();
+    if from > to {
+        return Ok(());
+    }
+    for k in from..to {
+        ml_vec::push(&mut own, level_at(&levels, &places, k) as% f64)?;
+    }
+    // The mean rank is 1/2 plus the pairs below and half of those at the same level.
+    let r = ranks(&own, Ties::Average)?;
+    for k in 0..r.len()
+        invariant q.len() == old(q).len()
+    {
+        // The pair itself is among those at its level.
+        add_at(&mut q, &places, from +% k, 0.5 * (r[k] - 1.0));
+    }
+    Ok(())
+}
+
+/// `Q_i - 1` for every pair.
+fn below_both(xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = xs.len();
+    let places = order(&xs)?;
+    let levels = dense_ranks(&ys)?;
+    let mut tree = filled(n +% 2, 0u32)?;
+    let mut q = filled(n, 0.0)?;
+    let mut from: usize = 0;
+    while from < places.len()
+        invariant from <= places.len()
+        decreases places.len() - from
+    {
+        let to = run(&xs, &places, from);
+        walk_group(&levels, &places, from, to, &mut tree, &mut q);
+        insert_group(&levels, &places, from, to, &mut tree);
+        if to - from > 1 {
+            within_group(&levels, &places, from, to, &mut q)?;
+        }
+        from = to;
+    }
+    Ok(q)
+}
+
+/// The three sums. The factors are multiples of 1/4 below 2^53.
+struct Sums {
+    first: Pair,
+    second: Pair,
+    third: Pair,
+}
+
+fn summed(q: &[f64], r: &[f64], s: &[f64]) -> Sums
+    requires r.len() == q.len() && s.len() == q.len()
+{
+    let mut t = Sums { first: ZERO, second: ZERO, third: ZERO };
+    for i in 0..q.len() {
+        accumulate(&mut t.first, q[i] * (q[i] - 1.0));
+        let a = (r[i] - 1.0) * (r[i] - 2.0);
+        let b = (s[i] - 1.0) * (s[i] - 2.0);
+        accumulate_product(&mut t.second, a, b);
+        accumulate_product(&mut t.third, (r[i] - 2.0) * (s[i] - 2.0), q[i]);
+    }
+    t
+}
+
+fn joined(t: Sums, n: f64) -> f64 {
+    let one = pair_mul(pair_mul(plain(n - 2.0), plain(n - 3.0)), t.first);
+    let three = pair_mul(plain(-2.0 * (n - 2.0)), t.third);
+    let above = pair_mul(plain(30.0), pair_add(pair_add(one, t.second), three));
+    let low = pair_mul(pair_mul(plain(n), plain(n - 1.0)), plain(n - 2.0));
+    let below = pair_mul(pair_mul(low, plain(n - 3.0)), plain(n - 4.0));
+    total(pair_div(above, below)) + 0.0
+}
+
+pub fn hoeffding(xs: &[f64], ys: &[f64]) -> Result<Hoeffding, Error> {
+    let n = xs.len();
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    if n < 5 || !all_finite(&xs) || !all_finite(&ys) {
+        return Err(Error::Domain);
+    }
+    if n >= 67108864 {
+        return Err(Error::Limit);
+    }
+    let q = below_both(&xs, &ys)?;
+    let r = ranks(&xs, Ties::Average)?;
+    let s = ranks(&ys, Ties::Average)?;
+    if q.len() != n || r.len() != n || s.len() != n {
+        return Err(Error::Shape);
+    }
+    let t = summed(&q, &r, &s);
+    Ok(Hoeffding { value: joined(t, n as% f64), used: n, missing: 0 })
+}
+
+pub fn hoeffding_present(xs: &[f64], ys: &[f64]) -> Result<Hoeffding, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut h = hoeffding(&p.first, &p.second)?;
+    h.missing = p.missing;
+    Ok(h)
+}

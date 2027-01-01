@@ -1,0 +1,47 @@
+use ml_exp::exp;
+use ml_extended::{Tail, complement, exactly, negated, over, rounded, times, whole};
+use ml_real::INFINITY;
+use ml_special_tables::{PI_PAIR, ROOT_TAU_INVERSE};
+use ml_sum::{Pair, fast_two_sum, pair_div, pair_mul, two_square};
+
+/// Where the two sums meet.
+const MIDDLE: f64 = 0.82;
+
+/// The probability above `x >= MIDDLE`.
+fn above(x: f64) -> Tail {
+    let t = times(two_square(x), 2.0);
+    let u = t.hi;
+    let less = exp(-3.0 * u) - exp(-8.0 * u) + exp(-15.0 * u) - exp(-24.0 * u);
+    Tail { log: negated(t), factor: times(fast_two_sum(1.0, -less), 2.0) }
+}
+
+/// The probability up to `x`, for `0 < x < MIDDLE`.
+fn below(x: f64) -> Tail {
+    let pi = Pair { hi: PI_PAIR[0], lo: PI_PAIR[1] };
+    let q = pair_div(pi, exactly(x));
+    let u = times(pair_mul(q, q), 0.125);
+    let more = exp(-8.0 * u.hi) + exp(-24.0 * u.hi);
+    // sqrt(2 pi) = 2 pi / sqrt(2 pi).
+    let root = pair_mul(times(pi, 2.0), Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] });
+    over(Tail { log: negated(u), factor: pair_mul(root, fast_two_sum(1.0, more)) }, x)
+}
+
+fn tail(x: f64, upper: bool) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x < 0.01 || x == INFINITY {
+        return rounded(whole((x < 0.01) == upper));
+    }
+    let high: bool = x >= MIDDLE;
+    let t = if high { above(x) } else { below(x) };
+    rounded(if high == upper { t } else { complement(t) })
+}
+
+pub fn cdf(x: f64) -> f64 {
+    tail(x, false)
+}
+
+pub fn sf(x: f64) -> f64 {
+    tail(x, true)
+}

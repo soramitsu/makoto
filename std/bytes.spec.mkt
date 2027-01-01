@@ -87,6 +87,47 @@ pub fn append_decimal(out: &mut Vec<u8>, value: u64) -> bool
     ensures result ==> old(out).len() < out.len() && out.len() <= old(out).len() + 20
     ensures !result ==> out@ == old(out)@ && capacity(out) == capacity(old(out));
 
+fn window(data: &[u8], base: usize, other: &[u8], from: usize, n: usize) -> usize
+    ensures base <= data.len() && other.len() <= data.len() - base
+        && from <= other.len() && n <= other.len() - from
+        ==> from <= result && result <= from + n
+    ensures base <= data.len() && other.len() <= data.len() - base
+        && from <= other.len() && n <= other.len() - from && result < from + n
+        ==> data[base + result] != other[result]
+    ensures base <= data.len() && other.len() <= data.len() - base
+        && from <= other.len() && n <= other.len() - from
+        ==> forall |j in from..result| data[base + j] == other[j];
+
+fn mismatch(data: &[u8], base: usize, other: &[u8], from: usize, n: usize) -> usize
+    decreases n
+    ensures base <= data.len() && other.len() <= data.len() - base
+        && from <= other.len() && n <= other.len() - from
+        ==> from <= result && result <= from + n
+    ensures base <= data.len() && other.len() <= data.len() - base
+        && from <= other.len() && n <= other.len() - from && result < from + n
+        ==> data[base + result] != other[result]
+    ensures base <= data.len() && other.len() <= data.len() - base
+        && from <= other.len() && n <= other.len() - from
+        ==> forall |j in from..result| data[base + j] == other[j];
+
+fn probe(data: &[u8], needle: &[u8], at: usize) -> usize
+    requires at < data.len()
+    ensures at <= result && result <= at + 1
+    ensures result < at + 1 ==> result + needle.len() <= data.len()
+    ensures forall |k in 0..needle.len()| result < at + 1 && result + k < data.len() ==> data[result + k] == needle[k]
+    ensures forall |p in at..result|
+        p + needle.len() <= data.len() ==> data@.subrange(p, p + needle.len()) != needle@;
+
+fn scan(data: &[u8], needle: &[u8], from: usize, n: usize) -> usize
+    decreases n
+    ensures from <= data.len() && n <= data.len() - from
+        ==> from <= result && result <= from + n
+    ensures from <= data.len() && n <= data.len() - from && result < from + n
+        ==> result + needle.len() <= data.len()
+    ensures forall |k in 0..needle.len()| from <= data.len() && n <= data.len() - from && result < from + n && result + k < data.len() ==> data[result + k] == needle[k]
+    ensures forall |p in from..result|
+        p + needle.len() <= data.len() ==> data@.subrange(p, p + needle.len()) != needle@;
+
 /// First occurrence at or after start. Return data.len() for an empty
 /// needle, an out-of-range start or a missing match.
 pub fn find(data: &[u8], needle: &[u8], start: usize) -> usize
@@ -112,6 +153,40 @@ example find(b"ababa", b"aba", 0) != 2;
 example find(b"ab", b"", 0) == 2;
 example find(b"ab", b"c", 0) == 2;
 example find(b"ab", b"a", 3) == 2;
+example find(b"--0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx", b"0123456789abcdefghijklmnopqrstuvwxyz0123", 1) == 2;
+example find(b"--0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx", b"0123456789abcdefghijklmnopqrstuvwxyz012!", 0) == 72;
+
+fn skip(data: &[u8], byte: u8, from: usize, n: usize) -> usize
+    ensures from <= data.len() && n <= data.len() - from
+        ==> from <= result && result <= from + n
+    ensures from <= data.len() && n <= data.len() - from && result < from + n
+        ==> data[result] == byte
+    ensures forall |p in from..result| p < data.len() ==> data[p] != byte;
+
+fn seek(data: &[u8], byte: u8, from: usize, n: usize) -> usize
+    decreases n
+    ensures from <= data.len() && n <= data.len() - from
+        ==> from <= result && result <= from + n
+    ensures from <= data.len() && n <= data.len() - from && result < from + n
+        ==> data[result] == byte
+    ensures forall |p in from..result| p < data.len() ==> data[p] != byte;
+
+/// First position of one byte at or after start. Return data.len() for
+/// an out-of-range start or a missing byte. Prefer this to find for a
+/// single-byte needle.
+pub fn find_byte(data: &[u8], byte: u8, start: usize) -> usize
+    ensures result <= data.len()
+    ensures result < data.len() ==> start <= result && data[result] == byte
+    ensures forall |p in start..result| data[p] != byte;
+
+example find_byte(b"abab", 98, 0) == 1;
+example find_byte(b"abab", 98, 2) == 3;
+example find_byte(b"abab", 98, 1) != 3;
+example find_byte(b"abab", 99, 0) == 4;
+example find_byte(b"ab", 97, 3) == 2;
+example find_byte(b"", 0, 0) == 0;
+example find_byte([255,0,255], 0, 0) == 1;
+example find_byte(b"0123456789abcdefghijklmnopqrstuvwxyz0123456789", 122, 0) == 35;
 
 /// Compare two byte sequences, stopping at the first difference.
 pub fn equal(a: &[u8], b: &[u8]) -> bool
@@ -122,6 +197,9 @@ example equal(b"abc", b"abc") == true;
 example equal(b"", b"") == true;
 example equal(b"ab", b"abc") != true;
 example equal(b"abc", b"abd") == false;
+example equal(b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx", b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx") == true;
+example equal(b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx", b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw!") == false;
+example equal(b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx", b"0123456789abcdefghijklmnopqrstuvwxyz0123!56789abcdefghijklmnopqrstuvwx") == false;
 
 /// Match a byte prefix. The empty prefix matches any input.
 pub fn starts_with(data: &[u8], prefix: &[u8]) -> bool
@@ -133,6 +211,8 @@ example starts_with(b"abc", b"bc") != true;
 example starts_with(b"", b"") == true;
 example starts_with(b"a", b"aa") == false;
 example starts_with([0,255], [0,255]) == true;
+example starts_with(b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx?", b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx") == true;
+example starts_with(b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx?", b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw!") == false;
 
 /// Match a byte suffix. The empty suffix matches any input.
 pub fn ends_with(data: &[u8], suffix: &[u8]) -> bool
@@ -144,6 +224,8 @@ example ends_with(b"abc", b"ab") != true;
 example ends_with(b"abc", b"") == true;
 example ends_with(b"", b"b") == false;
 example ends_with([0,255], [0,255]) == true;
+example ends_with(b"?0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx", b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx") == true;
+example ends_with(b"?0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx", b"!123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx") == false;
 
 /// Count non-overlapping occurrences from left to right. As for find,
 /// an empty pattern has no matches.

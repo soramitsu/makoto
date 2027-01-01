@@ -1,0 +1,65 @@
+use cmd_claim::entry;
+use cmd_host::{incomplete, request};
+use cmd_value::{field, put_key, put_map, put_text};
+use ml_buffer::Buffer;
+use ml_vec::{copied, extend};
+
+const SYNTAX: u8 = 13;
+
+pub fn alone(body: &[u8]) -> Result<Vec<u8>, Error> {
+    let header = HEADER;
+    let start = copied::<u8>(&header);
+    let mut out = match start {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    let added = extend(&mut out, &body);
+    match added {
+        Ok(_) => Ok(out),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+pub fn formatted(source: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "format");
+    put_text(&mut b, &source);
+    let v = request(SYNTAX, b)?;
+    if field(&v, 0, "invalid") != None {
+        return Ok(None);
+    }
+    let text = entry(&v, "source")?;
+    match text {
+        Some(s) => {
+            return Ok(Some(s));
+        }
+        None => {}
+    }
+    let why = incomplete();
+    Err(why)
+}
+
+pub fn canonical(body: &[u8]) -> Result<Vec<u8>, Error> {
+    let done = laid(&body);
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+fn laid(body: &[u8]) -> Result<Vec<u8>, Error>
+    uses io, alloc
+{
+    let source = alone(&body)?;
+    let made = formatted(&source)?;
+    match made {
+        Some(s) => {
+            return Ok(s);
+        }
+        None => {}
+    }
+    copied::<u8>(&body)
+}

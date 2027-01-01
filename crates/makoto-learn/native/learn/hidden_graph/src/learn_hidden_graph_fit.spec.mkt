@@ -1,0 +1,190 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_hidden_graph::{Layer, MultiNetwork, Network, Scope};
+use learn_length_gate::Gate;
+
+// Bounded integer search using joint error over all vertices and output channels.
+
+/// Fit vector networks of the requested hidden width from one byte label
+/// per graph. Try depths 1 through `max_hops`, stopping at an exact match.
+/// Search is deterministic but incomplete. On large datasets, learn hidden
+/// matrices on a stratified sample and refit the readout over every root.
+/// Check all predictions against the caller's required error budget.
+pub fn fit(
+    graphs: &[Graph],
+    labels: &[i64],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+) -> Result<Vec<Network>, Failure>
+    uses alloc
+    ensures graphs.len() == 0 ==> is_err(result);
+
+example fit([], [], 1, 0, 1, 1) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            120,
+            112,
+            101,
+            99,
+            116,
+            101,
+            100,
+            32,
+            50,
+            46,
+            46,
+            61,
+            52,
+            32,
+            104,
+            105,
+            100,
+            100,
+            101,
+            110,
+            32,
+            99,
+            104,
+            97,
+            110,
+            110,
+            101,
+            108,
+            115,
+        ],
+    },
+);
+example fit([], [], 1, 0, 1, 2) != Ok([]);
+
+/// Learn a single network with one to eight readouts. Labels are arranged
+/// by graph, then by vertex (one row for Root), then by output channel.
+/// Every proposed layer is scored against all heads using one propagation.
+pub fn fit_multi(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    scope: Scope,
+) -> Result<Vec<MultiNetwork>, Failure>
+    uses alloc
+    ensures graphs.len() == 0 ==> is_err(result);
+
+example fit_multi([], [], 1, 0, 1, 5, Scope::Root) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            120,
+            112,
+            101,
+            99,
+            116,
+            101,
+            100,
+            32,
+            49,
+            46,
+            46,
+            61,
+            52,
+            32,
+            104,
+            105,
+            100,
+            100,
+            101,
+            110,
+            32,
+            99,
+            104,
+            97,
+            110,
+            110,
+            101,
+            108,
+            115,
+        ],
+    },
+);
+example fit_multi([], [], 1, 0, 1, 1, Scope::Root) != Ok([]);
+
+/// `fit_multi` over the vertices that a gate emits. `labels` holds the rows of each graph in
+/// vertex order, a vertex once for each of its copies, and `outputs` their width. `learn_length`
+/// finds the gates and calls this for each of them. A gate that is not valid for `node_width` is
+/// refused like labels of the wrong shape. The Rust function, which only its own crate can
+/// call, would stop the program.
+pub fn fit_gated(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    gate: Gate,
+    outputs: usize,
+) -> Result<Vec<MultiNetwork>, Failure>
+    uses alloc
+    ensures graphs.len() == 0 ==> is_err(result);
+
+example fit_gated(
+    [],
+    [],
+    1,
+    0,
+    1,
+    5,
+    Gate { feature: 0, threshold: 0, below: 1, above: 1 },
+    1,
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            120,
+            112,
+            101,
+            99,
+            116,
+            101,
+            100,
+            32,
+            49,
+            46,
+            46,
+            61,
+            52,
+            32,
+            104,
+            105,
+            100,
+            100,
+            101,
+            110,
+            32,
+            99,
+            104,
+            97,
+            110,
+            110,
+            101,
+            108,
+            115,
+        ],
+    },
+);
+example fit_gated(
+    [],
+    [],
+    1,
+    0,
+    1,
+    1,
+    Gate { feature: 0, threshold: 0, below: 1, above: 1 },
+    1,
+) != Ok([]);

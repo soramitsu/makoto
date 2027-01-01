@@ -1,0 +1,491 @@
+// The numbers and colours here repeat what the drawing functions of `ml_plot_marks` compute inside, as commit
+// efc626ac left them: `style_of`, `draw_scatter`, `draw_errors`, `draw_stems`, `draw_rug` and `draw_arrows` of
+// `ml_plot_points`, `draw_bars`, `draw_histogram`, `draw_box`, `draw_violin` and `draw_crowd` of `ml_plot_bars`, and
+// the draw functions of `ml_plot_lines`. `verify.py` of `plot_html_tests` draws every figure of the gallery from
+// them and compares the pictures.
+
+use ml_buffer::Buffer;
+use ml_html_axes::{put_label, put_mapping, spoken_of};
+use ml_html_json::put_color;
+use ml_html_shapes::{crowd, traces};
+use ml_markup::markup;
+use ml_paint::{Cap, Join, Rgba, pen};
+use ml_plot_maps::{Ramp, ramp, shade};
+use ml_plot_model::{Kind, Mark, has_values, layer_of};
+use ml_plot_stage::{Stage, color_of, marker_of, pattern_of, size_of, spot, visible, width_of};
+use ml_plot_stages::stage_of;
+use ml_plot_theme::{Theme, face, ruled, tint};
+use ml_real::{is_finite, max, min};
+use ml_shapes::{Marker, is_open};
+use ml_vec::push;
+
+fn put_kind(j: &mut Json, kind: Kind)
+    uses alloc
+{
+    match kind {
+        Kind::Line => j.text("line"),
+        Kind::Steps => j.text("steps"),
+        Kind::Area => j.text("area"),
+        Kind::Band => j.text("band"),
+        Kind::Segments => j.text("segments"),
+        Kind::Polygon => j.text("polygon"),
+        Kind::Scatter => j.text("scatter"),
+        Kind::Errors => j.text("errors"),
+        Kind::ErrorsAcross => j.text("across"),
+        Kind::Stems => j.text("stems"),
+        Kind::Rug => j.text("rug"),
+        Kind::Bars => j.text("bars"),
+        Kind::Histogram => j.text("histogram"),
+        Kind::Boxes => j.text("box"),
+        Kind::Violin => j.text("violin"),
+        Kind::Strip => j.text("strip"),
+        Kind::Swarm => j.text("swarm"),
+        Kind::Heat => j.text("heat"),
+        Kind::Contours => j.text("contours"),
+        Kind::Regions => j.text("regions"),
+        Kind::Hexagons => j.text("hexagons"),
+        Kind::Arrows => j.text("arrows"),
+        Kind::Level => j.text("level"),
+        Kind::Upright => j.text("upright"),
+        Kind::Slope => j.text("slope"),
+        Kind::LevelSpan => j.text("levelspan"),
+        Kind::UprightSpan => j.text("uprightspan"),
+        Kind::Note => j.text("note"),
+    }
+}
+
+fn put_marker(j: &mut Json, kind: Marker)
+    uses alloc
+{
+    match kind {
+        Marker::Circle => j.text("circle"),
+        Marker::Square => j.text("square"),
+        Marker::Diamond => j.text("diamond"),
+        Marker::Up => j.text("up"),
+        Marker::Down => j.text("down"),
+        Marker::Left => j.text("left"),
+        Marker::Right => j.text("right"),
+        Marker::Pentagon => j.text("pentagon"),
+        Marker::Hexagon => j.text("hexagon"),
+        Marker::Star => j.text("star"),
+        Marker::Plus => j.text("plus"),
+        Marker::Cross => j.text("cross"),
+        Marker::Asterisk => j.text("asterisk"),
+    }
+}
+
+pub fn put_pen(j: &mut Json, name: &[u8], p: &Stroke) {
+    j.name(&name);
+    j.open(123);
+    j.name("c");
+    j.color(p.color);
+    j.name("w");
+    j.number(p.width);
+    if p.dash.count > 0 {
+        j.name("d");
+        j.open(91);
+        for i in 0..p.dash.count {
+            if i < 6 {
+                j.number(p.dash.lengths[i]);
+            }
+        }
+        j.close(93);
+    }
+    if p.cap == Cap::Round {
+        j.name("cap");
+        j.text("round");
+    }
+    if p.join == Join::Round {
+        j.name("join");
+        j.text("round");
+    }
+    j.close(125);
+}
+
+fn put_column(j: &mut Json, all: &mut Columns, name: &[u8], xs: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    if xs.len() > 0 {
+        let k = all.add(&xs)?;
+        j.name(&name);
+        j.whole(k);
+    }
+    Ok(())
+}
+
+fn put_number(j: &mut Json, name: &[u8], x: f64)
+    uses alloc
+{
+    j.name(&name);
+    j.number(x);
+}
+
+fn put_fill(j: &mut Json, c: Rgba)
+    uses alloc
+{
+    j.name("fill");
+    j.color(c);
+}
+
+/// How the marks of a mark look: shape, diameter, fill and edge.
+fn put_dot(j: &mut Json, m: &Mark, on: &Stage, t: &Theme, n: usize, size: f64)
+    uses alloc
+{
+    let c = color_of(&m, &on, &t, 1.0);
+    let kind = marker_of(&m, &on);
+    j.name("dot");
+    j.open(123);
+    j.name("shape");
+    put_marker(&mut j, kind);
+    put_number(&mut j, "size", size);
+    if is_open(kind) {
+        let p = pen(c, width_of(&m, 0.8 * t.line));
+        put_pen(&mut j, "edge", &p);
+    } else if m.look.hollow {
+        let p = pen(c, width_of(&m, 0.8 * t.line));
+        put_fill(&mut j, t.paper);
+        put_pen(&mut j, "edge", &p);
+        j.name("hollow");
+        j.truth(true);
+    } else {
+        put_fill(&mut j, c);
+        if m.z.len() > 0 && n <= 400 {
+            let p = pen(t.ink, 0.25 * t.line);
+            put_pen(&mut j, "edge", &p);
+        } else if n <= 400 && c.a == 1.0 {
+            let p = pen(t.paper, 0.4 * t.line);
+            put_pen(&mut j, "edge", &p);
+        }
+    }
+    j.close(125);
+}
+
+fn put_ramp(j: &mut Json, r: &Ramp)
+    uses alloc
+{
+    j.name("ramp");
+    j.open(123);
+    j.name("colors");
+    j.open(91);
+    for i in 0..r.table.len() {
+        let mut b = Buffer::new();
+        put_color(&mut b, r.table[i]);
+        j.text(&b.data);
+    }
+    j.close(93);
+    if let Some(m) = r.map {
+        j.name("map");
+        put_mapping(&mut j, &m);
+    }
+    j.close(125);
+}
+
+fn put_colors(j: &mut Json, m: &Mark, on: &Stage) -> Result<(), Error>
+    uses alloc
+{
+    let r = ramp(&m, &on)?;
+    put_ramp(&mut j, &r);
+    Ok(())
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if is_finite(xs[i]) && xs[i] > most {
+            most = xs[i];
+        }
+    }
+    most
+}
+
+pub fn seen(f: &Figure, i: usize, c: &Cell, need: &Need) -> usize {
+    if i >= f.marks.len() {
+        return 0;
+    }
+    let on = stage_of(&f, &c, &need, i);
+    within(&f.marks[i], &on)
+}
+
+/// How many of the points of a mark its plot shows.
+fn within(m: &Mark, on: &Stage) -> usize {
+    let mut n: usize = 0;
+    for k in 0..m.x.len() {
+        if k < m.y.len() && visible(&on, spot(&on, m.x[k], m.y[k])) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn put_mark(
+    j: &mut Json,
+    all: &mut Columns,
+    f: &Figure,
+    i: usize,
+    c: &Cell,
+    need: &Need,
+) -> Result<(), Error> {
+    if i >= f.marks.len() {
+        return Err(Error::Shape);
+    }
+    let on = stage_of(&f, &c, &need, i);
+    j.open(123);
+    j.name("kind");
+    put_kind(&mut j, f.marks[i].kind);
+    j.name("panel");
+    j.whole(f.marks[i].panel);
+    if f.marks[i].series < f.series.len() {
+        j.name("series");
+        j.whole(f.marks[i].series);
+    }
+    j.name("layer");
+    j.whole(layer_of(&f.marks[i]));
+    if has_values(&f.marks[i]) {
+        j.name("valued");
+        j.truth(true);
+    }
+    put_column(&mut j, &mut all, "x", &f.marks[i].x)?;
+    put_column(&mut j, &mut all, "y", &f.marks[i].y)?;
+    put_column(&mut j, &mut all, "u", &f.marks[i].u)?;
+    put_column(&mut j, &mut all, "v", &f.marks[i].v)?;
+    put_column(&mut j, &mut all, "z", &f.marks[i].z)?;
+    if f.marks[i].cols > 0 {
+        j.name("cols");
+        j.whole(f.marks[i].cols);
+    }
+    put_number(&mut j, "at", f.marks[i].at);
+    if on.shift != 0.0 {
+        put_number(&mut j, "shift", on.shift);
+    }
+    put_look(&mut j, &mut all, &f.marks[i], &on, &f.theme, need.histograms > 1)?;
+    if f.marks[i].text.len() > 0 {
+        j.name("text");
+        let said = spoken_of(&f, &f.marks[i].text)?;
+        j.text(&said);
+        j.name("label");
+        let l = markup(face(&f.theme), f.theme.small, &f.marks[i].text)?;
+        put_label(&mut j, &l);
+    }
+    j.close(125);
+    Ok(())
+}
+
+fn put_look(
+    j: &mut Json,
+    all: &mut Columns,
+    m: &Mark,
+    on: &Stage,
+    t: &Theme,
+    crowded: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    match m.kind {
+        Kind::Line => put_line(&mut j, &m, &on, &t, 1.0),
+        Kind::Steps => put_line(&mut j, &m, &on, &t, 1.0),
+        Kind::Segments => put_line(&mut j, &m, &on, &t, 1.0),
+        Kind::Level => put_line(&mut j, &m, &on, &t, 0.75),
+        Kind::Upright => put_line(&mut j, &m, &on, &t, 0.75),
+        Kind::Slope => put_line(&mut j, &m, &on, &t, 0.75),
+        Kind::Area => {
+            put_fill(&mut j, color_of(&m, &on, &t, 0.25));
+            // The line on top has the full colour, whatever the weight of the area.
+            let mut opaque = ml_plot_model::mark(m.kind, m.panel, m.series);
+            opaque.look = m.look;
+            opaque.look.weight = None;
+            put_line(&mut j, &opaque, &on, &t, 1.0);
+        }
+        Kind::Band => put_fill(&mut j, color_of(&m, &on, &t, 0.2)),
+        Kind::LevelSpan => put_fill(&mut j, color_of(&m, &on, &t, 0.15)),
+        Kind::UprightSpan => put_fill(&mut j, color_of(&m, &on, &t, 0.15)),
+        Kind::Polygon => {
+            put_fill(&mut j, color_of(&m, &on, &t, 0.2));
+            put_line(&mut j, &m, &on, &t, 0.75);
+        }
+        Kind::Scatter => put_scatter(&mut j, &m, &on, &t)?,
+        Kind::Errors => put_errors(&mut j, &m, &on, &t),
+        Kind::ErrorsAcross => put_errors(&mut j, &m, &on, &t),
+        Kind::Stems => {
+            put_stroke(&mut j, color_of(&m, &on, &t, 1.0), width_of(&m, 0.75 * t.line));
+            let n = within(&m, &on);
+            put_dot(&mut j, &m, &on, &t, n, size_of(&m, 0.85 * t.marker, n));
+        }
+        Kind::Rug => {
+            let faint = if m.x.len() > 100 { 0.5 } else { 0.8 };
+            put_stroke(&mut j, color_of(&m, &on, &t, faint), width_of(&m, 0.5 * t.line));
+            put_number(&mut j, "long", 1.2 * t.tick);
+        }
+        Kind::Bars => {
+            put_fill(&mut j, color_of(&m, &on, &t, 1.0));
+            put_number(&mut j, "half", on.room * 0.94 / 2.0);
+            if m.stacked {
+                put_stroke(&mut j, t.paper, 0.4 * t.line);
+            }
+        }
+        Kind::Histogram => {
+            put_fill(&mut j, color_of(&m, &on, &t, if crowded { 0.5 } else { 1.0 }));
+            put_stroke(&mut j, t.paper, 0.4 * t.line);
+            put_number(&mut j, "least", 3.0 * t.line);
+        }
+        Kind::Boxes => put_box(&mut j, &m, &on, &t),
+        Kind::Violin => {
+            let c = color_of(&m, &on, &t, 1.0);
+            put_fill(&mut j, tint(&t, c, 0.3));
+            put_line(&mut j, &m, &on, &t, 0.75);
+            put_number(
+                &mut j,
+                "stretch",
+                if on.peak > 0.0 { on.room * 0.48 / on.peak } else { 0.0 },
+            );
+        }
+        Kind::Strip => put_crowd(&mut j, &mut all, &m, &on, &t)?,
+        Kind::Swarm => put_crowd(&mut j, &mut all, &m, &on, &t)?,
+        Kind::Heat => put_colors(&mut j, &m, &on)?,
+        Kind::Hexagons => put_colors(&mut j, &m, &on)?,
+        Kind::Contours => put_contours(&mut j, &mut all, &m, &on, &t)?,
+        Kind::Regions => {
+            put_colors(&mut j, &m, &on)?;
+            put_traces(&mut j, &mut all, &m, &on)?;
+        }
+        Kind::Arrows => put_arrows(&mut j, &m, &on, &t),
+        Kind::Note => {}
+    }
+    Ok(())
+}
+
+fn put_line(j: &mut Json, m: &Mark, on: &Stage, t: &Theme, width: f64)
+    uses alloc
+{
+    let p = ruled(color_of(&m, &on, &t, 1.0), width_of(&m, width * t.line), pattern_of(&m, &on));
+    put_pen(&mut j, "pen", &p);
+}
+
+fn put_stroke(j: &mut Json, c: Rgba, width: f64)
+    uses alloc
+{
+    let p = pen(c, width);
+    put_pen(&mut j, "pen", &p);
+}
+
+fn put_scatter(j: &mut Json, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error>
+    uses alloc
+{
+    let n = within(&m, &on);
+    let mut size = size_of(&m, t.marker, m.x.len());
+    if m.u.len() > 0 {
+        size = match m.look.size {
+            Some(x) => x,
+            None => 2.6 * size,
+        };
+        put_number(&mut j, "most", largest(&m.u));
+    }
+    put_dot(&mut j, &m, &on, &t, n, size);
+    if m.z.len() > 0 {
+        put_colors(&mut j, &m, &on)?;
+    }
+    Ok(())
+}
+
+fn put_errors(j: &mut Json, m: &Mark, on: &Stage, t: &Theme)
+    uses alloc
+{
+    put_stroke(&mut j, color_of(&m, &on, &t, 1.0), width_of(&m, 0.65 * t.line));
+    put_number(&mut j, "half", t.marker / 3.0);
+}
+
+fn put_box(j: &mut Json, m: &Mark, on: &Stage, t: &Theme)
+    uses alloc
+{
+    let c = color_of(&m, &on, &t, 1.0);
+    let edge = width_of(&m, 0.75 * t.line);
+    put_fill(&mut j, tint(&t, c, 0.3));
+    put_stroke(&mut j, c, edge);
+    put_number(&mut j, "room", on.room);
+    put_number(&mut j, "widest", 6.0 * t.marker);
+    let mut n: usize = 0;
+    for i in 0..m.y.len() {
+        if visible(&on, spot(&on, m.at, m.y[i])) {
+            n = n +% 1;
+        }
+    }
+    let mut ring = ml_plot_model::mark(m.kind, m.panel, m.series);
+    ring.look = m.look;
+    ring.look.hollow = true;
+    ring.look.width = Some(0.8 * edge);
+    ring.look.marker = Some(Marker::Circle);
+    put_dot(&mut j, &ring, &on, &t, n, size_of(&m, 0.6 * t.marker, n));
+}
+
+fn put_crowd(j: &mut Json, all: &mut Columns, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error>
+    uses alloc
+{
+    let size = size_of(&m, 0.62 * t.marker, m.y.len());
+    let mut n: usize = 0;
+    for i in 0..m.y.len() {
+        if visible(&on, spot(&on, m.at, m.y[i])) {
+            n = n +% 1;
+        }
+    }
+    let shifts = crowd(&m, &on, size)?;
+    put_column(&mut j, &mut all, "beside", &shifts)?;
+    put_dot(&mut j, &m, &on, &t, n, size);
+    Ok(())
+}
+
+fn put_traces(j: &mut Json, all: &mut Columns, m: &Mark, on: &Stage) -> Result<(), Error>
+    uses alloc
+{
+    let r = traces(&m, &on)?;
+    put_column(&mut j, &mut all, "a", &r.a)?;
+    put_column(&mut j, &mut all, "b", &r.b)?;
+    put_column(&mut j, &mut all, "ends", &r.ends)?;
+    put_column(&mut j, &mut all, "levels", &r.levels)
+}
+
+fn put_contours(j: &mut Json, all: &mut Columns, m: &Mark, on: &Stage, t: &Theme) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    put_line(&mut j, &m, &on, &t, 0.75);
+    if m.look.mapped {
+        let r = ramp(&m, &on)?;
+        j.name("colors");
+        j.open(91);
+        for i in 0..m.u.len() {
+            let mut c = color_of(&m, &on, &t, 1.0);
+            if let Some(x) = shade(&r, m.u[i]) {
+                c = x;
+            }
+            j.color(c);
+        }
+        j.close(93);
+    }
+    put_traces(&mut j, &mut all, &m, &on)
+}
+
+fn put_arrows(j: &mut Json, m: &Mark, on: &Stage, t: &Theme)
+    uses alloc
+{
+    let c = color_of(&m, &on, &t, 1.0);
+    put_fill(&mut j, c);
+    put_stroke(&mut j, c, width_of(&m, 0.6 * t.line));
+    let mut most: f64 = 0.0;
+    for i in 0..m.u.len() {
+        if i < m.v.len() {
+            let d = ml_pow::hypot(m.u[i], m.v[i]);
+            if is_finite(d) {
+                most = max(most, d);
+            }
+        }
+    }
+    let wide = on.plot.right - on.plot.left;
+    let high = on.plot.top - on.plot.bottom;
+    let apart = 0.95 * f64_sqrt(max(wide * high, 0.0) / m.x.len() as% f64);
+    let long = match m.look.size {
+        Some(x) => x,
+        None => min(apart, 40.0),
+    };
+    put_number(&mut j, "stretch", if most > 0.0 { long / most } else { 0.0 });
+}

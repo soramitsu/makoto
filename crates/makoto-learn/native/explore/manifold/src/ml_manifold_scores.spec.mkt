@@ -1,0 +1,67 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+
+/// How faithful an embedding is to the neighbourhoods of the data. The embedding can come from
+/// anywhere: it is a table with a row for each observation.
+///
+/// The points are ranked around each point `i`: `r(i, j)` is 1 for the nearest point `j` in the
+/// data, 2 for the next and so on, by the distance of the chosen metric and by row number where
+/// distances are equal. `s(i, j)` is the same in the embedding, with the Euclidean distance. The
+/// point itself has no rank. `N(i)` holds the `k` points with `r(i, j) <= k` and `M(i)` those with
+/// `s(i, j) <= k`. For `n` points and `1 <= k < n / 2`:
+///
+/// - Trustworthiness is `1 - 2 / (n k (2 n - 3 k - 1))` times the sum of `r(i, j) - k` over all
+///   `i` and all `j` in `M(i)` but not in `N(i)`. It falls when the embedding shows neighbours that
+///   are none (Venna and Kaski, 2001).
+/// - Continuity is the same with the two spaces exchanged: the sum of `s(i, j) - k` over `j` in
+///   `N(i)` but not in `M(i)`. It falls when the embedding tears neighbours apart.
+/// - The share kept is the number of points that `N(i)` and `M(i)` have in common, summed over
+///   `i` and divided by `n k`.
+///
+/// The first two are 1 when no neighbour is wrong and 0 when the wrong ones are as far away as
+/// they can be. An embedding without any relation to the data has a trustworthiness near 1/2 for
+/// small `k`, and a share near `k / (n - 1)`.
+///
+/// The sums are integers. Each score is one quotient of integers, so it is the exact value
+/// rounded once as long as `n k (2 n - 3 k - 1)` is at most 2^53.
+
+pub struct Faithfulness {
+    /// The number of points.
+    pub rows: usize,
+    pub k: usize,
+    pub trustworthiness: f64,
+    pub continuity: f64,
+    /// The share of the nearest neighbours that the embedding kept.
+    pub kept: f64,
+    /// The three scores for each point alone. The score of the whole is the mean of these.
+    pub trust_of: Vec<f64>,
+    pub continuity_of: Vec<f64>,
+    pub kept_of: Vec<f64>,
+}
+
+/// The largest number of points, 2^20.
+pub const MOST: usize = 0x100000;
+
+/// The largest `k` for which the scores of `n` points are defined, and 0 when there is none.
+pub fn largest_k(n: usize) -> usize
+    ensures n > 0 ==> 2 * result < n
+    ensures n > 2 ==> result > 0;
+
+example largest_k(7) == 3;
+example largest_k(7) != 4;
+example largest_k(8) == 3;
+
+/// The scores of the embedding `y` of the rows of `x` for the `k` nearest neighbours.
+///
+/// The time is that of comparing all pairs of points in both spaces, `O(n^2)` distances, and
+/// the memory is a few hundred rows of distances.
+///
+/// `Error::Shape` when the numbers of rows differ, `Error::Domain` for `k` 0 or not below half
+/// the number of points, or when the metric refuses a row, and `Error::Limit` for more than 2^20
+/// points.
+pub fn faithfulness(x: &Matrix, metric: &Metric, y: &Matrix, k: usize) -> Result<
+    Faithfulness,
+    Error,
+>
+    uses alloc;

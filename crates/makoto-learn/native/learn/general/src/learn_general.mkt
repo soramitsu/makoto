@@ -1,0 +1,680 @@
+use learn_config::Objective;
+use learn_conic::domain;
+use learn_emit::emit;
+use learn_failure::{closed, made, plain, put, refuse};
+use learn_general_fit::{Fit, fit};
+use learn_model_int::abs_diff;
+use learn_partition::partition;
+use learn_sample::{Linear, chosen};
+
+impl Rejection {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Rejection::ErrorBudget => out.text("error budget"),
+            Rejection::DuplicateModel => out.text("duplicate model"),
+            Rejection::UnsafeArithmetic => out.text("unsafe arithmetic"),
+            Rejection::NoFit => out.text("no fit"),
+        }
+    }
+}
+
+pub fn score(model: &Model, rows: &[Sample], output: Bounds) -> Result<Option<Score>, Failure> {
+    let mut greatest: u64 = 0;
+    let mut total: u64 = 0;
+    let mut exact: usize = 0;
+    for i in 0..rows.len()
+        invariant exact <= i
+    {
+        let error = match model.predict(&rows[i].x, output)? {
+            Some(y) => abs_diff(rows[i].y, y),
+            None => {
+                return Ok(None);
+            }
+        };
+        if error > u64::MAX - total {
+            return Err(plain(Error::Limit));
+        }
+        total = total + error;
+        if error > greatest {
+            greatest = error;
+        }
+        if error == 0 {
+            exact = exact + 1;
+        }
+    }
+    Ok(Some(Score { max_error: greatest, total_error: total, exact: exact }))
+}
+
+/// Whether a row has one value within each range.
+fn within(x: &[i64], inputs: &[Bounds]) -> bool {
+    if x.len() != inputs.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if !inputs[i].contains(x[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid(rows: &[Sample], inputs: &[Bounds], output: Bounds) -> bool
+    ensures result ==> rows.len() > 0
+{
+    if rows.len() == 0 || rows.len() > 65536 || inputs.len() == 0 || inputs.len() > 16 {
+        return false;
+    }
+    if !output.supported() {
+        return false;
+    }
+    for i in 0..inputs.len() {
+        if !inputs[i].supported() {
+            return false;
+        }
+    }
+    for i in 0..rows.len() {
+        if !output.contains(rows[i].y) || !within(&rows[i].x, &inputs) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn search(rows: &[Sample], inputs: &[Bounds], output: Bounds, config: Config) -> Result<
+    Search,
+    Failure,
+> {
+    search_with_projections(&rows, &inputs, output, config, false)
+}
+
+pub fn search_with_projections(
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+    ordered: bool,
+) -> Result<Search, Failure> {
+    if !valid(&rows, &inputs, output) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected 1..=65536 bounded observations with 1..=16 integer features",
+            ),
+        );
+    }
+    if config.architecture == Architecture::Conic {
+        domain(&inputs)?;
+    }
+    if config.architecture == Architecture::Radial {
+        learn_radial::domain(&inputs)?;
+    }
+    searched(&rows, &inputs, output, config, ordered)
+}
+
+/// How many of the shuffled rows the final fit sees.
+fn refitted(rows: usize, architecture: Architecture) -> usize
+    ensures result <= rows
+{
+    // A single boundary point can determine an exact radial cutoff.
+    // Keep the training split bounded but include every row in that refit.
+    if architecture == Architecture::Radial || rows < 4096 {
+        return rows;
+    }
+    4096
+}
+
+/// The proposals of the final fit, their number of rows, and a refusal when there are none.
+fn finalists(
+    rows: &[Sample],
+    order: &[usize],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+    ordered: bool,
+) -> Result<(Vec<Fit>, usize), Failure>
+    uses alloc
+{
+    // The legacy one-dimensional scale fitter is an exact interval sweep.
+    // Retain its full-domain feasibility and tie-breaking guarantees.
+    if config.architecture == Architecture::Scale {
+        let all = fit(&rows, &inputs, output, config)?;
+        if all.len() == 0 {
+            return Err(refuse(Error::Domain, "scale requires a u16 input and u8 output"));
+        }
+        return Ok((all, rows.len()));
+    }
+    let subset = chosen(&rows, &order)?;
+    let mut some = fit(&subset, &inputs, output, config)?;
+    extra(&mut some, &subset, &rows, inputs.len(), config, ordered)?;
+    let count = if config.architecture == Architecture::ErrorTree {
+        rows.len()
+    } else {
+        subset.len()
+    };
+    Ok((some, count))
+}
+
+// An ordered feature may be an exact readout even when the fitted affine
+// form is a sum of several correlated features. Try the first match separately.
+fn projection(rows: &[Sample], width: usize) -> Result<Option<Model>, Failure>
+    uses alloc
+{
+    for j in 0..width {
+        let mut fits = true;
+        for i in 0..rows.len() {
+            if j >= rows[i].x.len() || rows[i].x[j] != rows[i].y {
+                fits = false;
+                break;
+            }
+        }
+        if fits {
+            let mut weights = made(width, 0i64)?;
+            weights[j] = 1;
+            let linear = Linear { weights: weights, bias: 0 };
+            return Ok(Some(Model::Affine { linear: linear, divisor: 1 }));
+        }
+    }
+    Ok(None)
+}
+
+fn extra(
+    out: &mut Vec<Fit>,
+    subset: &[Sample],
+    rows: &[Sample],
+    width: usize,
+    config: Config,
+    ordered: bool,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let kind = config.architecture;
+    let auto = kind == Architecture::Auto;
+    if ordered && (auto || kind == Architecture::Affine) {
+        let direct = projection(&subset, width)?;
+        put(
+            &mut out,
+            Fit {
+                architecture: Architecture::Affine,
+                capacity: 0,
+                depth_limit: None,
+                model: direct,
+            },
+        )?;
+    }
+    if auto || kind == Architecture::Tree || kind == Architecture::ErrorTree {
+        let fitted = learn_bounded::fit(&rows, config.max_error)?;
+        let proposal = match fitted {
+            Some(pair) => Fit {
+                architecture: Architecture::ErrorTree,
+                capacity: pair.0,
+                depth_limit: None,
+                model: Some(Model::Tree(pair.1.copied()?)),
+            },
+            None => Fit {
+                architecture: Architecture::ErrorTree,
+                capacity: 0,
+                depth_limit: None,
+                model: None,
+            },
+        };
+        put(&mut out, proposal)?;
+    }
+    if kind == Architecture::Boosted || (auto && width > 1) {
+        let budgets: [usize; 3] = [2, 4, 8];
+        for depth in 1..3usize {
+            let mut models = learn_boosted::path(&subset, depth)?;
+            for i in 0..3usize {
+                if i >= models.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let model = mem_replace(&mut models[i], Model::Constant(0));
+                put(
+                    &mut out,
+                    Fit {
+                        architecture: Architecture::Boosted,
+                        capacity: budgets[i],
+                        depth_limit: Some(depth),
+                        model: Some(model),
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// The filter applies only to the refitted path. Keep the training and
+// validation proposals aligned even when their trees prune differently.
+fn redundant(fit: &Fit) -> bool {
+    match fit.model {
+        Some(Model::Boosted { bias, trees }) => trees.len() < 2,
+        _ => false,
+    }
+}
+
+fn searched(
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+    ordered: bool,
+) -> Result<Search, Failure>
+    uses alloc
+    requires rows.len() > 0
+{
+    let parts = partition(rows.len())?;
+    let taken = refitted(parts.order.len(), config.architecture);
+    let n: usize = if taken < 4096 { taken } else { 4096 };
+    if parts.split > n {
+        return Err(plain(Error::Shape));
+    }
+    let train = chosen(&rows, &parts.order[0..parts.split])?;
+    let held = chosen(&rows, &parts.order[parts.split..n])?;
+    let mut initial = fit(&train, &inputs, output, config)?;
+    extra(&mut initial, &train, &train, inputs.len(), config, ordered)?;
+    let (last, refit) = finalists(&rows, &parts.order[0..taken], &inputs, output, config, ordered)?;
+    if last.len() != initial.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut found = Search {
+        training_rows: parts.split,
+        validation_rows: held.len(),
+        refit_rows: refit,
+        trials: vec_new(),
+        ranked: vec_new(),
+    };
+    let names = labels(inputs.len())?;
+    let mut keys: Vec<[u64; 5]> = vec_new();
+    for i in 0..last.len() {
+        if i < initial.len() && i < last.len() {
+            if config.architecture == Architecture::Auto && redundant(&last[i]) {
+                continue;
+            }
+            let validation = validated(&initial[i].model, &held, output)?;
+            let count = if last[i].architecture == Architecture::ErrorTree {
+                rows.len()
+            } else {
+                refit
+            };
+            let trial = started(&last[i], validation, count);
+            consider(
+                &mut found,
+                &mut keys,
+                trial,
+                &last[i],
+                &names,
+                &rows,
+                &inputs,
+                output,
+                config,
+            )?;
+        }
+    }
+    Ok(found)
+}
+
+/// A trial that has not been measured.
+fn started(proposal: &Fit, validation: Option<Score>, rows: usize) -> Trial {
+    Trial {
+        architecture: proposal.architecture,
+        capacity: proposal.capacity,
+        depth_limit: proposal.depth_limit,
+        refit_rows: rows,
+        validation: validation,
+        score: None,
+        cost: None,
+        size: None,
+        rejection: None,
+    }
+}
+
+/// The names `x0`, `x1` and so on, for measuring the emitted source.
+fn labels(n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        let mut b = Buffer::new();
+        b.text("x");
+        b.uint(i as u64);
+        put(&mut out, closed(b)?)?;
+    }
+    Ok(out)
+}
+
+/// The score of a model fitted on the training rows, or `None` without rows or a value.
+fn validated(model: &Option<Model>, held: &[Sample], output: Bounds) -> Result<
+    Option<Score>,
+    Failure,
+>
+    uses alloc
+{
+    if held.len() == 0 {
+        return Ok(None);
+    }
+    match model {
+        Some(m) => score(&m, &held, output),
+        None => Ok(None),
+    }
+}
+
+/// Measure one proposal, record it as a trial, and rank it when it is feasible and new.
+fn consider(
+    found: &mut Search,
+    keys: &mut Vec<[u64; 5]>,
+    start: Trial,
+    proposal: &Fit,
+    names: &[Vec<u8>],
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut trial = start;
+    match proposal.model {
+        Some(model) => {
+            let lowered = measured(&mut trial, &model, &names, &rows, &inputs, output)?;
+            if !lowered {
+                trial.rejection = Some(Rejection::UnsafeArithmetic);
+            } else if over(trial.score, config.max_error) {
+                trial.rejection = Some(Rejection::ErrorBudget);
+            } else if known(&found.ranked, &model) {
+                trial.rejection = Some(Rejection::DuplicateModel);
+            } else {
+                let mut own = Model::Constant(0);
+                model.copy_to(&mut own)?;
+                let place = Candidate { trial: found.trials.len(), model: own };
+                rank(&mut found.ranked, &mut keys, place, key(trial, config.objective))?;
+            }
+        }
+        None => {
+            trial.rejection = Some(Rejection::NoFit);
+        }
+    }
+    put(&mut found.trials, trial)?;
+    Ok(())
+}
+
+/// Record cost, size and the error over all rows. False when the model has no safe lowering.
+fn measured(
+    trial: &mut Trial,
+    model: &Model,
+    names: &[Vec<u8>],
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    match emit(&model, &names, &inputs, output, "v")? {
+        Some(code) => {
+            trial.cost = Some(code.cost);
+            trial.size = Some(code.statements.len() +% code.value.len());
+        }
+        None => {
+            return Ok(false);
+        }
+    }
+    match score(&model, &rows, output)? {
+        Some(s) => {
+            trial.score = Some(s);
+            Ok(true)
+        }
+        None => Err(refuse(Error::Domain, "invalid arithmetic in candidate")),
+    }
+}
+
+fn over(score: Option<Score>, budget: u32) -> bool {
+    match score {
+        Some(s) => s.max_error > (budget as u64),
+        None => true,
+    }
+}
+
+fn known(ranked: &[Candidate], model: &Model) -> bool {
+    for i in 0..ranked.len() {
+        if ranked[i].model.same(&model) {
+            return true;
+        }
+    }
+    false
+}
+
+fn counted(n: Option<usize>) -> u64 {
+    match n {
+        Some(v) => v as u64,
+        None => u64::MAX,
+    }
+}
+
+/// What the objective compares, first to last. Less is better.
+fn key(trial: Trial, objective: Objective) -> [u64; 5] {
+    let s = match trial.score {
+        Some(v) => v,
+        None => Score { max_error: u64::MAX, total_error: u64::MAX, exact: 0 },
+    };
+    let cost = counted(trial.cost);
+    let size = counted(trial.size);
+    let validation: u64 = match trial.validation {
+        Some(v) => v.total_error,
+        None => u64::MAX,
+    };
+    match objective {
+        Objective::Latency => [cost, validation, s.max_error, s.total_error, size],
+        Objective::Size => [size, validation, s.max_error, s.total_error, cost],
+        Objective::Accuracy => [s.max_error, s.total_error, validation, cost, size],
+    }
+}
+
+fn less(a: [u64; 5], b: [u64; 5]) -> bool {
+    for i in 0..5usize {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+/// Insert a candidate after those that are at least as good. Both lists stay in the same order,
+/// so equal candidates keep the order of their trials.
+fn rank(
+    ranked: &mut Vec<Candidate>,
+    keys: &mut Vec<[u64; 5]>,
+    candidate: Candidate,
+    own: [u64; 5],
+) -> Result<(), Failure>
+    uses alloc
+{
+    put(&mut ranked, candidate)?;
+    put(&mut keys, own)?;
+    let mut i: usize = if keys.len() < ranked.len() { keys.len() } else { ranked.len() };
+    while i > 1
+        invariant i <= keys.len() && i <= ranked.len()
+        decreases i
+    {
+        if !less(keys[i - 1], keys[i - 2]) {
+            return Ok(());
+        }
+        slice_swap(&mut keys, i - 1, i - 2);
+        slice_swap(&mut ranked, i - 1, i - 2);
+        i = i - 1;
+    }
+    Ok(())
+}
+
+example search(
+    [],
+    [],
+    Bounds { min: 0, max: 1 },
+    Config { architecture: Architecture::Scale, objective: Objective::Size, max_error: 0 },
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            120,
+            112,
+            101,
+            99,
+            116,
+            101,
+            100,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            53,
+            53,
+            51,
+            54,
+            32,
+            98,
+            111,
+            117,
+            110,
+            100,
+            101,
+            100,
+            32,
+            111,
+            98,
+            115,
+            101,
+            114,
+            118,
+            97,
+            116,
+            105,
+            111,
+            110,
+            115,
+            32,
+            119,
+            105,
+            116,
+            104,
+            32,
+            49,
+            46,
+            46,
+            61,
+            49,
+            54,
+            32,
+            105,
+            110,
+            116,
+            101,
+            103,
+            101,
+            114,
+            32,
+            102,
+            101,
+            97,
+            116,
+            117,
+            114,
+            101,
+            115,
+        ],
+    },
+);
+example search(
+    [],
+    [],
+    Bounds { min: 0, max: 1 },
+    Config { architecture: Architecture::Scale, objective: Objective::Size, max_error: 0 },
+) != Err(Failure { kind: Error::Memory, text: [] });
+example search_with_projections(
+    [],
+    [],
+    Bounds { min: 0, max: 1 },
+    Config { architecture: Architecture::Scale, objective: Objective::Size, max_error: 0 },
+    true,
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            120,
+            112,
+            101,
+            99,
+            116,
+            101,
+            100,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            53,
+            53,
+            51,
+            54,
+            32,
+            98,
+            111,
+            117,
+            110,
+            100,
+            101,
+            100,
+            32,
+            111,
+            98,
+            115,
+            101,
+            114,
+            118,
+            97,
+            116,
+            105,
+            111,
+            110,
+            115,
+            32,
+            119,
+            105,
+            116,
+            104,
+            32,
+            49,
+            46,
+            46,
+            61,
+            49,
+            54,
+            32,
+            105,
+            110,
+            116,
+            101,
+            103,
+            101,
+            114,
+            32,
+            102,
+            101,
+            97,
+            116,
+            117,
+            114,
+            101,
+            115,
+        ],
+    },
+);
+example search_with_projections(
+    [],
+    [],
+    Bounds { min: 0, max: 1 },
+    Config { architecture: Architecture::Scale, objective: Objective::Size, max_error: 0 },
+    true,
+) != Err(Failure { kind: Error::Memory, text: [] });

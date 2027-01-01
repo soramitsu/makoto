@@ -47,10 +47,10 @@ logged axiom dependency and the report digest. It does not run Lean.
 
 ```sh
 e=target/services-02
-proof=formal/native/reconciliation/closure_execution.py
+proof=formal/native/reconciliation/closure_execution.sh
 set -- --packet "$e/qualification-sail-20261221" \
        --arm "$e/qualification-dispatch-20261221/arm64"
-python3.12 -OBS "$proof" --run-atomic-proof "$@" \
+sh "$proof" --run-atomic-proof "$@" \
   --archive "$e/qualification-closure-20261222/atomic-proof"
 ```
 
@@ -64,6 +64,6 @@ guard, the minimum operation and the comparison predicate.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$proof" --run-atomic-proof "$@" \
+sh "$proof" --run-atomic-proof "$@" \
   --lean-bin "$(dirname "$(command -v lean)")" --out "$work/atomic-proof"
 ```

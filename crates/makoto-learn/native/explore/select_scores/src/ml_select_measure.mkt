@@ -1,0 +1,169 @@
+use ml_select_classes::{Average, accuracy, balanced_accuracy, f_measure, kappa, matthews};
+use ml_select_confusion::{Confusion, confusion, square};
+use ml_select_probability::{brier, log_loss};
+use ml_select_ranking::{average_precision, roc_area};
+use ml_select_regression::{
+    explained_variance,
+    mean_absolute_error,
+    mean_squared_error,
+    r_squared,
+    root_mean_squared_error,
+};
+use ml_vec::{copied, filled};
+
+/// The class numbers in `x`. False when one is not a whole number from 0 to 4095.
+fn read_classes(x: &[f64], out: &mut [usize]) -> bool
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < x.len() {
+            if !(x[i] >= 0.0 && x[i] < 4096.0 && f64_floor(x[i]) == x[i]) {
+                return false;
+            }
+            out[i] = x[i] as% usize;
+        }
+    }
+    true
+}
+
+/// Whether each number is 1. False as the result when one is neither 0 nor 1.
+fn read_truth(x: &[f64], out: &mut [bool]) -> bool
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < x.len() {
+            if x[i] != 0.0 && x[i] != 1.0 {
+                return false;
+            }
+            out[i] = x[i] == 1.0;
+        }
+    }
+    true
+}
+
+fn largest(x: &[usize]) -> usize {
+    let mut m: usize = 0;
+    for i in 0..x.len() {
+        if x[i] > m {
+            m = x[i];
+        }
+    }
+    m
+}
+
+fn classes_of(x: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0usize)?;
+    let known = read_classes(&x, &mut out);
+    if !known {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+fn matrix_of(truth: &[f64], predicted: &[f64]) -> Result<Confusion, Error>
+    uses alloc
+{
+    let t = classes_of(&truth)?;
+    let p = classes_of(&predicted)?;
+    let most = if largest(&t) > largest(&p) { largest(&t) } else { largest(&p) };
+    confusion(&t, &p, most +% 1)
+}
+
+fn of_classes(kind: Measure, c: &Confusion) -> f64 {
+    match kind {
+        Measure::Accuracy => accuracy(&c),
+        Measure::BalancedAccuracy => balanced_accuracy(&c),
+        Measure::F1 => f_measure(&c, 1.0, Average::Class(1)),
+        Measure::MacroF1 => f_measure(&c, 1.0, Average::Macro),
+        Measure::Matthews => matthews(&c),
+        _ => kappa(&c),
+    }
+}
+
+fn truth_of(x: &[f64]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), false)?;
+    let known = read_truth(&x, &mut out);
+    if !known {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+fn of_scores(kind: Measure, truth: &[f64], predicted: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let t = truth_of(&truth)?;
+    match kind {
+        Measure::LogLoss => log_loss(&t, &predicted),
+        Measure::Brier => brier(&t, &predicted),
+        Measure::RocArea => roc_area(&t, &predicted),
+        _ => average_precision(&t, &predicted),
+    }
+}
+
+pub fn measure(kind: Measure, truth: &[f64], predicted: &[f64]) -> Result<f64, Error> {
+    match kind {
+        Measure::AbsoluteError => mean_absolute_error(&truth, &predicted),
+        Measure::SquaredError => mean_squared_error(&truth, &predicted),
+        Measure::RootSquaredError => root_mean_squared_error(&truth, &predicted),
+        Measure::RSquared => r_squared(&truth, &predicted),
+        Measure::ExplainedVariance => explained_variance(&truth, &predicted),
+        Measure::LogLoss => of_scores(kind, &truth, &predicted),
+        Measure::Brier => of_scores(kind, &truth, &predicted),
+        Measure::RocArea => of_scores(kind, &truth, &predicted),
+        Measure::AveragePrecision => of_scores(kind, &truth, &predicted),
+        _ => {
+            let c = matrix_of(&truth, &predicted)?;
+            Ok(of_classes(kind, &c))
+        }
+    }
+}
+
+pub fn larger_is_better(kind: Measure) -> bool {
+    match kind {
+        Measure::LogLoss => false,
+        Measure::Brier => false,
+        Measure::AbsoluteError => false,
+        Measure::SquaredError => false,
+        Measure::RootSquaredError => false,
+        _ => true,
+    }
+}
+
+fn text_of(kind: Measure) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    match kind {
+        Measure::Accuracy => copied("accuracy"),
+        Measure::BalancedAccuracy => copied("balanced accuracy"),
+        Measure::F1 => copied("F1"),
+        Measure::MacroF1 => copied("macro F1"),
+        Measure::Matthews => copied("Matthews correlation"),
+        Measure::Kappa => copied("Cohen's kappa"),
+        Measure::LogLoss => copied("log loss"),
+        Measure::Brier => copied("Brier score"),
+        Measure::RocArea => copied("area under the ROC curve"),
+        Measure::AveragePrecision => copied("average precision"),
+        Measure::AbsoluteError => copied("mean absolute error"),
+        Measure::SquaredError => copied("mean squared error"),
+        Measure::RootSquaredError => copied("root mean squared error"),
+        Measure::RSquared => copied("R squared"),
+        Measure::ExplainedVariance => copied("explained variance"),
+    }
+}
+
+pub fn name(kind: Measure) -> Result<Vec<u8>, Error> {
+    let v = text_of(kind)?;
+    if v.len() == 0 {
+        return Err(Error::Shape);
+    }
+    Ok(v)
+}

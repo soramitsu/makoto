@@ -1,0 +1,296 @@
+// Checks of `ml_infer_relate`. With an argument the program runs its own checks: what the
+// tests refuse, how often they reject a true hypothesis, and how often Fisher's interval contains
+// the true correlation. Without one it answers the requests of `verify.py` from the standard
+// input, as `ml_infer_requests` describes them.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_correlation;
+mod ml_infer_kendall;
+mod ml_infer_requests;
+mod ml_infer_spearman;
+mod ml_random;
+mod ml_real;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::fill_normal;
+use ml_error::Error;
+use ml_infer::{Method, Options, Test, options};
+use ml_infer_correlation::{pearson_test, pearson_test_present};
+use ml_infer_kendall::{kendall_test, kendall_test_present};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_number,
+    show_test,
+    take_byte,
+    take_count,
+    take_numbers,
+    take_options,
+};
+use ml_infer_spearman::{spearman_test, spearman_test_present};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            let o = take_options(&mut i);
+            let xs = take_numbers(&mut i)?;
+            let ys = take_numbers(&mut i)?;
+            let r = tested(op, &xs, &ys, o);
+            show_test(&mut b, &r);
+        } else {
+            repeated(op, &mut i, &mut b)?;
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn tested(op: usize, xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    match op {
+        0 => pearson_test(&xs, &ys, o),
+        1 => pearson_test_present(&xs, &ys, o),
+        2 => spearman_test(&xs, &ys, o),
+        3 => spearman_test_present(&xs, &ys, o),
+        4 => kendall_test(&xs, &ys, o),
+        _ => kendall_test_present(&xs, &ys, o),
+    }
+}
+
+/// Round to multiples of 1/2, which makes ties.
+fn coarse(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = f64_floor(2.0 * xs[i]);
+    }
+}
+
+/// Repeated work, for its processor time: the test `op - 10`, or `op - 20` with ties.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(3);
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(n, 0.0)?;
+    fill_normal(&mut xs, &mut g);
+    fill_normal(&mut ys, &mut g);
+    if op >= 20 {
+        coarse(&mut xs);
+        coarse(&mut ys);
+    }
+    let mut s = 0.0;
+    for _k in 0..times {
+        s = s + tested(op % 10, &xs, &ys, options())?.p_value;
+    }
+    show_number(&mut b, s);
+    Ok(())
+}
+
+fn is_domain(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_limit(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Limit => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    sizes(&mut r)?;
+    let mut g = seeded(2031);
+    levels(&mut r, 9, 0.0, &mut g)?;
+    levels(&mut r, 25, 0.0, &mut g)?;
+    coverage(&mut r, 40, 0.6, &mut g)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options();
+    let some = [1.0, 2.0, 4.0, 3.0];
+    let same = [2.0, 2.0, 2.0, 2.0];
+    let hole = [1.0, NAN, 4.0, 2.0];
+    let wild = [1.0, INFINITY, 4.0, 2.0];
+    let two = [1.0, 2.0];
+    for op in 0..3usize {
+        let t = 2 * op;
+        r.expect("different lengths", is_shape(tested(t, &some, &two, o)));
+        r.expect("different lengths with gaps", is_shape(tested(t + 1, &some, &two, o)));
+        r.expect("a constant variable", is_domain(tested(t, &some, &same, o)));
+        r.expect("another constant variable", is_domain(tested(t, &same, &some, o)));
+        r.expect("a missing value", is_domain(tested(t, &hole, &some, o)));
+        r.expect("an infinity among gaps", is_domain(tested(t + 1, &some, &wild, o)));
+    }
+    r.expect("two observations for Pearson", is_domain(pearson_test(&two, &two, o)));
+    r.expect("two observations for Spearman", is_domain(spearman_test(&two, &two, o)));
+    r.expect("two observations for Kendall", !is_domain(kendall_test(&two, &two, o)));
+    let mut wrong = options();
+    wrong.level = 1.5;
+    r.expect("a level of 1.5", is_domain(pearson_test(&some, &hole, wrong)));
+    r.expect("a level of 1.5 again", is_domain(pearson_test(&some, &some, wrong)));
+    Ok(())
+}
+
+/// The largest sizes for the exact distributions.
+fn sizes(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut o = options();
+    o.method = Method::Exact;
+    let mut g = seeded(8);
+    let mut xs = filled(34, 0.0)?;
+    let mut ys = filled(34, 0.0)?;
+    fill_normal(&mut xs, &mut g);
+    fill_normal(&mut ys, &mut g);
+    r.expect("Spearman, 12", !is_limit(spearman_test(&xs[0..12], &ys[0..12], o)));
+    r.expect("Spearman, 13", is_limit(spearman_test(&xs[0..13], &ys[0..13], o)));
+    r.expect("Kendall, 33", !is_limit(kendall_test(&xs[0..33], &ys[0..33], o)));
+    r.expect("Kendall, 34", is_limit(kendall_test(&xs, &ys, o)));
+    xs[1] = xs[0];
+    r.expect("Kendall, 33 with a tie", !is_limit(kendall_test(&xs[0..33], &ys[0..33], o)));
+    ys[3] = ys[2];
+    r.expect("Kendall, 13 with two ties", is_limit(kendall_test(&xs[0..13], &ys[0..13], o)));
+    r.expect("Kendall, 12 with two ties", !is_limit(kendall_test(&xs[0..12], &ys[0..12], o)));
+    Ok(())
+}
+
+/// Turn the second variable into one with the correlation `rho` to the first.
+fn mix(xs: &[f64], ys: &mut [f64], rho: f64)
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..ys.len() {
+        if i < xs.len() {
+            ys[i] = rho * xs[i] + f64_sqrt(1.0 - rho * rho) * ys[i];
+        }
+    }
+}
+
+fn report(name: &[u8], share: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// The share of the samples of a true hypothesis that each test at the level 0.1 rejects.
+fn levels(r: &mut Report, n: usize, rho: f64, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(n, 0.0)?;
+    let mut hits = [0usize; 3];
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        fill_normal(&mut ys, &mut g);
+        mix(&xs, &mut ys, rho);
+        for op in 0..3usize {
+            if tested(2 * op, &xs, &ys, options())?.p_value <= 0.1 {
+                hits[op] = hits[op] +% 1;
+            }
+        }
+    }
+    let error = f64_sqrt(0.1 * 0.9 / (rounds as% f64));
+    let mut shares = [0.0; 3];
+    for op in 0..3usize {
+        shares[op] = hits[op] as% f64 / (rounds as% f64);
+    }
+    r.expect("Pearson keeps its level", f64_abs(shares[0] - 0.1) <= 4.0 * error);
+    // These two have steps. The t distribution for Spearman is an approximation.
+    r.expect("Spearman keeps its level", shares[1] <= 0.105 + 4.0 * error && shares[1] > 0.06);
+    r.expect("Kendall keeps its level", shares[2] <= 0.1 + 4.0 * error && shares[2] > 0.06);
+    report("rejected at 0.1, Pearson", shares[0])?;
+    report("rejected at 0.1, Spearman", shares[1])?;
+    report("rejected at 0.1, Kendall", shares[2])
+}
+
+fn coverage(r: &mut Report, n: usize, rho: f64, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 20000;
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(n, 0.0)?;
+    let mut hits: usize = 0;
+    let mut holds = true;
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        fill_normal(&mut ys, &mut g);
+        mix(&xs, &mut ys, rho);
+        let t = pearson_test(&xs, &ys, options())?;
+        if t.low <= rho && rho <= t.high {
+            hits = hits +% 1;
+        }
+        holds = holds && t.low <= t.estimate && t.estimate <= t.high;
+    }
+    let share = hits as% f64 / (rounds as% f64);
+    r.expect("the interval contains the estimate", holds);
+    r.expect("Fisher's interval covers", f64_abs(share - 0.95) <= 0.005);
+    report("coverage of Fisher's interval at 0.95", share)
+}

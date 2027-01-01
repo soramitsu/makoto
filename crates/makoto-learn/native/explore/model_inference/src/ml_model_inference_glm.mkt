@@ -1,0 +1,77 @@
+use ml_model_family::{Family, Link, point, valid};
+use ml_model_inference::intervals;
+use ml_real::{INFINITY, NAN};
+
+fn degrees(f: &Glm) -> f64 {
+    if f.statistics.estimated { f.statistics.residual_df } else { INFINITY }
+}
+
+pub fn for_coefficients(f: &Glm, level: f64) -> Result<Intervals, Error> {
+    intervals(&f.coefficients, &f.errors, degrees(&f), level)
+}
+
+/// The mean at a linear predictor.
+fn mean_at(f: &Glm, u: f64) -> f64 {
+    let p = point(f.family, f.link, u);
+    if u == u && valid(f.family, f.link, u, p) { p.mean } else { NAN }
+}
+
+/// Take each number of `x` through the link.
+fn through(f: &Glm, x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = mean_at(&f, x[i]);
+    }
+}
+
+pub fn for_means(f: &Glm, p: &Prediction, level: f64) -> Result<Intervals, Error> {
+    let mut v = intervals(&p.linear, &p.linear_error, degrees(&f), level)?;
+    through(&f, &mut v.lower);
+    through(&f, &mut v.upper);
+    let falling = match f.link {
+        Link::Inverse => true,
+        _ => false,
+    };
+    if falling {
+        // The mean falls when the predictor rises.
+        let held = mem_replace(&mut v.lower, vec_new());
+        let other = mem_replace(&mut v.upper, held);
+        v.lower = other;
+    }
+    Ok(v)
+}
+
+pub fn nested(small: &Glm, large: &Glm) -> Result<Test, Error> {
+    let (s, l) = (small.statistics, large.statistics);
+    if small.family != large.family || small.link != large.link {
+        return Err(Error::Domain);
+    }
+    if s.observations != l.observations || s.rank >= l.rank {
+        return Err(Error::Domain);
+    }
+    if !small.converged || !large.converged {
+        return Err(Error::Domain);
+    }
+    let mut gap = s.deviance - l.deviance;
+    if !(gap >= -9.094947017729282e-13 * l.deviance) {
+        return Err(Error::Domain);
+    }
+    if gap < 0.0 {
+        gap = 0.0;
+    }
+    let df = (l.rank - s.rank) as% f64;
+    if l.estimated {
+        let f = gap / df / l.dispersion;
+        return Ok(
+            Test {
+                statistic: f,
+                df: df,
+                residual_df: l.residual_df,
+                p_value: ml_fisher::sf(f, df, l.residual_df),
+            },
+        );
+    }
+    let x = gap / l.dispersion;
+    Ok(Test { statistic: x, df: df, residual_df: INFINITY, p_value: ml_chi_squared::sf(x, df) })
+}

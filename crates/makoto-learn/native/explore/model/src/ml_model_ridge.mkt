@@ -1,0 +1,220 @@
+use ml_linalg::rank_tolerance;
+use ml_matrix::zeros;
+use ml_matrix_parts::{block, take_columns, take_rows};
+use ml_model_columns::Choice;
+use ml_model_frame::{Frame, is_framed};
+use ml_model_linear::{Assembly, assembled, is_sized, prepared};
+use ml_model_penalty::{Penalty, penalize, stretched};
+use ml_model_solve::{Solution, solve, solves};
+use ml_sum::sum_squares;
+use ml_vec::filled;
+
+pub fn defaults() -> Options {
+    Options { lambda: 1.0, standardize: true, weighting: Weighting::Precision, tolerance: None }
+}
+
+/// `G T^T`, where `T` is the triangle of the rows `q` of the data in `Q`, with `k` columns.
+/// Its product with its transpose is the covariance over `s^2`.
+fn covariance_root(root: &Matrix, q: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let f = ml_qr::factor(&q)?;
+    let t = ml_qr::upper(&f)?;
+    let turned = ml_matrix::transposed(&t)?;
+    let product = ml_matrix_product::multiply(&root, &turned)?;
+    let mut out = zeros(root.rows, root.rows)?;
+    ml_matrix_parts::put_block(&mut out, 0, 0, &product)?;
+    Ok(out)
+}
+
+/// The norms of the weighted columns `kept` of the frame.
+fn kept_norms(f: &Frame, kept: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut a = take_columns(&f.a, &kept)?;
+    ml_matrix_columns::scale_rows(&mut a, &f.roots)?;
+    ml_matrix_columns::column_norms(&a)
+}
+
+/// Element `i` of the result is the position in `found` of the `i`-th of its values in
+/// increasing order. The values are below `p` and differ.
+fn ranks(found: &[usize], p: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let n = found.len();
+    let mut at = filled(p, n)?;
+    invert(&found, &mut at);
+    let mut out = filled(n, 0usize)?;
+    list_below(&at, n, &mut out);
+    Ok(out)
+}
+
+/// `at[found[i]] = i`.
+fn invert(found: &[usize], at: &mut [usize]) {
+    for i in 0..found.len() {
+        let j = found[i];
+        if j < at.len() {
+            at[j] = i;
+        }
+    }
+}
+
+/// Write the elements of `at` that are below `n`.
+fn list_below(at: &[usize], n: usize, out: &mut [usize]) {
+    let mut k: usize = 0;
+    for j in 0..at.len() {
+        if at[j] < n && k < out.len() {
+            out[k] = at[j];
+            k = k + 1;
+        }
+    }
+}
+
+/// `out[i] = values[at[i]]`.
+fn choose_indices(values: &[usize], at: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(at.len(), 0usize)?;
+    look_up(&values, &at, &mut out);
+    Ok(out)
+}
+
+fn look_up(values: &[usize], at: &[usize], out: &mut [usize])
+    requires out.len() == at.len()
+{
+    for i in 0..at.len() {
+        let j = at[i];
+        if j < values.len() {
+            out[i] = values[j];
+        }
+    }
+}
+
+fn choose_numbers(values: &[f64], at: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let row = ml_matrix::from_vec(ml_vec::copied(&values)?, 1, values.len())?;
+    let out = take_columns(&row, &at)?;
+    ml_vec::copied(&out.data)
+}
+
+/// The part of the solution `r` that belongs to the data, with the columns in their own order.
+fn returned(f: &Frame, t: &Penalty, r: &Solution) -> Result<Solution, Error>
+    uses alloc
+{
+    let q = block(&r.q, t.heavy, 0, f.a.rows, r.q.cols)?;
+    let root = covariance_root(&r.root, &q)?;
+    let kept = choose_indices(&t.order, &r.choice.kept)?;
+    let at = ranks(&kept, f.a.cols)?;
+    let own = choose_indices(&kept, &at)?;
+    let norms = kept_norms(&f, &own)?;
+    let residuals = part_of(&r.residuals, t.heavy, f.a.rows)?;
+    let aliases = take_columns(&r.aliases, &at)?;
+    Ok(
+        Solution {
+            choice: Choice {
+                kept: own,
+                aliased: choose_indices(&t.order, &r.choice.aliased)?,
+                weakest: r.choice.weakest,
+                strongest: r.choice.strongest,
+            },
+            aliases: aliases,
+            z: choose_numbers(&r.z, &at)?,
+            residuals: residuals,
+            q: q,
+            root: take_rows(&root, &at)?,
+            norms: norms,
+            steps: r.steps,
+            settled: r.settled,
+            perfect: r.perfect,
+        },
+    )
+}
+
+/// The `m` elements of `x` from `from` on.
+fn part_of(x: &[f64], from: usize, m: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if x.len() < m || from > x.len() - m {
+        return Err(Error::Shape);
+    }
+    ml_vec::copied::<f64>(&x[from..from + m])
+}
+
+/// The solution `r` of the problem with the rows of the penalty, for the rows of the data only
+/// and with the columns in their own order.
+///
+/// Its `root` times the transpose of `root` is
+/// `(A^T W A + P)^-1 A^T W A (A^T W A + P)^-1`.
+fn restored(f: &Frame, t: &Penalty, r: Solution) -> Result<Solution, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => solves(s, f.a.rows as int, s.choice.kept.len()),
+        Err(_) => true,
+    }
+{
+    let s = returned(&f, &t, &r)?;
+    if !ml_model_solve::is_solved(&s, f.a.rows) {
+        return Err(Error::Shape);
+    }
+    Ok(s)
+}
+
+pub fn fit_weighted(x: &Matrix, y: &[f64], weights: &[f64], options: &Options) -> Result<
+    Ridge,
+    Error,
+> {
+    if !(options.lambda >= 0.0 && options.lambda < ml_real::INFINITY) {
+        return Err(Error::Domain);
+    }
+    let r = penalized(&x, &y, &weights, &options)?;
+    if !is_sized(&r.fit) || r.fit.weights.len() != x.rows || r.fit.coefficients.len() != x.cols {
+        return Err(Error::Shape);
+    }
+    Ok(r)
+}
+
+/// The fit before its lengths are tested.
+fn penalized(x: &Matrix, y: &[f64], weights: &[f64], options: &Options) -> Result<Ridge, Error>
+    uses alloc
+{
+    let mut f = prepared(&x, &y, &weights, options.weighting)?;
+    let tolerance = match options.tolerance {
+        Some(v) => v,
+        None => rank_tolerance(f.a.rows, f.a.cols),
+    };
+    if !(tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let t = penalize(&mut f, options.lambda, options.standardize, tolerance)?;
+    if !is_framed(&f) {
+        return Err(Error::Shape);
+    }
+    let g = stretched(&f, &t)?;
+    let r = restored(&f, &t, solve(&g, tolerance)?)?;
+    let parameters = sum_squares(&r.q.data);
+    let kind = Assembly {
+        weighting: options.weighting,
+        tolerance: tolerance,
+        centred: t.constant,
+        parameters: parameters,
+        penalized: true,
+    };
+    let own = assembled(&x, &y, &weights, &f, &r, kind)?;
+    let n = own.statistics.observations;
+    let left = 1.0 - parameters / n;
+    let score = own.statistics.residual_squares / n / (left * left);
+    let penalties = ml_vec::copied(&t.penalties)?;
+    Ok(Ridge { fit: own, penalties: penalties, parameters: parameters, gcv: score })
+}
+
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Ridge, Error> {
+    let ones = filled(x.rows, 1.0)?;
+    let plain = Options {
+        lambda: options.lambda,
+        standardize: options.standardize,
+        weighting: Weighting::Precision,
+        tolerance: options.tolerance,
+    };
+    fit_weighted(&x, &y, &ones, &plain)
+}

@@ -1,0 +1,323 @@
+use learn_failure::{closed, put, refuse};
+use learn_interventions::limit;
+use learn_interventions_wide::plus;
+use learn_memory_pack::packed;
+use ml_buffer::Buffer;
+use ml_vec::product;
+
+/// The most bytes for the texts of all blocks together.
+const SOURCE: usize = 262144;
+
+fn word(width: u32) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+/// Whether every axis has a name and a type.
+fn named(axes: &[Axis], fields: usize) -> bool {
+    for i in 0..axes.len() {
+        if axes[i].column >= fields || !(axes[i].width == 1 || word(axes[i].width)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn expression(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    names: &[Vec<u8>],
+) -> Result<Vec<u8>, Failure> {
+    if output < 8 || !word(output) || !named(&axes, names.len()) {
+        return Err(refuse(Error::Domain, "invalid response memory layout"));
+    }
+    lowered(&axes, output, &blocks, root, base, &names)
+}
+
+fn lowered(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    names: &[Vec<u8>],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let short = packed(&axes, output, &blocks, root, base, &names)?;
+    match short {
+        Some(text) => {
+            return Ok(text);
+        }
+        None => {}
+    }
+    let mut lows: Vec<u64> = vec_new();
+    let mut highs: Vec<u64> = vec_new();
+    for i in 0..axes.len() {
+        put(&mut lows, 0u64)?;
+        put(&mut highs, limit(axes[i].width))?;
+    }
+    let mut left: usize = SOURCE;
+    let whole = region(
+        &axes,
+        output,
+        &blocks,
+        &names,
+        &mut lows,
+        &mut highs,
+        root,
+        base,
+        &mut left,
+        0,
+    )?;
+    match whole {
+        Some(text) => Ok(text),
+        None => Err(refuse(Error::Limit, "cannot render response memory within the source budget")),
+    }
+}
+
+/// The text of a block over the box from `lows` to `highs`, or `None` when it exceeds the
+/// budget or the memory is not consistent.
+fn region(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    names: &[Vec<u8>],
+    lows: &mut [u64],
+    highs: &mut [u64],
+    node: usize,
+    base: i128,
+    left: &mut usize,
+    depth: usize,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    decreases 257 - depth
+{
+    if depth > 256 || node >= blocks.len() {
+        return Ok(None);
+    }
+    let mut out = Buffer::new();
+    match blocks[node] {
+        Block::Flat => {
+            let good = literal(&mut out, base, output);
+            if !good {
+                return Ok(None);
+            }
+        }
+        Block::Table(data) => {
+            let good = table(&axes, output, &names, &lows, &highs, &data, base, &mut out)?;
+            if !good {
+                return Ok(None);
+            }
+        }
+        Block::Split { axis, cut, low, high, delta } => {
+            if axis >= lows.len() || axis >= highs.len() || axis >= axes.len() {
+                return Ok(None);
+            }
+            let lo: u64 = lows[axis];
+            let hi: u64 = highs[axis];
+            if hi < lo || cut == 0 || cut > hi - lo || low >= node || high >= node {
+                return Ok(None);
+            }
+            let pivot: u64 = lo + cut;
+            set(&mut highs, axis, pivot - 1);
+            let l = region(
+                &axes,
+                output,
+                &blocks,
+                &names,
+                &mut lows,
+                &mut highs,
+                low,
+                base,
+                &mut left,
+                depth + 1,
+            )?;
+            let Some(l) = l else {
+                return Ok(None);
+            };
+            set(&mut lows, axis, pivot);
+            set(&mut highs, axis, hi);
+            let Some(upper) = plus(base, delta) else {
+                return Ok(None);
+            };
+            let h = region(
+                &axes,
+                output,
+                &blocks,
+                &names,
+                &mut lows,
+                &mut highs,
+                high,
+                upper,
+                &mut left,
+                depth + 1,
+            )?;
+            let Some(h) = h else {
+                return Ok(None);
+            };
+            set(&mut lows, axis, lo);
+            split(&axes[axis], &names, pivot, &l, &h, &mut out);
+        }
+    }
+    let text = closed(out)?;
+    if text.len() > left {
+        return Ok(None);
+    }
+    left = left - text.len();
+    Ok(Some(text))
+}
+
+fn set(v: &mut [u64], i: usize, x: u64) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Append an answer, unless the result type does not hold it.
+fn literal(out: &mut Buffer, x: i128, width: u32) -> bool
+    uses alloc
+{
+    if x < 0 || x > limit(width) as i128 {
+        return false;
+    }
+    out.uint(x as u64);
+    out.text("u");
+    out.uint(width as u64);
+    true
+}
+
+fn split(axis: &Axis, names: &[Vec<u8>], pivot: u64, l: &[u8], h: &[u8], out: &mut Buffer)
+    uses alloc
+{
+    out.text("if ");
+    name(&names, axis.column, &mut out);
+    if axis.width == 1 {
+        out.text(" { ");
+        out.text(&h);
+        out.text(" } else { ");
+        out.text(&l);
+    } else {
+        out.text(" < ");
+        out.uint(pivot);
+        out.text(" { ");
+        out.text(&l);
+        out.text(" } else { ");
+        out.text(&h);
+    }
+    out.text(" }");
+}
+
+fn name(names: &[Vec<u8>], column: usize, out: &mut Buffer)
+    uses alloc
+{
+    if column < names.len() {
+        out.text(&names[column]);
+    }
+}
+
+/// An array of the answers, indexed by the place of the point in the box.
+fn table(
+    axes: &[Axis],
+    output: u32,
+    names: &[Vec<u8>],
+    lows: &[u64],
+    highs: &[u64],
+    data: &[i128],
+    base: i128,
+    out: &mut Buffer,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut length: usize = 1;
+    let mut address: Vec<u8> = vec_new();
+    let mut some = false;
+    for i in 0..axes.len() {
+        if i < lows.len() && i < highs.len() && lows[i] != highs[i] {
+            if highs[i] < lows[i] || highs[i] - lows[i] == u64::MAX {
+                return Ok(false);
+            }
+            let n: usize = (highs[i] - lows[i] + 1) as usize;
+            let Some(more) = product(length, n) else {
+                return Ok(false);
+            };
+            length = more;
+            let next = place(&axes[i], &names, lows[i], n, some, &address)?;
+            address = next;
+            some = true;
+        }
+    }
+    if length != data.len() {
+        return Ok(false);
+    }
+    out.text("[");
+    let good = entries(&data, base, output, &mut out);
+    out.text("][");
+    if some {
+        out.text(&address);
+    } else {
+        out.text("0");
+    }
+    out.text("]");
+    Ok(good)
+}
+
+/// The index of the axes so far, given the one of the axes before.
+fn place(axis: &Axis, names: &[Vec<u8>], lo: u64, n: usize, some: bool, before: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out = Buffer::new();
+    if some {
+        out.text("(");
+        out.text(&before);
+        out.text(") * ");
+        out.uint(n as u64);
+        out.text(" + (");
+    }
+    if axis.width == 1 {
+        out.text("if ");
+        name(&names, axis.column, &mut out);
+        out.text(" { 1usize } else { 0usize }");
+    } else if lo == 0 {
+        name(&names, axis.column, &mut out);
+        out.text(" as usize");
+    } else {
+        out.text("(");
+        name(&names, axis.column, &mut out);
+        out.text(" - ");
+        out.uint(lo);
+        out.text(") as usize");
+    }
+    if some {
+        out.text(")");
+    }
+    closed(out)
+}
+
+/// Append the answers of a table. The result is false when one does not fit.
+fn entries(data: &[i128], base: i128, width: u32, out: &mut Buffer) -> bool
+    uses alloc
+{
+    for k in 0..data.len() {
+        if k > 0 {
+            out.text(", ");
+        }
+        match plus(base, data[k]) {
+            Some(x) => {
+                let good = literal(&mut out, x, width);
+                if !good {
+                    return false;
+                }
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}

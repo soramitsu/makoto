@@ -1,0 +1,641 @@
+use learn_failure::{plain, put};
+use learn_interventions_wide::{minus, times};
+use learn_sequence_condition::{at_least, deadline, modulo};
+use learn_sequence_program::alternatives;
+use learn_sequence_rule::{channel, encoded};
+use learn_sequence_test::read;
+use ml_error::Error;
+use ml_sort::argsort;
+
+/// The bytes of a moment as one number that has their order.
+fn packed(m: Moment, row_first: bool) -> u128 {
+    let mut row: u128 = 0;
+    for i in 0..8usize {
+        row = row *% 256 +% (m.row.bytes[i] as u128);
+    }
+    let mut context: u128 = 0;
+    for i in 0..4usize {
+        context = context *% 256 +% (m.context[i] as u128);
+    }
+    if row_first { row *% 4294967296 +% context } else { context *% 18446744073709551616 +% row }
+}
+
+fn sorted_by(keys: &[u128]) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == keys.len(),
+        Err(_) => true,
+    }
+{
+    match argsort(&keys) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// Follow one order after another.
+fn composed(first: &[usize], second: &[usize]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..second.len() {
+        let k: usize = second[i];
+        put(&mut out, if k < first.len() { first[k] } else { 0 })?;
+    }
+    Ok(out)
+}
+
+/// The keys of the major or of the minor order, visited in `order`.
+fn keys(moments: &[Moment], order: &[usize], position: bool, row_first: bool) -> Result<
+    Vec<u128>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<u128> = vec_new();
+    for i in 0..order.len() {
+        let k: usize = order[i];
+        if k < moments.len() {
+            let m: Moment = moments[k];
+            put(&mut out, if position { m.index as u128 } else { packed(m, row_first) })?;
+        }
+    }
+    Ok(out)
+}
+
+fn counted(order: Vec<usize>, n: usize) -> Result<Vec<usize>, Failure>
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    if order.len() != n {
+        return Err(plain(Error::Domain));
+    }
+    Ok(order)
+}
+
+pub fn arranged(moments: &[Moment], by_position: bool) -> Result<Vec<usize>, Failure> {
+    // Sort by the minor key and then, keeping that order, by the major one.
+    let mut identity: Vec<usize> = vec_new();
+    for i in 0..moments.len() {
+        put(&mut identity, i)?;
+    }
+    let minor = keys(&moments, &identity, !by_position, by_position)?;
+    let first = sorted_by(&minor)?;
+    let major = keys(&moments, &first, by_position, by_position)?;
+    let second = sorted_by(&major)?;
+    let order = composed(&first, &second)?;
+    counted(order, moments.len())
+}
+
+/// Whether both are the same state at the same position.
+fn repeated(a: Moment, b: Moment) -> bool {
+    a.index == b.index && packed(a, true) == packed(b, true)
+}
+
+/// The distinct terminal states by context, row and position.
+fn endings(moments: &[Moment]) -> Result<Vec<Moment>, Failure>
+    uses alloc
+{
+    let mut all: Vec<Moment> = vec_new();
+    for i in 0..moments.len() {
+        let m: Moment = moments[i];
+        if m.stop {
+            put(&mut all, m)?;
+        }
+    }
+    let order = arranged(&all, false)?;
+    let mut out: Vec<Moment> = vec_new();
+    for i in 0..order.len() {
+        if i < order.len() {
+            let k: usize = order[i];
+            if k < all.len() {
+                let m: Moment = all[k];
+                let n: usize = out.len();
+                if n == 0 {
+                    put(&mut out, m)?;
+                } else {
+                    if !repeated(out[n - 1], m) {
+                        put(&mut out, m)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// The intercept, the context bytes, the row bytes and the observed full position.
+
+fn magnitude(v: i128) -> u128 {
+    if v < 0 {
+        return (0 -% v) as% u128;
+    }
+    v as% u128
+}
+
+/// The greatest common divisor.
+fn divisor(a: u128, b: u128) -> u128 {
+    let mut x: u128 = a;
+    let mut y: u128 = b;
+    while y != 0
+        decreases y
+    {
+        let rest: u128 = x % y;
+        x = y;
+        y = rest;
+    }
+    x
+}
+
+/// Divide the numbers from `from` to `end` by their common divisor, to avoid needless growth of
+/// the products. False when a magnitude leaves the type.
+fn reduce(row: &mut [i128; 14], from: usize, end: usize) -> bool {
+    let mut common: u128 = 0;
+    for k in 0..14usize {
+        if from <= k && k < end {
+            if row[k] == i128::MIN {
+                return false;
+            }
+            common = divisor(common, magnitude(row[k]));
+            if common == 1 {
+                return true;
+            }
+        }
+    }
+    let d: i128 = common as% i128;
+    if d > 1 {
+        for k in 0..14usize {
+            if from <= k && k < end {
+                row[k] = row[k] / d;
+            }
+        }
+    }
+    true
+}
+
+/// An echelon form. Equation `j` has its first coefficient at `j`.
+struct Basis {
+    rows: [[i128; 14]; 13],
+    filled: [bool; 13],
+}
+
+/// Take `b` times `u / v` from `a`, scaled by `v`. False when a product leaves the type.
+fn combine(a: &mut [i128; 14], b: [i128; 14], from: usize, columns: usize) -> bool {
+    if from >= 14 {
+        return false;
+    }
+    let u: i128 = a[from];
+    let v: i128 = b[from];
+    for k in 0..14usize {
+        if from <= k && k <= columns {
+            match times(a[k], v) {
+                Some(x) => match times(b[k], u) {
+                    Some(y) => match minus(x, y) {
+                        Some(z) => {
+                            a[k] = z;
+                        }
+                        None => {
+                            return false;
+                        }
+                    },
+                    None => {
+                        return false;
+                    }
+                },
+                None => {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+impl Basis {
+    /// Add an equation. False when it contradicts the others or a product leaves the type.
+    fn add(&mut self, equation: [i128; 14], columns: usize) -> bool {
+        let mut a: [i128; 14] = equation;
+        for j in 0..13usize {
+            if j < columns {
+                if a[j] != 0 {
+                    if !self.filled[j] {
+                        self.rows[j] = a;
+                        self.filled[j] = true;
+                        return true;
+                    }
+                    let b: [i128; 14] = self.rows[j];
+                    let combined = combine(&mut a, b, j, columns);
+                    if !combined {
+                        return false;
+                    }
+                    let reduced = reduce(&mut a, j + 1, columns +% 1);
+                    if !reduced {
+                        return false;
+                    }
+                }
+            }
+        }
+        columns < 14 && a[columns] == 0
+    }
+
+    /// The solution with 0 for every dependent column, or `None` without an integer one.
+    fn solution(&self, columns: usize) -> Option<[i128; 13]> {
+        let mut out: [i128; 13] = [0; 13];
+        if columns > 13 {
+            return None;
+        }
+        for back in 0..13usize {
+            let j: usize = 12 - back;
+            if j < columns {
+                if self.filled[j] {
+                    let a: [i128; 14] = self.rows[j];
+                    match remaining(a, out, j, columns) {
+                        Some(rhs) => {
+                            let d: i128 = a[j];
+                            if d == 0 || d == -1 && rhs == i128::MIN {
+                                return None;
+                            }
+                            if rhs % d != 0 {
+                                return None;
+                            }
+                            out[j] = rhs / d;
+                        }
+                        None => {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// The right side of an equation without the columns after `j`.
+fn remaining(a: [i128; 14], known: [i128; 13], j: usize, columns: usize) -> Option<i128> {
+    if columns > 13 {
+        return None;
+    }
+    let mut rhs: i128 = a[columns];
+    for k in 0..13usize {
+        if j < k && k < columns {
+            match times(a[k], known[k]) {
+                Some(x) => match minus(rhs, x) {
+                    Some(y) => {
+                        rhs = y;
+                    }
+                    None => {
+                        return None;
+                    }
+                },
+                None => {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(rhs)
+}
+
+/// The byte of column `j`, which starts at 1.
+fn column(m: Moment, width: usize, j: usize) -> u8 {
+    if j == 0 {
+        return 0;
+    }
+    if j <= width {
+        return if j <= 4 { m.context[j - 1] } else { 0 };
+    }
+    let c: usize = j - width - 1;
+    if c < 8 { m.row.bytes[c] } else { 0 }
+}
+
+fn coefficients(stops: &[Moment], width: usize, columns: usize) -> Option<[i128; 13]> {
+    let mut basis = Basis { rows: [[0; 14]; 13], filled: [false; 13] };
+    for i in 0..stops.len() {
+        let mut a: [i128; 14] = [0; 14];
+        a[0] = 1;
+        for j in 1..13usize {
+            if j < columns {
+                a[j] = column(stops[i], width, j) as i128;
+            }
+        }
+        if columns < 14 {
+            a[columns] = stops[i].index as i128;
+        }
+        let added = basis.add(a, columns);
+        if !added {
+            return None;
+        }
+    }
+    basis.solution(columns)
+}
+
+/// Whether there are `wanted` states that differ in the bytes with a coefficient.
+fn witnessed(
+    stops: &[Moment],
+    known: [i128; 13],
+    width: usize,
+    columns: usize,
+    wanted: usize,
+) -> bool {
+    let mut seen: [u128; 16] = [0; 16];
+    let mut n: usize = 0;
+    for i in 0..stops.len() {
+        let mut projection: u128 = 0;
+        for j in 1..13usize {
+            let used = j < columns && known[j] != 0;
+            let v: u8 = if used { column(stops[i], width, j) } else { 0 };
+            projection = projection *% 256 +% (v as u128);
+        }
+        let mut fresh = true;
+        for k in 0..16usize {
+            if k < n && seen[k] == projection {
+                fresh = false;
+            }
+        }
+        if fresh {
+            if n < 16 {
+                seen[n] = projection;
+            }
+            n = n +% 1;
+        }
+        if n >= wanted {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn solved(stops: &[Moment], width: usize, channels: usize) -> Option<Condition> {
+    if stops.len() < 3 || width > 4 || channels > 8 {
+        return None;
+    }
+    let columns: usize = width + channels + 1;
+    match coefficients(&stops, width, columns) {
+        Some(known) => named(&stops, known, width, channels),
+        None => None,
+    }
+}
+
+/// The test with these coefficients.
+fn named(stops: &[Moment], known: [i128; 13], width: usize, channels: usize) -> Option<Condition> {
+    if width > 4 || channels > 8 {
+        return None;
+    }
+    let columns: usize = width + channels + 1;
+    if known[0] < 0 || known[0] > 18446744073709551615i128 {
+        return None;
+    }
+    let offset: usize = known[0] as% usize;
+    let mut weights: [u8; 12] = [0; 12];
+    let mut active: usize = 0;
+    let mut single: usize = 0;
+    for j in 1..13usize {
+        if j < columns {
+            let k: i128 = known[j];
+            if k < 0 || k > 255 {
+                return None;
+            }
+            let at: usize = if j <= width { j - 1 } else { j - 1 - width + 4 };
+            if at < 12 {
+                weights[at] = k as% u8;
+            }
+            if k != 0 {
+                active = active +% 1;
+            }
+            if k == 1 && single == 0 {
+                single = j;
+            }
+        }
+    }
+    // Require a distinct supporting observation beyond the minimum to interpolate the
+    // coefficients, ignoring unused nuisance features.
+    if active == 0 || !witnessed(&stops, known, width, columns, active +% 2) {
+        return None;
+    }
+    let mut out = deadline(weights, offset);
+    if active == 1 && single > 0 {
+        let base = if single <= width { encoded(single - 1) } else { channel(single - 1 - width) };
+        out = at_least(base, offset);
+    }
+    if out.valid(width, channels) { Some(out) } else { None }
+}
+
+/// The remainder of a byte that some terminal states share, and how many byte values do.
+#[derive(Copy)]
+struct Period {
+    count: usize,
+    modulus: usize,
+    test: Condition,
+}
+
+/// The distinct values in one class, if they show a period. Three different values in one class
+/// require two complete periods. At least one negative belongs between them to distinguish a flat
+/// range. 0 otherwise.
+fn support(labels: &[u8; 256], m: usize, r: usize) -> usize {
+    if m == 0 {
+        return 0;
+    }
+    let mut count: usize = 0;
+    let mut first: usize = 256;
+    let mut last: usize = 0;
+    let mut i: usize = r;
+    while i < 256
+        decreases 256 - i
+    {
+        if labels[i] & 1 != 0 {
+            return 0;
+        }
+        if labels[i] == 2 {
+            count = count +% 1;
+            if first == 256 {
+                first = i;
+            }
+            last = i;
+        }
+        i = i + (if m > 256 { 256 } else { m });
+    }
+    if count < 3 {
+        return 0;
+    }
+    for i in 0..256usize {
+        if first <= i && i <= last && labels[i] & 1 != 0 {
+            return count;
+        }
+    }
+    0
+}
+
+/// Count distinct observed byte values, never repetitions at later steps.
+fn periods(moments: &[Moment], feature: Operand, out: &mut Vec<Period>) -> Result<(), Failure>
+    uses alloc
+{
+    let mut labels: [u8; 256] = [0; 256];
+    for i in 0..moments.len() {
+        let m: Moment = moments[i];
+        let v: usize = read(feature, m.row, m.context, 0) as usize;
+        labels[v] = labels[v] | (if m.stop { 2 } else { 1 });
+    }
+    let mut lo: usize = 256;
+    let mut hi: usize = 0;
+    for i in 0..256usize {
+        if labels[i] == 2 {
+            if lo == 256 {
+                lo = i;
+            }
+            hi = i;
+        }
+    }
+    if lo >= hi {
+        return Ok(());
+    }
+    let most: usize = (hi - lo) / 2;
+    for m in 2..128usize {
+        if m <= most {
+            for r in 0..m {
+                let count = if r < 256 { support(&labels, m, r) } else { 0 };
+                if count >= 3 {
+                    let test = modulo(feature, m as% u8, r as% u8);
+                    put(&mut out, Period { count: count, modulus: m, test: test })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the alternatives decide every moment as observed.
+fn exact(moments: &[Moment], first: Condition, second: Option<Condition>) -> bool {
+    for i in 0..moments.len() {
+        let m: Moment = moments[i];
+        let mut stop = first.matches(m.row, m.context, m.index);
+        match second {
+            Some(t) => {
+                stop = stop || t.matches(m.row, m.context, m.index);
+            }
+            None => {}
+        }
+        if stop != m.stop {
+            return false;
+        }
+    }
+    true
+}
+
+fn made_of(first: Condition, second: Option<Condition>) -> Result<Option<Function>, Failure>
+    uses alloc
+{
+    let mut tests: Vec<Condition> = vec_new();
+    put(&mut tests, first)?;
+    match second {
+        Some(t) => {
+            put(&mut tests, t)?;
+        }
+        None => {}
+    }
+    let f = alternatives(&tests)?;
+    Ok(Some(f))
+}
+
+/// The states that a test does not stop.
+fn others(stops: &[Moment], test: Condition) -> Result<Vec<Moment>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Moment> = vec_new();
+    for i in 0..stops.len() {
+        let m: Moment = stops[i];
+        if !test.matches(m.row, m.context, m.index) {
+            put(&mut out, m)?;
+        }
+    }
+    Ok(out)
+}
+
+/// All periods, with the most supported ones first and small ones first among those.
+fn candidates(moments: &[Moment], width: usize, channels: usize) -> Result<Vec<Period>, Failure>
+    uses alloc
+{
+    // Current bytes win ties with their encoder projections for byte tests. For deadlines the
+    // encoder columns come first instead.
+    let mut all: Vec<Period> = vec_new();
+    for c in 0..channels {
+        periods(&moments, channel(c), &mut all)?;
+    }
+    for j in 0..width {
+        periods(&moments, encoded(j), &mut all)?;
+    }
+    let mut keys: Vec<u128> = vec_new();
+    for i in 0..all.len() {
+        if i < all.len() {
+            let one: Period = all[i];
+            put(&mut keys, ((256 -% one.count) *% 256 +% one.modulus) as u128)?;
+        }
+    }
+    let order = sorted_by(&keys)?;
+    let mut out: Vec<Period> = vec_new();
+    for i in 0..order.len() {
+        if i < order.len() {
+            let k: usize = order[i];
+            // Bound the extra work on large or ambiguous samples. The unrestricted learner can still
+            // represent consistent inputs with its exact table.
+            if k < all.len() && i < 32 {
+                put(&mut out, all[k])?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn searched(moments: &[Moment], width: usize, channels: usize) -> Result<Option<Function>, Failure>
+    uses alloc
+{
+    let mut stopping: usize = 0;
+    for i in 0..moments.len() {
+        if moments[i].stop {
+            stopping = stopping +% 1;
+        }
+    }
+    if stopping < 3 || stopping == moments.len() {
+        return Ok(None);
+    }
+    let stops = endings(&moments)?;
+    if stops.len() < 3 {
+        return Ok(None);
+    }
+    match solved(&stops, width, channels) {
+        Some(test) => {
+            if exact(&moments, test, None) {
+                return made_of(test, None);
+            }
+        }
+        None => {}
+    }
+    let all = candidates(&moments, width, channels)?;
+    for i in 0..all.len() {
+        if i < all.len() {
+            let one: Period = all[i];
+            let rest = others(&stops, one.test)?;
+            let tail = solved(&rest, width, channels);
+            let possible = match tail {
+                Some(_) => true,
+                None => rest.len() == 0,
+            };
+            if possible && exact(&moments, one.test, tail) {
+                return made_of(one.test, tail);
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn explained(moments: &[Moment], width: usize, channels: usize) -> Result<
+    Option<Function>,
+    Failure,
+> {
+    if moments.len() < 3 {
+        return Ok(None);
+    }
+    searched(&moments, width, channels)
+}

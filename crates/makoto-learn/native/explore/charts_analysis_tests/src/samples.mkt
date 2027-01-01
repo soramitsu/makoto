@@ -1,0 +1,137 @@
+use ml_buffer::Buffer;
+use ml_draw::{normal, uniform};
+use ml_random::{Rng, below, seeded};
+use ml_table::{add, add_reals, empty, sealed, texts};
+use ml_texts::{Texts, append, none, readable};
+use ml_vec::push;
+
+/// Column `j` of a table.
+fn numbers_at(rows: usize, j: usize, seed: u64, every: u64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut hidden: Rng = seeded(seed);
+    let mut own: Rng = seeded(seed +% 100 +% j as u64);
+    let turn = j as% f64;
+    let size = f64_pow10(j % 5);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows {
+        let a = normal(&mut hidden);
+        let b = normal(&mut hidden);
+        let c = normal(&mut own);
+        let u = uniform(&mut own);
+        let x = (ml_trig::cos(turn) * a + ml_trig::sin(2.0 * turn) * b + 0.5 * c + 3.0) * size;
+        push(&mut out, if every > 0 && u * every as% f64 < 1.0 { 0.0 / 0.0 } else { x })?;
+    }
+    Ok(out)
+}
+
+/// 0.01, 0.1, 1, 10 and 100.
+fn f64_pow10(k: usize) -> f64 {
+    match k {
+        0 => 0.01,
+        1 => 0.1,
+        2 => 1.0,
+        3 => 10.0,
+        _ => 100.0,
+    }
+}
+
+fn kinds(n: usize, seed: u64) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut g: Rng = seeded(seed);
+    let mut t: Texts = none();
+    for i in 0..n
+        invariant readable(t)
+    {
+        let k = below(&mut g, 3);
+        match k {
+            0 => append(&mut t, "first")?,
+            1 => append(&mut t, "second")?,
+            _ => append(&mut t, "third")?,
+        }
+    }
+    Ok(t)
+}
+
+fn known(n: usize, seed: u64) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..n {
+        let u = uniform(&mut g);
+        push(&mut out, u > 0.05)?;
+    }
+    Ok(out)
+}
+
+pub fn related(rows: usize, cols: usize, seed: u64, spoiled: bool) -> Result<Table, Error> {
+    let mut t = empty();
+    for j in 0..cols
+        invariant sound(t)
+    {
+        let xs = numbers_at(rows, j, seed, 0)?;
+        let mut b = Buffer::new();
+        b.text("Quantity ");
+        b.uint(j as u64 +% 1);
+        let name = b.finish()?;
+        add_reals(&mut t, &name, xs)?;
+    }
+    if spoiled {
+        gaps(&mut t, rows, seed)?;
+        named(&mut t, rows, seed)?;
+    }
+    sealed(t)
+}
+
+/// The columns of numbers with missing ones, and the constant one.
+fn gaps(t: &mut Table, rows: usize, seed: u64) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t)
+{
+    let lost = numbers_at(rows, 7, seed, 12)?;
+    add_reals(&mut t, "With gaps", lost)?;
+    let few = thirds(rows)?;
+    add_reals(&mut t, "Mostly missing", few)?;
+    let same = ml_vec::filled(rows, 4.0)?;
+    add_reals(&mut t, "Constant", same)
+}
+
+fn thirds(rows: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut few: Vec<f64> = vec_new();
+    for i in 0..rows {
+        push(&mut few, if i % 3 == 0 { i as% f64 } else { 0.0 / 0.0 })?;
+    }
+    Ok(few)
+}
+
+/// The category with missing levels.
+fn named(t: &mut Table, rows: usize, seed: u64) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t)
+{
+    let words = kinds(rows, seed +% 1)?;
+    let own = texts("Kind", words)?;
+    let keep = known(rows, seed +% 2)?;
+    let gone = ml_table::masked(own, &keep)?;
+    add(&mut t, gone)
+}
+
+pub fn heaps(n: usize, step: f64, seed: u64) -> Result<Vec<f64>, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let z = normal(&mut g);
+        push(&mut out, step * (i % 3) as% f64 + z)?;
+    }
+    Ok(out)
+}

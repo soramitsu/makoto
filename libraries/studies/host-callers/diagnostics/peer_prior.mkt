@@ -1,0 +1,63 @@
+// The key readers of iroha_model_base 2d90d6f8, before they were rewritten.
+// This is peer_id.mkt up to its first test. That whole file has SHA-256
+// 5f151ad176d9f3874d6190284e524263a3b349fcb8fe398ded77975c194ac08d.
+use payload::Layout;
+
+// Decode the tagged compact byte sequence shared by a PeerId and a single account controller.
+fn read_key(data: &[u8], start: usize, end: usize, tag: u8, key: &mut [u8]) -> bool {
+    if (key.len() != 32 && key.len() != 33 && key.len() != 48)
+        || end > data.len()
+        || start > end
+        || end - start != 11 + 2 * key.len() {
+        return false;
+    }
+    let field = match payload::read_field(&data, start, end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if field.end != end {
+        return false;
+    }
+    let count = match payload::read_count(&data, field.start, end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if count.value != (key.len() + 1) as u64 {
+        return false;
+    }
+    let mut algorithm = [0u8; 1];
+    let framed = payload::read_array(&data, count.next, end, Layout::Compact, &mut algorithm);
+    let next = match framed {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if algorithm[0] != tag {
+        return false;
+    }
+    let finish = payload::read_array(&data, next, end, Layout::Compact, &mut key);
+    finish == Some(end)
+}
+
+pub fn ed25519_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    let ok = read_key(&data, start, end, 0, &mut key);
+    if ok { Some(key) } else { None }
+}
+
+pub fn secp256k1_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 33]> {
+    let mut key = [0u8; 33];
+    let ok = read_key(&data, start, end, 1, &mut key);
+    if ok && (key[0] == 2 || key[0] == 3) { Some(key) } else { None }
+}
+
+pub fn bls_normal_key(data: &[u8], start: usize, end: usize) -> Option<[u8; 48]> {
+    let mut key = [0u8; 48];
+    let ok = read_key(&data, start, end, 2, &mut key);
+    if ok { Some(key) } else { None }
+}

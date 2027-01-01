@@ -16,7 +16,7 @@ the merged sources. The drivers compare source digests, so on the merged sources
 The packets data-full, data-static, data-vec and data-goal of 2026-12-23 are
 checked with the drivers of the revision they were made from. The commands below
 make a new record.
-`assurance_packet.py` also checks a packet only against the sources it was made
+`assurance_packet.sh` also checks a packet only against the sources it was made
 from and refuses later ones.
 
 Run `formal/ledger/ledger.sh --write` after editing the source
@@ -154,7 +154,7 @@ coverage.
 **Reproduce:** [semantics_flags.md](../formal/native/reconciliation/semantics_flags.md)
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/assurance_packet.py PACKET
+sh formal/native/reconciliation/assurance_packet.sh PACKET
 ```
 
 ### ARM-12 Dispatch, early checks, destructors, exception flag and return for the other decoders
@@ -184,7 +184,7 @@ python3.12 -OBS formal/native/reconciliation/assurance_packet.py PACKET
 **Reproduce:** [runtime_repair.md](../formal/native/reconciliation/runtime_repair.md), [runtime_replay.md](../formal/native/reconciliation/runtime_replay.md)
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/runtime_replay_packet.py --evidence EVIDENCE --archive target/services-02/runtime-replay-20261222
+sh formal/native/reconciliation/runtime_replay_packet.sh --evidence EVIDENCE --archive target/services-02/runtime-replay-20261222
 ```
 
 ### ARM-09 LLVM reader, optimizer, ARM64 backend, linker and loader

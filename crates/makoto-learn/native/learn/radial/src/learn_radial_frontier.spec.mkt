@@ -1,0 +1,123 @@
+use learn_failure::{Failure, silent};
+use learn_radial_axis::{Axis, Class, Frame, Gap, Profile, Reading};
+use ml_error::Error;
+
+// The choices of center and degree that explain all readings with the fewest cuts, and the
+// point that tells them apart best. The plain query search and the search for thin bands
+// share them.
+
+/// The most profiles that one vote takes from the frontier.
+pub const LIMIT: usize = 160;
+
+/// The weight of one profile in a vote.
+pub const MASS: u64 = 1048576;
+
+/// `floor(q * MASS)` limited to `1..MASS`, where `q` is the binary64 number nearest to
+/// `part / span`.
+///
+/// The Rust library computes this in `f64`. The only step that rounds there is the division,
+/// so the result can differ from `floor(part * MASS / span)` in one case: the quotient lies so
+/// close below a whole number that the division rounds up to it. Integer arithmetic decides
+/// that case exactly, and the result is the same for all arguments below 2^53.
+pub fn share(part: u64, span: u64) -> u64
+    ensures 1 <= result && result < MASS;
+
+example share(1, 2) == 524288;
+example share(1, 2) != 1048576;
+
+/// What one profile expects at a point: `share` of `MASS` for the class `right`, and the rest
+/// for the class `left`. The vote is settled when `share` is zero.
+#[derive(Copy)]
+pub struct Vote {
+    pub left: Class,
+    pub right: Class,
+    pub share: u64,
+}
+
+/// The vote of one profile on the class of `p`. A score strictly inside a gap admits both
+/// neighboring labels. Both stay possible even if their relative weights round to zero.
+pub fn vote(profile: &Profile, p: [i64; 2]) -> Vote
+    ensures result.share < MASS;
+
+example vote(
+    Profile {
+        axis: Axis { center: [0, 0], degree: 2 },
+        first: 0,
+        count: 1,
+        gaps: [Gap { lo: 1, hi: 9, left: 0, right: 1 }; 6],
+    },
+    [2, 1],
+) == Vote { left: 0, right: 1, share: 524288 };
+example vote(
+    Profile {
+        axis: Axis { center: [0, 0], degree: 2 },
+        first: 0,
+        count: 1,
+        gaps: [Gap { lo: 1, hi: 9, left: 0, right: 1 }; 6],
+    },
+    [2, 1],
+) != Vote { left: 0, right: 1, share: 1048576 };
+
+/// The point without a reading on which the profiles disagree most, the first one among
+/// equals. `None` when they agree on all of them.
+pub fn disagreement(pool: &[[i64; 2]], seen: &[bool], profiles: &[Profile]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < pool.len(),
+        None => true,
+    };
+
+example disagreement([], [], []) == None;
+example disagreement([], [], []) != Some(0);
+
+/// Center and degree hypotheses that explain the readings with `cuts` thresholds. They can
+/// come back when the smallest feasible number of thresholds rises.
+pub struct Frontier {
+    pub axes: Vec<Axis>,
+    pub cuts: usize,
+}
+
+impl Frontier {
+    /// Bring the frontier up to date with the readings. Adding a measurement cannot reduce the
+    /// required cut count. `Error::Domain` when no choice fits with `MAX_CUTS` thresholds.
+    pub fn update(&mut self, frame: Frame, points: &[Reading]) -> Result<(), Failure>
+        uses alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+
+    /// The point to measure next: with one hypothesis left, one that bisects its gaps, and
+    /// otherwise the point of most disagreement among up to `LIMIT` hypotheses, spread evenly.
+    /// A larger frontier also hears the hypotheses about `middle`, the initial symmetry
+    /// assumption, and looks at 2048 pseudo-random points of a large pool first.
+    pub fn choose(
+        &self,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        middle: [i64; 2],
+    ) -> Result<Option<usize>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+example Frontier::update(
+    Frontier { axes: [Axis { center: [0, 0], degree: 2 }], cuts: 0 } => Frontier {
+        axes: [Axis { center: [0, 0], degree: 2 }],
+        cuts: 0,
+    },
+    Frame { low: [0, 0], width: 1, height: 1, middle: [0, 0] },
+    [Reading { at: [0, 0], class: 0 }],
+) == Ok(());
+example Frontier::update(
+    Frontier { axes: [], cuts: 0 } => Frontier { axes: [], cuts: 0 },
+    Frame { low: [0, 0], width: 0, height: 0, middle: [0, 0] },
+    [],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example Frontier::choose(Frontier { axes: [], cuts: 0 }, [], [], [], [0, 0]) == Ok(None);
+example Frontier::choose(Frontier { axes: [], cuts: 0 }, [], [], [], [0, 0]) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);

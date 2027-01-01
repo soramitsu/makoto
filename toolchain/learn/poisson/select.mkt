@@ -1,0 +1,110 @@
+// Calibration bins grouped by distinct score, highest score first. Never
+// split a tie. Some(0) means abstain, None means malformed calibration data.
+// With both minima zero the budget caps total selections, independent of
+// labels. Otherwise cap false positives and maximize the number of hits.
+const MAX_COUNT: u64 = 18446744073709551615;
+
+pub fn cutoff(total: &[u64], hit: &[u64], max_false: u64, min_hits: u64, min_percent: u64) -> Option<usize> {
+    if total.len() == 0 || hit.len() != total.len() || min_percent > 100 { return None; }
+    let mut seen = 0u64;
+    let mut found = 0u64;
+    let mut best = 0usize;
+    let mut best_hits = 0u64;
+    for i in 0usize..total.len() {
+        // Validate the entire table, even the tail beyond the budget.
+        if total[i] == 0 || hit[i] > total[i] || total[i] > MAX_COUNT - seen { return None; }
+        seen += total[i];
+        found += hit[i];
+        if min_hits == 0 && min_percent == 0 {
+            if seen <= max_false { best = i + 1; }
+        } else if found >= min_hits && found > best_hits && seen - found <= max_false {
+            // Equal hits in a longer prefix always cost more false positives.
+            if (found as u128) * 100 >= (seen as u128) * (min_percent as u128) {
+                best = i + 1;
+                best_hits = found;
+            }
+        }
+    }
+    Some(best)
+}
+
+#[test]
+fn tail_budget_ignores_labels_and_keeps_ties_whole() {
+    let total = [3u64, 5, 2];
+    let none = [0u64; 3];
+    match cutoff(&total, &total, 7, 0, 0) { Some(n) => { assert n == 1; }, None => { assert false; }, }
+    match cutoff(&total, &none, 7, 0, 0) { Some(n) => { assert n == 1; }, None => { assert false; }, }
+    match cutoff(&total, &none, 8, 0, 0) { Some(n) => { assert n == 2; }, None => { assert false; }, }
+    match cutoff(&total, &none, 2, 0, 0) { Some(n) => { assert n == 0; }, None => { assert false; }, }
+}
+
+#[test]
+fn precision_can_recover_and_trailing_misses_do_not_help() {
+    let total = [4u64, 2, 1, 4];
+    let hit = [1u64, 2, 0, 3];
+    match cutoff(&total, &hit, 4, 3, 40) { Some(n) => { assert n == 2; }, None => { assert false; }, }
+    match cutoff(&total, &hit, 5, 3, 50) { Some(n) => { assert n == 4; }, None => { assert false; }, }
+    match cutoff(&total, &hit, 4, 3, 51) { Some(n) => { assert n == 0; }, None => { assert false; }, }
+    match cutoff(&total, &hit, 4, 4, 0) { Some(n) => { assert n == 0; }, None => { assert false; }, }
+}
+
+#[test]
+fn precision_is_exact_at_full_width() {
+    let total = [MAX_COUNT];
+    let hit = [MAX_COUNT - 1];
+    match cutoff(&total, &hit, 1, 0, 100) { Some(n) => { assert n == 0; }, None => { assert false; }, }
+    match cutoff(&total, &total, 0, 0, 100) { Some(n) => { assert n == 1; }, None => { assert false; }, }
+}
+
+#[test]
+fn refuse_invalid_groups_and_overflow() {
+    let total = [1u64, 0];
+    let hit = [1u64, 1];
+    let huge = [MAX_COUNT, 1];
+    match cutoff(&total, &hit, 0, 1, 50) { None => {}, Some(_) => { assert false; }, }
+    match cutoff(&hit, &huge, 0, 0, 0) { None => {}, Some(_) => { assert false; }, }
+    match cutoff(&huge, &hit, 0, 0, 0) { None => {}, Some(_) => { assert false; }, }
+    match cutoff(&hit, &hit, 0, 0, 101) { None => {}, Some(_) => { assert false; }, }
+    match cutoff(&hit, &hit[0..1], 0, 0, 0) { None => {}, Some(_) => { assert false; }, }
+    match cutoff(&hit[0..0], &hit[0..0], 0, 0, 0) { None => {}, Some(_) => { assert false; }, }
+}
+
+// Retrospective resolution diagnostic. If two bins have identical input
+// features, a fixed rule on those features must take them both or neither.
+// Report the least number of negatives needed to include at least 'goal'
+// positives by taking whole groups. Never emit a rule or group identities.
+pub fn least_false(total: &[u64], hit: &[u64], goal: usize) -> Option<u64> {
+    if total.len() != hit.len() || goal == 0 || goal > 4096 { return None; }
+    let mut cost = [MAX_COUNT; 4097];
+    cost[0] = 0;
+    let mut seen = 0u64;
+    for i in 0usize..total.len() {
+        if total[i] == 0 || total[i] > MAX_COUNT - seen || hit[i] > total[i] { return None; }
+        seen += total[i];
+        if hit[i] != 0 {
+            let extra = total[i] - hit[i];
+            // Descending updates prevent taking a group more than once.
+            // State goal includes all overshoots. MAX_COUNT is unreachable
+            // as a finite cost because each used group has at least one hit.
+            let mut h = goal;
+            while h > 0 {
+                h -= 1;
+                if cost[h] != MAX_COUNT {
+                    let at = if hit[i] >= (goal - h) as u64 { goal } else { h + hit[i] as usize };
+                    if cost[h] + extra < cost[at] { cost[at] = cost[h] + extra; }
+                }
+            }
+        }
+    }
+    if cost[goal] == MAX_COUNT { None } else { Some(cost[goal]) }
+}
+
+#[test]
+fn least_false_allows_overshoot_but_never_reuses_a_group() {
+    let n = [2u64, 8, 21];
+    let h = [1u64, 4, 0];
+    match least_false(&n, &h, 3) { Some(v) => { assert v == 4; }, None => { assert false; }, }
+    match least_false(&n, &h, 5) { Some(v) => { assert v == 5; }, None => { assert false; }, }
+    match least_false(&n, &h, 6) { Some(_) => { assert false; }, None => {}, }
+    match least_false(&n, &h, 0) { Some(_) => { assert false; }, None => {}, }
+}

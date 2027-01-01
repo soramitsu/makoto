@@ -1,0 +1,250 @@
+use ml_matrix::{assemble, is_valid, shaped};
+use ml_matrix_parts::{take_columns, take_rows};
+use ml_neighbors::{Method, Nearest, build, nearest};
+use ml_neighbors_metric::Metric;
+use ml_real::is_finite;
+use ml_select_exact::{quotient, whole};
+use ml_select_groups::numbered;
+use ml_select_transform::are_rows;
+use ml_sum::{Pair, accumulate, two_sum};
+use ml_vec::{copied, filled, push};
+
+/// The most columns for which the tree is used. Beyond, comparing all rows is as fast.
+const FEW_COLUMNS: usize = 12;
+/// 2^64, more than there can be rows.
+const UP: f64 = 18446744073709551616.0;
+const DOWN: f64 = 1.0 / UP;
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { 0.0 }
+}
+
+/// Whether row `i` of the elements `x` has a gap.
+fn has_gap(x: &[f64], cols: usize, i: usize) -> bool {
+    for j in 0..cols {
+        let v = cell(&x, i *% cols +% j);
+        if v != v {
+            return true;
+        }
+    }
+    false
+}
+
+fn all_finite(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if !is_finite(x[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The rows of a list without a gap, or with one.
+fn rows_with(x: &Matrix, rows: &[usize], gap: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..rows.len() {
+        if has_gap(&x.data, x.cols, rows[k]) == gap {
+            push(&mut out, rows[k])?;
+        }
+    }
+    Ok(out)
+}
+
+fn kept(points: Matrix, from: Vec<usize>, k: usize, cols: usize) -> Donors
+    requires valid(points) && points.cols == cols
+    ensures valid(result.points)
+    ensures result.points.cols == cols
+    ensures result.k == k
+{
+    Donors { points: points, from: from, k: k }
+}
+
+/// The donors `from`, with a test that they have no infinity.
+fn taken(x: &Matrix, from: Vec<usize>, k: usize) -> Result<Donors, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => valid(d.points) && d.k == k,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => d.points.cols == x.cols,
+        Err(_) => true,
+    }
+{
+    let points = take_rows(&x, &from)?;
+    if !all_finite(&points.data) {
+        return Err(Error::Domain);
+    }
+    Ok(kept(points, from, k, x.cols))
+}
+
+pub fn donors(x: &Matrix, rows: &[usize], k: usize) -> Result<Donors, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if k == 0 || !are_rows(&rows, x.rows) {
+        return Err(Error::Domain);
+    }
+    let from = rows_with(&x, &rows, false)?;
+    if from.len() == 0 {
+        return Err(Error::Domain);
+    }
+    taken(&x, from, k)
+}
+
+/// Twice the number of a row's pattern so far, and 1 more when it has a gap in column `j`.
+fn put_keys(x: &Matrix, rows: &[usize], j: usize, of: &[usize], out: &mut [i64]) {
+    for k in 0..out.len() {
+        if k < rows.len() && k < of.len() {
+            let v = cell(&x.data, rows[k] *% x.cols +% j);
+            out[k] = (of[k] as% i64) *% 2 +% (if v != v { 1 } else { 0 });
+        }
+    }
+}
+
+/// Number the rows so that two have the same number just when they have gaps in the same columns.
+fn patterns(x: &Matrix, rows: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut of = filled(rows.len(), 0usize)?;
+    for j in 0..x.cols {
+        let mut keys = filled(rows.len(), 0i64)?;
+        put_keys(&x, &rows, j, &of, &mut keys);
+        let mut n = numbered(&keys)?;
+        of = mem_replace(&mut n.of, vec_new());
+    }
+    Ok(of)
+}
+
+/// The columns in which row `i` has a value, or a gap.
+fn columns_with(x: &Matrix, i: usize, gap: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..x.cols {
+        let v = cell(&x.data, i *% x.cols +% j);
+        if (v != v) == gap {
+            push(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The mean of column `j` over the donors at the places `at` to `at + k` of `near`.
+fn mean_over(points: &Matrix, near: &[usize], at: usize, k: usize, j: usize) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    // The same less large, for a sum that overflows where the mean does not.
+    let mut small = Pair { hi: 0.0, lo: 0.0 };
+    for l in 0..k {
+        let i = at +% l;
+        if i < near.len() {
+            let v = cell(&points.data, near[i] *% points.cols +% j);
+            accumulate(&mut s, v);
+            accumulate(&mut small, v * DOWN);
+        }
+    }
+    let n = whole(k as u64);
+    let m = quotient(two_sum(s.hi, s.lo), n);
+    if is_finite(m) { m } else { quotient(two_sum(small.hi, small.lo), n) * UP }
+}
+
+/// Fill the gaps of some rows, which have them in the same columns.
+fn put_means(out: &mut [f64], points: &Matrix, near: &Nearest, rows: &[usize], gaps: &[usize])
+    ensures out.len() == old(out).len()
+{
+    for q in 0..rows.len()
+        invariant out.len() == old(out).len()
+    {
+        for g in 0..gaps.len()
+            invariant out.len() == old(out).len()
+        {
+            let at: usize = rows[q] *% points.cols +% gaps[g];
+            if at < out.len() {
+                out[at] = mean_over(&points, &near.indices, q *% near.k, near.k, gaps[g]);
+            }
+        }
+    }
+}
+
+/// Fill the gaps of the rows `some`, which have them in the same columns.
+fn fill_alike(d: &Donors, x: &Matrix, some: &[usize], out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    if some.len() == 0 {
+        return Ok(());
+    }
+    let present = columns_with(&x, some[0], false)?;
+    let gaps = columns_with(&x, some[0], true)?;
+    let points = take_columns(&d.points, &present)?;
+    let every = take_rows(&x, &some)?;
+    let queries = take_columns(&every, &present)?;
+    let tree = present.len() > 0 && present.len() <= FEW_COLUMNS && points.rows > 64;
+    let method = if tree { Method::KdTree } else { Method::Brute };
+    let metric = Metric::Euclidean;
+    let ix = build(&points, &metric, method)?;
+    // Without a column to compare, no donor is nearer than another.
+    let k = if present.len() == 0 { d.points.rows } else { d.k };
+    let near = nearest(&ix, &queries, k)?;
+    put_means(&mut out, &d.points, &near, &some, &gaps);
+    Ok(())
+}
+
+/// The rows whose pattern is `p`.
+fn alike(rows: &[usize], order: &[usize], of: &[usize], from: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let p = entry(&of, entry(&order, from));
+    let mut k: usize = from;
+    while k < order.len() && entry(&of, order[k]) == p
+        decreases order.len() - k
+    {
+        push(&mut out, entry(&rows, order[k]))?;
+        k = k + 1;
+    }
+    Ok(out)
+}
+
+fn entry(x: &[usize], i: usize) -> usize {
+    if i < x.len() { x[i] } else { 0 }
+}
+
+fn fill_all(d: &Donors, x: &Matrix, rows: &[usize], out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    let of = patterns(&x, &rows)?;
+    let order = ml_sort::argsort(&of)?;
+    let mut start: usize = 0;
+    for _p in 0..order.len()
+        invariant out.len() == old(out).len()
+    {
+        if start < order.len() {
+            let some = alike(&rows, &order, &of, start)?;
+            fill_alike(&d, &x, &some, &mut out)?;
+            start = start +% some.len();
+        }
+    }
+    Ok(())
+}
+
+impl Transform for Donors {
+    spec fn width(d: Donors) -> int {
+        d.points.cols as int
+    }
+    fn transform(&self, x: &Matrix) -> Result<Matrix, Error>
+        uses alloc
+    {
+        if !is_valid(&x) || x.cols != self.points.cols {
+            return Err(Error::Shape);
+        }
+        let every = ml_vec::identity(x.rows)?;
+        let rows = rows_with(&x, &every, true)?;
+        let mut data = copied(&x.data)?;
+        fill_all(&self, &x, &rows, &mut data)?;
+        Ok(assemble(data, x.rows, x.cols))
+    }
+}

@@ -1,0 +1,92 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_outlier::Cut;
+use ml_outlier_book::{Finding, Outcome};
+use ml_outlier_forest::Settings;
+use ml_outlier_search::Search;
+use ml_random::Rng;
+use ml_vec::within;
+
+/// Several outlier rules on one table: for each row, which rules flag it and how many. This is the
+/// call for a first look at data of which nothing is known.
+///
+/// Seven rules run. The first three look at each column by itself, the others at whole rows:
+///
+/// 0. modified z scores, 1. Tukey's fences with quartiles by definition 7, 2. the generalized ESD
+///    procedure for up to `usual_most` outliers;
+/// 3. the classical Mahalanobis distance, 4. the robust one, 5. the local outlier factor, 6. the
+///    isolation forest.
+///
+/// A rule counts once for a row, also when it flags several of its columns. The findings name
+/// each column. The rules are not independent of each other, so the count orders the rows for
+/// inspection and is not a probability.
+///
+/// **A rule that a table does not suit has no vote**, and its outcome says why. A missing value is
+/// never an outlier, and neither is an infinity: it is left out like a missing value, and
+/// `infinite` says how many there are.
+///
+/// The rules on whole rows use the columns that vary and have at most `gaps` of their values
+/// missing, and then the rows that are complete in these columns.
+///
+/// - The two distances leave out every column that is a linear combination of earlier ones, and
+///   need five rows for each column. The robust one also leaves out the columns in which half of
+///   the rows have the same number, and compares the columns on the rows near the medians
+///   (`ml_outlier_columns::central_rows`), so that a row of wild numbers does not cost it columns.
+/// - The local outlier factor measures distances after each column was divided by its spread
+///   (`ml_outlier_columns::comparable`). It runs on at most `near_rows` rows.
+
+#[derive(Copy)]
+pub struct Plan {
+    /// Whether each rule runs, by its number.
+    pub run: [bool; 7],
+    pub modified: Cut,
+    pub fences: Cut,
+    /// The level of the ESD procedure for each column.
+    pub level: f64,
+    /// For both Mahalanobis distances.
+    pub distance: Cut,
+    pub search: Search,
+    /// Neighbours for the local outlier factor, or one less than there are rows if that is less.
+    pub neighbours: usize,
+    pub factor: Cut,
+    pub near_rows: usize,
+    pub forest: Settings,
+    pub isolation: Cut,
+    pub gaps: f64,
+}
+
+/// All rules, with `At(3.5)`, `At(1.5)`, the level 0.05, `Any(0.05)`, 500 starts, 20 neighbours and
+/// `At(1.5)` for up to 100,000 rows, 100 trees of 256 rows and `At(0.6)`, and gaps up to 0.2.
+pub fn plan_default() -> Plan;
+
+pub struct Survey {
+    pub rows: usize,
+    /// By rule, and for each rule by column.
+    pub outcomes: Vec<Outcome>,
+    /// By rule, column and row.
+    pub findings: Vec<Finding>,
+    /// Whether rule `k` flagged row `i`, at place `7 i + k`.
+    pub marks: Vec<bool>,
+    /// The number of rules that flagged each row.
+    pub counts: Vec<usize>,
+    /// The rows that at least one rule flagged, by falling count, and by row for equal counts.
+    pub order: Vec<usize>,
+    /// The infinities in the table.
+    pub infinite: usize,
+    /// The columns that the rules on whole rows used, those of the classical distance and those of
+    /// the robust one.
+    pub columns: Vec<usize>,
+    pub free_columns: Vec<usize>,
+    pub spread_columns: Vec<usize>,
+    /// The rows that the rules on whole rows used.
+    pub complete: Vec<usize>,
+}
+
+/// Run the plan. `Error::Domain` for a cut that a rule refuses, such as a level of 0. `r` drives
+/// the search of the robust distance and the forest.
+pub fn survey(x: &Matrix, plan: &Plan, r: &mut Rng) -> Result<Survey, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.rows == x.rows && s.counts.len() == x.rows && within(s.order@, x.rows as int),
+        Err(_) => true,
+    };

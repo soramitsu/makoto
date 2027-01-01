@@ -1,0 +1,77 @@
+use ml_error::Error;
+use ml_series_segments::Shift;
+
+/// Steps at which the mean or the variance of a series changes.
+///
+/// The values are taken as independent and normal within each segment. A series that depends on its
+/// own past is said to change far more often than it does; README.md has figures.
+
+#[derive(Copy)]
+pub struct Segment {
+    /// The steps from `start` up to but without `end`. Gaps between two segments belong to the
+    /// first one, and gaps at the beginning of the series to the first segment.
+    pub start: usize,
+    pub end: usize,
+    /// The number of values, without gaps.
+    pub count: usize,
+    pub mean: f64,
+    /// The sample standard deviation, NaN for one value.
+    pub deviation: f64,
+}
+
+pub struct Segments {
+    /// One more than there are changes. A change is at the `start` of each segment but the first.
+    pub segments: Vec<Segment>,
+    /// The sum of the costs of all segments, as `ml_series_segments` defines them, without
+    /// penalties.
+    pub cost: f64,
+    /// What each change had to be worth.
+    pub penalty: f64,
+}
+
+/// The usual penalties for one more change, for `n` values. A change adds `k` parameters: its place
+/// and one new mean or variance, or both, so `k` is 2 or 3.
+#[derive(Copy)]
+pub enum Rule {
+    /// `2 k` (Akaike). It finds many changes that are not there.
+    Akaike,
+    /// `2 k ln ln n` (Hannan and Quinn).
+    HannanQuinn,
+    /// `k ln n` (Schwarz).
+    Schwarz,
+}
+
+pub fn penalty(rule: Rule, shift: Shift, n: usize) -> f64;
+
+/// The standard deviation of independent normal noise around a mean that seldom changes: the median
+/// distance of neighbouring values divided by 0.95387. `Error::Domain` without two neighbouring
+/// values, and for an infinity. Noise in which neighbours are alike gives too small a number.
+pub fn noise_deviation(xs: &[f64]) -> Result<f64, Error>
+    uses alloc;
+
+/// The segmentation with the smallest sum of all costs and one penalty for each change, among all
+/// whose segments have at least `least` values. It is found by the method PELT (Killick, Fearnhead
+/// and Eckley, 2012), which leaves out only starts that cannot be the best ones. Sums are compared in
+/// doubles, so another segmentation can be better by about 1e-12 of the sum.
+///
+/// This takes about as many steps as the number of values times the usual length of a segment. A
+/// series of `n` values without a change takes `n^2 / 2`.
+///
+/// `Error::Domain` for a negative penalty or NaN, for `least` 0 or more than there are values, for
+/// `least` 1 with `Shift::Both`, and as for `costs`.
+pub fn best_segments(xs: &[f64], shift: Shift, penalty: f64, least: usize) -> Result<
+    Segments,
+    Error,
+>
+    uses alloc;
+
+/// Changes found one after another: each time the segment and the step whose split lowers the cost
+/// most, as long as this is more than the penalty and there are fewer than `most` changes. This is
+/// faster than `best_segments` for a series with few changes, but not always the best segmentation:
+/// two changes that cancel, as up and down again, can hide each other. Errors as for
+/// `best_segments`.
+pub fn split_segments(xs: &[f64], shift: Shift, penalty: f64, least: usize, most: usize) -> Result<
+    Segments,
+    Error,
+>
+    uses alloc;

@@ -1,0 +1,253 @@
+use learn_failure::Failure;
+use learn_sequence_condition::{Condition, FIRST};
+use learn_sequence_decoder::{Context, Decoder, Head};
+use learn_sequence_guard::Guard;
+use learn_sequence_rows::{FIVE, NONE, Row};
+
+// Stop functions on the current row, the fixed encoder context and the complete zero-based
+// position: decision trees, and exact tables of terminal states.
+
+/// Maximum number of decisions from root to leaf.
+pub const MAX_DEPTH: usize = 12;
+
+/// Maximum number of leaves and branches combined.
+pub const MAX_NODES: usize = 63;
+
+/// The most states of a table and the most decisions of one fit.
+pub const MAX_DECISIONS: usize = 1048576;
+
+/// One state in the fallback table, ordered by position, row and context.
+#[derive(Copy)]
+pub struct Key {
+    pub index: usize,
+    pub row: Row,
+    pub context: Context,
+    /// How many bytes of the context there are. The others are zero.
+    pub context_width: usize,
+}
+
+impl Key {
+    /// Whether this key comes before another one.
+    pub fn before(self, other: Key) -> bool
+        ensures self.index < other.index ==> result
+        ensures self.index > other.index ==> !result;
+}
+
+example Key::before(
+    Key { index: 3, row: FIVE, context: [0, 0, 0, 0], context_width: 0 },
+    Key { index: 4, row: FIVE, context: [0, 0, 0, 0], context_width: 0 },
+) == true;
+example Key::before(
+    Key { index: 4, row: FIVE, context: [0, 0, 0, 0], context_width: 0 },
+    Key { index: 3, row: FIVE, context: [0, 0, 0, 0], context_width: 0 },
+) != true;
+
+/// A leaf or a branch of a tree.
+#[derive(Copy)]
+pub struct Step {
+    /// 0 for a leaf that continues, 1 for a leaf that stops, and 2 for a branch.
+    pub kind: u8,
+    /// The test of a branch. For a leaf it means nothing.
+    pub test: Condition,
+    /// Where the subtree for a failed test begins, for a branch. The one for a passed test
+    /// follows the branch.
+    pub no: usize,
+}
+
+/// The leaf that continues.
+pub const GO: Step = Step { kind: 0, test: FIRST, no: 0 };
+
+/// The leaf that stops.
+pub const STOP: Step = Step { kind: 1, test: FIRST, no: 0 };
+
+/// The step of a leaf.
+pub fn closing(stop: bool) -> Step
+    ensures result.kind <= 1
+    ensures stop ==> result.kind == 1;
+
+example closing(true) == STOP;
+example closing(true) != GO;
+
+/// An exact finite classifier. True leaves stop the current trajectory.
+pub struct Function {
+    /// A decision tree in preorder. There are no steps when the function is a table.
+    pub steps: Vec<Step>,
+    /// The states of a table that stop, in strictly increasing order. A state that is not listed
+    /// goes on.
+    pub keys: Vec<Key>,
+}
+
+/// A tree of one leaf.
+pub fn leaf(stop: bool) -> Result<Function, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.steps.len() == 1,
+        Err(_) => true,
+    };
+
+example leaf(true) == Ok(Function { steps: [STOP], keys: [] });
+example leaf(true) != Ok(Function { steps: [], keys: [] });
+
+/// A tree that goes on with `yes` if the test passes, and otherwise with `no`. Both must be trees.
+pub fn branch(test: Condition, yes: &Function, no: &Function) -> Result<Function, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.steps.len() > 0,
+        Err(_) => true,
+    };
+
+example branch(
+    FIRST,
+    Function { steps: [STOP], keys: [] },
+    Function { steps: [GO], keys: [] },
+) == Ok(Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] });
+example branch(
+    FIRST,
+    Function { steps: [STOP], keys: [] },
+    Function { steps: [GO], keys: [] },
+) != Ok(Function { steps: [], keys: [] });
+
+/// A tree that stops if any of the tests passes.
+pub fn alternatives(tests: &[Condition]) -> Result<Function, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.steps.len() > 0,
+        Err(_) => true,
+    };
+
+example alternatives([FIRST]) == Ok(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+);
+example alternatives([FIRST]) != Ok(Function { steps: [], keys: [] });
+
+impl Function {
+    /// Reject malformed operands, oversized trees and unsorted tables.
+    pub fn valid(&self, width: usize, channels: usize) -> bool
+        ensures channels == 0 ==> !result;
+
+    /// Evaluate one decision, validating all operands first.
+    pub fn evaluate(&self, row: &[u8], context: &[u8], index: usize) -> Option<bool>
+        ensures row.len() == 0 ==> result == None;
+
+    /// Whether this is a tree and not a table. This is a structural property, not an accuracy
+    /// estimate or a proof on unseen states.
+    pub fn is_symbolic(&self) -> bool
+        ensures self.steps.len() == 0 ==> !result;
+
+    /// Whether the tree is this one leaf.
+    pub fn is_leaf(&self, stop: bool) -> bool
+        ensures self.steps.len() == 0 ==> !result;
+
+    /// The ordered positive tests of a simple chain of alternatives.
+    pub fn any_of(&self) -> Result<Option<Vec<Condition>>, Failure>
+        uses alloc
+        ensures self.steps.len() == 0
+            ==> match result {
+                Ok(x) => match x {
+                    Some(_) => false,
+                    None => true,
+                },
+                Err(_) => false,
+            };
+
+    /// The number of accepted rows, if it follows from the initial row. If the recurrence fixes the
+    /// channels that a chain of byte tests and position events reads, the first hit has a closed
+    /// form. Assumes that the function and the decoder are valid for `width` context bytes.
+    pub fn count(
+        &self,
+        decoder: &Decoder,
+        context: Context,
+        width: usize,
+        limit: usize,
+    ) -> Option<usize>
+        ensures limit == 0 ==> result == Some(0usize);
+
+    pub fn same(&self, other: &Function) -> bool
+        ensures self.steps.len() != other.steps.len() ==> !result;
+}
+
+example Function::valid(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+    0,
+    1,
+) == true;
+example Function::valid(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+    0,
+    0,
+) != true;
+example Function::evaluate(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+    [5],
+    [],
+    0,
+) == Some(true);
+example Function::evaluate(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+    [],
+    [],
+    0,
+) != Some(true);
+example Function::is_symbolic(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+) == true;
+example Function::is_symbolic(
+    Function {
+        steps: [],
+        keys: [Key { index: 300, row: FIVE, context: [0, 0, 0, 0], context_width: 0 }],
+    },
+) != true;
+example Function::is_leaf(Function { steps: [STOP], keys: [] }, true) == true;
+example Function::is_leaf(Function { steps: [], keys: [] }, true) != true;
+example Function::any_of(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+) == Ok(Some([FIRST]));
+example Function::any_of(
+    Function {
+        steps: [],
+        keys: [Key { index: 300, row: FIVE, context: [0, 0, 0, 0], context_width: 0 }],
+    },
+) != Ok(Some([]));
+example Function::count(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [0, 0, 0, 0],
+    0,
+    0,
+) == Some(0);
+example Function::count(
+    Function { steps: [Step { kind: 2, test: FIRST, no: 2 }, STOP, GO], keys: [] },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [0, 0, 0, 0],
+    0,
+    0,
+) != Some(7);
+example Function::same(
+    Function { steps: [STOP], keys: [] },
+    Function { steps: [STOP], keys: [] },
+) == true;
+example Function::same(
+    Function { steps: [STOP], keys: [] },
+    Function {
+        steps: [],
+        keys: [Key { index: 300, row: FIVE, context: [0, 0, 0, 0], context_width: 0 }],
+    },
+) != true;
+example Function::stops(
+    Function {
+        steps: [],
+        keys: [Key { index: 300, row: FIVE, context: [0, 0, 0, 0], context_width: 0 }],
+    },
+    FIVE,
+    [0, 0, 0, 0],
+    300,
+) == true;
+example Function::stops(
+    Function {
+        steps: [],
+        keys: [Key { index: 300, row: FIVE, context: [0, 0, 0, 0], context_width: 0 }],
+    },
+    NONE,
+    [0, 0, 0, 0],
+    300,
+) != true;

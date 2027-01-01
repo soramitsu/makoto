@@ -1,0 +1,115 @@
+use learn_config::{Architecture, Config, Score};
+use learn_failure::Failure;
+use learn_model::Model;
+use learn_sample::{Bounds, Sample};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// Why a proposal is not among the ranked candidates.
+#[derive(Copy)]
+pub enum Rejection {
+    ErrorBudget,
+    DuplicateModel,
+    UnsafeArithmetic,
+    NoFit,
+}
+
+impl Rejection {
+    /// Append the text of the Rust library: `error budget`, `duplicate model`,
+    /// `unsafe arithmetic` or `no fit`.
+    pub fn name(&self, out: &mut Buffer)
+        uses alloc
+        ensures out.data.len() >= old(out).data.len();
+}
+
+example Rejection::name(
+    Rejection::NoFit,
+    Buffer { data: [], full: false } => Buffer { data: [110, 111, 32, 102, 105, 116], full: false },
+);
+example Rejection::name(
+    Rejection::NoFit,
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// One proposal of the search and what became of it.
+#[derive(Copy)]
+pub struct Trial {
+    pub architecture: Architecture,
+    /// Maximum hidden width or maximum depth, zero for fixed architectures.
+    pub capacity: usize,
+    /// Depth of each individual tree in a boosted proposal.
+    pub depth_limit: Option<usize>,
+    /// The bounded-error fit needs every observed boundary, even in a mixed search.
+    pub refit_rows: usize,
+    /// Error on rows excluded from the first fit, before the final refit.
+    pub validation: Option<Score>,
+    /// Error of the final integer model on all supplied observations.
+    pub score: Option<Score>,
+    pub cost: Option<usize>,
+    pub size: Option<usize>,
+    pub rejection: Option<Rejection>,
+}
+
+pub struct Candidate {
+    /// Position in `Search::trials`.
+    pub trial: usize,
+    pub model: Model,
+}
+
+pub struct Search {
+    pub training_rows: usize,
+    pub validation_rows: usize,
+    pub refit_rows: usize,
+    pub trials: Vec<Trial>,
+    /// Distinct feasible proposals, best first.
+    pub ranked: Vec<Candidate>,
+}
+
+/// Error of a model over some rows, or `None` when it has no value on one of them.
+pub fn score(model: &Model, rows: &[Sample], output: Bounds) -> Result<Option<Score>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(s) => match s {
+            Some(v) => v.exact <= rows.len(),
+            None => true,
+        },
+        Err(_) => true,
+    };
+
+example score(Model::Constant(3), [Sample { x: [1], y: 5 }], Bounds { min: 0, max: 9 }) == Ok(
+    Some(Score { max_error: 2, total_error: 2, exact: 0 }),
+);
+example score(Model::Constant(3), [Sample { x: [1], y: 5 }], Bounds { min: 0, max: 9 }) != Ok(
+    Some(Score { max_error: 2, total_error: 2, exact: 2 }),
+);
+
+/// Fit on a bounded, shuffled partition. Compare pre-refit errors on a disjoint
+/// validation set. Refit with those rows included, then enforce the error
+/// budget over every supplied row. Unobserved inputs have no error guarantee.
+///
+/// The rows must be 1 to 65536 observations of 1 to 16 features, with every value in its
+/// declared range, and the ranges must lie within the least `i32` and the greatest `u32`.
+pub fn search(rows: &[Sample], inputs: &[Bounds], output: Bounds, config: Config) -> Result<
+    Search,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(_) => rows.len() > 0,
+        Err(e) => rows.len() == 0 ==> e.kind == Error::Domain,
+    };
+
+/// When ordered, add a direct feature projection before the bounded tree
+/// and residual fits. The ordinary search keeps its existing feature set.
+pub fn search_with_projections(
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+    ordered: bool,
+) -> Result<Search, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => rows.len() > 0,
+        Err(e) => rows.len() == 0 ==> e.kind == Error::Domain,
+    };

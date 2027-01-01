@@ -1,0 +1,134 @@
+use learn_failure::put;
+use learn_sequence_decoder::Context;
+use learn_sequence_encoder::{Forest, forest, graph_encoder, pool, tree_context, tree_encoder};
+
+pub fn cut(flat: &[u8], width: usize) -> Result<Vec<Vec<u8>>, Failure> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut one: Vec<u8> = vec_new();
+    for i in 0..flat.len()
+        invariant flat.len() == 0 ==> out.len() == 0
+    {
+        put(&mut one, flat[i])?;
+        if one.len() >= width {
+            put(&mut out, one)?;
+            one = vec_new();
+        }
+    }
+    Ok(out)
+}
+
+/// `cut` for a prediction.
+fn parted(flat: Option<Vec<u8>>, width: usize) -> Result<Option<Vec<Vec<u8>>>, Failure>
+    uses alloc
+{
+    match flat {
+        Some(ys) => {
+            let rows = cut(&ys, width)?;
+            Ok(Some(rows))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The rows for the first `width` channels of a context.
+fn generated(decoder: &Decoder, context: Context, width: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if width > 4 {
+        return Ok(vec_new());
+    }
+    decoder.generate(&context[0..width])
+}
+
+impl GraphModel {
+    pub fn valid(&self) -> bool {
+        graph_encoder(&self.network) && self.decoder.valid(self.network.node_weights.len())
+    }
+
+    pub fn predict_flat(&self, graph: &Graph) -> Result<Option<Vec<u8>>, Failure> {
+        if !graph.valid(self.network.node_width(), self.network.edge_width()) || !self.valid() {
+            return Ok(None);
+        }
+        let context = pool(&self.network, &graph)?;
+        let out = generated(&self.decoder, context, self.network.node_weights.len())?;
+        Ok(Some(out))
+    }
+
+    pub fn predict(&self, graph: &Graph) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if graph.root >= graph.nodes.len() {
+            return Ok(None);
+        }
+        let flat = self.predict_flat(&graph)?;
+        parted(flat, self.decoder.initial.len())
+    }
+
+    pub fn same(&self, other: &GraphModel) -> bool {
+        self.decoder.same(&other.decoder) && self.network.same(&other.network)
+    }
+}
+
+/// The rows of every context.
+fn generations(decoder: &Decoder, contexts: &[Context], width: usize) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..contexts.len() {
+        let one = generated(&decoder, contexts[i], width)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+impl TreeModel {
+    pub fn valid(&self) -> bool {
+        tree_encoder(&self.network) && self.decoder.valid(self.network.payload.len())
+    }
+
+    pub fn predict_forest_flat(&self, nodes: &[Node], roots: &[usize]) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    > {
+        if nodes.len() == 0 || !self.valid() {
+            return Ok(None);
+        }
+        let width: usize = self.network.payload.len();
+        let links: usize = self.network.children.len();
+        match forest(&nodes, &roots, self.network.fields(), links, width)? {
+            Some(f) => {
+                let mut own = f;
+                let contexts = own.contexts(&self.network, &nodes, &roots)?;
+                let out = generations(&self.decoder, &contexts, width)?;
+                Ok(Some(out))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict_flat(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure> {
+        if nodes.len() == 0 || !self.valid() {
+            return Ok(None);
+        }
+        match tree_context(&self.network, &nodes)? {
+            Some(context) => {
+                let out = generated(&self.decoder, context, self.network.payload.len())?;
+                Ok(Some(out))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict(&self, nodes: &[Node]) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if nodes.len() == 0 {
+            return Ok(None);
+        }
+        let flat = self.predict_flat(&nodes)?;
+        parted(flat, self.decoder.initial.len())
+    }
+
+    pub fn same(&self, other: &TreeModel) -> bool {
+        self.decoder.same(&other.decoder) && self.network.same(&other.network)
+    }
+}

@@ -1,0 +1,198 @@
+use ml_matrix_cells::copy;
+use ml_matrix_triangular::{lower, lower_transposed, upper, upper_transposed};
+use ml_vec::{fill, filled};
+use ml_vector::sum_abs;
+
+/// `to[i] = from[order[i]]`.
+fn gather(from: &[f64], order: &[usize], to: &mut [f64])
+    requires from.len() == to.len() && order.len() == to.len()
+{
+    for i in 0..to.len() {
+        let k = order[i];
+        if k < from.len() {
+            to[i] = from[k];
+        }
+    }
+}
+
+/// `to[order[i]] = from[i]`.
+fn scatter(from: &[f64], order: &[usize], to: &mut [f64])
+    requires from.len() == to.len() && order.len() == to.len()
+{
+    for i in 0..from.len() {
+        let k = order[i];
+        if k < to.len() {
+            to[k] = from[i];
+        }
+    }
+}
+
+pub fn substitute(
+    a: &[f64],
+    n: usize,
+    kind: System,
+    order: &[usize],
+    transposed: bool,
+    x: &mut [f64],
+    spare: &mut [f64],
+) {
+    match kind {
+        System::Cholesky => {
+            lower(&a, n, n, false, &mut x);
+            lower_transposed(&a, n, n, false, &mut x);
+        }
+        System::Lu => {
+            if transposed {
+                upper_transposed(&a, n, n, false, &mut x);
+                lower_transposed(&a, n, n, true, &mut x);
+                scatter(&x, &order, &mut spare);
+                copy(&spare, &mut x);
+            } else {
+                gather(&x, &order, &mut spare);
+                copy(&spare, &mut x);
+                lower(&a, n, n, true, &mut x);
+                upper(&a, n, n, false, &mut x);
+            }
+        }
+    }
+}
+
+/// Replace every element by 1 or -1 after its sign. True when `signs` held the same already.
+fn take_signs(x: &mut [f64], signs: &mut [f64]) -> bool
+    requires signs.len() == x.len()
+{
+    let mut same = true;
+    for i in 0..x.len() {
+        let s = if x[i] >= 0.0 { 1.0 } else { -1.0 };
+        if s != signs[i] {
+            same = false;
+        }
+        signs[i] = s;
+        x[i] = s;
+    }
+    same
+}
+
+/// The position of the first element of the largest magnitude, 0 for no elements.
+fn largest_at(x: &[f64]) -> usize
+    ensures x.len() > 0 ==> result < x.len()
+{
+    let mut at: usize = 0;
+    let mut best = -1.0;
+    for i in 0..x.len()
+        invariant x.len() > 0 ==> at < x.len()
+    {
+        let v = f64_abs(x[i]);
+        if v > best {
+            best = v;
+            at = i;
+        }
+    }
+    at
+}
+
+/// The unit vector `j`.
+fn unit(x: &mut [f64], j: usize)
+    requires j < x.len()
+{
+    fill(&mut x, 0.0);
+    x[j] = 1.0;
+}
+
+/// `1, -(1 + 1/(n-1)), 1 + 2/(n-1), ..`, which finds inverses that the search misses.
+fn alternate(x: &mut [f64]) {
+    let n = x.len();
+    let mut sign = 1.0;
+    for i in 0..n {
+        let share = if n > 1 { i as% f64 / (n - 1) as% f64 } else { 0.0 };
+        x[i] = sign * (1.0 + share);
+        sign = -sign;
+    }
+}
+
+/// The estimate of the 1-norm of the inverse. `x`, `signs` and `spare` are working storage.
+fn inverse_norm(
+    a: &[f64],
+    n: usize,
+    kind: System,
+    order: &[usize],
+    x: &mut [f64],
+    signs: &mut [f64],
+    spare: &mut [f64],
+) -> f64
+    requires a.len() == n * n && order.len() == n && n > 0
+    requires x.len() == n && signs.len() == n && spare.len() == n
+{
+    fill(&mut x, 1.0 / n as% f64);
+    substitute(&a, n, kind, &order, false, &mut x, &mut spare);
+    let mut best = sum_abs(&x);
+    let mut more = n > 1;
+    fill(&mut signs, 0.0);
+    let _first = take_signs(&mut x, &mut signs);
+    let mut last: usize = n;
+    for _round in 0..5u32 {
+        if more {
+            // `x` holds signs. The gradient of the norm points at the column to try.
+            substitute(&a, n, kind, &order, true, &mut x, &mut spare);
+            let j = largest_at(&x);
+            if j == last {
+                more = false;
+            } else {
+                last = j;
+                unit(&mut x, j);
+                substitute(&a, n, kind, &order, false, &mut x, &mut spare);
+                let size = sum_abs(&x);
+                let same = take_signs(&mut x, &mut signs);
+                if same || !(size > best) {
+                    more = false;
+                }
+                if size > best {
+                    best = size;
+                }
+            }
+        }
+    }
+    if n > 1 {
+        alternate(&mut x);
+        substitute(&a, n, kind, &order, false, &mut x, &mut spare);
+        let other = 2.0 * sum_abs(&x) / (3.0 * n as% f64);
+        if other > best {
+            best = other;
+        }
+    }
+    best
+}
+
+/// Whether an element of the diagonal is zero.
+fn has_zero(a: &[f64], n: usize) -> bool
+    requires a.len() == n * n
+{
+    for i in 0..n {
+        if a[i * n + i] == 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn reciprocal(a: &[f64], n: usize, kind: System, order: &[usize], size: f64) -> Result<
+    f64,
+    Error,
+> {
+    if n == 0 {
+        return Ok(1.0);
+    }
+    if size == 0.0 || has_zero(&a, n) {
+        return Ok(0.0);
+    }
+    let mut x = filled(n, 0.0)?;
+    let mut signs = filled(n, 0.0)?;
+    let mut spare = filled(n, 0.0)?;
+    let inverse = inverse_norm(&a, n, kind, &order, &mut x, &mut signs, &mut spare);
+    let r = 1.0 / inverse / size;
+    // An overflow in the substitution leaves infinities or NaN.
+    if r - r != 0.0 {
+        return Ok(0.0);
+    }
+    Ok(r)
+}

@@ -1,0 +1,126 @@
+// Vectors, boxes and scratch buffers. The functions see elements as bytes of
+// a given size. Drop glue and copy glue come from the back end, and a null
+// glue pointer means that there is nothing to do.
+
+pub fn text(out: &mut Vec<u8>) {
+    growth(&mut out);
+    ends(&mut out);
+    middle(&mut out);
+    owners(&mut out);
+}
+
+// `need` is above the old capacity and so never zero. A failed `realloc`
+// leaves the old storage alone.
+fn growth(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_slice r_view(m_vec *v) { return (m_slice){v->data, v->len}; }
+M_FN m_bool r_vec_try_reserve(m_vec *v, m_usize n, m_usize size) {
+    m_usize most = SIZE_MAX / size, need, room;
+    void *p;
+    if (n > SIZE_MAX - v->len) return 0;
+    need = v->len + n;
+    if (need <= v->cap) return 1;
+    if (need > most) return 0;
+    room = v->cap <= most / 2 && need < 2 * v->cap ? 2 * v->cap : need;
+    p = realloc(v->data, room * size);
+    if (!p && room > need) {
+        room = need;
+        p = realloc(v->data, room * size);
+    }
+    if (!p) return 0;
+    v->data = p;
+    v->cap = room;
+    return 1;
+}
+");
+}
+
+fn ends(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN void *r_vec_push(m_vec *v, m_usize size) {
+    r_check(v->len < v->cap);
+    return (m_u8 *)v->data + v->len++ * size;
+}
+M_FN void *r_vec_pop(m_vec *v, m_usize size) {
+    if (!v->len) return NULL;
+    return (m_u8 *)v->data + --v->len * size;
+}
+M_FN void r_vec_truncate(m_vec *v, m_usize n, m_usize size, m_glue drop) {
+    if (!drop && v->len > n) v->len = n;
+    while (v->len > n) drop(r_vec_pop(v, size));
+}
+M_FN void r_vec_extend(m_vec *v, m_slice s, m_usize size, m_glue copy) {
+    m_u8 *p;
+    r_check(s.len <= v->cap - v->len);
+    if (!s.len) return;
+    p = (m_u8 *)v->data + v->len * size;
+    memcpy(p, s.data, s.len * size);
+    v->len += s.len;
+    if (copy) for (m_usize i = 0; i < s.len; ++i) copy(p + i * size);
+}
+");
+}
+
+fn middle(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN void *r_vec_insert(m_vec *v, m_usize i, m_usize size) {
+    m_u8 *p;
+    r_check(i <= v->len && v->len < v->cap);
+    p = (m_u8 *)v->data + i * size;
+    if (i < v->len) memmove(p + size, p, (v->len - i) * size);
+    ++v->len;
+    return p;
+}
+M_FN void r_vec_remove(m_vec *v, m_usize i, m_usize size, void *out) {
+    m_u8 *p = r_at(r_view(v), i, size);
+    memcpy(out, p, size);
+    --v->len;
+    if (i < v->len) memmove(p, p + size, (v->len - i) * size);
+}
+M_FN void r_vec_swap_remove(m_vec *v, m_usize i, m_usize size, void *out) {
+    m_u8 *p = r_at(r_view(v), i, size);
+    memcpy(out, p, size);
+    --v->len;
+    if (i < v->len) memcpy(p, (m_u8 *)v->data + v->len * size, size);
+}
+M_FN void r_slice_swap(m_slice s, m_usize i, m_usize j, m_usize size) {
+    m_u8 *p = r_at(s, i, size), *q = r_at(s, j, size);
+    for (m_usize k = 0; k < size; ++k) {
+        m_u8 t = p[k];
+        p[k] = q[k];
+        q[k] = t;
+    }
+}
+M_FN void r_slice_reverse(m_slice s, m_usize size) {
+    for (m_usize i = 0; i < s.len / 2; ++i) r_slice_swap(s, i, s.len - 1 - i, size);
+}
+");
+}
+
+// The variable behind `p` has a type `T *` of the back end. Its bytes are
+// copied, because C does not allow access to it as a `void *`.
+fn owners(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN void r_vec_free(m_vec *v, m_usize size, m_glue drop) {
+    r_vec_truncate(v, 0, size, drop);
+    free(v->data);
+    *v = (m_vec){0};
+}
+M_FN void *r_box_try_new(m_usize size) { return malloc(size); }
+M_FN void r_box_free(void **p, m_glue drop) {
+    void *q;
+    memcpy(&q, p, sizeof q);
+    if (!q) return;
+    if (drop) drop(q);
+    free(q);
+    q = NULL;
+    memcpy(p, &q, sizeof q);
+}
+M_FN m_slice r_scratch(m_usize n) {
+    void *p = calloc(n ? n : 1, 1);
+    r_check(p != NULL);
+    return (m_slice){p, n};
+}
+M_FN void r_scratch_free(m_slice s) { free(s.data); }
+");
+}

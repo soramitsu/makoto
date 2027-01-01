@@ -1,0 +1,90 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Products of matrices and vectors.
+///
+/// Every element of a matrix product is the sum of its terms in index order, starting from 0,
+/// each term added with one rounding. The blocks in which the work is done do not change the
+/// order, so the result has the same bits as three plain loops. The rounding error of an
+/// element with `k` terms is below `k 2^-53` times the sum of their magnitudes.
+
+/// The part of a row-major table that a kernel works on: the columns from `left` on, in a
+/// table of `cols` columns. The vectors beside it say how many columns and rows it has. To
+/// work on the rows from `top` on, lend `&a[top * cols..rows * cols]`
+/// (`ml_matrix_cells::rows_fit` proves the range).
+#[derive(Copy)]
+pub struct Strip {
+    pub cols: usize,
+    pub left: usize,
+}
+
+/// All columns of a table of `cols` columns.
+pub fn whole(cols: usize) -> Strip
+    ensures result.cols == cols && result.left == 0;
+
+example whole(3) == Strip { cols: 3, left: 0 };
+example whole(3) != Strip { cols: 3, left: 1 };
+
+/// `y = A x`, where `A` is the part `at` of `a`, with `y.len()` rows and `x.len()` columns.
+/// Each element is an `ml_vector::dot`.
+pub fn apply(a: &[f64], at: Strip, x: &[f64], y: &mut [f64])
+    requires a.len() == y.len() * at.cols && at.left + x.len() <= at.cols
+    ensures y.len() == old(y).len();
+
+/// `y = y + A^T (alpha x)`, where `A` is the part `at` of `a`, with `x.len()` rows and
+/// `y.len()` columns. The rows of `A` are added in order.
+pub fn add_transposed(alpha: f64, a: &[f64], at: Strip, x: &[f64], y: &mut [f64])
+    requires a.len() == x.len() * at.cols && at.left + y.len() <= at.cols
+    ensures y.len() == old(y).len();
+
+/// `A = A + (alpha x) y^T`, where `A` is the part `at` of `a`, with `x.len()` rows and
+/// `y.len()` columns.
+pub fn add_outer(alpha: f64, x: &[f64], y: &[f64], a: &mut [f64], at: Strip)
+    requires a.len() == x.len() * at.cols && at.left + y.len() <= at.cols
+    ensures a.len() == old(a).len();
+
+/// `C = C + alpha A B`, where `A`, `B` and `C` are parts of three tables: `A` has `n` rows and
+/// `k` columns, `B` has `k` rows and `p` columns, and `C` has `n` rows and `p` columns.
+///
+/// Each term is `(alpha * A[i][l]) * B[l][j]`. The terms are added to the old element of `C`
+/// for `l = 0, 1, ..` in turn.
+pub fn add_product(
+    alpha: f64,
+    a: &[f64],
+    at_a: Strip,
+    b: &[f64],
+    at_b: Strip,
+    c: &mut [f64],
+    at_c: Strip,
+    n: usize,
+    k: usize,
+    p: usize,
+)
+    requires a.len() == n * at_a.cols && at_a.left + k <= at_a.cols
+    requires b.len() == k * at_b.cols && at_b.left + p <= at_b.cols
+    requires c.len() == n * at_c.cols && at_c.left + p <= at_c.cols
+    ensures c.len() == old(c).len();
+
+/// The product `A B`. `Error::Shape` when `a` has not as many columns as `b` has rows.
+pub fn multiply(a: &Matrix, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c, a.rows as int, b.cols as int),
+        Err(_) => true,
+    };
+
+/// The vector `A x`, each element by `ml_vector::dot`.
+pub fn multiply_vector(a: &Matrix, x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(y) => y.len() == a.rows,
+        Err(_) => true,
+    };
+
+/// The vector `A^T x`, each element summed in index order.
+pub fn multiply_transposed(a: &Matrix, x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(y) => y.len() == a.cols,
+        Err(_) => true,
+    };

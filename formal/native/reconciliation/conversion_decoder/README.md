@@ -8,7 +8,7 @@ the A64 root and group in order. A partly matching earlier clause that
 tests a register bit prevents the inference for all register pairs.
 
 [The observer](src/bindings.mkt) substitutes a recorder for the execution
-body. The [process host](../integrated_float_trials.py) supplies the
+body. The [process host](../integrated_float_trials.sh) supplies the
 independently extracted source and C tables, checks the pinned translation
 and link, and invokes Clang and Lean. The first-match check covers the
 final source root guard even though the generated last arm is unconditional.
@@ -43,9 +43,9 @@ With the paths from the [joint build](../integrated.md), run either the
 archive check or a fresh qualification.
 
 ```sh
-python3.12 -OBS "$d/integrated_float_trials.py" --run-decoder \
+sh "$d/integrated_float_trials.sh" --run-decoder \
   --packet "$packet" --arm "$arm" --effects "$effects" --archive "$archive/float"
-python3.12 -OBS "$d/integrated_float_trials.py" --run-decoder \
+sh "$d/integrated_float_trials.sh" --run-decoder \
   --packet "$packet" --arm "$arm" --effects "$effects" --gmp "$gmp" \
   --lean-bin "$leanbin" --out "$work/float"
 ```

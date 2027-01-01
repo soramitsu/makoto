@@ -1,0 +1,66 @@
+use ml_cluster::Clusters;
+use ml_cluster_normal::Covariance;
+use ml_cluster_tree::Merging;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// One method with each of several numbers of clusters, and the scores for all of them.
+
+/// The method, always with Euclidean distances.
+#[derive(Copy)]
+pub enum Clusterer {
+    /// `ml_cluster_means::fit_usual`. The cost is the inertia.
+    Means,
+    /// `ml_cluster_medoids::medoids` with at most 1000 exchanges. The cost is the total distance.
+    Medoids,
+    /// The clusterings of one `ml_cluster_tree::cluster`. The cost is the height of the last merge
+    /// that was made, 0 for as many clusters as rows.
+    Linkage(Merging),
+    /// `ml_cluster_mixture::fit` with `usual`. The cost is the Bayesian information criterion.
+    Mixture(Covariance),
+}
+
+#[derive(Copy)]
+pub struct Plan {
+    pub clusterer: Clusterer,
+    /// The numbers of clusters, both included.
+    pub from: usize,
+    pub to: usize,
+    /// Whether to compute silhouettes. Their time grows with the square of the number of rows,
+    /// so leave them out for hundreds of thousands of rows. They are NaN then.
+    pub silhouettes: bool,
+}
+
+/// A clustering and its scores. A score is NaN where its function refuses the clustering, as all do
+/// for one cluster.
+pub struct Entry {
+    pub clusters: Clusters,
+    /// The mean silhouette of all rows, high for good clusters.
+    pub silhouette: f64,
+    /// Low for good clusters.
+    pub davies_bouldin: f64,
+    /// High for good clusters.
+    pub calinski_harabasz: f64,
+    /// What the method makes small. It falls with the number of clusters, except for the criterion
+    /// of a mixture, whose least value speaks for its number of components.
+    pub cost: f64,
+    /// Whether the method ended by itself.
+    pub converged: bool,
+}
+
+/// An entry for each number of clusters from `plan.from` to `plan.to`. The methods draw from the
+/// generator in this order.
+///
+/// `Error::Domain` when `from` is 0 or above `to`, when `to` is above the number of rows, and for data
+/// that the method refuses.
+pub fn scan(points: &Matrix, plan: Plan, r: &mut Rng) -> Result<Vec<Entry>, Error>
+    uses alloc;
+
+/// The place of the best number, the first one among equal ones, where NaN is no number. `None` when
+/// there is no number. The best is the largest one if `high` holds and the least one otherwise.
+pub fn best(scores: &[f64], high: bool) -> Option<usize>
+    ensures match result {
+        Some(i) => i < scores.len(),
+        None => true,
+    };

@@ -1,0 +1,202 @@
+use ml_exp::exp;
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_random::{below, next, seeded};
+use ml_vec::filled;
+
+/// A number from 0 to 1 with 53 random bits.
+fn uniform(g: &mut Rng) -> f64 {
+    let v = next(&mut g);
+    (v >> 11) as% f64 * 1.1102230246251565e-16
+}
+
+/// Whole numbers from -9 to 9 beside a column of ones.
+fn fill_design(a: &mut [f64], n: usize, p: usize, g: &mut Rng)
+    requires a.len() == n * p
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * p
+    {
+        for j in 0..p
+            invariant a.len() == n * p
+        {
+            let d = below(&mut g, 19);
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            a[i * p + j] = if j == 0 { 1.0 } else { d as% f64 - 9.0 };
+        }
+    }
+}
+
+pub fn design(n: usize, p: usize, g: &mut Rng) -> Result<Matrix, Error> {
+    let mut x = zeros(n, p)?;
+    if is_valid(&x) {
+        fill_design(&mut x.data, n, p, &mut g);
+    }
+    Ok(x)
+}
+
+/// The linear predictor `0.4 + 0.12 x1 - 0.08 x2 + ..` of a row.
+fn slope_of(row: &[f64]) -> f64 {
+    let mut u = 0.4;
+    let mut c = 0.12;
+    for j in 0..row.len() {
+        if j > 0 {
+            u = u + c * row[j];
+            c = -0.7 * c;
+        }
+    }
+    u
+}
+
+/// A response of the family for each row, with the mean `exp(u)` or the share `1 / (1 + e^-u)`.
+/// `trials` is the number of trials for a share.
+fn respond(family: Family, a: &[f64], n: usize, p: usize, trials: usize, g: &mut Rng, y: &mut [f64])
+    requires a.len() == n * p && y.len() == n
+    ensures y.len() == old(y).len()
+{
+    for i in 0..n
+        invariant y.len() == n
+    {
+        proof {
+            ml_vec::row_fits(i as int, n as int, p as int);
+        }
+        let u = slope_of(&a[i * p..i * p + p]);
+        let mut v = 0.0;
+        match family {
+            Family::Binomial => {
+                for t in 0..trials {
+                    let c = uniform(&mut g);
+                    if c * (1.0 + exp(-u)) < 1.0 {
+                        v = v + 1.0;
+                    }
+                }
+                v = v / trials as% f64;
+            }
+            Family::Poisson => {
+                let c = uniform(&mut g);
+                v = f64_floor(exp(u) * 2.0 * c + 0.5);
+            }
+            Family::Gamma => {
+                let c = uniform(&mut g);
+                v = exp(u) * (0.3 + 1.4 * c);
+            }
+            Family::Gaussian => {
+                let c = uniform(&mut g);
+                v = exp(u) + c - 0.5;
+            }
+        }
+        y[i] = v;
+    }
+}
+
+pub fn response(family: Family, x: &Matrix, trials: usize, g: &mut Rng) -> Result<Vec<f64>, Error> {
+    let mut y = filled(x.rows, 0.0)?;
+    if is_valid(&x) {
+        respond(family, &x.data, x.rows, x.cols, trials, &mut g, &mut y);
+    }
+    Ok(y)
+}
+
+pub fn quarters(out: &mut [f64], least: f64, g: &mut Rng) {
+    for i in 0..out.len() {
+        let v = below(&mut g, 5);
+        out[i] = least + 0.25 * v as% f64;
+    }
+}
+
+pub fn mix(a: &mut Matrix, j: usize, c: f64, k: usize) {
+    let (n, p) = (a.rows, a.cols);
+    if !is_valid(&a) || j >= p || k >= p {
+        return;
+    }
+    mix_of(&mut a.data, n, p, j, c, k);
+}
+
+fn mix_of(a: &mut [f64], n: usize, p: usize, j: usize, c: f64, k: usize)
+    requires a.len() == n * p && j < p && k < p
+{
+    for i in 0..n
+        invariant a.len() == n * p
+    {
+        proof {
+            cell_fits(i as int, j as int, n as int, p as int);
+            cell_fits(i as int, k as int, n as int, p as int);
+        }
+        a[i * p + j] = c * a[i * p + k];
+    }
+}
+
+/// Sides by the sign of `x1 + x2 - cut`, with every observation on the plane a 1 when `up`.
+/// The others are flipped once in `every`.
+fn sides(a: &[f64], n: usize, p: usize, y: &mut [f64], up: bool, every: usize)
+    requires a.len() == n * p && y.len() == n && p >= 2
+    ensures y.len() == old(y).len()
+{
+    let mut seen: usize = 0;
+    for i in 0..n
+        invariant y.len() == n && seen <= i
+    {
+        proof {
+            cell_fits(i as int, 1, n as int, p as int);
+        }
+        let v = a[i * p + 1];
+        if v == 0.0 {
+            seen = seen + 1;
+            y[i] = if up || seen % 2 == 0 { 1.0 } else { 0.0 };
+        } else {
+            let one = if v > 0.0 { 1.0 } else { 0.0 };
+            y[i] = if every > 0 && i % every == 0 { 1.0 - one } else { one };
+        }
+    }
+}
+
+pub fn put(a: &mut Matrix, i: usize, j: usize, v: f64) {
+    if is_valid(&a) && i < a.rows && j < a.cols {
+        ml_matrix::put(&mut a, i, j, v);
+    }
+}
+
+pub fn flatten(a: &mut Matrix, rows: usize) {
+    let (n, p) = (a.rows, a.cols);
+    if !is_valid(&a) || p < 2 || rows > n {
+        return;
+    }
+    for i in 0..rows {
+        put(&mut a, i, 1, 0.0);
+    }
+}
+
+pub fn split(x: &Matrix, up: bool, every: usize) -> Result<Vec<f64>, Error> {
+    let mut y = filled(x.rows, 0.0)?;
+    if is_valid(&x) && x.cols >= 2 {
+        sides(&x.data, x.rows, x.cols, &mut y, up, every);
+    }
+    Ok(y)
+}
+
+pub fn dummy(a: &mut Matrix, rows: usize) {
+    let n = a.rows;
+    if !is_valid(&a) || a.cols < 3 {
+        return;
+    }
+    for i in 0..n {
+        put(&mut a, i, 2, if i < rows { 1.0 } else { 0.0 });
+    }
+}
+
+pub fn set(y: &mut [f64], i: usize, v: f64) {
+    if i < y.len() {
+        y[i] = v;
+    }
+}
+
+pub fn second_plane(x: &mut Matrix, y: &mut [f64]) {
+    for i in 0..10usize {
+        let v = if i < 2 { 0.0 } else if i % 2 == 0 { 1.0 + i as% f64 } else { -(i as% f64) };
+        put(&mut x, i, 2, v);
+        set(&mut y, i, if v > 0.0 || i == 0 { 1.0 } else { 0.0 });
+    }
+}

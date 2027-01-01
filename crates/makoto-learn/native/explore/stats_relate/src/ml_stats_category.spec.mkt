@@ -1,0 +1,174 @@
+use ml_error::Error;
+
+/// Association of two categories.
+///
+/// A category arrives as one code for each observation, below its number of levels.
+/// `Error::Domain` for another code. In the `_present` versions the code that equals the number
+/// of levels stands for a missing category, as a NaN does for a missing number, and only a
+/// larger one is an error. `Error::Shape` when the lengths differ, and `Error::Limit` from 2^32
+/// observations on. Levels without an observation do not count: `r` and `c` below are the numbers
+/// of rows and columns of the table that are not empty.
+
+/// How often each pair of levels occurs. The count for level `i` of the first category and
+/// level `j` of the second is `counts[i * cols + j]`.
+pub struct Contingency {
+    pub counts: Vec<usize>,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_totals: Vec<usize>,
+    pub col_totals: Vec<usize>,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// The vectors have the lengths for a table of `rows` by `cols`.
+pub spec fn sized(t: Contingency, rows: int, cols: int) -> bool {
+    t.rows == rows
+        && t.cols == cols
+        && t.counts.len() == rows * cols
+        && t.row_totals.len() == rows
+        && t.col_totals.len() == cols
+}
+
+/// The table of two categories without a missing value.
+pub fn contingency(a: &[usize], rows: usize, b: &[usize], cols: usize) -> Result<Contingency, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sized(t, rows as int, cols as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(t) => t.missing == 0,
+        Err(_) => true,
+    };
+
+example contingency([0, 1], 2, [1, 1], 2) == Ok(
+    Contingency {
+        counts: [0, 1, 0, 1],
+        rows: 2,
+        cols: 2,
+        row_totals: [1, 1],
+        col_totals: [0, 2],
+        used: 2,
+        missing: 0,
+    },
+);
+example contingency([0, 2], 2, [1, 1], 2) != Ok(
+    Contingency {
+        counts: [0, 1, 0, 0],
+        rows: 2,
+        cols: 2,
+        row_totals: [1, 0],
+        col_totals: [0, 1],
+        used: 1,
+        missing: 1,
+    },
+);
+
+/// The table of the observations of which neither category is missing.
+pub fn contingency_present(a: &[usize], rows: usize, b: &[usize], cols: usize) -> Result<
+    Contingency,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(t) => sized(t, rows as int, cols as int),
+        Err(_) => true,
+    };
+
+example contingency_present([0, 2], 2, [1, 1], 2) == Ok(
+    Contingency {
+        counts: [0, 1, 0, 0],
+        rows: 2,
+        cols: 2,
+        row_totals: [1, 0],
+        col_totals: [0, 1],
+        used: 1,
+        missing: 1,
+    },
+);
+example contingency_present([0, 2], 2, [1, 1], 2) != Ok(
+    Contingency {
+        counts: [0, 1, 0],
+        rows: 2,
+        cols: 2,
+        row_totals: [1, 1],
+        col_totals: [0, 2],
+        used: 2,
+        missing: 0,
+    },
+);
+
+/// Whether the vectors have the lengths that `rows` and `cols` say and the totals are those of
+/// the counts. The functions on a table answer `Error::Shape` when this is false.
+pub fn is_table(t: &Contingency) -> bool
+    ensures result ==> sized(t, t.rows as int, t.cols as int);
+
+example is_table(
+    Contingency {
+        counts: [0, 1, 0, 1],
+        rows: 2,
+        cols: 2,
+        row_totals: [1, 1],
+        col_totals: [0, 2],
+        used: 2,
+        missing: 0,
+    },
+) == true;
+example is_table(
+    Contingency {
+        counts: [0, 1, 0],
+        rows: 2,
+        cols: 2,
+        row_totals: [1, 1],
+        col_totals: [0, 2],
+        used: 2,
+        missing: 0,
+    },
+) != true;
+
+/// Pearson's statistic: the sum of `(count - e)^2 / e` with `e = row total * column total / n`
+/// over the rows and columns that are not empty. 0 for a table with one row or column.
+/// `Error::Domain` for an empty table.
+pub fn chi_squared(t: &Contingency) -> Result<f64, Error>;
+
+/// Cramér's V, `sqrt(chi_squared / (n min(r - 1, c - 1)))`, from 0 to 1. `Error::Domain` when
+/// `r` or `c` is below 2. It is biased upward: independent categories give about
+/// `sqrt((r - 1) (c - 1) / (n min(r - 1, c - 1)))` and not 0.
+pub fn cramers_v(t: &Contingency) -> Result<f64, Error>;
+
+/// Cramér's V with the bias correction of Bergsma (2013). With `q = chi_squared / n`,
+/// `q' = max(0, q - (r - 1) (c - 1) / (n - 1))`, `r' = r - (r - 1)^2 / (n - 1)` and `c'` likewise,
+/// it is `sqrt(q' / min(r' - 1, c' - 1))`. A `q'` below 2^-95 of the correction counts as 0.
+/// `Error::Domain` when `r` or `c` is below 2 or equal to `n`.
+pub fn cramers_v_corrected(t: &Contingency) -> Result<f64, Error>;
+
+/// Entropies and mutual information in nats, from the observed frequencies.
+#[derive(Copy)]
+pub struct Information {
+    /// The plug-in estimate, the sum of `p(i, j) ln(p(i, j) / (p(i) p(j)))`. Never negative.
+    pub mutual: f64,
+    /// The sum of the two entropies less that of the pairs, each corrected as Miller and Madow
+    /// do by adding `(k - 1) / (2 n)` for `k` levels that occur. This is
+    /// `mutual + (r + c - cells - 1) / (2 n)`, where `cells` is the number of cells that are not
+    /// empty. It can be negative.
+    pub corrected: f64,
+    /// The plug-in entropies of the two categories, `-sum p ln p`.
+    pub first_entropy: f64,
+    pub second_entropy: f64,
+    pub used: usize,
+    pub missing: usize,
+}
+
+pub fn information(t: &Contingency) -> Result<Information, Error>;
+
+/// Codes for finite numbers in `bins` groups of nearly equal size: the code of a value with `m`
+/// smaller values among `n` is `floor(m bins / n)`, so equal values share a group and a group
+/// can be empty. With these codes `information` estimates the mutual information of numbers.
+/// The estimate depends on `bins`. `Error::Domain` for no bins.
+pub fn quantile_codes(xs: &[f64], bins: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    };

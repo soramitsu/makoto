@@ -1,0 +1,98 @@
+use ml_error::Error;
+use ml_model_linear::{Linear, Prediction};
+use ml_model_sandwich::Robust;
+
+/// p-values, confidence intervals and tests for the fits of `ml_model_linear`.
+///
+/// They hold exactly when the errors are independent and normal with one variance, and nearly
+/// so for many observations. A p-value is two-sided: the probability of an estimate at least as
+/// many standard errors from 0, on either side, when the coefficient is 0. Each comes from the
+/// upper tail directly, so a small one has all its digits.
+///
+/// There is nothing here for `ml_model_ridge`, the lasso or models that were chosen by looking
+/// at the same data. Their estimates are not centred on the coefficients, and these formulas
+/// would promise too much.
+///
+/// `level` is the confidence level, such as 0.95. `df` is a number of degrees of freedom of
+/// Student's t distribution, `ml_real::INFINITY` for the normal distribution.
+
+/// Intervals for a list of estimates.
+pub struct Intervals {
+    /// NaN where the estimate is not known or its error is 0, as in a perfect fit.
+    pub p_values: Vec<f64>,
+    /// `estimate - critical error`. NaN where the estimate or the error is.
+    pub lower: Vec<f64>,
+    /// `estimate + critical error`.
+    pub upper: Vec<f64>,
+    /// The quantile `1 - (1 - level) / 2` of the distribution.
+    pub critical: f64,
+    pub df: f64,
+    pub level: f64,
+}
+
+/// A test with an F or a chi-squared statistic.
+#[derive(Copy)]
+pub struct Test {
+    pub statistic: f64,
+    /// The degrees of freedom of the numerator, or of the chi-squared distribution.
+    pub df: f64,
+    /// Those of the denominator, infinite for a chi-squared statistic.
+    pub residual_df: f64,
+    /// The probability of a statistic that is at least as large.
+    pub p_value: f64,
+}
+
+/// The two-sided p-value of a ratio `t`, `2 sf(|t|)`.
+pub fn p_value(t: f64, df: f64) -> f64;
+
+/// The number that a ratio exceeds on either side with the probability `1 - level` in all. NaN
+/// for a level that is not between 0 and 1.
+pub fn critical(level: f64, df: f64) -> f64;
+
+/// p-values and intervals for any estimates with standard errors, such as the coefficients of
+/// `ml_model_robust` (`df` is its `residual_df`, and the result holds for many observations).
+///
+/// `Error::Shape` when the lengths differ and `Error::Domain` for a level that is not between
+/// 0 and 1.
+pub fn intervals(estimates: &[f64], errors: &[f64], df: f64, level: f64) -> Result<Intervals, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.p_values.len() == estimates.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => v.lower.len() == estimates.len() && v.upper.len() == estimates.len(),
+        Err(_) => true,
+    };
+
+/// The coefficients of a least squares fit, with its residual degrees of freedom.
+pub fn for_coefficients(f: &Linear, level: f64) -> Result<Intervals, Error>
+    uses alloc;
+
+/// The same with the standard errors of `ml_model_sandwich`. The t distribution with the
+/// residual degrees of freedom is usual here and not exact.
+pub fn for_robust(f: &Linear, r: &Robust, level: f64) -> Result<Intervals, Error>
+    uses alloc;
+
+/// Intervals for the means at the predictions `p` of `f`. The p-values test that a mean is 0.
+pub fn for_means(f: &Linear, p: &Prediction, level: f64) -> Result<Intervals, Error>
+    uses alloc;
+
+/// Intervals that a new observation of weight 1 falls into with the probability `level`. They
+/// need normal errors however many observations there are.
+pub fn for_observations(f: &Linear, p: &Prediction, level: f64) -> Result<Intervals, Error>
+    uses alloc;
+
+/// The test that all coefficients but the constant are 0, `statistics.f`. The p-value is NaN
+/// for a perfect fit and when there is no other coefficient.
+pub fn overall(f: &Linear) -> Test;
+
+/// The F test that the columns that `large` has and `small` has not all have the coefficient 0.
+///
+/// The columns of `small` must be combinations of those of `large`, and both must have the same
+/// response and weights. The numerator is the weighted sum of the squares of the differences of
+/// the fitted values, which is `RSS_small - RSS_large` for such fits and has no cancellation.
+/// `Error::Domain` when the two differ by more than 2^-20 of `RSS_small`, because the models are
+/// not nested then, and when `large` has no more independent columns than `small`.
+/// `Error::Shape` when the numbers of observations or the kinds of the weights differ.
+pub fn nested(small: &Linear, large: &Linear) -> Result<Test, Error>;

@@ -1,0 +1,281 @@
+use learn_failure::{cloned, made, put};
+use learn_feature_graph_walk::root_input;
+use learn_graph_layer::{MAX_HOPS, MAX_LEN};
+use learn_matrix::{copied_bytes, within};
+
+/// Whether every row has `width` cells.
+fn wide(rows: &[Vec<u8>], width: usize) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].len() != width {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every edge joins two of `n` vertices.
+fn inside(edges: &[[usize; 2]], n: usize) -> bool {
+    for i in 0..edges.len() {
+        if edges[i][0] >= n || edges[i][1] >= n {
+            return false;
+        }
+    }
+    true
+}
+
+fn start(distance: &mut [usize], root: usize) {
+    if root < distance.len() {
+        distance[root] = 0;
+    }
+}
+
+/// The number of steps from each vertex to the root, up to `hops`. The others keep the value
+/// `usize::MAX` that they have before.
+fn reach(distance: &mut [usize], edges: &[[usize; 2]], hops: usize) {
+    for d in 0..hops {
+        let mut changed = false;
+        for i in 0..edges.len() {
+            let u: usize = edges[i][0];
+            let v: usize = edges[i][1];
+            if u < distance.len() && v < distance.len() {
+                if distance[v] == d && distance[u] == usize::MAX {
+                    distance[u] = d + 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+fn complete(distance: &[usize]) -> bool {
+    for i in 0..distance.len() {
+        if distance[i] == usize::MAX {
+            return false;
+        }
+    }
+    true
+}
+
+/// The rows of the vertices within reach. Their new indices go to `ids`.
+fn near_nodes(nodes: &[Vec<u8>], distance: &[usize], hops: usize, ids: &mut [usize]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..nodes.len() {
+        if i < distance.len() && i < ids.len() {
+            if distance[i] <= hops {
+                ids[i] = out.len();
+                let row = cloned(&nodes[i])?;
+                put(&mut out, row)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn near_edges(edges: &[[usize; 2]], distance: &[usize], hops: usize, ids: &[usize]) -> Result<
+    Vec<[usize; 2]>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<[usize; 2]> = vec_new();
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        let v: usize = edges[i][1];
+        if u < ids.len() && v < ids.len() && v < distance.len() {
+            if distance[v] < hops {
+                put(&mut out, [ids[u], ids[v]])?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The rows of the edges that `near_edges` keeps, or none when there are none.
+fn near_features(
+    features: &[Vec<u8>],
+    edges: &[[usize; 2]],
+    distance: &[usize],
+    hops: usize,
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..features.len() {
+        if i < edges.len() {
+            let v: usize = edges[i][1];
+            if v < distance.len() {
+                if distance[v] < hops {
+                    let row = cloned(&features[i])?;
+                    put(&mut out, row)?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The graph without the vertices whose distance is above `hops`.
+fn cut(graph: &Graph, distance: &[usize], hops: usize) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut ids = made(graph.nodes.len(), 0usize)?;
+    let nodes = near_nodes(&graph.nodes, &distance, hops, &mut ids)?;
+    let edges = near_edges(&graph.edges, &distance, hops, &ids)?;
+    let features = near_features(&graph.edge_features, &graph.edges, &distance, hops)?;
+    let root: usize = if graph.root < ids.len() { ids[graph.root] } else { 0 };
+    Ok(Graph { nodes: nodes, edges: edges, edge_features: features, root: root })
+}
+
+impl Graph {
+    pub fn valid(&self, node_width: usize, edge_width: usize) -> bool {
+        let n: usize = self.nodes.len();
+        if self.root >= n || n > MAX_LEN || self.edges.len() > MAX_LEN {
+            return false;
+        }
+        if !wide(&self.nodes, node_width) || !inside(&self.edges, n) {
+            return false;
+        }
+        if edge_width == 0 && self.edge_features.len() == 0 {
+            return true;
+        }
+        self.edge_features.len() == self.edges.len() && wide(&self.edge_features, edge_width)
+    }
+
+    pub fn compact(&self, hops: usize) -> Result<Option<Graph>, Failure> {
+        if self.root >= self.nodes.len() {
+            return Ok(None);
+        }
+        let mut distance = made(self.nodes.len(), usize::MAX)?;
+        start(&mut distance, self.root);
+        reach(&mut distance, &self.edges, hops);
+        if complete(&distance) {
+            return Ok(None);
+        }
+        let near = cut(&self, &distance, hops)?;
+        Ok(Some(near))
+    }
+
+    pub fn neighborhood(&self, hops: usize) -> Result<Option<Graph>, Failure> {
+        if self.nodes.len() <= 16 {
+            return Ok(None);
+        }
+        self.compact(hops)
+    }
+
+    pub fn copied(&self) -> Result<Graph, Failure> {
+        let nodes = copied_bytes(&self.nodes)?;
+        let mut edges: Vec<[usize; 2]> = vec_new();
+        for i in 0..self.edges.len() {
+            put(&mut edges, self.edges[i])?;
+        }
+        let features = copied_bytes(&self.edge_features)?;
+        Ok(Graph { nodes: nodes, edges: edges, edge_features: features, root: self.root })
+    }
+}
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_rows(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !same_bytes(&a[i], &b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_edges(a: &[[usize; 2]], b: &[[usize; 2]]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i][0] != b[i][0] || a[i][1] != b[i][1] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same(a: &Graph, b: &Graph) -> bool {
+    if a.root != b.root || !same_edges(&a.edges, &b.edges) {
+        return false;
+    }
+    same_rows(&a.nodes, &b.nodes) && same_rows(&a.edge_features, &b.edge_features)
+}
+
+/// Whether there are 1 to 8 layers and all of them are valid.
+fn sound(layers: &[Layer]) -> bool
+    ensures result ==> layers.len() > 0
+{
+    if layers.len() == 0 || layers.len() > MAX_HOPS {
+        return false;
+    }
+    for i in 0..layers.len() {
+        if !layers[i].valid() {
+            return false;
+        }
+    }
+    true
+}
+
+fn channels(nodes: usize, edges: usize) -> bool {
+    1 <= nodes && nodes <= MAX_CHANNELS && edges <= MAX_CHANNELS
+}
+
+impl Network {
+    pub fn predict(&self, graph: &Graph) -> Result<Option<u8>, Failure> {
+        let n: usize = self.node_weights.len();
+        let e: usize = self.edge_weights.len();
+        if !channels(n, e) || !graph.valid(n, e) || !sound(&self.layers) {
+            return Ok(None);
+        }
+        if !within(&self.node_weights, 2) || !within(&self.edge_weights, 2) {
+            return Ok(None);
+        }
+        let mut states = made(graph.nodes.len(), 0u8)?;
+        let mut offsets = made(graph.edges.len(), 0i32)?;
+        let mut sums = made(graph.nodes.len(), 0i32)?;
+        let input = root_input(
+            &mut states,
+            &mut offsets,
+            &mut sums,
+            &graph.nodes,
+            &graph.edges,
+            &graph.edge_features,
+            graph.root,
+            &self.node_weights,
+            &self.edge_weights,
+            &self.layers,
+        );
+        let last = self.layers[self.layers.len() - 1];
+        Ok(Some(last.activate(input.own, input.incoming)))
+    }
+
+    pub fn copied(&self) -> Result<Network, Failure> {
+        let nodes = cloned(&self.node_weights)?;
+        let edges = cloned(&self.edge_weights)?;
+        let layers = learn_graph_layer::copied(&self.layers)?;
+        Ok(Network { node_weights: nodes, edge_weights: edges, layers: layers })
+    }
+}

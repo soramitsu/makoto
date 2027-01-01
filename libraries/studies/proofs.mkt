@@ -1,0 +1,599 @@
+// Change one expression of a library and compare the prover's answer with the
+// goals that the change must reopen. Nothing here is evidence for a release.
+//
+//   proofs edit FILE ITEM BEFORE AFTER
+//   proofs outcome (--report REPORT | --rows ROWS) ITEM STATUS ANSWER \
+//       KNOWN OPEN [BEFORE]
+//   proofs refused STATUS ANSWER CODE LOCATION TEXT...
+//   proofs coverage REPORT NAME GOALS PROFILE [ORIGINAL]
+//   proofs goals REPORT NAME PROFILE
+//   proofs receipt REPORT NAME GOALS PROFILE GRANTS OFUDA EVIDENCE ANSWER
+//   proofs member FILE NAME...
+//   proofs lock OFUDA LOCK RULES KERNEL
+//   proofs subject FILE OFUDA LOCK EXPORT
+//   proofs review ANSWER CHECKED FILE
+//   proofs cases ANSWER COUNT TESTS MODE...
+//   proofs zero OFUDA EVIDENCE GOAL NEW_OFUDA
+//   proofs rejected STATUS ANSWER GOAL
+//
+// `edit` prints FILE with AFTER in place of the only BEFORE in the body of
+// ITEM. A declaration in a .spec.mkt file ends at its semicolon. A line end in
+// BEFORE or AFTER is written \n and a backslash \\.
+//
+// `outcome` reads ANSWER, the JSON lines of `kamotsu prove`, and its exit
+// STATUS. The goals of ITEM (module::name) must have the identities and
+// classes of the coverage REPORT, in its order. With --rows the original
+// is an earlier answer. KNOWN lists the goals of ITEM that are open before the
+// change and OPEN those after it, in order, as statement suffixes between
+// spaces, or - for none. With BEFORE the change must open a goal that was
+// proved, and a line names both.
+//
+// `refused` requires an answer without goals. Each error in it has the CODE
+// and one of the TEXTs, and each TEXT is in one error. LOCATION is FILE:LINE
+// of every error, or - for any.
+//
+// `coverage` requires a report on package NAME with GOALS distinct goals, all
+// of them replayed under PROFILE, and no refused definition. With ORIGINAL
+// the goals have the identities and classes of that report, in its order.
+//
+// `goals` prints the source tree of a consistent report, which may have open
+// goals. The counts of the report must be those of its goals. A line for each
+// goal follows with its identity, class, digest, `replayed` or `open`, evidence
+// profile, translation and `reduced` for a closed test reduction between tabs.
+// - stands for none.
+//
+// `receipt` compares such a report with a release: its OFUDA, the directory of
+// its EVIDENCE and the ANSWER of `kamotsu check` for the same sources. GRANTS
+// are the capabilities between spaces, or - for none. Every file of the
+// directory must be the certificate of a goal and have the digest in its name.
+//
+// `member` prints the text or the integer below the NAMEs in a JSON file.
+//
+// `lock` requires in LOCK the toolchain and the goals of the receipt OFUDA, and
+// in both the version RULES of the proof rules and KERNEL of the checker.
+// `subject` compares a review FILE with OFUDA, LOCK and the manifests of the
+// packages in the directory EXPORT.
+//
+// `review` compares the FILE of `kamotsu review --write` with the ANSWER of that
+// command and with the digest in the CHECKED answer of `kamotsu check`.
+//
+// `cases` requires the same COUNT of passed tests and examples in the ANSWER of
+// `kamotsu test` for each MODE. TESTS of them are tests, or - for any number.
+//
+// `zero` replaces the first row of weights in the certificate of GOAL with
+// zeros and gives it its new address. It prints the new certificate, writes
+// NEW_OFUDA and names the old and the new digest on standard error.
+// `rejected` requires that the verifier refuses it for its arithmetic.
+//
+// Exit status 1 reports a difference and 2 a wrong command.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+use proof_rows::Goals;
+use proof_rows::all_goals;
+use proof_rows::begins;
+use proof_rows::complain;
+use proof_rows::complete;
+use proof_rows::consistent;
+use proof_rows::details;
+use proof_rows::distinct;
+use proof_rows::ends_at;
+use proof_rows::is;
+use proof_rows::line_end;
+use proof_rows::no_goals;
+use proof_rows::opened;
+use proof_rows::position;
+use proof_rows::read_file;
+use proof_rows::read_json;
+use proof_rows::read_row;
+use proof_rows::same_list;
+use proof_rows::take_goal;
+use std::file_args::path_argument;
+
+// ---- Edits ------------------------------------------------------------------
+
+// The text of an argument in which \n is a line end and \\ a backslash.
+fn plain(words: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < words.len() {
+        if words[i] != 92 { cert_text::byte(&mut out, words[i]); i += 1; continue; }
+        if i + 1 >= words.len() { return None; }
+        if words[i + 1] == 110 { cert_text::byte(&mut out, 10); }
+        else if words[i + 1] == 92 { cert_text::byte(&mut out, 92); }
+        else { return None; }
+        i += 2;
+    }
+    Some(out)
+}
+
+fn edit() -> u8 uses alloc, env, fs, io {
+    let path = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let item = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let raw_before = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let raw_after = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(6) || raw_before.len() == 0 || is(&raw_before, &raw_after) { return usage(); }
+    let before = match plain(&raw_before) { Some(words) => words, None => { return usage(); } };
+    let after = match plain(&raw_after) { Some(words) => words, None => { return usage(); } };
+    let source = match read_file(&path) { Some(data) => data, None => { return 1; } };
+    let mut head: Vec<u8> = vec_new();
+    cert_text::put(&mut head, b"fn ");
+    cert_text::put(&mut head, &item);
+    cert_text::put(&mut head, b"(");
+    let start = position(&source, &head, 0, source.len());
+    if start == NONE { complain(b"no function ", &item); return 1; }
+    let mut end = position(&source, b"\n}", start, source.len());
+    if path.len() > 9 && begins(&path, path.len() - 9, b".spec.mkt") {
+        let semicolon = position(&source, b";\n", start, source.len());
+        if semicolon < end { end = semicolon; }
+    }
+    if end == NONE { complain(b"no end of function ", &item); return 1; }
+    let at = position(&source, &before, start, end);
+    if at == NONE || position(&source, &before, at + before.len(), end) != NONE {
+        complain(b"expected the text once in ", &item);
+        return 1;
+    }
+    let mut out: Vec<u8> = vec_new();
+    cert_text::put(&mut out, &source[0..at]);
+    cert_text::put(&mut out, &after);
+    cert_text::put(&mut out, &source[at + before.len()..source.len()]);
+    print_bytes(&out);
+    0
+}
+
+// ---- Answers ----------------------------------------------------------------
+
+// The goals of one item in a coverage report.
+fn report_goals(path: &[u8], item: &[u8], g: &mut Goals) -> bool uses alloc, fs, io {
+    let mut d = cert_value::new();
+    let root = read_json(&path, &mut d);
+    if root == NONE { return false; }
+    let list = cert_value::find(&d, root, b"obligations");
+    if list == NONE || cert_value::kind(&d, list) != cert_value::ARRAY {
+        complain(b"the coverage report has no obligations", b"");
+        return false;
+    }
+    let mut head = cert_text::copy(&item);
+    cert_text::byte(&mut head, 35);
+    let mut row = cert_value::first(&d, list);
+    while row != NONE {
+        let id = cert_value::find(&d, row, b"id");
+        if id == NONE { complain(b"a goal of the coverage report has no identity", b""); return false; }
+        let words = cert_value::text(&d, id);
+        if begins(&words, 0, &head) && !take_goal(&d, row, true, &mut g) {
+            complain(b"unreadable goal ", &words);
+            return false;
+        }
+        row = cert_value::next(&d, row);
+    }
+    true
+}
+
+// The goals of an answer, and its diagnostic codes with a space after each.
+fn answer_goals(text: &[u8], g: &mut Goals, codes: &mut Vec<u8>) -> bool uses alloc, io {
+    let mut from = 0usize;
+    while from < text.len() {
+        let stop = line_end(&text, from);
+        if stop > from {
+            let mut d = cert_value::new();
+            let row = read_row(&text[from..stop], &mut d);
+            if row == NONE { return false; }
+            let kind = cert_value::find(&d, row, b"kind");
+            if cert_value::text_is(&d, kind, b"obligation") {
+                if !take_goal(&d, row, false, &mut g) { complain(b"unreadable goal in the answer", b""); return false; }
+            } else if cert_value::text_is(&d, kind, b"diagnostic") {
+                let code = cert_value::find(&d, row, b"code");
+                if code == NONE { complain(b"a diagnostic has no code", b""); return false; }
+                let words = cert_value::text(&d, code);
+                cert_text::put(&mut codes, &words);
+                cert_text::byte(&mut codes, 32);
+            }
+        }
+        from = stop + 1;
+    }
+    true
+}
+
+// item#suffix for each suffix of an argument. - is the empty list.
+fn goal_names(item: &[u8], words: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    if is(&words, b"-") { return out; }
+    let mut from = 0usize;
+    while from < words.len() {
+        let mut stop = from;
+        while stop < words.len() && words[stop] != 32 { stop += 1; }
+        let mut id = cert_text::copy(&item);
+        cert_text::byte(&mut id, 35);
+        cert_text::put(&mut id, &words[from..stop]);
+        cert_text::push(&mut out, &id);
+        from = stop + 1;
+    }
+    out
+}
+
+fn holds(l: &List, words: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&l) { if cert_text::compare_entry(&l, i, &words) == 0 { return true; } }
+    false
+}
+
+fn joined(l: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&l) {
+        if i > 0 { cert_text::put(&mut out, b", "); }
+        let words = cert_text::entry(&l, i);
+        cert_text::put(&mut out, &words);
+    }
+    out
+}
+
+fn put_quoted(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let quote = if cert_text::has(&words, b"'") && !cert_text::has(&words, b"\"") { 34u8 } else { 39u8 };
+    cert_text::byte(&mut out, quote);
+    for i in 0usize..words.len() {
+        if words[i] == quote { cert_text::byte(&mut out, 92); }
+        cert_text::byte(&mut out, words[i]);
+    }
+    cert_text::byte(&mut out, quote);
+}
+
+fn differs(what: &[u8], wanted: &List, got: &List) -> u8 uses alloc, io {
+    complain(&what, b"");
+    let a = joined(&wanted);
+    let b = joined(&got);
+    complain(b"  expected ", &a);
+    complain(b"  got      ", &b);
+    1
+}
+
+fn outcome() -> u8 uses alloc, env, fs, io {
+    let named = ends_at(10);
+    if !named && !ends_at(9) { return usage(); }
+    let form = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let original = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let item = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let status = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    let answer = match path_argument(6) { Some(words) => words, None => { return usage(); } };
+    let known_words = match path_argument(7) { Some(words) => words, None => { return usage(); } };
+    let open_words = match path_argument(8) { Some(words) => words, None => { return usage(); } };
+    let report = is(&form, b"--report");
+    if !report && !is(&form, b"--rows") { return usage(); }
+    let answer_text = match read_file(&answer) { Some(data) => data, None => { return 1; } };
+    let mut before = no_goals();
+    let mut unused: Vec<u8> = vec_new();
+    if report { if !report_goals(&original, &item, &mut before) { return 1; } }
+    else {
+        let original_text = match read_file(&original) { Some(data) => data, None => { return 1; } };
+        if !answer_goals(&original_text, &mut before, &mut unused) { return 1; }
+    }
+    let mut after = no_goals();
+    let mut codes: Vec<u8> = vec_new();
+    if !answer_goals(&answer_text, &mut after, &mut codes) { return 1; }
+    if cert_text::entries(&before.ids) == 0 || !distinct(&before.ids) || !distinct(&after.ids) {
+        complain(b"expected distinct goals in ", &item);
+        return 1;
+    }
+
+    let known = goal_names(&item, &known_words);
+    let open_before = opened(&before);
+    if !same_list(&known, &open_before) { return differs(b"unexpected open goals before the change", &known, &open_before); }
+    // Every expected goal belongs to the item, in the order of the program.
+    let expected = goal_names(&item, &open_words);
+    let mut found = cert_text::list();
+    let mut reopened = cert_text::list();
+    for i in 0usize..before.open.len() {
+        let id = cert_text::entry(&before.ids, i);
+        if !holds(&expected, &id) { continue; }
+        cert_text::push(&mut found, &id);
+        if before.open[i] == 0 { cert_text::push(&mut reopened, &id); }
+    }
+    if !same_list(&expected, &found) { return differs(b"expected goals of the item, in order", &expected, &found); }
+    if named && cert_text::entries(&reopened) == 0 { complain(b"the change reopens nothing in ", &item); return 1; }
+
+    if !same_list(&before.ids, &after.ids) { return differs(b"changed goals of the item", &before.ids, &after.ids); }
+    if !same_list(&before.classes, &after.classes) { complain(b"changed goal classes in ", &item); return 1; }
+    let open_after = opened(&after);
+    if !same_list(&expected, &open_after) { return differs(b"unexpected open goals", &expected, &open_after); }
+    let mut wanted: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&expected) { cert_text::put(&mut wanted, b"K0201 "); }
+    if !is(&codes, &wanted) { complain(b"unexpected diagnostics ", &codes); return 1; }
+    // Only the prover's own refusal counts, not a signal or a missing program.
+    let refused = cert_text::entries(&expected) != 0;
+    if (refused && !is(&status, b"1")) || (!refused && !is(&status, b"0")) {
+        complain(b"unexpected exit status ", &status);
+        return 1;
+    }
+    if named {
+        let change = match path_argument(9) { Some(words) => words, None => { return usage(); } };
+        let mut line: Vec<u8> = vec_new();
+        cert_text::put(&mut line, b"Changing ");
+        put_quoted(&mut line, &change);
+        cert_text::put(&mut line, b" reopened ");
+        let names = joined(&reopened);
+        cert_text::put(&mut line, &names);
+        cert_text::byte(&mut line, 10);
+        print_bytes(&line);
+    }
+    0
+}
+
+// ---- Refusals ---------------------------------------------------------------
+
+// Whether one error of an answer is the expected one. seen counts the texts.
+fn expected_error(d: &Doc, row: usize, code: &[u8], place: &[u8], texts: &List, seen: &mut Vec<usize>) -> bool uses alloc {
+    let own = cert_value::find(&d, row, b"code");
+    if own == NONE || !cert_value::text_is(&d, own, &code) { return false; }
+    if !is(&place, b"-") {
+        let location = cert_value::find(&d, row, b"location");
+        if location == NONE || cert_value::kind(&d, location) != cert_value::TABLE { return false; }
+        let file = cert_value::find(&d, location, b"file");
+        let line = cert_value::find(&d, location, b"line");
+        if file == NONE || line == NONE || cert_value::kind(&d, line) != cert_value::INTEGER { return false; }
+        let mut words = cert_value::text(&d, file);
+        cert_text::byte(&mut words, 58);
+        cert_text::signed(&mut words, cert_value::value(&d, line));
+        if !is(&words, &place) { return false; }
+    }
+    let message = cert_value::find(&d, row, b"message");
+    if message == NONE { return false; }
+    let words = cert_value::text(&d, message);
+    let mut any = false;
+    for i in 0usize..cert_text::entries(&texts) {
+        let part = cert_text::entry(&texts, i);
+        if cert_text::has(&words, &part) { seen[i] += 1; any = true; }
+    }
+    any
+}
+
+fn refused() -> u8 uses alloc, env, fs, io {
+    let status = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let path = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let code = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let place = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    let mut texts = cert_text::list();
+    let mut seen: Vec<usize> = vec_new();
+    let mut n = 6usize;
+    while true {
+        let mut tail = [0u8; 8];
+        if os_arg(n, &mut tail) == -2 { break; }
+        let words = match path_argument(n) { Some(words) => words, None => { return usage(); } };
+        cert_text::push(&mut texts, &words);
+        cert_text::cell(&mut seen, 0);
+        n += 1;
+    }
+    if n == 6 { return usage(); }
+    let answer = match read_file(&path) { Some(data) => data, None => { return 1; } };
+    if !is(&status, b"1") { complain(b"unexpected exit status ", &status); return 1; }
+    let mut errors = 0usize;
+    let mut from = 0usize;
+    while from < answer.len() {
+        let stop = line_end(&answer, from);
+        if stop > from {
+            let mut d = cert_value::new();
+            let row = read_row(&answer[from..stop], &mut d);
+            if row == NONE { return 1; }
+            let kind = cert_value::find(&d, row, b"kind");
+            if cert_value::text_is(&d, kind, b"obligation") { complain(b"a refused program has goals", b""); return 1; }
+            let severity = cert_value::find(&d, row, b"severity");
+            if cert_value::text_is(&d, kind, b"diagnostic") && severity != NONE && cert_value::text_is(&d, severity, b"error") {
+                errors += 1;
+                if !expected_error(&d, row, &code, &place, &texts, &mut seen) {
+                    complain(b"unexpected error ", &answer[from..stop]);
+                    return 1;
+                }
+            }
+        }
+        from = stop + 1;
+    }
+    for i in 0usize..seen.len() {
+        if seen[i] == 1 { continue; }
+        let words = cert_text::entry(&texts, i);
+        complain(b"expected one error with ", &words);
+        return 1;
+    }
+    if errors != seen.len() { complain(b"expected one error for each text", b""); return 1; }
+    0
+}
+
+// ---- Coverage ---------------------------------------------------------------
+
+fn coverage() -> u8 uses alloc, env, fs, io {
+    let compared = ends_at(7);
+    if !compared && !ends_at(6) { return usage(); }
+    let path = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let name = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let goals = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let profile = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    let mut d = cert_value::new();
+    let root = read_json(&path, &mut d);
+    if root == NONE { return 1; }
+    let mut g = no_goals();
+    if !complete(&d, root, &name, &goals, &profile, &mut g) { return 1; }
+    if compared {
+        let first_path = match path_argument(6) { Some(words) => words, None => { return usage(); } };
+        let mut first = cert_value::new();
+        let first_root = read_json(&first_path, &mut first);
+        if first_root == NONE { return 1; }
+        let mut original = no_goals();
+        if !all_goals(&first, first_root, &mut original) { return 1; }
+        if !same_list(&original.ids, &g.ids) || !same_list(&original.classes, &g.classes) {
+            complain(b"the goals differ from those of ", &first_path);
+            return 1;
+        }
+    }
+    0
+}
+
+// The text of a member, or - for null
+fn put_member(out: &mut Vec<u8>, d: &Doc, row: usize, name: &[u8]) -> bool uses alloc {
+    let n = cert_value::find(&d, row, &name);
+    if n == NONE { return false; }
+    if cert_value::kind(&d, n) == cert_value::NULL { cert_text::byte(&mut out, 45); return true; }
+    if cert_value::kind(&d, n) != cert_value::STRING { return false; }
+    let words = cert_value::text(&d, n);
+    if words.len() == 0 { return false; }
+    for i in 0usize..words.len() { if words[i] < 32 { return false; } }
+    cert_text::put(&mut out, &words);
+    true
+}
+
+fn goals() -> u8 uses alloc, env, fs, io {
+    let path = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let name = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let profile = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(5) { return usage(); }
+    let mut d = cert_value::new();
+    let root = read_json(&path, &mut d);
+    if root == NONE { return 1; }
+    let mut g = no_goals();
+    if !consistent(&d, root, &name, &profile, &mut g) || !details(&d, root) { return 1; }
+    let mut out: Vec<u8> = vec_new();
+    let head = put_member(&mut out, &d, root, b"source_tree");
+    cert_text::byte(&mut out, 10);
+    let mut good = head;
+    let mut row = cert_value::first(&d, cert_value::find(&d, root, b"obligations"));
+    let mut i = 0usize;
+    while good && row != NONE {
+        let id = put_member(&mut out, &d, row, b"id");
+        cert_text::byte(&mut out, 9);
+        let class = put_member(&mut out, &d, row, b"class");
+        cert_text::byte(&mut out, 9);
+        let goal = put_member(&mut out, &d, row, b"goal_digest");
+        if g.open[i] == 1 { cert_text::put(&mut out, b"\topen\t"); } else { cert_text::put(&mut out, b"\treplayed\t"); }
+        let rule = put_member(&mut out, &d, row, b"evidence_profile");
+        cert_text::byte(&mut out, 9);
+        let how = put_member(&mut out, &d, row, b"translation");
+        let reduced = cert_value::find(&d, row, b"test_reduction") != NONE
+            || cert_value::find(&d, row, b"modular_goal_digest") != NONE;
+        if reduced { cert_text::put(&mut out, b"\treduced\n"); } else { cert_text::put(&mut out, b"\t-\n"); }
+        good = id && class && goal && rule && how;
+        i += 1;
+        row = cert_value::next(&d, row);
+    }
+    if !good { complain(b"a goal without all its members in ", &path); return 1; }
+    print_bytes(&out);
+    0
+}
+
+// ---- Releases ---------------------------------------------------------------
+
+fn receipt() -> u8 uses alloc, env, fs, io {
+    let report = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let name = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let goals = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let profile = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    let grants = match path_argument(6) { Some(words) => words, None => { return usage(); } };
+    let ofuda = match path_argument(7) { Some(words) => words, None => { return usage(); } };
+    let evidence = match path_argument(8) { Some(words) => words, None => { return usage(); } };
+    let answer = match path_argument(9) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(10) { return usage(); }
+    if proof_release::check(&report, &name, &goals, &profile, &grants, &ofuda, &evidence, &answer) { 0 } else { 1 }
+}
+
+// The text or the integer below these member names
+fn member() -> u8 uses alloc, env, fs, io {
+    let path = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let mut d = cert_value::new();
+    let mut at = read_json(&path, &mut d);
+    if at == NONE { return 1; }
+    let mut n = 3usize;
+    while true {
+        let mut tail = [0u8; 8];
+        if os_arg(n, &mut tail) == -2 { break; }
+        let name = match path_argument(n) { Some(words) => words, None => { return usage(); } };
+        if cert_value::kind(&d, at) != cert_value::TABLE { complain(b"no member ", &name); return 1; }
+        at = cert_value::find(&d, at, &name);
+        if at == NONE { complain(b"no member ", &name); return 1; }
+        n += 1;
+    }
+    if n == 3 { return usage(); }
+    let mut out: Vec<u8> = vec_new();
+    if cert_value::kind(&d, at) == cert_value::STRING { let words = cert_value::text(&d, at); cert_text::put(&mut out, &words); }
+    else if cert_value::kind(&d, at) == cert_value::INTEGER { cert_text::signed(&mut out, cert_value::value(&d, at)); }
+    else { complain(b"expected a text or an integer in ", &path); return 1; }
+    cert_text::byte(&mut out, 10);
+    print_bytes(&out);
+    0
+}
+
+fn lock() -> u8 uses alloc, env, fs, io {
+    let ofuda = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let path = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let rules = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let kernel = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(6) { return usage(); }
+    if proof_lock::lock(&ofuda, &path, &rules, &kernel) { 0 } else { 1 }
+}
+
+fn subject() -> u8 uses alloc, env, fs, io {
+    let file = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let ofuda = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let path = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let export = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(6) { return usage(); }
+    if proof_lock::subject(&file, &ofuda, &path, &export) { 0 } else { 1 }
+}
+
+fn review() -> u8 uses alloc, env, fs, io {
+    let answer = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let checked = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let file = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(5) { return usage(); }
+    if proof_release::review(&answer, &checked, &file) { 0 } else { 1 }
+}
+
+fn cases() -> u8 uses alloc, env, fs, io {
+    let answer = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let count = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let tests = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let mut modes = cert_text::list();
+    let mut n = 5usize;
+    while true {
+        let mut tail = [0u8; 8];
+        if os_arg(n, &mut tail) == -2 { break; }
+        let words = match path_argument(n) { Some(words) => words, None => { return usage(); } };
+        cert_text::push(&mut modes, &words);
+        n += 1;
+    }
+    if n == 5 { return usage(); }
+    if proof_release::cases(&answer, &count, &tests, &modes) { 0 } else { 1 }
+}
+
+fn zero() -> u8 uses alloc, env, fs, io {
+    let ofuda = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let evidence = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let goal = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    let new_ofuda = match path_argument(5) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(6) { return usage(); }
+    if proof_release::zero(&ofuda, &evidence, &goal, &new_ofuda) { 0 } else { 1 }
+}
+
+fn rejected() -> u8 uses alloc, env, fs, io {
+    let status = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    let answer = match path_argument(3) { Some(words) => words, None => { return usage(); } };
+    let goal = match path_argument(4) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(5) { return usage(); }
+    if proof_release::rejected(&status, &answer, &goal) { 0 } else { 1 }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: proofs edit FILE ITEM BEFORE AFTER\n       proofs outcome (--report REPORT | --rows ROWS) ITEM STATUS ANSWER KNOWN OPEN [BEFORE]\n       proofs refused STATUS ANSWER CODE LOCATION TEXT...\n       proofs coverage REPORT NAME GOALS PROFILE [ORIGINAL]\n       proofs goals REPORT NAME PROFILE\n       proofs receipt REPORT NAME GOALS PROFILE GRANTS OFUDA EVIDENCE ANSWER\n       proofs member FILE NAME...\n       proofs lock OFUDA LOCK RULES KERNEL\n       proofs subject FILE OFUDA LOCK EXPORT\n       proofs review ANSWER CHECKED FILE\n       proofs cases ANSWER COUNT TESTS MODE...\n       proofs zero OFUDA EVIDENCE GOAL NEW_OFUDA\n       proofs rejected STATUS ANSWER GOAL\n");
+    2
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mode = match path_argument(1) { Some(words) => words, None => { return usage(); } };
+    if is(&mode, b"edit") { return edit(); }
+    if is(&mode, b"outcome") { return outcome(); }
+    if is(&mode, b"refused") { return refused(); }
+    if is(&mode, b"coverage") { return coverage(); }
+    if is(&mode, b"goals") { return goals(); }
+    if is(&mode, b"receipt") { return receipt(); }
+    if is(&mode, b"member") { return member(); }
+    if is(&mode, b"lock") { return lock(); }
+    if is(&mode, b"subject") { return subject(); }
+    if is(&mode, b"review") { return review(); }
+    if is(&mode, b"cases") { return cases(); }
+    if is(&mode, b"zero") { return zero(); }
+    if is(&mode, b"rejected") { return rejected(); }
+    usage()
+}

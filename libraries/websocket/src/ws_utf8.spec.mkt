@@ -67,16 +67,35 @@ pub spec fn transition(s: int, b: int) -> int {
     }
 }
 
-/// The state after reading `d[lo..hi)` from state `s`.
+/// How many of `n` bytes `run` reads first, and how many after that.
+pub spec fn first_half(n: int) -> int {
+    n - n / 2
+}
+
+pub spec fn last_half(n: int) -> int {
+    n / 2
+}
+
+/// The state after reading `d[lo..hi)` from state `s`. The range is read in halves, the
+/// second starting from the state the first ends in, so evaluating the model needs a
+/// depth of only the logarithm of the length. `run_step` in ws_utf8.proof.mkt gives the
+/// reading byte by byte.
 pub spec fn run(d: Seq<u8>, lo: int, hi: int, s: int) -> int
-    decreases hi
+    decreases hi - lo
 {
-    if hi <= 0 {
+    if hi <= lo {
         s
-    } else if hi <= lo || lo < 0 || hi > d.len() {
+    } else if lo < 0 || hi > d.len() {
         s
+    } else if last_half(hi - lo) >= 1 {
+        if first_half(hi - lo) >= 1 {
+            let left: int = run(d, lo, hi - last_half(hi - lo), s);
+            run(d, lo + first_half(hi - lo), hi, left)
+        } else {
+            s
+        }
     } else {
-        transition(run(d, lo, hi - 1, s), d[hi - 1] as int)
+        transition(s, d[lo] as int)
     }
 }
 
@@ -99,7 +118,8 @@ example next_state(REJECT, 0x41) != ACCEPT;
 pub fn scan(d: &[u8], lo: usize, hi: usize, s: u8) -> u8
     requires lo <= hi && hi <= d.len() && s <= 8
     ensures result <= 8
-    ensures result == run(d@, lo as int, hi as int, s as int);
+    ensures result == run(d@, lo as int, hi as int, s as int)
+    decreases hi - lo;
 
 example scan(b"\xce\xba\xe1\xbd\xb9", 0, 5, ACCEPT) == ACCEPT;
 example scan(b"\xce\xba\xe1\xbd\xb9", 0, 3, ACCEPT) == TAIL2;

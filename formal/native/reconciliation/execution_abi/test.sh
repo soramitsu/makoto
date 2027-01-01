@@ -1,9 +1,11 @@
 #!/bin/sh
 # Regression fixtures for the execution signature and direct call readers.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/src" "$here/Kamotsu.toml" "$work/"
@@ -13,7 +15,11 @@ else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
 cd "$work"
-reject() {
+# The reader also answers 1 without a reason for a file that is missing.
+reject() { # MODE FILE...
+    for input do
+        [ "$input" = "$1" ] || [ -s "$input" ] || { echo "missing input $input" >&2; exit 1; }
+    done
     if "$bin" "$@" >out 2>err; then
         echo "accepted edited $1 inputs" >&2
         exit 1
@@ -116,3 +122,54 @@ jq -cS . raw >sorted
 jq -c '.[2]|=.[1:]' counts >bad
 reject report bad
 echo '2,573 signatures and 11,235 calls recounted, omitted routine rejected'
+
+# The complete audit on a synthetic instruction set with the full number of
+# declarations, decoders and calls. The expected digests and the text of
+# every refusal were recorded with the previous host.
+mkdir audit
+cd audit
+LC_ALL=C awk -f "$here/inventory.awk"
+[ "$(shasum -a 256 model|cut -d' ' -f1)" = 6d518c63840776007d8a78f6cd0add834eb933aeb63fad1dcb93579e9e62bd10 ] || {
+    echo 'different synthetic inventory' >&2
+    exit 1
+}
+listed() { for n in 0 1 2 3; do jq -Rsc --arg name "sail.$n" '[$name, .]' "$1.$n"; done | jq -cs . >"$2"; }
+listed sail files
+"$bin" audit files base model spans >out
+while read -r part digest; do
+    jq -cS ".$part" out >piece
+    [ "$(shasum -a 256 piece|cut -d' ' -f1)" = "$digest" ] || { echo "different $part" >&2; exit 1; }
+done <<'END'
+signatures c90edcb6db79e7df2446c3bf8dcf7bf5ae0ba3b14cbd014e3822bd8c6933c7d3
+sites 1b4ea2c14b67dee4f3c4ead34b548aa977aa50843b5ee2ad43b90da4d83d787f
+hidden bfb28f9cf1c501db0efa2829c9d9db461196c1268306ac74a9eb62d58f81a598
+erased 4876f08ea22a798a810dd1b9dcdf7f1a3228fdb03502b1db0f09578bd08a3244
+enums 2a26c5dd24be7ae8decf6b6a9678c8c423d499d5451b1ee14fffc7377c147f6b
+cases 2ebb1218a851461aaa1aa64e42fb1569e91936558b63ee5972a157c0b4973699
+dimensions 41d505c9b33a9d23984a37483998dddc30573efcff84b2975fde9fb0c34e3a00
+END
+[ "$(jq 'keys|length' out)" = 7 ]
+
+# Replace the first occurrence of one text and keep every byte range. An
+# empty reason stands for a refusal that the host names itself.
+count=$(jq length "$here/edits.json")
+n=0
+while [ "$n" -lt "$count" ]; do
+    file=$(jq -r ".[$n][0]" "$here/edits.json")
+    for name in sail.0 sail.1 sail.2 sail.3 base model; do cp "$name" "edit-$name"; done
+    jq -Rsj --argjson n "$n" --slurpfile edits "$here/edits.json" '$edits[0][$n] as $e | index($e[1]) as $i |
+        if $i == null or ($e[1]|length) != ($e[2]|length) then error("edit does not apply") else . end |
+        .[:$i] + $e[2] + .[$i+($e[1]|length):]' "$file" >"edit-$file"
+    listed edit-sail edited
+    reject audit edited edit-base edit-model spans
+    jq -r ".[$n][3] | select(. != \"\")" "$here/edits.json" | cmp - err || {
+        echo "wrong refusal of audit edit $n" >&2
+        exit 1
+    }
+    n=$((n+1))
+done
+[ "$n" = 20 ]
+head -c 1000000 model >short
+reject audit files base short spans
+echo '2,573 signatures, 3,909 decoders and 5 dimensions audited, 21 changed inventories refused'
+finished=yes

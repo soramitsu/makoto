@@ -1,0 +1,57 @@
+use ml_error::Error;
+
+/// Whether predicted probabilities mean what they say: of the rows that were given a probability
+/// near 0.3, about 3 in 10 should belong to the class.
+
+/// How the rows are put into bins by their predicted probability.
+#[derive(Copy)]
+pub enum Bins {
+    /// This many bins of equal width from 0 to 1. Bin `k` of `m` holds the probabilities `p` with
+    /// `low[k] <= p < high[k]`, and the last one also 1. The edges are `k / m` and `(k + 1) / m`,
+    /// rounded. Bins without rows stay in the result.
+    Width(usize),
+    /// At most this many bins with about equally many rows. In the order of the probabilities,
+    /// row `i` of `n`, counted from 0, goes to bin `floor(i m / n)`, and rows with equal
+    /// probabilities all go to the bin of the first of them. Bins without rows are left out.
+    Rows(usize),
+}
+
+/// A calibration curve. Plot `observed` against `predicted`: a calibrated model lies on the
+/// diagonal.
+pub struct Calibration {
+    /// The least probability of each bin: its edge for `Width`, and the least one in it for
+    /// `Rows`.
+    pub low: Vec<f64>,
+    /// The upper edge of each bin for `Width`, and the greatest probability in it for `Rows`.
+    pub high: Vec<f64>,
+    /// The number of rows in each bin.
+    pub rows: Vec<u64>,
+    /// The mean predicted probability of the rows in the bin. NaN for a bin without rows.
+    pub predicted: Vec<f64>,
+    /// The fraction of the rows in the bin that belong to the class. NaN for a bin without rows.
+    pub observed: Vec<f64>,
+}
+
+/// The five vectors of `c` have one element for each bin.
+pub spec fn binned(c: Calibration) -> bool {
+    c.high.len() == c.low.len()
+        && c.rows.len() == c.low.len()
+        && c.predicted.len() == c.low.len()
+        && c.observed.len() == c.low.len()
+}
+
+/// The calibration curve of the probabilities `p` for the class of the rows with a true `truth`.
+/// Means and fractions are within 0.501 units in the last place.
+///
+/// `Error::Shape` when the lengths differ, `Error::Domain` for a probability that is a NaN or not
+/// from 0 to 1 and for no bins, and `Error::Limit` for more than 1000000 bins.
+pub fn calibration(truth: &[bool], p: &[f64], bins: Bins) -> Result<Calibration, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => binned(c),
+        Err(_) => true,
+    };
+
+/// The expected calibration error `sum over bins of (rows / n) |observed - predicted|`. It depends
+/// on the bins, so name them with the number. NaN without rows. The absolute error is below 2^-52.
+pub fn calibration_error(c: &Calibration) -> f64;

@@ -1,0 +1,635 @@
+// Checks of `ml_decompose`: principal components, the rules for their number and the data for a
+// biplot. The program writes its data and results as bits, and `verify.py` compares them with
+// the exact Gram matrix and Jacobi's method in 130 digits. Properties that need no reference are
+// checked here, on larger tables.
+//
+// With an argument, a directory, the program runs all cases and writes them to `results.txt`
+// there. Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_decompose;
+mod ml_decompose_biplot;
+mod ml_decompose_centre;
+mod ml_decompose_print;
+mod ml_decompose_rules;
+mod ml_decompose_samples;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose::{Config, Pca, Solver, colour, defaults, fit, inverse, transform, whiten};
+use ml_decompose_biplot::{biplot, correlations};
+use ml_decompose_print::{begin, count, list, measure, number, table};
+use ml_decompose_rules::{
+    Noise,
+    broken_stick,
+    chi_squared,
+    kaiser,
+    parallel,
+    parallel_defaults,
+    reaching,
+};
+use ml_decompose_samples::{normals, sample};
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, copied, identity, is_valid, transposed, zeros};
+use ml_matrix_columns::{centre, column_means, column_norms, divide_columns, scale_columns};
+use ml_matrix_gram::gram;
+use ml_matrix_parts::{take_columns, take_rows};
+use ml_matrix_product::multiply;
+use ml_qr::{factor, thin_q};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::{filled, row_fits};
+use ml_vector::{dot, largest_abs, norm, scale};
+
+const UNIT: f64 = 1.1102230246251565e-16;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    let kinds = [0usize, 1, 4];
+    tables(&mut b, &kinds, 6, 3, 0)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    let few = [0usize, 1, 4];
+    tables(&mut b, &few, 6, 3, 0)?;
+    let kinds = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let rows = [8usize, 16, 32, 2, 5, 12, 1, 40, 100];
+    let cols = [3usize, 7, 6, 4, 8, 12, 4, 1, 5];
+    for i in 0..9usize {
+        for option in 0..6usize {
+            tables(&mut b, &kinds, rows[i], cols[i], option)?;
+        }
+    }
+    rules(&mut b)?;
+    properties(&mut r, &mut b)?;
+    let text = b.finish()?;
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    edges(&mut r)
+}
+
+// Cases for the reference
+
+/// Options 0 to 5: as given, scaled, scaled with the divisor n, not centred, the fast solver,
+/// the fast solver on scaled data.
+fn options(option: usize) -> Config {
+    let mut o = defaults();
+    if option == 1 || option == 2 || option == 5 {
+        o.scale = true;
+    }
+    if option == 2 {
+        o.population = true;
+    }
+    if option == 3 {
+        o.centre = false;
+    }
+    if option >= 4 {
+        o.solver = Solver::Fast;
+    }
+    o
+}
+
+fn seed_of(kind: usize, rows: usize, cols: usize) -> u64 {
+    (kind as u64) *% 1000003 +% (rows as u64) *% 1009 +% cols as u64
+}
+
+fn put_fit(b: &mut Buffer, p: &Pca)
+    uses alloc
+{
+    list(&mut b, "centre", &p.centring.centre);
+    list(&mut b, "rest", &p.centring.rest);
+    list(&mut b, "scale", &p.centring.scale);
+    list(&mut b, "values", &p.values);
+    list(&mut b, "variances", &p.variances);
+    list(&mut b, "ratios", &p.ratios);
+    list(&mut b, "running", &p.running);
+    list(&mut b, "spread", &p.spread);
+    number(&mut b, "total", p.total_variance);
+    table(&mut b, "loadings", &p.loadings);
+    table(&mut b, "scores", &p.scores);
+    count(&mut b, "rank", p.rank);
+    count(&mut b, "constant", p.constant);
+    count(&mut b, "iterations", p.iterations);
+    count(&mut b, "converged", if p.converged { 1 } else { 0 });
+}
+
+fn put_case(b: &mut Buffer, kind: usize, rows: usize, cols: usize, option: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(seed_of(kind, rows, cols));
+    let x = sample(kind, rows, cols, &mut g)?;
+    let o = options(option);
+    begin(&mut b, "pca", kind as u64, rows as u64, cols as u64, option as u64);
+    let fitted = fit(&x, &o);
+    match fitted {
+        Ok(p) => {
+            table(&mut b, "data", &x);
+            put_fit(&mut b, &p);
+            let r = correlations(&p)?;
+            table(&mut b, "correlations", &r);
+            let own = transform(&p, &x)?;
+            table(&mut b, "transformed", &own);
+            let back = inverse(&p, &p.scores)?;
+            table(&mut b, "restored", &back);
+            count(&mut b, "kaiser", kaiser(&p));
+            let s = broken_stick(&p)?;
+            count(&mut b, "stick", s.count);
+            list(&mut b, "expected", &s.expected);
+            if p.values.len() >= 2 {
+                put_biplot(&mut b, &p)?;
+            }
+            if option == 0 {
+                put_covariance(&mut b, &x)?;
+            }
+        }
+        Err(_) => count(&mut b, "refused", 1),
+    }
+    Ok(())
+}
+
+/// The eigenvalues of the covariance matrix, which is the route that the package does not take.
+fn put_covariance(b: &mut Buffer, x: &Matrix) -> Result<(), Error>
+    uses alloc
+{
+    let mut c = copied(&x)?;
+    let means = column_means(&x)?;
+    centre(&mut c, &means)?;
+    let mut g = gram(&c)?;
+    scale(1.0 / ((x.rows -% 1) as% f64), &mut g.data);
+    let e = ml_eigen::values(&g)?;
+    list(&mut b, "covariance", &e.values);
+    Ok(())
+}
+
+fn put_biplot(b: &mut Buffer, p: &Pca) -> Result<(), Error>
+    uses alloc
+{
+    let half = biplot(&p, 0, 1, 0.5)?;
+    table(&mut b, "points", &half.rows);
+    table(&mut b, "arrows", &half.variables);
+    Ok(())
+}
+
+fn tables(b: &mut Buffer, kinds: &[usize], rows: usize, cols: usize, option: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for i in 0..kinds.len() {
+        put_case(&mut b, kinds[i], rows, cols, option)?;
+    }
+    Ok(())
+}
+
+/// Parallel analysis of planted factors, and draws of the chi-squared generator.
+fn rules(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    for planted in 0..4usize {
+        for wide in 0..2usize {
+            let rows = if wide == 1 { 12usize } else { 60 };
+            let cols = if wide == 1 { 16usize } else { 8 };
+            let mut g = seeded(77 +% planted as u64);
+            let x = with_factors(rows, cols, planted, &mut g)?;
+            begin(&mut b, "parallel", planted as u64, rows as u64, cols as u64, 0);
+            table(&mut b, "data", &x);
+            let mut o = parallel_defaults();
+            o.repeats = 3000;
+            let p = parallel(&x, &o, &mut g)?;
+            count(&mut b, "count", p.count);
+            list(&mut b, "observed", &p.observed);
+            list(&mut b, "means", &p.means);
+            list(&mut b, "limits", &p.limits);
+            o.noise = Noise::Permuted;
+            let q = parallel(&x, &o, &mut g)?;
+            count(&mut b, "permuted_count", q.count);
+            count(&mut b, "failed", p.failed +% q.failed);
+            count(&mut b, "converged", if p.converged && q.converged { 1 } else { 0 });
+            list(&mut b, "permuted_means", &q.means);
+            list(&mut b, "permuted_limits", &q.limits);
+        }
+    }
+    let degrees = [1usize, 2, 6, 7, 30, 1000];
+    for i in 0..6usize {
+        let mut g = seeded(5 +% i as u64);
+        let mut xs = filled(20000, 0.0)?;
+        draw_chi(&mut xs, degrees[i], &mut g);
+        begin(&mut b, "chi", 0, degrees[i] as u64, 1, 0);
+        list(&mut b, "draws", &xs);
+    }
+    Ok(())
+}
+
+fn draw_chi(xs: &mut [f64], degrees: usize, g: &mut Rng) {
+    for i in 0..xs.len() {
+        xs[i] = chi_squared(degrees, &mut g);
+    }
+}
+
+/// Normal noise plus `planted` strong factors.
+fn with_factors(rows: usize, cols: usize, planted: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let noise = normals(rows, cols, &mut g)?;
+    let f = normals(rows, planted, &mut g)?;
+    let l = normals(planted, cols, &mut g)?;
+    let signal = multiply(&f, &l)?;
+    added(&noise, &signal, 2.0)
+}
+
+fn added(a: &Matrix, b: &Matrix, factor: f64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut c = copied(&a)?;
+    add_all(&mut c.data, &b.data, factor);
+    Ok(c)
+}
+
+fn add_all(x: &mut [f64], y: &[f64], factor: f64) {
+    for i in 0..x.len() {
+        if i < y.len() {
+            x[i] = x[i] + factor * y[i];
+        }
+    }
+}
+
+// Inputs that are refused, and the smallest ones
+
+fn failure(x: Result<Pca, Error>) -> u8 {
+    match x {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = defaults();
+    let none = zeros(0, 3)?;
+    r.expect("no rows are refused", failure(fit(&none, &o)) == 6);
+    let single = zeros(1, 3)?;
+    r.expect("one row has no variance with n - 1", failure(fit(&single, &o)) == 6);
+    let mut whole = o;
+    whole.population = true;
+    let one = fit(&single, &whole)?;
+    r.expect("one row has rank 0", one.rank == 0 && one.values.len() == 0 && one.constant == 3);
+    let empty = zeros(4, 0)?;
+    let e = fit(&empty, &o)?;
+    r.expect("no columns give no components", e.rank == 0 && e.scores.rows == 4);
+    let mut bad = zeros(3, 2)?;
+    bad.data = filled(6, NAN)?;
+    r.expect("a NaN is refused", failure(fit(&bad, &o)) == 6);
+    bad.data = filled(6, INFINITY)?;
+    r.expect("an infinity is refused", failure(fit(&bad, &o)) == 6);
+    bad.data = filled(5, 0.0)?;
+    r.expect("a wrong length is refused", failure(fit(&bad, &o)) == 5);
+    let mut g = seeded(3);
+    let x = normals(6, 4, &mut g)?;
+    let mut wrong = o;
+    wrong.tolerance = NAN;
+    r.expect("a NaN for the tolerance is refused", failure(fit(&x, &wrong)) == 6);
+    let mut two = o;
+    two.components = 2;
+    let p = fit(&x, &two)?;
+    r.expect("two of four components", p.values.len() == 2 && p.rank == 4 && p.loadings.cols == 2);
+    let narrow = zeros(2, 3)?;
+    r.expect("new rows need the same columns", is_shape(transform(&p, &narrow)));
+    r.expect("scores need the same components", is_shape(inverse(&p, &narrow)));
+    r.expect("no third axis", biplot_failure(&p, 0, 2) == 6);
+    r.expect("not the same axis twice", biplot_failure(&p, 1, 1) == 6);
+    Ok(())
+}
+
+fn biplot_failure(p: &Pca, first: usize, second: usize) -> u8
+    uses alloc
+{
+    match biplot(&p, first, second, 1.0) {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn is_shape(x: Result<Matrix, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => ml_error::status(e) == 5,
+    }
+}
+
+// Properties of larger decompositions
+
+fn properties(r: &mut Report, b: &mut Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let rows = [300usize, 40, 1000, 400];
+    let cols = [40usize, 300, 300, 257];
+    for i in 0..4usize {
+        for kind in 0..4usize {
+            size_checks(&mut r, &mut b, kind, rows[i], cols[i])?;
+        }
+    }
+    directions(&mut r, &mut b)?;
+    turned(&mut r, &mut b)?;
+    Ok(())
+}
+
+fn first(x: &[f64]) -> f64 {
+    if x.len() > 0 { x[0] } else { NAN }
+}
+
+/// Record a measured error and check it against its bound.
+fn within(r: &mut Report, b: &mut Buffer, name: &[u8], value: f64, bound: f64)
+    uses io, alloc
+{
+    measure(&mut b, &name, value, bound);
+    r.expect(&name, value <= bound);
+}
+
+fn difference(a: &Matrix, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    if a.rows != b.rows || a.cols != b.cols {
+        return Err(Error::Shape);
+    }
+    added(&a, &b, -1.0)
+}
+
+/// The largest element of `V^T V - I` in units of 2^-53.
+fn orthogonality(v: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let t = transposed(&v)?;
+    let g = multiply(&t, &v)?;
+    let one = identity(v.cols)?;
+    let d = difference(&g, &one)?;
+    Ok(largest_abs(&d.data) / UNIT)
+}
+
+/// `D^-1 S^T S D^-1` less the identity: how far the scores are from uncorrelated.
+fn correlated(p: &Pca) -> Result<f64, Error>
+    uses alloc
+{
+    let w = whiten(&p, &p.scores)?;
+    let t = transposed(&w)?;
+    let mut g = multiply(&t, &w)?;
+    scale(1.0 / p.divisor, &mut g.data);
+    let one = identity(w.cols)?;
+    let d = difference(&g, &one)?;
+    Ok(largest_abs(&d.data) / UNIT)
+}
+
+fn size_checks(r: &mut Report, b: &mut Buffer, kind: usize, rows: usize, cols: usize) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let mut g = seeded(seed_of(kind, rows, cols));
+    let x = sample(kind, rows, cols, &mut g)?;
+    let mut o = defaults();
+    o.scale = kind == 1;
+    let p = fit(&x, &o)?;
+    let small = if rows <= cols { rows -% 1 } else { cols };
+    r.expect("the rank of a large table", p.rank == small);
+    r.expect("the iteration converged", p.converged);
+    // Rounding errors of these factorizations grow with the smaller side.
+    let bound = small as% f64;
+    let size = first(&p.values);
+    let v = orthogonality(&p.loadings)?;
+    within(&mut r, &mut b, "large:loadings-orthonormal", v, bound);
+    let w = correlated(&p)?;
+    within(&mut r, &mut b, "large:scores-uncorrelated", w, bound);
+    // The scores against the centred data times the loadings, in units of the largest value.
+    let own = transform(&p, &x)?;
+    let d = difference(&own, &p.scores)?;
+    within(&mut r, &mut b, "large:transform-of-the-data", norm(&d.data) / size / UNIT, bound);
+    // All components give the centred data back.
+    let t = transposed(&p.loadings)?;
+    let table = multiply(&p.scores, &t)?;
+    let c = ml_decompose_centre::apply(&p.centring, &x)?;
+    let e = difference(&table, &c)?;
+    within(&mut r, &mut b, "large:reconstruction", norm(&e.data) / size / UNIT, bound);
+    let s = f64_abs(ml_sum::sum(&p.variances) / p.total_variance - 1.0) / UNIT;
+    within(&mut r, &mut b, "large:sum-of-the-variances", s, 50.0);
+    Ok(())
+}
+
+/// No direction has more variance than the first component.
+fn directions(r: &mut Report, b: &mut Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(41);
+    let x = sample(0, 200, 8, &mut g)?;
+    let o = defaults();
+    let p = fit(&x, &o)?;
+    let c = ml_decompose_centre::apply(&p.centring, &x)?;
+    let d = normals(8, 10000, &mut g)?;
+    let y = multiply(&c, &d)?;
+    let lengths = column_norms(&d)?;
+    let spreads = column_norms(&y)?;
+    let mut most = 0.0;
+    for i in 0..10000usize {
+        if i < lengths.len() && i < spreads.len() {
+            let s = spreads[i] / lengths[i];
+            if s > most {
+                most = s;
+            }
+        }
+    }
+    within(&mut r, &mut b, "10000-directions:largest/first", most / first(&p.values), 1.0);
+    r.expect("some direction comes close", most > 0.9 * first(&p.values));
+    Ok(())
+}
+
+/// The largest difference between two tables whose columns agree up to sign.
+fn apart(a: &Matrix, b: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let s = transposed(&a)?;
+    let t = transposed(&b)?;
+    if !is_valid(&s) || !is_valid(&t) || s.rows != t.rows || s.cols != t.cols {
+        return Err(Error::Shape);
+    }
+    Ok(rows_apart(&s.data, &t.data, s.rows, s.cols))
+}
+
+fn rows_apart(s: &[f64], t: &[f64], rows: usize, cols: usize) -> f64
+    requires s.len() == rows * cols && t.len() == rows * cols
+{
+    let mut most = 0.0;
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let d = line_apart(&s[i * cols..i * cols + cols], &t[i * cols..i * cols + cols]);
+        if d > most {
+            most = d;
+        }
+    }
+    most
+}
+
+fn line_apart(x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    let sign = if dot(&x, &y) < 0.0 { -1.0 } else { 1.0 };
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        let d = x[i] - sign * y[i];
+        s = s + d * d;
+    }
+    f64_sqrt(s)
+}
+
+/// The largest relative difference between two lists of values.
+fn values_apart(x: &[f64], y: &[f64]) -> f64 {
+    let mut most = if x.len() == y.len() { 0.0 } else { INFINITY };
+    for i in 0..x.len() {
+        if i < y.len() {
+            let d = f64_abs(x[i] / y[i] - 1.0);
+            if d > most {
+                most = d;
+            }
+        }
+    }
+    most / UNIT
+}
+
+/// The transpose has the same singular values, rotated data have rotated loadings, and columns
+/// in another order have their loadings in that order.
+fn turned(r: &mut Report, b: &mut Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(43);
+    let base = normals(120, 6, &mut g)?;
+    let mut x = copied(&base)?;
+    // Values that are well apart, so that every component has a direction.
+    let factors = [32.0, 16.0, 8.0, 4.0, 2.0, 1.0];
+    scale_columns(&mut x, &factors)?;
+    let mut o = defaults();
+    o.centre = false;
+    let p = fit(&x, &o)?;
+    let t = transposed(&x)?;
+    let q = fit(&t, &o)?;
+    let same = values_apart(&p.values, &q.values);
+    within(&mut r, &mut b, "transpose:values", same, 100.0);
+    let u = whitened_scores(&q)?;
+    let sides = apart(&p.loadings, &u)?;
+    within(&mut r, &mut b, "transpose:loadings-are-its-scores", sides / UNIT, 1000.0);
+    // X Q has the loadings Q^T V.
+    let o = defaults();
+    let p = fit(&x, &o)?;
+    let any = normals(6, 6, &mut g)?;
+    let f = factor(&any)?;
+    let turn = thin_q(&f)?;
+    let y = multiply(&x, &turn)?;
+    let s = fit(&y, &o)?;
+    let back = transposed(&turn)?;
+    let wanted = multiply(&back, &p.loadings)?;
+    let gap = apart(&wanted, &s.loadings)?;
+    within(&mut r, &mut b, "rotated:loadings", gap / UNIT, 1000.0);
+    within(&mut r, &mut b, "rotated:values", values_apart(&p.values, &s.values), 1000.0);
+    let order = [3usize, 0, 5, 1, 4, 2];
+    let z = take_columns(&x, &order)?;
+    let m = fit(&z, &o)?;
+    let moved = take_rows(&p.loadings, &order)?;
+    let gap = apart(&moved, &m.loadings)?;
+    within(&mut r, &mut b, "permuted:loadings", gap / UNIT, 1000.0);
+    within(&mut r, &mut b, "permuted:values", values_apart(&p.values, &m.values), 100.0);
+    // The two solvers.
+    let mut quick = o;
+    quick.solver = Solver::Fast;
+    let n = fit(&x, &quick)?;
+    within(&mut r, &mut b, "solvers:values", values_apart(&p.values, &n.values), 1000.0);
+    let gap = apart(&p.loadings, &n.loadings)?;
+    within(&mut r, &mut b, "solvers:loadings", gap / UNIT, 1000.0);
+    // Whitening and back.
+    let w = whiten(&p, &p.scores)?;
+    let c = colour(&p, &w)?;
+    let d = difference(&c, &p.scores)?;
+    within(&mut r, &mut b, "whitening:and-back", norm(&d.data) / first(&p.values) / UNIT, 10.0);
+    r.expect("share of 1 needs all components", reaching(&p, 1.0) == 6);
+    r.expect("a share of 0 needs one", reaching(&p, 0.0) == 1);
+    Ok(())
+}
+
+/// The scores divided by the singular values, which are the vectors of the other side.
+fn whitened_scores(p: &Pca) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut u = copied(&p.scores)?;
+    divide_columns(&mut u, &p.values)?;
+    Ok(u)
+}

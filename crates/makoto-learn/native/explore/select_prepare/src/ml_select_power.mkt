@@ -1,0 +1,320 @@
+use ml_exp::{exp_pair, expm1};
+use ml_log::{ln_pair, log1p_pair};
+use ml_matrix::{assemble, is_valid};
+use ml_select_likelihood::{Sample, best, sample};
+use ml_select_transform::sorted_values;
+use ml_pow::pow;
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, two_product, two_sum};
+use ml_vec::{copied, filled, row_fits};
+
+const UNBOUNDED: f64 = 1.0 / 0.0;
+/// 2^-60. A relative change of this size is lost in the rounding.
+const TINY: f64 = 0.0000000000000000008673617379884035;
+
+/// 2^26. Up to this power, the square of its rounding error does not matter.
+const MOST_POWER: f64 = 67108864.0;
+/// 2^900, and 2^200 to scale a larger factor.
+const LARGE: f64 = 8452712498170643941637436558664265704301557216577944354047371344426782440907597751590676094202515006314790319892114058862117560952042968596008623655407033230534186943984081346699704282822823056848387726531379014466368452684024987821414350380272583623832617294363807973376.0;
+const UP: f64 = 1606938044258990275541962092341162602522202993782792835301376.0;
+const DOWN: f64 = 1.0 / UP;
+
+fn size(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// The exact product, also where `two_product` would overflow on the way.
+fn whole_product(m: f64, y: f64) -> Pair {
+    if size(m) < LARGE && size(y) < LARGE {
+        return two_product(m, y);
+    }
+    let p = if size(m) > size(y) { two_product(m * DOWN, y) } else { two_product(m, y * DOWN) };
+    Pair { hi: p.hi * UP, lo: p.lo * UP }
+}
+
+/// `v / m`, where `v` was divided by `m.hi` only.
+fn corrected(v: f64, m: Pair) -> f64 {
+    if m.lo == 0.0 || size(v) == UNBOUNDED { v } else { v - v * (m.lo / m.hi) }
+}
+
+/// The transformed value of the number `b` whose logarithm is `t`: `(b^m - 1) / m`, which is `t`
+/// for `m = 0`. All three are unevaluated sums.
+fn stretched(b: Pair, t: Pair, m: Pair) -> f64 {
+    let p = pair_mul(t, m);
+    if size(p.hi) < TINY || m.hi == 0.0 {
+        return t.hi;
+    }
+    if size(p.hi) <= 1.0 {
+        let e = expm1(p.hi);
+        return corrected((e + p.lo * (1.0 + e)) / m.hi, m);
+    }
+    if size(m.hi) > MOST_POWER {
+        return if p.hi < -800.0 { -1.0 / m.hi } else { (exp_pair(p) - 1.0) / m.hi };
+    }
+    // `t` is good to 2^-54 of its size only, which a large exponent would magnify. The power has
+    // no such error.
+    let w = pow(b.hi, m.hi);
+    let off = m.hi * (b.lo / b.hi) + m.lo * t.hi;
+    if w == UNBOUNDED {
+        // The quotient can still be a number. The 1 no longer matters.
+        let half = pow(b.hi, 0.5 * m.hi);
+        let v = half * (half / m.hi);
+        return if size(v) == UNBOUNDED { v } else { corrected(v + v * off, m) };
+    }
+    corrected(((w - 1.0) + w * off) / m.hi, m)
+}
+
+/// `1 + m y` before it is rounded.
+fn base(m: Pair, y: f64) -> Pair {
+    let p = whole_product(m.hi, y);
+    let s = two_sum(1.0, p.hi);
+    two_sum(s.hi, s.lo + (p.lo + m.lo * y))
+}
+
+/// The `t` with `(e^(m t) - 1) / m = y`, which is `ln(1 + m y) / m`.
+fn unstretched(y: f64, m: Pair) -> Pair {
+    let p = whole_product(m.hi, y);
+    if size(p.hi) < TINY || m.hi == 0.0 {
+        return Pair { hi: y, lo: 0.0 };
+    }
+    if size(p.hi) < 0.0009765625 {
+        // ln(1 + p) / p = 1 - p / 2 + p^2 / 3 - ..
+        let q = p.hi;
+        let s = -q * (1.0 / 2.0 - q * (1.0 / 3.0 - q * (1.0 / 4.0 - q * (1.0 / 5.0 - q / 6.0))));
+        return two_sum(y, y * s);
+    }
+    if size(p.hi) == UNBOUNDED {
+        // The 1 no longer matters, and the product need not be computed.
+        if p.hi > 0.0 && size(y) < UNBOUNDED {
+            return pair_div(pair_add(ln_pair(size(y)), ln_pair(size(m.hi))), m);
+        }
+        return Pair { hi: if p.hi > 0.0 { UNBOUNDED / m.hi } else { 0.0 / 0.0 }, lo: 0.0 };
+    }
+    if p.hi > -0.5 && p.hi < 1.0 {
+        return pair_div(log1p_pair(Pair { hi: p.hi, lo: p.lo + m.lo * y }), m);
+    }
+    let b = base(m, y);
+    if b.hi > 0.0 {
+        return pair_div(pair_add(ln_pair(b.hi), Pair { hi: b.lo / b.hi, lo: 0.0 }), m);
+    }
+    // At the end of the range `t` is infinite, and beyond it there is none.
+    Pair { hi: if b.hi == 0.0 { -UNBOUNDED / m.hi } else { 0.0 / 0.0 }, lo: 0.0 }
+}
+
+/// `e^t` for the `t` of `unstretched(y, m)`.
+fn grown(y: f64, m: Pair, t: Pair) -> f64 {
+    if t.hi != t.hi || size(t.hi) == UNBOUNDED {
+        return if t.hi == -UNBOUNDED { 0.0 } else { t.hi };
+    }
+    if size(t.hi) <= 1.0 || size(m.hi * y) < 0.0009765625 {
+        return exp_pair(t);
+    }
+    // (1 + m y)^(1 / m), with the errors of the base and of 1 / m put right to first order.
+    let r = 1.0 / m.hi;
+    let one = two_product(r, m.hi);
+    let off = ((1.0 - one.hi) - one.lo) - m.lo * r;
+    if size(m.hi * y) == UNBOUNDED {
+        let v = pow(size(y), r) * pow(size(m.hi), r);
+        return if v == UNBOUNDED { v } else { v + v * (r * (m.lo / m.hi) + t.hi * off) };
+    }
+    let b = base(m, y);
+    let w = pow(b.hi, r);
+    if w == UNBOUNDED { w } else { w + w * (r * (b.lo / b.hi) + t.hi * off) }
+}
+
+/// `e^t - 1` for the `t` of `unstretched(y, m)`.
+fn grown_less_one(y: f64, m: Pair, t: Pair) -> f64 {
+    if size(t.hi) <= 1.0 {
+        let e = expm1(t.hi);
+        return e + t.lo * (1.0 + e);
+    }
+    grown(y, m, t) - 1.0
+}
+
+fn exactly(lambda: f64) -> Pair {
+    Pair { hi: lambda, lo: 0.0 }
+}
+
+/// The transformation of Box and Cox at `1 + x`, for `x >= 0`.
+fn above(x: f64, m: Pair) -> f64 {
+    stretched(two_sum(1.0, x), log1p_pair(Pair { hi: x, lo: 0.0 }), m)
+}
+
+/// The `x` for `above(x, m) = y`.
+fn above_back(y: f64, m: Pair) -> f64 {
+    grown_less_one(y, m, unstretched(y, m))
+}
+
+pub fn forward(family: Family, lambda: f64, x: f64) -> f64 {
+    if x != x || size(x) == UNBOUNDED {
+        return 0.0 / 0.0;
+    }
+    match family {
+        Family::BoxCox => if x > 0.0 {
+            stretched(Pair { hi: x, lo: 0.0 }, ln_pair(x), exactly(lambda))
+        } else {
+            0.0 / 0.0
+        },
+        Family::YeoJohnson => if x >= 0.0 {
+            above(x, exactly(lambda))
+        } else {
+            -above(-x, two_sum(2.0, -lambda))
+        },
+    }
+}
+
+pub fn backward(family: Family, lambda: f64, y: f64) -> f64 {
+    if y != y {
+        return y;
+    }
+    match family {
+        Family::BoxCox => grown(y, exactly(lambda), unstretched(y, exactly(lambda))),
+        Family::YeoJohnson => if y >= 0.0 {
+            above_back(y, exactly(lambda))
+        } else {
+            -above_back(-y, two_sum(2.0, -lambda))
+        },
+    }
+}
+
+/// Change the present values of a row. False when one of them must be refused.
+fn change_row(family: Family, lambda: &[f64], x: &mut [f64], back: bool) -> bool
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    if lambda.len() != n {
+        return false;
+    }
+    for j in 0..n
+        invariant x.len() == n && lambda.len() == n
+    {
+        let v = x[j];
+        if v == v {
+            if size(v) == UNBOUNDED {
+                return false;
+            }
+            if back {
+                x[j] = backward(family, lambda[j], v);
+            } else {
+                let y = forward(family, lambda[j], v);
+                if y != y {
+                    return false;
+                }
+                x[j] = y;
+            }
+        }
+    }
+    true
+}
+
+fn change_rows(p: &Power, a: &mut [f64], rows: usize, cols: usize, back: bool) -> bool
+    requires a.len() == rows * cols
+    ensures a.len() == old(a).len()
+{
+    for i in 0..rows
+        invariant a.len() == rows * cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let done = change_row(p.family, &p.lambda, &mut a[i * cols..i * cols + cols], back);
+        if !done {
+            return false;
+        }
+    }
+    true
+}
+
+fn changed(p: &Power, x: &Matrix, back: bool) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, x.rows as int, x.cols as int),
+        Err(_) => true,
+    }
+{
+    if !is_valid(&x) || x.cols != p.lambda.len() {
+        return Err(Error::Shape);
+    }
+    let mut data = copied(&x.data)?;
+    let done = change_rows(&p, &mut data, x.rows, x.cols, back);
+    if !done {
+        return Err(Error::Domain);
+    }
+    Ok(assemble(data, x.rows, x.cols))
+}
+
+impl Transform for Power {
+    spec fn width(p: Power) -> int {
+        p.lambda.len()
+    }
+    fn transform(&self, x: &Matrix) -> Result<Matrix, Error>
+        uses alloc
+    {
+        if x.cols != self.lambda.len() {
+            return Err(Error::Shape);
+        }
+        changed(&self, &x, false)
+    }
+}
+
+impl Power {
+    pub fn invert(&self, y: &Matrix) -> Result<Matrix, Error> {
+        changed(&self, &y, true)
+    }
+}
+
+/// The record, for as many parameters as columns.
+fn sealed(family: Family, lambda: Vec<f64>, search: Vec<Search>, cols: usize) -> Result<
+    Power,
+    Error,
+>
+    ensures match result {
+        Ok(p) => p.lambda.len() == cols && p.search.len() == cols,
+        Err(_) => true,
+    }
+{
+    if lambda.len() == cols && search.len() == cols {
+        return Ok(Power { family: family, lambda: lambda, search: search });
+    }
+    Err(Error::Shape)
+}
+
+fn unsearched() -> Search {
+    Search { converged: false, steps: 0, slope: 0.0 }
+}
+
+pub fn with_lambda(family: Family, lambda: &[f64]) -> Result<Power, Error> {
+    let own = copied(&lambda)?;
+    let search = filled(lambda.len(), unsearched())?;
+    sealed(family, own, search, lambda.len())
+}
+
+fn searched(
+    x: &Matrix,
+    rows: &[usize],
+    family: Family,
+    lambda: &mut [f64],
+    search: &mut [Search],
+) -> Result<(), Error>
+    uses alloc
+    ensures lambda.len() == old(lambda).len() && search.len() == old(search).len()
+{
+    for j in 0..lambda.len()
+        invariant lambda.len() == old(lambda).len() && search.len() == old(search).len()
+    {
+        let values = sorted_values(&x, &rows, j)?;
+        let s = sample(&values, family)?;
+        let found = best(&s)?;
+        lambda[j] = found.lambda;
+        if j < search.len() {
+            search[j] = found.search;
+        }
+    }
+    Ok(())
+}
+
+pub fn power(x: &Matrix, rows: &[usize], family: Family) -> Result<Power, Error> {
+    let mut lambda = filled(x.cols, 1.0)?;
+    let mut search = filled(x.cols, unsearched())?;
+    searched(&x, &rows, family, &mut lambda, &mut search)?;
+    sealed(family, lambda, search, x.cols)
+}

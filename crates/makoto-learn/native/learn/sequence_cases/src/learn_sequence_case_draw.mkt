@@ -1,0 +1,561 @@
+use learn_case_draw::below;
+use learn_failure::{cloned, made, plain, put};
+use learn_hidden_graph::Layer;
+use learn_matrix::constant;
+
+/// A head with up to two coefficients.
+fn head(state: &mut u64, features: usize) -> Result<Head, Failure>
+    uses alloc
+{
+    let mut weights = made(features, 0i32)?;
+    let terms = below(&mut state, 3);
+    for k in 0..terms {
+        let n: u64 = features as% u64;
+        let j = below(&mut state, if n == 0 { 1 } else { n });
+        let w = below(&mut state, 5);
+        let at: usize = j as% usize;
+        if at < weights.len() {
+            weights[at] = (w as% i32) -% 2;
+        }
+    }
+    let kind = below(&mut state, 5);
+    let drawn = below(&mut state, 256);
+    let value: i32 = drawn as% i32;
+    let bias: i32 = match kind {
+        0 => 0,
+        1 => 0,
+        2 => value % 9 -% 4,
+        3 => -1,
+        _ => value,
+    };
+    Ok(Head { weights: weights, bias: bias })
+}
+
+fn heads(state: &mut u64, count: usize, features: usize) -> Result<Vec<Head>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Head> = vec_new();
+    for c in 0..count {
+        let one = head(&mut state, features)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// `n` coefficients, all zero but a one at `at`.
+fn unit(n: usize, at: usize) -> Result<Vec<i32>, Failure>
+    uses alloc
+{
+    let mut row = made(n, 0i32)?;
+    if at < row.len() {
+        row[at] = 1;
+    }
+    Ok(row)
+}
+
+fn steadied(heads: Vec<Head>, width: usize, features: usize) -> Result<Vec<Head>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Head> = vec_new();
+    for c in 0..heads.len() {
+        let weights = unit(features, width +% c)?;
+        if c < heads.len() {
+            put(&mut out, Head { weights: weights, bias: heads[c].bias })?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn size(state: &mut u64, most: u64) -> usize {
+    let drawn = below(&mut state, most);
+    let n: usize = drawn as% usize;
+    if n < 18446744073709551615 { n + 1 } else { 1 }
+}
+
+pub fn decoder(state: &mut u64, width: usize, channels: usize) -> Result<Decoder, Failure> {
+    if width == 0 || channels == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut length = head(&mut state, width)?;
+    let direct = below(&mut state, 3);
+    if direct > 0 {
+        let weights = unit(width, 0)?;
+        length = Head { weights: weights, bias: 0 };
+    }
+    let initial = heads(&mut state, channels, width)?;
+    let features: usize = width +% channels +% 1;
+    let mut transition = heads(&mut state, channels, features)?;
+    let steady = below(&mut state, 3);
+    if steady == 0 {
+        transition = steadied(transition, width, features)?;
+    }
+    Ok(Decoder { length: length, initial: initial, transition: transition })
+}
+
+pub fn spoil(d: &mut Decoder, kind: u64) -> Result<bool, Failure> {
+    if kind > 4 {
+        return Ok(false);
+    }
+    match kind {
+        0 => {
+            put(&mut d.length.weights, 0i32)?;
+        }
+        1 => {
+            if d.initial.len() > 0 {
+                d.initial[0].bias = 256;
+            }
+        }
+        2 => {
+            if d.transition.len() > 0 {
+                first(&mut d.transition[0].weights, 3);
+            }
+        }
+        3 => {
+            d.transition = vec_new();
+        }
+        _ => {
+            d.initial = vec_new();
+        }
+    }
+    Ok(true)
+}
+
+fn first(row: &mut [i32], x: i32) {
+    if row.len() > 0 {
+        row[0] = x;
+    }
+}
+
+fn eye(width: usize, n: usize, offset: usize) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..width {
+        let mut at: usize = n;
+        if i < n && n > 0 {
+            at = (i +% offset) % n;
+        }
+        let row = unit(n, at)?;
+        put(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+fn square(width: usize, on: bool) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    if on {
+        return eye(width, width, 0);
+    }
+    constant(width, width, 0)
+}
+
+pub fn graph_encoder(
+    state: &mut u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+    depth: usize,
+) -> Result<learn_hidden_graph::MultiNetwork, Failure> {
+    if width == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let own = below(&mut state, 4);
+    let offset = below(&mut state, 2);
+    let edges = below(&mut state, 2);
+    let mut layers: Vec<Layer> = vec_new();
+    for k in 0..depth {
+        let kept = square(width, own == 0)?;
+        let incoming = square(width, true)?;
+        let bias = made(width, 0i32)?;
+        put(&mut layers, Layer { own: kept, incoming: incoming, bias: bias })?;
+    }
+    let nodes = eye(width, node_width, offset as% usize)?;
+    let mut links = constant(width, edge_width, 0)?;
+    if edges == 0 {
+        links = eye(width, edge_width, 0)?;
+    }
+    let readout = square(width, true)?;
+    let bias = made(width, 0i32)?;
+    Ok(
+        learn_hidden_graph::MultiNetwork {
+            node_weights: nodes,
+            edge_weights: links,
+            layers: layers,
+            readout: readout,
+            bias: bias,
+        },
+    )
+}
+
+pub fn tree_encoder(state: &mut u64, fields: usize, links: usize, width: usize) -> Result<
+    learn_hidden_fold::MultiNetwork,
+    Failure,
+> {
+    if width == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let kind = below(&mut state, 4);
+    let offset = below(&mut state, 2);
+    let mut children: Vec<Vec<Vec<i32>>> = vec_new();
+    for l in 0..links {
+        let one = square(width, kind > 1 || (kind == 1 && l == 0))?;
+        put(&mut children, one)?;
+    }
+    let payload = eye(width, fields, offset as% usize)?;
+    let bias = made(width, 0i32)?;
+    let readout = square(width, true)?;
+    let output_bias = made(width, 0i32)?;
+    Ok(
+        learn_hidden_fold::MultiNetwork {
+            payload: payload,
+            children: children,
+            bias: bias,
+            readout: readout,
+            output_bias: output_bias,
+        },
+    )
+}
+
+/// Often a number below 8.
+fn small(state: &mut u64) -> u64
+    ensures result < 256
+{
+    let kind = below(&mut state, 12);
+    let value = below(&mut state, 256);
+    if kind == 0 { value } else { value % 8 }
+}
+
+fn row(state: &mut u64, n: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..n {
+        let one = small(&mut state);
+        put(&mut out, one as u8)?;
+    }
+    Ok(out)
+}
+
+pub fn graph(state: &mut u64, most: u64, node_width: usize, edge_width: usize) -> Result<
+    Graph,
+    Failure,
+> {
+    if most == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let last = below(&mut state, most);
+    let n: u64 = if last < 1000000 { last + 1 } else { 1 };
+    let m = below(&mut state, n + 1);
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        let one = row(&mut state, node_width)?;
+        put(&mut nodes, one)?;
+    }
+    let mut edges: Vec<[usize; 2]> = vec_new();
+    let mut features: Vec<Vec<u8>> = vec_new();
+    for i in 0..m {
+        let u = below(&mut state, n);
+        let v = below(&mut state, n);
+        put(&mut edges, [u as% usize, v as% usize])?;
+        let one = row(&mut state, edge_width)?;
+        put(&mut features, one)?;
+    }
+    if edge_width == 0 {
+        features = vec_new();
+    }
+    Ok(Graph { nodes: nodes, edges: edges, edge_features: features, root: 0 })
+}
+
+fn field(state: &mut u64, signed: bool) -> i64 {
+    let drawn = small(&mut state);
+    let kind = below(&mut state, 6);
+    let value: i64 = drawn as i64;
+    if !signed {
+        return value;
+    }
+    match kind {
+        0 => 0i64 -% value,
+        1 => value *% 5,
+        _ => value,
+    }
+}
+
+/// Append a postorder tree of `n` nodes.
+fn grow(
+    state: &mut u64,
+    nodes: &mut Vec<Node>,
+    n: usize,
+    fields: usize,
+    links: usize,
+    signed: bool,
+) -> Result<(), Failure>
+    uses alloc
+    decreases n
+{
+    if n == 0 {
+        return Ok(());
+    }
+    let mut left: usize = n - 1;
+    let mut children: Vec<Option<usize>> = vec_new();
+    for l in 0..links
+        invariant left < n
+    {
+        let mut part: usize = left;
+        if l + 1 < links && left < 1000000 {
+            let drawn = below(&mut state, left as u64 + 1);
+            part = drawn as% usize;
+        }
+        if part > left {
+            part = left;
+        }
+        left = left - part;
+        if part == 0 {
+            put(&mut children, None)?;
+        } else {
+            grow(&mut state, &mut nodes, part, fields, links, signed)?;
+            put(&mut children, Some(nodes.len() -% 1))?;
+        }
+    }
+    let mut payload: Vec<i64> = vec_new();
+    for f in 0..fields {
+        let one = field(&mut state, signed);
+        put(&mut payload, one)?;
+    }
+    put(&mut nodes, Node { payload: payload, children: children })
+}
+
+pub fn forest(
+    state: &mut u64,
+    trees: usize,
+    most: u64,
+    fields: usize,
+    links: usize,
+    signed: bool,
+) -> Result<Forest, Failure> {
+    if most == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut nodes: Vec<Node> = vec_new();
+    let mut roots: Vec<usize> = vec_new();
+    for t in 0..trees {
+        let last = below(&mut state, most);
+        grow(&mut state, &mut nodes, (last as% usize) +% 1, fields, links, signed)?;
+        put(&mut roots, nodes.len() -% 1)?;
+    }
+    Ok(Forest { nodes: nodes, roots: roots })
+}
+
+pub fn single(nodes: &[Node], roots: &[usize], i: usize) -> Result<Vec<Node>, Failure> {
+    let mut out: Vec<Node> = vec_new();
+    if i >= roots.len() {
+        return Ok(out);
+    }
+    let mut start: usize = 0;
+    if i > 0 {
+        start = roots[i - 1] +% 1;
+    }
+    for k in 0..nodes.len()
+        invariant nodes.len() == 0 ==> out.len() == 0
+    {
+        if start <= k && k <= roots[i] {
+            let mut children: Vec<Option<usize>> = vec_new();
+            for l in 0..nodes[k].children.len() {
+                match nodes[k].children[l] {
+                    Some(j) => {
+                        put(&mut children, Some(j -% start))?;
+                    }
+                    None => {
+                        put(&mut children, None)?;
+                    }
+                }
+            }
+            let payload = cloned(&nodes[k].payload)?;
+            put(&mut out, Node { payload: payload, children: children })?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn spoil_forest(nodes: &mut Vec<Node>, roots: &mut Vec<usize>, kind: u64) -> Result<
+    (),
+    Failure,
+> {
+    if kind > 4 || nodes.len() == 0 || roots.len() == 0 {
+        return Ok(());
+    }
+    match kind {
+        0 => {
+            if nodes[0].children.len() > 0 {
+                nodes[0].children[0] = Some(0);
+            }
+        }
+        1 => {
+            put(&mut nodes[0].payload, 1i64)?;
+        }
+        2 => {
+            if nodes[0].payload.len() > 0 {
+                nodes[0].payload[0] = 1099511627776;
+            }
+        }
+        3 => {
+            roots[0] = roots[0] +% 1;
+        }
+        _ => {
+            let dropped = ml_vec::pop(&mut roots);
+        }
+    }
+    Ok(())
+}
+
+/// Add to the first byte of a row.
+fn bump(row: &mut [u8], step: u64) {
+    if row.len() > 0 {
+        row[0] = row[0] +% (step as% u8);
+    }
+}
+
+fn bump_all(state: &mut u64, rows: &mut [Vec<u8>]) {
+    for i in 0..rows.len() {
+        let one = below(&mut state, 6);
+        bump(&mut rows[i], one);
+    }
+}
+
+fn blur(state: &mut u64, row: &mut [u8]) {
+    for c in 0..row.len() {
+        let one = below(&mut state, 256);
+        row[c] = one as% u8;
+    }
+}
+
+fn blur_all(state: &mut u64, rows: &mut [Vec<u8>]) {
+    for i in 0..rows.len() {
+        blur(&mut state, &mut rows[i]);
+    }
+}
+
+fn bump_one(rows: &mut [Vec<u8>], at: usize, step: u64) {
+    if at < rows.len() {
+        bump(&mut rows[at], step);
+    }
+}
+
+/// The first `n` rows.
+fn shortened(rows: &[Vec<u8>], n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..rows.len() {
+        if i < n {
+            let one = cloned(&rows[i])?;
+            put(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn disturb(state: &mut u64, labels: &mut Vec<Vec<Vec<u8>>>, kind: u64) -> Result<(), Failure> {
+    let n: usize = labels.len();
+    if n == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let drawn = below(&mut state, if n < 1000000 { n as u64 } else { 1 });
+    let i: usize = drawn as% usize;
+    let place = below(&mut state, 16);
+    let at: usize = place as% usize;
+    let step = below(&mut state, 4);
+    if i >= labels.len() {
+        return Ok(());
+    }
+    match kind {
+        0 => {
+            bump_one(&mut labels[i], at, step);
+        }
+        1 => {
+            for k in 0..n {
+                if k < labels.len() {
+                    bump_all(&mut state, &mut labels[k]);
+                }
+            }
+        }
+        2 => {
+            let short = shortened(&labels[i], at)?;
+            labels[i] = short;
+        }
+        3 => {
+            for k in 0..n {
+                if k < labels.len() {
+                    blur_all(&mut state, &mut labels[k]);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `n` rows of zeros.
+fn flat(n: usize, channels: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        let one = made(channels, 0u8)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+pub fn misfit(
+    state: &mut u64,
+    shape: &mut Shape,
+    labels: &mut Vec<Vec<Vec<u8>>>,
+    long: usize,
+) -> Result<(), Failure> {
+    if labels.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let kind = below(&mut state, 40);
+    match kind {
+        0 => {
+            shape.width = 0;
+        }
+        1 => {
+            shape.width = 5;
+        }
+        2 => {
+            shape.channels = 0;
+        }
+        3 => {
+            shape.channels = 9;
+        }
+        4 => {
+            shape.channels = shape.channels +% 1;
+        }
+        5 => {
+            shape.hops = 0;
+        }
+        6 => {
+            shape.hops = 9;
+        }
+        7 => {
+            shape.node_width = shape.node_width +% 1;
+        }
+        8 => {
+            shape.edge_width = 9;
+        }
+        9 => {
+            put(&mut labels, vec_new())?;
+        }
+        10 => {
+            put(&mut labels[0], vec_new())?;
+        }
+        11 => {
+            let one = flat(long, shape.channels)?;
+            labels[0] = one;
+        }
+        _ => {}
+    }
+    Ok(())
+}

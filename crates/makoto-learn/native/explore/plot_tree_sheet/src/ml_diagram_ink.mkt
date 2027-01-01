@@ -1,0 +1,62 @@
+use ml_color::{contrast, mix};
+use ml_colormap::{colors, pick};
+use ml_plot_scale::{Range, Scale, spanned, nothing, usable};
+use ml_plot_theme::hue;
+use ml_real::{is_finite, max};
+use ml_vec::push;
+
+pub fn tinted(t: &Theme, color: Rgba, w: f64) -> Rgba {
+    mix(t.paper, color, w)
+}
+
+pub fn branch(t: &Theme, slot: usize, depth: usize) -> Rgba {
+    let mut w: f64 = 0.8;
+    let most: usize = if depth > 12 { 12 } else { depth };
+    for i in 0..most {
+        w = w * 0.78;
+    }
+    tinted(&t, hue(&t, slot), max(w, 0.25))
+}
+
+pub fn on_color(t: &Theme, under: Rgba) -> Rgba {
+    if contrast(t.ink, under) >= contrast(t.paper, under) { t.ink } else { t.paper }
+}
+
+pub fn shades(t: &Theme, map: Map, values: &[f64], around: f64, light_first: bool) -> Result<
+    Shades,
+    Error,
+> {
+    let mut r = spanned(nothing(), Scale::Linear, &values);
+    if is_finite(around) && r.low <= r.high {
+        let d = max(f64_abs(r.high - around), f64_abs(around - r.low));
+        r = Range { low: around - d, high: around + d };
+    }
+    r = usable(r, Scale::Linear);
+    let table = colors(map, 257)?;
+    let missing = tinted(&t, t.quiet, 0.25);
+    if light_first {
+        return Ok(Shades { table: reversed(&table)?, low: r.low, high: r.high, missing: missing });
+    }
+    Ok(Shades { table: table, low: r.low, high: r.high, missing: missing })
+}
+
+fn reversed(all: &[Rgba]) -> Result<Vec<Rgba>, Error>
+    uses alloc
+{
+    let mut out: Vec<Rgba> = vec_new();
+    let n = all.len();
+    for i in 0..n {
+        push(&mut out, all[n - 1 - i])?;
+    }
+    Ok(out)
+}
+
+pub fn shade(s: &Shades, x: f64) -> Rgba {
+    // Halves, so that the distance of the ends does not overflow.
+    let long = 0.5 * s.high - 0.5 * s.low;
+    let c = pick(&s.table, (0.5 * x - 0.5 * s.low) / long);
+    match c {
+        Some(y) => y,
+        None => s.missing,
+    }
+}

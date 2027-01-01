@@ -1,0 +1,322 @@
+use ml_bounds::{bounds_of, common, grown, union};
+use ml_geometry::{Point, Rect, level, point};
+use ml_label::{Glyph, Span};
+use ml_paint::{Rgba, Style};
+use ml_path::Verb;
+use ml_plot_plan::{Cell, Quad, Role, Written, around, overlap, quad};
+use ml_scene::{Device, Group, Image, Page, Text, play};
+use ml_vec::push;
+
+/// The boxes of the items of a scene.
+struct Boxes {
+    items: Vec<usize>,
+    boxes: Vec<Rect>,
+    clips: Vec<Rect>,
+    symbols: Vec<Rect>,
+    full: bool,
+}
+
+const NOTHING: Rect = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+
+fn or_nothing(r: Option<Rect>) -> Rect {
+    match r {
+        Some(q) => q,
+        None => NOTHING,
+    }
+}
+
+impl Boxes {
+    fn failed(&mut self, r: Result<(), Error>) {
+        if let Err(_) = r {
+            self.full = true;
+        }
+    }
+
+    fn note(&mut self, item: usize, r: Rect)
+        uses alloc
+    {
+        let n = self.clips.len();
+        let seen = if n > 0 { common(r, self.clips[n - 1]) } else { Some(r) };
+        if let Some(q) = seen {
+            let a = push(&mut self.items, item);
+            self.failed(a);
+            let b = push(&mut self.boxes, q);
+            self.failed(b);
+        }
+    }
+}
+
+fn half_of(style: &Style) -> f64 {
+    match style.stroke {
+        Some(p) => p.width / 2.0,
+        None => 0.0,
+    }
+}
+
+impl Device for Boxes {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {}
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let done = push(&mut self.symbols, or_nothing(bounds_of(&verbs, &points)));
+        self.failed(done);
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let b = bounds_of(&verbs, &points);
+        if let Some(r) = b {
+            self.note(item, grown(r, half_of(&style)));
+        }
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        let s = if symbol < self.symbols.len() { self.symbols[symbol] } else { NOTHING };
+        let half = half_of(&style);
+        let mut all: Option<Rect> = None;
+        for i in 0..at.len() {
+            let k = if i < sizes.len() { sizes[i] } else { 1.0 };
+            let p = at[i];
+            let r = Rect {
+                left: p.x + k * s.left - half,
+                bottom: p.y + k * s.bottom - half,
+                right: p.x + k * s.right + half,
+                top: p.y + k * s.top + half,
+            };
+            all = match all {
+                Some(q) => Some(union(q, r)),
+                None => Some(r),
+            };
+        }
+        if let Some(r) = all {
+            self.note(item, r);
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        self.note(item, image.place);
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {}
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {}
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {}
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let n = self.clips.len();
+        let mut r = Rect { left: -1e9, bottom: -1e9, right: 1e9, top: 1e9 };
+        if n > 0 {
+            r = self.clips[n - 1];
+        }
+        if group.clip != None {
+            r = or_nothing(common(r, or_nothing(bounds_of(&verbs, &points))));
+        }
+        let done = push(&mut self.clips, r);
+        self.failed(done);
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        let last = ml_vec::pop(&mut self.clips);
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}
+
+fn number(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.hex(f64_to_bits(x), 16);
+}
+
+fn whole(b: &mut Buffer, n: usize)
+    uses alloc
+{
+    b.byte(32);
+    b.uint(n as u64);
+}
+
+fn sides(b: &mut Buffer, r: Rect)
+    uses alloc
+{
+    number(&mut b, r.left);
+    number(&mut b, r.bottom);
+    number(&mut b, r.right);
+    number(&mut b, r.top);
+    b.byte(10);
+}
+
+fn code(r: Role) -> usize {
+    match r {
+        Role::Below => 0,
+        Role::Beside => 1,
+        Role::Bar => 2,
+        Role::NameBelow => 3,
+        Role::NameBeside => 4,
+        Role::NameBar => 5,
+        Role::Power => 6,
+        Role::Title => 7,
+        Role::Letter => 8,
+        Role::Heading => 9,
+        Role::Key => 10,
+        Role::Note => 11,
+    }
+}
+
+fn texts_of(b: &mut Buffer, cell: usize, texts: &[Written])
+    uses alloc
+{
+    for i in 0..texts.len() {
+        let q = quad(&texts[i].label, texts[i].spot);
+        b.text("text");
+        whole(&mut b, cell);
+        whole(&mut b, code(texts[i].role));
+        number(&mut b, q.corner.x);
+        number(&mut b, q.corner.y);
+        number(&mut b, q.width);
+        number(&mut b, q.height);
+        number(&mut b, q.turn.cos);
+        number(&mut b, q.turn.sin);
+        b.byte(10);
+    }
+}
+
+pub fn record(b: &mut Buffer, d: &Drawn, n: usize, width: f64, height: f64) -> Result<(), Error> {
+    b.text("figure");
+    whole(&mut b, n);
+    number(&mut b, width);
+    number(&mut b, height);
+    b.byte(10);
+    texts_of(&mut b, 9999, &d.heading);
+    for i in 0..d.cells.len() {
+        texts_of(&mut b, i, &d.cells[i].texts);
+        b.text("plot");
+        whole(&mut b, i);
+        sides(&mut b, d.cells[i].plot);
+        if let Some(r) = d.cells[i].bar {
+            b.text("bar");
+            whole(&mut b, i);
+            sides(&mut b, r);
+        }
+        if let Some(r) = d.cells[i].key {
+            b.text("key");
+            whole(&mut b, i);
+            sides(&mut b, r);
+        }
+    }
+    let mut boxes = Boxes {
+        items: vec_new(),
+        boxes: vec_new(),
+        clips: vec_new(),
+        symbols: vec_new(),
+        full: false,
+    };
+    play(&d.scene, &mut boxes)?;
+    if boxes.full {
+        return Err(Error::Memory);
+    }
+    for i in 0..boxes.boxes.len() {
+        if i < boxes.items.len() {
+            b.text("item");
+            whole(&mut b, boxes.items[i]);
+            sides(&mut b, boxes.boxes[i]);
+        }
+    }
+    Ok(())
+}
+
+fn beyond(r: Rect, width: f64, height: f64) -> bool {
+    r.left < 0.0 || r.bottom < 0.0 || r.right > width || r.top > height
+}
+
+fn box_of(r: Rect) -> Quad {
+    Quad {
+        corner: point(r.left, r.bottom),
+        width: r.right - r.left,
+        height: r.top - r.bottom,
+        turn: level(),
+    }
+}
+
+/// Texts of `a` over texts of `b`, or over one another if they are the same.
+fn clashes(a: &[Written], b: &[Written], same: bool) -> usize {
+    let mut n: usize = 0;
+    for i in 0..a.len() {
+        let q = quad(&a[i].label, a[i].spot);
+        for j in 0..b.len() {
+            if (!same || j < i) && overlap(q, quad(&b[j].label, b[j].spot)) {
+                n = n +% 1;
+            }
+        }
+    }
+    n
+}
+
+/// Texts that leave the page or stand on a plot without being meant to.
+fn astray(texts: &[Written], cells: &[Cell], width: f64, height: f64) -> usize {
+    let mut n: usize = 0;
+    for i in 0..texts.len() {
+        let q = quad(&texts[i].label, texts[i].spot);
+        if beyond(around(q), width, height) {
+            n = n +% 1;
+        }
+        let free = match texts[i].role {
+            Role::Key => true,
+            Role::Note => true,
+            _ => false,
+        };
+        for j in 0..cells.len() {
+            if !free && overlap(q, box_of(cells[j].plot)) {
+                n = n +% 1;
+            }
+        }
+    }
+    n
+}
+
+pub fn faults(d: &Drawn, width: f64, height: f64) -> usize {
+    let mut n = clashes(&d.heading, &d.heading, true)
+        +% astray(&d.heading, &d.cells, width, height);
+    for i in 0..d.cells.len() {
+        n = n +% clashes(&d.cells[i].texts, &d.heading, false);
+        n = n +% astray(&d.cells[i].texts, &d.cells, width, height);
+        if beyond(d.cells[i].plot, width, height) {
+            n = n +% 1;
+        }
+        for j in 0..d.cells.len() {
+            if j <= i {
+                n = n +% clashes(&d.cells[i].texts, &d.cells[j].texts, i == j);
+            }
+        }
+    }
+    n
+}

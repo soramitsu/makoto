@@ -1,0 +1,152 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_outlier::{Flagged, Rule};
+use ml_vec::within;
+
+/// What the rules of a survey said: an outcome for each rule and column, a finding for each flag,
+/// and a table of marks from which the rows are counted and ordered. `ml_outlier_survey` has the
+/// numbers of the rules.
+
+/// The number of rules.
+pub const RULES: usize = 7;
+
+/// Stands for all columns in an outcome or a finding.
+pub const ALL: usize = 18446744073709551615;
+
+/// What became of a rule.
+#[derive(Copy)]
+pub enum State {
+    Ran,
+    /// All values of the column are equal, or no column varies.
+    Constant,
+    /// Fewer than three values, or fewer rows than the rule needs.
+    TooFew,
+    /// The spread that the rule divides by is 0, because half of the values are equal.
+    NoScale,
+    /// Half of the rows lie on a line, a plane or a flat space of higher dimension, as far as their
+    /// covariance can tell. The robust distance also ends here when so many rows have wild numbers
+    /// that no half of them has a usable covariance.
+    Flat,
+    /// More rows than the plan allows.
+    TooMany,
+    /// A number is so large that a distance overflows.
+    Overflow,
+}
+
+#[derive(Copy)]
+pub struct Outcome {
+    /// The number of the rule, from 0 to 6.
+    pub number: usize,
+    pub rule: Rule,
+    /// The column, or `ALL`.
+    pub column: usize,
+    pub state: State,
+    /// The threshold, and a NaN when the rule did not run.
+    pub threshold: f64,
+    pub flagged: usize,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// One flag.
+#[derive(Copy)]
+pub struct Finding {
+    pub row: usize,
+    pub number: usize,
+    pub rule: Rule,
+    /// The column, or `ALL`.
+    pub column: usize,
+    /// The number in the table, and a NaN for a rule on whole rows.
+    pub value: f64,
+    pub score: f64,
+    pub threshold: f64,
+}
+
+/// What the rules have said so far. `marks` has `RULES` places for each row.
+pub struct Book {
+    pub outcomes: Vec<Outcome>,
+    pub findings: Vec<Finding>,
+    pub marks: Vec<bool>,
+}
+
+/// An empty book for `rows` rows.
+pub fn open_book(rows: usize) -> Result<Book, Error>
+    uses alloc;
+
+/// Enter a rule that had no vote.
+pub fn excuse(book: &mut Book, number: usize, rule: Rule, column: usize, state: State) -> Result<
+    (),
+    Error,
+>
+    uses alloc;
+
+/// Enter the flags of a rule. `values` is the column, or empty for a rule on whole rows.
+pub fn enter(book: &mut Book, number: usize, column: usize, values: &[f64], f: &Flagged) -> Result<
+    (),
+    Error,
+>
+    uses alloc;
+
+/// Enter the flags of a rule on one variable, or `State::NoScale` when its scale is 0.
+pub fn enter_scaled(
+    book: &mut Book,
+    number: usize,
+    column: usize,
+    values: &[f64],
+    f: &Flagged,
+) -> Result<(), Error>
+    uses alloc;
+
+/// Enter the record of a rule on the rows `complete` of a table of `n`.
+pub fn enter_rows(
+    book: &mut Book,
+    number: usize,
+    f: &Flagged,
+    complete: &[usize],
+    n: usize,
+) -> Result<(), Error>
+    uses alloc;
+
+/// Enter `state` for `Error::Domain`, which says that the data do not suit the rule. Any other
+/// error is the result.
+pub fn refuse(book: &mut Book, number: usize, rule: Rule, e: Error, state: State) -> Result<
+    (),
+    Error,
+>
+    uses alloc;
+
+/// How many rules marked each of `rows` rows.
+pub fn counted(marks: &[bool], rows: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows,
+        Err(_) => true,
+    };
+
+example counted([true, false, true, false, false, false, false], 1) == Ok([2]);
+example counted([true, false, true, false, false, false, false], 1) != Ok([2, 0]);
+
+/// The rows with a count from 1 to `RULES`, by falling count and rising row.
+pub fn ordered(counts: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => within(v@, counts.len()),
+        Err(_) => true,
+    };
+
+example ordered([0, 2, 1, 2]) == Ok([1, 3, 2]);
+example ordered([0, 2, 1, 2]) != Ok([4]);
+
+/// Append the reason that a state gives, such as `half of the values are equal`.
+pub fn describe_state(b: &mut Buffer, state: State)
+    uses alloc
+    ensures !b.full ==> b.data.len() > old(b).data.len();
+
+example describe_state(
+    Buffer { data: [], full: false } => Buffer { data: [114, 97, 110], full: false },
+    State::Ran,
+);
+example describe_state(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    State::Ran,
+) forbids ();

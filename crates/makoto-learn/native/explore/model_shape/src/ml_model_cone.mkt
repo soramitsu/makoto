@@ -1,0 +1,251 @@
+use ml_matrix::{is_valid, zeros};
+use ml_model_columns::choose_among;
+use ml_qr::{factor, solve, upper};
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+
+/// The least part of a column, relative to its norm, that must be left beside the columns before
+/// it. A penalized spline with the least penalty keeps more than ten times as much.
+const LEAST_PART: f64 = 1e-10;
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { ml_real::NAN }
+}
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+fn is_held(held: &[bool], j: usize) -> bool {
+    j >= held.len() || held[j]
+}
+
+fn hold(held: &mut [bool], j: usize, v: bool)
+    ensures held.len() == old(held).len()
+{
+    if j < held.len() {
+        held[j] = v;
+    }
+}
+
+/// Solve for the unknowns that are not held. The others get 0.
+fn solve_open(a: &Matrix, b: &[f64], held: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let p = a.cols;
+    let mut open: Vec<usize> = vec_new();
+    for j in 0..p {
+        if !is_held(&held, j) {
+            push(&mut open, j)?;
+        }
+    }
+    let n = open.len();
+    let mut out = filled(p, 0.0)?;
+    if n == 0 {
+        return Ok(out);
+    }
+    let mut own = zeros(a.rows, n)?;
+    for i in 0..a.rows {
+        for k in 0..n {
+            if k < open.len() {
+                let v = cell(&a.data, i *% p +% open[k]);
+                set(&mut own.data, i *% n +% k, v);
+            }
+        }
+    }
+    let f = factor(&own)?;
+    let s = solve(&f, &b)?;
+    for k in 0..n {
+        if k < open.len() {
+            let v = cell(&s, k);
+            set(&mut out, open[k], v);
+        }
+    }
+    Ok(out)
+}
+
+/// `b - A z`, and for each row the size of the numbers in it.
+fn rest(a: &Matrix, b: &[f64], z: &[f64], left: &mut [f64], sizes: &mut [f64])
+    ensures left.len() == old(left).len()
+    ensures sizes.len() == old(sizes).len()
+{
+    for i in 0..a.rows {
+        let mut s = cell(&b, i);
+        let mut size = f64_abs(s);
+        for k in 0..z.len() {
+            let t = cell(&a.data, i *% a.cols +% k) * z[k];
+            s = s - t;
+            size = size + f64_abs(t);
+        }
+        set(&mut left, i, s);
+        set(&mut sizes, i, size);
+    }
+}
+
+/// The held unknown whose growth from 0 lowers the sum most, measured in the units of its column.
+/// The number of unknowns when there is none beyond rounding.
+fn entering(a: &Matrix, b: &[f64], z: &[f64], held: &[bool]) -> Result<usize, Error>
+    uses alloc
+{
+    let p = a.cols;
+    let mut left = filled(a.rows, 0.0)?;
+    let mut sizes = filled(a.rows, 0.0)?;
+    rest(&a, &b, &z, &mut left, &mut sizes);
+    let mut best = 0.0;
+    let mut at = p;
+    for j in 0..p {
+        if is_held(&held, j) {
+            let mut s = 0.0;
+            let mut size = 0.0;
+            let mut square = 0.0;
+            for i in 0..a.rows {
+                let v = cell(&a.data, i *% p +% j);
+                s = s + v * cell(&left, i);
+                size = size + f64_abs(v) * cell(&sizes, i);
+                square = square + v * v;
+            }
+            let unit = f64_sqrt(square);
+            if s > 1e-13 * size && s / unit > best {
+                best = s / unit;
+                at = j;
+            }
+        }
+    }
+    Ok(at)
+}
+
+/// Hold every unknown from `free` on that is not positive. Returns whether there was one.
+fn hold_negative(z: &[f64], held: &mut [bool], free: usize) -> bool
+    ensures held.len() == old(held).len()
+{
+    let mut any = false;
+    for j in 0..z.len() {
+        if j >= free && !is_held(&held, j) && !(z[j] > 0.0) {
+            hold(&mut held, j, true);
+            any = true;
+        }
+    }
+    any
+}
+
+/// How far to go from `z` to `s` before an unknown from `free` on becomes negative.
+fn reach(z: &[f64], s: &[f64], held: &[bool], free: usize) -> f64 {
+    let mut t = 1.0;
+    for j in 0..z.len() {
+        let v = cell(&s, j);
+        if j >= free && !is_held(&held, j) && !(v > 0.0) {
+            let u = z[j] / (z[j] - v);
+            if u < t {
+                t = u;
+            }
+        }
+    }
+    t
+}
+
+/// Whether every column has a part of its own.
+fn has_own(a: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    if a.rows < a.cols {
+        return Ok(false);
+    }
+    let f = factor(&a)?;
+    let r = upper(&f)?;
+    let found = choose_among(&r, a.rows, LEAST_PART)?;
+    Ok(found.aliased.len() == 0)
+}
+
+pub fn least(a: &Matrix, b: &[f64], free: usize, start: &[bool]) -> Result<Corner, Error> {
+    if !is_valid(&a) || b.len() != a.rows || start.len() != a.cols {
+        return Err(Error::Shape);
+    }
+    if !(has_own(&a)?) {
+        return Err(Error::Domain);
+    }
+    let c = solved(&a, &b, free, &start)?;
+    if c.z.len() != a.cols || c.held.len() != a.cols {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn solved(a: &Matrix, b: &[f64], free: usize, start: &[bool]) -> Result<Corner, Error>
+    uses alloc
+{
+    let p = a.cols;
+    let mut held = filled(p, false)?;
+    for j in 0..p {
+        hold(&mut held, j, j >= free && is_held(&start, j));
+    }
+    let mut solutions: usize = 0;
+    // From the guess to a point that is allowed.
+    let mut z = filled(p, 0.0)?;
+    for _k in 0..p +% 1 {
+        z = solve_open(&a, &b, &held)?;
+        solutions = solutions +% 1;
+        let any = hold_negative(&z, &mut held, free);
+        if !any {
+            break;
+        }
+    }
+    let limit = 60 *% p;
+    let mut finished = false;
+    for _round in 0..limit +% 1 {
+        if solutions > limit {
+            break;
+        }
+        let j = entering(&a, &b, &z, &held)?;
+        if j >= p {
+            finished = true;
+            break;
+        }
+        hold(&mut held, j, false);
+        let mut settled = false;
+        for _k in 0..p +% 1 {
+            if settled {
+                break;
+            }
+            let s = solve_open(&a, &b, &held)?;
+            solutions = solutions +% 1;
+            let t = reach(&z, &s, &held, free);
+            for i in 0..z.len() {
+                let v = cell(&z, i) + t * (cell(&s, i) - cell(&z, i));
+                set(&mut z, i, v);
+            }
+            if t < 1.0 {
+                drop_least(&mut z, &mut held, free);
+            } else {
+                settled = true;
+            }
+        }
+    }
+    Ok(Corner { z: z, held: held, solutions: solutions, finished: finished })
+}
+
+/// Hold the unknowns that have come down to 0, at least the smallest one.
+fn drop_least(z: &mut [f64], held: &mut [bool], free: usize)
+    ensures z.len() == old(z).len()
+    ensures held.len() == old(held).len()
+{
+    let mut low = INFINITY;
+    let mut at = z.len();
+    for j in 0..z.len() {
+        if j >= free && !is_held(&held, j) && z[j] < low {
+            low = z[j];
+            at = j;
+        }
+    }
+    for j in 0..z.len()
+        invariant z.len() == old(z).len() && held.len() == old(held).len()
+    {
+        if j >= free && !is_held(&held, j) && (j == at || !(z[j] > 0.0)) {
+            hold(&mut held, j, true);
+            z[j] = 0.0;
+        }
+    }
+}

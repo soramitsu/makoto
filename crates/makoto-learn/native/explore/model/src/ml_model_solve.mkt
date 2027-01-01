@@ -1,0 +1,245 @@
+use ml_matrix::{assemble, copied, identity, zeros};
+use ml_matrix_cells::{cell_fits, read_column, write_row};
+use ml_matrix_parts::take_columns;
+use ml_matrix_triangular::upper_many;
+use ml_model_columns::choose_among;
+use ml_model_frame::is_shaped;
+use ml_model_refine::refine;
+use ml_qr::{Qr, factors_of};
+use ml_vec::{fill, filled};
+use ml_vector::norm;
+
+/// Zero the factors below the tolerance.
+fn clear_small(z: &mut [f64], tolerance: f64) {
+    for j in 0..z.len() {
+        if f64_abs(z[j]) <= tolerance {
+            z[j] = 0.0;
+        }
+    }
+}
+
+/// Write column `at` of the whole table as a combination of the kept columns into `z`.
+fn express(
+    q: &Qr,
+    f: &Frame,
+    a: &[f64],
+    k: usize,
+    at: usize,
+    tolerance: f64,
+    z: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int) && at < f.a.cols
+    requires factors_of(q, f.a.rows as int, k as int) && k <= f.a.rows
+    requires a.len() == f.a.rows * k && z.len() == k
+    ensures z.len() == old(z).len()
+{
+    let m = f.a.rows;
+    let mut column = filled(m, 0.0)?;
+    read_column(&f.a.data, m, f.a.cols, at, &mut column);
+    let mut r = filled(m, 0.0)?;
+    fill(&mut z, 0.0);
+    refine(&q, &a, m, k, &f.weights, &f.roots, &column, &mut z, &mut r)?;
+    clear_small(&mut z, tolerance);
+    Ok(())
+}
+
+/// The factors for every aliased column.
+fn express_all(q: &Qr, f: &Frame, a: &[f64], k: usize, aliased: &[usize], tolerance: f64) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+    requires factors_of(q, f.a.rows as int, k as int) && k <= f.a.rows
+    requires a.len() == f.a.rows * k
+    ensures match result {
+        Ok(t) => shaped(t, aliased.len(), k as int),
+        Err(_) => true,
+    }
+{
+    let n = aliased.len();
+    let mut out = zeros(n, k)?;
+    let mut z = filled(k, 0.0)?;
+    for i in 0..n
+        invariant z.len() == k
+        invariant shaped(out, n as int, k as int)
+    {
+        let at = aliased[i];
+        if at < f.a.cols {
+            express(&q, &f, &a, k, at, tolerance, &mut z)?;
+            write_row(&mut out.data, n, k, i, &z);
+            proof {
+                assert shaped(out, n as int, k as int);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The norms of the columns of the triangle.
+fn triangle_norms(r: &[f64], m: usize, k: usize, column: &mut [f64], out: &mut [f64])
+    requires r.len() == m * k && k <= m && column.len() == k && out.len() == k
+{
+    for j in 0..k {
+        for i in 0..j + 1 {
+            proof {
+                cell_fits(i as int, j as int, m as int, k as int);
+            }
+            column[i] = r[i * k + j];
+        }
+        out[j] = norm(&column[0..j + 1]);
+    }
+}
+
+fn inverted(r: &[f64], m: usize, k: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires r.len() == m * k && k <= m
+    ensures match result {
+        Ok(x) => shaped(x, k as int, k as int),
+        Err(_) => true,
+    }
+{
+    let mut x = identity(k)?;
+    upper_many(&r, m, k, false, &mut x.data, k, k);
+    proof {
+        assert shaped(x, k as int, k as int);
+    }
+    Ok(x)
+}
+
+/// The solution with the kept columns `a` and the factors `q` of the weighted ones.
+fn solved(f: &Frame, a: &Matrix, q: &Qr, chosen: Choice, tolerance: f64) -> Result<Solution, Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+    requires shaped(a, f.a.rows as int, chosen.kept.len()) && chosen.kept.len() <= f.a.rows
+    requires factors_of(q, f.a.rows as int, chosen.kept.len())
+    ensures match result {
+        Ok(s) => solves(s, f.a.rows as int, chosen.kept.len()),
+        Err(_) => true,
+    }
+{
+    let (m, k) = (f.a.rows, a.cols);
+    let whole = parts(&f, &a, &q, chosen, tolerance)?;
+    sealed(whole, m, k)
+}
+
+/// The solution before its lengths are tested.
+fn parts(f: &Frame, a: &Matrix, q: &Qr, chosen: Choice, tolerance: f64) -> Result<Solution, Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+    requires shaped(a, f.a.rows as int, chosen.kept.len()) && chosen.kept.len() <= f.a.rows
+    requires factors_of(q, f.a.rows as int, chosen.kept.len())
+{
+    let (m, k) = (f.a.rows, a.cols);
+    let mut z = filled(k, 0.0)?;
+    let mut r = filled(m, 0.0)?;
+    let done = refine(&q, &a.data, m, k, &f.weights, &f.roots, &f.b, &mut z, &mut r)?;
+    let aliases = express_all(&q, &f, &a.data, k, &chosen.aliased, tolerance)?;
+    let root = inverted(&q.factors.data, m, k)?;
+    let mut spare = filled(k, 0.0)?;
+    let mut norms = filled(k, 0.0)?;
+    triangle_norms(&q.factors.data, m, k, &mut spare, &mut norms);
+    let thin = thin(&q, m, k)?;
+    Ok(
+        Solution {
+            choice: chosen,
+            aliases: aliases,
+            z: z,
+            residuals: r,
+            q: thin,
+            root: root,
+            norms: norms,
+            steps: done.steps,
+            settled: done.settled,
+            perfect: done.perfect,
+        },
+    )
+}
+
+/// `s` when its parts fit together for `m` observations and `k` columns.
+fn sealed(s: Solution, m: usize, k: usize) -> Result<Solution, Error>
+    ensures match result {
+        Ok(t) => solves(t, m as int, k as int),
+        Err(_) => true,
+    }
+{
+    if !is_solved(&s, m) || s.choice.kept.len() != k {
+        return Err(Error::Shape);
+    }
+    Ok(s)
+}
+
+pub fn is_solved(s: &Solution, m: usize) -> bool {
+    let k = s.choice.kept.len();
+    if s.z.len() != k || s.norms.len() != k || s.residuals.len() != m {
+        return false;
+    }
+    if !is_shaped(&s.q, m, k) || !is_shaped(&s.root, k, k) {
+        return false;
+    }
+    is_shaped(&s.aliases, s.choice.aliased.len(), k)
+}
+
+/// `ml_qr::thin_q` with the number of columns that is known here.
+fn thin(q: &Qr, m: usize, k: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => shaped(t, m as int, k as int),
+        Err(_) => true,
+    }
+{
+    let t = ml_qr::thin_q(&q)?;
+    if !is_shaped(&t, m, k) {
+        return Err(Error::Shape);
+    }
+    Ok(t)
+}
+
+/// The frame's columns times the square roots of the weights.
+fn weighted(a: &Matrix, roots: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(w) => shaped(w, a.rows as int, a.cols as int),
+        Err(_) => true,
+    }
+{
+    let mut w = copied(&a)?;
+    ml_matrix_columns::scale_rows(&mut w, &roots)?;
+    proof {
+        assert shaped(w, a.rows as int, a.cols as int);
+    }
+    Ok(w)
+}
+
+pub fn orthogonal(a: &Matrix, roots: &[f64]) -> Result<Orthogonal, Error> {
+    let w = weighted(&a, &roots)?;
+    let q = ml_qr::factor(&w)?;
+    let (m, k) = (a.rows, a.cols);
+    if k > m || !is_shaped(&q.factors, m, k) {
+        return Err(Error::Shape);
+    }
+    let whole = Orthogonal { q: thin(&q, m, k)?, root: inverted(&q.factors.data, m, k)? };
+    if !is_shaped(&whole.q, m, k) || !is_shaped(&whole.root, k, k) {
+        return Err(Error::Shape);
+    }
+    Ok(whole)
+}
+
+pub fn solve(f: &Frame, tolerance: f64) -> Result<Solution, Error> {
+    let w = weighted(&f.a, &f.roots)?;
+    let q = ml_qr::factor(&w)?;
+    let r = ml_qr::upper(&q)?;
+    let chosen = choose_among(&r, f.a.rows, tolerance)?;
+    let count = chosen.kept.len();
+    if count > f.a.rows || count > f.a.cols {
+        return Err(Error::Limit);
+    }
+    if count == f.a.cols {
+        return solved(&f, &f.a, &q, chosen, tolerance);
+    }
+    let a = take_columns(&f.a, &chosen.kept)?;
+    let part = weighted(&a, &f.roots)?;
+    let short = ml_qr::factor(&part)?;
+    solved(&f, &a, &short, chosen, tolerance)
+}

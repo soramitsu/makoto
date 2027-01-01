@@ -1,0 +1,274 @@
+use learn_failure::{made, plain, put};
+use learn_model_int::{abs_diff, max, middle, min};
+use ml_sort::argsort;
+
+#[derive(Copy)]
+struct Segment {
+    first: i64,
+    last: i64,
+    low: i64,
+    high: i64,
+}
+
+#[derive(Copy)]
+struct Side {
+    feature: usize,
+    threshold: i64,
+    left: bool,
+}
+
+// A distinct key must be kept together. Merge the whole group into the last
+// interval when its labels still admit a common output. The longest feasible
+// prefix cannot cost more later intervals than a shorter prefix.
+fn append_group(pieces: &mut Vec<Segment>, group: Segment, width: u64, limit: usize) -> Result<
+    bool,
+    Failure,
+>
+    uses alloc
+{
+    if abs_diff(group.high, group.low) > width {
+        return Ok(false);
+    }
+    let n = pieces.len();
+    if n > 0 {
+        let prev = pieces[n - 1];
+        let low = min(prev.low, group.low);
+        let high = max(prev.high, group.high);
+        if abs_diff(high, low) <= width {
+            pieces[n - 1] = Segment { first: prev.first, last: group.last, low: low, high: high };
+            return Ok(true);
+        }
+    }
+    if n >= limit {
+        return Ok(false);
+    }
+    put(&mut pieces, group)?;
+    Ok(true)
+}
+
+fn keep(row: &Sample, side: Option<Side>) -> bool {
+    match side {
+        Some(s) => s.feature < row.x.len() && (row.x[s.feature] <= s.threshold) == s.left,
+        None => true,
+    }
+}
+
+fn segments(
+    rows: &[Sample],
+    order: &[usize],
+    feature: usize,
+    side: Option<Side>,
+    width: u64,
+    limit: usize,
+) -> Result<Vec<Segment>, Failure>
+    uses alloc
+{
+    let mut pieces: Vec<Segment> = vec_new();
+    let mut pending: Option<Segment> = None;
+    for i in 0..order.len() {
+        let k = order[i];
+        if k >= rows.len() || feature >= rows[k].x.len() {
+            return Err(plain(Error::Shape));
+        }
+        if !keep(&rows[k], side) {
+            continue;
+        }
+        let x = rows[k].x[feature];
+        let y = rows[k].y;
+        match pending {
+            Some(g) => {
+                if g.first == x {
+                    pending = Some(Segment {
+                        first: x,
+                        last: x,
+                        low: min(g.low, y),
+                        high: max(g.high, y),
+                    });
+                    continue;
+                }
+                let fits = append_group(&mut pieces, g, width, limit)?;
+                if !fits {
+                    return Ok(vec_new());
+                }
+            }
+            None => {}
+        }
+        pending = Some(Segment { first: x, last: x, low: y, high: y });
+    }
+    match pending {
+        Some(g) => {
+            let fits = append_group(&mut pieces, g, width, limit)?;
+            if !fits {
+                return Ok(vec_new());
+            }
+        }
+        None => {}
+    }
+    Ok(pieces)
+}
+
+fn balance(feature: usize, pieces: &[Segment]) -> Result<Tree, Failure>
+    uses alloc
+    decreases pieces.len()
+{
+    if pieces.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    if pieces.len() == 1 {
+        return Tree::constant(middle(pieces[0].low, pieces[0].high));
+    }
+    let half = pieces.len() / 2;
+    let cut = middle(pieces[half - 1].last, pieces[half].first);
+    let left = balance(feature, &pieces[0..half])?;
+    let right = balance(feature, &pieces[half..])?;
+    Tree::split(feature, cut, &left, &right)
+}
+
+fn projected(
+    rows: &[Sample],
+    columns: &[Vec<usize>],
+    side: Option<Side>,
+    width: u64,
+    limit: usize,
+) -> Result<Option<(usize, Tree)>, Failure>
+    uses alloc
+{
+    let mut best: Vec<Segment> = vec_new();
+    let mut feature: usize = 0;
+    let mut budget = limit;
+    for j in 0..columns.len() {
+        let found = segments(&rows, &columns[j], j, side, width, budget)?;
+        if found.len() > 0 {
+            budget = found.len() - 1;
+            feature = j;
+            best = found;
+            if budget == 0 {
+                break;
+            }
+        }
+    }
+    if best.len() == 0 {
+        return Ok(None);
+    }
+    let tree = balance(feature, &best)?;
+    Ok(Some((best.len(), tree)))
+}
+
+fn key(rows: &[Sample], i: usize, j: usize) -> Result<i64, Failure> {
+    if i >= rows.len() || j >= rows[i].x.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(rows[i].x[j])
+}
+
+// Admit the entire root sweep or none of it. Each child can use one cut.
+fn lookahead(rows: &[Sample], columns: &[Vec<usize>], width: u64, limit: usize) -> Result<
+    Option<Tree>,
+    Failure,
+>
+    uses alloc
+{
+    if rows.len() == 0 || columns.len() < 2 || limit <= 3 {
+        return Ok(None);
+    }
+    let mut remaining: usize = 4194304 / rows.len() / columns.len() / 2;
+    for j in 0..columns.len() {
+        for k in 0..columns[j].len() {
+            if k > 0 && key(&rows, columns[j][k - 1], j)? != key(&rows, columns[j][k], j)? {
+                if remaining == 0 {
+                    return Ok(None);
+                }
+                remaining = remaining - 1;
+            }
+        }
+    }
+    let mut best: Option<Tree> = None;
+    let mut leaves = limit;
+    for j in 0..columns.len() {
+        for k in 0..columns[j].len() {
+            if k == 0 {
+                continue;
+            }
+            let a = key(&rows, columns[j][k - 1], j)?;
+            let b = key(&rows, columns[j][k], j)?;
+            if a == b {
+                continue;
+            }
+            let cut = middle(a, b);
+            let left = Side { feature: j, threshold: cut, left: true };
+            let right = Side { feature: j, threshold: cut, left: false };
+            let (n, l) = match projected(&rows, &columns, Some(left), width, 2)? {
+                Some(t) => t,
+                None => {
+                    continue;
+                }
+            };
+            let (m, r) = match projected(&rows, &columns, Some(right), width, 2)? {
+                Some(t) => t,
+                None => {
+                    continue;
+                }
+            };
+            if n <= 2 && m <= 2 && n + m < leaves {
+                leaves = n + m;
+                best = Some(Tree::split(j, cut, &l, &r)?);
+                if leaves == 3 {
+                    return Ok(best);
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+fn levels(leaves: usize) -> usize {
+    let mut span: usize = 1;
+    for i in 0..9usize {
+        if span >= leaves {
+            return i;
+        }
+        span = span *% 2;
+    }
+    9
+}
+
+fn bound(best: &Option<(usize, Tree)>) -> usize {
+    match best {
+        Some(t) => t.0,
+        None => 257usize,
+    }
+}
+
+pub fn fit(rows: &[Sample], error: u32) -> Result<Option<(usize, Tree)>, Failure> {
+    if rows.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut columns: Vec<Vec<usize>> = vec_new();
+    for j in 0..rows[0].x.len() {
+        let mut keys = made(rows.len(), 0i64)?;
+        for i in 0..rows.len() {
+            if i >= keys.len() {
+                return Err(plain(Error::Shape));
+            }
+            keys[i] = key(&rows, i, j)?;
+        }
+        match argsort(&keys) {
+            Ok(order) => {
+                put(&mut columns, order)?;
+            }
+            Err(e) => {
+                return Err(plain(e));
+            }
+        }
+    }
+    let width: u64 = 2 * (error as u64);
+    let best = projected(&rows, &columns, None, width, 256)?;
+    let limit = bound(&best);
+    match lookahead(&rows, &columns, width, limit)? {
+        Some(t) => Ok(Some((2, t))),
+        None => match best {
+            Some(pair) => Ok(Some((levels(pair.0), pair.1.copied()?))),
+            None => Ok(None),
+        },
+    }
+}

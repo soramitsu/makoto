@@ -1,0 +1,46 @@
+/// The most colours of an indexed image.
+pub const COLORS: usize = 256;
+
+/// The different colours of an image and the way back from a colour to its index. A colour is
+/// `alpha * 2^24 + red * 2^16 + green * 2^8 + blue`.
+pub struct Palette {
+    /// The colours in ascending order, so that the opaque ones come last. Only the first
+    /// `count` entries are colours.
+    pub colors: [u32; 256],
+    pub count: usize,
+    /// A hash table of 1 plus the index of a colour. An empty slot holds 0.
+    pub slots: [u16; 1024],
+}
+
+/// The colour of the pixel of `channels` bytes at `at`: 1 for grey, 3 for red, green and blue,
+/// 4 for the same with alpha. Pixels without alpha are opaque.
+#[contract_cases(
+    "([7],0,1) => (4278650631)",
+    "([9,1,2,3],1,3) => (4278256131)",
+    "([1,2,3,4],0,4) => (67174915)"
+)]
+pub fn color_at(pixels: &[u8], at: usize, channels: usize) -> u32
+    requires channels == 1 || channels == 3 || channels == 4
+    requires at + channels <= pixels.len()
+    ensures channels < 4 ==> result / 16777216 == 255;
+
+example color_at([1, 2, 3], 0, 3) == 4278256131;
+example color_at([1, 2, 3], 0, 3) != 66051;
+
+/// The palette of an image, or `None` if it has no pixel or more than 256 colours.
+pub fn gather(pixels: &[u8], channels: usize) -> Option<Palette>
+    requires channels == 1 || channels == 3 || channels == 4
+    ensures match result {
+        Some(p) => 1 <= p.count && p.count <= COLORS,
+        None => true,
+    };
+
+example gather([], 3) == None;
+example gather([], 3) != Some(Palette { colors: [0u32; 256], count: 257, slots: [0u16; 1024] });
+
+/// The index of a colour of the palette. Any other colour gives 0.
+pub fn index_of(p: &Palette, color: u32) -> usize
+    ensures result < COLORS;
+
+example index_of(Palette { colors: [0u32; 256], count: 0, slots: [0u16; 1024] }, 5) == 0;
+example index_of(Palette { colors: [0u32; 256], count: 0, slots: [0u16; 1024] }, 5) != 256;

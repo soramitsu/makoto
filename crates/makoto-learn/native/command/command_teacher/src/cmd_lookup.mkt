@@ -1,0 +1,604 @@
+use cmd_host::broken;
+use cmd_interface::seal;
+use cmd_keys::{keys, untied};
+use cmd_row::{outcome, put_integer};
+use cmd_sha256::put_source;
+use cmd_steps::{own_name, put_built, put_count, reason, stop};
+use cmd_teach::compare;
+use cmd_trials::{Cases, Compared, Fitted, Measured, Proposal, settle};
+use cmd_value::{Value, contents, field, put_key, put_list, put_map, put_null, put_text};
+use learn_body::lookup_body;
+use learn_divisor::fit_stride;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_vec::{extend, push};
+
+/// The keys in the slice of a comparison. Quantifiers over it stay bounded for a long table.
+const SHOWN: usize = 32;
+
+pub fn guess(job: Option<Job>, task: Task, text: &[u8]) -> Result<(), Error> {
+    let done = match job {
+        Some(j) => fitted(&j, task, &text),
+        None => Err(Error::Io(-5)),
+    };
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+/// The fitted table.
+struct Lookup {
+    count: usize,
+    /// The first keys.
+    shown: Vec<u32>,
+    /// The name of the file's bytes.
+    digest: Buffer,
+    unique: usize,
+    hits: usize,
+    divisor: u32,
+    /// The parameters of the target and the name of the teacher.
+    data: Vec<u8>,
+    query: Vec<u8>,
+    teacher: Vec<u8>,
+}
+
+/// The name of parameter `i`.
+fn parameter(v: &Value, i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let f = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            return Ok(out);
+        }
+    };
+    let mut at = match field(&v, f, "params") {
+        Some(k) => k +% 1,
+        None => {
+            return Ok(out);
+        }
+    };
+    for skipped in 0..i {
+        at = cmd_value::after(&v, at);
+    }
+    match field(&v, at, "name") {
+        Some(k) => match contents(&v, k) {
+            Some(x) => if x.start <= x.end && x.end <= v.bytes.len() {
+                extend(&mut out, &v.bytes[x.start..x.end])?;
+            },
+            None => {}
+        },
+        None => {}
+    }
+    Ok(out)
+}
+
+fn fitted(j: &Job, task: Task, text: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut why = Buffer::new();
+    let made = keys(&text, &mut why);
+    let list = match made {
+        Some(x) => x,
+        None => {
+            return stop(reason(why));
+        }
+    };
+    // Tied keys always take the fallback. They keep their places without an influence on the fit.
+    let found = untied(&list);
+    let samples = match found {
+        Ok(x) => x,
+        Err(f) => {
+            return stop(f);
+        }
+    };
+    let fitted = fit_stride(&samples);
+    let divisor = match fitted {
+        Ok(d) => d,
+        Err(f) => {
+            return stop(f);
+        }
+    };
+    let mut hits: usize = 0;
+    for i in 0..samples.len() {
+        if divisor != 0 && (samples[i].0 / divisor) as usize == samples[i].1 {
+            hits = hits +% 1;
+        }
+    }
+    let mut digest = Buffer::new();
+    put_source(&text, &mut digest);
+    let sealed = seal(&j.package, task)?;
+    let task = match sealed {
+        Some(own) => own,
+        None => {
+            return Ok(());
+        }
+    };
+    let n: usize = if list.len() < SHOWN { list.len() } else { SHOWN };
+    let mut shown: Vec<u32> = vec_new();
+    for i in 0..n
+        invariant n <= list.len()
+    {
+        push(&mut shown, list[i])?;
+    }
+    let data = parameter(&j.described, 0)?;
+    let query = parameter(&j.described, 1)?;
+    let own = own_name(&task.teacher);
+    let mut teacher: Vec<u8> = vec_new();
+    extend(&mut teacher, &task.teacher[own..task.teacher.len()])?;
+    let t = Lookup {
+        count: list.len(),
+        shown: shown,
+        digest: digest,
+        unique: samples.len(),
+        hits: hits,
+        divisor: divisor,
+        data: data,
+        query: query,
+        teacher: teacher,
+    };
+    settle(&task, &j.path, &t)
+}
+
+/// The keys to ask for: the first ones and the ends of the type.
+fn queries(shown: &[u32], distinct: bool) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut out: Vec<u32> = vec_new();
+    if !distinct {
+        for i in 0..shown.len() {
+            push(&mut out, shown[i])?;
+        }
+        push(&mut out, 0)?;
+        push(&mut out, u32::MAX)?;
+        return Ok(out);
+    }
+    // The keys ascend, so 0 comes first and the greatest value last.
+    push(&mut out, 0)?;
+    let mut last: u32 = 0;
+    for i in 0..shown.len() {
+        if shown[i] != last {
+            push(&mut out, shown[i])?;
+            last = shown[i];
+        }
+    }
+    if last != u32::MAX {
+        push(&mut out, u32::MAX)?;
+    }
+    Ok(out)
+}
+
+/// The arguments for each query: the slice and the query.
+fn encoded(shown: &[u32], queries: &[u32]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut slice = Buffer::new();
+    put_integer(&mut slice, shown.len() as% i64, 4);
+    for i in 0..shown.len() {
+        put_integer(&mut slice, shown[i] as i64, 4);
+    }
+    let slice = slice.finish()?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..queries.len() {
+        extend(&mut out, &slice)?;
+        let mut q = Buffer::new();
+        put_integer(&mut q, queries[i] as i64, 4);
+        let q = q.finish()?;
+        extend(&mut out, &q)?;
+    }
+    Ok(out)
+}
+
+/// One answer: where the key stands, or `None` for a key that is not there.
+#[derive(Copy)]
+struct Answer {
+    clean: bool,
+    place: Option<u64>,
+    steps: u64,
+    next: usize,
+}
+
+fn answer(s: &[u8], from: usize) -> Answer {
+    let bad = Answer { clean: false, place: None, steps: 0, next: s.len() };
+    let x = match outcome(&s, from, 0) {
+        Some(x) => x,
+        None => {
+            return bad;
+        }
+    };
+    let at = x.at.start;
+    if !x.clean || at >= s.len() {
+        return Answer { clean: false, place: None, steps: 0, next: x.at.end };
+    }
+    if s[at] == 0 {
+        return Answer { clean: true, place: None, steps: x.steps, next: at + 1 };
+    }
+    if s.len() - at < 9 {
+        return bad;
+    }
+    let mut n: u64 = 0;
+    for i in 0..8usize {
+        // The highest byte first.
+        n = n <<% 8 | s[at + 8 - i] as u64;
+    }
+    Answer { clean: true, place: Some(n), steps: x.steps, next: at + 9 }
+}
+
+/// Whether the teacher's answer for the key `q` is right.
+fn right(shown: &[u32], q: u32, place: Option<u64>) -> bool {
+    match place {
+        Some(n) => n < shown.len() as u64 && shown[n as usize] == q,
+        None => {
+            for i in 0..shown.len() {
+                if shown[i] == q {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// The work of both functions, or the query whose answers do not agree.
+enum Agreed {
+    Steps(u64, u64),
+    Not(u32),
+}
+
+fn agreed(shown: &[u32], queries: &[u32], teacher: &[u8], candidate: &[u8]) -> Agreed {
+    let mut a: usize = 0;
+    let mut b: usize = 0;
+    let mut own: u64 = 0;
+    let mut old_steps: u64 = 0;
+    for i in 0..queries.len() {
+        let x = answer(&teacher, a);
+        let y = answer(&candidate, b);
+        if !x.clean || !y.clean || x.place != y.place || !right(&shown, queries[i], x.place) {
+            return Agreed::Not(queries[i]);
+        }
+        old_steps = old_steps +% x.steps;
+        own = own +% y.steps;
+        a = x.next;
+        b = y.next;
+    }
+    Agreed::Steps(old_steps, own)
+}
+
+/// Append the entry `validation` of the report.
+fn put_validation(t: &Lookup, asked: usize, teacher: u64, steps: u64, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 6);
+    put_count(&mut b, "candidate_steps", steps);
+    put_count(&mut b, "direct_hits", t.hits as u64);
+    put_count(&mut b, "inputs", t.count as u64);
+    put_count(&mut b, "probe_keys", t.shown.len() as u64);
+    put_count(&mut b, "probe_queries", asked as u64);
+    put_count(&mut b, "teacher_steps", teacher);
+}
+
+fn compared(t: &Lookup, number: u64) -> Result<Compared, Error>
+    uses io, alloc
+{
+    let asked = queries(&t.shown, true)?;
+    let rows = encoded(&t.shown, &asked)?;
+    let results = compare(number, asked.len() as u64, &rows)?;
+    let (teacher, steps) = match agreed(&t.shown, &asked, &results.teacher, &results.candidate) {
+        Agreed::Steps(a, b) => (a, b),
+        Agreed::Not(q) => {
+            let mut b = Buffer::new();
+            b.text("lookup comparison failed for key ");
+            b.uint(q as u64);
+            b.text(" on the first ");
+            b.uint(t.shown.len() as u64);
+            b.text(" entries");
+            return Ok(Compared::Bad(reason(b)));
+        }
+    };
+    let mut b = Buffer::new();
+    put_validation(&t, asked.len(), teacher, steps, &mut b);
+    let validation = b.finish()?;
+    let mut b = Buffer::new();
+    b.uint(t.hits as u64);
+    b.text(" direct predictions out of ");
+    b.uint(t.count as u64);
+    b.text(" training keys\nCompared ");
+    b.uint(asked.len() as u64);
+    b.text(" queries over the first ");
+    b.uint(t.shown.len() as u64);
+    b.text(" keys. The proof covers the declared contract.\n");
+    let text = b.finish()?;
+    let own = Measured { validation: validation, text: text, teacher_steps: teacher, steps: steps };
+    Ok(Compared::Fine(own))
+}
+
+fn timed(t: &Lookup) -> Result<Option<Cases>, Error>
+    uses alloc
+{
+    let asked = queries(&t.shown, false)?;
+    let rows = encoded(&t.shown, &asked)?;
+    Ok(Some(Cases { count: asked.len() as u64, rows: rows }))
+}
+
+impl Fitted for Lookup {
+    fn count(&self) -> usize {
+        1
+    }
+
+    fn propose(&self, i: usize) -> Result<Proposal, Error>
+        uses io, alloc
+    {
+        let made = lookup_body(&self.data, &self.query, &self.teacher, self.divisor);
+        Ok(
+            match made {
+                Ok(text) => Proposal::Text { body: text, helper: vec_new() },
+                Err(f) => Proposal::Bad(f),
+            },
+        )
+    }
+
+    fn measure(&self, i: usize, number: u64) -> Result<Compared, Error>
+        uses io, alloc
+    {
+        let made = compared(&self, number);
+        match made {
+            Ok(x) => {
+                return Ok(x);
+            }
+            Err(e) => {
+                if e == Error::Memory {
+                    return Err(Error::Memory);
+                }
+                return Err(Error::Io(-5));
+            }
+        }
+    }
+
+    fn cases(&self) -> Result<Option<Cases>, Error>
+        uses io, alloc
+    {
+        let made = timed(&self);
+        match made {
+            Ok(x) => {
+                return Ok(x);
+            }
+            Err(e) => {
+                if e == Error::Memory {
+                    return Err(Error::Memory);
+                }
+                return Err(Error::Io(-5));
+            }
+        }
+    }
+
+    fn put_choice(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        put_key(&mut b, "optimization");
+        put_null(&mut b);
+        put_key(&mut b, "ranks");
+        put_list(&mut b, 0);
+    }
+
+    fn put_model(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        put_map(&mut b, 4);
+        put_count(&mut b, "divisor", self.divisor as u64);
+        put_key(&mut b, "family");
+        put_text(&mut b, "guarded-rank");
+        put_key(&mut b, "keys_digest");
+        put_built(&self.digest, &mut b);
+        put_count(&mut b, "observations", self.unique as u64);
+    }
+
+    fn put_family(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        b.text("guarded-rank with divisor ");
+        b.uint(self.divisor as u64);
+    }
+}
+
+example Lookup::count(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+) == 0;
+example Lookup::count(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+) != 17;
+example Lookup::propose(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+) == Err(Error::Io(-5));
+example Lookup::propose(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+) != Err(Error::Shape);
+example Lookup::measure(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    0,
+) == Err(Error::Io(-5));
+example Lookup::measure(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    0,
+) != Err(Error::Shape);
+example Lookup::cases(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+) == Ok(None);
+example Lookup::cases(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+) != Err(Error::Shape);
+example Lookup::put_choice(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Lookup::put_choice(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Lookup::put_model(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Lookup::put_model(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Lookup::put_family(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Lookup::put_family(
+    Lookup {
+        count: 0,
+        shown: [],
+        digest: Buffer { data: [], full: false },
+        unique: 0,
+        hits: 0,
+        divisor: 1,
+        data: [],
+        query: [],
+        teacher: [],
+    },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();

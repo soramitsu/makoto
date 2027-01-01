@@ -1,0 +1,805 @@
+use ml_infer::Alternative;
+use ml_aft_table::Known;
+use ml_extended::{
+    exactly,
+    exp_extended,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    negated,
+    times,
+};
+use ml_real::{NAN, power_of_two};
+use ml_sum::{pair_add, pair_div, pair_mul, pair_sqrt, total};
+use ml_vec::{filled, push};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+const ONE: Pair = Pair { hi: 1.0, lo: 0.0 };
+
+fn sub(x: Pair, y: Pair) -> Pair {
+    pair_add(x, negated(y))
+}
+
+fn entry(a: &[Pair], i: usize) -> Pair {
+    if i < a.len() { a[i] } else { exactly(NAN) }
+}
+
+fn set(a: &mut [Pair], i: usize, x: Pair)
+    ensures a.len() == old(a).len()
+{
+    if i < a.len() {
+        a[i] = x;
+    }
+}
+
+fn add(a: &mut [Pair], i: usize, x: Pair)
+    ensures a.len() == old(a).len()
+{
+    if i < a.len() {
+        a[i] = pair_add(a[i], x);
+    }
+}
+
+fn row_product(a: &[Pair], n: usize, i: usize, j: usize, k: usize) -> Pair {
+    let mut sum = ZERO;
+    for l in 0..k {
+        let u = entry(&a, i *% n +% l);
+        let v = entry(&a, j *% n +% l);
+        sum = pair_add(sum, pair_mul(u, v));
+    }
+    sum
+}
+
+/// Lower Cholesky factor. Back out if the problem would need a wider exponent range.
+fn factor(a: &[Pair], n: usize) -> Result<Option<Vec<Pair>>, Error>
+    uses alloc
+{
+    let mut out = filled(a.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let u = entry(&a, i *% n +% j);
+            let v = sub(u, row_product(&out, n, i, j, j));
+            if i == j && !(v.hi > 1.0e-250 && v.hi < 1.0e250) {
+                return Ok(None);
+            }
+            let f = if i == j { pair_sqrt(v) } else { pair_div(v, entry(&out, j *% n +% j)) };
+            set(&mut out, i *% n +% j, f);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The inverse of L L' from the inverse of its lower triangular factor L.
+fn inverse(l: &[Pair], n: usize) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut t = filled(l.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let mut r = if i == j { ONE } else { ZERO };
+            for k in 0..i {
+                r = sub(r, pair_mul(entry(&l, i *% n +% k), entry(&t, k *% n +% j)));
+            }
+            set(&mut t, i *% n +% j, pair_div(r, entry(&l, i *% n +% i)));
+        }
+    }
+    let mut v = filled(l.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..n {
+            let mut r = ZERO;
+            for k in 0..n {
+                r = pair_add(r, pair_mul(entry(&t, k *% n +% i), entry(&t, k *% n +% j)));
+            }
+            set(&mut v, i *% n +% j, r);
+        }
+    }
+    Ok(v)
+}
+
+/// The contribution to the log likelihood, before the change of variable for an
+/// exact time, its first derivative in z and the negative of its second derivative.
+#[derive(Copy)]
+struct Density {
+    value: Pair,
+    slope: Pair,
+    curvature: Pair,
+}
+
+fn exp_of(x: Pair) -> Pair {
+    let p = exp_extended(x);
+    times(p.value, power_of_two(p.exponent))
+}
+
+fn logistic(z: Pair, known: Known) -> Density {
+    let positive = z.hi > 0.0;
+    let low = if positive { negated(z) } else { z };
+    let r = exp_of(low);
+    let l = log1p_extended(r);
+    let large = pair_div(ONE, pair_add(ONE, r));
+    let small = pair_mul(r, large);
+    let left = if positive { large } else { small };
+    let right = if positive { small } else { large };
+    let curve = pair_mul(left, right);
+    match known {
+        Known::Exact => Density {
+            value: sub(low, times(l, 2.0)),
+            slope: sub(right, left),
+            curvature: times(curve, 2.0),
+        },
+        Known::After => Density {
+            value: if positive { sub(low, l) } else { negated(l) },
+            slope: negated(left),
+            curvature: curve,
+        },
+        _ => Density {
+            value: if positive { negated(l) } else { sub(low, l) },
+            slope: right,
+            curvature: curve,
+        },
+    }
+}
+
+fn gaussian(z: Pair, known: Known) -> Density {
+    let c = Pair { hi: ml_special_tables::HALF_LN_TAU[0], lo: ml_special_tables::HALF_LN_TAU[1] };
+    let log_density = sub(times(pair_mul(z, z), -0.5), c);
+    let before = match known {
+        Known::Exact => {
+            return Density { value: log_density, slope: negated(z), curvature: ONE };
+        }
+        Known::Before => true,
+        _ => false,
+    };
+    let x = if before { negated(z) } else { z };
+    let q = ml_infer_tail::normal(x, Alternative::Greater);
+    let tail = pair_add(q.log, ln_extended(q.factor));
+    let mills = exp_of(sub(log_density, tail));
+    Density {
+        value: tail,
+        slope: if before { mills } else { negated(mills) },
+        curvature: pair_mul(mills, sub(mills, x)),
+    }
+}
+
+fn fixed(life: Life) -> bool {
+    match life {
+        Life::Exponential => true,
+        _ => false,
+    }
+}
+
+fn weibull(z: Pair, known: Known) -> Density {
+    let e = exp_of(z);
+    match known {
+        Known::Exact => Density { value: sub(z, e), slope: sub(ONE, e), curvature: e },
+        Known::After => Density { value: negated(e), slope: negated(e), curvature: e },
+        _ => {
+            if e.hi > 600.0 {
+                return Density { value: ZERO, slope: ZERO, curvature: ZERO };
+            }
+            let part = negated(expm1_extended(negated(e)));
+            let slope = pair_div(pair_mul(e, exp_of(negated(e))), part);
+            Density {
+                value: ln_extended(part),
+                slope: slope,
+                curvature: pair_mul(slope, sub(pair_add(e, slope), ONE)),
+            }
+        }
+    }
+}
+
+struct Totals {
+    score: Vec<Pair>,
+    information: Vec<Pair>,
+    likelihood: Pair,
+}
+
+fn predictor(design: &Matrix, row: usize, kept: &[usize], j: usize) -> Pair {
+    if j >= kept.len() {
+        return exactly(NAN);
+    }
+    match ml_matrix::get(&design, row, kept[j]) {
+        Some(v) => exactly(v),
+        None => exactly(NAN),
+    }
+}
+
+fn place(design: &Matrix, row: usize, kept: &[usize], b: &[Pair]) -> Pair {
+    let mut sum = ZERO;
+    for j in 0..kept.len() {
+        let x = predictor(&design, row, &kept, j);
+        sum = pair_add(sum, pair_mul(x, entry(&b, j)));
+    }
+    sum
+}
+
+/// For g = (x/s, z), the score is -slope * g minus the last unit vector
+/// for an exact time. At a stationary point the second-derivative terms
+/// from z sum to zero except for the exact weight in the last diagonal.
+/// This gives the information without subtracting large cross-products.
+fn include(t: &mut Totals, g: &[Pair], weight: Pair, d: Density, exact: bool, offset: Pair) {
+    let n = g.len();
+    let value = if exact { sub(d.value, offset) } else { d.value };
+    t.likelihood = pair_add(t.likelihood, pair_mul(weight, value));
+    let w = pair_mul(weight, negated(d.slope));
+    let c = pair_mul(weight, d.curvature);
+    for i in 0..n {
+        let x = entry(&g, i);
+        add(&mut t.score, i, pair_mul(w, x));
+        let v = pair_mul(c, x);
+        for j in 0..n {
+            add(&mut t.information, i *% n +% j, pair_mul(v, entry(&g, j)));
+        }
+    }
+    if exact && n > 0 {
+        add(&mut t.score, n - 1, negated(weight));
+        add(&mut t.information, (n - 1) *% n +% (n - 1), weight);
+    }
+}
+
+/// An interval contributes its location score, and derivatives by its
+/// width h. The three second derivative fields are negative curvatures.
+struct Interval {
+    location: Density,
+    width: Pair,
+    mixed: Pair,
+    spread: Pair,
+}
+
+fn log_gap(h: Pair) -> Pair {
+    if h.hi < 0.5 {
+        ln_extended(negated(expm1_extended(negated(h))))
+    } else {
+        log1p_extended(negated(exp_of(negated(h))))
+    }
+}
+
+fn logistic_range(z: Pair, h: Pair) -> Interval {
+    let lower = logistic(z, Known::After);
+    let upper = logistic(pair_add(z, h), Known::Before);
+    let gap = negated(expm1_extended(negated(h)));
+    let part = pair_div(exp_of(negated(h)), gap);
+    Interval {
+        width: pair_add(part, upper.slope),
+        spread: pair_add(pair_div(part, gap), upper.curvature),
+        mixed: upper.curvature,
+        location: Density {
+            value: pair_add(pair_add(lower.value, upper.value), log_gap(h)),
+            slope: pair_add(lower.slope, upper.slope),
+            curvature: pair_add(lower.curvature, upper.curvature),
+        },
+    }
+}
+
+fn extreme_range(z: Pair, h: Pair) -> Interval {
+    let lower = weibull(z, Known::After);
+    // The conditional probability after the lower time is
+    // 1 - exp(-exp(z) * expm1(h)). Use its logarithmic derivatives.
+    let log_d = pair_add(pair_add(z, h), log_gap(h));
+    let extra = weibull(log_d, Known::Before);
+    let gap = negated(expm1_extended(negated(h)));
+    let width = pair_div(extra.slope, gap);
+    let mixed = pair_div(extra.curvature, gap);
+    Interval {
+        width: width,
+        mixed: mixed,
+        spread: pair_div(pair_add(mixed, pair_mul(width, exp_of(negated(h)))), gap),
+        location: Density {
+            value: pair_add(lower.value, extra.value),
+            slope: pair_add(lower.slope, extra.slope),
+            curvature: pair_add(lower.curvature, extra.curvature),
+        },
+    }
+}
+
+/// The same Hermite series as in ml_aft_shapes, with a paired argument.
+fn narrow(m: Pair, h: Pair) -> Pair {
+    let t = times(pair_mul(h, h), 0.25);
+    let mut sum = ONE;
+    let mut last = ONE;
+    let mut odd = m;
+    let mut factor = ONE;
+    for j in 1..12usize {
+        let n = 2.0 * j as% f64;
+        let next = sub(pair_mul(m, odd), pair_mul(exactly(n - 1.0), last));
+        odd = sub(pair_mul(m, next), pair_mul(exactly(n), odd));
+        last = next;
+        factor = pair_div(pair_mul(factor, t), exactly(n * (n + 1.0)));
+        sum = pair_add(sum, pair_mul(next, factor));
+    }
+    sum
+}
+
+fn normal_range(z: Pair, h: Pair) -> Interval {
+    let m = pair_add(z, times(h, 0.5));
+    let end = pair_add(z, h);
+    let value = if h.hi < 1.0 && f64_abs(m.hi) * h.hi < 1.0 {
+        let d = gaussian(m, Known::Exact);
+        pair_add(d.value, ln_extended(pair_mul(h, narrow(m, h))))
+    } else {
+        let a = if end.hi < 0.0 { gaussian(end, Known::Before) } else { gaussian(z, Known::After) };
+        let b = if end.hi < 0.0 { gaussian(z, Known::Before) } else { gaussian(end, Known::After) };
+        pair_add(a.value, log_gap(sub(a.value, b.value)))
+    };
+    let low = gaussian(z, Known::Exact);
+    let high = gaussian(end, Known::Exact);
+    let f = exp_of(sub(low.value, value));
+    let g = exp_of(sub(high.value, value));
+    let u = pair_mul(h, m);
+    let dz = if u.hi > 0.0 {
+        pair_mul(f, expm1_extended(negated(u)))
+    } else {
+        negated(pair_mul(g, expm1_extended(u)))
+    };
+    Interval {
+        width: g,
+        mixed: pair_mul(g, pair_add(end, dz)),
+        spread: pair_mul(g, pair_add(end, g)),
+        location: Density {
+            value: value,
+            slope: dz,
+            curvature: pair_add(pair_mul(dz, pair_add(dz, z)), pair_mul(h, g)),
+        },
+    }
+}
+
+/// The derivative of h by the logarithm of the scale is -h. A mixed
+/// derivative enters both the last row and column. The extra first-order
+/// terms sum to zero in the same way as for single-sided observations.
+fn include_range(t: &mut Totals, g: &[Pair], w: Pair, z: Pair, h: Pair, life: Life) {
+    let d = match life {
+        Life::LogNormal => normal_range(z, h),
+        Life::LogLogistic => logistic_range(z, h),
+        _ => extreme_range(z, h),
+    };
+    let n = g.len();
+    if n > 0 {
+        let k = n - 1;
+        let wh = pair_mul(w, h);
+        add(&mut t.score, k, negated(pair_mul(wh, d.width)));
+        add(&mut t.information, k *% n +% k, pair_mul(wh, pair_mul(h, d.spread)));
+        let mixed = pair_mul(wh, d.mixed);
+        for i in 0..n {
+            let p = pair_mul(mixed, entry(&g, i));
+            add(&mut t.information, k *% n +% i, p);
+            add(&mut t.information, i *% n +% k, p);
+        }
+    }
+    include(&mut t, &g, w, d.location, false, ZERO);
+}
+
+struct Position {
+    b: Vec<Pair>,
+    scale: Pair,
+}
+
+fn evaluate(
+    life: Life,
+    design: &Matrix,
+    spans: &Spans,
+    observations: &[Observation],
+    kept: &[usize],
+    x: &Position,
+) -> Result<Option<Totals>, Error>
+    uses alloc
+{
+    let k = kept.len();
+    let n = k +% 1;
+    if n == 0 || n > usize::MAX / n || !(x.scale.hi > 1.0e-60 && x.scale.hi < 1.0e60) {
+        return Ok(None);
+    }
+    let mut t = Totals {
+        score: filled(n, ZERO)?,
+        information: filled(n *% n, ZERO)?,
+        likelihood: ZERO,
+    };
+    let mut g = filled(n, ZERO)?;
+    let scale_log = ln_extended(x.scale);
+    for i in 0..observations.len() {
+        let o = observations[i];
+        let r = o.row;
+        if r >= spans.low.len() || r >= spans.high.len() {
+            return Ok(None);
+        }
+        let time = match o.known {
+            Known::Before => spans.high[r],
+            _ => spans.low[r],
+        };
+        let y = ln_extended(exactly(time));
+        let u = place(&design, r, &kept, &x.b);
+        let z = pair_div(sub(y, u), x.scale);
+        if !(f64_abs(z.hi) < 300.0) {
+            return Ok(None);
+        }
+        for j in 0..k {
+            let a = predictor(&design, r, &kept, j);
+            set(&mut g, j, pair_div(a, x.scale));
+        }
+        set(&mut g, k, z);
+        match o.known {
+            Known::Between => {
+                let l = exactly(spans.low[r]);
+                let high = exactly(spans.high[r]);
+                let delta = sub(high, l);
+                let width = if delta.hi < l.hi {
+                    log1p_extended(pair_div(delta, l))
+                } else {
+                    sub(ln_extended(high), y)
+                };
+                let h = pair_div(width, x.scale);
+                if !(h.hi >= 1.0e-12 && h.hi <= 300.0 && z.hi + h.hi < 300.0) {
+                    return Ok(None);
+                }
+                include_range(&mut t, &g, exactly(o.weight), z, h, life);
+            }
+            _ => {
+                let d = match life {
+                    Life::LogLogistic => logistic(z, o.known),
+                    Life::Weibull => weibull(z, o.known),
+                    Life::Exponential => weibull(z, o.known),
+                    Life::LogNormal => gaussian(z, o.known),
+                };
+                let exact = match o.known {
+                    Known::Exact => true,
+                    _ => false,
+                };
+                include(&mut t, &g, exactly(o.weight), d, exact, pair_add(y, scale_log));
+            }
+        }
+    }
+    if fixed(life) {
+        // At fixed scale only the coefficients are unknown. Keep the same
+        // matrix dimensions for the solver with a final independent unit
+        // equation. Its score is zero. Suppress its row in both outputs.
+        set(&mut t.score, k, ZERO);
+        for i in 0..k {
+            set(&mut t.information, k *% n +% i, ZERO);
+            set(&mut t.information, i *% n +% k, ZERO);
+        }
+        set(&mut t.information, k *% n +% k, ONE);
+    }
+    Ok(Some(t))
+}
+
+/// A correction is for rounding in the final iterate only. A fit with a large
+/// move or nearly singular information must keep the ordinary solver's result.
+fn adjust(x: &mut Position, v: &[Pair], score: &[Pair], tolerance: f64) -> bool {
+    let n = score.len();
+    for i in 0..n {
+        let mut s = ZERO;
+        for j in 0..n {
+            let u = entry(&v, i *% n +% j);
+            s = pair_add(s, pair_mul(u, entry(&score, j)));
+        }
+        if i < x.b.len() {
+            let b = x.b[i];
+            if !(f64_abs(s.hi) <= tolerance * (1.0 + f64_abs(b.hi))) {
+                return false;
+            }
+            x.b[i] = pair_add(b, s);
+        } else {
+            if !(f64_abs(s.hi) <= tolerance) {
+                return false;
+            }
+            x.scale = pair_mul(x.scale, pair_add(ONE, s));
+        }
+    }
+    true
+}
+
+/// A rounded Cholesky factor can move a covariance by several units. Keep
+/// the large part of each row on a common power-of-two grid, with 25 bits
+/// relative to its norm. Its products and their sums then fit in 53 bits.
+/// Reserve roughly 2^-11 of the variance and factor the residual after
+/// rounding. Store the smaller block first for ordinary matrix products.
+///
+/// The two blocks H and L satisfy V = H H' + L L'. They are
+/// independent of the digits lost in rounding the point estimates.
+/// Reject this representation if the subtraction loses definiteness.
+fn try_root(v: &[Pair], l: &[Pair], n: usize, shrink: f64) -> Result<Option<Matrix>, Error>
+    uses alloc
+{
+    let mut high = filled(l.len(), ZERO)?;
+    for i in 0..n {
+        let variance = entry(&v, i *% n +% i);
+        let e = ml_real::frexp(pair_sqrt(variance).hi).exponent;
+        let h = power_of_two(e -% 25);
+        for j in 0..n {
+            let at = i *% n +% j;
+            let x = entry(&l, at);
+            let y = pair_mul(x, exactly(shrink));
+            let rounded = h * f64_floor(total(y) / h + 0.5);
+            set(&mut high, at, exactly(rounded));
+        }
+    }
+    let mut other = filled(l.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..n {
+            let before = entry(&v, i *% n +% j);
+            let after = sub(before, row_product(&high, n, i, j, n));
+            set(&mut other, i *% n +% j, after);
+        }
+    }
+    let low = match factor(&other, n)? {
+        Some(a) => a,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        for j in 0..n {
+            push(&mut out, total(entry(&low, i *% n +% j)))?;
+        }
+        for j in 0..n {
+            push(&mut out, total(entry(&high, i *% n +% j)))?;
+        }
+    }
+    Ok(Some(ml_matrix::from_vec(out, n, 2 *% n)?))
+}
+
+/// Reserve additional variance in an ill-conditioned problem only when
+/// rounding the main block left a residual that is not positive definite.
+/// The three scales are 1 - 2^-12, 1 - 2^-9 and 1 - 2^-6.
+fn split_root(v: &[Pair], l: &[Pair], n: usize) -> Result<Option<Matrix>, Error>
+    uses alloc
+{
+    for i in 0..3u32 {
+        let shrink = if i == 0 { 0.999755859375 } else if i == 1 { 0.998046875 } else { 0.984375 };
+        match try_root(&v, &l, n, shrink)? {
+            Some(x) => {
+                return Ok(Some(x));
+            }
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Displacement of (b, ln s) from the point after rounding each b and s.
+fn offsets(x: &Position) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut d: Vec<f64> = vec_new();
+    for i in 0..x.b.len() {
+        let right = exactly(total(x.b[i]));
+        push(&mut d, total(sub(x.b[i], right)))?;
+    }
+    let scale = exactly(total(x.scale));
+    let ratio = pair_div(sub(x.scale, scale), scale);
+    push(&mut d, total(log1p_extended(ratio)))?;
+    Ok(d)
+}
+
+/// Discard a displacement from a record with the wrong number of
+/// coordinates or a value too large to be a rounding error.
+fn delta(rounding: &[f64], n: usize, i: usize, bound: f64) -> Pair {
+    if rounding.len() == n && i < rounding.len() {
+        let d = rounding[i];
+        if f64_abs(d) <= bound {
+            return exactly(d);
+        }
+    }
+    ZERO
+}
+
+pub fn estimate(root: &Matrix, rounding: &[f64], row: usize, b: f64) -> Pair {
+    let a = f64_abs(b);
+    let v = exactly(b);
+    if !ml_real::is_finite(ml_real::next_up(a)) {
+        return v;
+    }
+    let d = delta(&rounding, root.rows, row, 0.5 * (ml_real::next_up(a) - a));
+    pair_add(v, d)
+}
+
+pub fn scale_of(root: &Matrix, rounding: &[f64], s: f64) -> Pair {
+    let v = exactly(s);
+    if !(s > 0.0 && ml_real::is_finite(s)) {
+        return v;
+    }
+    let d = delta(&rounding, root.rows, root.rows -% 1, power_of_two(-53));
+    pair_mul(v, exp_of(d))
+}
+
+fn report(
+    design: &Matrix,
+    kept: &[usize],
+    x: &Position,
+    v: &[Pair],
+    t: &Totals,
+    count: usize,
+    weight: Pair,
+    scale_fixed: bool,
+) -> Result<Option<Refined>, Error>
+    uses alloc
+{
+    let k = kept.len();
+    let n = k +% 1;
+    let l = match factor(&v, n)? {
+        Some(a) => a,
+        None => {
+            return Ok(None);
+        }
+    };
+    let d = offsets(&x)?;
+    let mut root = match split_root(&v, &l, n)? {
+        Some(a) => a,
+        None => {
+            return Ok(None);
+        }
+    };
+    if scale_fixed {
+        let width = root.cols;
+        for j in 0..width {
+            let i = k *% width +% j;
+            if i < root.data.len() {
+                root.data[i] = 0.0;
+            }
+        }
+    }
+    let mut b: Vec<f64> = vec_new();
+    let mut se: Vec<f64> = vec_new();
+    let mut ratios: Vec<f64> = vec_new();
+    let mut r: Vec<f64> = vec_new();
+    for i in 0..k {
+        let estimate = entry(&x.b, i);
+        let err = pair_sqrt(entry(&v, i *% n +% i));
+        let coefficient = total(estimate);
+        let ratio = total(pair_div(estimate, err));
+        push(&mut b, coefficient)?;
+        push(&mut se, total(err))?;
+        push(&mut ratios, ratio)?;
+        for j in 0..k {
+            push(&mut r, total(entry(&l, i *% n +% j)))?;
+        }
+    }
+    let mut linear: Vec<f64> = vec_new();
+    for i in 0..design.rows {
+        push(&mut linear, total(place(&design, i, &kept, &x.b)))?;
+    }
+    let parameters = exactly(count as% f64);
+    let penalty = pair_mul(parameters, ln_extended(weight));
+    Ok(
+        Some(Refined {
+            b: b,
+            errors: se,
+            ratios: ratios,
+            scale: total(x.scale),
+            scale_error: if scale_fixed { 0.0 } else { total(pair_sqrt(entry(&v, k *% n +% k))) },
+            linear: linear,
+            root: root,
+            rounding: d,
+            basis_root: ml_matrix::from_vec(r, k, k)?,
+            likelihood: ml_sum::two_sum(t.likelihood.hi, t.likelihood.lo),
+            aic: total(times(sub(parameters, t.likelihood), 2.0)),
+            bic: total(sub(penalty, times(t.likelihood, 2.0))),
+        }),
+    )
+}
+
+pub fn refine(
+    life: Life,
+    design: &Matrix,
+    spans: &Spans,
+    observations: &[Observation],
+    kept: &[usize],
+    b: &[f64],
+    scale: f64,
+    parameters: usize,
+    weight: Pair,
+) -> Result<Option<Refined>, Error> {
+    if (fixed(life) && scale != 1.0) || kept.len() != b.len() || !ml_matrix::is_valid(&design) {
+        return Ok(None);
+    }
+    let mut x = Position { b: vec_new(), scale: exactly(scale) };
+    for i in 0..b.len() {
+        push(&mut x.b, exactly(b[i]))?;
+    }
+    for pass in 0..2u32 {
+        let t = match evaluate(life, &design, &spans, &observations, &kept, &x)? {
+            Some(y) => y,
+            None => {
+                return Ok(None);
+            }
+        };
+        let n = t.score.len();
+        let f = match factor(&t.information, n)? {
+            Some(y) => y,
+            None => {
+                return Ok(None);
+            }
+        };
+        let v = inverse(&f, n)?;
+        let tolerance = if pass == 0 { 1.0e-6 } else { 1.0e-13 };
+        let small = adjust(&mut x, &v, &t.score, tolerance);
+        if !small {
+            return Ok(None);
+        }
+        if pass == 1 {
+            return report(&design, &kept, &x, &v, &t, parameters, weight, fixed(life));
+        }
+    }
+    Ok(None)
+}
+
+/// Form the covariance of the selected coefficients from the root before
+/// rounding. The two triangular solves for b' V^-1 b reduce to ||L^-1 b||².
+pub fn wald(root: &Matrix, rounding: &[f64], places: &[usize], b: &[f64]) -> Result<
+    Option<Pair>,
+    Error,
+> {
+    let n = b.len();
+    if n == 0 || n != places.len() || !ml_matrix::is_valid(&root) {
+        return Ok(None);
+    }
+    let mut v: Vec<Pair> = vec_new();
+    for i in 0..places.len() {
+        for j in 0..places.len() {
+            let mut sum = ZERO;
+            for k in 0..root.cols {
+                let a = places[i] *% root.cols +% k;
+                let c = places[j] *% root.cols +% k;
+                if a < root.data.len() && c < root.data.len() {
+                    let x = exactly(root.data[a]);
+                    let y = exactly(root.data[c]);
+                    sum = pair_add(sum, pair_mul(x, y));
+                }
+            }
+            push(&mut v, sum)?;
+        }
+    }
+    let l = match factor(&v, n)? {
+        Some(a) => a,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut u: Vec<Pair> = vec_new();
+    let mut statistic = ZERO;
+    for i in 0..b.len() {
+        if i >= places.len() {
+            return Ok(None);
+        }
+        let mut r = estimate(&root, &rounding, places[i], b[i]);
+        for j in 0..i {
+            r = sub(r, pair_mul(entry(&u, j), entry(&l, i *% n +% j)));
+        }
+        let a = pair_div(r, entry(&l, i *% n +% i));
+        push(&mut u, a)?;
+        statistic = pair_add(statistic, pair_mul(a, a));
+    }
+    if !ml_real::is_finite(statistic.hi) {
+        return Ok(None);
+    }
+    Ok(Some(statistic))
+}
+
+/// A separation direction has a unique effect only for rows in the original
+/// design space. Match the agreement rule used by ml_model_row::evaluate.
+pub fn in_design(row: &[f64], kept: &[usize], dropped: &[usize], aliases: &Matrix) -> bool {
+    if aliases.cols != kept.len() || aliases.rows != dropped.len() {
+        return false;
+    }
+    for h in 0..dropped.len() {
+        let at = dropped[h];
+        if at >= row.len() {
+            return false;
+        }
+        let mut r = row[at];
+        let mut size = f64_abs(r);
+        for j in 0..kept.len() {
+            let i = h *% aliases.cols +% j;
+            let k = kept[j];
+            if i >= aliases.data.len() || k >= row.len() {
+                return false;
+            }
+            let v = aliases.data[i] * row[k];
+            r = r - v;
+            size = size + f64_abs(v);
+        }
+        if !(f64_abs(r) <= 9.313225746154785e-10 * size) {
+            return false;
+        }
+    }
+    true
+}

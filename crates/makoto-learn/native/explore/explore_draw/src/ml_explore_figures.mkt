@@ -1,0 +1,345 @@
+use ml_buffer::Buffer;
+use ml_charts_cells::{Cells, Shading, cells_on, squared};
+use ml_charts_choices::{Choice, choice};
+use ml_charts_counts::{count_options, counts, period_options, periods_on};
+use ml_charts_data::{Levels, Numbers, levels, numbers};
+use ml_charts_distribution::{distribution_on, distribution_options};
+use ml_charts_ecdf::{ecdf_on, ecdf_options};
+use ml_charts_groups::{group_options, grouped};
+use ml_charts_loadings::{Loadings, loading_options, loadings};
+use ml_charts_missing::{Holes, missing_map, missing_options, missing_together};
+use ml_charts_mosaic::{mosaic, mosaic_options};
+use ml_charts_pairs::{pair_options, pairs, pairs_by};
+use ml_charts_parts::{part_options, scree};
+use ml_charts_quantiles::{quantile_options, quantiles_on};
+use ml_charts_timeline::course_on;
+use ml_colormap::Map;
+use ml_explore_words::{count, decimals, shown};
+use ml_plot_theme::{Theme, column, page};
+use ml_texts::span;
+use ml_vec::{copied, push};
+
+/// The most characters of a name in a figure.
+const NAME: usize = 26;
+
+/// A theme without translucency.
+fn opaque(t: Theme) -> Theme {
+    let mut own = t;
+    own.flat = true;
+    own
+}
+
+fn wide(height: f64) -> Theme {
+    let mut t = opaque(page());
+    t.height = height;
+    t
+}
+
+fn drawn(x: &Reading) -> Result<Numbers, Error>
+    uses alloc
+{
+    let name = shown(&x.name, NAME)?;
+    let mut n = numbers(&name, &x.values)?;
+    n.dates = x.dates;
+    Ok(n)
+}
+
+fn leveled(l: &Naming) -> Result<Levels, Error>
+    uses alloc
+{
+    let name = shown(&l.name, NAME)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for k in 0..l.names.spans.len() {
+        let x = span(&l.names, k);
+        if x.start <= x.end && x.end <= l.names.bytes.len() {
+            let own = shown(&l.names.bytes[x.start..x.end], NAME)?;
+            push(&mut names, own)?;
+        }
+    }
+    levels(&name, names, &l.codes)
+}
+
+/// The numbers of the rows from 1 on.
+fn rows(n: usize) -> Result<Numbers, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut v, (i +% 1) as% f64)?;
+    }
+    numbers("Row", &v)
+}
+
+pub fn of_number(x: &Reading) -> Result<Figure, Error> {
+    let n = drawn(&x)?;
+    let t = wide(380.0);
+    let mut f = Figure::new(t);
+    f.panels(2, 2);
+    f.panel(0, 0);
+    let mut a = distribution_options();
+    a.theme = t;
+    distribution_on(&mut f, &n, a)?;
+    f.panel(0, 1);
+    let mut b = ecdf_options();
+    b.theme = t;
+    ecdf_on(&mut f, &n, b)?;
+    f.panel(1, 0);
+    let mut c = quantile_options();
+    c.theme = t;
+    quantiles_on(&mut f, &n, c)?;
+    f.panel(1, 1);
+    let when = rows(x.values.len())?;
+    course_on(&mut f, &when, &n, true)?;
+    f.letters();
+    Ok(f)
+}
+
+pub fn of_dates(x: &Reading) -> Result<Figure, Error> {
+    let n = drawn(&x)?;
+    let t = wide(200.0);
+    let mut f = Figure::new(t);
+    f.panels(1, 2);
+    f.panel(0, 0);
+    let mut a = period_options();
+    a.theme = t;
+    periods_on(&mut f, &n, a)?;
+    f.panel(0, 1);
+    let mut b = ecdf_options();
+    b.theme = t;
+    ecdf_on(&mut f, &n, b)?;
+    f.letters();
+    Ok(f)
+}
+
+pub fn of_category(l: &Naming) -> Result<Figure, Error> {
+    let n = leveled(&l)?;
+    let mut o = count_options();
+    o.theme = opaque(column());
+    o.theme.width = 360.0;
+    o.most = 25;
+    let f = counts(&n, o)?;
+    Ok(f)
+}
+
+pub fn of_numbers(x: &Reading, y: &Reading, curve: bool) -> Result<Figure, Error> {
+    let a = drawn(&x)?;
+    let b = drawn(&y)?;
+    let mut o = pair_options();
+    o.theme = opaque(column());
+    if !curve {
+        o.smooth = 0.0;
+    }
+    let f = pairs(&a, &b, o)?;
+    Ok(f)
+}
+
+/// The shares among which `ml_charts_curve` chooses.
+const SHARES: [f64; 8] = [
+    0.6666666666666666,
+    0.5,
+    0.3333333333333333,
+    0.25,
+    0.16666666666666666,
+    0.125,
+    0.08333333333333333,
+    0.0625,
+];
+
+pub fn window_of(f: &Figure) -> f64 {
+    for i in 0..8usize {
+        let mut b = Buffer::new();
+        b.text(" with ");
+        ml_charts_text::number(&mut b, 100.0 * SHARES[i], 3);
+        b.text("% of the points in a window");
+        if holds(&f.about, &b.data) {
+            return SHARES[i];
+        }
+    }
+    0.0 / 0.0
+}
+
+/// Whether a text is somewhere within another.
+fn holds(all: &[u8], part: &[u8]) -> bool {
+    if part.len() > all.len() {
+        return false;
+    }
+    for i in 0..all.len() -% part.len() +% 1 {
+        let mut same = true;
+        for k in 0..part.len() {
+            let at = i +% k;
+            if at >= all.len() || all[at] != part[k] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn of_parts(x: &Reading, y: &Reading, l: &Naming) -> Result<Figure, Error> {
+    let a = drawn(&x)?;
+    let b = drawn(&y)?;
+    let c = leveled(&l)?;
+    let mut o = pair_options();
+    o.theme = opaque(column());
+    o.smooth = 0.0;
+    let f = pairs_by(&a, &b, &c, o)?;
+    Ok(f)
+}
+
+pub fn of_weights(w: &Weights) -> Result<Figure, Error> {
+    let mut l = Loadings {
+        variables: vec_new(),
+        parts: vec_new(),
+        parts_name: copied::<u8>("Component")?,
+        values: copied(&w.values)?,
+    };
+    for i in 0..w.rows.len() {
+        push(&mut l.variables, shown(&w.rows[i], NAME)?)?;
+    }
+    for k in 0..w.components {
+        let mut m = Buffer::new();
+        count(&mut m, k +% 1);
+        push(&mut l.parts, m.finish()?)?;
+    }
+    let mut o = loading_options();
+    o.theme = opaque(column());
+    o.most = HEAVIEST;
+    let f = loadings(&l, o)?;
+    Ok(f)
+}
+
+pub fn of_shares(ratios: &[f64]) -> Result<Figure, Error> {
+    let mut o = part_options();
+    o.theme = opaque(column());
+    let f = scree(&ratios, o)?;
+    Ok(f)
+}
+
+pub fn of_choice(
+    name: &[u8],
+    first: usize,
+    scores: &[f64],
+    errors: &[f64],
+    chosen: usize,
+) -> Result<Figure, Error> {
+    let mut c = Choice {
+        name: copied(&name)?,
+        counts: vec_new(),
+        scores: copied(&scores)?,
+        errors: copied(&errors)?,
+        chosen: chosen,
+    };
+    for i in 0..scores.len() {
+        push(&mut c.counts, first +% i)?;
+    }
+    let mut o = part_options();
+    o.theme = opaque(column());
+    let f = choice(&c, o)?;
+    Ok(f)
+}
+
+pub fn of_groups(y: &Reading, l: &Naming) -> Result<Figure, Error> {
+    let a = drawn(&y)?;
+    let b = leveled(&l)?;
+    let mut o = group_options();
+    o.theme = opaque(column());
+    let f = grouped(&a, &b, o)?;
+    Ok(f)
+}
+
+pub fn of_categories(a: &Naming, b: &Naming) -> Result<Figure, Error> {
+    let x = leveled(&a)?;
+    let y = leveled(&b)?;
+    let mut o = mosaic_options();
+    o.theme = opaque(column());
+    let f = mosaic(&x, &y, o)?;
+    Ok(f)
+}
+
+pub fn of_strengths(s: &Strengths) -> Result<Figure, Error> {
+    let n = s.names.len();
+    let c = triangle(&s, n)?;
+    let mut t = opaque(column());
+    if n > 10 {
+        t.width = page().width;
+    }
+    let look = Shading { map: Map::Blue, reversed: true, diverging: false, low: 0.0, high: 1.0 };
+    let mut f = Figure::new(t);
+    let first = cells_on(&mut f, &c, look, "Strength")?;
+    // The names take another room once the type or the height has changed.
+    for round in 0..3usize {
+        let mut changed = false;
+        if n > 2 {
+            changed = squared(&mut f, n - 1, n - 1)?;
+        }
+        if changed {
+            t = f.theme;
+            f = Figure::new(t);
+            let again = cells_on(&mut f, &c, look, "Strength")?;
+        }
+    }
+    Ok(f)
+}
+
+/// The strengths below the diagonal, with two decimals in each cell.
+fn triangle(s: &Strengths, n: usize) -> Result<Cells, Error>
+    uses alloc
+{
+    let mut c = Cells { rows: vec_new(), cols: vec_new(), values: vec_new(), texts: vec_new() };
+    for i in 0..s.names.len() {
+        if i > 0 {
+            push(&mut c.rows, shown(&s.names[i], NAME)?)?;
+        }
+        if n -% i > 1 {
+            push(&mut c.cols, shown(&s.names[i], NAME)?)?;
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            if i > 0 && n - j > 1 {
+                let at = i *% n +% j;
+                let x = if j < i && at < s.values.len() { s.values[at] } else { 0.0 / 0.0 };
+                push(&mut c.values, x)?;
+                let mut b = Buffer::new();
+                if x == x {
+                    decimals(&mut b, x, 2);
+                }
+                push(&mut c.texts, b.finish()?)?;
+            }
+        }
+    }
+    Ok(c)
+}
+
+fn holes(a: &Absent) -> Result<Holes, Error>
+    uses alloc
+{
+    let mut h = Holes { names: vec_new(), rows: a.rows, missing: vec_new() };
+    for i in 0..a.names.len() {
+        push(&mut h.names, shown(&a.names[i], NAME)?)?;
+    }
+    for i in 0..a.missing.len() {
+        push(&mut h.missing, a.missing[i])?;
+    }
+    Ok(h)
+}
+
+pub fn of_gaps(a: &Absent) -> Result<Figure, Error> {
+    let h = holes(&a)?;
+    let mut o = missing_options();
+    o.theme = opaque(page());
+    let f = missing_map(&h, o)?;
+    Ok(f)
+}
+
+pub fn of_common_gaps(a: &Absent) -> Result<Figure, Error> {
+    let h = holes(&a)?;
+    let mut o = missing_options();
+    o.theme = opaque(column());
+    let f = missing_together(&h, o)?;
+    Ok(f)
+}

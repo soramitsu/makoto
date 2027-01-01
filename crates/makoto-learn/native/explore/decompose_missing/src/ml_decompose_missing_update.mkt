@@ -1,0 +1,160 @@
+use ml_cholesky::{factor, solve};
+use ml_decompose_missing_step::{fits, model_fits, pass_fits};
+use ml_matrix::{Matrix, from_vec, is_valid, zeros};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::row_fits;
+use ml_vector::{add_scaled, dot};
+
+/// Add row `j` of the table `a` to `out`.
+fn add_from(a: &[f64], rows: usize, cols: usize, j: usize, out: &mut [f64])
+    requires a.len() == rows * cols && j < rows && out.len() == cols
+    ensures out.len() == old(out).len()
+{
+    proof {
+        row_fits(j as int, rows as int, cols as int);
+    }
+    add_scaled(1.0, &a[j * cols..j * cols + cols], &mut out);
+}
+
+/// Add `x` to row `j` of the table `a`.
+fn add_onto(x: &[f64], a: &mut [f64], rows: usize, cols: usize, j: usize)
+    requires a.len() == rows * cols && j < rows && x.len() == cols
+    ensures a.len() == old(a).len()
+{
+    proof {
+        row_fits(j as int, rows as int, cols as int);
+    }
+    add_scaled(1.0, &x, &mut a[j * cols..j * cols + cols]);
+}
+
+/// Add the first elements of `d` to row `j` of `w`.
+fn add_to_row(d: &[f64], w: &mut Matrix, j: usize) {
+    let (rows, cols) = (w.rows, w.cols);
+    if is_valid(&w) && w.rows == rows && w.cols == cols && j < rows && cols <= d.len() {
+        add_onto(&d[0..cols], &mut w.data, rows, cols, j);
+    }
+}
+
+/// The factor of the table of moments for the rows that have column `j`.
+fn moments_of(pass: &Pass, j: usize, p: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let size = pass.full.len();
+    let mut sum = ml_vec::copied::<f64>(&pass.full)?;
+    if pass.own.cols != size || sum.len() != size || !is_valid(&pass.own) || j >= pass.own.rows {
+        return Err(Error::Shape);
+    }
+    add_from(&pass.own.data, pass.own.rows, pass.own.cols, j, &mut sum);
+    let a = from_vec(sum, p, p)?;
+    factor(&a)
+}
+
+/// Change row `j` of the weights and the mean by the regression with the factor `l`. What is left
+/// of the squares of the residuals.
+fn change(m: &mut Model, pass: &Pass, l: &Matrix, j: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let cols = m.weights.rows;
+    let q = m.weights.cols;
+    if q >= 1000000000 {
+        return Err(Error::Limit);
+    }
+    if !model_fits(&m, cols, q) || !fits(&pass.cross, cols, q + 1) || j >= cols {
+        return Err(Error::Shape);
+    }
+    let p = q + 1;
+    proof {
+        row_fits(j as int, cols as int, p as int);
+    }
+    let d = solve(&l, &pass.cross.data[j * p..j * p + p])?;
+    if d.len() != p || pass.rest.len() != cols {
+        return Err(Error::Shape);
+    }
+    m.mean[j] = m.mean[j] + d[q];
+    add_to_row(&d, &mut m.weights, j);
+    Ok(pass.rest[j] - dot(&d, &pass.cross.data[j * p..j * p + p]))
+}
+
+/// The mean of `z` over the rows, and the factor of its covariance.
+struct Latent {
+    mean: Vec<f64>,
+    factor: Matrix,
+}
+
+fn fill_covariance(all: &[f64], mean: &[f64], n: f64, q: usize, out: &mut [f64])
+    requires all.len() == (q + 1) * (q + 1) && mean.len() == q && out.len() == q * q
+    ensures out.len() == old(out).len()
+{
+    let p = q + 1;
+    for i in 0..q {
+        proof {
+            row_fits(i as int, p as int, p as int);
+            row_fits(i as int, q as int, q as int);
+        }
+        ml_matrix_cells::copy(&all[i * p..i * p + q], &mut out[i * q..i * q + q]);
+        ml_vector::scale(1.0 / n, &mut out[i * q..i * q + q]);
+        add_scaled(-mean[i], &mean, &mut out[i * q..i * q + q]);
+    }
+}
+
+fn latent_of(pass: &Pass, q: usize) -> Result<Latent, Error>
+    uses alloc
+{
+    if q >= 1000000000 {
+        return Err(Error::Limit);
+    }
+    let rows = pass.latent.rows;
+    let cols = pass.rest.len();
+    let n = pass.used as% f64;
+    let mut c = zeros(q, q)?;
+    if !pass_fits(&pass, rows, cols, q) || !fits(&c, q, q) {
+        return Err(Error::Shape);
+    }
+    let p = q + 1;
+    proof {
+        row_fits(q as int, p as int, p as int);
+    }
+    let mut mean = ml_vec::copied::<f64>(&pass.all[q * p..q * p + q])?;
+    ml_vector::scale(1.0 / n, &mut mean);
+    if mean.len() != q {
+        return Err(Error::Shape);
+    }
+    fill_covariance(&pass.all, &mean, n, q, &mut c.data);
+    let l = factor(&c)?;
+    Ok(Latent { mean: mean, factor: l })
+}
+
+fn add_all(x: &[f64], y: &mut [f64])
+    ensures y.len() == old(y).len()
+{
+    if x.len() == y.len() {
+        add_scaled(1.0, &x, &mut y);
+    }
+}
+
+pub fn maximize(model: &Model, pass: &Pass) -> Result<Model, Error> {
+    let cols = model.weights.rows;
+    let q = model.weights.cols;
+    let weights = ml_matrix::copied(&model.weights)?;
+    let mean = ml_vec::copied::<f64>(&model.mean)?;
+    let mut next = Model { weights: weights, mean: mean, noise: 0.0 };
+    let shared = moments_of(&pass, 0, q +% 1)?;
+    let mut left = Pair { hi: 0.0, lo: 0.0 };
+    for j in 0..cols {
+        let mut s = 0.0;
+        if pass.complete == pass.used {
+            s = change(&mut next, &pass, &shared, j)?;
+        } else {
+            let l = moments_of(&pass, j, q +% 1)?;
+            s = change(&mut next, &pass, &l, j)?;
+        }
+        accumulate(&mut left, s);
+    }
+    next.noise = total(left) / (pass.seen as% f64);
+    let z = latent_of(&pass, q)?;
+    let shift = ml_matrix_product::multiply_vector(&next.weights, &z.mean)?;
+    add_all(&shift, &mut next.mean);
+    let turned = ml_matrix_product::multiply(&next.weights, &z.factor)?;
+    next.weights = turned;
+    Ok(next)
+}

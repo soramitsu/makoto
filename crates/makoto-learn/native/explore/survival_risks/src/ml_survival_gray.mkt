@@ -1,0 +1,622 @@
+use ml_extended::{Power, exactly, times};
+use ml_infer::{Kind, options};
+use ml_real::power_of_two;
+use ml_stats_order::order;
+use ml_stats_sums::{ZERO, difference};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+use ml_survival_causes::one_cause;
+use ml_survival_compare::reported;
+use ml_survival_order::{arranged, stratum_end};
+use ml_survival_sample::{Sample, weight};
+use ml_survival_tally::Tally;
+use ml_survival_weighting::{Common, Weighting, is_allowed, weight_of};
+use ml_vec::{filled, identity, product};
+
+const ONE: Pair = Pair { hi: 1.0, lo: 0.0 };
+
+/// 2^53.
+const WHOLE: f64 = 9007199254740992.0;
+
+fn cell(a: &[Pair], i: usize) -> Pair {
+    if i < a.len() { a[i] } else { ZERO }
+}
+
+fn number(a: &[f64], i: usize) -> f64 {
+    if i < a.len() { a[i] } else { 0.0 }
+}
+
+fn put(a: &mut [Pair], i: usize, p: Pair)
+    ensures a.len() == old(a).len()
+{
+    if i < a.len() {
+        a[i] = p;
+    }
+}
+
+fn add(a: &mut [Pair], i: usize, p: Pair)
+    ensures a.len() == old(a).len()
+{
+    if i < a.len() {
+        a[i] = pair_add(a[i], p);
+    }
+}
+
+fn add_number(a: &mut [f64], i: usize, x: f64)
+    ensures a.len() == old(a).len()
+{
+    if i < a.len() {
+        a[i] = a[i] + x;
+    }
+}
+
+fn reset(a: &mut [Pair], p: Pair)
+    ensures a.len() == old(a).len()
+{
+    for i in 0..a.len() {
+        a[i] = p;
+    }
+}
+
+fn clear(a: &mut [f64])
+    ensures a.len() == old(a).len()
+{
+    for i in 0..a.len() {
+        a[i] = 0.0;
+    }
+}
+
+fn sum(a: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..a.len() {
+        s = s + a[i];
+    }
+    s
+}
+
+/// What is known of each group as the times go by. The tables have a row for each score and a column
+/// for each group whose events change it.
+struct Groups {
+    levels: usize,
+    /// Under observation, and the events of the cause and of the others at the time.
+    here: Vec<f64>,
+    own: Vec<f64>,
+    others: Vec<f64>,
+    /// The survival and the incidence just before the time, and the survival after it.
+    before: Vec<Pair>,
+    incidence: Vec<Pair>,
+    after: Vec<Pair>,
+    /// `n / S`.
+    share: Vec<Pair>,
+    /// How much the score changes with an event now, and the integral of that by `dF / (1 - F)`.
+    direct: Vec<Pair>,
+    later: Vec<Pair>,
+    /// Sums of the variance that wait for the last value of `later`.
+    linear: Vec<Pair>,
+    square: Vec<Pair>,
+    /// 1 less the common incidence just before the time.
+    left: Pair,
+}
+
+fn groups(levels: usize, cells: usize) -> Result<Groups, Error>
+    uses alloc
+{
+    Ok(
+        Groups {
+            levels: levels,
+            here: filled(levels, 0.0)?,
+            own: filled(levels, 0.0)?,
+            others: filled(levels, 0.0)?,
+            before: filled(levels, ONE)?,
+            incidence: filled(levels, ZERO)?,
+            after: filled(levels, ONE)?,
+            share: filled(levels, ZERO)?,
+            direct: filled(cells, ZERO)?,
+            later: filled(cells, ZERO)?,
+            linear: filled(cells, ZERO)?,
+            square: filled(levels, ZERO)?,
+            left: ONE,
+        },
+    )
+}
+
+fn begin(g: &mut Groups) {
+    clear(&mut g.here);
+    reset(&mut g.before, ONE);
+    reset(&mut g.incidence, ZERO);
+    reset(&mut g.after, ONE);
+    reset(&mut g.later, ZERO);
+    reset(&mut g.linear, ZERO);
+    reset(&mut g.square, ZERO);
+    g.left = ONE;
+}
+
+/// The survival of each group after the time.
+fn survive(g: &mut Groups) {
+    for k in 0..g.levels {
+        let n = number(&g.here, k);
+        if n > 0.0 {
+            let stay = n - number(&g.own, k) - number(&g.others, k);
+            let s = pair_mul(cell(&g.before, k), pair_div(exactly(stay), exactly(n)));
+            put(&mut g.after, k, if stay > 0.0 { s } else { ZERO });
+            put(&mut g.share, k, pair_div(exactly(n), cell(&g.before, k)));
+        } else {
+            put(&mut g.share, k, ZERO);
+        }
+    }
+}
+
+/// Close the time: the incidence rises, and those who ended leave.
+fn pass(g: &mut Groups, ended: &[f64]) {
+    for k in 0..g.levels {
+        let n = number(&g.here, k);
+        if n > 0.0 {
+            let rise = pair_div(exactly(number(&g.own, k)), cell(&g.share, k));
+            add(&mut g.incidence, k, rise);
+            put(&mut g.before, k, cell(&g.after, k));
+            add_number(&mut g.here, k, 0.0 - number(&ended, k));
+        }
+    }
+}
+
+/// The sums over the groups at a time.
+#[derive(Copy)]
+struct Whole {
+    /// The events of the cause.
+    d: f64,
+    /// The sum of `n / S`, and of `n (1 - F) / S`.
+    shares: Pair,
+    risk: Pair,
+    /// The weight of the time.
+    w: Pair,
+}
+
+fn counted_as(g: &Groups, k: usize) -> Pair {
+    pair_mul(cell(&g.share, k), difference(ONE, cell(&g.incidence, k)))
+}
+
+/// `left^rho`, and 0 below some 2^-400. Everyone is there from the start, so all groups that can be compared
+/// meet at a time of the weight 1, beside which this does not count.
+fn weight_at(left: Pair, rho: f64) -> Pair {
+    let p = Power { value: left, exponent: 0 };
+    let c = Common { survival: p, gone: ZERO, peto: p };
+    let w = weight_of(Weighting::FlemingHarrington(rho, 0.0), c, 1);
+    if w.value.hi == 0.0 || w.exponent < -400 {
+        return ZERO;
+    }
+    times(w.value, power_of_two(w.exponent))
+}
+
+fn whole(g: &Groups, rho: f64) -> Whole {
+    let mut x = Whole { d: sum(&g.own), shares: ZERO, risk: ZERO, w: ONE };
+    for k in 0..g.levels {
+        x.shares = pair_add(x.shares, cell(&g.share, k));
+        x.risk = pair_add(x.risk, counted_as(&g, k));
+    }
+    if rho > 0.0 {
+        x.w = weight_at(g.left, rho);
+    }
+    x
+}
+
+/// The scores, and the first-order change of each with the events of each group.
+fn score(g: &mut Groups, x: Whole, t: &mut Tally) {
+    let d = exactly(x.d);
+    for k in 0..g.levels {
+        let e = pair_div(pair_mul(d, counted_as(&g, k)), x.risk);
+        add(&mut t.expected, k, e);
+        add(&mut t.score, k, pair_mul(x.w, difference(exactly(number(&g.own, k)), e)));
+    }
+    let rise = pair_div(d, pair_mul(x.shares, g.left));
+    for i in 0..g.levels {
+        for k in 0..g.levels {
+            let at = i *% g.levels +% k;
+            let part = pair_div(cell(&g.share, i), x.shares);
+            // [i = k] - part, from the other shares when i = k.
+            let away = if i == k {
+                pair_div(difference(x.shares, cell(&g.share, i)), x.shares)
+            } else {
+                difference(ZERO, part)
+            };
+            let a = pair_mul(pair_mul(x.w, cell(&g.share, k)), away);
+            put(&mut g.direct, at, a);
+            add(&mut g.later, at, pair_mul(a, rise));
+        }
+    }
+}
+
+/// Add the variance `v` of the events of group `k`, by which score `i` changes by
+/// `now[i] + slope later[i]`, where `later` is known only at the end.
+fn vary(g: &mut Groups, k: usize, own: bool, slope: Pair, v: Pair, t: &mut Tally) {
+    for i in 0..g.levels {
+        let a = change(&g, i, k, own, slope);
+        add(&mut g.linear, i *% g.levels +% k, pair_mul(pair_mul(a, slope), v));
+        for j in 0..g.levels {
+            let b = change(&g, j, k, own, slope);
+            add(&mut t.covariance, i *% g.levels +% j, pair_mul(pair_mul(a, b), v));
+        }
+    }
+    add(&mut g.square, k, pair_mul(pair_mul(slope, slope), v));
+}
+
+fn change(g: &Groups, i: usize, k: usize, own: bool, slope: Pair) -> Pair {
+    let at = i *% g.levels +% k;
+    let a = if own { cell(&g.direct, at) } else { ZERO };
+    difference(a, pair_mul(slope, cell(&g.later, at)))
+}
+
+/// `(n - d) / (n - 1)`, or 1 for one event, and 0 when it would be negative.
+fn tied(n: Pair, d: f64) -> Pair {
+    if d <= 1.0 {
+        return ONE;
+    }
+    let above = difference(n, exactly(d));
+    if above.hi > 0.0 { pair_div(above, difference(n, ONE)) } else { ZERO }
+}
+
+/// The variance from the events at the time. `left` is 1 less the common incidence after it.
+fn variances(g: &mut Groups, x: Whole, left: Pair, t: &mut Tally) {
+    for k in 0..g.levels {
+        let n = number(&g.here, k);
+        if n > 0.0 {
+            let s = cell(&g.before, k);
+            let after = cell(&g.after, k);
+            let ends = !(after.hi > 0.0);
+            let lost = if ends { ZERO } else { pair_div(left, after) };
+            if x.d > 0.0 {
+                // The common estimate of the share of events, d / (shares S), in place of its own.
+                let v = pair_div(pair_mul(s, exactly(x.d)), pair_mul(x.shares, exactly(n)));
+                let u = pair_mul(v, tied(pair_mul(x.shares, s), x.d));
+                vary(&mut g, k, true, difference(ONE, lost), u, &mut t);
+            }
+            let d = number(&g.others, k);
+            if d > 0.0 && !ends {
+                let r = pair_div(s, exactly(n));
+                let v = pair_mul(pair_mul(r, r), exactly(d));
+                vary(
+                    &mut g,
+                    k,
+                    false,
+                    difference(ZERO, lost),
+                    pair_mul(v, tied(exactly(n), d)),
+                    &mut t,
+                );
+            }
+        }
+    }
+}
+
+/// Add the terms with the last values of `later`.
+fn finish(g: &Groups, t: &mut Tally) {
+    let m = g.levels;
+    for i in 0..m {
+        for j in 0..m {
+            let mut v = ZERO;
+            for k in 0..m {
+                let (a, b) = (cell(&g.later, i *% m +% k), cell(&g.later, j *% m +% k));
+                v = pair_add(v, pair_mul(pair_mul(a, b), cell(&g.square, k)));
+                v = pair_add(v, pair_mul(a, cell(&g.linear, j *% m +% k)));
+                v = pair_add(v, pair_mul(b, cell(&g.linear, i *% m +% k)));
+            }
+            add(&mut t.covariance, i *% m +% j, v);
+        }
+    }
+}
+
+// The times
+
+fn time(s: &Sample, i: usize) -> f64 {
+    if i < s.times.len() { s.times[i] } else { 0.0 }
+}
+
+/// The end of the run of rows from `from` on that have the same time.
+fn run_end(s: &Sample, rows: &[usize], from: usize) -> usize
+    requires from < rows.len()
+    ensures from < result && result <= rows.len()
+{
+    let t = time(&s, rows[from]);
+    let mut end = from + 1;
+    while end < rows.len() && time(&s, rows[end]) == t
+        invariant from < end && end <= rows.len()
+        decreases rows.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// The rows that end at a time, by group.
+fn count(
+    s: &Sample,
+    r: &Risks,
+    codes: &[usize],
+    rows: &[usize],
+    g: &mut Groups,
+    ended: &mut [f64],
+) {
+    clear(&mut g.own);
+    clear(&mut g.others);
+    clear(&mut ended);
+    for k in 0..rows.len() {
+        let i = rows[k];
+        if i < codes.len() && i < s.seen.len() && i < r.causes.len() {
+            let w = weight(&s, i);
+            add_number(&mut ended, codes[i], w);
+            if s.seen[i] {
+                add_number(&mut g.own, codes[i], w);
+            } else if r.causes[i] > 0 {
+                add_number(&mut g.others, codes[i], w);
+            }
+        }
+    }
+}
+
+fn enter(s: &Sample, codes: &[usize], rows: &[usize], g: &mut Groups, t: &mut Tally) {
+    for k in 0..rows.len() {
+        let i = rows[k];
+        if i < codes.len() {
+            let w = weight(&s, i);
+            add_number(&mut g.here, codes[i], w);
+            add_count(&mut t.sizes, codes[i], w);
+            if i < s.seen.len() && s.seen[i] {
+                add_count(&mut t.events, codes[i], w);
+            }
+        }
+    }
+}
+
+fn add_count(a: &mut [u64], i: usize, w: f64)
+    ensures a.len() == old(a).len()
+{
+    if i < a.len() {
+        a[i] = a[i] +% w as% u64;
+    }
+}
+
+fn root(part: &[usize], k: usize) -> usize {
+    let mut at = k;
+    for _hop in 0..part.len() {
+        if at >= part.len() || part[at] == at {
+            break;
+        }
+        at = part[at];
+    }
+    at
+}
+
+/// Link the groups under observation. The least number stands for a part.
+fn link(part: &mut [usize], here: &[f64])
+    ensures part.len() == old(part).len()
+{
+    let mut first = part.len();
+    for k in 0..here.len() {
+        if k < part.len() && here[k] > 0.0 {
+            let r = root(&part, k);
+            if first >= part.len() {
+                first = r;
+            } else if r < part.len() && r < first {
+                part[first] = r;
+                first = r;
+            } else if r < part.len() && r > first {
+                part[r] = first;
+            }
+        }
+    }
+}
+
+fn settle(part: &mut [usize])
+    ensures part.len() == old(part).len()
+{
+    for k in 0..part.len() {
+        let r = root(&part, k);
+        part[k] = r;
+    }
+}
+
+/// One time. Returns whether the common incidence allows it.
+fn moment(g: &mut Groups, rho: f64, t: &mut Tally) -> bool {
+    survive(&mut g);
+    let x = whole(&g, rho);
+    if !(x.shares.hi > 0.0) {
+        return true;
+    }
+    let mut left = g.left;
+    if x.d > 0.0 {
+        if !(g.left.hi > 0.0) || !(x.risk.hi > 0.0) {
+            return false;
+        }
+        score(&mut g, x, &mut t);
+        left = difference(g.left, pair_div(exactly(x.d), x.shares));
+        // What rounding leaves of 0.
+        if f64_abs(left.hi) < 1.0e-28 {
+            left = ZERO;
+        }
+        link(&mut t.part, &g.here);
+    }
+    variances(&mut g, x, left, &mut t);
+    g.left = left;
+    true
+}
+
+fn stratum(
+    s: &Sample,
+    r: &Risks,
+    codes: &[usize],
+    rows: &[usize],
+    rho: f64,
+    g: &mut Groups,
+    ended: &mut [f64],
+    t: &mut Tally,
+) -> bool {
+    begin(&mut g);
+    enter(&s, &codes, &rows, &mut g, &mut t);
+    let mut first: usize = 0;
+    while first < rows.len()
+        invariant first <= rows.len()
+        decreases rows.len() - first
+    {
+        let end = run_end(&s, &rows, first);
+        count(&s, &r, &codes, &rows[first..end], &mut g, &mut ended);
+        if sum(&g.own) + sum(&g.others) > 0.0 {
+            let good = moment(&mut g, rho, &mut t);
+            if !good {
+                return false;
+            }
+        } else {
+            survive(&mut g);
+        }
+        pass(&mut g, &ended);
+        first = end;
+    }
+    finish(&g, &mut t);
+    true
+}
+
+fn is_whole(s: &Sample) -> Result<(), Error> {
+    let mut all = 0.0;
+    for i in 0..s.times.len() {
+        let w = weight(&s, i);
+        if f64_floor(w) != w {
+            return Err(Error::Domain);
+        }
+        all = all + w;
+    }
+    if all >= WHOLE { Err(Error::Limit) } else { Ok(()) }
+}
+
+fn blank(levels: usize, cells: usize) -> Result<Tally, Error>
+    uses alloc
+{
+    Ok(
+        Tally {
+            levels: levels,
+            sizes: filled(levels, 0u64)?,
+            events: filled(levels, 0u64)?,
+            expected: filled(levels, ZERO)?,
+            unit: 0,
+            score: filled(levels, ZERO)?,
+            covariance: filled(cells, ZERO)?,
+            part: identity(levels)?,
+        },
+    )
+}
+
+/// The least part of the variance of a score that the scores before it must leave.
+const LEAST: f64 = 1.0e-10;
+
+/// Whether the covariance of the free scores has its full rank, by elimination in pairs of numbers. What
+/// is taken from a variance is never more than the variance, so a pivot that is 0 leaves the rounding of
+/// the pair. A small pivot before it makes that larger, but by no more than one over `LEAST`.
+fn is_full(t: &Tally) -> Result<bool, Error>
+    uses alloc
+{
+    let m = t.levels;
+    let mut a = pairs_of(&t.covariance)?;
+    for k in 0..m {
+        if k < t.part.len() && t.part[k] != k {
+            let whole = cell(&t.covariance, k *% m +% k).hi;
+            let pivot = cell(&a, k *% m +% k);
+            if !(whole > 0.0) || !(pivot.hi > LEAST * whole) {
+                return Ok(false);
+            }
+            reduce(&mut a, m, k, pivot);
+        }
+    }
+    Ok(true)
+}
+
+/// Take row `k` times `a[i, k] / pivot` from each later row `i`.
+fn reduce(a: &mut [Pair], m: usize, k: usize, pivot: Pair)
+    ensures a.len() == old(a).len()
+{
+    for i in 0..m {
+        if i > k {
+            let f = pair_div(cell(&a, i *% m +% k), pivot);
+            for j in 0..m {
+                let at = i *% m +% j;
+                let v = pair_mul(f, cell(&a, k *% m +% j));
+                let left = difference(cell(&a, at), v);
+                put(&mut a, at, left);
+            }
+        }
+    }
+}
+
+fn pairs_of(x: &[Pair]) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), ZERO)?;
+    for i in 0..x.len() {
+        put(&mut out, i, x[i]);
+    }
+    Ok(out)
+}
+
+fn tallied(
+    r: &Risks,
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    rho: f64,
+) -> Result<Tally, Error>
+    uses alloc
+{
+    let cells = match product(levels, levels) {
+        Some(c) => c,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let places = order(&s.times)?;
+    let rows = arranged(&s, &strata, &places)?;
+    let mut t = blank(levels, cells)?;
+    let mut g = groups(levels, cells)?;
+    let mut ended = filled(levels, 0.0)?;
+    let mut first: usize = 0;
+    while first < rows.len()
+        invariant first <= rows.len()
+        decreases rows.len() - first
+    {
+        let end = stratum_end(&strata, &rows, first);
+        let good = stratum(&s, &r, &codes, &rows[first..end], rho, &mut g, &mut ended, &mut t);
+        if !good {
+            return Err(Error::Domain);
+        }
+        first = end;
+    }
+    settle(&mut t.part);
+    Ok(t)
+}
+
+pub fn gray(
+    r: &Risks,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    cause: usize,
+    rho: f64,
+    level: f64,
+) -> Result<Comparison, Error> {
+    let s = one_cause(&r, cause)?;
+    let n = s.times.len();
+    if codes.len() != n || (strata.len() != n && strata.len() != 0) {
+        return Err(Error::Shape);
+    }
+    if s.entries.len() > 0 || !is_allowed(Weighting::FlemingHarrington(rho, 0.0)) {
+        return Err(Error::Domain);
+    }
+    for i in 0..codes.len() {
+        if codes[i] >= levels {
+            return Err(Error::Domain);
+        }
+    }
+    is_whole(&s)?;
+    let t = tallied(&r, &s, &codes, levels, &strata, rho)?;
+    let full = is_full(&t)?;
+    if !full {
+        return Err(Error::Domain);
+    }
+    let mut o = options();
+    o.level = level;
+    reported(Kind::Gray, &t, &s, o)
+}

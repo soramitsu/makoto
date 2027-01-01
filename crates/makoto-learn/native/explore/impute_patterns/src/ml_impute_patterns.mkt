@@ -1,0 +1,676 @@
+use ml_matrix::is_valid;
+use ml_matrix_cells::cell_fits;
+use ml_sort::argsort;
+use ml_vec::{filled, identity, product, push, row_fits};
+
+/// The columns that one word of 64 bits stands for.
+const WORD: usize = 64;
+
+// The cells
+
+fn mark(x: &[f64], out: &mut [bool])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < x.len() {
+            out[i] = x[i] != x[i];
+        }
+    }
+}
+
+fn is_pierced(h: &Holes) -> bool
+    ensures result == pierced(h)
+{
+    h.missing.len() as u128 == (h.rows as u128) * (h.cols as u128)
+}
+
+/// The record after a test of its length.
+fn joined(rows: usize, cols: usize, missing: Vec<bool>) -> Result<Holes, Error>
+    ensures match result {
+        Ok(h) => pierced(h) && h.rows == rows && h.cols == cols,
+        Err(_) => true,
+    }
+{
+    let h = Holes { rows: rows, cols: cols, missing: missing };
+    if !is_pierced(&h) {
+        return Err(Error::Shape);
+    }
+    Ok(h)
+}
+
+pub fn holes(x: &Matrix) -> Result<Holes, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let size = x.data.len();
+    let mut missing = filled(size, false)?;
+    mark(&x.data, &mut missing);
+    joined(x.rows, x.cols, missing)
+}
+
+/// Write what `valid` denies down column `j`.
+fn deny(valid: &[bool], rows: usize, cols: usize, j: usize, out: &mut [bool])
+    requires out.len() == rows * cols && j < cols && valid.len() == rows
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        proof {
+            cell_fits(i as int, j as int, rows as int, cols as int);
+        }
+        out[i * cols + j] = !valid[i];
+    }
+}
+
+fn deny_all(t: &Table, rows: usize, cols: usize, out: &mut [bool]) -> Result<(), Error>
+    requires out.len() == rows * cols
+    ensures out.len() == old(out).len()
+{
+    for j in 0..cols {
+        if j >= t.columns.len() || t.columns[j].valid.len() != rows {
+            return Err(Error::Shape);
+        }
+        deny(&t.columns[j].valid, rows, cols, j, &mut out);
+    }
+    Ok(())
+}
+
+pub fn holes_of_table(t: &Table) -> Result<Holes, Error> {
+    let rows = t.rows;
+    let cols = t.columns.len();
+    let size = match product(rows, cols) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut missing = filled(size, false)?;
+    deny_all(&t, rows, cols, &mut missing)?;
+    joined(rows, cols, missing)
+}
+
+// The order of the rows
+
+/// The cells of a row in the columns of a word, the first one in the highest bit. A smaller word
+/// has its first missing column further to the right.
+fn packed(row: &[bool], word: usize) -> u64 {
+    let mut k: u64 = 0;
+    for j in 0..row.len() {
+        if row[j] && j / WORD == word {
+            let place: usize = j % WORD;
+            k = k | (1u64 <<% ((63 - place) as u32));
+        }
+    }
+    k
+}
+
+/// The words of the rows in the order `order`.
+fn pack(missing: &[bool], rows: usize, cols: usize, word: usize, order: &[usize], out: &mut [u64])
+    requires missing.len() == rows * cols && order.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        let r = order[i];
+        if r < rows {
+            proof {
+                row_fits(r as int, rows as int, cols as int);
+            }
+            out[i] = packed(&missing[r * cols..r * cols + cols], word);
+        }
+    }
+}
+
+/// `out[i] = from[at[i]]`.
+fn gather(from: &[usize], at: &[usize], out: &mut [usize])
+    requires at.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if at[i] < from.len() {
+            out[i] = from[at[i]];
+        }
+    }
+}
+
+fn gathered(from: &[usize], at: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == at.len(),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(at.len(), 0usize)?;
+    gather(&from, &at, &mut out);
+    Ok(out)
+}
+
+/// Sort `order` by one word more, and keep the order of rows with equal words.
+fn pass(missing: &[bool], rows: usize, cols: usize, word: usize, order: &[usize]) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+    requires missing.len() == rows * cols
+    ensures match result {
+        Ok(v) => v.len() == order.len(),
+        Err(_) => true,
+    }
+{
+    let mut keys = filled(order.len(), 0u64)?;
+    pack(&missing, rows, cols, word, &order, &mut keys);
+    let at = argsort(&keys)?;
+    gathered(&order, &at)
+}
+
+/// The rows by their missing cells, and equal ones in their own order.
+fn sorted_rows(missing: &[bool], rows: usize, cols: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires missing.len() == rows * cols
+    ensures match result {
+        Ok(v) => v.len() == rows,
+        Err(_) => true,
+    }
+{
+    let words = cols / WORD + 1;
+    let mut order = identity(rows)?;
+    for k in 0..words
+        invariant order.len() == rows
+    {
+        order = pass(&missing, rows, cols, words - 1 - k, &order)?;
+    }
+    Ok(order)
+}
+
+fn same_cells(a: &[bool], b: &[bool]) -> bool
+    requires a.len() == b.len()
+{
+    for j in 0..a.len() {
+        if a[j] != b[j] {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_rows(missing: &[bool], rows: usize, cols: usize, a: usize, b: usize) -> bool
+    requires missing.len() == rows * cols
+{
+    if a >= rows || b >= rows {
+        return false;
+    }
+    proof {
+        row_fits(a as int, rows as int, cols as int);
+        row_fits(b as int, rows as int, cols as int);
+    }
+    same_cells(&missing[a * cols..a * cols + cols], &missing[b * cols..b * cols + cols])
+}
+
+/// The places in `order` where a pattern begins, and its length at the end.
+fn beginnings(missing: &[bool], rows: usize, cols: usize, order: &[usize]) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+    requires missing.len() == rows * cols
+{
+    let mut starts: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        let fresh = i == 0 || !same_rows(&missing, rows, cols, order[i - 1], order[i]);
+        if fresh {
+            push(&mut starts, i)?;
+        }
+    }
+    push(&mut starts, order.len())?;
+    Ok(starts)
+}
+
+fn count_true(x: &[bool]) -> usize {
+    let mut n: usize = 0;
+    for j in 0..x.len() {
+        if x[j] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The number of missing cells in row `r`.
+fn row_holes(missing: &[bool], rows: usize, cols: usize, r: usize) -> usize
+    requires missing.len() == rows * cols
+{
+    if r >= rows {
+        return 0;
+    }
+    proof {
+        row_fits(r as int, rows as int, cols as int);
+    }
+    count_true(&missing[r * cols..r * cols + cols])
+}
+
+/// The groups by their number of rows, the largest first, and then by their number of missing
+/// columns. Groups that agree in both keep their order.
+fn ranked(missing: &[bool], rows: usize, cols: usize, order: &[usize], starts: &[usize]) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+    requires missing.len() == rows * cols
+{
+    let mut few: Vec<usize> = vec_new();
+    let mut large: Vec<usize> = vec_new();
+    for p in 0..starts.len() {
+        if p + 1 < starts.len() && starts[p] < order.len() {
+            push(&mut few, row_holes(&missing, rows, cols, order[starts[p]]))?;
+            push(&mut large, usize::MAX -% (starts[p + 1] -% starts[p]))?;
+        }
+    }
+    let first = argsort(&few)?;
+    let keys = gathered(&large, &first)?;
+    let second = argsort(&keys)?;
+    gathered(&first, &second)
+}
+
+// The record
+
+/// The size of the first group whose rows have no missing cell, or 0.
+fn whole_rows(holes: &[usize], sizes: &[usize]) -> usize {
+    for i in 0..holes.len() {
+        if holes[i] == 0 && i < sizes.len() {
+            return sizes[i];
+        }
+    }
+    0
+}
+
+fn sum(x: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for j in 0..x.len() {
+        n = n +% x[j];
+    }
+    n
+}
+
+/// Copy row `r` of the cells to pattern `p`.
+fn copy_row(
+    from: &[bool],
+    rows: usize,
+    cols: usize,
+    r: usize,
+    to: &mut [bool],
+    count: usize,
+    p: usize,
+)
+    requires from.len() == rows * cols && to.len() == count * cols && r < rows && p < count
+    ensures to.len() == old(to).len()
+{
+    for j in 0..cols {
+        proof {
+            cell_fits(r as int, j as int, rows as int, cols as int);
+            cell_fits(p as int, j as int, count as int, cols as int);
+        }
+        to[p * cols + j] = from[r * cols + j];
+    }
+}
+
+/// Copy a group of rows to its place in the new order, and note its pattern.
+fn copy_group(
+    from: &[usize],
+    at: usize,
+    to: &mut [usize],
+    start: usize,
+    size: usize,
+    of: &mut [usize],
+    p: usize,
+)
+    ensures to.len() == old(to).len()
+    ensures of.len() == old(of).len()
+{
+    for i in 0..size {
+        let a = at +% i;
+        let b = start +% i;
+        if a < from.len() && b < to.len() {
+            let r = from[a];
+            to[b] = r;
+            if r < of.len() {
+                of[r] = p;
+            }
+        }
+    }
+}
+
+/// Fill the parts of the record from the sorted rows.
+fn lay_out(
+    h: &Holes,
+    order: &[usize],
+    begins: &[usize],
+    ranks: &[usize],
+    missing: &mut [bool],
+    of: &mut [usize],
+    out: &mut [usize],
+    count: usize,
+) -> Result<Layout, Error>
+    uses alloc
+    requires pierced(h) && missing.len() == count * h.cols && ranks.len() == count
+    ensures missing.len() == old(missing).len()
+    ensures of.len() == old(of).len()
+    ensures out.len() == old(out).len()
+{
+    let mut l = Layout { sizes: vec_new(), holes: vec_new(), starts: vec_new() };
+    let mut start: usize = 0;
+    push(&mut l.starts, 0usize)?;
+    for p in 0..count {
+        let g = ranks[p];
+        if g < begins.len() && g +% 1 < begins.len() && begins[g] < order.len() {
+            let r = order[begins[g]];
+            let size = begins[g +% 1] -% begins[g];
+            if r < h.rows {
+                copy_row(&h.missing, h.rows, h.cols, r, &mut missing, count, p);
+            }
+            copy_group(&order, begins[g], &mut out, start, size, &mut of, p);
+            push(&mut l.sizes, size)?;
+            push(&mut l.holes, row_holes(&h.missing, h.rows, h.cols, r))?;
+            start = start +% size;
+            push(&mut l.starts, start)?;
+        }
+    }
+    Ok(l)
+}
+
+struct Layout {
+    sizes: Vec<usize>,
+    holes: Vec<usize>,
+    starts: Vec<usize>,
+}
+
+/// Add the rows of a pattern to the columns that it misses.
+fn add_missing(row: &[bool], size: usize, by_column: &mut [usize])
+    ensures by_column.len() == old(by_column).len()
+{
+    for j in 0..by_column.len() {
+        if j < row.len() && row[j] {
+            by_column[j] = by_column[j] +% size;
+        }
+    }
+}
+
+fn add_patterns(
+    missing: &[bool],
+    count: usize,
+    cols: usize,
+    sizes: &[usize],
+    by_column: &mut [usize],
+)
+    requires missing.len() == count * cols && sizes.len() == count
+    ensures by_column.len() == old(by_column).len()
+{
+    for p in 0..count {
+        proof {
+            row_fits(p as int, count as int, cols as int);
+        }
+        add_missing(&missing[p * cols..p * cols + cols], sizes[p], &mut by_column);
+    }
+}
+
+/// Whether no column that `row` has follows one that it misses in the order `sequence`.
+fn falls_away(row: &[bool], sequence: &[usize]) -> bool {
+    let mut gone = false;
+    for i in 0..sequence.len() {
+        let j = sequence[i];
+        if j < row.len() {
+            if gone && !row[j] {
+                return false;
+            }
+            gone = row[j];
+        }
+    }
+    true
+}
+
+/// If any order of the columns shows that the patterns are monotone, that by the number of missing
+/// cells does.
+fn is_monotone(missing: &[bool], count: usize, cols: usize, sequence: &[usize]) -> bool
+    requires missing.len() == count * cols
+{
+    for p in 0..count {
+        proof {
+            row_fits(p as int, count as int, cols as int);
+        }
+        if !falls_away(&missing[p * cols..p * cols + cols], &sequence) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_cells(p: &Patterns) -> bool
+    ensures result ==> p.missing.len() == p.count * p.cols
+{
+    p.missing.len() as u128 == (p.count as u128) * (p.cols as u128)
+}
+
+pub fn is_arranged(p: &Patterns) -> bool {
+    if !has_cells(&p) {
+        return false;
+    }
+    if p.sizes.len() != p.count || p.holes.len() != p.count {
+        return false;
+    }
+    if p.of.len() != p.rows || p.order.len() != p.rows {
+        return false;
+    }
+    if p.count == usize::MAX || p.by_column.len() != p.cols {
+        return false;
+    }
+    p.starts.len() == p.count + 1
+}
+
+/// `p` itself after a test of its lengths.
+fn sealed(p: Patterns, rows: usize, cols: usize) -> Result<Patterns, Error>
+    ensures match result {
+        Ok(q) => arranged(q),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(q) => q.rows == rows && q.cols == cols,
+        Err(_) => true,
+    }
+{
+    if p.rows != rows || p.cols != cols || !is_arranged(&p) {
+        return Err(Error::Shape);
+    }
+    Ok(p)
+}
+
+fn described(h: &Holes) -> Result<Patterns, Error>
+    uses alloc
+    requires pierced(h)
+{
+    let sorted = sorted_rows(&h.missing, h.rows, h.cols)?;
+    let begins = beginnings(&h.missing, h.rows, h.cols, &sorted)?;
+    let ranks = ranked(&h.missing, h.rows, h.cols, &sorted, &begins)?;
+    let count = ranks.len();
+    let size = match product(count, h.cols) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut missing = filled(size, false)?;
+    let mut of = filled(h.rows, 0usize)?;
+    let mut order = filled(h.rows, 0usize)?;
+    let l = lay_out(&h, &sorted, &begins, &ranks, &mut missing, &mut of, &mut order, count)?;
+    finished(h.rows, h.cols, count, missing, l, of, order)
+}
+
+fn finished(
+    rows: usize,
+    cols: usize,
+    count: usize,
+    missing: Vec<bool>,
+    l: Layout,
+    of: Vec<usize>,
+    order: Vec<usize>,
+) -> Result<Patterns, Error>
+    uses alloc
+{
+    let mut l = l;
+    let mut by_column = filled(cols, 0usize)?;
+    let monotone = totals(&missing, count, cols, &l.sizes, &mut by_column)?;
+    let complete = whole_rows(&l.holes, &l.sizes);
+    let gaps = sum(&by_column);
+    let sizes = mem_replace(&mut l.sizes, vec_new());
+    let holes = mem_replace(&mut l.holes, vec_new());
+    let starts = mem_replace(&mut l.starts, vec_new());
+    Ok(
+        Patterns {
+            rows: rows,
+            cols: cols,
+            count: count,
+            missing: missing,
+            sizes: sizes,
+            holes: holes,
+            of: of,
+            order: order,
+            starts: starts,
+            by_column: by_column,
+            monotone: monotone,
+            complete: complete,
+            gaps: gaps,
+        },
+    )
+}
+
+/// Count the missing cells of each column. Whether the patterns are monotone.
+fn totals(
+    missing: &[bool],
+    count: usize,
+    cols: usize,
+    sizes: &[usize],
+    by_column: &mut [usize],
+) -> Result<bool, Error>
+    uses alloc
+    ensures by_column.len() == old(by_column).len()
+{
+    match product(count, cols) {
+        Some(n) => {
+            if missing.len() != n || sizes.len() != count {
+                return Err(Error::Shape);
+            }
+        }
+        None => {
+            return Err(Error::Limit);
+        }
+    }
+    add_patterns(&missing, count, cols, &sizes, &mut by_column);
+    let sequence = argsort(&by_column)?;
+    Ok(is_monotone(&missing, count, cols, &sequence))
+}
+
+pub fn patterns(h: &Holes) -> Result<Patterns, Error> {
+    if !is_pierced(&h) {
+        return Err(Error::Shape);
+    }
+    let p = described(&h)?;
+    sealed(p, h.rows, h.cols)
+}
+
+// Pairs of columns, with a bit for each row
+
+/// The number of ones in `x`.
+fn ones(x: u64) -> usize {
+    let a = x -% ((x >> 1) & 0x5555555555555555);
+    let b = (a & 0x3333333333333333) +% ((a >> 2) & 0x3333333333333333);
+    let c = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    ((c *% 0x0101010101010101) >> 56) as usize
+}
+
+fn common(a: &[u64], b: &[u64]) -> usize
+    requires a.len() == b.len()
+{
+    let mut n: usize = 0;
+    for i in 0..a.len() {
+        n = n +% ones(a[i] & b[i]);
+    }
+    n
+}
+
+/// Set the bits of the present cells of a row, one word for each column at the place of the row.
+fn set_bits(row: &[bool], words: usize, at: usize, bit: u64, bits: &mut [u64])
+    requires bits.len() == row.len() * words && at < words
+    ensures bits.len() == old(bits).len()
+{
+    let cols = row.len();
+    for j in 0..cols {
+        if !row[j] {
+            proof {
+                cell_fits(j as int, at as int, cols as int, words as int);
+            }
+            bits[j * words + at] = bits[j * words + at] | bit;
+        }
+    }
+}
+
+fn turn(missing: &[bool], rows: usize, cols: usize, words: usize, bits: &mut [u64])
+    requires missing.len() == rows * cols && bits.len() == cols * words
+    ensures bits.len() == old(bits).len()
+{
+    for i in 0..rows {
+        let at = i / WORD;
+        if at < words {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+            }
+            let bit = 1u64 <<% ((i % WORD) as u32);
+            set_bits(&missing[i * cols..i * cols + cols], words, at, bit, &mut bits);
+        }
+    }
+}
+
+fn count_pairs(bits: &[u64], cols: usize, words: usize, out: &mut [usize])
+    requires bits.len() == cols * words && out.len() == cols * cols
+    ensures out.len() == old(out).len()
+{
+    for j in 0..cols {
+        for k in 0..j + 1 {
+            proof {
+                row_fits(j as int, cols as int, words as int);
+                row_fits(k as int, cols as int, words as int);
+                cell_fits(j as int, k as int, cols as int, cols as int);
+                cell_fits(k as int, j as int, cols as int, cols as int);
+            }
+            let n = common(
+                &bits[j * words..j * words + words],
+                &bits[k * words..k * words + words],
+            );
+            out[j * cols + k] = n;
+            out[k * cols + j] = n;
+        }
+    }
+}
+
+pub fn both_present(h: &Holes) -> Result<Vec<usize>, Error> {
+    if !is_pierced(&h) {
+        return Err(Error::Shape);
+    }
+    let cols = h.cols;
+    let words = h.rows / WORD + 1;
+    let square = match product(cols, cols) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let size = match product(cols, words) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut bits = filled(size, 0u64)?;
+    let mut out = filled(square, 0usize)?;
+    turn(&h.missing, h.rows, cols, words, &mut bits);
+    count_pairs(&bits, cols, words, &mut out);
+    if out.len() != square {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}

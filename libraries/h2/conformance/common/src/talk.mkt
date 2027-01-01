@@ -1,0 +1,210 @@
+// A conversation between the engine and a scripted server, with the parts
+// that several scenarios share.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use report::Report;
+use report::check;
+use headers::Coder;
+use client::Client;
+use client::flush;
+use client::step;
+use lists::add;
+use lists::built;
+use frames::put_word;
+use frames::word;
+
+pub const WINDOW: u32 = 65535;
+pub const LIST: u32 = 16384;
+
+pub struct Talk {
+    pub client: Client,
+    /// The table of the server's encoder.
+    pub table: tables::Table,
+    /// The group of checks that this belongs to.
+    pub kind: usize,
+}
+
+pub fn talk(r: &mut Report, kind: usize, stream_window: u32, window: u32) -> Talk uses io, alloc {
+    let client = client::client(&mut r, stream_window, window, LIST);
+    let table = tables::table(4096);
+    return Talk { client: client, table: table, kind: kind };
+}
+
+/// Lists of fields.
+pub fn request() -> Vec<u8> uses alloc {
+    let mut out = writer();
+    add(&mut out, b":method", b"POST");
+    add(&mut out, b":scheme", b"https");
+    add(&mut out, b":path", b"/niue.v1.Ledger/Submit");
+    add(&mut out, b":authority", b"kasumi.local:50051");
+    add(&mut out, b"content-type", b"application/grpc");
+    add(&mut out, b"te", b"trailers");
+    add(&mut out, b"grpc-timeout", b"5S");
+    built(&mut out)
+}
+
+pub fn answer() -> Vec<u8> uses alloc {
+    let mut out = writer();
+    add(&mut out, b":status", b"200");
+    add(&mut out, b"content-type", b"application/grpc");
+    built(&mut out)
+}
+
+pub fn trailer() -> Vec<u8> uses alloc {
+    let mut out = writer();
+    add(&mut out, b"grpc-status", b"0");
+    add(&mut out, b"grpc-message", b"");
+    built(&mut out)
+}
+
+/// A list and one more field.
+pub fn with(list: &[u8], name: &[u8], value: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &list);
+    add(&mut out, &name, &value);
+    built(&mut out)
+}
+
+/// A payload of a word and more bytes.
+pub fn words(first: u32, rest: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put_word(&mut out, first);
+    put(&mut out, &rest);
+    built(&mut out)
+}
+
+pub fn setting(out: &mut Writer, key: u8, value: u32) uses alloc {
+    let first = [0u8, key];
+    put(&mut out, &first);
+    put_word(&mut out, value);
+}
+
+/// A SETTINGS frame with one value.
+pub fn set(key: u8, value: u32) -> Vec<u8> uses alloc {
+    let mut payload = writer();
+    setting(&mut payload, key, value);
+    let bytes = built(&mut payload);
+    frame(frames::SETTINGS, 0, 0, &bytes)
+}
+
+pub fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    frames::write(&mut out, kind, flags, stream, &payload);
+    built(&mut out)
+}
+
+/// `count` frames, all the same.
+pub fn repeated(count: usize, kind: u8, stream: u32, payload: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    for i in 0usize..count { frames::write(&mut out, kind, 0, stream, &payload); }
+    built(&mut out)
+}
+
+/// Copies of a byte. The checks of `std::bytes::repeat` are slow for long
+/// data.
+pub fn copies(byte: u8, size: usize) -> Vec<u8> uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut bytes, size);
+    if !room { return bytes; }
+    for i in 0usize..size { vec_push(&mut bytes, byte); }
+    return bytes;
+}
+
+/// The server's header block for a list, without Huffman strings.
+pub fn block(k: &Coder, t: &mut Talk, list: &[u8]) -> Vec<u8> uses alloc {
+    let mut unused = draws::random(0);
+    headers::encode(&k, &mut t.table, &mut unused, false, &list)
+}
+
+/// A HEADERS frame of the server.
+pub fn respond(k: &Coder, t: &mut Talk, stream: u32, list: &[u8], end: bool) -> Vec<u8> uses alloc {
+    let bytes = block(&k, &mut t, &list);
+    frame(frames::HEADERS, if end { 5 } else { 4 }, stream, &bytes)
+}
+
+/// Compare the events after some bytes of the server.
+pub fn expect(r: &mut Report, t: &Talk, got: &[u8], want: &[u8], message: &[u8]) uses io {
+    check(&mut r, t.kind, equal(&got, &want), &message);
+}
+
+/// The client writes its preface and SETTINGS, reads the server's and
+/// acknowledges them.
+pub fn greet(r: &mut Report, k: &Coder, t: &mut Talk, own: u32, settings: &[u8]) uses io, alloc {
+    flush(&mut r, &k, &mut t.client);
+    let mut payload = writer();
+    setting(&mut payload, 2, 0);
+    setting(&mut payload, 4, own);
+    setting(&mut payload, 6, LIST);
+    let values = built(&mut payload);
+    let mut want = writer();
+    put(&mut want, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    frames::write(&mut want, frames::SETTINGS, 0, 0, &values);
+    let first = built(&mut want);
+    let started = std::bytes::starts_with(&t.client.output, &first);
+    check(&mut r, t.kind, started, b"the preface");
+    let data = frame(frames::SETTINGS, 0, 0, &settings);
+    let got = step(&mut r, &k, &mut t.client, &data, true);
+    let one = events::one(events::SETTINGS, 0, 0);
+    check(&mut r, t.kind, equal(&got, &one) && t.client.input.len() == 0, b"the event of SETTINGS");
+    flush(&mut r, &k, &mut t.client);
+    let ack = frame(frames::SETTINGS, frames::ACK, 0, b"");
+    let found = std::bytes::find(&t.client.output, &ack, 0);
+    check(&mut r, t.kind, found < t.client.output.len(), b"no acknowledgement of SETTINGS");
+}
+
+/// A connection after the exchange of SETTINGS.
+pub fn fresh(r: &mut Report, k: &Coder, kind: usize) -> Talk uses io, alloc {
+    let mut t = talk(&mut r, kind, WINDOW, WINDOW);
+    greet(&mut r, &k, &mut t, WINDOW, b"");
+    t
+}
+
+pub fn open(r: &mut Report, k: &Coder, t: &mut Talk, end: bool) -> u32 uses io, alloc {
+    let fields = request();
+    let reply = client::request(&mut r, &k, &mut t.client, &fields, end, client::ROOM);
+    check(&mut r, t.kind, reply.code == conn::SENT, b"a request was refused");
+    reply.stream
+}
+
+pub fn send(r: &mut Report, k: &Coder, t: &mut Talk, stream: u32, data: &[u8], end: bool) -> client::Reply uses io, alloc {
+    let reply = client::send(&mut r, &k, &mut t.client, stream, &data, end, client::ROOM);
+    reply
+}
+
+pub fn events_of(r: &mut Report, k: &Coder, t: &mut Talk, data: &[u8]) -> Vec<u8> uses io, alloc {
+    step(&mut r, &k, &mut t.client, &data, true)
+}
+
+/// The client's output must follow the protocol.
+pub fn faultless(r: &mut Report, t: &Talk) uses io {
+    check(&mut r, t.kind, t.client.peer.errors == 0, &t.client.peer.message);
+}
+
+/// The frame of a kind that the client wrote last, from byte `start` on.
+pub fn written(t: &Talk, kind: u8, start: usize) -> frames::Frame {
+    let mut found = frames::Frame { ok: false, kind: 0, flags: 0, stream: 0, start: 0, end: 0 };
+    let mut f = frames::read(&t.client.output, start);
+    while f.ok
+        decreases t.client.output.len() - f.start
+    {
+        if f.kind == kind { found = f; }
+        f = frames::read(&t.client.output, f.end);
+    }
+    found
+}
+
+/// The data must end the connection with this error.
+pub fn connection_error(r: &mut Report, k: &Coder, t: &mut Talk, data: &[u8], code: u32) uses io, alloc {
+    let got = events_of(&mut r, &k, &mut t, &data);
+    let last = events::last(&got);
+    check(&mut r, t.kind, last.kind == events::CONNECTION_ERROR && last.code == code, b"no connection error");
+    flush(&mut r, &k, &mut t.client);
+    let f = written(&t, frames::GOAWAY, 0);
+    check(&mut r, t.kind, f.ok && word(&t.client.output, f.start + 4) == code, b"no GOAWAY");
+    let ping = frame(frames::PING, 0, 0, b"12345678");
+    let more = events_of(&mut r, &k, &mut t, &ping);
+    let closed = events::one(events::CLOSED, 0, 0);
+    expect(&mut r, &t, &more, &closed, b"the engine is not closed");
+}

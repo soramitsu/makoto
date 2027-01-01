@@ -15,7 +15,13 @@ independent reference before deleting the implementation that supplied it.
 | `crc16_kernel.rs` and `crc64_kernel.rs` | [Kernel tests](../crates/makoto-cgen/tests/kernel_tests.mkt) | Original independent bitwise C references, native and portable, optimized and sanitized |
 | Codecs `reference.rs` | [Independent Makoto reference](../toolchain/maintainer/codecs.mkt) and [consumer](../libraries/conformance/codecs/src/main.mkt) | All six records match the original 6,026 bytes |
 | Hashes `reference.rs` | [Makoto drivers](../toolchain/maintainer/hashes) and [independent vectors](../libraries/conformance/hashes/reference.txt) | All 88 records match the original 28,814 bytes |
-| Host study `blake3_reference.rs` | [Independent Makoto generator](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [runner](../libraries/studies/host-callers/diagnostics/blake3-reference.sh) | All 48 prefixes matched the [pinned 18,867 bytes](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) and the independent [streaming equations](../libraries/studies/host-callers/contracts/stream_blake3.py). Runs in both compiler modes agreed, also under sanitizers and with a rebuilt seed. A changed message and changed, missing, duplicate and relabeled records failed before output. The separate interpreter study remains open. |
+| Host study `blake3_reference.rs` | [Independent Makoto generator](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [runner](../libraries/studies/host-callers/diagnostics/blake3-reference.sh) | All 48 prefixes matched the [pinned 18,867 bytes](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) and the independent [streaming equations](../libraries/studies/host-callers/contracts/blake3_equations.mkt). Runs in both compiler modes agreed, also under sanitizers and with a rebuilt seed. A changed message and changed, missing, duplicate and relabeled records failed before output. |
+| 23 host study drivers, `blocks.rs` through `transfer.rs`, with 21 Python launchers and `test_transfer.py` | [Comparison programs](../libraries/studies/host-callers/diagnostics/README.md#comparison-programs) with [pinned call counts](../libraries/studies/host-callers/diagnostics/comparisons.tsv) | Every function matched the same number of calls as before, with contracts checked. Generated cases match the Python output byte for byte. Damaged cases and changed answers were refused. |
+| BLS study `generate.py` | [Archived vectors](../libraries/studies/host-callers/fields/blst/fixtures.json) with their [sources](../libraries/studies/host-callers/fields/blst/README.md#reference-fixtures) | The vectors are unchanged. `compare.mkt` verifies their SHA-256 before use. |
+| Host study `blake3.rs`, `lookup.rs`, `schema.rs`, `trial.rs` and `models.rs`, configuration `diagnostics.rs` and 23 Python runners and references | [Proof tools](../libraries/studies/proofs.mkt) with [controls.sh](../libraries/studies/controls.sh) and its [tables](../libraries/studies/host-callers/diagnostics/controls), [Core tools](../libraries/studies/core.sh), [keyed.sh](../libraries/studies/host-callers/diagnostics/keyed.sh) and [equations.sh](../libraries/studies/host-callers/contracts/equations.sh) | The interpreter gives the archived counts of the Rust one: 43,529,383 steps and 8,013,433 checks for the configuration program. The keyed vectors have the three pinned digests of the Rust fixtures. Every source edit reopens its recorded goals. The row for `write_int_word` was updated, because the pinned library has a newer version of that function. The proof measurements still call the Kamotsu prover. |
+| Host study commands `report.py` and `diagnostics/check.py`, `diagnostics/remaining.py` and its test | [report.sh](../libraries/studies/host-callers/report.sh), [check.sh](../libraries/studies/host-callers/diagnostics/check.sh) and [remaining.sh](../libraries/studies/host-callers/diagnostics/remaining.sh) with one [Makoto program](../libraries/studies/host-callers/trials.mkt) and its [test](../libraries/studies/host-callers/trials-test.sh) | Same output as the Python for 17 reports, 49 checks of four exports and five pages of remaining goals. `report.py` keeps what the exporter and `checkout.py` import. |
+| Host study comparisons of the block, peer, version, row and wire readers, signers, decimals, signatures, writers and operator settings: 12 Python and 2 C files | [Comparison programs](../libraries/studies/host-callers/diagnostics/README.md#comparison-programs) and [release.sh](../libraries/studies/host-callers/diagnostics/release.sh) for the five isolated libraries | The same call counts, among them 14,135,232 bitmap checks. The Makoto case generators write the bytes of the Python ones. Changed answers and malformed cases are refused. The five releases have the same source digests, obligations and cases. Three programs build some modules without their contracts. |
+| Service JSON launchers `check-services-json.py`, `check-services-json-receipt.py` and their two test files | [Generic](../scripts/check-services-json.sh) and [typed](../scripts/check-services-json-receipt.sh) scripts with a [comparison program](../scripts/services-json/compare.mkt) and a [test](../scripts/services-json/test.sh) | Same documents, pinned digests, output and report bytes as the Python version. 3,000 damaged reply streams gave the same verdict and message. The typed comparison ran on made-up receipts only, because the historical one is not on this Mac. |
 | Benchmark `wide_division.rs` | [Makoto driver](../crates/makoto-cgen/benchmarks/wide_division.mkt) and [launcher](../crates/makoto-cgen/benchmarks/wide_division.py) | 28,672 operand pairs, both result sums, 378 timed samples, 5,652,480 signed and unsigned sanitizer cases |
 | Windows `byte_order.rs` | [Makoto control](../formal/native/windows/byte_order.mkt) and [instruction shim](../formal/native/windows/byte_order.c) | 196,608 cases per architecture, high-bit clearing and refusal of the unbound identity function |
 | Service JSON `reference.rs` | [Generic reference](../scripts/services-json/reference.mkt) and [client](../scripts/services-json/client.mkt) | 1,259 documents, 806 parser acceptances and 453 refusals, all 266 historical writer differences preserved |
@@ -172,6 +178,7 @@ independent reference before deleting the implementation that supplied it.
 | S1 `frame_slots.rs.in`, `frame_passes.rs.in` and `frame_events.rs` | [Slot check](../formal/lean/audit/S1/frame_slots.sh), [pass check](../formal/lean/audit/S1/frame_passes.sh) and [event check](../formal/lean/audit/S1/frame_events.sh) on the sources of the Makoto interpreter | 94 slot and 192 ownership cases agree with Lean. A missing holder changes 18 rows, a write in place 54, and a separate copy 189 of the 192. All 2,162 control passes and 20,517 passes of the driver agree, and 39,840 edited rows are refused. Separate copies keep the answers but change 276 rows, and replay rejects them. Eight calls agree on result, count and mutable referent, twelve limits and four refusals hold |
 | Goal search `native_claims.rs` | [Native search check](../formal/search/native.sh) with `--controls` and [its checker](../formal/search/compiler_checks) | 208 programs with 461 functions give 23,715 returned calls and 770 faults, and compiled C and interpreter agree on all. Each of the 21 planted defects is found |
 | S1 `data_static.rs` | [Static record](../formal/lean/audit/S1/data_static.md) and [launcher](../formal/native/raw_runs/run.sh) | 681 of 1,173 functions are accepted and 492 refused, and 5,405 runs agree. 33 altered definitions, five changed validators, three changed observations and four alias cases are refused. In the old form of the report the new observations give the former snapshot digest `8e3777dd…` |
+| S1 `data_call.rs`, `data_loan.rs`, `data_slice.rs`, `data_vec.rs` and `data_duty.rs` | [Batch generator](../formal/native/raw_runs/generate) with [its counts and digests](../formal/native/raw_runs/generate/test.sh) | The Makoto generator reaches the four stored report digests `419af83f…`, `f81cf35a…`, `651a825d…` and `27a345a5…`. Each report has the SHA-256 of every generated file, so all batches and the runs under 20 changed validators equal the former ones byte for byte. The reports were assembled without running Lean again. Complete runs of the present sources, with Lean and all proof controls, still have to set the four report pins |
 | NativeProof `pruned_receipt.rs` | [Observer](../formal/lean/audit/NativeProof/observer.sh) with the key `pruned_receipt` and [selections](../formal/lean/audit/NativeProof/production/lower/selections.mkt.in) | The ordered matrices agree for the cuts `[1]` and `[2,3]`. Six selections and inconsistent roots are refused, and accepted and edited receipts get the expected verdicts |
 | NativeProof `sparse_goal.rs` | [Observer](../formal/lean/audit/NativeProof/observer.sh) with the key `sparse_goal` and [goals](../formal/lean/audit/NativeProof/production/lower/goals.mkt.in) | Both sparse matrices, the mixed goals, six product goals and four limits of terms and depth agree with Lean, including the verdicts of the checker. Nine changed lowerers are refused |
 | NativeProof `reserve_audit/decision.rs.in` | [Reservation check](../formal/lean/audit/NativeProof/reserve_audit/check.sh) and [its observer](../formal/lean/audit/NativeProof/production/reserve.mkt) | 12,739 reservation decisions agree between Lean, the C helper and the interpreter, and 11,869 more agree at seven element widths. Five changed C helpers and five changed interpreters are refused |
@@ -214,20 +221,64 @@ The Windows job uses the checked-in cases,
 build options and byte order snapshot. The POSIX job regenerates and
 compares them. The library suites require local source packages.
 
+### Library test tools in other languages
+
+Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 30 now.
+
+| Library | Removed | Current implementation | Kept, with the reason |
+| --- | --- | --- | --- |
+| `prost` | `compare.py`, `std_utf8_drift.py` | [compare.sh](../libraries/prost/conformance/compare.sh), a [Makoto reference](../libraries/prost/conformance/reference) and archived answers of the C++ parser | `pbref.py`, which `kasumi_proto` imports |
+| `http1` | `corpus.py`, `fuzz.py`, `harness.py`, `reference.py` | [test.sh](../libraries/http1/conformance/test.sh) and a [Makoto reference](../libraries/http1/conformance/reference) with the calls and answers of the Python one | |
+| `conformance/codecs`, `conformance/hashes` | `compare.py` in each | [codecs](../libraries/conformance/codecs/compare.sh) and [hashes](../libraries/conformance/hashes/compare.sh) scripts with the earlier Makoto references | |
+| `pbkdf2` | `lengths.py` | [compare.sh](../libraries/pbkdf2/conformance/compare.sh) with archived records of Python's `hashlib` | |
+| `rsa` | `compare.py` | [compare.sh](../libraries/rsa/conformance/compare.sh) with archived OpenSSL signatures and the answers of an independent Python verifier, and [cpu.sh](../libraries/rsa/conformance/cpu.sh) for the time | |
+| `tokio` | `names_corpus.py`, `tls_matrix.py`, `echo_clients.py` | [run.sh](../libraries/tokio/conformance/run.sh) with [the name reference](../libraries/tokio/conformance/peer/src/names.mkt), archived `inet_pton` answers and the `openssl` and curl clients. One TLS case fails because of the library, see its [notes](../libraries/tokio/NOTES.md) | |
+| `uuid` | `compare.py` | [compare.sh](../libraries/uuid/conformance/compare.sh) with a [Makoto reference](../libraries/uuid/conformance/reference) that transcribes the parsers of the crate and of Python's `uuid.UUID`, and a [sampler](../libraries/conformance/sample) for sanitizer runs | |
+| `url` | `compare.py` | [compare.sh](../libraries/url/conformance/compare.sh) with a [Makoto reference](../libraries/url/conformance/reference) for the strict profile, the IPv6 parser, the encode sets and the forms | |
+| `conformance/itoa`, `conformance/num_bigint` | `check.py` in each | [Edit table](../libraries/conformance/itoa/controls.tsv) for [controls.sh](../libraries/studies/controls.sh) and [check.sh](../libraries/conformance/num_bigint/check.sh) | |
+| `h2` | `compare.py`, `engine.py`, `h2ref.py`, `rfc_vectors.py`, `interop/curl_capture.py`, `interop/node_interop.py` | [test.sh](../libraries/h2/conformance/test.sh) with a [Makoto reference](../libraries/h2/conformance/common) and [interop/test.sh](../libraries/h2/conformance/interop/test.sh) for curl and Node | `interop/node_server.js`, because Node's nghttp2 is the peer under test |
+| `pem` | `compare.py` | [compare.sh](../libraries/pem/conformance/compare.sh) with a [Makoto reference](../libraries/pem/conformance/reference) and keys that OpenSSL makes for each run | |
+| `conformance/driver-proofs` | `verify.py`, `survey.py`, `test_verify.py`, `test_records.py`, `test_readers.py` | [verify.sh](../libraries/conformance/driver-proofs/verify.sh), [survey.sh](../libraries/conformance/driver-proofs/survey.sh), [records.sh](../libraries/conformance/driver-proofs/records.sh), [readers.sh](../libraries/conformance/driver-proofs/readers.sh) and [test.sh](../libraries/conformance/driver-proofs/test.sh) with one [Makoto program](../libraries/conformance/driver-proofs/tool). The prover stays an external command | |
+| `toml_v1` | `compare.py`, `corpus.py`, `crate08_model.py`, `crate11_model.py`, `crates.py` | [compare.sh](../libraries/toml_v1/conformance/compare.sh) with archived answers of the Python transcriptions of both crates | |
+| `tonic` | `run.py` | [run.sh](../libraries/tonic/conformance/run.sh) with a [Makoto program](../libraries/tonic/conformance/cases) that writes the calls and checks the answers. The notes give the [certificate size](../libraries/tonic/NOTES.md) at which a self-hosted client stops | `server.js`, because Node's `http2` shares no code with Makoto |
+| `data_encoding` | `compare.py` | [compare.sh](../libraries/data_encoding/conformance/compare.sh) with a [Makoto reference](../libraries/data_encoding/conformance/reference) that transcribes the decoders of the crate and of Python | |
+| `language_tags` | `compare.py` | [compare.sh](../libraries/language_tags/conformance/compare.sh) with a [Makoto reference](../libraries/language_tags/conformance/reference) that has exact `f32` arithmetic | |
+| `aes_gcm` | `conformance/{compare,reference,vectors,envelope,check_wipes,stack_scan}.py`, `bench/cpu.py` | [compare.sh](../libraries/aes_gcm/conformance/compare.sh) with a [Makoto reference](../libraries/aes_gcm/conformance/reference) and archived OpenSSL answers, [wipes.sh](../libraries/aes_gcm/conformance/wipes.sh) for the wiped buffers and [cpu.sh](../libraries/aes_gcm/bench/cpu.sh) for the time | |
+| `p256` | `bench.py`, `compare.py`, `crate_vectors.py`, `ct_check.py`, `p256_ref.py`, `stack_residue.py` | [compare.sh](../libraries/p256/conformance/compare.sh) with archived answers of OpenSSL, a model and the crate, [bench.sh](../libraries/p256/conformance/bench.sh), and the [machine-code check and stack probe](../libraries/p256/conformance/ct) with archived release C | the stack probe in C, which was inside `stack_residue.py`, because Makoto cannot read memory that it did not write. New release C after a change of `src/p256.mkt` still needs the Rust compiler |
+| `ciborium` | `compare.py`, `reference.py` | [compare.sh](../libraries/ciborium/conformance/compare.sh) with a [Makoto reference](../libraries/ciborium/conformance/reference) on an independent [CBOR model](../libraries/ciborium/conformance/model) | |
+| `webauthn` | `compare.py`, `reference.py` | [compare.sh](../libraries/webauthn/conformance/compare.sh) with a [Makoto reference](../libraries/webauthn/conformance/reference) for both verifiers, on top of the [CBOR model](../libraries/ciborium/conformance/model) of `ciborium` | |
+| `serde_urlencoded` | `compare.py`, `compare_text.py` | [compare.sh](../libraries/serde_urlencoded/conformance/compare.sh) with a [Makoto reference](../libraries/serde_urlencoded/conformance/reference) that also runs the crates' own expectations | |
+| `ipaddr` | `compare.py` | [compare.sh](../libraries/ipaddr/conformance/compare.sh) with a [Makoto reference](../libraries/ipaddr/conformance/reference) that transcribes Python's `ipaddress` | |
+| `norito_json` | `compare.py`, `corpus.py`, `norito_ref.py`, `norito_ref_db4e1e46.py` | [compare.sh](../libraries/norito_json/conformance/compare.sh) with a [Makoto reference](../libraries/norito_json/conformance/reference) that holds both models and the wrong ones | |
+| `chrono` | `compare.py` | [compare.sh](../libraries/chrono/conformance/compare.sh) with a [Makoto reference](../libraries/chrono/conformance/reference) that transcribes chrono, and the expectations of chrono's tests | |
+| `websocket` | `client_peer.py`, `server_peer.py`, `wsref.py`, `node_interop.py` | [run.sh](../libraries/websocket/conformance/run.sh) with a [Makoto peer](../libraries/websocket/conformance/peer) that has its own framing, SHA-1 and Base64 | `node_client.mjs`, because the WebSocket client of Node shares no code with Makoto |
+
+## Python tools in formal verification
+
+No Python file remains under `formal/`. The Core, ARM64, Arm model, S1 and
+Windows audits run Makoto readers from POSIX shell. Lean, `leanchecker`, the
+RUP readers, Z3 and the emulators are still separate programs. The
+[verification ledger](native-proof-tasks.md#verification-drivers-without-python-on-2026-12-31)
+lists the drivers, how each was compared with its Python original, and the
+archives that have not been replayed yet. The remaining Python programs are
+benchmark drivers under `crates/`, scripts and library studies.
+
 ## Repeat the checks
 
 Start at the repository root with a [bootstrapped seed](../toolchain/README.md#start-without-rust),
 Clang and Python 3.12. The scalar instruction audit needs ARM64 macOS and
 the Xcode command line tools. The [codec](../libraries/conformance/codecs/README.md)
 and [hash](../libraries/conformance/hashes/README.md) instructions list the
-library sources needed for the last two commands.
+library sources needed for the last two commands. `EXPORT` is the directory of
+[linked client and peer sources](../libraries/studies/host-callers/README.md#reproduce-the-trials).
 
 ```sh
 py=$(command -v python3.12)
 export PATH=/usr/bin:/bin
 study=libraries/studies/host-callers/diagnostics
-"$py" -B "$study/blake3.py" --reference-only --seed target/toolchain/makoto-seed
-"$py" -B "$study/blake3.py" --reference-only --seed target/toolchain/makoto-checked
+sh "$study/blake3-reference.sh" target/toolchain/makoto-seed > /dev/null
+sh "$study/blake3-reference.sh" target/toolchain/makoto-checked > /dev/null
 python3 -B crates/makoto-cgen/benchmarks/settlement/run.py
 python3 -B examples/norito/conformance/utf8.py
 python3 -B examples/norito/conformance/utf8.py --portable
@@ -260,20 +311,18 @@ python3 -IB examples/norito/conformance/public_frame_reader.py
 python3 -IB examples/norito/conformance/public_frame_reader.py --check
 sh toolchain/maintainer/kernel-test.sh
 sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed > /dev/null
+sh libraries/studies/host-callers/diagnostics/compare.sh signature "$EXPORT/iroha"
 sh formal/native/windows/byte_order.sh
 bench=crates/makoto-cgen/benchmarks/wide_division.py
 python3 -B "$bench" --check
 work=$(mktemp -d)
 python3 -B "$bench" > "$work/division.json"
 python3 -B "$bench" --report "$work/division.json" --seed target/toolchain/makoto-seed
-mkdir "$work/services"
-sh scripts/services-json/build.sh "$PWD/target/toolchain/makoto-seed" "$work/services" tests
-"$py" -IB scripts/services-json/test_reference.py
-"$py" -IB scripts/services-json/test_receipt.py
-"$py" -IB scripts/check-services-json.py
-"$py" -IB scripts/check-services-json-receipt.py --niue-payments ../niue-payments
-python3 -B libraries/conformance/codecs/compare.py
-python3 -B libraries/conformance/hashes/compare.py
+sh scripts/services-json/test.sh
+sh scripts/check-services-json.sh
+sh scripts/check-services-json-receipt.sh --niue-payments ../niue-payments
+sh libraries/conformance/codecs/compare.sh
+sh libraries/conformance/hashes/compare.sh
 ```
 
 The first pass used macOS ARM64, a compiler built from the checked C11 seed
@@ -828,7 +877,7 @@ sources directly. A development driver carrying them passed 21,775 linked
 examples under both sanitizers, but its input differed from the qualified
 driver. Keep the [embedded library](../toolchain/tools/standard.mkt) and
 its 21,765 checks at the qualified revision until a new release has
-independent evidence. Full regeneration differs for 19 modules.
+independent evidence. Full regeneration differs for 22 modules.
 
 On arm64 macOS with the pinned seed and Apple Clang 21 at `-O2`, one
 timed run of `samples::energy --probes 1` with a fresh checkpoint went
@@ -1068,7 +1117,7 @@ inspection. The candidate checks still need to move into the session driver.
 ## Remaining inventory
 
 The merged tree of January 1, 2027 had 1,045 Rust source files, and the
-starting inventory was 1,236. The working tree now has 748. The merge at `d7023caf` added
+starting inventory was 1,236. The working tree now has 742. The merge at `d7023caf` added
 two formal observers, `validator_nested.rs` and `validator_service.rs`,
 under `formal/lean/audit/S1`. The removals include 12 Learn radial,
 four conic, five geometry and 61 extrema files. The inline map reference
@@ -1080,17 +1129,20 @@ build artifacts and files that Git ignores.
 | Directory | `.rs` | `.rs.in`, `.rs.inc`, `.rs.txt` | Callers to migrate |
 | --- | ---: | ---: | --- |
 | `crates/` | 722 | 2 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
-| `formal/` | 25 | 4 | Lean observers, search tools and platform qualification |
-| `libraries/` | 1 | 0 | Host caller and configuration studies |
+| `formal/` | 20 | 4 | Lean observers, search tools and platform qualification |
+| `libraries/` | 0 | 0 | Host studies still use Kamotsu for proof controls |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 Run `sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed`
 to verify the unkeyed and two derive-key modes at 16 lengths each.
-The [probe](../libraries/studies/host-callers/diagnostics/README.md#blake3-stream-checks)
-regenerates them with `--seed` or reads saved ones, and checks the bundled
-SHA-256. It needs a previously built interpreter driver (`--driver`) unless
-only `--controls` is given. That driver and the proof controls are
-[Makoto programs](../libraries/studies/host-callers/diagnostics/blake3_runtime.mkt) too.
+The [stream study](../libraries/studies/host-callers/diagnostics/blake3.sh)
+checks the SHA-256 of the bundled vectors and runs the
+[streaming consumer](../libraries/studies/host-callers/diagnostics/blake3_runtime.mkt).
+Use `--seed` to regenerate the vectors or `--vectors` to compare a saved file.
+With `--steps` the study repeats the comparison in the
+[reference interpreter](../libraries/studies/host-callers/diagnostics/blake3_steps.mkt)
+and requires every contract check to hold. The proof controls
+(`--controls`) still need the Kamotsu prover.
 
 Learn has retired all standalone Rust examples, benchmarks and integration tests in
 [`makoto-learn`](../crates/makoto-learn/Cargo.toml). The
@@ -1928,8 +1980,10 @@ Run `sh toolchain/learn/identity/check.sh target/toolchain`. Both compilers
 matched all 11 [reviewed pins](../libraries/studies/host-callers/contracts/models.tsv)
 present in the Norito fixture. The [model writer](../toolchain/learn/identity/src/graph.mkt)
 includes untaken branches and remaps reachable declarations and loans.
-Reviewing an already checked image cannot replace the [source inspector](../libraries/studies/host-callers/contracts/models.sh),
-which loads complete source exports. The [production model](../crates/makoto-core/src/contract_model.rs)
+The former source inspector `models.rs` loaded a complete source export. The
+[review commands](../libraries/studies/host-callers/contracts/README.md) now
+check the export with the self-hosted `makotoc` and pass its Core to the same
+writer. The [production model](../crates/makoto-core/src/contract_model.rs)
 also serves proof callers. Next, lower optional payloads and bit operations,
 then match interpreter diagnostics and data-dependent costs on all three panels.
 The [ranking comparison](../examples/learn-general/induction_ranking.py)
@@ -2211,7 +2265,7 @@ attributed study still uses byte targets and the affine fold takes
 one payload and two links. Keep the full libraries until the other
 schemas, commands, source emitters and proof checks migrate.
 
-There are 15 files named `Cargo.toml` and two named `Cargo.lock`. Also account
+There are 15 files named `Cargo.toml` and one named `Cargo.lock`. Also account
 for templated manifests, renamed lockfiles, inline snippets, generated
 sources, patch fixtures and commands in workflows and documentation.
 Recount from the working tree after each port.
@@ -2267,6 +2321,9 @@ the finished program with transcripts of the Rust one.
 | `makoto-syntax`, `makoto-base`, `harae` | [Lexer, parser, formatter](../toolchain/syntax), [diagnostics](../toolchain/base), [linter](../toolchain/lint) | Compared. The checks pass on macOS |
 | `makoto-front` | [Front end](../toolchain/front) | Written for both language versions. The comparison of the last cases is running |
 | `makoto-core`, `makoto-validate`, `makoto-interp` | [Core](../toolchain/core), [reader](../toolchain/image), [validator](../toolchain/validate), [interpreter](../toolchain/interp) | The complete checks passed with the interpreter of January 1, which has no limit on nested values any more. The validator still stops at 256 nested map keys and 1,024 nested types |
+| `makoto-core` closure models for equivalence proofs | [Contract models](../toolchain/contract_model) | Ported: closure, state, scalar, control, loops, fusion and reservations. `toolchain/contract_model/check.sh` compares 90 digests and 271 answers with recorded ones of the Rust program. No command uses it yet |
+| `makoto-core` equivalence and refinement proofs | [Equivalence](../toolchain/equivalence) | Ported: the nine modes, `all-success` and refinement, without the Lean export. `toolchain/equivalence/check.sh` compares 2,926 certificates and 9,873 refusals with recorded ones of the Rust program. `toolchain/equivalence/prove.sh` proves the bounds, overflows and loops of the decision diagrams, but not that a diagram means what it should. The other modules are not proved. No command uses it yet |
+| `makoto-core` Lean text of `equivalence/lean` | [Lean text](../toolchain/equivalence_lean) | The text is ported, and a command passes it to the pinned Lean. `toolchain/equivalence_lean/check.sh` compares 212 texts and 8 refusals byte for byte with recorded ones of the Rust program, and with `LEAN` set also 11 verdicts of Lean. The checks before the text (signature, safety) and the report are not ported, so nothing here says that two functions are equal. No command uses it yet |
 | `makoto-cgen` | [C and Metal emitters](../toolchain/cgen), [recipes](../toolchain/recipe) | On macOS the recipes and the programs built with them are byte for byte those of the Rust compiler, and changed tools, headers and libraries are refused. The Linux recipe has not run on Linux and the Windows recipe has not run on Windows |
 | `ukehi`, native proofs of `kamotsu` | [Obligations](../toolchain/obligations), [checker](../toolchain/nativeproof), [search](../toolchain/nativesearch), [proof stage](../toolchain/prove) | The proof stage finds the archived evidence of all seven acceptance packages byte for byte and replays it. Changed, exchanged and missing objects leave exactly their own goals open. A complete run over the pinned Norito proves all 2,804 goals. Compared by ID with the reference, no goal digest, result or strategy differs |
 | `saniwa`, Lean part of `prove.rs` | [Lean backend](../toolchain/lean) | With the pinned Lean 4.30.0 it accepts the stored evidence and refuses exchanged, changed and cut objects. All 16 parts of `toolchain/lean/check.sh` passed in one run, with producers, budgets, watchdogs and the worker protocol. The host waited up to 1,800 seconds for a producer because the machine was busy (`SANIWA_PRODUCER_SECONDS`). The run is repeated with the final modules |
@@ -2313,12 +2370,12 @@ standard library metadata and dependency qualification before removing
 the Rust command. The [existing-package tests](../crates/kamotsu/tests/learn/exact.rs)
 still use its comparison helper.
 
-The [BLAKE3 host study](../libraries/studies/host-callers/diagnostics/README.md)
+The [BLAKE3 host study](../libraries/studies/host-callers/diagnostics/README.md#blake3-stream-checks)
 can now check streaming output and counter behavior with
 `sh toolchain/maintainer/vectors.sh --blake3-stream "$BLAKE3_PACKAGE"`.
-The Makoto reference replaces the vector generator. Keep the separate
-interpreter driver until its step counts, held checks, unknowns and
-per-goal proof controls can be reproduced from the checked program.
+The consumer replayed 666 of 678 obligations. The remaining twelve test
+assertions need proofs connecting nonempty prefixes and derived contexts
+to the final state.
 
 1. Extend [objective admission](../crates/kamotsu/src/commands/learn/fit.rs)
    to the checked program's call graph. The locked scalar runner handles
@@ -2375,10 +2432,10 @@ per-goal proof controls can be reproduced from the checked program.
    Keep independent oracles for results, errors and wire formats. Replace
    each caller and remove its build inputs with the corresponding port.
    The [configuration diagnostic](../libraries/studies/configuration/diagnostics.sh)
-   runs in the Makoto interpreter under its default limits. It requires
-   227 cases and 139,756 held checks for `toml`, and 250 cases and 146,625
-   held checks for `iroha_config_base`, and rejects failed, unknown or
-   ill-defined checks and unexplored ghost branches.
+   runs in the self-hosted interpreter under its default limits. It requires
+   227 cases and 139,756 held checks for `toml`, 250 cases and 146,625 held
+   checks for `iroha_config_base`, and refuses failed, unknown or ill-defined
+   checks and unexplored ghost branches.
 3. Move remaining compiler and package callers to the [compiler](../toolchain/src/compiler.mkt)
    and [package driver](../toolchain/tools/package.mkt). Check diagnostics,
    artifacts, platform behavior and locked rebuilds before removing crates.

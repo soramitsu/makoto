@@ -1,0 +1,255 @@
+// Arguments, environment, files and the clock. An operation returns a negative
+// error number and then writes nothing. Meanings: chapter 01, 6.4 and 8.11.
+
+// The names of POSIX that -std=c11 hides. This comes before every header.
+pub fn features(out: &mut Vec<u8>) {
+    output::text(&mut out, b"#define _DARWIN_C_SOURCE
+#define _GNU_SOURCE
+");
+}
+
+pub fn text(out: &mut Vec<u8>) {
+    output::text(&mut out, b"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+extern char **environ;
+");
+    process(&mut out);
+    clock(&mut out);
+    paths(&mut out);
+    walk(&mut out);
+    handles(&mut out);
+    transfer(&mut out);
+}
+
+fn process(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_i64 r_os_arg(m_usize i, m_slice out) {
+    m_usize n;
+    if (i >= (m_usize)r_argc) return -ENOENT;
+    n = strlen(r_argv[i]);
+    if (n > out.len) return -ENOBUFS;
+    if (n) memcpy(out.data, r_argv[i], n);
+    return (m_i64)n;
+}
+M_FN m_i64 r_os_env_get(m_slice name, m_slice out) {
+    if (!name.len || memchr(name.data, 61, name.len) || memchr(name.data, 0, name.len)) return -EINVAL;
+    for (char **row = environ; row && *row; ++row) {
+        const char *value;
+        m_usize n;
+        if (strncmp(*row, name.data, name.len) || (*row)[name.len] != 61) continue;
+        value = *row + name.len + 1;
+        n = strlen(value);
+        if (n && out.len) memcpy(out.data, value, n < out.len ? n : out.len);
+        return (m_i64)n;
+    }
+    return -ENOENT;
+}
+M_FN m_i64 r_os_wipe(m_slice s) {
+    volatile m_u8 *p = s.data;
+    for (m_usize i = 0; i < s.len; ++i) p[i] = 0;
+    return 0;
+}
+");
+}
+
+fn clock(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_i64 r_os_steady_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return -errno;
+    if (t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000) return -ERANGE;
+    if (t.tv_sec > (INT64_MAX - t.tv_nsec) / 1000000000) return -EOVERFLOW;
+    return (m_i64)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+M_FN m_i64 r_os_steady_ms(void) {
+    m_i64 n = r_os_steady_ns();
+    return n < 0 ? n : n / 1000000;
+}
+");
+}
+
+fn paths(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+#define M_PATH 4096
+M_FN int r_path(char *name, m_slice path, m_usize n) {
+    if (!n || n > path.len || memchr(path.data, 0, n)) return -EINVAL;
+    if (n >= M_PATH) return -ENAMETOOLONG;
+    memcpy(name, path.data, n);
+    name[n] = 0;
+    return 0;
+}
+M_FN m_i64 r_os_mkdir(m_slice path, m_usize n) {
+    char name[M_PATH];
+    int e = r_path(name, path, n);
+    if (e) return e;
+    return mkdir(name, 0700) ? -errno : 0;
+}
+M_FN m_i64 r_os_unlink(m_slice path, m_usize n) {
+    char name[M_PATH];
+    int e = r_path(name, path, n);
+    if (e) return e;
+    return unlink(name) ? -errno : 0;
+}
+M_FN m_i64 r_os_link(m_slice src, m_usize nsrc, m_slice dst, m_usize ndst) {
+    char from[M_PATH], to[M_PATH];
+    int e = r_path(from, src, nsrc);
+    if (!e) e = r_path(to, dst, ndst);
+    if (e) return e;
+    return link(from, to) ? -errno : 0;
+}
+");
+}
+
+// Modes 6 and 7 take `/` or `/a/b` without an empty part, `.`, `..` or a slash
+// at the end, and follow no link anywhere. Each part is opened relative to the
+// directory before it, so a part cannot be exchanged between two steps. The
+// directories on the way need the right to search and not the right to read.
+fn walk(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+#if defined(O_PATH)
+#define M_STEP (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define M_STEP (O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#else
+#define M_STEP (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#endif
+M_FN m_bool r_canonical(const char *name) {
+    if (name[0] != 47) return 0;
+    if (!name[1]) return 1;
+    for (const char *part = name + 1;;) {
+        m_usize n = strcspn(part, \"/\");
+        if (!n || (n == 1 && part[0] == 46) || (n == 2 && part[0] == 46 && part[1] == 46)) return 0;
+        if (!part[n]) return 1;
+        part += n + 1;
+    }
+}
+M_FN int r_open_at(int dir, const char *name, int flags) {
+    int fd;
+    do fd = openat(dir, name, flags, 0600); while (fd < 0 && errno == EINTR);
+    return fd < 0 ? -errno : fd;
+}
+M_FN int r_walk(char *name, int flags) {
+    int dir;
+    if (!r_canonical(name)) return -EINVAL;
+    if (!name[1]) return r_open_at(AT_FDCWD, name, flags);
+    dir = r_open_at(AT_FDCWD, \"/\", M_STEP);
+    for (char *part = name + 1; dir >= 0;) {
+        m_usize n = strcspn(part, \"/\");
+        m_bool last = !part[n];
+        struct stat st;
+        int fd;
+        part[n] = 0;
+        fd = r_open_at(dir, part, last ? flags : M_STEP);
+        /* Hosts report a link that was not followed in different ways. */
+        if (fd < 0 && !fstatat(dir, part, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode)) fd = -ELOOP;
+        (void)close(dir);
+        if (last) return fd;
+        dir = fd;
+        part += n + 1;
+    }
+    return dir;
+}
+");
+}
+
+// The low seven bits of a handle are the slot, from 1 to 127. Each use of a
+// slot adds 128, so an old handle never becomes valid again. A slot
+// remembers which operations its mode allows.
+fn handles(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+enum { M_READ = 1, M_WRITE = 2, M_SYNC = 4, M_OPEN = 8 };
+M_FN struct { m_i64 handle; int fd, allows; } r_slots[128];
+M_FN int r_slot(m_i64 h, int need) {
+    int i = h > 0 ? (int)(h % 128) : 0;
+    return r_slots[i].handle == h && (r_slots[i].allows & need) ? i : 0;
+}
+M_FN int r_open_file(char *name, m_u8 mode) {
+    static const int how[8] = {
+        O_RDONLY, O_WRONLY | O_CREAT | O_EXCL, O_RDONLY | O_DIRECTORY, O_RDWR | O_CREAT,
+        O_RDONLY, O_RDWR | O_CREAT | O_EXCL, O_RDONLY, O_RDONLY | O_DIRECTORY,
+    };
+    int flags = how[mode] | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, e = 0;
+    int fd = mode >= 6 ? r_walk(name, flags) : r_open_at(AT_FDCWD, name, flags);
+    struct stat st;
+    if (fd < 0) return fd;
+    if (fstat(fd, &st)) e = -errno;
+    else if (mode == 2 || mode == 7) e = S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+    else if (!S_ISREG(st.st_mode)) e = -EINVAL;
+    else if (mode == 4 && (st.st_uid != geteuid() || (st.st_mode & 0077))) e = -EACCES;
+    else if (mode == 3 && flock(fd, LOCK_EX | LOCK_NB)) e = -errno;
+    if (!e) return fd;
+    (void)close(fd);
+    return e;
+}
+M_FN m_i64 r_os_open(m_slice path, m_usize n, m_u8 mode) {
+    static const int allows[8] = {
+        M_READ | M_SYNC, M_WRITE | M_SYNC, M_SYNC, 0, M_READ | M_SYNC, M_READ | M_WRITE | M_SYNC, M_READ | M_SYNC, M_SYNC,
+    };
+    char name[M_PATH];
+    int i = 1, e = mode > 7 ? -EINVAL : r_path(name, path, n);
+    if (e) return e;
+    while (i < 128 && (r_slots[i].allows || r_slots[i].handle > INT64_MAX - 128)) ++i;
+    if (i == 128) return -EMFILE;
+    e = r_open_file(name, mode);
+    if (e < 0) return e;
+    r_slots[i].fd = e;
+    r_slots[i].allows = allows[mode] | M_OPEN;
+    r_slots[i].handle += r_slots[i].handle ? 128 : i;
+    return r_slots[i].handle;
+}
+M_FN m_i64 r_os_close(m_i64 h) {
+    int i = r_slot(h, M_OPEN);
+    if (!i) return -EBADF;
+    r_slots[i].allows = 0;
+    return close(r_slots[i].fd) ? -errno : 0;
+}
+M_FN m_i64 r_os_sync(m_i64 h) {
+    int i = r_slot(h, M_SYNC), e;
+    if (!i) return -EBADF;
+    do e = fsync(r_slots[i].fd); while (e && errno == EINTR);
+    return e ? -errno : 0;
+}
+");
+}
+
+// One call moves at most 2^30 bytes, because hosts refuse very large counts.
+// Callers have to continue after a short transfer in any case.
+fn transfer(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+#define M_SPAN(s, start, n) ((start) <= (s).len && (n) <= (s).len - (start))
+#define M_ONCE(n) ((n) < (m_usize)1 << 30 ? (n) : (m_usize)1 << 30)
+M_FN m_i64 r_os_read(m_i64 h, m_slice out, m_usize start, m_usize n) {
+    int i = r_slot(h, M_READ);
+    ssize_t done;
+    if (!i) return -EBADF;
+    if (!M_SPAN(out, start, n)) return -EINVAL;
+    if (!n) return 0;
+    do done = read(r_slots[i].fd, (m_u8 *)out.data + start, M_ONCE(n)); while (done < 0 && errno == EINTR);
+    return done < 0 ? -errno : (m_i64)done;
+}
+M_FN m_i64 r_os_read_at(m_i64 h, m_slice out, m_usize start, m_usize n, m_usize position) {
+    int i = r_slot(h, M_READ);
+    ssize_t done;
+    if (!i) return -EBADF;
+    if (!M_SPAN(out, start, n) || position > INT64_MAX || n > INT64_MAX - position) return -EINVAL;
+    if (!n) return 0;
+    do done = pread(r_slots[i].fd, (m_u8 *)out.data + start, M_ONCE(n), (off_t)position);
+    while (done < 0 && errno == EINTR);
+    return done < 0 ? -errno : (m_i64)done;
+}
+M_FN m_i64 r_os_write(m_i64 h, m_slice bytes, m_usize start, m_usize n) {
+    int i = r_slot(h, M_WRITE);
+    ssize_t done;
+    if (!i) return -EBADF;
+    if (!M_SPAN(bytes, start, n)) return -EINVAL;
+    if (!n) return 0;
+    do done = write(r_slots[i].fd, (const m_u8 *)bytes.data + start, M_ONCE(n)); while (done < 0 && errno == EINTR);
+    return done < 0 ? -errno : (m_i64)done;
+}
+");
+}

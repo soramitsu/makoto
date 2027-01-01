@@ -1,0 +1,150 @@
+use ml_extended::{exp_extended, negated, times};
+use ml_infer::{Alternative, Effect, Kind, Reference, blank, check_options, left_out, options};
+use ml_infer_spread::{common_unit, spread};
+use ml_infer_tail::{put, student};
+use ml_normal::sf_quantile;
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_stats::{Extent, extent, present_pairs};
+use ml_stats_pearson::product;
+use ml_stats_sums::{ZERO, collect, deviation, difference, number, plain, settled};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+
+/// `2^-180`, a share of the variance that rounding can leave.
+const NOTHING: f64 = 6.525304467998525e-55;
+
+/// The coefficient and `1 - r^2`.
+struct Related {
+    r: Pair,
+    rest: Pair,
+}
+
+/// A variable in its unit, with its mean and its sum of squares.
+struct Variable {
+    factor: f64,
+    mean: Pair,
+    squares: Pair,
+}
+
+fn variable(xs: &[f64], e: Extent) -> Variable {
+    let factor = power_of_two(0 -% common_unit(e, 0.0));
+    let s = spread(&xs, factor);
+    Variable { factor: factor, mean: s.mean, squares: s.squares }
+}
+
+fn from_mean(xs: &[f64], i: usize, v: &Variable) -> Pair {
+    if i < xs.len() { deviation(v.factor * xs[i], v.mean) } else { ZERO }
+}
+
+/// The coefficient of variables that are not constant.
+fn related(xs: &[f64], ys: &[f64], x: &Variable, y: &Variable) -> Related {
+    let mut s = ZERO;
+    for i in 0..xs.len() {
+        collect(&mut s, product(from_mean(&xs, i, &x), from_mean(&ys, i, &y)));
+    }
+    let xy = settled(s);
+    let slope = pair_div(xy, x.squares);
+    let mut left = ZERO;
+    for i in 0..xs.len() {
+        let e = difference(from_mean(&ys, i, &y), pair_mul(slope, from_mean(&xs, i, &x)));
+        collect(&mut left, pair_mul(e, e));
+    }
+    let rest = pair_div(settled(left), y.squares);
+    Related {
+        r: pair_div(xy, pair_sqrt(pair_mul(x.squares, y.squares))),
+        rest: if rest.hi > NOTHING { rest } else { ZERO },
+    }
+}
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// `tanh(atanh(r) + shift)`, which is `(u e^s - v) / (u e^s + v)` for `u = 1 + r`, `v = 1 - r` and
+/// `s = 2 shift`. The error of `s` is at most halved.
+fn moved(c: &Related, s: Pair) -> f64 {
+    let one = plain(1.0);
+    let positive = c.r.hi >= 0.0;
+    let far = if positive { pair_add(one, c.r) } else { difference(one, c.r) };
+    // The product of both is `1 - r^2`, which keeps its accuracy near a line.
+    let near = pair_div(c.rest, far);
+    let e = exp_extended(s);
+    let factor = power_of_two(e.exponent);
+    let grown = times(e.value, factor);
+    let up = pair_mul(if positive { far } else { near }, grown);
+    let v = if positive { near } else { far };
+    sum_of(pair_div(difference(up, v), pair_add(up, v)))
+}
+
+fn held(x: f64) -> f64 {
+    if x > 1.0 { 1.0 } else { if x < -1.0 { -1.0 } else { x } }
+}
+
+fn put_interval(r: &mut Test, c: &Related, n: usize, o: Options) {
+    r.low = -1.0;
+    r.high = 1.0;
+    if n < 4 {
+        return;
+    }
+    let twice = pair_div(plain(2.0 * sf_quantile(left_out(o))), pair_sqrt(number(n -% 3)));
+    let line = !(c.rest.hi > 0.0);
+    let low = if line { r.effect } else { held(moved(&c, negated(twice))) };
+    let high = if line { r.effect } else { held(moved(&c, twice)) };
+    match o.alternative {
+        Alternative::TwoSided => {
+            r.low = low;
+            r.high = high;
+        }
+        Alternative::Greater => {
+            r.low = low;
+        }
+        Alternative::Less => {
+            r.high = high;
+        }
+    }
+}
+
+pub fn pearson_test(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut plain_options = options();
+    plain_options.alternative = o.alternative;
+    plain_options.level = o.level;
+    check_options(plain_options)?;
+    let a = extent(&xs)?;
+    let b = extent(&ys)?;
+    let n = xs.len();
+    if n < 3 || a.low == a.high || b.low == b.high {
+        return Err(Error::Domain);
+    }
+    let x = variable(&xs, a);
+    let y = variable(&ys, b);
+    if !(x.squares.hi > 0.0 && y.squares.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let c = related(&xs, &ys, &x, &y);
+    let df = number(n -% 2);
+    let squared = pair_div(c.rest, df);
+    let mut r = blank(Kind::Pearson, plain_options);
+    r.reference = Reference::Student;
+    r.effect_kind = Effect::Correlation;
+    r.effect = held(sum_of(c.r)) + 0.0;
+    r.estimate = r.effect;
+    r.df = df.hi;
+    r.first = n;
+    r.statistic = if squared.hi > 0.0 {
+        sum_of(pair_div(c.r, pair_sqrt(squared))) + 0.0
+    } else {
+        if c.r.hi > 0.0 { INFINITY } else { -INFINITY }
+    };
+    put(&mut r, student(c.r, squared, df, o.alternative));
+    put_interval(&mut r, &c, n, plain_options);
+    Ok(r)
+}
+
+pub fn pearson_test_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut r = pearson_test(&p.first, &p.second, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}

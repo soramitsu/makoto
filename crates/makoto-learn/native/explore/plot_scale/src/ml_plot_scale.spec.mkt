@@ -1,0 +1,82 @@
+/// How an axis spreads its values.
+#[derive(Copy)]
+pub enum Scale {
+    /// Equal differences are equally long.
+    Linear,
+    /// Equal ratios are equally long. Values at or below zero have no place.
+    Log,
+    /// `asinh(x / (2 c))` for the given positive `c`: close to linear between `-c` and `c`, and
+    /// close to `ln(|x| / c)` beyond, on both sides of zero.
+    SymLog(f64),
+    /// The square root, with the sign of the value.
+    Sqrt,
+    /// Categories at the positions 0, 1, 2 and so on.
+    Category,
+    /// Days since 1 January 1970, spread evenly. The fraction is the time of day.
+    Date,
+}
+
+/// A scale between two values. Make one with `mapping`, which computes the last three fields.
+#[derive(Copy)]
+pub struct Mapping {
+    pub scale: Scale,
+    /// The value at place 0, the left or lower end.
+    pub from: f64,
+    /// The value at place 1. It is below `from` on a reversed axis.
+    pub to: f64,
+    /// `bent(from)` and `bent(to) - bent(from)`, both times `shrink`.
+    pub start: f64,
+    pub length: f64,
+    /// 1, or 0.5 where the length would overflow without it.
+    pub shrink: f64,
+}
+
+/// The mapping of `scale` that takes `from` to 0 and `to` to 1. `None` where that is not
+/// possible: for ends that are equal, not finite or without a place on the scale, for ends so
+/// close that the scale cannot separate them, and for a `SymLog` whose number is not positive.
+pub fn mapping(scale: Scale, from: f64, to: f64) -> Option<Mapping>;
+
+/// Where `x` lies: 0 at `from`, 1 at `to`, and beyond them outside the axis. The ends are exact.
+/// A value without a place, such as 0 on a logarithmic axis, gives a NaN.
+pub fn place(m: &Mapping, x: f64) -> f64;
+
+/// The value at a place, the inverse of `place`. The ends are exact.
+pub fn value(m: &Mapping, t: f64) -> f64;
+
+/// `x` on the scale before it is stretched to an axis: `x` itself, its natural logarithm, its
+/// inverse hyperbolic sine or its root.
+pub fn bent(scale: Scale, x: f64) -> f64;
+
+/// The inverse of `bent`.
+pub fn straight(scale: Scale, u: f64) -> f64;
+
+/// Whether `x` is finite and has a place on the scale.
+pub fn placed(scale: Scale, x: f64) -> bool;
+
+/// The least and the greatest value of some data.
+#[derive(Copy)]
+pub struct Range {
+    pub low: f64,
+    pub high: f64,
+}
+
+/// A range that holds nothing yet, for `widened`.
+pub fn nothing() -> Range;
+
+/// Whether no value has been taken into the range.
+pub fn is_nothing(r: Range) -> bool;
+
+/// The range that also holds `x`. A value without a place on the scale changes nothing.
+pub fn widened(r: Range, scale: Scale, x: f64) -> Range;
+
+/// The range that also holds the values of `xs` that have a place.
+pub fn spanned(r: Range, scale: Scale, xs: &[f64]) -> Range;
+
+/// The least range that holds both.
+pub fn joined(a: Range, b: Range) -> Range;
+
+/// A range that `mapping` accepts, for any data. Without a value it is 0 to 1, or 1 to 10 on a
+/// logarithmic scale. Data that are all equal get a tenth of their value on both sides, zeros get
+/// -1 to 1, and equal data on a logarithmic scale half a decade. The same holds for data that differ
+/// by less than a part in `1e12`, which no axis could label.
+pub fn usable(r: Range, scale: Scale) -> Range;

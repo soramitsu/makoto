@@ -12,7 +12,7 @@ model declarations and reset ABI are shared with the scalar tests.
 
 - `driver TEMPLATE ABI MODEL` checks 29 register declarations, six Boolean
   prototypes and the configuration setter as complete lines of MODEL.
-  The [reset reader](../thumb_reset.py) supplies the other declarations
+  The [reset reader](../step_control) supplies the other declarations
   and layouts from the same model. The reader fills each template hole
   once and lists registers 0 through 30 in order. The [memory
   driver](driver.c.in) observes all steps and tag sentinels. The
@@ -22,7 +22,7 @@ model declarations and reset ABI are shared with the scalar tests.
   remain under local names. The appended wrappers record accesses after
   the original operations and preserve return values.
 
-The [host](../integrated_proof.py) checks the object and runtime pins
+The [host](../integrated_proof.sh) checks the object and runtime pins
 before linking. It regenerates the instrumented runtime before using it,
 compares both executable identities and checks the clean and monitored
 architectural streams against one another and the [independent memory

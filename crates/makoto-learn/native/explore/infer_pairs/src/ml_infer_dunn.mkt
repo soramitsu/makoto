@@ -1,0 +1,178 @@
+use ml_extended::{negated, times};
+use ml_infer::{Caution, Kind, Reference, Test, blank};
+use ml_infer_counts::wide;
+use ml_infer_groups::{Grouped, grouped};
+use ml_infer_pairs::{adjust, codes_used};
+use ml_infer_tail::{normal, put};
+use ml_real::NAN;
+use ml_stats_order::order;
+use ml_stats_rank::{Ties, ranks_from};
+use ml_stats_sums::number;
+use ml_sum::{Pair, pair_div, pair_mul, pair_sqrt};
+use ml_vec::{filled, push};
+
+const LIMIT: usize = 0x100000000;
+
+struct Runs {
+    /// The sum of `t^3 - t` over the runs of `t` equal values.
+    cubes: u128,
+    tied: usize,
+}
+
+fn at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+fn count_run(r: &mut Runs, t: usize) {
+    if t > 1 {
+        let c = t as% u128;
+        r.cubes = r.cubes +% (c *% c *% c -% c);
+        r.tied = r.tied +% t;
+    }
+}
+
+fn runs(v: &[f64], places: &[usize]) -> Runs {
+    let mut r = Runs { cubes: 0, tied: 0 };
+    let mut length: usize = 0;
+    for i in 0..places.len() {
+        if i > 0 && at(&v, places[i]) != at(&v, places[i - 1]) {
+            count_run(&mut r, length);
+            length = 0;
+        }
+        length = length +% 1;
+    }
+    count_run(&mut r, length);
+    r
+}
+
+/// A group: how many values it has, and twice the sum of their ranks.
+#[derive(Copy)]
+struct Part {
+    size: usize,
+    twice: u128,
+}
+
+fn part(ranks: &[f64], starts: &[usize], g: usize) -> Part {
+    let mut p = Part { size: 0, twice: 0 };
+    if g < starts.len() && g + 1 < starts.len() {
+        let lo = starts[g];
+        let hi = starts[g + 1];
+        if lo <= hi && hi <= ranks.len() {
+            for i in lo..hi {
+                p.twice = p.twice +% ((2.0 * ranks[i]) as% u128);
+            }
+            p.size = hi - lo;
+        }
+    }
+    p
+}
+
+/// The numbers that all comparisons share.
+struct Common {
+    size: u128,
+    /// `N^3 - N` less the ties.
+    spare: u128,
+    tied: usize,
+}
+
+fn judged(a: Part, b: Part, c: &Common, g: &Grouped, o: Options) -> Test {
+    let mut r = blank(Kind::Dunn, o);
+    let m = a.size as% u128;
+    let n = b.size as% u128;
+    // The difference of the mean ranks is `d / (2 m n)`.
+    let u = a.twice *% n;
+    let v = b.twice *% m;
+    let below: bool = u < v;
+    let d = wide(if below { v -% u } else { u -% v });
+    // z^2 = 3 (N - 1) d^2 / (m n (m + n) spare)
+    let top = pair_mul(wide(3 *% (c.size -% 1)), pair_mul(d, d));
+    let square = pair_div(top, pair_mul(wide(m *% n *% (m +% n)), wide(c.spare)));
+    let size = if d.hi > 0.0 { pair_sqrt(square) } else { d };
+    let z = if below { negated(size) } else { size };
+    let e = pair_div(if below { negated(d) } else { d }, times(wide(m *% n), 2.0));
+    r.level = NAN;
+    r.reference = Reference::Normal;
+    r.statistic = z.hi + z.lo;
+    put(&mut r, normal(z, o.alternative));
+    r.estimate = e.hi + e.lo;
+    r.first = a.size;
+    r.second = b.size;
+    r.groups = g.groups;
+    r.missing = g.missing;
+    r.tied = c.tied;
+    if a.size < 5 || b.size < 5 {
+        r.caution = Caution::SmallSample;
+    }
+    r
+}
+
+fn name(codes: &[usize], i: usize) -> usize {
+    if i < codes.len() { codes[i] } else { 0 }
+}
+
+fn compared(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    o: Options,
+    how: Adjustment,
+    gaps: bool,
+) -> Result<Vec<Comparison>, Error>
+    uses alloc
+{
+    let g = grouped(&codes, levels, &ys, gaps)?;
+    let n = g.values.len();
+    if n >= LIMIT {
+        return Err(Error::Limit);
+    }
+    if g.groups < 2 {
+        return Err(Error::Domain);
+    }
+    let places = order(&g.values)?;
+    let mut ranks = filled(n, 0.0)?;
+    ranks_from(&g.values, &places, Ties::Average, &mut ranks);
+    let t = runs(&g.values, &places);
+    let size = n as% u128;
+    let c = Common { size: size, spare: size *% size *% size -% size -% t.cubes, tied: t.tied };
+    if c.spare == 0 {
+        return Err(Error::Domain);
+    }
+    let names = codes_used(&codes, levels, &ys)?;
+    let mut out: Vec<Comparison> = vec_new();
+    for i in 0..g.groups {
+        let a = part(&ranks, &g.starts, i);
+        for j in 0..g.groups {
+            if i < j {
+                let r = judged(a, part(&ranks, &g.starts, j), &c, &g, o);
+                push(
+                    &mut out,
+                    Comparison {
+                        one: name(&names, i),
+                        other: name(&names, j),
+                        test: r,
+                        adjusted: NAN,
+                    },
+                )?;
+            }
+        }
+    }
+    adjust(&mut out, how)?;
+    Ok(out)
+}
+
+pub fn dunn(codes: &[usize], levels: usize, ys: &[f64], o: Options, how: Adjustment) -> Result<
+    Vec<Comparison>,
+    Error,
+> {
+    compared(&codes, levels, &ys, o, how, false)
+}
+
+pub fn dunn_present(
+    codes: &[usize],
+    levels: usize,
+    ys: &[f64],
+    o: Options,
+    how: Adjustment,
+) -> Result<Vec<Comparison>, Error> {
+    compared(&codes, levels, &ys, o, how, true)
+}

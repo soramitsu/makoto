@@ -1,0 +1,431 @@
+use learn_minimize_big_bowl::{bowl, quadratic};
+use learn_minimize_big_int::{abs, ascending, shl};
+use learn_minimize_big_knots::Knot;
+use learn_minimize_big_lines::{Corner, corner, jump, recenter, separate, survey};
+use learn_minimize_big_newton::newton;
+use learn_minimize_big_path::{axis, axis_of, follow, place, raise, stride};
+use learn_minimize_big_planes::planes;
+use learn_minimize_big_run::{input, inside, known, probe, value};
+use learn_minimize_big_shared::{add, lost};
+
+/// One line search per axis, then one along the combined displacement.
+fn cycle<O: Objective>(r: &mut Run, o: &mut O, axes: &[usize], effort: usize) -> Result<(), Halt>
+    uses io, alloc
+{
+    let start: usize = r.best;
+    for i in 0..axes.len() {
+        let mut path = axis(&r, r.best, axes[i])?;
+        follow(&mut r, &mut o, &mut path, effort)?;
+    }
+    stride(&mut r, &mut o, start, effort)
+}
+
+fn any_alternative(paths: &mut Vec<Path>) -> bool {
+    for i in 0..paths.len() {
+        if i < paths.len() {
+            let aim = paths[i].line.alternative();
+            if aim != None {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn any_falling(paths: &mut Vec<Path>) -> bool {
+    for i in 0..paths.len() {
+        if i < paths.len() {
+            let down: bool = paths[i].line.falling();
+            if down {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn all_smooth(paths: &mut Vec<Path>) -> bool {
+    for i in 0..paths.len() {
+        if i < paths.len() {
+            let good: bool = paths[i].line.smooth();
+            if !good {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// How a block goes on after its joint moves.
+enum Next {
+    /// The axes contribute separate terms.
+    Separate(Vec<Path>),
+    /// This pass is over.
+    Done,
+    /// This pass is over, and a convex model confirmed the best input.
+    Settled,
+    /// No model helped.
+    Cycle,
+}
+
+/// Fit a model with cross terms after a survey of several axes.
+fn model<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    axes: &[usize],
+    paths: Vec<Path>,
+) -> Result<Next, Halt>
+    uses io, alloc
+{
+    let mut lines: Vec<Path> = paths;
+    // The separate models may already explain a joint move.
+    let mut explained = jump(&mut r, &mut o, from, &mut lines, false)?;
+    if explained == Some(false) {
+        let more: bool = any_alternative(&mut lines);
+        if more {
+            explained = jump(&mut r, &mut o, from, &mut lines, true)?;
+        }
+    }
+    if explained == Some(true) {
+        let down: bool = any_falling(&mut lines);
+        if down {
+            stride(&mut r, &mut o, from, 32)?;
+            return Ok(Next::Done);
+        }
+        return Ok(Next::Separate(lines));
+    }
+    let gentle: bool = all_smooth(&mut lines);
+    if !gentle {
+        let improved = bowl(&mut r, &mut o, from, &lines)?;
+        if improved {
+            return Ok(Next::Done);
+        }
+    }
+    let found = corner(&mut r, &mut o, from, &lines)?;
+    let c: Corner = match found {
+        Some(c) => c,
+        None => {
+            // At most one axis has any effect here.
+            return Ok(Next::Cycle);
+        }
+    };
+    if c.gap == 0 {
+        return Ok(Next::Separate(lines));
+    }
+    let before: usize = r.best;
+    let smooth: bool = all_smooth(&mut lines);
+    if smooth {
+        quadratic(&mut r, &mut o, from, &mut lines, &c.offsets, c.gap)?;
+        newton(&mut r, &mut o, from, &axes)?;
+    } else {
+        let reached = planes(&mut r, &mut o, from, &axes, &c.offsets)?;
+        if reached {
+            return Ok(Next::Settled);
+        }
+    }
+    Ok(if r.best != before { Next::Done } else { Next::Cycle })
+}
+
+/// Take the lines of a block and finish them from observation `from`, unless they do not explain
+/// it. True if they do.
+fn resume<O: Objective>(r: &mut Run, o: &mut O, b: &mut Block, from: usize) -> Result<bool, Halt>
+    uses io, alloc
+{
+    let stored: Option<Vec<Path>> = mem_replace(&mut b.lines, None);
+    let mut paths: Vec<Path> = match stored {
+        Some(p) => p,
+        None => {
+            return Ok(false);
+        }
+    };
+    let ok = recenter(&r, &mut paths, from)?;
+    if !ok {
+        return Ok(false);
+    }
+    b.lines = separate(&mut r, &mut o, from, paths)?;
+    Ok(true)
+}
+
+pub fn settle<O: Objective>(r: &mut Run, o: &mut O, b: &mut Block) -> Result<(), Halt> {
+    if b.axes.len() == 0 {
+        return Ok(());
+    }
+    let from: usize = r.best;
+    let resumed = resume(&mut r, &mut o, &mut b, from)?;
+    if resumed {
+        return Ok(());
+    }
+    let paths = survey(&mut r, &mut o, from, &b.axes)?;
+    if b.axes.len() == 1 {
+        b.lines = separate(&mut r, &mut o, from, paths)?;
+        return Ok(());
+    }
+    let next = model(&mut r, &mut o, from, &b.axes, paths)?;
+    match next {
+        Next::Separate(lines) => {
+            b.lines = separate(&mut r, &mut o, from, lines)?;
+            Ok(())
+        }
+        Next::Done => Ok(()),
+        Next::Settled => {
+            b.settled = Some(r.best);
+            Ok(())
+        }
+        Next::Cycle => cycle(&mut r, &mut o, &b.axes, 12),
+    }
+}
+
+/// What a line knows on both sides of the origin: the nearest knot below, the nearest one above,
+/// and whether its lowest knot lies above. Values are rises over the origin.
+#[derive(Copy)]
+struct Sides {
+    axis: usize,
+    down: Option<Knot>,
+    up: Option<Knot>,
+    rising: bool,
+}
+
+/// The knot with the smallest distance to the origin on one side, as a rise over `base`.
+fn nearest(k: &[Knot], up: bool, base: BigInt) -> Option<Knot> {
+    let mut best: Option<Knot> = None;
+    for i in 0..k.len() {
+        if k[i].t != 0 && (k[i].t > 0) == up {
+            let closer: bool = match best {
+                Some(b) => abs(k[i].t) < abs(b.t),
+                None => true,
+            };
+            if closer {
+                best = Some(Knot { t: k[i].t, y: k[i].y - base });
+            }
+        }
+    }
+    best
+}
+
+/// Whether the first lowest knot away from the origin lies above it.
+fn leans_up(k: &[Knot]) -> bool {
+    let mut low: Option<Knot> = None;
+    for i in 0..k.len() {
+        if k[i].t != 0 {
+            let better: bool = match low {
+                Some(l) => k[i].y < l.y,
+                None => true,
+            };
+            if better {
+                low = Some(k[i]);
+            }
+        }
+    }
+    match low {
+        Some(l) => l.t > 0,
+        None => false,
+    }
+}
+
+/// The sides of every line that no polynomial explains. Polynomial terms show their interactions
+/// in any corner.
+fn sides_of(lines: &mut Option<Vec<Path>>, base: BigInt) -> Result<Vec<Sides>, Halt>
+    uses alloc
+{
+    let mut out: Vec<Sides> = vec_new();
+    let stored: Option<Vec<Path>> = mem_replace(&mut lines, None);
+    let mut paths: Vec<Path> = match stored {
+        Some(p) => p,
+        None => {
+            return Ok(out);
+        }
+    };
+    for i in 0..paths.len() {
+        if i >= paths.len() {
+            return Err(lost());
+        }
+        let smooth: bool = paths[i].line.smooth();
+        if !smooth {
+            let j = axis_of(&paths[i])?;
+            let one: Sides = Sides {
+                axis: j,
+                down: nearest(&paths[i].line.knots, false, base),
+                up: nearest(&paths[i].line.knots, true, base),
+                rising: leans_up(&paths[i].line.knots),
+            };
+            add(&mut out, one)?;
+        }
+    }
+    lines = Some(paths);
+    Ok(out)
+}
+
+/// The number of bits that tell `n` things apart.
+fn digits(n: usize) -> u32 {
+    let mut k: u32 = 0;
+    let mut p: usize = 1;
+    for _ in 0..62u32 {
+        if p >= n {
+            break;
+        }
+        p = p *% 2;
+        k = k +% 1;
+    }
+    k
+}
+
+/// Move along every line, against its lower side where the number of the line has the bit. Add
+/// what each move contributes to `expected`.
+fn reversed(r: &Run, from: usize, sides: &[Sides], bit: u32, expected: &mut BigInt) -> Result<
+    Vec<BigInt>,
+    Halt,
+>
+    uses alloc
+{
+    let mut x = input(&r, from)?;
+    for i in 0..sides.len() {
+        let s: Sides = sides[i];
+        let turn: bool = bit < 63 && ((i as u64) >> bit) % 2 == 1;
+        let side: Option<Knot> = if s.rising != turn { s.up } else { s.down };
+        if let Some(k) = side {
+            raise(&mut x, s.axis, k.t)?;
+            expected = expected + k.y;
+        }
+    }
+    Ok(x)
+}
+
+pub fn oppose<O: Objective>(r: &mut Run, o: &mut O, b: &mut Block) -> Result<bool, Halt> {
+    if b.axes.len() == 0 {
+        return Ok(false);
+    }
+    let from: usize = r.best;
+    if let Some(known) = b.opposed {
+        let (place, found) = known;
+        if place == from {
+            return Ok(found);
+        }
+    }
+    let base = value(&r, from)?;
+    let sides = sides_of(&mut b.lines, base)?;
+    let mut found: bool = false;
+    for bit in 0..digits(sides.len()) {
+        let mut expected: BigInt = base;
+        let x = reversed(&r, from, &sides, bit, &mut expected)?;
+        let i = probe(&mut r, &mut o, x)?;
+        if r.best != from {
+            stride(&mut r, &mut o, from, 16)?;
+            return Ok(true);
+        }
+        // Only moves that make up for each other can open a way down.
+        let y = value(&r, i)?;
+        if y < expected {
+            found = true;
+            break;
+        }
+    }
+    b.opposed = Some((from, found));
+    Ok(found)
+}
+
+/// Every legal move of one coordinate by `size`: the observations there and the coordinates. The
+/// list is empty and `true` returned once a move improves the best input.
+fn singles<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    axes: &[usize],
+    size: BigInt,
+    out: &mut Vec<(usize, usize)>,
+) -> Result<bool, Halt>
+    uses io, alloc
+{
+    let from: usize = r.best;
+    for a in 0..axes.len() {
+        for turn in 0..2u8 {
+            let mut x = input(&r, from)?;
+            raise(&mut x, axes[a], if turn == 0 { size } else { -size })?;
+            if inside(&r.bounds, &x) {
+                let i = probe(&mut r, &mut o, x)?;
+                if r.best != from {
+                    return Ok(true);
+                }
+                add(&mut out, (i, axes[a]))?;
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The order of the moves by the values they reached.
+fn ranked(r: &Run, moves: &[(usize, usize)]) -> Result<Vec<usize>, Halt>
+    uses alloc
+{
+    let mut keys: Vec<BigInt> = vec_new();
+    for i in 0..moves.len() {
+        let (at, _) = moves[i];
+        let y = value(&r, at)?;
+        add(&mut keys, y)?;
+    }
+    ascending(&keys)
+}
+
+/// Let the other axes make up for a move of coordinate `moved` that led to observation `at`. True
+/// once this improves the best input.
+fn compensate<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    axes: &[usize],
+    at: usize,
+    moved: usize,
+) -> Result<bool, Halt>
+    uses io, alloc
+{
+    let from: usize = r.best;
+    let mut low: usize = at;
+    for _ in 0..u64::MAX {
+        let start: usize = low;
+        for a in 0..axes.len() {
+            let j: usize = axes[a];
+            if j != moved {
+                let mut path = axis(&r, low, j)?;
+                follow(&mut r, &mut o, &mut path, 6)?;
+                if r.best != from {
+                    return Ok(true);
+                }
+                let x = place(&path.base, &path.dir, path.line.lowest().t)?;
+                if let Some(i) = known(&r, &x) {
+                    low = i;
+                }
+            }
+        }
+        if low == start {
+            return Ok(false);
+        }
+    }
+    Err(lost())
+}
+
+pub fn ridge<O: Objective>(r: &mut Run, o: &mut O, axes: &[usize]) -> Result<(), Halt> {
+    if axes.len() == 0 {
+        return Ok(());
+    }
+    let from: usize = r.best;
+    if r.ridge_at != from {
+        r.ridge_at = from;
+        r.ridge_count = 0;
+    }
+    let size: BigInt = shl(1, 3 * (r.ridge_count as u64));
+    r.ridge_count = r.ridge_count +% 1;
+    let mut moves: Vec<(usize, usize)> = vec_new();
+    let better = singles(&mut r, &mut o, &axes, size, &mut moves)?;
+    if better {
+        return stride(&mut r, &mut o, from, 16);
+    }
+    let order = ranked(&r, &moves)?;
+    for k in 0..3usize {
+        if k < order.len() && order[k] < moves.len() {
+            let (at, moved) = moves[order[k]];
+            let improved = compensate(&mut r, &mut o, &axes, at, moved)?;
+            if improved {
+                return stride(&mut r, &mut o, from, 16);
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,185 @@
+// A proto3 wire codec written from the protobuf encoding specification and the
+// refusals of the Rust crate prost 0.14, for comparison with ../../../src.
+// Groups are refused, and the canonical rule refuses a varint of two or more
+// bytes that ends in a zero byte. It shares no code with the library.
+use std::bytes::append;
+
+pub const MAX_FIELD: u64 = 536870911;
+
+// The statuses of the driver.
+pub const OK: u8 = 0;
+pub const TRUNCATED: u8 = 1;
+pub const OVERFLOW: u8 = 2;
+pub const NON_CANONICAL: u8 = 3;
+pub const INVALID_KEY: u8 = 4;
+pub const FIELD_NUMBER: u8 = 5;
+pub const WIRE_TYPE: u8 = 6;
+pub const LENGTH_OVERRUN: u8 = 7;
+pub const LIMIT: u8 = 12;
+
+pub struct Read {
+    pub status: u8,
+    pub value: u64,
+    pub next: usize,
+}
+
+pub struct Field {
+    pub status: u8,
+    pub number: u64,
+    pub wire_type: u64,
+    pub value: u64,
+    pub start: usize,
+    pub end: usize,
+}
+
+fn unread(status: u8) -> Read {
+    Read { status: status, value: 0, next: 0 }
+}
+
+fn refused(status: u8) -> Field {
+    Field { status: status, number: 0, wire_type: 0, value: 0, start: 0, end: 0 }
+}
+
+/// The varint at `start`: find the last byte, then add the groups of seven
+/// bits from the most significant one.
+pub fn varint(data: &[u8], start: usize, canonical: bool) -> Read {
+    let mut last = start;
+    while last < data.len() && last - start < 10 && data[last] >= 128
+        decreases data.len() - last
+    {
+        last += 1;
+    }
+    if last >= data.len() { return unread(TRUNCATED); }
+    if last - start == 10 { return unread(OVERFLOW); }
+    if canonical && last > start && data[last] == 0 { return unread(NON_CANONICAL); }
+    // Nine groups hold 63 bits, so a tenth can only be 0 or 1.
+    if last - start == 9 && data[last] > 1 { return unread(OVERFLOW); }
+    let mut value: u64 = 0;
+    let mut i = last + 1;
+    while i > start
+        decreases i
+    {
+        i -= 1;
+        value = value * 128 + (data[i] % 128) as u64;
+    }
+    Read { status: OK, value: value, next: last + 1 }
+}
+
+/// prost's own `decode_varint_slow`, statement by statement.
+pub fn slow_varint(data: &[u8]) -> Read {
+    let mut value: u64 = 0;
+    for count in 0usize..10 {
+        if count >= data.len() { return unread(TRUNCATED); }
+        let byte = data[count];
+        value = value | (((byte & 127) as u64) <<% ((count * 7) as u32));
+        if byte <= 127 {
+            if count == 9 && byte >= 2 { return unread(OVERFLOW); }
+            return Read { status: OK, value: value, next: count + 1 };
+        }
+    }
+    unread(OVERFLOW)
+}
+
+fn fixed(data: &[u8], start: usize, width: usize) -> Read {
+    if data.len() - start < width { return unread(TRUNCATED); }
+    let mut value: u64 = 0;
+    let mut i = width;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        value = value * 256 + data[start + i] as u64;
+    }
+    Read { status: OK, value: value, next: start + width }
+}
+
+pub fn field(data: &[u8], at: usize, canonical: bool) -> Field {
+    let key = varint(&data, at, canonical);
+    if key.status != OK { return refused(key.status); }
+    if key.value > 4294967295 { return refused(INVALID_KEY); }
+    let number = key.value / 8;
+    let kind = key.value % 8;
+    if kind == 3 || kind == 4 || kind == 6 || kind == 7 { return refused(WIRE_TYPE); }
+    if number == 0 { return refused(FIELD_NUMBER); }
+    let content = if kind == 5 { fixed(&data, key.next, 4) }
+        else if kind == 1 { fixed(&data, key.next, 8) }
+        else { varint(&data, key.next, canonical) };
+    if content.status != OK { return refused(content.status); }
+    if kind != 2 {
+        return Field { status: OK, number: number, wire_type: kind, value: content.value, start: key.next, end: content.next };
+    }
+    if content.value > (data.len() - content.next) as u64 { return refused(LENGTH_OVERRUN); }
+    Field { status: OK, number: number, wire_type: 2, value: content.value, start: content.next, end: content.next + content.value as usize }
+}
+
+pub fn put_byte(out: &mut Vec<u8>, byte: u8) uses alloc {
+    let fits = vec_try_reserve(&mut out, 1);
+    if fits { vec_push(&mut out, byte); }
+}
+
+pub fn put_varint(out: &mut Vec<u8>, value: u64) uses alloc {
+    let mut left = value;
+    while left >= 128
+        decreases left
+    {
+        put_byte(&mut out, (left % 128 + 128) as u8);
+        left = left / 128;
+    }
+    put_byte(&mut out, left as u8);
+}
+
+pub fn put_key(out: &mut Vec<u8>, number: u64, wire_type: u64) uses alloc {
+    put_varint(&mut out, number * 8 + wire_type);
+}
+
+pub fn put_little(out: &mut Vec<u8>, value: u64, width: usize) uses alloc {
+    let mut left = value;
+    for _i in 0usize..width {
+        put_byte(&mut out, (left % 256) as u8);
+        left = left / 256;
+    }
+}
+
+pub fn put_length(out: &mut Vec<u8>, number: u64, payload: &[u8]) uses alloc {
+    put_key(&mut out, number, 2);
+    put_varint(&mut out, payload.len() as u64);
+    let _fits = append(&mut out, &payload);
+}
+
+/// UTF-8 by decoding each scalar and refusing a longer form than it needs, a
+/// surrogate, and a value above U+10FFFF.
+pub fn utf8(data: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        let lead = data[i] as u32;
+        i += 1;
+        if lead >= 128 {
+            let more: usize = if lead / 32 == 6 { 1 } else if lead / 16 == 14 { 2 } else if lead / 8 == 30 { 3 } else { 0 };
+            if more == 0 || data.len() - i < more { return false; }
+            let mut scalar = if more == 1 { lead % 32 } else if more == 2 { lead % 16 } else { lead % 8 };
+            for k in 0usize..more {
+                let next = data[i + k] as u32;
+                if next / 64 != 2 { return false; }
+                scalar = scalar * 64 + next % 64;
+            }
+            i += more;
+            let least: u32 = if more == 1 { 128 } else if more == 2 { 2048 } else { 65536 };
+            if scalar < least || scalar > 1114111 || scalar / 2048 == 27 { return false; }
+        }
+    }
+    true
+}
+
+/// The zigzag code of the signed number whose two's complement is `raw`.
+pub fn zigzag(raw: u64) -> u64 {
+    if raw < 9223372036854775808 { return raw * 2; }
+    (18446744073709551615 - raw) * 2 + 1
+}
+
+/// The two's complement of the number whose zigzag code is `code`.
+pub fn unzigzag(code: u64) -> u64 {
+    let half = code / 2;
+    if code % 2 == 0 { half } else { 18446744073709551615 - half }
+}

@@ -1,0 +1,159 @@
+use ml_fontfile_bytes::{holds, u16_at, u32_at};
+
+const TRUETYPE: u32 = 0x00010000;
+const APPLE: u32 = 0x74727565;
+const OPENTYPE: u32 = 0x4F54544F;
+const COLLECTION: u32 = 0x74746366;
+
+/// The names of the tables, in the order of `Tables::parts`.
+const TAGS: [u32; 13] = [
+    0x68656164,
+    0x68686561,
+    0x6D617870,
+    0x686D7478,
+    0x636D6170,
+    0x4F532F32,
+    0x706F7374,
+    0x6E616D65,
+    0x6B65726E,
+    0x47504F53,
+    0x6C6F6361,
+    0x676C7966,
+    0x43464620,
+];
+
+pub fn lies(p: Part, n: usize) -> bool {
+    (p.at as usize) + (p.len as usize) <= n
+}
+
+fn is_font(kind: u32) -> bool {
+    kind == TRUETYPE || kind == APPLE || kind == OPENTYPE
+}
+
+pub fn fonts(d: &[u8]) -> Result<usize, Error> {
+    if d.len() < 12 {
+        return Err(Error::Format(0));
+    }
+    let kind = u32_at(&d, 0);
+    if is_font(kind) {
+        return Ok(1);
+    }
+    if kind != COLLECTION {
+        return Err(Error::Format(0));
+    }
+    let n = u32_at(&d, 8) as usize;
+    if n == 0 || !holds(&d, 12, 4 * n) {
+        return Err(Error::Format(8));
+    }
+    Ok(n)
+}
+
+/// Where the font `index` begins.
+fn beginning(d: &[u8], index: usize) -> Result<usize, Error>
+    ensures match result {
+        Ok(at) => at <= 0xffffffff,
+        Err(_) => true,
+    }
+{
+    let n = fonts(&d)?;
+    if index >= n {
+        return Err(Error::Domain);
+    }
+    if u32_at(&d, 0) != COLLECTION {
+        return Ok(0);
+    }
+    if index >= 0xffffffff {
+        return Err(Error::Domain);
+    }
+    let entry: usize = 12 + 4 * index;
+    let start = u32_at(&d, entry) as usize;
+    if !holds(&d, start, 12) || !is_font(u32_at(&d, start)) {
+        return Err(Error::Format(entry));
+    }
+    Ok(start)
+}
+
+pub fn find(d: &[u8], start: usize, tag: u32) -> Result<Part, Error> {
+    let n = u16_at(&d, start + 4) as usize;
+    if !holds(&d, start, 12 + 16 * n) {
+        return Err(Error::Format(start + 4));
+    }
+    let mut found = Part { at: 0, len: 0 };
+    let mut seen = false;
+    for i in 0..n
+        invariant inside(found, d.len())
+    {
+        let entry: usize = start + 12 + 16 * i;
+        if u32_at(&d, entry) == tag {
+            let p = Part { at: u32_at(&d, entry + 8), len: u32_at(&d, entry + 12) };
+            if seen || !holds(&d, p.at as usize, p.len as usize) {
+                return Err(Error::Format(entry));
+            }
+            seen = true;
+            found = p;
+        }
+    }
+    Ok(found)
+}
+
+pub fn tables(d: &[u8], index: usize) -> Result<Tables, Error> {
+    if d.len() < 12 {
+        return Err(Error::Format(0));
+    }
+    if d.len() > 0xffffffff {
+        return Err(Error::Limit);
+    }
+    gather(&d, index)
+}
+
+fn gather(d: &[u8], index: usize) -> Result<Tables, Error>
+    ensures match result {
+        Ok(t) => all_inside(t.parts@, d.len()),
+        Err(_) => true,
+    }
+{
+    let start = beginning(&d, index)?;
+    let mut parts: [Part; 13] = [Part { at: 0, len: 0 }; 13];
+    for i in 0..13usize {
+        parts[i] = find(&d, start, TAGS[i])?;
+    }
+    if !is_whole(&parts) || !lie(&parts, d.len()) {
+        return Err(Error::Format(start));
+    }
+    Ok(Tables { kind: u32_at(&d, start), parts: parts })
+}
+
+/// Whether no table is missing without which there is no text.
+fn is_whole(parts: &[Part; 13]) -> bool {
+    for i in 0..5usize {
+        if parts[i].len == 0 {
+            return false;
+        }
+    }
+    // A font whose glyphs are all empty has an empty `glyf`.
+    parts[LOCA].len > 0 || parts[CFF].len > 0
+}
+
+/// Whether every table ends within `n` bytes. `find` has seen to it. Testing it again is cheaper
+/// than carrying the proof through the loop.
+fn lie(parts: &[Part], n: usize) -> bool
+    ensures result ==> all_inside(parts@, n as int)
+{
+    for i in 0..parts.len()
+        invariant forall |k in 0..i| inside(parts[k], n as int)
+    {
+        if !lies(parts[i], n) {
+            return false;
+        }
+        proof {
+            assert forall |k in 0..i + 1| inside(parts[k], n as int) by {
+                if k < i {
+                    assert inside(parts[k], n as int);
+                } else {
+                    assert parts[k] == parts[i];
+                }
+            };
+        }
+    }
+    true
+}

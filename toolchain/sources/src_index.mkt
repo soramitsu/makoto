@@ -17,6 +17,7 @@ use cert_value::first;
 use cert_value::key;
 use cert_value::next;
 use cert_value::text;
+use std::byte_index::Key;
 use std::byte_index::compare;
 
 const SCHEMA: [u8; 113] = b"Document format:u registry:s packages?[Entry\nEntry name:s version:s url:s revision:s sha256:s yanked?b advisory?s";
@@ -358,11 +359,9 @@ fn change(out: &mut Doc, changes: usize, a: &Doc, before: usize, b: &Doc, now: u
         if from != NONE && cert_value::compare_text(&a,from,&b,find(&b,find(&b,now,b"pin"),b"url")) != 0 { kind = MOVED; }
     } else if now == NONE { kind = REMOVED; }
     else if !same_pin(&a,find(&a,before,b"pin"),&b,find(&b,now,b"pin")) { kind = REWRITTEN; }
-    else {
-        let x = cert_value::canonical(&a,before);
-        let y = cert_value::canonical(&b,now);
-        if compare(&x,&y) == 0 { return; }
-    }
+    // The version and pin match. These are the only remaining fields of release().
+    else if yanked(&a,before) == yanked(&b,now)
+        && cert_value::same(&a,find(&a,before,b"advisory"),&b,find(&b,now,b"advisory")) { return; }
     let label = cert_text::word(&KINDS,kind);
     let n = cert_value::table(&mut out);
     cert_value::push(&mut out,changes,n);
@@ -392,41 +391,44 @@ fn change(out: &mut Doc, changes: usize, a: &Doc, before: usize, b: &Doc, now: u
     }
 }
 
-// Diff order is lexical (1.10.0 before 1.2.0), unlike the solver's order.
-// Keep the release nodes so a match never needs another list traversal.
-fn by_version(d: &Doc, list: usize) -> Vec<usize> uses alloc {
-    let records = cert_value::children(&d,list);
-    if records.len() < 2 { return records; }
-    let mut versions: Vec<usize> = vec_new();
-    for i in 0usize..records.len() {
-        cert_text::cell(&mut versions,find(&d,records[i],b"version"));
+// The model stores releases newest first. Diff needs byte order, with each
+// version still pointing at its release in the original document.
+fn by_version(d: &Doc, list: usize, keys: &mut Vec<Key>) uses alloc {
+    if list == NONE { return; }
+    let room = vec_try_reserve(&mut keys,cert_value::size(&d,list));
+    assert room;
+    let mut r = first(&d,list);
+    while r != NONE {
+        let v = find(&d,r,b"version");
+        vec_push(&mut keys,Key { start: cert_value::get(&d,v,cert_value::TEXT), end: cert_value::get(&d,v,cert_value::TEXT_END), value: r });
+        r = next(&d,r);
     }
-    let mut ranked = cert_value::text_order(&d,&versions);
-    for i in 0usize..ranked.len() { ranked[i] = records[ranked[i]]; }
-    ranked
+    let unique = std::byte_index::sort_unique(&d.pool,&mut keys);
+    assert unique;
 }
 
-fn package_key(a: &Doc, before: usize, b: &Doc, now: usize) -> Vec<u8> uses alloc {
-    if before == NONE { return key(&b,now); }
-    key(&a,before)
+fn package_name(a: &Doc, left: usize, b: &Doc, right: usize) -> Vec<u8> uses alloc {
+    if left == NONE { return key(&b,right); }
+    key(&a,left)
 }
 
-fn diff_package(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, changes: usize) uses alloc {
-    let name = package_key(&a,before,&b,now);
-    let from = origin(&a,before);
-    let left = by_version(&a,before);
-    let right = by_version(&b,now);
+fn diff_package(a: &Doc, left: usize, b: &Doc, right: usize, out: &mut Doc, changes: usize) uses alloc {
+    let name = package_name(&a,left,&b,right);
+    let from = origin(&a,left);
+    let mut x: Vec<Key> = vec_new();
+    let mut y: Vec<Key> = vec_new();
+    by_version(&a,left,&mut x);
+    by_version(&b,right,&mut y);
     let mut i = 0usize;
     let mut j = 0usize;
-    while i < left.len() || j < right.len() decreases left.len()-i+(right.len()-j) {
-        let direction = if i == left.len() { 1i32 } else if j == right.len() { -1i32 } else {
-            cert_value::compare_text(&a,find(&a,left[i],b"version"),&b,find(&b,right[j],b"version"))
-        };
-        let mut prior = NONE;
-        let mut current = NONE;
-        if direction <= 0 { prior = left[i]; i += 1; }
-        if direction >= 0 { current = right[j]; j += 1; }
-        change(&mut out,changes,&a,prior,&b,current,&name,from);
+    while i < x.len() || j < y.len() decreases x.len()-i+(y.len()-j) {
+        let direction = if i == x.len() { 1i32 } else if j == y.len() { -1i32 }
+            else { compare(&a.pool[x[i].start..x[i].end],&b.pool[y[j].start..y[j].end]) };
+        let mut before = NONE;
+        let mut now = NONE;
+        if direction <= 0 { before = x[i].value; i += 1; }
+        if direction >= 0 { now = y[j].value; j += 1; }
+        change(&mut out,changes,&a,before,&b,now,&name,from);
     }
 }
 
@@ -442,18 +444,20 @@ pub fn diff(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, problem:
         return NONE;
     }
     let changes = cert_value::array(&mut out);
-    // parse inserts one list per package in ascending name order.
-    let mut left = first(&a,find(&a,before,b"packages"));
-    let mut right = first(&b,find(&b,now,b"packages"));
-    while left != NONE || right != NONE {
-        let direction = if left == NONE { 1i32 } else if right == NONE { -1i32 } else {
-            cert_value::compare_keys(&a,left,&b,right)
-        };
-        let mut prior = NONE;
-        let mut current = NONE;
-        if direction <= 0 { prior = left; left = next(&a,left); }
-        if direction >= 0 { current = right; right = next(&b,right); }
-        diff_package(&a,prior,&b,current,&mut out,changes);
+    // parse already emits the packages in byte order. members checks that
+    // order in one pass and sorts only if the table was rearranged.
+    let x = cert_value::members(&a,find(&a,before,b"packages"));
+    let y = cert_value::members(&b,find(&b,now,b"packages"));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < x.len() || j < y.len() decreases x.len()-i+(y.len()-j) {
+        let direction = if i == x.len() { 1i32 } else if j == y.len() { -1i32 }
+            else { cert_value::compare_keys(&a,x[i],&b,y[j]) };
+        let mut left = NONE;
+        let mut right = NONE;
+        if direction <= 0 { left = x[i]; i += 1; }
+        if direction >= 0 { right = y[j]; j += 1; }
+        diff_package(&a,left,&b,right,&mut out,changes);
     }
     changes
 }

@@ -1,0 +1,557 @@
+use ml_float_format::{mantissa, plain};
+use ml_font_encoding::decode;
+use ml_font_face::{Family, styled};
+use ml_label::{append_in, blank, blank_in};
+use ml_sign_names::scalar;
+use ml_text::{equal, is_digit, is_letter};
+
+/// How many groups can be open, with the label itself.
+const DEPTH: usize = 16;
+
+/// Text in one style, from an opening brace or a script sign to its end.
+#[derive(Copy)]
+struct Level {
+    font: Font,
+    size: f64,
+    rise: f64,
+    /// Whether the end of this group is the end of a script.
+    script: bool,
+    /// The scripts since the last character on this level: 1 for a superscript, 2 for a
+    /// subscript, 3 for both. They begin at `base`, and the widest ends at `reach`.
+    done: u8,
+    base: f64,
+    reach: f64,
+}
+
+/// A label under construction.
+struct Setter {
+    label: Label,
+    /// Text for the current style that is not in the label yet.
+    run: Buffer,
+    /// Where the next text begins.
+    x: f64,
+    levels: [Level; DEPTH],
+    /// The current level.
+    top: usize,
+    /// The least size of a script.
+    least: f64,
+}
+
+impl Setter {
+    fn level(&self) -> Level {
+        if self.top < DEPTH { self.levels[self.top] } else { self.levels[0] }
+    }
+
+    fn change(&mut self, l: Level) {
+        if self.top < DEPTH {
+            self.levels[self.top] = l;
+        }
+    }
+
+    /// Put the collected text into the label.
+    fn flush(&mut self, fonts: &[Loaded]) -> Result<(), Error>
+        uses alloc
+    {
+        if self.run.full {
+            return Err(Error::Memory);
+        }
+        if self.run.data.len() == 0 {
+            return Ok(());
+        }
+        let l = self.level();
+        let end = append_in(
+            &mut self.label,
+            &fonts,
+            l.font,
+            l.size,
+            self.x,
+            l.rise,
+            &self.run.data,
+            true,
+        )?;
+        self.x = end;
+        self.run = Buffer::new();
+        Ok(())
+    }
+
+    /// Note that a character follows, so that further scripts belong to it.
+    fn plain(&mut self) {
+        let mut l = self.level();
+        if l.done != 0 {
+            l.done = 0;
+            self.change(l);
+        }
+    }
+
+    /// Begin a group in another style.
+    fn open(&mut self, fonts: &[Loaded], l: Level) -> Result<(), Error>
+        uses alloc
+    {
+        self.flush(&fonts)?;
+        if self.top >= DEPTH - 1 {
+            return Err(Error::Limit);
+        }
+        self.top = self.top + 1;
+        self.change(l);
+        Ok(())
+    }
+
+    /// Begin a superscript (1) or a subscript (2).
+    fn script(&mut self, fonts: &[Loaded], kind: u8) -> Result<(), Error>
+        uses alloc
+    {
+        self.flush(&fonts)?;
+        let mut l = self.level();
+        if l.done == 0 || (l.done & kind) != 0 {
+            l.done = 0;
+            l.base = self.x;
+            l.reach = self.x;
+        }
+        l.done = l.done | kind;
+        self.change(l);
+        // A slanted letter leans over the place of a superscript.
+        let lean: f64 = if kind == 1 && is_slanted(&fonts, l.font) { 0.06 } else { 0.0 };
+        self.x = l.base + (0.02 + lean) * l.size;
+        let mut size = 0.7 * l.size;
+        if size < self.least {
+            size = self.least;
+        }
+        let shift: f64 = if kind == 1 { 0.36 } else { -0.18 };
+        self.open(
+            &fonts,
+            Level {
+                font: l.font,
+                size: size,
+                rise: l.rise + shift * l.size,
+                script: true,
+                done: 0,
+                base: 0.0,
+                reach: 0.0,
+            },
+        )
+    }
+
+    /// End the current group. `at` is the position of its brace.
+    fn close(&mut self, fonts: &[Loaded], at: usize) -> Result<(), Error>
+        uses alloc
+    {
+        self.flush(&fonts)?;
+        if self.top == 0 {
+            return Err(Error::Format(at));
+        }
+        let ended = self.level();
+        self.top = self.top - 1;
+        if ended.script {
+            let mut l = self.level();
+            if self.x > l.reach {
+                l.reach = self.x;
+            }
+            self.x = l.reach;
+            self.change(l);
+        }
+        Ok(())
+    }
+}
+
+/// A text face taken apart.
+#[derive(Copy)]
+struct Look {
+    /// `None` for Symbol.
+    family: Option<Family>,
+    bold: bool,
+    italic: bool,
+}
+
+fn look(face: Face) -> Look {
+    match face {
+        Face::Helvetica => looks(Family::Helvetica, false, false),
+        Face::HelveticaBold => looks(Family::Helvetica, true, false),
+        Face::HelveticaOblique => looks(Family::Helvetica, false, true),
+        Face::HelveticaBoldOblique => looks(Family::Helvetica, true, true),
+        Face::TimesRoman => looks(Family::Times, false, false),
+        Face::TimesBold => looks(Family::Times, true, false),
+        Face::TimesItalic => looks(Family::Times, false, true),
+        Face::TimesBoldItalic => looks(Family::Times, true, true),
+        Face::Courier => looks(Family::Courier, false, false),
+        Face::CourierBold => looks(Family::Courier, true, false),
+        Face::CourierOblique => looks(Family::Courier, false, true),
+        Face::CourierBoldOblique => looks(Family::Courier, true, true),
+        Face::Symbol => Look { family: None, bold: false, italic: false },
+    }
+}
+
+fn looks(family: Family, bold: bool, italic: bool) -> Look {
+    Look { family: Some(family), bold: bold, italic: italic }
+}
+
+/// Whether the letters of a font lean.
+fn is_slanted(fonts: &[Loaded], font: Font) -> bool {
+    match font {
+        Font::Standard(face) => look(face).italic,
+        Font::Loaded(k) => {
+            let at = k as usize;
+            at < fonts.len() && fonts[at].style >= 2
+        }
+    }
+}
+
+pub fn markup(face: Face, size: f64, text: &[u8]) -> Result<Label, Error> {
+    let none: Vec<Loaded> = vec_new();
+    markup_in(&none, Font::Standard(face), size, &text)
+}
+
+pub fn markup_in(fonts: &[Loaded], font: Font, size: f64, text: &[u8]) -> Result<Label, Error> {
+    check(&text)?;
+    let first = Level {
+        font: font,
+        size: size,
+        rise: 0.0,
+        script: false,
+        done: 0,
+        base: 0.0,
+        reach: 0.0,
+    };
+    let label = blank_in(&fonts, font, size)?;
+    let mut w = Setter {
+        label: label,
+        run: Buffer::new(),
+        x: 0.0,
+        levels: [first; DEPTH],
+        top: 0,
+        least: 0.5 * size,
+    };
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        let next = step(&mut w, &fonts, &text, i)?;
+        if next <= i {
+            return Err(Error::Format(i));
+        }
+        i = next;
+    }
+    w.flush(&fonts)?;
+    if w.top != 0 {
+        return Err(Error::Format(text.len()));
+    }
+    let label = mem_replace(&mut w.label, blank(Face::Helvetica, size));
+    Ok(label)
+}
+
+/// Refuse bytes that are not UTF-8.
+fn check(text: &[u8]) -> Result<(), Error> {
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        let d = decode(&text, i)?;
+        i = d.next;
+    }
+    Ok(())
+}
+
+/// Read what stands at `i` and return the position after it.
+fn step(w: &mut Setter, fonts: &[Loaded], text: &[u8], i: usize) -> Result<usize, Error>
+    uses alloc
+    requires i < text.len()
+{
+    let c = text[i];
+    if c == 123 {
+        w.plain();
+        let mut l = w.level();
+        l.script = false;
+        w.open(&fonts, l)?;
+        return Ok(i + 1);
+    }
+    if c == 125 {
+        w.close(&fonts, i)?;
+        return Ok(i + 1);
+    }
+    if c == 94 || c == 95 {
+        return raise(&mut w, &fonts, &text, i);
+    }
+    w.plain();
+    if c == 92 {
+        return command(&mut w, &fonts, &text, i);
+    }
+    let next = character(&mut w.run, &text, i);
+    Ok(next)
+}
+
+/// Append the character at `i`, a `-` perhaps as a minus sign, and return the position after
+/// it.
+fn character(b: &mut Buffer, text: &[u8], i: usize) -> usize
+    uses alloc
+    requires i < text.len()
+    ensures i < result && result <= text.len()
+{
+    if text[i] == 45 && is_minus(&text, i) {
+        b.text("−");
+        return i + 1;
+    }
+    match decode(&text, i) {
+        Ok(d) => {
+            b.text(&text[i..d.next]);
+            d.next
+        }
+        Err(_) => i + 1,
+    }
+}
+
+/// Whether the `-` at `i` is a minus sign. What stands before it decides.
+fn is_minus(text: &[u8], i: usize) -> bool {
+    if i >= text.len() || (text.len() - i >= 2 && text[i + 1] == 45) {
+        return false;
+    }
+    if i == 0 {
+        return true;
+    }
+    let c = text[i - 1];
+    // Letters, digits, `)`, `]`, `}`, `.`, `-` and bytes beyond ASCII.
+    !(is_letter(c)
+        || is_digit(c)
+        || c == 41
+        || c == 93
+        || c == 125
+        || c == 46
+        || c == 45
+        || c >= 128)
+}
+
+/// Read a script. The sign is at `i`.
+fn raise(w: &mut Setter, fonts: &[Loaded], text: &[u8], i: usize) -> Result<usize, Error>
+    uses alloc
+    requires i < text.len()
+{
+    let at: usize = i + 1;
+    if at >= text.len() {
+        return Err(Error::Format(i));
+    }
+    w.script(&fonts, if text[i] == 94 { 1 } else { 2 })?;
+    let c = text[at];
+    if c == 123 {
+        return Ok(at + 1);
+    }
+    if c == 125 || c == 94 || c == 95 {
+        return Err(Error::Format(at));
+    }
+    let mut next: usize = 0;
+    if c == 92 {
+        let top = w.top;
+        next = command(&mut w, &fonts, &text, at)?;
+        if w.top != top {
+            // A group in another font needs braces of its own here.
+            return Err(Error::Format(at));
+        }
+    } else {
+        next = number(&text, at);
+        if next > at && next <= text.len() {
+            signed(&mut w.run, &text[at..next]);
+        } else {
+            next = character(&mut w.run, &text, at);
+        }
+    }
+    w.close(&fonts, at)?;
+    Ok(next)
+}
+
+/// The end of the whole number at `i`, which may have a sign, or `i` when there is none.
+fn number(text: &[u8], i: usize) -> usize
+    requires i < text.len()
+    ensures i <= result && result <= text.len()
+{
+    let mut at: usize = i;
+    if text[i] == 45 || text[i] == 43 {
+        at = i + 1;
+    }
+    let first = at;
+    while at < text.len() && is_digit(text[at])
+        invariant first <= at && at <= text.len()
+        decreases text.len() - at
+    {
+        at = at + 1;
+    }
+    if at == first { i } else { at }
+}
+
+/// Read what begins with the `\` at `i`.
+fn command(w: &mut Setter, fonts: &[Loaded], text: &[u8], i: usize) -> Result<usize, Error>
+    uses alloc
+    requires i < text.len()
+{
+    let at: usize = i + 1;
+    if at >= text.len() {
+        return Err(Error::Format(i));
+    }
+    let end = name(&text, at);
+    if end == at {
+        let c = text[at];
+        if c == 92 || c == 94 || c == 95 || c == 123 || c == 125 || c == 45 {
+            w.run.byte(c);
+            return Ok(at + 1);
+        }
+        return Err(Error::Format(i));
+    }
+    if end < text.len() && text[end] == 123 {
+        let l = restyled(&fonts, w.level(), &text[at..end]);
+        if let Some(changed) = l {
+            w.open(&fonts, changed)?;
+            return Ok(end + 1);
+        }
+    }
+    let Some(c) = symbol(&text[at..end]) else {
+        return Err(Error::Format(i));
+    };
+    put_scalar(&mut w.run, c);
+    if is_joined(c) && text.len() - end >= 2 && text[end] == 32 && is_letter(text[end + 1]) {
+        return Ok(end + 1);
+    }
+    Ok(end)
+}
+
+/// Whether a character reads as a letter or belongs to the one after it: Greek, degree, micro,
+/// angstrom, partial, nabla, product, sum, root and integral.
+fn is_joined(c: u32) -> bool {
+    (c >= 0x370 && c < 0x400)
+        || c == 0xB0
+        || c == 0xB5
+        || c == 0xC5
+        || c == 0x2202
+        || c == 0x2207
+        || c == 0x220F
+        || c == 0x2211
+        || c == 0x221A
+        || c == 0x222B
+}
+
+/// The end of the letters that begin at `i`.
+fn name(text: &[u8], i: usize) -> usize
+    requires i <= text.len()
+    ensures i <= result && result <= text.len()
+{
+    let mut at: usize = i;
+    while at < text.len() && is_letter(text[at])
+        invariant i <= at && at <= text.len()
+        decreases text.len() - at
+    {
+        at = at + 1;
+    }
+    at
+}
+
+/// The entry of a family for a style.
+fn member(family: [u16; 4], bold: bool, italic: bool) -> u16 {
+    if italic {
+        if bold { family[3] } else { family[2] }
+    } else {
+        if bold { family[1] } else { family[0] }
+    }
+}
+
+/// The level that `\it`, `\bf` or `\rm` begins, or `None` for another name.
+fn restyled(fonts: &[Loaded], l: Level, name: &[u8]) -> Option<Level> {
+    let it = equal(&name, "it");
+    let bf = equal(&name, "bf");
+    if !it && !bf && !equal(&name, "rm") {
+        return None;
+    }
+    let mut out = l;
+    out.script = false;
+    match l.font {
+        Font::Standard(face) => {
+            let now = look(face);
+            if let Some(family) = now.family {
+                // `\rm` takes both away.
+                let bold = bf || (it && now.bold);
+                let italic = it || (bf && now.italic);
+                out.font = Font::Standard(styled(family, bold, italic));
+            }
+        }
+        Font::Loaded(k) => {
+            let at = k as usize;
+            if at < fonts.len() {
+                let style = fonts[at].style;
+                let bold = bf || (it && style % 2 == 1);
+                let italic = it || (bf && style >= 2);
+                let entry = member(fonts[at].family, bold, italic);
+                if entry > 0 {
+                    out.font = Font::Loaded(entry - 1);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Append a character below U+10000 in UTF-8.
+fn put_scalar(b: &mut Buffer, c: u32)
+    uses alloc
+{
+    if c < 0x80 {
+        b.byte(c as u8);
+        return;
+    }
+    if c < 0x800 {
+        b.byte((0xC0 + c / 64) as u8);
+        b.byte((0x80 + c % 64) as u8);
+        return;
+    }
+    b.byte((0xE0 + c / 4096 % 16) as u8);
+    b.byte((0x80 + c / 64 % 64) as u8);
+    b.byte((0x80 + c % 64) as u8);
+}
+
+pub fn escape(b: &mut Buffer, text: &[u8]) {
+    for i in 0..text.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let c = text[i];
+        if c == 92 || c == 94 || c == 95 || c == 123 || c == 125 || c == 45 {
+            b.byte(92);
+        }
+        b.byte(c);
+    }
+}
+
+pub fn signed(b: &mut Buffer, text: &[u8]) {
+    for i in 0..text.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if text[i] == 45 && is_minus(&text, i) {
+            b.text("−");
+        } else {
+            b.byte(text[i]);
+        }
+    }
+}
+
+pub fn scientific(b: &mut Buffer, x: f64, digits: usize) {
+    let mut m = Buffer::new();
+    let s = plain();
+    let e = mantissa(&mut m, f64_to_bits(x), digits, &s);
+    if m.full {
+        b.full = true;
+        return;
+    }
+    if e == 0 {
+        b.text(&m.data);
+        return;
+    }
+    if equal(&m.data, "-1") {
+        b.byte(45);
+    } else if !equal(&m.data, "1") {
+        b.text(&m.data);
+        b.text(" \\times ");
+    }
+    b.text("10^{");
+    b.sint(e as i64);
+    b.byte(125);
+}
+
+pub fn symbol(name: &[u8]) -> Option<u32> {
+    if name.len() == 0 {
+        return None;
+    }
+    let c = scalar(&name);
+    if c == 0 { None } else { Some(c) }
+}

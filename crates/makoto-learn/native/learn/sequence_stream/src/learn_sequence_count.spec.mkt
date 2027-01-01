@@ -1,0 +1,208 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use ml_error::Error;
+
+// Machine-sized output lengths. The rules operate on raw counts or nonnegative sums before any
+// byte clipping.
+
+/// Input statistic selected by the length learner: one of the constants below or `feature(i)`.
+#[derive(Copy)]
+pub struct Source {
+    /// 0 to 4 in the order of the constants, with 3 for a feature.
+    pub kind: u8,
+    /// The index of the feature, and otherwise 0.
+    pub field: usize,
+}
+
+/// An external machine-sized scalar accompanying each graph or tree.
+pub const HORIZON: Source = Source { kind: 0, field: 0 };
+
+/// Vertex count or number of records in the current tree.
+pub const NODES: Source = Source { kind: 1, field: 0 };
+
+/// Number of directed edges. Available only to graph models.
+pub const EDGES: Source = Source { kind: 2, field: 0 };
+
+/// No input statistic. The bias is the fixed output size.
+pub const CONSTANT: Source = Source { kind: 4, field: 0 };
+
+/// Sum of one raw nonnegative node feature or payload field. Index from zero, excluding links.
+/// Negative values invalidate this rule.
+pub fn feature(i: usize) -> Source
+    ensures result.field == i;
+
+example feature(2) == Source { kind: 3, field: 2 };
+example feature(2) != Source { kind: 3, field: 0 };
+
+impl Source {
+    pub fn same(self, other: Source) -> bool
+        ensures self.kind != other.kind || self.field != other.field ==> !result;
+
+    /// The statistic of a graph. `None` without a needed horizon or for a sum past `usize`.
+    pub fn graph(self, g: &Graph, horizon: Option<usize>) -> Option<usize>
+        ensures self.kind == 0 ==> result == horizon
+        ensures self.kind == 4 ==> result == Some(0);
+
+    /// The statistic of a tree. `None` also for a negative payload in a sum, and for `EDGES`.
+    pub fn tree(self, nodes: &[Node], horizon: Option<usize>) -> Option<usize>
+        ensures self.kind == 0 ==> result == horizon
+        ensures self.kind == 4 ==> result == Some(0);
+}
+
+example Source::same(Source { kind: 3, field: 1 }, Source { kind: 3, field: 1 }) == true;
+example Source::same(Source { kind: 1, field: 0 }, Source { kind: 2, field: 0 }) != true;
+example Source::graph(
+    Source { kind: 1, field: 0 },
+    Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 },
+    None,
+) == Some(1);
+example Source::graph(
+    Source { kind: 0, field: 0 },
+    Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 },
+    None,
+) != Some(1);
+example Source::tree(
+    Source { kind: 3, field: 0 },
+    [Node { payload: [5], children: [] }],
+    None,
+) == Some(5);
+example Source::tree(
+    Source { kind: 0, field: 0 },
+    [Node { payload: [5], children: [] }],
+    None,
+) != Some(5);
+
+/// Scale the selected statistic and shift it by a signed offset, flooring at zero. Positive
+/// overflow and overflow of the product are errors.
+#[derive(Copy)]
+pub struct Length {
+    pub source: Source,
+    /// 1..=4, or zero for a constant.
+    pub scale: usize,
+    /// Magnitude at most the largest `i64`. Nonnegative for constants.
+    pub bias: i64,
+}
+
+impl Length {
+    /// Whether the rule can be used for inputs with `fields` features.
+    pub fn valid(self, fields: usize, graph: bool) -> bool
+        ensures result ==> self.scale <= 4
+        ensures !graph && self.source.kind == 2 ==> !result;
+
+    /// Apply the learned rule to an already extracted source value.
+    pub fn apply(self, x: usize) -> Option<usize>
+        ensures self.scale > 4 ==> result == None;
+
+    pub fn same(self, other: Length) -> bool
+        ensures self.scale != other.scale || self.bias != other.bias ==> !result;
+}
+
+example Length::valid(
+    Length { source: Source { kind: 3, field: 1 }, scale: 3, bias: -4 },
+    2,
+    false,
+) == true;
+example Length::valid(
+    Length { source: Source { kind: 2, field: 0 }, scale: 3, bias: -4 },
+    2,
+    false,
+) != true;
+example Length::apply(
+    Length { source: Source { kind: 1, field: 0 }, scale: 3, bias: -4 },
+    5,
+) == Some(11);
+example Length::apply(
+    Length { source: Source { kind: 1, field: 0 }, scale: 5, bias: 0 },
+    5,
+) != Some(25);
+example Length::same(
+    Length { source: Source { kind: 1, field: 0 }, scale: 1, bias: 0 },
+    Length { source: Source { kind: 1, field: 0 }, scale: 1, bias: 0 },
+) == true;
+example Length::same(
+    Length { source: Source { kind: 1, field: 0 }, scale: 1, bias: 0 },
+    Length { source: Source { kind: 1, field: 0 }, scale: 1, bias: 2 },
+) != true;
+
+/// The horizon of input `i`.
+pub fn horizon(horizons: &Option<Vec<usize>>, i: usize) -> Option<usize>
+    ensures match horizons {
+        Some(hs) => i >= hs.len() ==> result == None,
+        None => result == None,
+    };
+
+example horizon(Some([4, 7]), 1) == Some(7);
+example horizon(None, 1) != Some(7);
+
+/// The length rule of some graphs with `fields` features. The first positive length fixes the
+/// bias for a given source and scale. Every other observation, including zero lengths, must
+/// agree. `None` when no proposed rule fits every input. `Error::Domain` unless there is one
+/// horizon per input.
+pub fn learn_graph(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    fields: usize,
+    horizons: &Option<Vec<usize>>,
+) -> Result<Option<Length>, Failure>
+    uses alloc
+    ensures match horizons {
+        Some(hs) => hs.len() != labels.len() ==> is_err(result),
+        None => true,
+    };
+
+example learn_graph([], [], 1, None) == Ok(
+    Some(Length { source: Source { kind: 4, field: 0 }, scale: 0, bias: 0 }),
+);
+example learn_graph([], [], 1, Some([3])) != Ok(None);
+
+/// The first node of tree `i` of a forest that has been validated.
+pub fn tree_from(roots: &[usize], i: usize) -> usize
+    ensures i == 0 ==> result == 0;
+
+example tree_from([2, 5], 1) == 3;
+example tree_from([2, 5], 0) != 3;
+
+/// The statistic of tree `i` of a valid forest.
+pub fn tree_value(
+    source: Source,
+    nodes: &[Node],
+    roots: &[usize],
+    i: usize,
+    horizons: &Option<Vec<usize>>,
+) -> Option<usize>
+    ensures i >= roots.len() ==> result == None;
+
+example tree_value(
+    Source { kind: 1, field: 0 },
+    [Node { payload: [5], children: [] }],
+    [0],
+    0,
+    None,
+) == Some(1);
+example tree_value(
+    Source { kind: 1, field: 0 },
+    [Node { payload: [5], children: [] }],
+    [0],
+    1,
+    None,
+) != Some(1);
+
+/// The length rule of the trees of a valid forest with `fields` payload values.
+pub fn learn_tree(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    fields: usize,
+    horizons: &Option<Vec<usize>>,
+) -> Result<Option<Length>, Failure>
+    uses alloc
+    ensures match horizons {
+        Some(hs) => hs.len() != labels.len() ==> is_err(result),
+        None => true,
+    };
+
+example learn_tree([], [], [], 1, None) == Ok(
+    Some(Length { source: Source { kind: 4, field: 0 }, scale: 0, bias: 0 }),
+);
+example learn_tree([], [], [], 1, Some([3])) != Ok(None);

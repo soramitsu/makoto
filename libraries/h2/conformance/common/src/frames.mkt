@@ -1,0 +1,149 @@
+// HTTP/2 frames (RFC 9113, sections 4.1, 6.1 and 6.2), written apart from the
+// library.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use report::count;
+use lists::built;
+
+pub const DATA: u8 = 0;
+pub const HEADERS: u8 = 1;
+pub const PRIORITY: u8 = 2;
+pub const RESET: u8 = 3;
+pub const SETTINGS: u8 = 4;
+pub const PUSH: u8 = 5;
+pub const PING: u8 = 6;
+pub const GOAWAY: u8 = 7;
+pub const WINDOW: u8 = 8;
+pub const CONTINUATION: u8 = 9;
+
+pub const END_STREAM: u8 = 1;
+pub const ACK: u8 = 1;
+pub const END_HEADERS: u8 = 4;
+pub const PADDED: u8 = 8;
+pub const WITH_PRIORITY: u8 = 32;
+
+/// A frame and the range of its payload. Not `ok` when the bytes do not hold
+/// a whole frame.
+#[derive(Copy)]
+pub struct Frame {
+    pub ok: bool,
+    pub kind: u8,
+    pub flags: u8,
+    pub stream: u32,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// What is left of a payload without its padding and priority. Not 0 is the
+/// code of the error.
+#[derive(Copy)]
+pub struct Body {
+    pub code: u32,
+    pub start: usize,
+    pub padding: usize,
+    pub parent: u32,
+}
+
+pub fn word(data: &[u8], at: usize) -> u32 {
+    data[at] as u32 * 16777216 + data[at + 1] as u32 * 65536 + data[at + 2] as u32 * 256 + data[at + 3] as u32
+}
+
+pub fn store_word(data: &mut [u8], at: usize, n: u32) {
+    data[at] = (n / 16777216) as u8;
+    data[at + 1] = (n / 65536 % 256) as u8;
+    data[at + 2] = (n / 256 % 256) as u8;
+    data[at + 3] = (n % 256) as u8;
+}
+
+pub fn put_word(out: &mut Writer, n: u32) uses alloc {
+    let mut bytes = [0u8; 4];
+    store_word(&mut bytes, 0, n);
+    put(&mut out, &bytes);
+}
+
+/// The reserved bit of the stream is written as given. Readers ignore it.
+pub fn write(out: &mut Writer, kind: u8, flags: u8, stream: u32, payload: &[u8]) uses alloc {
+    let mut head = [0u8; 9];
+    // The size takes three bytes. The kind replaces the zero after them.
+    store_word(&mut head, 0, payload.len() as u32 * 256);
+    head[3] = kind;
+    head[4] = flags;
+    store_word(&mut head, 5, stream);
+    put(&mut out, &head);
+    if payload.len() > 0 { put(&mut out, &payload); }
+}
+
+pub fn read(data: &[u8], at: usize) -> Frame {
+    let mut f = Frame { ok: false, kind: 0, flags: 0, stream: 0, start: at, end: at };
+    if data.len() - at < 9 { return f; }
+    let size = data[at] as usize * 65536 + data[at + 1] as usize * 256 + data[at + 2] as usize;
+    if data.len() - at - 9 < size { return f; }
+    f.ok = true;
+    f.kind = data[at + 3];
+    f.flags = data[at + 4];
+    f.stream = word(&data, at + 5) % 2147483648;
+    f.start = at + 9;
+    f.end = at + 9 + size;
+    f
+}
+
+/// The body of a DATA or HEADERS frame.
+pub fn body(kind: u8, flags: u8, payload: &[u8]) -> Body {
+    let mut found = Body { code: 0, start: 0, padding: 0, parent: 0 };
+    if (flags & PADDED) != 0 {
+        if payload.len() == 0 {
+            found.code = if kind == DATA { 1 } else { 6 };
+            return found;
+        }
+        found.padding = payload[0] as usize;
+        found.start = 1;
+    }
+    if kind == HEADERS && (flags & WITH_PRIORITY) != 0 {
+        if payload.len() - found.start < 5 {
+            found.code = 6;
+            return found;
+        }
+        found.parent = word(&payload, found.start) % 2147483648;
+        found.start += 5;
+    }
+    if found.padding > payload.len() - found.start { found.code = 1; }
+    found
+}
+
+/// The line that the library's answer must equal.
+pub fn describe(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let f = read(&data, at);
+        if !f.ok {
+            let left = data.len() - at;
+            if left < 9 { put(&mut out, b" rest"); } else { put(&mut out, b" partial"); }
+            count(&mut out, left);
+            return built(&mut out);
+        }
+        put(&mut out, b" [");
+        count(&mut out, f.end - f.start);
+        count(&mut out, f.kind as usize);
+        count(&mut out, f.flags as usize);
+        count(&mut out, f.stream as usize);
+        if f.kind == DATA || f.kind == HEADERS {
+            let found = body(f.kind, f.flags, &data[f.start..f.end]);
+            if found.code == 0 {
+                put(&mut out, b" ok");
+                count(&mut out, found.start);
+                count(&mut out, found.padding);
+                count(&mut out, found.parent as usize);
+            } else {
+                put(&mut out, b" error");
+                count(&mut out, found.code as usize);
+            }
+        }
+        put(&mut out, b"]");
+        at = f.end;
+    }
+    built(&mut out)
+}

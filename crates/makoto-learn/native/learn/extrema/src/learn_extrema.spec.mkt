@@ -1,0 +1,63 @@
+use learn_extrema_calibration::Calibration;
+use learn_extrema_series::Run;
+use learn_extrema_types::{Direction, Policy, Reader, Report, Target};
+use learn_failure::Failure;
+
+// Search recordings of 256 binary sensors for their most extreme counts. `learn_extrema_series`
+// searches arbitrary measurements. Each call measures one row.
+//
+// Use `search` for repeatable random access, `search_refined` for clustered peaks or dips, or
+// `learn_extrema_window::windows` and `learn_extrema_excursion::excursions` for sequential scans of
+// sustained signals. The first observation wins ties.
+//
+//     let policy = policy(Direction::Min, 4, Target::Threshold(120));
+//     let report = search(policy, len, &mut recording)?;
+//
+// Learn which times to query with the models of `learn_extrema_region`, `learn_extrema_lag` and
+// `learn_extrema_combined`. Fit a threshold to whole training recordings with
+// `learn_extrema_calibration::calibrate`, or use `learn_extrema_uniform::rank_budget` for a
+// distribution-free rank target. Only exhaustion, the physical limit, or a justified bound can
+// certify a global optimum.
+
+/// A policy without a seed.
+pub fn policy(direction: Direction, budget: usize, target: Target) -> Policy;
+
+/// Freeze the fitted threshold and cap for use on a new recording.
+pub fn calibrated(rule: &Calibration) -> Policy;
+
+/// Measure distinct times in `0..len`, up to the call cap. Invalid settings fail before the first
+/// call. A read error or count outside `0..=256` aborts the search immediately.
+pub fn search<T: Reader>(policy: Policy, len: usize, read: &mut T) -> Result<Report, Failure>
+    uses io, alloc;
+
+/// Start with up to `uniform_budget` distinct uniform draws. Spend any remaining policy budget on
+/// unread neighbors of the best readings first. This can help with clusters and can miss isolated
+/// spikes.
+///
+/// A `Target::Rank` plan switches to refinement as soon as its planned draws finish. Its
+/// probability uses only the uniform prefix, even if refinement improves the result. Threshold and
+/// physical stops apply throughout. `Target::Bounded` already chooses probes adaptively and cannot
+/// be combined with this strategy.
+pub fn search_refined<T: Reader>(
+    policy: Policy,
+    len: usize,
+    uniform_budget: usize,
+    read: &mut T,
+) -> Result<Report, Failure>
+    uses io, alloc;
+
+/// The search of a policy whose target is not `Target::Bounded`, one row at a time: ask
+/// `learn_extrema_series::next` for a time and answer with `tell_count`. The models use it to act on
+/// each count.
+pub fn begin_counts(policy: Policy, len: usize, uniform_budget: Option<usize>) -> Result<
+    Run,
+    Failure,
+>
+    uses alloc;
+
+/// Take the count of the row that `next` gave out.
+pub fn tell_count(run: &mut Run, count: u16) -> Result<bool, Failure>
+    uses alloc;
+
+/// The report of a search over counts.
+pub fn report(run: &Run) -> Result<Report, Failure>;

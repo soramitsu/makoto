@@ -7,6 +7,8 @@ use emit::byte_result;
 use emit::choice_loan;
 use symbols::shared_subject;
 use symbols::atomic_name;
+use symbols::host_name;
+use symbols::console_name;
 use emit::atomic_item;
 use symbols::slot_option;
 use symbols::record_field_in;
@@ -25,6 +27,7 @@ use scan::pivot;
 use scan::precedence;
 use symbols::vector_record;
 use symbols::vector_outcome;
+use symbols::message_result;
 use symbols::byte_outcome;
 use modules::root_items;
 use symbols::indexed_section;
@@ -88,6 +91,7 @@ use emit::token;
 use emit::variable;
 use expr::expr;
 use expr::return_some;
+use expr::return_message_arm;
 use expr::option_cast;
 use expr::predicate;
 use expr::model_value;
@@ -104,11 +108,13 @@ use modules::qualified_value;
 use modules::constant;
 use modules::spec_target;
 use number::number_type;
+use number::decimal_body_end;
 use symbols::fixed_extent;
 use number::number_value;
 use scan::infer;
 use scan::ghost_rows_type;
 use scan::local_type;
+use scan::floating_local;
 use storage::release;
 use storage::byte_view;
 use storage::vector_local;
@@ -747,7 +753,19 @@ fn propagate(catalog: &[u64], s: &[u8], owner: usize, p: usize, first: usize, ma
         else if result_payload(target, true) == 15 && record_error(target) { hint = target; }
     }
     if ty == 89 { hint = 3760000085; }
+    // Only a direct call returning Result<(), E> can surrender a
+    // message to a Result<Vec<i64>, E> through a bare propagation.
+    let message = message_result(&catalog, &s, target);
+    if message {
+        if ty != 0 || p != first || result_payload(target, true) != 91 { return false; }
+        if !ident(&s, first) || !at(&s, next(&s, first), b"(") { return false; }
+        let callee = find_fn(&catalog, &s, first);
+        if callee >= s.len() { return false; }
+        hint = result_type_in(&catalog, &s, callee);
+        if result_payload(hint, true) != 1 || result_payload(hint, false) != result_payload(target, false) { return false; }
+    }
     let option: usize = expr(&catalog, &s, owner, first, mark, hint, 128);
+    if message && option != hint { return false; }
     // A scalar assignment may extract a different Option payload from
     // the enclosing return type. Keep the existing place and type checks.
     let discard = ty == 0 && p == first && arm_scalar(option_value(option)) && at(&s, call_suffix(&s, first), b"(");
@@ -780,8 +798,14 @@ fn propagate(catalog: &[u64], s: &[u8], owner: usize, p: usize, first: usize, ma
     }
     if target == 800000018 || record_error(target) || result_payload(target, true) >= 100 { print_str("){.some=0,.error="); }
     else { print_str("){0,"); }
+    if message {
+        print_str("take_record_");
+        print_uint(result_payload(target, false) as u64);
+        print_str("(&");
+    }
     temp(first, mark);
     if option == 800000018 || record_error(option) || payload >= 100 { print_str(".error"); } else { print_str(".value"); }
+    if message { print_str(")"); }
     print_str("};\n}\n");
     return true;
 }
@@ -2262,6 +2286,20 @@ fn remove_row(catalog: &[u64], s: &[u8], owner: usize, name: usize, kind: usize,
     return true;
 }
 
+// Emit a plain value copy. The expression is fully checked and evaluated
+// before the destination is declared or overwritten, including x = x.
+fn store_float(catalog: &[u64], s: &[u8], owner: usize, name: usize, equal: usize, stop: usize, declare: bool) -> bool uses io {
+    if !at(&s, equal, b"=") || !at(&s, stop, b";") { return false; }
+    let value = next(&s, equal);
+    if expr(&catalog, &s, owner, value, stop, 16777510, 128) != 16777510 { return false; }
+    if declare { emit_type(16777510); }
+    variable(&s, name);
+    print_str(" = ");
+    temp(value, stop);
+    print_str(";\n");
+    return true;
+}
+
 fn declaration(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize) -> bool uses io {
     if fixed_result(&catalog, &s, p) != 0 {
         let after = move_fixed_result(&catalog, &s, owner, p, s.len());
@@ -2286,6 +2324,14 @@ fn declaration(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize) -
     if at(&s, name, b"mut") { name = next(&s, name); }
     if !ident(&s, name) { return false; }
     let ann: usize = param_annotation(&s, name);
+    if at(&s, next(&s, name), b":") && at(&s, ann, b"f64") {
+        // A generic expression must not resolve a floating binding to a
+        // same-named constant or callable when ordinary inference returns 0.
+        if lookup_in(&catalog, &s, owner, p, name) < s.len() || constant(&catalog, &s, owner, name) < s.len()
+            || find_fn(&catalog, &s, name) < s.len() || at(&s, name, b"f64_to_bits") || at(&s, name, b"f64_abs")
+            || host_name(&s, name) || console_name(&s, name) || atomic_name(&s, name) { return false; }
+        return store_float(&catalog, &s, owner, name, next(&s, ann), stop, true);
+    }
     let ty: usize = infer(&catalog, &s, owner, name, 128);
     if choice_loan(ty) != 0 { return false; }
     if choice_item(ty, true) != 0 { return choice_local(&catalog, &s, owner, p, name, ty, stop); }
@@ -3055,6 +3101,14 @@ fn replace_row_buffer(catalog: &[u64], s: &[u8], owner: usize, root: usize, fiel
 fn assignment(catalog: &[u64], s: &[u8], owner: usize, name: usize, stop: usize) -> bool uses io {
     if !ident(&s, name) || !mutable_in(&catalog, &s, owner, name, name) { return false; }
     let mut t: usize = local_type(&catalog, &s, owner, name);
+    if t == 0 && floating_local(&catalog, &s, owner, name) {
+        return store_float(&catalog, &s, owner, name, next(&s, name), stop, false);
+    }
+    if at(&s, next(&s, name), b"=") {
+        let mut value = next(&s, next(&s, name));
+        if at(&s, value, b"-") { value = next(&s, value); }
+        if decimal_body_end(&s, value, false) != 0 { return false; }
+    }
     let indirect: bool = (t >= 22 && t <= 26) || t == 38 || t == 59 || loan_target(t) != 0;
     let mut post: usize = next(&s, name);
     let mut field: usize = s.len();
@@ -3566,7 +3620,9 @@ fn ghost_binding(catalog: &[u64], s: &[u8], owner: usize, key: usize, source: us
         return 1;
     }
     if kind >= 19000002 && kind <= 19000028 {
-        if kind == 19000002 && at(&s, after, b"(") {
+        if kind == 19000018 && after == stop {
+            if !ident(&s, source) || local_type(&catalog, &s, owner, source) != 18 { return 0; }
+        } else if kind == 19000002 && at(&s, after, b"(") {
             if next(&s, closing(&s, after)) != stop { return 0; }
         } else if kind == 19000002 && at(&s, after, b"::") {
             let member = next(&s, after);
@@ -3859,16 +3915,17 @@ fn return_rows(catalog: &[u64], s: &[u8], owner: usize, first: usize, stop: usiz
     return true;
 }
 
-// A named local in Ok(bytes) transfers its allocation to the caller.
+// A named local in Ok transfers its allocation to the caller.
 // Keep function calls inside Ok on the ordinary expression path.
-fn returns_bytes(catalog: &[u64], s: &[u8], first: usize, ty: usize) -> bool {
+fn returns_vector(catalog: &[u64], s: &[u8], first: usize, ty: usize) -> bool {
     if !at(&s, first, b"Ok") { return false; }
     if ty == 800000018 { return true; }
-    if result_payload(ty, true) != 15 { return false; }
+    let payload = result_payload(ty, true);
+    if payload != 15 && payload != 91 { return false; }
     let error = result_payload(ty, false);
-    if is_enum(error) { return true; }
+    if payload == 15 && is_enum(error) { return true; }
     let arg = next(&s, next(&s, first));
-    return byte_outcome(&catalog, &s, ty) && scalar_record(&s, error)
+    return vector_outcome(&catalog, &s, ty) && (is_enum(error) || scalar_record(&s, error) || message_result(&catalog, &s, ty))
         && ident(&s, arg) && at(&s, next(&s, arg), b")");
 }
 
@@ -3914,7 +3971,7 @@ fn simple(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize, tail: 
             if !has_alloc(&catalog, &s, owner) { return 0; }
             define(ty, first, stop);
             print_str("{.some=1,.value={0}};\n");
-        } else if returns_bytes(&catalog, &s, first, ty) || (ty == 3920000018 && at(&s, first, b"Ok"))
+        } else if returns_vector(&catalog, &s, first, ty) || (ty == 3920000018 && at(&s, first, b"Ok"))
             || ((ty == 89 || slot_option(ty)) && at(&s, first, b"Some")) {
             let open = next(&s, first);
             let name = next(&s, open);
@@ -3924,6 +3981,7 @@ fn simple(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize, tail: 
             let mut expected: usize = 15;
             if slot_option(ty) { expected = option_value(ty); }
             if ty == 3920000018 { expected = 93; }
+            if result_payload(ty, true) == 91 { expected = 91; }
             let mut moved = s.len();
             let actual = local_type(&catalog, &s, owner, name);
             if ty == 89 && actual == 7 { moved = returned_bytes(&catalog, &s, owner, decl); }
@@ -3936,7 +3994,7 @@ fn simple(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize, tail: 
                 print_uint(optional_rows(ty) as u64);
                 print_str("(&");
             }
-            else if slot_option(ty) { print_str("{.some=1,.value=take_slots(&"); }
+            else if slot_option(ty) || expected == 91 { print_str("{.some=1,.value=take_slots(&"); }
             else { print_str("{.some=1,.value=take_vec(&"); }
             if moved < s.len() {
                 temp(moved, boundary(&s, moved, decl));
@@ -4052,6 +4110,7 @@ fn simple(catalog: &[u64], s: &[u8], owner: usize, p: usize, stop: usize, tail: 
         if next(&s, source) == stop && ((kind >= 100 && kind <= 16777316) || loan_target(kind) != 0) {
             return snapshot_record(&catalog, &s, owner, snapshot, source, kind);
         }
+        if kind == 18 { return ghost_binding(&catalog, &s, owner, snapshot, source, stop); }
         if kind == 17 || kind == 31 || kind == 8 {
             print_str("m_slice ");
             variable(&s, snapshot);
@@ -4484,6 +4543,7 @@ fn statement_end(catalog: &[u64], s: &[u8], p: usize, limit: usize) -> usize use
 // Local shadowing is safe for values whose lifetime does not require a
 // release. Never hide a loan, a heap owner or a ghost snapshot here.
 fn shadow_value(t: usize) -> bool {
+    if result_payload(t, true) == 91 { return false; }
     if slot_option(t) || t == 89 || t == 3920000018 || t == 800000018 || t == 3760000085 { return false; }
     return arm_scalar(t) || fixed_element(t) != 0 || (100 <= t && t <= 16777316)
         || is_enum(t) || option_value(t) != 0 || result_payload(t, true) != 0;
@@ -4509,6 +4569,9 @@ fn shadow_scope(catalog: &[u64], s: &[u8], owner: usize, p: usize, block_start: 
         if outer < s.len() {
             let before: usize = infer(&catalog, &s, owner, outer, 128);
             let after: usize = infer(&catalog, &s, owner, name, 128);
+            // The error arm may still own its message when an outcome
+            // is hidden, including an outcome with unit success.
+            if message_result(&catalog, &s, before) || message_result(&catalog, &s, after) { return rejected(&s, name); }
             if outer <= body_start_in(&catalog, &s, owner) { return rejected(&s, name); }
             if mutable_in(&catalog, &s, owner, p, name) {
                 if after != before { return rejected(&s, name); }
@@ -4604,10 +4667,16 @@ fn option_pattern(catalog: &[u64], s: &[u8], owner: usize, p: usize, dest: usize
                 return rejected(&s, capture);
             }
         }
+        // An anonymous signed vector has no owner outside the match.
+        // Both arms must transfer through return_message_arm below.
+        if result_payload(kind, true) == 91 && is_enum(result_payload(kind, false))
+            && at(&s, next(&s, value), b"(") { return next(&s, right); }
         // A match borrows its named owner. A successful vector payload
         // is available as a read-only slice for the duration of this arm.
-        if byte_outcome(&catalog, &s, kind) && payload == result_payload(kind, false) && result_payload(kind, true) == 1 {
+        if payload == result_payload(kind, false) && ((byte_outcome(&catalog, &s, kind) && result_payload(kind, true) == 1)
+            || message_result(&catalog, &s, kind)) {
             if !ident(&s, value) || next(&s, value) != brace { return rejected(&s, arm); }
+            if message_result(&catalog, &s, kind) { print_str("const "); }
             emit_type(payload);
             print_str("*");
             variable(&s, capture);
@@ -4621,6 +4690,18 @@ fn option_pattern(catalog: &[u64], s: &[u8], owner: usize, p: usize, dest: usize
         if slot_option(kind) { return next(&s, right); }
         if kind == 3920000018 && payload == 93 && dest < s.len() && p < dest
             && at(&s, call_source(&s, value), b"(") { return next(&s, right); }
+        if payload == 91 && vector_outcome(&catalog, &s, kind) {
+            if !ident(&s, value) || next(&s, value) != brace { return rejected(&s, arm); }
+            if infer(&catalog, &s, owner, capture, 128) != 69 { return rejected(&s, capture); }
+            print_str("m_i64s ");
+            variable(&s, capture);
+            print_str(" = {(const m_i64 *)");
+            temp(value, brace);
+            print_str(".value.data,");
+            temp(value, brace);
+            print_str(".value.len};\n");
+            return next(&s, right);
+        }
         if payload == 56 && vector_outcome(&catalog, &s, kind) {
             if infer(&catalog, &s, owner, capture, 128) != 11 { return rejected(&s, capture); }
             print_str("m_words ");
@@ -4847,9 +4928,11 @@ fn control_statement(catalog: &[u64], s: &[u8], owner: usize, open: usize, p: us
         let brace: usize = next(&s, p);
         let finish: usize = closing(&s, brace);
         if !at(&s, brace, b"{") || finish >= limit { return rejected(&s, p); }
-        print_str("{\n");
+        // Signed projections used as arguments live through the last
+        // lemma call, even when this block runs inside an outer loop.
+        print_str("{zstore *proof_base=zhead;\n");
         if !proof_block(&catalog, &s, owner, brace, finish, 128) { return rejected(&s, p); }
-        print_str("}\n");
+        print_str("zrestore(proof_base);}\n");
         return next(&s, finish);
     } else if at(&s, p, b"unreachable") {
         let semi: usize = next(&s, p);
@@ -5260,6 +5343,13 @@ fn scrutinee(catalog: &[u64], s: &[u8], owner: usize, item: usize, value: usize,
         let callee = find_fn(&catalog, &s, value);
         if callee < s.len() {
             let out = result_type_in(&catalog, &s, callee);
+            if result_payload(out, true) == 91 && is_enum(result_payload(out, false)) && at(&s, next(&s, value), b"(") {
+                let body = body_start_in(&catalog, &s, owner);
+                let target = result_type_in(&catalog, &s, owner);
+                if item != statement || item != next(&s, body) || next(&s, closing(&s, brace)) != closing(&s, body)
+                    || !message_result(&catalog, &s, target) || result_payload(target, true) != 91 { return 0; }
+                return expr(&catalog, &s, owner, value, brace, out, 128);
+            }
             // For an i64 error, owned_outcome requires a non-linear
             // record consisting solely of words and inline byte arrays.
             // Evaluate the call once and borrow its success for the arm.
@@ -6995,6 +7085,23 @@ pub fn block(catalog: &[u64], s: &[u8], owner: usize, open: usize, limit: usize,
     return statements(&catalog, &s, owner, open, limit, fuel, s.len(), false);
 }
 
+// Return a transferred message arm. Yield 2 once the arm has returned,
+// 1 for the ordinary path and 0 for a refusal.
+fn message_arm(catalog: &[u64], s: &[u8], owner: usize, value: usize, arm: usize, begin: usize, end: usize, kind: usize, returned: bool) -> usize uses io {
+    if returned && return_message_arm(&catalog, &s, owner, value, arm, begin, end, kind) {
+        release(&catalog, &s, owner, body_start_in(&catalog, &s, owner), begin);
+        print_str("return ");
+        temp(begin, end);
+        print_str(";\n");
+        return 2;
+    }
+    // A call's temporary cannot fall back to a borrowed
+    // arm. No enclosing local would release its vector.
+    if result_payload(kind, true) == 91 && is_enum(result_payload(kind, false))
+        && at(&s, next(&s, value), b"(") { return 0; }
+    return 1;
+}
+
 fn statements(catalog: &[u64], s: &[u8], owner: usize, open: usize, limit: usize, fuel: usize, target: usize, discard_value: bool) -> usize {
     if fuel == 0 { return rejected(&s, open); }
     let depth: usize = fuel - 1;
@@ -7120,8 +7227,11 @@ fn statements(catalog: &[u64], s: &[u8], owner: usize, open: usize, limit: usize
                 let end: usize = arm_end(&s, begin, finish);
                 if begin >= end || end > finish { return rejected(&s, arm); }
                 if domain != 0 && at(&s, begin, b"return") { return rejected(&s, begin); }
-                let mut taken: usize = 0;
-                if expected == 15 && domain != 0 {
+                let returned: bool = tail && p == item && dest >= s.len() && target >= s.len() && !discard_value;
+                let mut taken: usize = message_arm(&catalog, &s, owner, value, arm, begin, end, kind, returned);
+                if taken == 0 { return rejected(&s, begin); }
+                if taken == 2 { arm = end; }
+                else if expected == 15 && domain != 0 {
                     if !at(&s, p, b"let") || next(&s, p) != dest || at(&s, dest, b"_") { return rejected(&s, p); }
                     let out = result_type_in(&catalog, &s, owner);
                     if at(&s, begin, b"{") {

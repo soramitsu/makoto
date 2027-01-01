@@ -1,0 +1,388 @@
+// Input and output of the compiled test, and the table for Lean.
+use std::bytes::append;
+use std::bytes::equal;
+use std::signed_decimal::format_integer;
+use cases::names;
+use cases::sample;
+use oracle::expected;
+use raw::raw;
+use raw::RAW;
+use cases::CASES;
+use cases::HELPERS;
+use cases::SEED;
+use text::extend;
+use text::hexadecimal;
+use text::line_end;
+use text::parse;
+
+fn spaced(out: &mut Vec<u8>, n: BigInt) -> bool uses alloc {
+    let first = extend(&mut out,b" ");
+    if !first { return false; }
+    let second = hexadecimal(&mut out,n);
+    second
+}
+
+pub fn encode(out: &mut Vec<u8>, names: &[Vec<u8>], c: &Case) -> bool {
+    if c.f >= names.len() { return false; }
+    let before = out.len();
+    let ok = extend(&mut out,&names[c.f]);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.alias as BigInt);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.word as BigInt);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.lr as BigInt);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.la as BigInt);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.lb as BigInt);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.r);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.a);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.b);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.i);
+    if !ok { return false; }
+    let ok = spaced(&mut out,c.j);
+    if !ok { return false; }
+    let ok = extend(&mut out,b"\n");
+    ok && out.len() > before
+}
+
+// Rows that Lean can evaluate quickly.
+fn moderate(c: &Case) -> bool {
+    if c.la > 130 || c.lb > 130 { return false; }
+    let long = c.f == 21 || c.f == 22 || c.f == 20 || c.f == 35 || c.f == 38;
+    !long || c.i <= 200
+}
+
+fn answered(out: &mut Vec<u8>, list: &[Vec<u8>], c: &Case) -> Option<()> uses alloc {
+    let line = expected(&list,&c)?;
+    let first = extend(&mut out,&line);
+    let second = extend(&mut out,b"\n");
+    if !first || !second { return None; }
+    Some(())
+}
+
+fn answer(out: &mut Vec<u8>, list: &[Vec<u8>], c: &Case) -> bool uses alloc {
+    let done = answered(&mut out,&list,&c);
+    match done { Some(_) => true, None => false, }
+}
+
+// mode 0 is every case and 1 the short table. 2 and 3 are the expected
+// output of the table and of every case.
+fn generate(mode: u8) -> Option<Vec<u8>> uses alloc {
+    let list = names()?;
+    let mut out: Vec<u8> = vec_new();
+    let mut state = [0u32;624];
+    let mut cursor = [0usize;1];
+    std::mt19937::seed(&mut state,SEED);
+    for f in 0usize..HELPERS {
+        let mut taken = 0usize;
+        for n in 0usize..CASES
+            invariant taken <= 12
+        {
+            let c = sample(&mut state,&mut cursor,f)?;
+            if mode == 0 || mode == 3 || (taken < 12 && moderate(&c)) {
+                let ok = if mode >= 2 { answer(&mut out,&list,&c) } else { encode(&mut out,&list,&c) };
+                if !ok { return None; }
+                if taken < 12 { taken += 1; }
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn valid() -> Option<Vec<u8>> {
+    let out = generate(0)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn answers() -> Option<Vec<u8>> {
+    let out = generate(3)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn noticed(output: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut counts: Vec<usize> = vec_new();
+    let mut first: Vec<u8> = vec_new();
+    let ok = compare(&output,&mut counts,&mut first);
+    if !ok { put(&mut note,b"helper output rows"); return None; }
+    let list = names()?;
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"{");
+    let mut some = false;
+    for f in 0usize..HELPERS {
+        if f >= counts.len() || f >= list.len() { return None; }
+        if counts[f] == 0 { continue; }
+        if some { put(&mut out,b",\""); } else { put(&mut out,b"\""); }
+        some = true;
+        put(&mut out,&list[f]);
+        put(&mut out,b"\":");
+        printed_number(&mut out,counts[f] as BigInt)?;
+    }
+    put(&mut out,b"}");
+    let text = std::json_order::sorted_ascii(&out)?;
+    let whole = std::bytes::concat(&text,b"\n")?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}
+
+fn rest(out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let list = names()?;
+    for k in 0usize..RAW {
+        let c = raw(k)?;
+        let ok = encode(&mut out,&list,&c);
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+pub fn outside() -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    rest(&mut out)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn table() -> Option<Vec<u8>> {
+    let first = generate(1)?;
+    let last = outside()?;
+    let whole = std::bytes::concat(&first,&last)?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ok = append(&mut out,&text);
+}
+
+fn printed_number(out: &mut Vec<u8>, n: BigInt) -> Option<()> uses alloc {
+    let text = format_integer(n)?;
+    let ok = extend(&mut out,&text);
+    if !ok { return None; }
+    Some(())
+}
+
+fn decimal(out: &mut Vec<u8>, n: BigInt) -> bool uses alloc {
+    let done = printed_number(&mut out,n);
+    match done { Some(_) => true, None => false, }
+}
+
+fn field(out: &mut Vec<u8>, n: BigInt) uses alloc {
+    put(&mut out,b", ");
+    let ok = decimal(&mut out,n);
+}
+
+// The case as Python prints the list of its fields.
+fn printed(out: &mut Vec<u8>, names: &[Vec<u8>], c: &Case) uses alloc {
+    if c.f >= names.len() { return; }
+    put(&mut out,b"['");
+    put(&mut out,&names[c.f]);
+    put(&mut out,b"'");
+    field(&mut out,c.alias as BigInt);
+    field(&mut out,c.word as BigInt);
+    field(&mut out,c.lr as BigInt);
+    field(&mut out,c.la as BigInt);
+    field(&mut out,c.lb as BigInt);
+    field(&mut out,c.r);
+    field(&mut out,c.a);
+    field(&mut out,c.b);
+    field(&mut out,c.i);
+    field(&mut out,c.j);
+    put(&mut out,b"]");
+}
+
+pub fn compare(output: &[u8], counts: &mut Vec<usize>, first: &mut Vec<u8>) -> bool {
+    if output.len() == 0 { return false; }
+    let done = examine(&output,&mut counts,&mut first);
+    match done { Some(_) => true, None => false, }
+}
+
+fn examine(output: &[u8], counts: &mut Vec<usize>, first: &mut Vec<u8>) -> Option<()> uses alloc {
+    let list = names()?;
+    let mut state = [0u32;624];
+    let mut cursor = [0usize;1];
+    std::mt19937::seed(&mut state,SEED);
+    let mut at = 0usize;
+    for f in 0usize..HELPERS {
+        let mut bad = 0usize;
+        for n in 0usize..CASES
+            invariant bad <= n
+        {
+            let c = sample(&mut state,&mut cursor,f)?;
+            let line = expected(&list,&c)?;
+            if at >= output.len() { return None; }
+            let end = line_end(&output,at);
+            if end >= output.len() || end < at { return None; }
+            if !equal(&output[at..end],&line) {
+                if !shaped(&output[at..end]) || f >= list.len() { return None; }
+                if bad == 0 {
+                    if first.len() == 0 { put(&mut first,b"{'"); } else { put(&mut first,b", '"); }
+                    put(&mut first,&list[f]);
+                    put(&mut first,b"': ");
+                    printed(&mut first,&list,&c);
+                }
+                bad += 1;
+            }
+            at = end+1;
+        }
+        let ready = vec_try_reserve(&mut counts,1);
+        if !ready { return None; }
+        vec_push(&mut counts,bad);
+    }
+    if at != output.len() { return None; }
+    if first.len() > 0 { put(&mut first,b"}"); }
+    Some(())
+}
+
+// Seven hexadecimal numbers.
+fn shaped(line: &[u8]) -> bool {
+    let mut from = 0usize;
+    for k in 0usize..7usize {
+        if from >= line.len() { return false; }
+        let end = space(&line,from);
+        if end > line.len() || from > end || (k < 6 && end == line.len()) || (k == 6 && end < line.len()) { return false; }
+        let good = match parse(&line[from..end]) { Some(n) => true, None => false, };
+        if !good { return false; }
+        if end == line.len() { return k == 6; }
+        from = end+1;
+    }
+    false
+}
+
+fn space(s: &[u8], at: usize) -> usize
+    ensures at <= s.len() ==> at <= result && result <= s.len()
+{
+    let mut i = at;
+    while i < s.len()
+        invariant at <= i
+        invariant at <= s.len() ==> i <= s.len()
+        decreases s.len()-i
+    {
+        if s[i] == 32 { return i; }
+        i += 1;
+    }
+    i
+}
+
+fn seek(list: &[Vec<u8>], name: &[u8]) -> usize {
+    for i in 0usize..list.len() { if equal(&list[i],&name) { return i; } }
+    list.len()
+}
+
+// The numbers of a line from a position, in decimal, with commas and an
+// opening bracket before number five.
+fn numbers(out: &mut Vec<u8>, line: &[u8], start: usize, split: usize) -> bool uses alloc {
+    let mut from = start;
+    let mut k = 0usize;
+    while from < line.len()
+        decreases line.len()-from
+    {
+        let end = space(&line,from);
+        if end <= from || end > line.len() || k > 100 { return false; }
+        if k > 0 { put(&mut out,b","); }
+        if k == split { put(&mut out,b"["); }
+        let ok = match parse(&line[from..end]) { None => false, Some(n) => true, };
+        if !ok { return false; }
+        let done = shown(&mut out,&line[from..end]);
+        if !done { return false; }
+        k += 1;
+        if end >= line.len() { break; }
+        from = end+1;
+    }
+    k > split
+}
+
+fn shown(out: &mut Vec<u8>, digits: &[u8]) -> bool uses alloc {
+    let n = match parse(&digits) { Some(x) => x, None => { return false; }, };
+    let ok = decimal(&mut out,n);
+    ok
+}
+
+fn block(out: &mut Vec<u8>, n: u64) uses alloc {
+    put(&mut out,b"theorem agrees");
+    let ok = decimal(&mut out,n as BigInt);
+    put(&mut out,b" : rows");
+    let ok = decimal(&mut out,n as BigInt);
+    put(&mut out,b".all (fun x => decide (run x = some x.out)) = true := by\n  decide +kernel\n\n#print axioms agrees");
+    let ok = decimal(&mut out,n as BigInt);
+    put(&mut out,b"\n");
+}
+
+// One row: helper, alias, lengths, cells and the compiled result.
+fn entry(out: &mut Vec<u8>, list: &[Vec<u8>], line: &[u8], seen: &[u8]) -> bool uses alloc {
+    let end = space(&line,0);
+    if end >= line.len() || line.len()-end < 2 { return false; }
+    let f = seek(&list,&line[0..end]);
+    if f >= list.len() { return false; }
+    put(&mut out,b"\xe2\x9f\xa8");
+    let ok = decimal(&mut out,f as BigInt);
+    put(&mut out,b",");
+    let ok = numbers(&mut out,&line,end+1,5);
+    if !ok { return false; }
+    put(&mut out,b"],");
+    let ok = numbers(&mut out,&seen,0,0);
+    if !ok { return false; }
+    put(&mut out,b"]\xe2\x9f\xa9");
+    true
+}
+
+pub fn lean(compiled: &[u8], alone: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let list = names()?;
+    let input = table()?;
+    let want = generate(2)?;
+    if want.len() > compiled.len() || !equal(&compiled[0..want.len()],&want)
+        || !equal(&compiled[want.len()..compiled.len()],&alone) {
+        put(&mut note,b"Lean table input");
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    let mut from = 0usize;
+    let mut n = 0u64;
+    while at < input.len()
+        decreases input.len()-at
+    {
+        let end = line_end(&input,at);
+        let stop = line_end(&compiled,from);
+        if end >= input.len() || end < at || stop >= compiled.len() || stop < from || n > 1000000 {
+            put(&mut note,b"Lean table input");
+            return None;
+        }
+        if n%64 == 0 {
+            if n > 0 { put(&mut out,b"]\n\n"); block(&mut out,n/64-1); put(&mut out,b"\n"); }
+            put(&mut out,b"def rows");
+            let ok = decimal(&mut out,(n/64) as BigInt);
+            put(&mut out,b" : List Row := [\n  ");
+        } else {
+            put(&mut out,b",\n  ");
+        }
+        let ok = entry(&mut out,&list,&input[at..end],&compiled[from..stop]);
+        if !ok { put(&mut note,b"Lean table input"); return None; }
+        n += 1;
+        at = end+1;
+        from = stop+1;
+    }
+    if from != compiled.len() || n == 0 { put(&mut note,b"Lean table input"); return None; }
+    put(&mut out,b"]\n\n");
+    block(&mut out,(n-1)/64);
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn module(template: &[u8], blocks: &[u8]) -> Option<Vec<u8>> {
+    let input = table()?;
+    let mut lines = 0usize;
+    for i in 0usize..input.len()
+        invariant lines <= i
+    {
+        if input[i] == 10 { lines += 1; }
+    }
+    let count = format_integer(lines as BigInt)?;
+    std::template::render_two(&template,&count,&blocks)
+}

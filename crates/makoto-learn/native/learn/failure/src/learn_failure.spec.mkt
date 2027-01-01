@@ -1,0 +1,124 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// Why a function of the port refused its input or stopped. Every package under `native/learn`
+/// returns this one type, so `?` passes a failure through any number of them unchanged.
+///
+/// `text` is the message that the Rust crate returns for the same condition, or what a callback
+/// reported. `kind` is its class, for callers that do not print it. A failure that the Rust
+/// crate cannot report, such as a refused reservation, has no text.
+pub struct Failure {
+    pub kind: Error,
+    pub text: Vec<u8>,
+}
+
+/// Whether a failure for want of memory comes without a message, as it must: a refused
+/// reservation leaves no room for one. Every callback trait of the port promises this of the
+/// failures that its methods return, and `hushed` establishes it.
+///
+/// The promise is also what makes such a trait usable. Each implementation of a public trait
+/// needs an example that its contract forbids, also in a program, and an implementation cannot
+/// add a clause of its own (`O0912`). A contract without this clause would forbid nothing.
+pub spec fn silent(f: Failure) -> bool {
+    f.kind == Error::Memory ==> f.text.len() == 0
+}
+
+/// A failure without a message. It also carries an error of the `ml_` packages on, because `?`
+/// does not convert errors.
+pub fn plain(kind: Error) -> Failure
+    ensures result.kind == kind && result.text.len() == 0;
+
+example plain(Error::Memory) == Failure { kind: Error::Memory, text: [] };
+example plain(Error::Memory) != Failure { kind: Error::Limit, text: [] };
+
+/// A failure with a message. The kind is always kept. When the message cannot be stored, the
+/// text is empty.
+pub fn refuse(kind: Error, text: &[u8]) -> Failure
+    uses alloc
+    ensures result.kind == kind
+    ensures result.text.len() > 0 ==> result.text@ == text@;
+
+example refuse(Error::Shape, "no") == Failure { kind: Error::Shape, text: [110, 111] };
+example refuse(Error::Shape, "no") != Failure { kind: Error::Shape, text: [110] };
+
+/// `refuse` for a message that was built in a buffer.
+pub fn described(kind: Error, text: Buffer) -> Failure
+    ensures result.kind == kind
+    ensures result.text.len() > 0 ==> result.text@ == text.data@;
+
+example described(Error::Shape, Buffer { data: [65], full: false }) == Failure {
+    kind: Error::Shape,
+    text: [65],
+};
+example described(Error::Shape, Buffer { data: [65], full: false }) != Failure {
+    kind: Error::Shape,
+    text: [66],
+};
+
+// The operations of `ml_vec` that allocate, reporting a `Failure`. The contracts state lengths
+// only. A failure leaves the vector as it was.
+
+/// Append one element.
+pub fn put<T>(v: &mut Vec<T>, x: T) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> v.len() == old(v).len() + 1
+    ensures is_err(result) ==> v.len() == old(v).len();
+
+example put([1] => [1, 2], 2u64) == Ok(());
+example put([1] => [1], 2u64) != Ok(());
+
+/// Append a copy of every element of `s`.
+pub fn join<T: Copy>(v: &mut Vec<T>, s: &[T]) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> v.len() == old(v).len() + s.len()
+    ensures is_err(result) ==> v.len() == old(v).len();
+
+example join([1] => [1, 2, 3], [2u64, 3]) == Ok(());
+example join([1] => [1, 2], [2u64, 3]) != Ok(());
+
+/// A vector of `n` copies of `x`.
+pub fn made<T: Copy>(n: usize, x: T) -> Result<Vec<T>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    };
+
+example made(2, 7u64) == Ok([7, 7]);
+example made(2, 7u64) != Ok([7]);
+
+/// A copy of `s`.
+pub fn cloned<T: Copy>(s: &[T]) -> Result<Vec<T>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == s.len(),
+        Err(_) => true,
+    };
+
+example cloned([1u64, 2]) == Ok([1, 2]);
+example cloned([1u64, 2]) != Ok([1]);
+
+/// The bytes of a finished buffer.
+pub fn closed(b: Buffer) -> Result<Vec<u8>, Failure>
+    ensures match result {
+        Ok(v) => v.len() == b.data.len() && !b.full,
+        Err(_) => b.full,
+    };
+
+example closed(Buffer { data: [65], full: false }) == Ok([65]);
+example closed(Buffer { data: [65], full: true }) != Ok([65]);
+
+/// `f`, without its message when it is a failure for want of memory. A callback that ends in
+/// `match r { Ok(y) => Ok(y), Err(f) => Err(hushed(f)) }` proves the promise of its trait,
+/// whatever its body does before. A `?` there is often too much for the checker.
+pub fn hushed(f: Failure) -> Failure
+    ensures silent(result);
+
+example hushed(Failure { kind: Error::Limit, text: [65] }) == Failure {
+    kind: Error::Limit,
+    text: [65],
+};
+example hushed(Failure { kind: Error::Memory, text: [65] }) != Failure {
+    kind: Error::Memory,
+    text: [65],
+};

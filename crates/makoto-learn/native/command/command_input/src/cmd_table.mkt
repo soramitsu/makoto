@@ -1,0 +1,1197 @@
+use cmd_json::{Reason, explain, parse, parse_any, place, start};
+use cmd_order::{same, sorted};
+use cmd_value::{Node, after, contents, count, signed, tag};
+use ml_text::{Span, equal, is_digit, is_space};
+use ml_vec::{pop, push};
+
+/// JSON values in a table. One of 16 MiB cannot hold more.
+const VALUES: usize = 8388608;
+
+const ROWS: usize = 65536;
+
+/// Values that follow each other, from node `from` on.
+#[derive(Copy)]
+struct Cells {
+    from: usize,
+    count: usize,
+}
+
+/// The nodes of the inputs and outputs of an example.
+#[derive(Copy)]
+struct Row {
+    x: Cells,
+    y: Cells,
+}
+
+/// What a column has held so far. Every type contains zero, so it can start there.
+#[derive(Copy)]
+struct Column {
+    seen: bool,
+    boolean: bool,
+    low: i64,
+    high: i64,
+}
+
+fn fresh() -> Column {
+    Column { seen: false, boolean: false, low: 0, high: 0 }
+}
+
+/// The entries of a list, or the value itself.
+fn cells(v: &Value, k: usize) -> Cells {
+    if tag(&v, k) == 7 {
+        return Cells { from: k +% 1, count: count(&v, k) };
+    }
+    Cells { from: k, count: 1 }
+}
+
+/// The example at node `k`, or `None` for a value of another form.
+fn row(v: &Value, k: usize) -> Option<Row> {
+    let none = Cells { from: 0, count: 0 };
+    let n = count(&v, k);
+    if tag(&v, k) == 7 {
+        if n == 0 {
+            return Some(Row { x: none, y: none });
+        }
+        let mut last = k +% 1;
+        for i in 1..n
+            invariant n >= 1
+        {
+            last = after(&v, last);
+        }
+        let y = cells(&v, last);
+        if n == 2 {
+            return Some(Row { x: cells(&v, k +% 1), y: y });
+        }
+        return Some(Row { x: Cells { from: k +% 1, count: n - 1 }, y: y });
+    }
+    if tag(&v, k) != 8 || n != 2 {
+        return None;
+    }
+    let first = k +% 1;
+    let second = after(&v, first);
+    let a = side(&v, first);
+    let b = side(&v, second);
+    if a == 1 && b == 2 {
+        return Some(Row { x: cells(&v, first), y: cells(&v, second) });
+    }
+    if a == 2 && b == 1 {
+        return Some(Row { x: cells(&v, second), y: cells(&v, first) });
+    }
+    None
+}
+
+/// 1 for an entry with the inputs, 2 for one with the outputs and 0 for any other.
+fn side(v: &Value, k: usize) -> u8 {
+    if named(&v, k, "inputs") || named(&v, k, "input") || named(&v, k, "x") {
+        return 1;
+    }
+    if named(&v, k, "output") || named(&v, k, "y") { 2 } else { 0 }
+}
+
+fn named(v: &Value, k: usize, key: &[u8]) -> bool {
+    if k >= v.nodes.len() {
+        return false;
+    }
+    let at = v.nodes[k].key;
+    at.start <= at.end && at.end <= v.bytes.len() && equal(&v.bytes[at.start..at.end], &key)
+}
+
+/// The value of a cell for the column, or `None` with a reason.
+fn observe(v: &Value, k: usize, c: &mut Column, why: &mut Buffer) -> Option<i64>
+    uses alloc
+{
+    let kind = tag(&v, k);
+    let boolean = kind == 1 || kind == 2;
+    if c.seen && c.boolean != boolean {
+        why.text("cannot mix booleans and integers");
+        return None;
+    }
+    c.seen = true;
+    c.boolean = boolean;
+    if boolean {
+        return Some(if kind == 2 { 1 } else { 0 });
+    }
+    match signed(&v, k) {
+        Some(x) => {
+            if x < c.low {
+                c.low = x;
+            }
+            if x > c.high {
+                c.high = x;
+            }
+            Some(x)
+        }
+        None => {
+            why.text("expected an integer or boolean");
+            None
+        }
+    }
+}
+
+pub fn output(t: &Table) -> Type {
+    if t.types.len() == 0 {
+        return Type::Bool;
+    }
+    t.types[t.types.len() - 1]
+}
+
+pub fn least(t: Type) -> i64 {
+    match t {
+        Type::I8 => -128,
+        Type::I16 => -32768,
+        Type::I32 => -2147483648,
+        _ => 0,
+    }
+}
+
+pub fn greatest(t: Type) -> i64 {
+    match t {
+        Type::Bool => 1,
+        Type::U8 => 255,
+        Type::U16 => 65535,
+        Type::U32 => 4294967295,
+        Type::I8 => 127,
+        Type::I16 => 32767,
+        Type::I32 => 2147483647,
+    }
+}
+
+pub fn put_type(t: Type, b: &mut Buffer) {
+    match t {
+        Type::Bool => b.text("bool"),
+        Type::U8 => b.text("u8"),
+        Type::U16 => b.text("u16"),
+        Type::U32 => b.text("u32"),
+        Type::I8 => b.text("i8"),
+        Type::I16 => b.text("i16"),
+        Type::I32 => b.text("i32"),
+    }
+}
+
+/// Types in the order in which they are tried, unsigned ones first.
+fn listed(i: usize) -> Type {
+    if i == 0 {
+        return Type::U8;
+    }
+    if i == 1 {
+        return Type::U16;
+    }
+    if i == 2 {
+        return Type::U32;
+    }
+    if i == 3 {
+        return Type::I8;
+    }
+    if i == 4 { Type::I16 } else { Type::I32 }
+}
+
+fn holds(t: Type, c: Column) -> bool {
+    least(t) <= c.low && c.high <= greatest(t)
+}
+
+/// Read a declared name.
+fn known(s: &[u8]) -> Option<Type> {
+    if equal(&s, "bool") {
+        return Some(Type::Bool);
+    }
+    if equal(&s, "u8") {
+        return Some(Type::U8);
+    }
+    if equal(&s, "u16") {
+        return Some(Type::U16);
+    }
+    if equal(&s, "u32") {
+        return Some(Type::U32);
+    }
+    if equal(&s, "i8") {
+        return Some(Type::I8);
+    }
+    if equal(&s, "i16") {
+        return Some(Type::I16);
+    }
+    if equal(&s, "i32") { Some(Type::I32) } else { None }
+}
+
+/// Append the text at node `k`.
+fn put_text_of(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    match contents(&v, k) {
+        Some(x) => b.text(&v.bytes[x.start..x.end]),
+        None => {}
+    }
+}
+
+fn known_at(v: &Value, k: usize) -> Option<Type> {
+    match contents(&v, k) {
+        Some(x) => known(&v.bytes[x.start..x.end]),
+        None => None,
+    }
+}
+
+/// The type of a column whose name is not declared.
+fn inferred(c: Column, why: &mut Buffer) -> Option<Type>
+    uses alloc
+{
+    if c.seen && c.boolean {
+        return Some(Type::Bool);
+    }
+    for i in 0..6usize {
+        if holds(listed(i), c) {
+            return Some(listed(i));
+        }
+    }
+    why.text("integer values do not fit any 8/16/32-bit integer type");
+    None
+}
+
+/// The type of a column whose declared name is at node `k`.
+fn declared(v: &Value, k: usize, c: Column, why: &mut Buffer) -> Option<Type>
+    uses alloc
+{
+    let name = known_at(&v, k);
+    let boolean = name == Some(Type::Bool);
+    if c.seen && c.boolean {
+        if !boolean {
+            why.text("boolean data requires bool, got ");
+            put_text_of(&v, k, &mut why);
+            return None;
+        }
+        return name;
+    }
+    if boolean {
+        why.text("bool requires JSON true or false");
+        return None;
+    }
+    match name {
+        None => {
+            why.text("unsupported type ");
+            put_text_of(&v, k, &mut why);
+            why.text(", expected bool or an 8/16/32-bit integer");
+            None
+        }
+        Some(t) => {
+            if holds(t, c) {
+                return name;
+            }
+            why.text("integer values do not fit ");
+            put_text_of(&v, k, &mut why);
+            None
+        }
+    }
+}
+
+fn space(s: &[u8], from: usize) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+{
+    let mut i = from;
+    while i < s.len() && is_space(s[i])
+        invariant from <= s.len() ==> from <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The end of the digits from `from` on.
+fn digits(s: &[u8], from: usize) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+{
+    let mut i = from;
+    while i < s.len() && is_digit(s[i])
+        invariant from <= s.len() ==> from <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The end of the word or number that starts at `from`. Anything can follow it.
+fn past_scalar(s: &[u8], from: usize) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+{
+    if from >= s.len() {
+        return from;
+    }
+    let c = s[from];
+    if c == 116 || c == 102 || c == 110 {
+        let n: usize = if c == 102 { 5 } else { 4 };
+        return if s.len() - from >= n { from + n } else { s.len() };
+    }
+    let mut i = digits(&s, if c == 45 { from + 1 } else { from });
+    if i < s.len() && s[i] == 46 {
+        i = digits(&s, i + 1);
+    }
+    if i < s.len() && (s[i] == 101 || s[i] == 69) {
+        i += 1;
+        if i < s.len() && (s[i] == 43 || s[i] == 45) {
+            i += 1;
+        }
+        i = digits(&s, i);
+    }
+    i
+}
+
+/// The end of the JSON value that starts at `from`. The value has been read once and is valid.
+fn past(s: &[u8], from: usize) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+{
+    if from < s.len() && s[from] != 34 && s[from] != 91 && s[from] != 123 {
+        return past_scalar(&s, from);
+    }
+    let mut i = from;
+    let mut depth: usize = 0;
+    let mut quoted = false;
+    while i < s.len()
+        invariant from <= s.len() ==> from <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        let c = s[i];
+        if quoted {
+            if c == 92 && s.len() - i >= 2 {
+                i += 1;
+            }
+            quoted = c != 34;
+        } else if c == 34 {
+            quoted = true;
+        } else if c == 91 || c == 123 {
+            depth = depth +% 1;
+        } else if c == 93 || c == 125 {
+            depth = depth -% 1;
+        }
+        i += 1;
+        if !quoted && depth == 0 {
+            return i;
+        }
+    }
+    i
+}
+
+/// Where the message about an entry stands. It is after the bracket or before the next entry, and
+/// before anything else that follows.
+fn beyond(s: &[u8], end: usize) -> usize {
+    let i = space(&s, end);
+    if i < s.len() && s[i] == 44 {
+        return space(&s, i + 1);
+    }
+    if i < s.len() && s[i] == 93 { i + 1 } else { i }
+}
+
+/// Name a value of the wrong form as `serde` does. `at` is where its text starts. The spelling of
+/// a number with a fraction or an exponent stays as it is in the file.
+pub fn wrong(s: &[u8], v: &Value, k: usize, at: usize, expected: &[u8], why: &mut Buffer) {
+    let kind = tag(&v, k);
+    why.text("invalid type: ");
+    if kind == 0 {
+        why.text("null");
+    } else if kind == 1 {
+        why.text("boolean `false`");
+    } else if kind == 2 {
+        why.text("boolean `true`");
+    } else if kind == 3 || kind == 4 {
+        why.text("integer `");
+        spelled(&s, at, &mut why);
+        why.byte(96);
+    } else if kind == 6 {
+        why.text("string ");
+        quote(&v, k, &mut why);
+    } else if kind == 7 {
+        why.text("sequence");
+    } else if kind == 8 {
+        why.text("map");
+    } else {
+        why.text("floating point `");
+        spelled(&s, at, &mut why);
+        why.byte(96);
+    }
+    why.text(", expected ");
+    why.text(&expected);
+    place(&s, if kind == 7 || kind == 8 { at } else { past(&s, at) }, &mut why);
+}
+
+fn spelled(s: &[u8], at: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let end = past(&s, at);
+    if at <= end && end <= s.len() {
+        b.text(&s[at..end]);
+    }
+}
+
+/// A string in the form of a Rust literal.
+fn quote(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.byte(34);
+    match contents(&v, k) {
+        Some(x) => {
+            for i in x.start..x.end
+                invariant x.end <= v.bytes.len() && b.data.len() >= old(b).data.len()
+            {
+                escaped(v.bytes[i], &mut b);
+            }
+        }
+        None => {}
+    }
+    b.byte(34);
+}
+
+fn escaped(c: u8, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c == 10 {
+        b.text("\\n");
+    } else if c == 13 {
+        b.text("\\r");
+    } else if c == 9 {
+        b.text("\\t");
+    } else if c == 0 {
+        b.text("\\0");
+    } else if c == 34 || c == 92 {
+        b.byte(92);
+        b.byte(c);
+    } else if c < 32 || c == 127 {
+        b.text("\\u{");
+        b.hex(c as u64, 1);
+        b.byte(125);
+    } else {
+        b.byte(c);
+    }
+}
+
+/// The tag of an entry whose value stands after a syntax error. No value has it.
+const UNREAD: u8 = 255;
+
+/// Give a list or map the entries that follow it.
+fn enclose(nodes: &mut Vec<Node>, k: usize) {
+    if k >= nodes.len() {
+        return;
+    }
+    let mut n: usize = 0;
+    let mut at: usize = k + 1;
+    while at < nodes.len()
+        decreases nodes.len() - at
+    {
+        let next = nodes[at].next;
+        n = n +% 1;
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    nodes[k].count = n;
+    nodes[k].next = nodes.len();
+}
+
+/// Look for a value of another form before the first syntax error of a text. Rust reads an example
+/// as a whole and any other value as it goes, so only an unfinished example is left out.
+fn earlier(s: &[u8], why: &mut Buffer) -> bool
+    uses alloc
+{
+    let mut x = start(&s, VALUES);
+    let mut nodes = mem_replace(&mut x.value.nodes, vec_new());
+    let bytes = mem_replace(&mut x.value.bytes, vec_new());
+    if nodes.len() == 0 {
+        return false;
+    }
+    let depth = x.open.len();
+    let mut v = Value { bytes: bytes, nodes: vec_new() };
+    let map = nodes[0].tag == 8;
+    // The level at which the lists hold examples.
+    let level: usize = if map { 2 } else { 1 };
+    let mut end = nodes.len();
+    if depth > level {
+        let inner = x.open[level];
+        end = inner;
+        if map && x.open[1] < nodes.len() {
+            let own = nodes[x.open[1]].key;
+            let rows = own.start <= own.end
+                && own.end <= v.bytes.len()
+                && equal(&v.bytes[own.start..own.end], "examples");
+            if !rows && inner < nodes.len() {
+                // A list or map that stands for a name is wrong from its first byte.
+                nodes[inner].next = inner + 1;
+                end = inner + 1;
+            }
+        }
+    }
+    let extra: usize = if nodes.len() > end { nodes.len() - end } else { 0 };
+    for i in 0..extra {
+        let last = pop(&mut nodes);
+    }
+    if depth == 1 && map {
+        match x.key {
+            Some(key) => {
+                let next = nodes.len() +% 1;
+                let own = Span { start: 0, end: 0 };
+                let done = push(
+                    &mut nodes,
+                    Node { tag: UNREAD, key: key, at: own, count: 0, next: next },
+                );
+            }
+            None => {}
+        }
+    }
+    if depth > 1 {
+        enclose(&mut nodes, x.open[1]);
+    }
+    if depth > 0 {
+        enclose(&mut nodes, x.open[0]);
+    }
+    v.nodes = nodes;
+    let mut reason = Buffer::new();
+    let found = parts(&s, &v, depth == 0, &mut reason);
+    let wrong = reason.data.len() > 0;
+    append(reason, &mut why);
+    wrong
+}
+
+/// The parts of a table. A node of 0 stands for an absent part.
+#[derive(Copy)]
+struct Parts {
+    rows: usize,
+    inputs: usize,
+    output: usize,
+}
+
+/// Whether every entry of the list at node `k` is an example. Its text starts at `from`.
+fn examples(s: &[u8], v: &Value, k: usize, from: usize, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let mut node = k +% 1;
+    for i in 0..count(&v, k) {
+        if row(&v, node) == None {
+            why.text("data did not match any variant of untagged enum Row");
+            let at = entry_at(&s, from, i);
+            place(&s, beyond(&s, past(&s, at)), &mut why);
+            return false;
+        }
+        node = after(&v, node);
+    }
+    true
+}
+
+/// Where entry `i` of a list or map starts whose text starts at `from`.
+pub fn entry_at(s: &[u8], from: usize, i: usize) -> usize {
+    let first = space(&s, if from < s.len() { from + 1 } else { from });
+    if i == 0 {
+        return first;
+    }
+    let mut at = first;
+    for skipped in 0..i {
+        at = space(&s, space(&s, past(&s, at)) +% 1);
+    }
+    at
+}
+
+/// Find the parts and refuse values of another form, in the order of the text. Without `ended`
+/// the text has a syntax error after these values.
+fn parts(s: &[u8], v: &Value, ended: bool, why: &mut Buffer) -> Option<Parts>
+    uses alloc
+{
+    let start = space(&s, 0);
+    let mut found = Parts { rows: 0, inputs: 0, output: 0 };
+    if tag(&v, 0) == 7 {
+        let fine = examples(&s, &v, 0, start, &mut why);
+        if !fine {
+            return None;
+        }
+        // The whole value is the list, and its rows start at node 1.
+        return Some(found);
+    }
+    if tag(&v, 0) != 8 {
+        wrong(&s, &v, 0, start, "struct Table", &mut why);
+        return None;
+    }
+    let mut at = space(&s, start +% 1);
+    let mut node: usize = 1;
+    for entry in 0..count(&v, 0) {
+        let end = past(&s, at);
+        let from = space(&s, space(&s, end) +% 1);
+        let field = part(&v, node);
+        if field == 0 {
+            why.text("unknown field `");
+            key(&v, node, &mut why);
+            why.text("`, expected one of `input_types`, `output_type`, `examples`");
+            place(&s, space(&s, end), &mut why);
+            return None;
+        }
+        let twice = if field == 1 {
+            found.rows != 0
+        } else if field == 2 {
+            found.inputs != 0
+        } else {
+            found.output != 0
+        };
+        if twice {
+            why.text("duplicate field `");
+            key(&v, node, &mut why);
+            why.byte(96);
+            place(&s, space(&s, end), &mut why);
+            return None;
+        }
+        let fine = formed(&s, &v, node, from, field, &mut why);
+        if !fine {
+            return None;
+        }
+        if field == 1 {
+            found.rows = node;
+        } else if field == 2 {
+            found.inputs = node;
+        } else {
+            found.output = node;
+        }
+        at = space(&s, space(&s, past(&s, from)) +% 1);
+        node = after(&v, node);
+    }
+    if found.rows == 0 {
+        if !ended {
+            return None;
+        }
+        why.text("missing field `examples`");
+        place(&s, past(&s, start), &mut why);
+        return None;
+    }
+    Some(found)
+}
+
+/// 1 for the examples, 2 for the input types, 3 for the output type and 0 for any other entry.
+fn part(v: &Value, k: usize) -> u8 {
+    if named(&v, k, "examples") {
+        return 1;
+    }
+    if named(&v, k, "input_types") {
+        return 2;
+    }
+    if named(&v, k, "output_type") { 3 } else { 0 }
+}
+
+fn key(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    if k < v.nodes.len() {
+        let at = v.nodes[k].key;
+        if at.start <= at.end && at.end <= v.bytes.len() {
+            b.text(&v.bytes[at.start..at.end]);
+        }
+    }
+}
+
+/// Whether the value of a part has its form.
+fn formed(s: &[u8], v: &Value, k: usize, at: usize, field: u8, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if tag(&v, k) == UNREAD {
+        return true;
+    }
+    if field == 3 {
+        if tag(&v, k) != 6 {
+            wrong(&s, &v, k, at, "a string", &mut why);
+            return false;
+        }
+        return true;
+    }
+    if tag(&v, k) != 7 {
+        wrong(&s, &v, k, at, "a sequence", &mut why);
+        return false;
+    }
+    if field == 1 {
+        return examples(&s, &v, k, at, &mut why);
+    }
+    let mut node = k +% 1;
+    for i in 0..count(&v, k) {
+        if tag(&v, node) != 6 {
+            wrong(&s, &v, node, entry_at(&s, at, i), "a string", &mut why);
+            return false;
+        }
+        node = after(&v, node);
+    }
+    true
+}
+
+/// Append a number that a reason names.
+fn numbered(before: &[u8], n: usize, after: &[u8], why: &mut Buffer)
+    uses alloc
+{
+    why.text(&before);
+    why.uint(n as u64);
+    why.text(&after);
+}
+
+/// Keep a value, or mark `why` as short of memory.
+fn kept(out: &mut Vec<i64>, x: i64, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let done = push(&mut out, x);
+    match done {
+        Ok(_) => true,
+        Err(_) => {
+            why.full = true;
+            false
+        }
+    }
+}
+
+/// Read the cell at node `k` into its column. The reason of a refusal has the row and the
+/// position of the cell.
+fn cell(
+    v: &Value,
+    k: usize,
+    c: &mut Column,
+    out: &mut Vec<i64>,
+    at: Position,
+    why: &mut Buffer,
+) -> bool
+    uses alloc
+{
+    let mut reason = Buffer::new();
+    let x = observe(&v, k, &mut c, &mut reason);
+    match x {
+        Some(value) => kept(&mut out, value, &mut why),
+        None => {
+            numbered("row ", at.row, ", ", &mut why);
+            if at.output {
+                numbered("output ", at.cell, ": ", &mut why);
+            } else {
+                numbered("input ", at.cell, ": ", &mut why);
+            }
+            append(reason, &mut why);
+            false
+        }
+    }
+}
+
+#[derive(Copy)]
+struct Position {
+    row: usize,
+    output: bool,
+    cell: usize,
+}
+
+fn append(from: Buffer, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let done = from.finish();
+    match done {
+        Ok(s) => b.text(&s),
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+/// Read every row. The column of the outputs joins those of the inputs at the end.
+fn fill(
+    v: &Value,
+    list: usize,
+    outputs: usize,
+    rows: &mut Vec<i64>,
+    labels: &mut Vec<i64>,
+    columns: &mut Vec<Column>,
+    why: &mut Buffer,
+) -> bool
+    uses alloc
+{
+    let width: usize = columns.len();
+    let mut node = list +% 1;
+    let mut last = fresh();
+    for i in 0..count(&v, list) {
+        let r = match row(&v, node) {
+            Some(r) => r,
+            None => {
+                return false;
+            }
+        };
+        if r.x.count != width || r.y.count != outputs {
+            numbered("row ", i, " needs ", &mut why);
+            numbered("", width, " inputs and ", &mut why);
+            numbered("", outputs, " outputs", &mut why);
+            return false;
+        }
+        let mut k = r.x.from;
+        for j in 0..width {
+            if j < columns.len() {
+                let mut c = columns[j];
+                let at = Position { row: i, output: false, cell: j };
+                let fine = cell(&v, k, &mut c, &mut rows, at, &mut why);
+                if !fine {
+                    return false;
+                }
+                columns[j] = c;
+            }
+            k = after(&v, k);
+        }
+        k = r.y.from;
+        for j in 0..r.y.count {
+            let at = Position { row: i, output: true, cell: j };
+            let fine = cell(&v, k, &mut last, &mut labels, at, &mut why);
+            if !fine {
+                return false;
+            }
+            k = after(&v, k);
+        }
+        node = after(&v, node);
+    }
+    let done = push(&mut columns, last);
+    match done {
+        Ok(_) => true,
+        Err(_) => {
+            why.full = true;
+            false
+        }
+    }
+}
+
+/// Refuse the first row whose inputs an earlier row has.
+fn distinct(t: &Table, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0..t.rows.len() {
+        let fine = put_bits(&mut bytes, t.rows[i] as% u64);
+        if !fine {
+            why.full = true;
+            return false;
+        }
+    }
+    apart(&t, &bytes, t.inputs *% 8, &mut why)
+}
+
+fn put_bits(out: &mut Vec<u8>, x: u64) -> bool
+    uses alloc
+{
+    let mut left = x;
+    for i in 0..8usize {
+        let done = push(&mut out, (left & 255) as u8);
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                return false;
+            }
+        }
+        left = left >> 8;
+    }
+    true
+}
+
+/// `size` bytes of `bytes` stand for each row.
+fn apart(t: &Table, bytes: &[u8], size: usize, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let mut spans: Vec<Span> = vec_new();
+    let mut at: usize = 0;
+    for i in 0..t.count {
+        let done = push(&mut spans, Span { start: at, end: at +% size });
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                why.full = true;
+                return false;
+            }
+        }
+        at = at +% size;
+    }
+    let sorted = sorted(&bytes, &spans);
+    let order = match sorted {
+        Ok(v) => v,
+        Err(_) => {
+            why.full = true;
+            return false;
+        }
+    };
+    // Equal rows keep their order, so the second of each group follows its first one.
+    if order.len() == 0 {
+        return true;
+    }
+    let mut early: usize = 0;
+    let mut late: usize = usize::MAX;
+    for i in 1..order.len()
+        invariant order.len() >= 1
+    {
+        let a = order[i - 1];
+        let b = order[i];
+        if b < late && a < spans.len() && b < spans.len() && same(&bytes, spans[a], spans[b]) {
+            early = a;
+            late = b;
+        }
+    }
+    if late == usize::MAX {
+        return true;
+    }
+    numbered("rows ", early, " and ", &mut why);
+    numbered("", late, ": ", &mut why);
+    if alike(&t.labels, early *% t.outputs, late *% t.outputs, t.outputs) {
+        why.text("duplicate input");
+    } else {
+        why.text("conflicting outputs for the same input");
+    }
+    false
+}
+
+/// Whether `n` values from `a` on are those from `b` on.
+fn alike(s: &[i64], a: usize, b: usize, n: usize) -> bool {
+    for i in 0..n {
+        let x = a +% i;
+        let y = b +% i;
+        if x >= s.len() || y >= s.len() || s[x] != s[y] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The type of a column, whose name is at node `k` unless that is 0.
+fn kind(v: &Value, k: usize, c: Column, why: &mut Buffer) -> Option<Type>
+    uses alloc
+{
+    if k == 0 {
+        let t = inferred(c, &mut why);
+        return t;
+    }
+    let t = declared(&v, k, c, &mut why);
+    t
+}
+
+/// Give every column its type.
+fn assign(v: &Value, p: Parts, columns: &[Column], t: &mut Table, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let mut name = p.inputs +% 1;
+    for j in 0..columns.len() {
+        let output = j +% 1 == columns.len();
+        let mut reason = Buffer::new();
+        let place = if output { p.output } else if p.inputs != 0 { name } else { 0 };
+        let ty = kind(&v, place, columns[j], &mut reason);
+        match ty {
+            None => {
+                if output {
+                    why.text("output: ");
+                } else {
+                    numbered("input ", j, ": ", &mut why);
+                }
+                append(reason, &mut why);
+                return false;
+            }
+            Some(ty) => {
+                let done = push(&mut t.types, ty);
+                match done {
+                    Ok(_) => {}
+                    Err(_) => {
+                        why.full = true;
+                        return false;
+                    }
+                }
+            }
+        }
+        name = after(&v, name);
+    }
+    true
+}
+
+pub fn decode(s: &[u8], why: &mut Buffer) -> Option<Table> {
+    let mut reason = Buffer::new();
+    let t = read(&s, &mut reason);
+    append(reason, &mut why);
+    t
+}
+
+fn read(s: &[u8], why: &mut Buffer) -> Option<Table>
+    uses alloc
+{
+    let done = parse(&s, VALUES);
+    match done {
+        Err(e) => {
+            why.text("expected an array of input/output pairs or a typed table: ");
+            if e.reason == Reason::Memory {
+                why.full = true;
+                return None;
+            }
+            let found = earlier(&s, &mut why);
+            if !found {
+                explain(&s, e, &mut why);
+            }
+            None
+        }
+        Ok(v) => {
+            let mut reason = Buffer::new();
+            let found = parts(&s, &v, true, &mut reason);
+            match found {
+                None => {
+                    why.text("expected an array of input/output pairs or a typed table: ");
+                    append(reason, &mut why);
+                    None
+                }
+                Some(p) => table(&s, &v, p, &mut why),
+            }
+        }
+    }
+}
+
+fn table(s: &[u8], v: &Value, p: Parts, why: &mut Buffer) -> Option<Table>
+    uses alloc
+{
+    let n = count(&v, p.rows);
+    if n == 0 || n > ROWS {
+        why.text("expected 1..=65536 examples");
+        return None;
+    }
+    let (width, outputs) = match row(&v, p.rows +% 1) {
+        Some(r) => (r.x.count, r.y.count),
+        None => (0, 0),
+    };
+    if width == 0 || width > 16 || outputs == 0 || outputs > 8 {
+        why.text("expected 1..=16 input and 1..=8 output coordinates");
+        return None;
+    }
+    if p.inputs != 0 && count(&v, p.inputs) != width {
+        numbered("expected ", width, " entries in input_types", &mut why);
+        return None;
+    }
+    let mut columns: Vec<Column> = vec_new();
+    for j in 0..width {
+        let done = push(&mut columns, fresh());
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                why.full = true;
+                return None;
+            }
+        }
+    }
+    let mut rows: Vec<i64> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    let fine = fill(&v, p.rows, outputs, &mut rows, &mut labels, &mut columns, &mut why);
+    if !fine {
+        return None;
+    }
+    let mut t = Table {
+        count: n,
+        inputs: width,
+        outputs: outputs,
+        rows: rows,
+        labels: labels,
+        types: vec_new(),
+        declared_inputs: p.inputs != 0,
+        declared_output: p.output != 0,
+    };
+    let single = distinct(&t, &mut why);
+    if !single {
+        return None;
+    }
+    let suited = assign(&v, p, &columns, &mut t, &mut why);
+    if suited { Some(t) } else { None }
+}
+
+/// Whether a name declares a type that only exact learning has.
+fn wide(s: &[u8]) -> bool {
+    equal(&s, "u64")
+        || equal(&s, "i64")
+        || equal(&s, "u128")
+        || equal(&s, "i128")
+        || equal(&s, "usize")
+        || equal(&s, "isize")
+        || equal(&s, "BigInt")
+        || equal(&s, "BigUint")
+}
+
+fn wide_at(v: &Value, k: usize) -> bool {
+    match contents(&v, k) {
+        Some(x) => tag(&v, k) == 6 && wide(&v.bytes[x.start..x.end]),
+        None => false,
+    }
+}
+
+/// Whether the text is an integer in decimal, with a sign or without one.
+fn integer(s: &[u8]) -> bool {
+    let n: usize = s.len();
+    let start: usize = if n > 0 && (s[0] == 43 || s[0] == 45) { 1 } else { 0 };
+    for i in start..n
+        invariant n == s.len()
+        invariant start <= n
+    {
+        if !is_digit(s[i]) {
+            return false;
+        }
+    }
+    start < n
+}
+
+/// Whether a cell is a quoted integer or one that no 32-bit type holds.
+fn large(v: &Value, k: usize) -> bool {
+    let kind = tag(&v, k);
+    if kind == 3 || kind == 4 {
+        return match signed(&v, k) {
+            Some(x) => x < -2147483648 || x > 4294967295,
+            None => true,
+        };
+    }
+    match contents(&v, k) {
+        Some(x) => (kind == 6 || kind == 10) && integer(&v.bytes[x.start..x.end]),
+        None => false,
+    }
+}
+
+fn any_large(v: &Value, c: Cells) -> bool {
+    let mut node = c.from;
+    for i in 0..c.count {
+        if large(&v, node) {
+            return true;
+        }
+        node = after(&v, node);
+    }
+    false
+}
+
+pub fn needs_exact(s: &[u8]) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    let done = parse_any(&s, VALUES);
+    match done {
+        Err(_) => false,
+        Ok(v) => {
+            let mut why = Buffer::new();
+            let found = parts(&s, &v, true, &mut why);
+            match found {
+                None => false,
+                Some(p) => {
+                    let n = count(&v, p.rows);
+                    n >= 1 && n <= 65536 && exact(&v, p)
+                }
+            }
+        }
+    }
+}
+
+fn exact(v: &Value, p: Parts) -> bool {
+    if p.output != 0 && wide_at(&v, p.output) {
+        return true;
+    }
+    if p.inputs != 0 {
+        let mut name = p.inputs +% 1;
+        for j in 0..count(&v, p.inputs) {
+            if wide_at(&v, name) {
+                return true;
+            }
+            name = after(&v, name);
+        }
+    }
+    let mut node = p.rows +% 1;
+    for i in 0..count(&v, p.rows) {
+        let found = match row(&v, node) {
+            Some(r) => any_large(&v, r.x) || any_large(&v, r.y),
+            None => false,
+        };
+        if found {
+            return true;
+        }
+        node = after(&v, node);
+    }
+    false
+}

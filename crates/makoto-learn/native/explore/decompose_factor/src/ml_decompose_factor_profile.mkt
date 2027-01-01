@@ -1,0 +1,195 @@
+use ml_decompose_svd::accurate;
+use ml_exp::exp;
+use ml_log::log1p;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_columns::scale_columns;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, row_fits};
+
+/// What counts as rounding for `ml_decompose_svd`, `2^-44`.
+const TOLERANCE: f64 = 5.684341886080802e-14;
+
+/// `exp(-x / 2)`.
+fn stretches(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() {
+            out[i] = exp(-0.5 * x[i]);
+        }
+    }
+    Ok(out)
+}
+
+/// 1 for the eigenvalues that enter the sum, and 0 for the others.
+fn chosen(theta: &[f64], factors: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(theta.len(), 0.0)?;
+    for m in 0..theta.len() {
+        if m < out.len() && (m >= factors || theta[m] < 1.0) {
+            out[m] = 1.0;
+        }
+    }
+    Ok(out)
+}
+
+/// The sum of `theta - ln theta - 1`.
+fn sum_of(theta: &[f64], on: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for m in 0..theta.len() {
+        if m < on.len() && on[m] > 0.0 {
+            let d = theta[m] - 1.0;
+            accumulate(&mut s, d - log1p(d));
+        }
+    }
+    total(s)
+}
+
+/// The sums for one pair of variables whose rows of the eigenvectors are `a` and `b`.
+#[derive(Copy)]
+struct Cell {
+    steady: f64,
+    exact: f64,
+}
+
+fn cell(a: &[f64], b: &[f64], theta: &[f64], on: &[f64]) -> Cell {
+    let n = a.len();
+    let mut c = Cell { steady: 0.0, exact: 0.0 };
+    if b.len() != n || theta.len() != n || on.len() != n {
+        return c;
+    }
+    let mut p = 0.0;
+    let mut q = 0.0;
+    let mut mixed = 0.0;
+    for m in 0..n {
+        if on[m] > 0.0 {
+            let w = a[m] * b[m];
+            p = p + w;
+            q = q + theta[m] * w;
+            let mut inner = 0.0;
+            for k in 0..n {
+                if on[k] == 0.0 && theta[k] != theta[m] {
+                    inner = inner + (theta[m] + theta[k]) / (theta[k] - theta[m]) * (a[k] * b[k]);
+                }
+            }
+            mixed = mixed + (1.0 - theta[m]) * w * inner;
+        }
+    }
+    c.steady = p * p;
+    c.exact = p * q + mixed;
+    c
+}
+
+fn slope(a: &[f64], theta: &[f64], on: &[f64]) -> f64 {
+    let n = a.len();
+    if theta.len() != n || on.len() != n {
+        return 0.0;
+    }
+    let mut s = 0.0;
+    for m in 0..n {
+        if on[m] > 0.0 {
+            s = s + (1.0 - theta[m]) * (a[m] * a[m]);
+        }
+    }
+    s
+}
+
+/// Fill the gradient and both tables from the eigenvectors `w`, one row for each variable.
+fn derivatives(
+    w: &[f64],
+    p: usize,
+    theta: &[f64],
+    on: &[f64],
+    gradient: &mut [f64],
+    exact: &mut [f64],
+    steady: &mut [f64],
+)
+    requires w.len() == p * p && gradient.len() == p && exact.len() == p * p
+    requires steady.len() == p * p
+    ensures gradient.len() == old(gradient).len()
+    ensures exact.len() == old(exact).len()
+    ensures steady.len() == old(steady).len()
+{
+    for i in 0..p {
+        proof {
+            row_fits(i as int, p as int, p as int);
+        }
+        gradient[i] = slope(&w[i * p..i * p + p], &theta, &on);
+        for j in 0..p {
+            proof {
+                row_fits(j as int, p as int, p as int);
+                cell_fits(i as int, j as int, p as int, p as int);
+            }
+            let c = cell(&w[i * p..i * p + p], &w[j * p..j * p + p], &theta, &on);
+            exact[i * p + j] = c.exact;
+            steady[i * p + j] = c.steady;
+        }
+    }
+}
+
+fn squares(d: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(d.len(), 0.0)?;
+    for i in 0..d.len() {
+        if i < out.len() {
+            out[i] = d[i] * d[i];
+        }
+    }
+    Ok(out)
+}
+
+fn square(m: &Matrix, p: usize) -> bool
+    ensures result ==> ml_matrix::shaped(m, p as int, p as int)
+{
+    is_valid(&m) && m.rows == p && m.cols == p
+}
+
+/// The function without the statement about its lengths.
+fn computed(t: &Matrix, x: &[f64], factors: usize) -> Result<Profile, Error>
+    uses alloc
+{
+    let p = x.len();
+    let mut a = copied(&t)?;
+    let stretch = stretches(&x)?;
+    scale_columns(&mut a, &stretch)?;
+    let mut f = accurate(&a, TOLERANCE)?;
+    if f.values.len() != p {
+        return Err(Error::Domain);
+    }
+    let theta = squares(&f.values)?;
+    let on = chosen(&theta, factors)?;
+    let mut gradient = filled(p, 0.0)?;
+    let mut exact = zeros(p, p)?;
+    let mut steady = zeros(p, p)?;
+    if !square(&f.v, p) || !square(&exact, p) || !square(&steady, p) || gradient.len() != p {
+        return Err(Error::Shape);
+    }
+    derivatives(&f.v.data, p, &theta, &on, &mut gradient, &mut exact.data, &mut steady.data);
+    if gradient.len() != p {
+        return Err(Error::Shape);
+    }
+    let vectors = mem_replace(&mut f.v, ml_matrix::assemble(vec_new(), 0, 0));
+    Ok(
+        Profile {
+            value: sum_of(&theta, &on),
+            gradient: gradient,
+            hessian: exact,
+            steady: steady,
+            values: theta,
+            vectors: vectors,
+            converged: f.converged,
+        },
+    )
+}
+
+pub fn profile(t: &Matrix, x: &[f64], factors: usize) -> Result<Profile, Error> {
+    let p = computed(&t, &x, factors)?;
+    if p.gradient.len() != x.len() {
+        return Err(Error::Shape);
+    }
+    Ok(p)
+}

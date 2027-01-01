@@ -1,36 +1,36 @@
-// Modules: numeric_frame
-// Complete numeric frames against rows of the kind, the selected range, the
-// data and the expected verdict.
+// Replay complete numeric frames. Each line of standard input holds the
+// schema number, the range, the bytes in hexadecimal and the verdict.
+// packages: iroha_primitives
+mod probe;
 use numeric_frame::NumericKind;
 
-fn kind(tag: u64) -> NumericKind {
-    if tag == 0 { return NumericKind::Integer; }
-    if tag == 1 { return NumericKind::Decimal; }
-    assert tag == 2;
-    return NumericKind::Quantity;
+fn nominal(tag: u64) -> Option<NumericKind> {
+    if tag == 0 { return Some(NumericKind::Integer); }
+    if tag == 1 { return Some(NumericKind::Decimal); }
+    if tag == 2 { return Some(NumericKind::Quantity); }
+    None
 }
 
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    let mut n: usize = 0;
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        assert row.count == 5 && row.stop[4] - row.start[4] == 1;
-        let tag: u64 = trial::number(&data[row.start[0]..row.stop[0]]);
-        let start: u64 = trial::number(&data[row.start[1]..row.stop[1]]);
-        let end: u64 = trial::number(&data[row.start[2]..row.stop[2]]);
-        let mut frame: Vec<u8> = vec_new();
-        trial::decode(&data[row.start[3]..row.stop[3]], &mut frame);
-        let want: u8 = data[row.start[4]];
-        assert want == 48 || want == 49;
-        let answer: bool = numeric_frame::valid(kind(tag), &frame, start as usize, end as usize);
-        trial::check(answer == (want == 49), b"numeric_frame::valid", &mut n);
-        at = stop + 1;
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(8388608);
+    let mut calls = probe::calls();
+    while probe::more(&cases) {
+        let tag = probe::number(&mut cases);
+        let start = probe::number(&mut cases) as usize;
+        let end = probe::number(&mut cases) as usize;
+        let frame = probe::octets(&mut cases);
+        let expected = probe::flag(&mut cases);
+        if probe::complete(&cases) {
+            let found = nominal(tag);
+            match found {
+                Some(kind) => {
+                    let answer = numeric_frame::valid(kind, &frame, start, end);
+                    probe::record(&mut calls, answer == expected);
+                }
+                None => { probe::refuse(&mut cases); }
+            }
+        }
     }
-    trial::matched(b"numeric_frame::valid", n);
+    let same = probe::report(&calls, b"numeric_frame::valid");
+    probe::status(&cases, same)
 }

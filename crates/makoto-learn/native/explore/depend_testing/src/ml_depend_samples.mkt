@@ -1,0 +1,68 @@
+use ml_draw::fill_normal;
+use ml_matrix::{assemble, transposed, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_product::multiply;
+use ml_real::{INFINITY, powi};
+use ml_sum::pairwise_sum;
+use ml_vector::distance_squared;
+
+fn element(kind: usize, i: usize, j: usize, p: usize) -> f64 {
+    let far = if i > j { i -% j } else { j -% i };
+    let own = i == j;
+    if kind == 1 || kind == 2 {
+        return powi(if kind == 1 { 0.5 } else { 0.9 }, far as% i32);
+    }
+    if kind == 3 {
+        return if own { 1.0 } else { 0.5 };
+    }
+    if kind == 4 {
+        return if own { 2.0 * (i as% f64 + 1.0) / (p as% f64 + 1.0) } else { 0.0 };
+    }
+    if kind == 5 {
+        let a = if i % 2 == 0 { 1.0 } else { 2.0 };
+        let b = if j % 2 == 0 { 1.0 } else { 2.0 };
+        return if own { a * b } else { if i / 5 == j / 5 { 0.8 * a * b } else { 0.0 } };
+    }
+    if own { 1.0 } else { 0.0 }
+}
+
+fn fill_model(kind: usize, p: usize, a: &mut [f64])
+    requires a.len() == p * p
+    ensures a.len() == old(a).len()
+{
+    for i in 0..p
+        invariant a.len() == p * p
+    {
+        for j in 0..p
+            invariant a.len() == p * p
+        {
+            proof {
+                cell_fits(i as int, j as int, p as int, p as int);
+            }
+            a[i * p + j] = element(kind, i, j, p);
+        }
+    }
+}
+
+pub fn model(kind: usize, p: usize) -> Result<Matrix, Error> {
+    let mut m = zeros(p, p)?;
+    fill_model(kind, p, &mut m.data);
+    proof {
+        assert shaped(m, p as int, p as int);
+    }
+    Ok(m)
+}
+
+pub fn normal_rows(l: &Matrix, rows: usize, r: &mut Rng) -> Result<Matrix, Error> {
+    let mut z = zeros(rows, l.rows)?;
+    fill_normal(&mut z.data, &mut r);
+    let t = transposed(&l)?;
+    multiply(&z, &t)
+}
+
+pub fn squared_error(a: &Matrix, b: &Matrix) -> f64 {
+    if a.rows != b.rows || a.cols != b.cols || a.data.len() != b.data.len() {
+        return INFINITY;
+    }
+    distance_squared(&a.data, &b.data)
+}

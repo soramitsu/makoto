@@ -1,0 +1,650 @@
+// Checks of `ml_stats_density`. The program prints densities and bandwidths for data drawn from
+// seeds. `verify.py` draws the same data, computes the sums of kernels to 30 digits and solves
+// the equation of Sheather and Jones from all pairs of values. The difference between exact and
+// binned estimates of many values is checked here.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_exp;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_bandwidth;
+mod ml_stats_density;
+mod ml_stats_kernel;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_stats_surface;
+mod ml_sum;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_random::{Rng, below, next, seeded};
+use ml_real::{INFINITY, LARGEST, NAN, ldexp};
+use ml_stats_bandwidth::{Bandwidth, Chosen, bandwidth, sheather_jones};
+use ml_stats_density::{Density, density, density_present, density_within};
+use ml_stats_kernel::{Evaluation, Kernel};
+use ml_stats_surface::{Bandwidths, Surface, density_of_pairs, density_of_pairs_present};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = all(&mut r, length > 0);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let small = [1usize, 2, 3, 10];
+    tables(&small, 0, full)?;
+    refusals(&mut r)?;
+    invariances(&mut r)?;
+    if full {
+        let more = [5usize, 40, 150];
+        tables(&more, 100, true)?;
+        let many = [1000usize];
+        widths(&many, 200)?;
+        compare(&mut r, 20000)?;
+        compare(&mut r, 200000)?;
+        compare_pairs(&mut r, 20000)?;
+    }
+    Ok(())
+}
+
+// Data
+
+const SHAPES: usize = 13;
+
+/// A number in -0.5 to 0.5 with 53 random bits.
+fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * 1.1102230246251565e-16 - 0.5
+}
+
+/// Fill `v` with data of a shape. `data.py` draws the same numbers.
+fn draw(v: &mut [f64], shape: usize, g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    let mut before = 0.0;
+    for i in 0..n {
+        let u = noise(&mut g);
+        let mut x = u;
+        if shape == 1 {
+            // Ten whole numbers.
+            x = f64_floor(10.0 * u);
+        }
+        if shape == 2 {
+            let k = below(&mut g, 121);
+            x = ldexp(u, (k as i32) - 60);
+        }
+        if shape == 3 {
+            x = 1e9 + u;
+        }
+        if shape == 4 {
+            x = 0.1;
+        }
+        if shape == 5 {
+            x = if u < 0.0 { -1.5 } else { 2.25 };
+        }
+        if shape == 6 {
+            let a = (u + 0.5) * (u + 0.5);
+            x = 1000.0 * (a * a) * (a * a);
+        }
+        if shape == 7 {
+            x = 2.0 * u * LARGEST;
+        }
+        if shape == 8 {
+            // Whole multiples of the least number, up to 2^33 of them.
+            x = ldexp(u, -1040);
+        }
+        if shape == 9 {
+            // Large numbers that cancel, among small ones.
+            if i % 3 == 0 {
+                x = ldexp(u, 90);
+            }
+            if i % 3 == 1 {
+                x = -before;
+            }
+        }
+        if shape == 10 {
+            x = 0.1 * (i as% f64);
+        }
+        if shape == 11 {
+            x = -0.1 * (i as% f64);
+        }
+        if shape == 12 {
+            // Up and down again, with zeros of both signs in the middle of the values.
+            let k = if i < n / 2 { i } else { n - i };
+            x = k as% f64 - (n / 4) as% f64;
+            if x == 0.0 && u < 0.0 {
+                x = -0.0;
+            }
+        }
+        before = x;
+        v[i] = x;
+    }
+}
+
+/// Replace about one value in five by NaN.
+fn punch(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 5);
+        if k == 0 {
+            v[i] = NAN;
+        }
+    }
+}
+
+// Tables
+
+fn put(b: &mut Buffer, name: &[u8], x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    b.uint(f64_to_bits(x));
+}
+
+fn put_count(b: &mut Buffer, name: &[u8], n: usize)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text("#=");
+    b.uint(n as u64);
+}
+
+fn put_numbers(b: &mut Buffer, name: &[u8], v: &[f64])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    for i in 0..v.len() {
+        b.uint(f64_to_bits(v[i]));
+        b.byte(44);
+    }
+}
+
+fn put_error(b: &mut Buffer, e: Error)
+    uses alloc
+{
+    match e {
+        Error::Domain => b.text(" domain"),
+        _ => b.text(" error"),
+    }
+}
+
+fn line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut c = b;
+    c.byte(10);
+    let t = c.finish()?;
+    print_bytes(&t);
+    Ok(())
+}
+
+#[derive(Copy)]
+struct Case {
+    seed: u64,
+    shape: usize,
+    n: usize,
+    gaps: bool,
+}
+
+fn heading(kind: &[u8], c: Case, which: usize, other: usize) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&kind);
+    let parts = [
+        c.seed,
+        c.shape as u64,
+        c.n as u64,
+        if c.gaps { 1 } else { 0 },
+        which as u64,
+        other as u64,
+    ];
+    for i in 0..6usize {
+        b.byte(32);
+        b.uint(parts[i]);
+    }
+    b
+}
+
+fn kernel(k: usize) -> Kernel {
+    if k == 0 { Kernel::Gaussian } else { Kernel::Epanechnikov }
+}
+
+fn rule(k: usize) -> Bandwidth {
+    if k == 0 {
+        return Bandwidth::Scott;
+    }
+    if k == 1 { Bandwidth::Silverman } else { Bandwidth::SheatherJones }
+}
+
+fn put_width(b: &mut Buffer, xs: &[f64], k: usize)
+    uses alloc
+{
+    match bandwidth(&xs, rule(k)) {
+        Ok(c) => {
+            put(&mut b, "width", c.width);
+            put_count(&mut b, "converged", if c.converged { 1 } else { 0 });
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn put_density(b: &mut Buffer, r: Result<Density, Error>)
+    uses alloc
+{
+    match r {
+        Ok(d) => {
+            put(&mut b, "width", d.bandwidth);
+            put(&mut b, "error", d.error);
+            put_count(&mut b, "converged", if d.converged { 1 } else { 0 });
+            put_count(&mut b, "binned", if d.binned { 1 } else { 0 });
+            put_count(&mut b, "used", d.used);
+            put_count(&mut b, "missing", d.missing);
+            put_numbers(&mut b, "grid", &d.grid);
+            put_numbers(&mut b, "values", &d.values);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+/// A density over the middle of the data, binned with `nodes` nodes or exact for 0.
+fn put_within(b: &mut Buffer, xs: &[f64], k: usize, nodes: usize)
+    uses alloc
+{
+    let e = if nodes == 0 { Evaluation::Exact } else { Evaluation::Binned(nodes) };
+    put_density(&mut b, density_within(&xs, kernel(k), Bandwidth::Width(0.125), -0.5, 0.75, 21, e));
+}
+
+fn put_surface(b: &mut Buffer, r: Result<Surface, Error>)
+    uses alloc
+{
+    match r {
+        Ok(d) => {
+            put(&mut b, "x_width", d.x_bandwidth);
+            put(&mut b, "y_width", d.y_bandwidth);
+            put(&mut b, "error", d.error);
+            put_count(&mut b, "binned", if d.binned { 1 } else { 0 });
+            put_count(&mut b, "used", d.used);
+            put_count(&mut b, "missing", d.missing);
+            put_numbers(&mut b, "x_grid", &d.x_grid);
+            put_numbers(&mut b, "y_grid", &d.y_grid);
+            put_numbers(&mut b, "values", &d.values);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn one(c: Case, all: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(c.seed);
+    let mut xs = filled(c.n, 0.0)?;
+    draw(&mut xs, c.shape, &mut g);
+    let mut ys = filled(c.n, 0.0)?;
+    draw(&mut ys, 0, &mut g);
+    if c.gaps {
+        punch(&mut xs, &mut g);
+        punch(&mut ys, &mut g);
+    } else {
+        for k in 0..3usize {
+            let mut b = heading("width", c, k, 0);
+            put_width(&mut b, &xs, k);
+            line(b)?;
+        }
+    }
+    for k in 0..2usize {
+        let mut b = heading("density", c, k, 0);
+        if c.gaps {
+            put_density(&mut b, density_present(&xs, kernel(k), rule(k), 25));
+        } else {
+            put_density(&mut b, density(&xs, kernel(k), rule(k), 25));
+        }
+        line(b)?;
+        if !c.gaps && (c.shape < 2 || c.shape == 5) {
+            for m in 0..if all { 3 } else { 2usize } {
+                let nodes: usize = if m == 0 { 0 } else { if m == 1 { 8 } else { 100 } };
+                let mut d = heading("within", c, k, nodes);
+                put_within(&mut d, &xs, k, nodes);
+                line(d)?;
+            }
+        }
+        if c.shape < 2 || c.shape == 6 {
+            for m in 0..if all { 2 } else { 1usize } {
+                let e = if m == 0 { Evaluation::Exact } else { Evaluation::Binned(16) };
+                let mut d = heading("surface", c, k, m);
+                if c.gaps {
+                    let s = density_of_pairs_present(
+                        &xs,
+                        &ys,
+                        kernel(k),
+                        Bandwidths::Scott,
+                        7,
+                        5,
+                        e,
+                    );
+                    put_surface(&mut d, s);
+                } else {
+                    let s = density_of_pairs(&xs, &ys, kernel(k), Bandwidths::Scott, 7, 5, e);
+                    put_surface(&mut d, s);
+                }
+                line(d)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Without `full` the tables on fine meshes are left out, which take the interpreter long.
+fn tables(sizes: &[usize], first: u64, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    for s in 0..sizes.len() {
+        for shape in 0..SHAPES {
+            let seed = first *% 1000 +% (s *% 100 +% shape) as u64;
+            one(Case { seed: seed, shape: shape, n: sizes[s], gaps: false }, full)?;
+            one(Case { seed: seed +% 50, shape: shape, n: sizes[s], gaps: true }, full)?;
+        }
+    }
+    Ok(())
+}
+
+/// Only the bandwidths of the equation, for more values.
+fn widths(sizes: &[usize], first: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let shapes = [0usize, 1, 6];
+    for s in 0..sizes.len() {
+        for k in 0..3usize {
+            let c = Case {
+                seed: first *% 1000 +% k as u64,
+                shape: shapes[k],
+                n: sizes[s],
+                gaps: false,
+            };
+            let mut g = seeded(c.seed);
+            let mut xs = filled(c.n, 0.0)?;
+            draw(&mut xs, c.shape, &mut g);
+            let mut b = heading("width", c, 2, 0);
+            put_width(&mut b, &xs, 2);
+            line(b)?;
+        }
+    }
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0];
+    let gap = [1.0, NAN, 4.0, 3.0];
+    let infinite = [1.0, 2.0, INFINITY, 3.0];
+    let same = [2.0, 2.0, 2.0];
+    let missing = [NAN, NAN];
+    let none: [f64; 0] = [];
+    for k in 0..3usize {
+        let g = kernel(k % 2);
+        r.expect("a missing value", code(density(&gap, g, rule(k), 9)) == 1);
+        r.expect("a missing value left out", code(density_present(&gap, g, rule(k), 9)) == 0);
+        r.expect("an infinity", code(density_present(&infinite, g, rule(k), 9)) == 1);
+        r.expect("no values", code(density(&none, g, rule(k), 9)) == 1);
+        r.expect("all missing", code(density_present(&missing, g, rule(k), 9)) == 1);
+        r.expect("constant data", code(density(&same, g, rule(k), 9)) == 1);
+        r.expect("one value", code(density(&good[0..1], g, rule(k), 9)) == 1);
+        r.expect("one point", code(density(&good, g, rule(k), 1)) == 1);
+        r.expect("no points", code(density(&good, g, rule(k), 0)) == 1);
+    }
+    let g = Kernel::Gaussian;
+    let w = Bandwidth::Width(0.5);
+    r.expect("constant data with a width", code(density(&same, g, w, 9)) == 0);
+    r.expect("a width of 0", code(density(&good, g, Bandwidth::Width(0.0), 9)) == 1);
+    r.expect("a NaN for a width", code(density(&good, g, Bandwidth::Width(NAN), 9)) == 1);
+    r.expect(
+        "equal limits",
+        code(density_within(&good, g, w, 1.0, 1.0, 9, Evaluation::Exact)) == 1,
+    );
+    let far = density_within(&good, g, w, 0.0, INFINITY, 9, Evaluation::Exact);
+    r.expect("an infinite limit", code(far) == 1);
+    let e = Evaluation::Automatic;
+    let s = Bandwidths::Scott;
+    r.expect("lengths differ", code(density_of_pairs(&good, &same, g, s, 5, 5, e)) == 2);
+    r.expect("a missing value", code(density_of_pairs(&good, &gap, g, s, 5, 5, e)) == 1);
+    r.expect("a constant", code(density_of_pairs(&same, &good[0..3], g, s, 5, 5, e)) == 1);
+    r.expect("one point", code(density_of_pairs(&good, &good, g, s, 5, 1, e)) == 1);
+    let z = Bandwidths::Widths(1.0, 0.0);
+    r.expect("a width of 0", code(density_of_pairs(&good, &good, g, z, 5, 5, e)) == 1);
+    Ok(())
+}
+
+// Invariances
+
+fn same(a: &[f64], b: &[f64]) -> bool {
+    difference(&a, &b) == 0.0
+}
+
+fn quadruple(v: &mut [f64])
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = 4.0 * v[i];
+    }
+}
+
+/// Multiplying the data by 4 divides the density by 4, and the order of the values does not
+/// matter for an exact estimate.
+fn invariances(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = 12;
+    for shape in 0..SHAPES {
+        if shape != 4 && shape != 7 && shape != 8 {
+            let mut g = seeded(700 +% shape as u64);
+            let mut xs = filled(n, 0.0)?;
+            draw(&mut xs, shape, &mut g);
+            let mut back = filled(n, 0.0)?;
+            let mut large = filled(n, 0.0)?;
+            for i in 0..n {
+                if i < xs.len() && i < back.len() && i < large.len() {
+                    back[i] = xs[xs.len() - 1 - i];
+                    large[i] = 4.0 * xs[i];
+                }
+            }
+            for k in 0..2usize {
+                let rule = rule(k + 1);
+                let d = density(&xs, kernel(k), rule, 20)?;
+                let e = density(&back, kernel(k), rule, 20)?;
+                r.expect("the order does not matter", same(&d.values, &e.values));
+                r.expect("the order does not matter for the grid", same(&d.grid, &e.grid));
+                let mut f = density(&large, kernel(k), rule, 20)?;
+                r.expect(
+                    "the bandwidth has the unit of the data",
+                    f.bandwidth == 4.0 * d.bandwidth,
+                );
+                quadruple(&mut f.values);
+                r.expect("the density has the inverse unit", same(&d.values, &f.values));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Many values
+
+/// A sum of twelve uniform numbers, near a normal distribution.
+fn bell(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let mut s = 0.0;
+        for _k in 0..12usize {
+            let u = noise(&mut g);
+            s = s + u;
+        }
+        v[i] = s;
+    }
+}
+
+fn largest(v: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for i in 0..v.len() {
+        if v[i] > m {
+            m = v[i];
+        }
+    }
+    m
+}
+
+fn difference(a: &[f64], b: &[f64]) -> f64 {
+    let mut m = 0.0;
+    if a.len() != b.len() {
+        return INFINITY;
+    }
+    for i in 0..a.len() {
+        let d = f64_abs(a[i] - b[i]);
+        if !(d <= m) {
+            m = d;
+        }
+    }
+    m
+}
+
+/// Print the bound, the difference that was found and the largest value.
+fn put_ratio(kind: &[u8], c: Case, k: usize, bound: f64, found: f64, most: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = heading(&kind, c, k, 0);
+    put(&mut b, "bound", bound);
+    put(&mut b, "found", found);
+    put(&mut b, "largest", most);
+    line(b)
+}
+
+/// The same density binned with 256 nodes in a bandwidth.
+fn refined(xs: &[f64], k: usize, d: &Density) -> Result<Density, Error>
+    uses alloc
+{
+    let points = d.grid.len();
+    if points < 2 {
+        return Err(Error::Limit);
+    }
+    let w = Bandwidth::Width(d.bandwidth);
+    let low = d.grid[0];
+    let high = d.grid[points - 1];
+    density_within(&xs, kernel(k), w, low, high, points, Evaluation::Binned(256))
+}
+
+/// Whether the sum of the values times the distance of the points is as stated, or that distance
+/// is more than a bandwidth.
+fn has_area(d: &Density, k: usize) -> bool {
+    if d.grid.len() < 2 {
+        return false;
+    }
+    let part = (d.grid[1] - d.grid[0]) / d.bandwidth;
+    let mut s = 0.0;
+    for i in 0..d.values.len() {
+        s = s + d.values[i];
+    }
+    let area = s * (d.grid[1] - d.grid[0]);
+    let slack = if k == 0 { 2e-8 } else { 0.054 * part * part + 1e-7 };
+    let lost = if k == 0 { 0.0027 } else { 0.0 };
+    part > 1.0 || area >= 1.0 - lost - slack && area <= 1.0 + slack
+}
+
+fn compare(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    for shape in 0..3usize {
+        let mut g = seeded(n as u64 +% shape as u64);
+        let mut xs = filled(n, 0.0)?;
+        if shape == 0 {
+            bell(&mut xs, &mut g);
+        } else {
+            draw(&mut xs, if shape == 1 { 6 } else { 3 }, &mut g);
+        }
+        for k in 0..2usize {
+            let mut a = density(&xs, kernel(k), Bandwidth::Silverman, 512)?;
+            if !a.binned {
+                // The Epanechnikov kernel reaches few points, so that these are not too many.
+                r.expect("few kernels are exact", n < 100000 && a.error == 0.0);
+                a = refined(&xs, k, &a)?;
+            }
+            r.expect("many values are binned", a.binned);
+            r.expect("the density has the area 1", has_area(&a, k));
+            let w = Bandwidth::Width(a.bandwidth);
+            let points = a.grid.len();
+            if points < 512 {
+                return Err(Error::Limit);
+            }
+            let low = a.grid[0];
+            let high = a.grid[points - 1];
+            let e = density_within(&xs, kernel(k), w, low, high, points, Evaluation::Exact)?;
+            let found = difference(&a.values, &e.values);
+            r.expect("the binned density is within its bound", found <= a.error);
+            let c = Case { seed: 0, shape: shape, n: n, gaps: false };
+            put_ratio("many", c, k, a.error, found, largest(&e.values))?;
+        }
+    }
+    Ok(())
+}
+
+fn compare_pairs(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let mut xs = filled(n, 0.0)?;
+    bell(&mut xs, &mut g);
+    let mut ys = filled(n, 0.0)?;
+    draw(&mut ys, 6, &mut g);
+    let s = Bandwidths::Scott;
+    for k in 0..2usize {
+        let a = density_of_pairs(&xs, &ys, kernel(k), s, 100, 80, Evaluation::Automatic)?;
+        r.expect("many pairs are binned", a.binned);
+        let e = density_of_pairs(&xs, &ys, kernel(k), s, 100, 80, Evaluation::Exact)?;
+        let found = difference(&a.values, &e.values);
+        r.expect("the binned surface is within its bound", found <= a.error);
+        let c = Case { seed: 0, shape: 0, n: n, gaps: false };
+        put_ratio("manypairs", c, k, a.error, found, largest(&e.values))?;
+    }
+    Ok(())
+}

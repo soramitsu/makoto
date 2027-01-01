@@ -1,0 +1,249 @@
+use ml_font_encoding::{Drawn, decode, drawn};
+use ml_font_tables::{kern, width};
+use ml_vec::{filled, push};
+
+/// Texts from this length on are refused, so that sums of widths fit.
+const TOO_LONG: usize = 0x100000000;
+
+/// `total + k`. No kerning value exceeds the width before it, so a total that holds that width
+/// does not stop at 0.
+fn moved(total: u64, k: i16) -> u64
+    requires 0 - 512 <= k && k < 512 && total <= 0xffffffffffff
+    ensures result <= total + 512
+{
+    if k >= 0 {
+        return total + (k as u64);
+    }
+    let back: u64 = (-k) as u64;
+    if back > total {
+        return 0;
+    }
+    total - back
+}
+
+pub fn measure(face: Face, text: &[u8], kerned: bool) -> Result<Extent, Error> {
+    if text.len() >= TOO_LONG {
+        return Err(Error::Limit);
+    }
+    let mut total: u64 = 0;
+    let mut missing: usize = 0;
+    let mut last = Drawn { face: Face::Symbol, code: 0, missing: false };
+    let mut at: usize = 0;
+    while at < text.len()
+        invariant at <= text.len()
+        invariant total <= 2560 * at
+        invariant missing <= at
+        decreases text.len() - at
+    {
+        let d = decode(&text, at)?;
+        let g = drawn(face, d.scalar);
+        // Kerning belongs to the glyph before. Its width is already in the total.
+        if kerned && g.face == last.face {
+            total = moved(total, kern(g.face, last.code, g.code));
+        }
+        total = total + (width(g.face, g.code) as u64);
+        if g.missing {
+            missing = missing + 1;
+        }
+        last = g;
+        at = d.next;
+    }
+    Ok(Extent { advance: total, missing: missing })
+}
+
+pub fn layout(face: Face, text: &[u8], kerned: bool) -> Result<Layout, Error> {
+    if text.len() >= TOO_LONG {
+        return Err(Error::Limit);
+    }
+    // One code for each character. After this pass every character is known to decode, so the
+    // rest works on slices of the right length and only the list of runs can fail.
+    let n = count(&text)?;
+    let mut codes = filled(n, 0u8)?;
+    let mut kerns = filled(n, 0i16)?;
+    let mut runs: Vec<Run> = vec_new();
+    let mut total: u64 = 0;
+    let mut missing: usize = 0;
+    let mut at: usize = 0;
+    let mut used: usize = 0;
+    let mut kept = true;
+    while kept && at < text.len() && used < n
+        invariant at <= text.len()
+        invariant codes.len() == n
+        invariant kerns.len() == n
+        invariant total <= 2560 * at
+        invariant missing <= at
+        invariant all_placed(runs@, n as int, text.len())
+        decreases text.len() - at
+    {
+        let run = piece(face, &text, at, kerned, &mut codes, &mut kerns, used);
+        total = total + run.advance;
+        missing = missing + run.missing;
+        at = run.to;
+        used = run.end;
+        kept = add(&mut runs, run, n, text.len());
+    }
+    if !kept {
+        return Err(Error::Memory);
+    }
+    Ok(Layout { codes: codes, kerns: kerns, runs: runs, advance: total, missing: missing })
+}
+
+/// Append a run and say whether there was memory for it.
+fn add(runs: &mut Vec<Run>, run: Run, codes: usize, bytes: usize) -> bool
+    uses alloc
+    requires all_placed(runs@, codes as int, bytes as int)
+    requires placed(run, codes as int, bytes as int)
+    ensures all_placed(runs@, codes as int, bytes as int)
+{
+    ghost let before = runs@;
+    let done = push(&mut runs, run);
+    match done {
+        Ok(_) => {}
+        Err(_) => {
+            return false;
+        }
+    }
+    proof {
+        placed_pushed(runs@, before, run, codes as int, bytes as int);
+    }
+    true
+}
+
+/// The number of characters of a text.
+fn count(text: &[u8]) -> Result<usize, Error>
+    ensures match result {
+        Ok(n) => n <= text.len(),
+        Err(_) => true,
+    }
+{
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    while at < text.len()
+        invariant n <= at && at <= text.len()
+        decreases text.len() - at
+    {
+        let d = decode(&text, at)?;
+        n = n + 1;
+        at = d.next;
+    }
+    Ok(n)
+}
+
+/// Encode the longest run that starts at the byte `from`. Its codes and its kerning go to the
+/// positions from `start` on.
+fn piece(
+    face: Face,
+    text: &[u8],
+    from: usize,
+    kerned: bool,
+    codes: &mut [u8],
+    kerns: &mut [i16],
+    start: usize,
+) -> Run
+    requires from < text.len() && text.len() < TOO_LONG
+    requires start < codes.len() && codes.len() == kerns.len()
+    ensures codes.len() == old(codes).len()
+    ensures kerns.len() == old(kerns).len()
+    ensures start == result.start && start < result.end && result.end <= codes.len()
+    ensures from == result.from && from < result.to && result.to <= text.len()
+    ensures result.missing <= result.to - from
+    ensures result.advance <= 2560 * (result.to - from)
+{
+    let r = gather(face, &text, from, &mut codes, start);
+    let advance: u64 = spread(r.face, &codes[start..r.end], kerned, &mut kerns[start..r.end]);
+    Run {
+        face: r.face,
+        start: start,
+        end: r.end,
+        from: from,
+        to: r.to,
+        advance: advance,
+        missing: r.missing,
+    }
+}
+
+/// `piece` without the kerning, and with an advance of 0.
+fn gather(face: Face, text: &[u8], from: usize, codes: &mut [u8], start: usize) -> Run
+    requires from < text.len() && start < codes.len()
+    ensures codes.len() == old(codes).len()
+    ensures start < result.end && result.end <= codes.len()
+    ensures from < result.to && result.to <= text.len()
+    ensures result.end - start <= result.to - from
+    ensures result.missing <= result.to - from
+{
+    let first = drawn(face, scalar(&text, from));
+    codes[start] = first.code;
+    let mut missing: usize = if first.missing { 1 } else { 0 };
+    let mut end: usize = start + 1;
+    let mut at: usize = after(&text, from);
+    while at < text.len() && end < codes.len()
+        invariant from < at && at <= text.len()
+        invariant start < end && end <= codes.len()
+        invariant end - start <= at - from
+        invariant missing <= at - from
+        invariant codes.len() == old(codes).len()
+        decreases text.len() - at
+    {
+        let g = drawn(face, scalar(&text, at));
+        if g.face != first.face {
+            break;
+        }
+        codes[end] = g.code;
+        end = end + 1;
+        if g.missing {
+            missing = missing + 1;
+        }
+        at = after(&text, at);
+    }
+    Run {
+        face: first.face,
+        start: start,
+        end: end,
+        from: from,
+        to: at,
+        advance: 0,
+        missing: missing,
+    }
+}
+
+/// The character at `at` of a text that `count` accepted.
+fn scalar(text: &[u8], at: usize) -> u32
+    requires at < text.len()
+{
+    match decode(&text, at) {
+        Ok(d) => d.scalar,
+        Err(_) => 0,
+    }
+}
+
+/// The position after that character.
+fn after(text: &[u8], at: usize) -> usize
+    requires at < text.len()
+    ensures at < result && result <= text.len()
+{
+    match decode(&text, at) {
+        Ok(d) => d.next,
+        Err(_) => at + 1,
+    }
+}
+
+/// Write the kerning after each code of one run, and return the advance of the run.
+fn spread(face: Face, codes: &[u8], kerned: bool, kerns: &mut [i16]) -> u64
+    requires codes.len() == kerns.len() && codes.len() <= 0xffffffff
+    ensures kerns.len() == old(kerns).len()
+    ensures result <= 2560 * codes.len()
+{
+    let mut total: u64 = 0;
+    for i in 0..codes.len()
+        invariant kerns.len() == old(kerns).len()
+        invariant total <= 2560 * i
+    {
+        let mut k: i16 = 0;
+        if kerned && i + 1 < codes.len() {
+            k = kern(face, codes[i], codes[i + 1]);
+        }
+        kerns[i] = k;
+        total = moved(total + (width(face, codes[i]) as u64), k);
+    }
+    total
+}

@@ -1,0 +1,360 @@
+use ml_date::{Date, LAST_DAY, date_of, quarter, week_date};
+use ml_date_moment::{Moment, clock, later, moment};
+use ml_date_steps::begins;
+use ml_date_words::put_month;
+
+pub fn iso() -> Style {
+    Style {
+        order: Order::YearFirst,
+        separator: 45,
+        named: false,
+        gap: 84,
+        seconds: true,
+        places: 0,
+        zone: Zone::Unknown,
+    }
+}
+
+/// Append a year with four digits at least, and with a sign when it is not from 0 to 9999.
+fn put_year(b: &mut Buffer, year: i64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if year < 0 {
+        b.byte(45);
+        b.padded((0 -% year) as% u64, 4);
+        return;
+    }
+    if year > 9999 {
+        b.byte(43);
+    }
+    b.padded(year as% u64, 4);
+}
+
+fn put_two(b: &mut Buffer, n: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.padded(n as u64, 2);
+}
+
+pub fn put_day(b: &mut Buffer, day: i64) -> Result<(), Error> {
+    if day > LAST_DAY {
+        return Err(Error::Domain);
+    }
+    match date_of(day) {
+        Ok(d) => {
+            put_year(&mut b, d.year as i64);
+            b.byte(45);
+            put_two(&mut b, d.month);
+            b.byte(45);
+            put_two(&mut b, d.day);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn plain_iso(s: &Style) -> bool {
+    let leads = match s.order {
+        Order::YearFirst => true,
+        _ => false,
+    };
+    leads && s.separator == 45 && !s.named
+}
+
+pub fn put_date(b: &mut Buffer, day: i64, s: &Style) -> Result<(), Error> {
+    if day > LAST_DAY {
+        return Err(Error::Domain);
+    }
+    if plain_iso(&s) {
+        return put_day(&mut b, day);
+    }
+    let c: u8 = s.separator;
+    if c != 45 && c != 47 && c != 46 && !(c == 32 && s.named) {
+        return Err(Error::Domain);
+    }
+    match date_of(day) {
+        Ok(d) => {
+            if d.year < 0 || d.year > 9999 {
+                return Err(Error::Domain);
+            }
+            put_parts(&mut b, d, &s)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Append the month as a number or a name.
+fn put_middle(b: &mut Buffer, month: u8, named: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if named {
+        put_month(&mut b, month, false);
+    } else {
+        put_two(&mut b, month);
+    }
+}
+
+fn put_parts(b: &mut Buffer, d: Date, s: &Style) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let year: i64 = d.year as i64;
+    match s.order {
+        Order::YearFirst => {
+            put_year(&mut b, year);
+            b.byte(s.separator);
+            put_middle(&mut b, d.month, s.named);
+            b.byte(s.separator);
+            put_two(&mut b, d.day);
+        }
+        Order::DayFirst => {
+            put_two(&mut b, d.day);
+            b.byte(s.separator);
+            put_middle(&mut b, d.month, s.named);
+            b.byte(s.separator);
+            put_year(&mut b, year);
+        }
+        Order::MonthFirst => {
+            put_middle(&mut b, d.month, s.named);
+            b.byte(s.separator);
+            put_two(&mut b, d.day);
+            if s.separator == 32 {
+                b.byte(44);
+            }
+            b.byte(s.separator);
+            put_year(&mut b, year);
+        }
+        Order::ClockOnly => {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(())
+}
+
+pub fn put_clock(b: &mut Buffer, nano: i64, seconds: bool, places: usize) -> Result<(), Error> {
+    if nano < 0 || nano >= 86400000000000 {
+        return Err(Error::Domain);
+    }
+    let c = clock(nano);
+    b.padded(c.hour as u64, 2);
+    b.byte(58);
+    b.padded(c.minute as u64, 2);
+    if seconds {
+        b.byte(58);
+        b.padded(c.second as u64, 2);
+        put_fraction(&mut b, c.nano as u64, places);
+    }
+    Ok(())
+}
+
+/// Append a point and the first `places` digits of a number of billionths.
+fn put_fraction(b: &mut Buffer, nano: u64, places: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if places == 0 {
+        return;
+    }
+    let kept: usize = if places > 9 { 9 } else { places };
+    let mut n: u64 = nano;
+    for i in 0..9usize {
+        if i >= kept {
+            n = n / 10;
+        }
+    }
+    b.byte(46);
+    b.padded(n, kept);
+}
+
+/// Append `Z` or an offset in minutes.
+fn put_zone(b: &mut Buffer, z: Zone)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match z {
+        Zone::Unknown => {}
+        Zone::Utc => {
+            b.byte(90);
+        }
+        Zone::Ahead(minutes) => {
+            let n: u64 = if minutes < 0 { (0 -% minutes) as% u64 } else { minutes as% u64 };
+            b.byte(if minutes < 0 { 45 } else { 43 });
+            b.padded(n / 60, 2);
+            b.byte(58);
+            b.padded(n % 60, 2);
+        }
+    }
+}
+
+/// The moment that the clock of a zone shows, or `None` for a zone that is too far.
+fn shown(m: Moment, z: Zone) -> Option<Moment> {
+    match z {
+        Zone::Ahead(minutes) => {
+            if minutes < -1439 || minutes > 1439 {
+                return None;
+            }
+            later(m, minutes * 60000000000)
+        }
+        _ => Some(m),
+    }
+}
+
+pub fn put_moment(b: &mut Buffer, count: i64, u: Unit, s: &Style) -> Result<(), Error> {
+    let dated = match s.order {
+        Order::ClockOnly => false,
+        _ => true,
+    };
+    let timed = match u {
+        Unit::Day => false,
+        _ => true,
+    };
+    if !timed && dated {
+        return put_date(&mut b, count, &s);
+    }
+    match shown(moment(count, u), s.zone) {
+        Some(m) => put_shown(&mut b, m, dated, &s),
+        None => Err(Error::Domain),
+    }
+}
+
+/// Append a date and a time that a clock shows.
+fn put_shown(b: &mut Buffer, m: Moment, dated: bool, s: &Style) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if dated {
+        if s.gap != 84 && s.gap != 32 {
+            return Err(Error::Domain);
+        }
+        let r = put_date(&mut b, m.day, &s);
+        if refused(&r) {
+            return r;
+        }
+        b.byte(s.gap);
+    }
+    let r = put_clock(&mut b, m.nano, s.seconds, s.places);
+    put_zone(&mut b, s.zone);
+    r
+}
+
+fn refused(r: &Result<(), Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// How exactly the name of a period tells its beginning.
+#[derive(Copy)]
+enum Exact {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+fn exact(s: Step) -> Exact {
+    let single = s.count == 1 && s.shift == 0;
+    match s.every {
+        Every::Year => if s.shift == 0 { Exact::Year } else { Exact::Month },
+        Every::Quarter => if single { Exact::Quarter } else { Exact::Month },
+        Every::Month => Exact::Month,
+        Every::Week => if single { Exact::Week } else { Exact::Day },
+        Every::Day => Exact::Day,
+        Every::Hour => if s.shift % 3600 == 0 { Exact::Hour } else { Exact::Second },
+        Every::Minute => if s.shift % 60 == 0 { Exact::Minute } else { Exact::Second },
+        Every::Second => Exact::Second,
+    }
+}
+
+pub fn put_period(b: &mut Buffer, n: i64, s: Step) -> Result<(), Error> {
+    if s.count < 1 {
+        return Err(Error::Domain);
+    }
+    match begins(n, s) {
+        Ok(m) => put_beginning(&mut b, m, exact(s)),
+        Err(e) => Err(e),
+    }
+}
+
+fn put_beginning(b: &mut Buffer, m: Moment, e: Exact) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match date_of(m.day) {
+        Ok(d) => {
+            put_named(&mut b, m, d, e);
+            Ok(())
+        }
+        Err(x) => Err(x),
+    }
+}
+
+/// Append the name of a period that begins at `m` on the day `d`.
+fn put_named(b: &mut Buffer, m: Moment, d: Date, e: Exact)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match e {
+        Exact::Year => put_year(&mut b, d.year as i64),
+        Exact::Quarter => {
+            put_year(&mut b, d.year as i64);
+            b.text("-Q");
+            b.uint(quarter(d.month) as u64);
+        }
+        Exact::Month => {
+            put_year(&mut b, d.year as i64);
+            b.byte(45);
+            put_two(&mut b, d.month);
+        }
+        Exact::Week => put_week(&mut b, m.day),
+        _ => {
+            let unused = put_day(&mut b, m.day);
+            put_hands(&mut b, m.nano, e);
+        }
+    }
+}
+
+fn put_week(b: &mut Buffer, day: i64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match week_date(day) {
+        Ok(w) => {
+            put_year(&mut b, w.year);
+            b.text("-W");
+            put_two(&mut b, w.week);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Append the time at which a period shorter than a day begins.
+fn put_hands(b: &mut Buffer, nano: i64, e: Exact)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let c = clock(nano);
+    match e {
+        Exact::Day => {}
+        Exact::Hour => {
+            b.byte(84);
+            b.padded(c.hour as u64, 2);
+        }
+        Exact::Minute => {
+            b.byte(84);
+            let unused = put_clock(&mut b, nano, false, 0);
+        }
+        _ => {
+            b.byte(84);
+            let unused = put_clock(&mut b, nano, true, 0);
+        }
+    }
+}

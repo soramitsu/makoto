@@ -1,0 +1,537 @@
+use ml_bounds::{bounds_of, mapped};
+use ml_geometry::{Point, Rect, Turn, apply, compose, swing, unmoved};
+use ml_label::{Glyph, Span};
+use ml_paint::{Rule, Style};
+use ml_path::Verb;
+use ml_raster_blend::{Ink, clear, ink};
+use ml_raster_band::band;
+use ml_raster_fill::Place;
+use ml_raster_mark::{LARGEST, draw_marks};
+use ml_raster_picture::draw_image;
+use ml_raster_stroke::density;
+use ml_raster_trace::{Cover, Frame, Job, trace};
+use ml_scene::{Group, Image, Page, Text, origin};
+use ml_vec::{filled, product, push};
+
+const NONE: Block = Block { col: 0, row: 0, cols: 0, rows: 0 };
+
+pub fn painter(
+    cols: usize,
+    rows: usize,
+    most: usize,
+    scale: f64,
+    ground: Option<Rgba>,
+    letters: Letters,
+) -> Result<Painter, Error> {
+    // Masks are drawn with the same band.
+    let wide: usize = if cols < LARGEST { LARGEST } else { cols };
+    let high: usize = if most < LARGEST { LARGEST } else { most };
+    let made = band(wide, high)?;
+    let sheet = Window { left: 0.0, top: 0.0, right: cols as% f64, bottom: rows as% f64 };
+    let brush = Brush {
+        layer: nothing(),
+        ink: Ink { color: 0, opacity: 0.0 },
+        inner: vec_new(),
+        outer: vec_new(),
+    };
+    let p = Painter {
+        sheet: sheet,
+        scale: scale,
+        ground: ground,
+        band: made,
+        brush: brush,
+        outer: vec_new(),
+        map: unmoved(),
+        window: sheet,
+        hidden: 0,
+        shapes: vec_new(),
+        letters: letters,
+        spans: 0,
+        fault: None,
+    };
+    Ok(p)
+}
+
+fn nothing() -> Layer {
+    Layer { block: NONE, pixels: vec_new() }
+}
+
+fn least(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn most_of(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn shared(a: Window, b: Window) -> Window {
+    Window {
+        left: most_of(a.left, b.left),
+        top: most_of(a.top, b.top),
+        right: least(a.right, b.right),
+        bottom: least(a.bottom, b.bottom),
+    }
+}
+
+fn is_empty(w: Window) -> bool {
+    !(w.left < w.right) || !(w.top < w.bottom)
+}
+
+/// The whole pixels of a block that a window touches.
+fn touched(b: Block, w: Window) -> Block {
+    let left = b.col as% f64;
+    let top = b.row as% f64;
+    let from = most_of(f64_floor(w.left) - left, 0.0) as% usize;
+    let to = most_of(f64_ceil(w.right) - left, 0.0) as% usize;
+    let first = most_of(f64_floor(w.top) - top, 0.0) as% usize;
+    let last = most_of(f64_ceil(w.bottom) - top, 0.0) as% usize;
+    let right: usize = if to < b.cols { to } else { b.cols };
+    let bottom: usize = if last < b.rows { last } else { b.rows };
+    if from >= right || first >= bottom {
+        return NONE;
+    }
+    Block { col: b.col +% from, row: b.row +% first, cols: right - from, rows: bottom - first }
+}
+
+fn all_of(b: Block) -> Window {
+    Window {
+        left: b.col as% f64,
+        top: b.row as% f64,
+        right: (b.col +% b.cols) as% f64,
+        bottom: (b.row +% b.rows) as% f64,
+    }
+}
+
+impl Painter {
+    pub fn turn_to(&mut self, block: Block) {
+        let made = clear(block);
+        match made {
+            Ok(l) => {
+                self.brush.layer = l;
+            }
+            Err(e) => self.note(e),
+        }
+        self.window = shared(self.sheet, all_of(block));
+    }
+
+    pub fn drawn(&mut self) -> Result<Layer, Error> {
+        if let Some(e) = self.fault {
+            return Err(e);
+        }
+        if self.band.full {
+            return Err(Error::Memory);
+        }
+        let l = mem_replace(&mut self.brush.layer, nothing());
+        Ok(l)
+    }
+
+    /// Record the first failure.
+    fn note(&mut self, e: Error) {
+        if self.fault == None {
+            self.fault = Some(e);
+        }
+    }
+
+    fn frame(&self) -> Frame {
+        Frame { sheet: self.sheet, block: self.brush.layer.block, window: self.window }
+    }
+
+    /// Paint a path one way.
+    fn paint(&mut self, verbs: &[Verb], points: &[Point], job: &Job, color: Rgba)
+        uses alloc
+    {
+        let place = Place { map: self.map, size: 1.0, at: Point { x: 0.0, y: 0.0 } };
+        let frame = self.frame();
+        let mut own = ink(color);
+        if let Job::Line(s) = job {
+            own.opacity = own.opacity * density(&place, &s);
+        }
+        self.brush.ink = own;
+        trace(&verbs, &points, &place, &job, &frame, &mut self.band, &mut self.brush);
+    }
+
+    /// Draw the glyphs `from..to` along a baseline that begins at `o`.
+    fn line(&mut self, from: usize, to: usize, o: Point, turn: Turn, own: Ink)
+        uses alloc
+    {
+        if from > to {
+            return;
+        }
+        for i in from..to {
+            if i < self.letters.puts.len() {
+                let put = self.letters.puts[i];
+                let turned = Affine {
+                    a: put.unit * turn.cos,
+                    b: put.unit * turn.sin,
+                    c: -(put.unit * turn.sin),
+                    d: put.unit * turn.cos,
+                    e: o.x + put.x * turn.cos,
+                    f: o.y + put.x * turn.sin,
+                };
+                let map = compose(turned, self.map);
+                self.letter(put.shape, map, own);
+            }
+        }
+    }
+
+    /// Fill a glyph, whose outline `map` takes to pixels.
+    fn letter(&mut self, shape: usize, map: Affine, own: Ink)
+        uses alloc
+    {
+        if shape >= self.letters.shapes.len() {
+            return;
+        }
+        let around = self.letters.shapes[shape].around;
+        if let Some(r) = around {
+            let m = mapped(r, map);
+            let w = self.window;
+            if m.right <= w.left || m.left >= w.right || m.top <= w.top || m.bottom >= w.bottom {
+                return;
+            }
+            let frame = self.frame();
+            let place = Place { map: map, size: 1.0, at: Point { x: 0.0, y: 0.0 } };
+            let job = Job::Inside(false);
+            self.brush.ink = own;
+            trace(
+                &self.letters.shapes[shape].verbs,
+                &self.letters.shapes[shape].points,
+                &place,
+                &job,
+                &frame,
+                &mut self.band,
+                &mut self.brush,
+            );
+        }
+    }
+
+    /// Begin a group that shows something in the window `w`.
+    fn enter(
+        &mut self,
+        map: Affine,
+        w: Window,
+        own: bool,
+        opacity: f64,
+        mask: Vec<u16>,
+        block: Block,
+    )
+        uses alloc
+    {
+        let mut below = nothing();
+        if own {
+            let made = clear(block);
+            match made {
+                Ok(l) => {
+                    below = mem_replace(&mut self.brush.layer, l);
+                }
+                Err(e) => {
+                    self.note(e);
+                }
+            }
+        }
+        let o = Outer {
+            own: own,
+            below: below,
+            mask: mask,
+            opacity: opacity,
+            map: self.map,
+            window: self.window,
+        };
+        let done = push(&mut self.outer, o);
+        if let Err(e) = done {
+            self.note(e);
+        }
+        self.map = map;
+        self.window = w;
+    }
+
+    /// The coverage of a clip in the pixels of `block`.
+    fn covered(
+        &mut self,
+        verbs: &[Verb],
+        points: &[Point],
+        map: Affine,
+        rule: Rule,
+        block: Block,
+    ) -> Result<Vec<u16>, Error>
+        uses alloc
+    {
+        let Some(n) = product(block.cols, block.rows) else {
+            return Err(Error::Limit);
+        };
+        let cells = filled(n, 0u16)?;
+        let mut cover = Cover { cols: block.cols, cells: cells, at: 0 };
+        let place = Place { map: map, size: 1.0, at: Point { x: 0.0, y: 0.0 } };
+        // What lies outside is cut from the drawing in the group.
+        let frame = Frame { sheet: self.sheet, block: block, window: all_of(block) };
+        let job = Job::Inside(rule == Rule::EvenOdd);
+        trace(&verbs, &points, &place, &job, &frame, &mut self.band, &mut cover);
+        let made = mem_replace(&mut cover.cells, vec_new());
+        Ok(made)
+    }
+}
+
+/// The rectangle in pixels that a path is, if it is one with sides parallel to those of the picture.
+fn upright(verbs: &[Verb], points: &[Point], map: Affine) -> Option<Window> {
+    let n = points.len();
+    if (n != 4 && n != 5) || verbs.len() < n || verbs.len() > n + 1 {
+        return None;
+    }
+    for i in 0..verbs.len() {
+        let wanted = if i == 0 { Verb::Move } else { if i < n { Verb::Line } else { Verb::Close } };
+        if verbs[i] != wanted {
+            return None;
+        }
+    }
+    let a = apply(map, points[0]);
+    let b = apply(map, points[1]);
+    let c = apply(map, points[2]);
+    let d = apply(map, points[3]);
+    if n == 5 {
+        let e = points[4];
+        if e.x != points[0].x || e.y != points[0].y {
+            return None;
+        }
+    }
+    let first = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
+    let other = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+    if first || other {
+        let w = Window {
+            left: least(a.x, c.x),
+            top: least(a.y, c.y),
+            right: most_of(a.x, c.x),
+            bottom: most_of(a.y, c.y),
+        };
+        return Some(w);
+    }
+    None
+}
+
+impl Device for Painter {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {
+        // The y axis of a scene points upward.
+        self.map = Affine {
+            a: self.scale,
+            b: 0.0,
+            c: 0.0,
+            d: -self.scale,
+            e: 0.0,
+            f: self.scale * page.height,
+        };
+        self.outer = vec_new();
+        self.shapes = vec_new();
+        self.hidden = 0;
+        self.spans = 0;
+        if let Some(c) = self.ground {
+            let whole = ink(c);
+            ml_vec::fill(&mut self.brush.layer.pixels, whole.color);
+        }
+    }
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let made = shape(&verbs, &points);
+        match made {
+            Ok(s) => {
+                let done = push(&mut self.shapes, s);
+                if let Err(e) = done {
+                    self.note(e);
+                }
+            }
+            Err(e) => self.note(e),
+        }
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            return;
+        }
+        if let Some(f) = style.fill {
+            let job = Job::Inside(f.rule == Rule::EvenOdd);
+            self.paint(&verbs, &points, &job, f.color);
+        }
+        if let Some(s) = style.stroke {
+            let job = Job::Line(s);
+            self.paint(&verbs, &points, &job, s.color);
+        }
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        if self.hidden > 0 || symbol >= self.shapes.len() {
+            return;
+        }
+        let frame = self.frame();
+        let done = draw_marks(
+            &self.shapes[symbol],
+            &style,
+            &self.map,
+            &at,
+            &sizes,
+            &colors,
+            &frame,
+            &mut self.band,
+            &mut self.brush,
+        );
+        if let Err(e) = done {
+            self.note(e);
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            return;
+        }
+        let frame = self.frame();
+        let done = draw_image(
+            &image,
+            &samples,
+            &self.map,
+            &frame,
+            &mut self.band,
+            &mut self.brush.layer,
+        );
+        if let Err(e) = done {
+            self.note(e);
+        }
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {}
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let k = self.spans;
+        self.spans = k +% 1;
+        if self.hidden > 0 || k >= self.letters.ends.len() {
+            return;
+        }
+        let mut from: usize = 0;
+        if k > 0 {
+            from = self.letters.ends[k - 1];
+        }
+        let to = self.letters.ends[k];
+        let o = origin(&text);
+        let step = swing(text.turn, span.x, span.y);
+        let start = Point { x: o.x + step.x, y: o.y + step.y };
+        self.line(from, to, start, text.turn, ink(text.color));
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {}
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if self.hidden > 0 {
+            self.hidden = self.hidden +% 1;
+            return;
+        }
+        let map = compose(group.transform, self.map);
+        let mut own = group.opacity < 1.0;
+        let mut w = self.window;
+        let mut mask: Vec<u16> = vec_new();
+        let mut block = self.brush.layer.block;
+        if let Some(rule) = group.clip {
+            let square = upright(&verbs, &points, map);
+            match square {
+                Some(s) => {
+                    w = shared(w, s);
+                    block = touched(block, w);
+                }
+                None => {
+                    let around = bounds_of(&verbs, &points);
+                    match around {
+                        Some(r) => {
+                            let m = mapped(r, map);
+                            let part = Window {
+                                left: m.left,
+                                top: m.bottom,
+                                right: m.right,
+                                bottom: m.top,
+                            };
+                            block = touched(block, shared(w, part));
+                        }
+                        None => {
+                            block = NONE;
+                        }
+                    }
+                    if block.cols > 0 {
+                        own = true;
+                        let made = self.covered(&verbs, &points, map, rule, block);
+                        match made {
+                            Ok(v) => {
+                                mask = v;
+                            }
+                            Err(e) => self.note(e),
+                        }
+                    }
+                }
+            }
+        } else {
+            block = touched(block, w);
+        }
+        if block.cols == 0 || block.rows == 0 || is_empty(w) || group.opacity == 0.0 {
+            self.hidden = 1;
+            return;
+        }
+        self.enter(map, w, own, group.opacity, mask, block);
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        if self.hidden > 0 {
+            self.hidden = self.hidden - 1;
+            return;
+        }
+        let n = self.outer.len();
+        if n == 0 {
+            return;
+        }
+        let mut o = vec_remove(&mut self.outer, n - 1);
+        self.map = o.map;
+        self.window = o.window;
+        if o.own {
+            let below = mem_replace(&mut o.below, nothing());
+            let above = mem_replace(&mut self.brush.layer, below);
+            self.brush.layer.join(&above, &o.mask, o.opacity);
+        }
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}
+
+fn shape(verbs: &[Verb], points: &[Point]) -> Result<Shape, Error>
+    uses alloc
+{
+    let mut v: Vec<Verb> = vec_new();
+    for i in 0..verbs.len() {
+        push(&mut v, verbs[i])?;
+    }
+    let mut p: Vec<Point> = vec_new();
+    for i in 0..points.len() {
+        push(&mut p, points[i])?;
+    }
+    Ok(Shape { verbs: v, points: p, around: bounds_of(&verbs, &points) })
+}

@@ -104,7 +104,7 @@ verify_imports() {
     jq -cnS --arg phase "$1" --slurpfile bound "$2" --slurpfile compiled "$3" \
         '{$phase,bound:$bound[0],compiled:$compiled[0]}' >"$work/inputs"
     "$driver" imports "$work/inputs" >"$work/pair"
-    "$MAKOTO_MODULE_IDENTITY" compare "$work/pair" >/dev/null
+    confirm "$MAKOTO_MODULE_IDENTITY" compare "$work/pair"
 }
 models() {
     sh "$release/crc_schedule/linked.sh" "$work/image" "$phase" "$@" >"$work/models"

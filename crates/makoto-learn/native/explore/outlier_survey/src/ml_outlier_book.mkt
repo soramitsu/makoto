@@ -1,0 +1,188 @@
+use ml_outlier::spread;
+use ml_real::NAN;
+use ml_vec::{filled, product, push};
+
+pub fn excuse(book: &mut Book, number: usize, rule: Rule, column: usize, state: State) -> Result<
+    (),
+    Error,
+> {
+    let o = Outcome {
+        number: number,
+        rule: rule,
+        column: column,
+        state: state,
+        threshold: NAN,
+        flagged: 0,
+        used: 0,
+        missing: 0,
+    };
+    push(&mut book.outcomes, o)
+}
+
+fn mark(marks: &mut [bool], row: usize, number: usize) {
+    let at = (row as u128) * 7 + (number as u128);
+    if at < marks.len() as u128 {
+        marks[at as usize] = true;
+    }
+}
+
+fn number_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+pub fn enter(book: &mut Book, number: usize, column: usize, values: &[f64], f: &Flagged) -> Result<
+    (),
+    Error,
+> {
+    let o = Outcome {
+        number: number,
+        rule: f.rule,
+        column: column,
+        state: State::Ran,
+        threshold: f.threshold,
+        flagged: f.rows.len(),
+        used: f.used,
+        missing: f.missing,
+    };
+    push(&mut book.outcomes, o)?;
+    for k in 0..f.rows.len() {
+        let row = f.rows[k];
+        let one = Finding {
+            row: row,
+            number: number,
+            rule: f.rule,
+            column: column,
+            value: number_at(&values, row),
+            score: number_at(&f.scores, row),
+            threshold: f.threshold,
+        };
+        push(&mut book.findings, one)?;
+        mark(&mut book.marks, row, number);
+    }
+    Ok(())
+}
+
+pub fn enter_scaled(
+    book: &mut Book,
+    number: usize,
+    column: usize,
+    values: &[f64],
+    f: &Flagged,
+) -> Result<(), Error> {
+    let flat = match f.limits {
+        Some(l) => l.scale == 0.0,
+        None => false,
+    };
+    if flat {
+        return excuse(&mut book, number, f.rule, column, State::NoScale);
+    }
+    enter(&mut book, number, column, &values, &f)
+}
+
+pub fn refuse(book: &mut Book, number: usize, rule: Rule, e: Error, state: State) -> Result<
+    (),
+    Error,
+> {
+    match e {
+        Error::Domain => excuse(&mut book, number, rule, ALL, state),
+        Error::Memory => Err(e),
+        Error::Io(_) => Err(e),
+        Error::Format(_) => Err(e),
+        Error::Shape => Err(e),
+        Error::Limit => Err(e),
+    }
+}
+
+pub fn enter_rows(
+    book: &mut Book,
+    number: usize,
+    f: &Flagged,
+    complete: &[usize],
+    n: usize,
+) -> Result<(), Error> {
+    let wide = spread(&f, &complete, n)?;
+    let none: [f64; 0] = [];
+    enter(&mut book, number, ALL, &none, &wide)
+}
+
+/// The number of marks in each group of seven.
+fn count_marks(marks: &[bool], counts: &mut [usize])
+    ensures counts.len() == old(counts).len()
+{
+    for k in 0..marks.len()
+        invariant counts.len() == old(counts).len()
+    {
+        if marks[k] && k / 7 < counts.len() {
+            counts[k / 7] = counts[k / 7] +% 1;
+        }
+    }
+}
+
+lemma within_pushed(t: Seq<usize>, s: Seq<usize>, x: usize, bound: int)
+    requires t == s.push(x)
+    requires within(s, bound) && x < bound
+    ensures within(t, bound)
+{}
+
+/// Append the rows with the count `wanted`.
+fn append_rows(counts: &[usize], wanted: usize, v: &mut Vec<usize>) -> Result<(), Error>
+    uses alloc
+    requires within(v@, counts.len())
+    ensures within(v@, counts.len())
+{
+    for i in 0..counts.len()
+        invariant within(v@, counts.len())
+    {
+        if counts[i] == wanted {
+            ghost let before = v@;
+            push(&mut v, i)?;
+            proof {
+                within_pushed(v@, before, i, counts.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn ordered(counts: &[usize]) -> Result<Vec<usize>, Error> {
+    let mut v: Vec<usize> = vec_new();
+    for c in 0..7usize
+        invariant within(v@, counts.len())
+    {
+        append_rows(&counts, 7 - c, &mut v)?;
+    }
+    Ok(v)
+}
+
+/// Seven marks for each row.
+fn blank_marks(rows: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    match product(rows, 7) {
+        Some(n) => filled(n, false),
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn describe_state(b: &mut Buffer, state: State) {
+    match state {
+        State::Ran => b.text("ran"),
+        State::Constant => b.text("nothing varies"),
+        State::TooFew => b.text("too few rows"),
+        State::NoScale => b.text("half of the values are equal"),
+        State::Flat => b.text("half of the rows lie in a flat space"),
+        State::TooMany => b.text("more rows than the plan allows"),
+        State::Overflow => b.text("the numbers are too large"),
+    }
+}
+
+pub fn open_book(rows: usize) -> Result<Book, Error> {
+    let marks = blank_marks(rows)?;
+    Ok(Book { outcomes: vec_new(), findings: vec_new(), marks: marks })
+}
+
+pub fn counted(marks: &[bool], rows: usize) -> Result<Vec<usize>, Error> {
+    let mut counts = filled(rows, 0usize)?;
+    count_marks(&marks, &mut counts);
+    Ok(counts)
+}

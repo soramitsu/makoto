@@ -1,0 +1,308 @@
+mod cmd_fault;
+mod cmd_frame;
+mod cmd_json;
+mod cmd_options;
+mod cmd_order;
+mod cmd_sha256;
+mod cmd_table;
+mod cmd_utf8;
+mod cmd_value;
+mod learn_config;
+mod learn_induction_program;
+mod ml_buffer;
+mod ml_error;
+mod ml_text;
+mod ml_vec;
+
+use cmd_fault::Fault;
+use cmd_frame::{console, receive, send};
+use cmd_options::{Hidden, Length, Options, Policy, Prior, Structure, parse, exact, put_target};
+use cmd_sha256::{put_hash, put_source};
+use cmd_table::{Table, decode, needs_exact, put_type};
+use learn_induction_program::{Checks, Ranking};
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_text::{Span, split};
+use ml_vec::{copied, push};
+
+/// Answer cases until the input ends. Each is a message of kind 129 with arguments, one in a
+/// line, of kind 132 with the text of a table, or of kind 133 with bytes to hash. The answer says
+/// what the learner made of it. A test of the host compares every answer with the learner written
+/// in Rust.
+fn main() -> u8
+    uses io, alloc
+{
+    let mut from = console();
+    for case in 0..usize::MAX {
+        let next = receive(&mut from);
+        match next {
+            Ok(frame) => {
+                let mut b = Buffer::new();
+                if frame.kind == 129 {
+                    let done = options(&frame.payload, &mut b);
+                    if done == Err(Error::Memory) {
+                        return 4;
+                    }
+                } else if frame.kind == 132 {
+                    table(&frame.payload, &mut b);
+                } else {
+                    put_hash("", &frame.payload, &mut b);
+                }
+                let sent = reply(b);
+                if !sent {
+                    return 3;
+                }
+            }
+            Err(e) => {
+                return if e == Fault::Closed { 0 } else { 2 };
+            }
+        }
+    }
+    0
+}
+
+fn reply(b: Buffer) -> bool
+    uses io, alloc
+{
+    let done = b.finish();
+    match done {
+        Ok(s) => {
+            let sent = send(1, &s);
+            match sent {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn arguments(s: &[u8], parts: &[Span]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut args: Vec<Vec<u8>> = vec_new();
+    for i in 0..parts.len() {
+        let at = parts[i];
+        if at.start <= at.end && at.end <= s.len() {
+            let arg = copied::<u8>(&s[at.start..at.end])?;
+            push(&mut args, arg)?;
+        }
+    }
+    Ok(args)
+}
+
+fn options(s: &[u8], b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let parts = split(&s, 10)?;
+    let args = arguments(&s, &parts)?;
+    let mut why = Buffer::new();
+    let o = parse(&args, &mut why);
+    if exact(&args) {
+        b.text("exact ");
+    }
+    match o {
+        Some(o) => {
+            put_target(&args, &o, &mut b);
+            show(&args, &o, &mut b);
+        }
+        None => {
+            b.text("refused: ");
+            let reason = why.finish()?;
+            b.text(&reason);
+        }
+    }
+    Ok(())
+}
+
+fn put_number(name: &[u8], n: usize, b: &mut Buffer)
+    uses alloc
+{
+    b.text(&name);
+    b.uint(n as u64);
+}
+
+fn put_argument(name: &[u8], args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+{
+    b.text(&name);
+    if i == 0 {
+        b.byte(45);
+    } else if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+fn put_optional(name: &[u8], x: Option<u64>, b: &mut Buffer)
+    uses alloc
+{
+    b.text(&name);
+    match x {
+        Some(n) => b.uint(n),
+        None => b.byte(45),
+    }
+}
+
+fn show(args: &[Vec<u8>], o: &Options, b: &mut Buffer)
+    uses alloc
+{
+    if o.target == 0 {
+        b.text(" (implicit)");
+    }
+    put_argument(" item ", &args, o.item, &mut b);
+    put_argument(" examples ", &args, o.examples, &mut b);
+    put_argument(" out ", &args, o.out, &mut b);
+    put_argument(" keys ", &args, o.keys, &mut b);
+    put_number(" error ", o.max_error as usize, &mut b);
+    put_argument(" wide ", &args, o.wide_error, &mut b);
+    put_argument(" inputs ", &args, o.inputs, &mut b);
+    put_optional(" samples ", o.samples, &mut b);
+    put_optional(" probes ", o.probes, &mut b);
+    put_optional(" hops ", o.hops, &mut b);
+    match o.prior {
+        Some(p) => {
+            if p == Prior::Subunit {
+                put_number(" subunit ", o.shift[0] as usize, &mut b);
+                put_number(",", o.shift[1] as usize, &mut b);
+            } else {
+                b.text(" clipped");
+            }
+        }
+        None => {}
+    }
+    match o.hidden {
+        Hidden::Adaptive => {}
+        Hidden::Compare => b.text(" compare"),
+        Hidden::Fixed(n) => put_optional(" width ", Some(n), &mut b),
+    }
+    match o.architecture {
+        Some(a) => {
+            b.byte(32);
+            a.name(&mut b);
+        }
+        None => {}
+    }
+    match o.structure {
+        Structure::Auto => {}
+        Structure::BitTree => b.text(" bit-tree"),
+        Structure::Gnn => b.text(" gnn"),
+        Structure::Fold => b.text(" fold"),
+    }
+    put_argument(" stop ", &args, o.stop, &mut b);
+    match o.length {
+        Length::Aligned => {}
+        Length::Learned => b.text(" learned"),
+        Length::Sequence => b.text(" sequence"),
+        Length::Stream => b.text(" stream"),
+        Length::Stop => b.text(" stop"),
+        Length::Predicate => b.text(" predicate"),
+        Length::Function => b.text(" function"),
+        Length::Generalize => b.text(" generalize"),
+    }
+    put_argument(" equivalence ", &args, o.equivalence, &mut b);
+    match o.native {
+        Some(x) => {
+            if x {
+                b.text(" native");
+            } else {
+                b.text(" static");
+            }
+        }
+        None => {}
+    }
+    b.byte(32);
+    o.objective.name(&mut b);
+    match o.policy {
+        Policy::Numeric => {}
+        Policy::Discover => b.text(" discover"),
+        Policy::Representation => b.text(" representation"),
+        Policy::Induce => {
+            b.text(" induce ranking ");
+            match o.ranking {
+                Some(r) => match r {
+                    Ranking::Size => b.text("size"),
+                    Ranking::Learned => b.text("learned"),
+                    Ranking::Adaptive => b.text("adaptive"),
+                },
+                None => b.byte(45),
+            }
+            b.text(" counterexamples ");
+            match o.counterexamples {
+                Some(c) => match c {
+                    Checks::Off => b.text("off"),
+                    Checks::Auto => b.text("auto"),
+                    Checks::Opaque => b.text("opaque"),
+                    Checks::Bit => b.text("bit"),
+                    Checks::Feedback => b.text("feedback"),
+                    Checks::Guided => b.text("guided"),
+                    Checks::Exhaustive => b.text("exhaustive"),
+                    Checks::Boundary => b.text("boundary"),
+                },
+                None => b.byte(45),
+            }
+            match o.probe_limit {
+                Some(n) => put_number(" limit ", n, &mut b),
+                None => b.text(" limit -"),
+            }
+            put_argument(" values ", &args, o.probe_values, &mut b);
+        }
+        Policy::Memory => b.text(" memory"),
+    }
+    if o.warm {
+        b.text(" warm");
+    }
+}
+
+fn table(s: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    if needs_exact(&s) {
+        b.text("exact ");
+    }
+    let mut why = Buffer::new();
+    let t = decode(&s, &mut why);
+    match t {
+        Some(t) => {
+            put_source(&s, &mut b);
+            rows(&t, &mut b);
+        }
+        None => {
+            b.text("refused: ");
+            let reason = why.finish();
+            match reason {
+                Ok(r) => b.text(&r),
+                Err(_) => b.text("memory"),
+            }
+        }
+    }
+}
+
+fn rows(t: &Table, b: &mut Buffer)
+    uses alloc
+{
+    if t.declared_inputs {
+        b.text(" inputs");
+    }
+    if t.declared_output {
+        b.text(" output");
+    }
+    for i in 0..t.types.len() {
+        if i == t.inputs {
+            b.text(" ->");
+        }
+        b.byte(32);
+        put_type(t.types[i], &mut b);
+    }
+    put_number("; ", t.count, &mut b);
+    put_number(" ", t.inputs, &mut b);
+    put_number(" ", t.outputs, &mut b);
+    for i in 0..t.rows.len() {
+        b.byte(32);
+        b.sint(t.rows[i]);
+    }
+    b.text(" ->");
+    for i in 0..t.labels.len() {
+        b.byte(32);
+        b.sint(t.labels[i]);
+    }
+}

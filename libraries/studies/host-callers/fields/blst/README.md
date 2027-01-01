@@ -1,34 +1,34 @@
 # BLS min-pk comparison
 
-Run `python3 -B ../check.py --package blst --controls` from this directory
-with Python 3.11 or newer and a C11 compiler. The [runner](../check.py)
-first checks the complete trial. Three tests still have open assertions
-and are exercised separately at runtime. Only the [isolated package](../README.md)
-can emit C and build a local release.
+The [runner](../check.sh) with `blst` checks the complete trial, the
+[isolated package](../README.md) and this comparison. Three tests still have
+open assertions. They are exercised at runtime only.
 
-To repeat just the C comparison, supply the generated library JSON and
-release Core from the same isolated package. Set `BLST` to that package
-directory and run
+To repeat just the comparison, set `BLST` to the trial export of `blst`, with
+`sha2` beside it, and `BIN` to the Makoto tools. From this directory run
 
 ```sh
-set -eu
-work=$(mktemp -d)
-makotoc emit-c --library-json "$BLST" > "$work/lib.json"
-python3 -B check.py --library-json "$work/lib.json" --core "$BLST/target/release/blst"
+sh compare.sh "$BLST"
 ```
 
-Use `--cc /path/to/cc` to choose the compiler. The check builds a temporary
-shared library, calls all eight public functions and emits a JSON count by
-category. A mismatch fails the run. No Cargo build or network access is
-needed. The C source is compiled and loaded into this process, so use
-artifacts generated locally by the compiler.
+The [script](compare.sh) runs the seven original tests, calls all eight public
+functions and emits a JSON count by category. A mismatch fails the run. The
+default build [leaves out](../../plain.awk) the contracts and loop invariants
+of the scratch copy, as a release does. With `CHECKED=1` it evaluates them,
+except that the postcondition of SHA-2's `update` skips calls with more than
+1,000 bytes and its loop invariant the bytes after those. A recursive model
+can go [1,024 levels](../../../../../toolchain/README.md) deep, and that one
+needs a level for each byte. `SANITIZE=1` adds the address and undefined
+behavior sanitizers.
 
 ## What the check covers
 
 - The Rust reference supplies 205 key decisions and 83 common-message
   aggregate decisions. The latter include 41 consensus vectors, six rejection
   cases and 36 cases generated for committees of one through 31 members.
-  The generator checks Rust against the recorded consensus decisions.
+  The generator checks Rust against the recorded consensus decisions. No key
+  is wrong only in its infinity flag. The contract of `decompress_key` covers
+  that flag, and one of the [source edits](controls.tsv) removes its test.
 - Additional Rust signatures exercise messages of 0 through 1,025 bytes,
   augmentation, prefixes and domain tags on both sides of the 255-byte
   threshold. Group tests cover repeated signers across different digests,
@@ -38,45 +38,34 @@ artifacts generated locally by the compiler.
 - A 31-key roster checks insertion order, independently decoded coordinates,
   refusal without state changes, each bitmap width and sparse selection.
   Invalid high bits in a stored digit must be rejected before narrowing.
-- Test adapters appended to the emitted C use the Core function indices to
-  call private arithmetic routines. Python recomputes the prime from the
-  curve parameter, checks 7,377 operand pairs per base-field operation and
-  compares the degree-12 extension with polynomials modulo
-  `w^12 - 2w^6 + 2`. This checks multiplication, squaring and both
-  Frobenius maps. Python also checks all 193 valid offsets into four wide
-  inputs and compares SHA-256 message expansion with `hashlib`.
+- [Accessors](access.mkt) appended to the scratch copy call private
+  arithmetic routines. The [reference](reference.mkt) recomputes the prime
+  from the curve parameter, checks 7,377 operand pairs per base-field
+  operation with exact integers and compares the degree-12 extension with
+  polynomials modulo `w^12 - 2w^6 + 2`. This checks multiplication, squaring
+  and both Frobenius maps. It also checks all 193 valid offsets into four wide
+  inputs and compares SHA-256 message expansion with the standard library. The
+  random operands are those of the earlier Python tool.
 
 These are finite execution checks. They do not prove the cryptographic
 implementation or extend the native proof coverage. Committee authentication
 and proof-of-possession admission belong to the caller.
 
-## Rebuild the reference fixtures
+## Reference fixtures
 
-Use `conformance` from the [pinned blst source](../../../../export-sources.toml)
-at `3a267e71109ef71233c265c1866b9a0476d32690`. The consensus vectors in
-`fixtures.json` come from ethereum/bls12-381-tests v0.1.2,
-`89ff3a86f1a9b89a555495f7535c853cda589320`, under CC0-1.0 as recorded in
-`conformance/vectors/NOTICE`. Generated signatures use deterministic public
-test inputs. The 31 roster keys, nine single signatures and ten group
-signatures are archived in `fixtures.json`. They came from `blst` 0.3.17
-through a generator that revision `7d15a0616` still holds as
-`libraries/studies/host-callers/fields/blst/extra.rs`. The generator below
-takes them from the archive after checking its SHA-256. It recomputes all
-the key and aggregate decisions with the pinned external reference. The
-included Cargo lock keeps `blst` at 0.3.17 and differs
-from the pinned lock only in the build tools `cc` (1.13.0) and
-`find-msvc-tools` (0.1.17), which were available offline.
+[fixtures.json](fixtures.json) holds the reference vectors. Its SHA-256 is
+`168d6d7bdeb87d3b91c4887dbb5e62d8bbdffbe58a43f87307bfc5f4a1d4c6a8`. They
+come from two sources, neither of which uses the Makoto code.
 
-The reference is `reference.rs` of the pinned source, a Rust program that this
-repository cannot build. To recompute the decisions, build it with the tools of
-that library and this lock, set `REFERENCE` to the program and run
+* The consensus vectors are from ethereum/bls12-381-tests v0.1.2,
+  `89ff3a86f1a9b89a555495f7535c853cda589320`, under CC0-1.0 as recorded in
+  `conformance/vectors/NOTICE` of the [pinned blst source](../../../../export-sources.toml)
+  at `3a267e71109ef71233c265c1866b9a0476d32690`.
+* The generated signatures use deterministic public test inputs. The `blst`
+  crate 0.3.17 produced and verified them, through `conformance/reference.rs`
+  of the same source and `extra.rs` in this directory.
 
-```sh
-set -eu
-out=$(mktemp -d)
-python3 -B generate.py --conformance "$BLST/conformance" \
-    --reference "$REFERENCE" --archive fixtures.json --output "$out/fixtures.json"
-cmp fixtures.json "$out/fixtures.json"
-```
+`extra.rs`, `generate.py` and their Cargo lock are in the history at
+revision `924fb0a69`.
 
-`check.py` verifies the fixture SHA-256 before loading any vectors.
+`compare.mkt` verifies the fixture SHA-256 before loading any vectors.

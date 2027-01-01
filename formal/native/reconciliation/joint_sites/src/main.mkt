@@ -1,0 +1,593 @@
+// Read the sites of the joint model that the shift, block-size and tag
+// proofs assume, and name the memory trial behind a refused comparison.
+//
+//   arithmetic RUNTIME MODEL SPANS
+//       Check the repaired shift helper and all eight callers. The result
+//       maps each caller to its operands and body digest.
+//   stubs BODIES BASE FIRST SECOND
+//       BODIES holds the two size choices and the tag reader of the model.
+//       BASE is v8_base.sail. FIRST and SECOND are the Sail size choices.
+//   outside NAME MODEL SPANS CHANGED CHANGED_SPANS
+//       Two models may differ in the function NAME only.
+//   refusal TRIALS LABEL INDEX DETAIL
+//       Print the trial at INDEX as the earlier host displayed it.
+//   frames DIR COUNT SUFFIX...
+//       Join DIR/00000.SUFFIX, ... for the first COUNT trials. Each part
+//       has its little-endian 64-bit length in front.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::checked;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// Report a failed comparison. The empty reply marks it as reported.
+fn refuse(reason: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    eprint_bytes(&reason);
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+    Some(vec_new())
+}
+
+fn search(text: &[u8], word: &[u8], start: usize) -> usize
+    ensures result <= text.len()
+    ensures result < text.len() ==> word.len() <= text.len()-result
+{
+    if word.len() == 0 || word.len() > text.len() || start > text.len() { return text.len(); }
+    let last = text.len()-word.len();
+    let mut i = start;
+    while i <= last
+        invariant word.len() <= text.len() && last == text.len()-word.len()
+        decreases text.len()-i
+    {
+        if text[i] == word[0] {
+            if starts_with(&text[i..text.len()],&word) { return i; }
+        }
+        i += 1;
+    }
+    text.len()
+}
+
+fn holds(text: &[u8], word: &[u8]) -> bool { search(&text,&word,0) < text.len() }
+
+// Occurrences that do not overlap.
+fn occurrences(text: &[u8], word: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len() invariant n <= pos decreases text.len()-pos {
+        let at = search(&text,&word,pos);
+        if at >= text.len() || at < pos || word.len() == 0 { return n; }
+        n += 1;
+        if word.len() > text.len()-at { return n; }
+        pos = at+word.len();
+    }
+    n
+}
+
+// Find each term after the end of the previous one. Return the number of
+// terms found.
+fn sequence(text: &[u8], terms: &Pool) -> Option<usize> uses alloc {
+    let mut pos = 0usize;
+    for i in 0usize..size(&terms) {
+        let term = entry(&terms,i)?;
+        let at = search(&text,&term,pos);
+        if at >= text.len() || term.len() > text.len()-at { return Some(i); }
+        pos = at+term.len();
+    }
+    Some(size(&terms))
+}
+
+fn ordered(text: &[u8], terms: &Pool) -> Option<bool> uses alloc,io {
+    let n = sequence(&text,&terms)?;
+    if n < size(&terms) {
+        let missing = entry(&terms,n)?;
+        eprint_bytes(b"missing ");
+        eprint_bytes(&missing);
+        eprint_bytes(b"\n");
+        return Some(false);
+    }
+    Some(true)
+}
+
+fn word(c: u8) -> bool {
+    c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+}
+
+fn word_end(text: &[u8], start: usize) -> usize
+    requires start <= text.len()
+    ensures start <= result && result <= text.len()
+{
+    let mut i = start;
+    while i < text.len() && word(text[i])
+        invariant start <= i && i <= text.len()
+        decreases text.len()-i
+    { i += 1; }
+    i
+}
+
+fn slice(text: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > text.len() { return None; }
+    std::bytes::copy(&text[a..b])
+}
+
+struct Shift { target: Vec<u8>, source: Vec<u8>, amount: Vec<u8> }
+
+// arith_shiftr(&TARGET, SOURCE, AMOUNT);
+fn operands(text: &[u8], start: usize) -> Option<Shift> uses alloc {
+    if start > text.len() { return None; }
+    let head = b"arith_shiftr(&";
+    if !starts_with(&text[start..text.len()],&head) || head.len() > text.len()-start { return None; }
+    let a = start+head.len();
+    let b = word_end(&text,a);
+    if b == a || !starts_with(&text[b..text.len()],b", ") || text.len()-b < 2 { return None; }
+    let c = b+2;
+    let d = word_end(&text,c);
+    if d == c || !starts_with(&text[d..text.len()],b", ") || text.len()-d < 2 { return None; }
+    let e = d+2;
+    let f = word_end(&text,e);
+    if f == e || !starts_with(&text[f..text.len()],b");") { return None; }
+    let target = slice(&text,a,b)?;
+    let source = slice(&text,c,d)?;
+    let amount = slice(&text,e,f)?;
+    Some(Shift { target: target, source: source, amount: amount })
+}
+
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,&b);
+    put(&mut out,&c);
+    finish(out)
+}
+
+fn term(terms: &mut Pool, a: &[u8], b: &[u8], c: &[u8]) -> Option<()> uses alloc {
+    let text = joined(&a,&b,&c)?;
+    intern(&mut terms,&text)?;
+    Some(())
+}
+
+// The operations around one call of the shift helper, in order.
+fn steps(shift: &Shift, field: bool) -> Option<Pool> uses alloc {
+    let mut terms = pool();
+    if !field {
+        term(&mut terms,b"RECREATE(lbits)(&",&shift.source,b");")?;
+        term(&mut terms,b"CONVERT_OF(lbits, sbits)(&",&shift.source,b",")?;
+    }
+    term(&mut terms,b"RECREATE(lbits)(&",&shift.target,b");")?;
+    let head = joined(b"arith_shiftr(&",&shift.target,b", ")?;
+    let tail = joined(&shift.source,b", ",&shift.amount)?;
+    term(&mut terms,&head,&tail,b");")?;
+    if field { term(&mut terms,b"COPY(lbits)(&((&zgsz355)->ztup0), ",&shift.target,b");")?; }
+    else { term(&mut terms,b"CONVERT_OF(sbits, lbits)(",&shift.target,b", true);")?; }
+    Some(terms)
+}
+
+fn helper() -> Option<Pool> uses alloc {
+    let mut terms = pool();
+    intern(&mut terms,b"void CREATE(lbits)(lbits *rop)")?;
+    intern(&mut terms,b"rop->bits = (mpz_t *)sail_malloc(sizeof(mpz_t));")?;
+    intern(&mut terms,b"mpz_init(*rop->bits);")?;
+    intern(&mut terms,b"void RECREATE(lbits)(lbits *rop)")?;
+    intern(&mut terms,b"mpz_set_ui(*rop->bits, 0);")?;
+    intern(&mut terms,b"void CONVERT_OF(lbits, sbits)(")?;
+    intern(&mut terms,b"mpz_set_ui(*rop->bits, op.bits & safe_rshift(UINT64_MAX, 64 - op.len));")?;
+    intern(&mut terms,b"sbits CONVERT_OF(sbits, lbits)(")?;
+    intern(&mut terms,b"rop.bits = mpz_get_ui(*op.bits);")?;
+    intern(&mut terms,b"fbits safe_rshift(")?;
+    intern(&mut terms,b"if (n >= 64) {")?;
+    intern(&mut terms,b"return 0ul;")?;
+    intern(&mut terms,b"return x >> n;")?;
+    Some(terms)
+}
+
+// One line after a line feed that consists of HEAD, a slot and TAIL. The
+// result is the number of slots for any other line.
+fn declared(model: &[u8], start: usize, head: &[u8], tail: &[u8], slots: &Pool) -> usize {
+    let none = size(&slots);
+    if start > model.len() || head.len() > model.len()-start { return none; }
+    if !starts_with(&model[start..model.len()],&head) { return none; }
+    let a = start+head.len();
+    let b = word_end(&model,a);
+    if tail.len() > model.len()-b || !starts_with(&model[b..model.len()],&tail) { return none; }
+    let stop = b+tail.len();
+    if stop < model.len() && model[stop] != 10 { return none; }
+    match std::byte_pool::locate(&slots,&model[a..b]) { Some(id) => id, None => none, }
+}
+
+fn tally(counts: &mut Vec<usize>, at: usize) -> Option<()> {
+    if at < counts.len() {
+        if counts[at] > 1000000 { return None; }
+        counts[at] += 1;
+    }
+    Some(())
+}
+
+fn zeros(n: usize) -> Option<Vec<usize>> uses alloc {
+    let mut counts: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let ok = vec_try_reserve(&mut counts,1);
+        if !ok { return None; }
+        vec_push(&mut counts,0);
+    }
+    Some(counts)
+}
+
+fn every(counts: &[usize], wanted: usize) -> bool {
+    let mut same = true;
+    for i in 0usize..counts.len() { same = same && counts[i] == wanted; }
+    same
+}
+
+// Each slot is declared, created and killed exactly once.
+fn lifecycle(model: &[u8], slots: &Pool) -> Option<bool> uses alloc {
+    let total = size(&slots);
+    let mut made = zeros(total)?;
+    let mut created = zeros(total)?;
+    let mut killed = zeros(total)?;
+    let mut i = 0usize;
+    while i < model.len() decreases model.len()-i {
+        let start = i+1;
+        if model[i] == 10 && start < model.len() {
+            if model[start] == 108 {
+                let one = declared(&model,start,b"lbits ",b";",&slots);
+                tally(&mut made,one)?;
+            }
+            if model[start] == 32 {
+                let two = declared(&model,start,b"  CREATE(lbits)(&",b");",&slots);
+                tally(&mut created,two)?;
+                let three = declared(&model,start,b"  KILL(lbits)(&",b");",&slots);
+                tally(&mut killed,three)?;
+            }
+        }
+        i += 1;
+    }
+    Some(every(&made,1) && every(&created,1) && every(&killed,1))
+}
+
+// The lengths, first and last bytes of the slots exclude most words.
+struct Shape { lengths: [bool;256], first: [bool;256], last: [bool;256] }
+
+fn shape(slots: &Pool) -> Option<Shape> uses alloc {
+    let mut out = Shape { lengths: [false;256], first: [false;256], last: [false;256] };
+    for i in 0usize..size(&slots) {
+        let name = entry(&slots,i)?;
+        if name.len() == 0 || name.len() > 255 { return None; }
+        out.lengths[name.len()] = true;
+        out.first[name[0] as usize] = true;
+        out.last[name[name.len()-1] as usize] = true;
+    }
+    Some(out)
+}
+
+// The longest suffix of a word that names a slot.
+fn slot(text: &[u8], slots: &Pool, shape: &Shape) -> usize {
+    let mut n = if text.len() > 255 { 255usize } else { text.len() };
+    while n > 0 invariant n <= 255 && n <= text.len() decreases n {
+        let from = text.len()-n;
+        if shape.lengths[n] && shape.first[text[from] as usize] {
+            match std::byte_pool::locate(&slots,&text[from..text.len()]) {
+                Some(id) => { return id; },
+                None => { },
+            }
+        }
+        n -= 1;
+    }
+    size(&slots)
+}
+
+// Every use of a slot belongs to one of the six checked operations.
+fn uses_each(model: &[u8], slots: &Pool) -> Option<bool> uses alloc {
+    let mut counts = zeros(size(&slots))?;
+    let known = shape(&slots)?;
+    let mut i = 0usize;
+    while i < model.len() decreases model.len()-i {
+        if !word(model[i]) { i += 1; continue; }
+        let stop = word_end(&model,i);
+        if stop <= i { return None; }
+        if known.last[model[stop-1] as usize] {
+            let id = slot(&model[i..stop],&slots,&known);
+            tally(&mut counts,id)?;
+        }
+        i = stop;
+    }
+    Some(every(&counts,6))
+}
+
+fn span(spans: &[u8], pos: usize, limit: usize) -> Option<[usize;2]> uses alloc {
+    let ends = array_offsets(&spans,pos)?;
+    if ends.len() != 2 { return None; }
+    let a = unsigned(&spans,ends[0])?;
+    let b = unsigned(&spans,ends[1])?;
+    if a > b || b > limit as u64 { return None; }
+    Some([a as usize,b as usize])
+}
+
+fn described(shift: &Shift, body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let id = std::sha256::hex(&body);
+    let mut row: Vec<u8> = vec_new();
+    add(&mut row,b"dst",&shift.target,true)?;
+    add(&mut row,b"src",&shift.source,true)?;
+    add(&mut row,b"amount",&shift.amount,true)?;
+    add(&mut row,b"body",&id,true)?;
+    let doc = object(&row)?;
+    std::json_order::sorted_ascii(&doc)
+}
+
+fn arithmetic(runtime: &[u8], model: &[u8], spans: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let terms = helper()?;
+    let whole = ordered(&runtime,&terms)?;
+    if !whole { return Some(vec_new()); }
+    let table = index(&spans,0)?;
+    let mut rows: Vec<u8> = vec_new();
+    let mut slots = pool();
+    let mut calls = 0usize;
+    let mut wanted = 0usize;
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let range = span(&spans,table.keys[i].value,model.len())?;
+        let a = range[0];
+        let b = range[1];
+        if a > b || b > model.len() { return None; }
+        let at = search(&model[a..b],b"arith_shiftr(",0);
+        if at >= b-a { continue; }
+        let c = table.keys[i].start;
+        let d = table.keys[i].end;
+        if c > d || d > table.names.len() { return None; }
+        let name = std::bytes::copy(&table.names[c..d])?;
+        let body = std::bytes::copy(&model[a..b])?;
+        if occurrences(&body,b"arith_shiftr(") != 1 { return refuse(b"shift operands",b""); }
+        let shift = match operands(&body,at) {
+            Some(found) => found,
+            None => { return refuse(b"shift operands",b""); },
+        };
+        if equal(&shift.target,&shift.source) || equal(&shift.source,&shift.amount) ||
+            equal(&shift.target,&shift.amount) { return refuse(b"shift operands",b""); }
+        let field = equal(&name,b"zASR_C");
+        if field && !(equal(&shift.source,b"zx") && equal(&shift.amount,b"zshift")) {
+            return refuse(b"ASR_C operands",b"");
+        }
+        let around = steps(&shift,field)?;
+        let complete = ordered(&body,&around)?;
+        if !complete { return Some(vec_new()); }
+        let row = described(&shift,&body)?;
+        add(&mut rows,&name,&row,false)?;
+        if !equal(&shift.target,b"zx") {
+            intern(&mut slots,&shift.target)?;
+            if wanted > 65536 { return None; }
+            wanted += 1;
+        }
+        if !equal(&shift.source,b"zx") {
+            intern(&mut slots,&shift.source)?;
+            if wanted > 65536 { return None; }
+            wanted += 1;
+        }
+        if calls > 65536 { return None; }
+        calls += 1;
+    }
+    if calls != 8 || occurrences(&model,b"arith_shiftr(") != 8 { return refuse(b"ASR coverage",b""); }
+    if wanted != 15 || size(&slots) != 15 { return refuse(b"scratch identifiers",b""); }
+    let bound = lifecycle(&model,&slots)?;
+    if !bound { return refuse(b"lbits lifecycle",b""); }
+    let counted = uses_each(&model,&slots)?;
+    if !counted { return refuse(b"extra shift scratch reference",b""); }
+    let doc = object(&rows)?;
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    concat(&sorted,b"\n")
+}
+
+fn choice(body: &[u8], temporary: &[u8], assignment: &[u8], target: &[u8]) -> Option<bool> uses alloc,io {
+    let mut terms = pool();
+    term(&mut terms,b"RECREATE(sail_int)(&",&temporary,b");")?;
+    intern(&mut terms,&assignment)?;
+    let head = joined(b"COPY(sail_int)((*(&",&target,b")), ")?;
+    term(&mut terms,&head,&temporary,b");")?;
+    ordered(&body,&terms)
+}
+
+fn body_of(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = index(&doc,0)?;
+    let at = get(&table,&name)?;
+    string(&doc,at)
+}
+
+fn stubs(bodies: &[u8], base: &[u8], first: &[u8], second: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let copy = body_of(&bodies,b"zCPYSizzeChoice")?;
+    let one = choice(&copy,b"zghz329000",b"CONVERT_OF(sail_int, mach_int)(&zghz329000, INT64_C(1));",
+        b"zcbz35786")?;
+    if !one { return Some(vec_new()); }
+    let set = body_of(&bodies,b"zSETSizzeChoice")?;
+    let two = choice(&set,b"zghz329011",b"COPY(sail_int)(&zghz329011, zAlignSizze);",b"zcbz35824")?;
+    if !two { return Some(vec_new()); }
+    let tag = body_of(&bodies,b"zAArch64_AllocationTagFromAddress")?;
+    let source = b"function AArch64_AllocationTagFromAddress tagged_address = {\n    return(tagged_address[59 .. 56])\n}";
+    if !holds(&base,&source) ||
+        !holds(&tag,b"safe_rshift(UINT64_MAX, 64 - 4) & (ztagged_address >> INT64_C(56))") {
+        return refuse(b"tag bits",b"");
+    }
+    let unknown = b"return(__UNKNOWN_integer())";
+    if !holds(&first,&unknown) || !holds(&second,&unknown) { return refuse(b"source choice",b""); }
+    std::bytes::copy(b"ok\n")
+}
+
+fn outside(name: &[u8], one: &[u8], spans: &[u8], two: &[u8], other: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let first = index(&spans,0)?;
+    let left = get(&first,&name)?;
+    let before = span(&spans,left,one.len())?;
+    let second = index(&other,0)?;
+    let right = get(&second,&name)?;
+    let after = span(&other,right,two.len())?;
+    let a = before[0];
+    let b = before[1];
+    let c = after[0];
+    let d = after[1];
+    if a > b || b > one.len() || c > d || d > two.len() { return None; }
+    if !equal(&one[0..a],&two[0..c]) || !equal(&one[b..one.len()],&two[d..two.len()]) {
+        return refuse(b"unrelated policy change",b"");
+    }
+    std::bytes::copy(b"ok\n")
+}
+
+// Python shows a string with quotes and an array as a tuple.
+fn shown(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 34 {
+        let text = string(&doc,pos)?;
+        put(&mut out,b"'");
+        put(&mut out,&text);
+        put(&mut out,b"'");
+        return Some(());
+    }
+    if doc[pos] == 91 {
+        let cells = array_offsets(&doc,pos)?;
+        put(&mut out,b"(");
+        for i in 0usize..cells.len() {
+            if i >= cells.len() { return None; }
+            if i > 0 { put(&mut out,b", "); }
+            let value = std::json_value::encoded(&doc,cells[i])?;
+            put(&mut out,&value);
+        }
+        if cells.len() == 1 { put(&mut out,b","); }
+        put(&mut out,b")");
+        return Some(());
+    }
+    let value = std::json_value::encoded(&doc,pos)?;
+    if equal(&value,b"true") { put(&mut out,b"True"); }
+    else if equal(&value,b"false") { put(&mut out,b"False"); }
+    else if equal(&value,b"null") { put(&mut out,b"None"); }
+    else { put(&mut out,&value); }
+    Some(())
+}
+
+fn refusal(trials: &[u8], label: &[u8], at: usize, detail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&trials,0)?;
+    if at >= rows.len() { return None; }
+    let row = index(&trials,rows[at])?;
+    let names = b"[\"kind\",\"option\",\"config\",\"tag\",\"registers\",\"dst\",\"count\",\"src\",\"flags\",\"stages\",\"label\",\"width\"]";
+    let keys = array_offsets(&names,0)?;
+    let mut out = writer();
+    put(&mut out,&label);
+    put(&mut out,b" Trial(");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&names,keys[i])?;
+        let cell = get(&row,&key)?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&key);
+        put(&mut out,b"=");
+        shown(&mut out,&trials,cell)?;
+    }
+    put(&mut out,b") ");
+    put(&mut out,&detail);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+// DIR/00042.SUFFIX
+fn part(dir: &[u8], at: u64, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if at > 99999 { return None; }
+    let mut out = writer();
+    put(&mut out,&dir);
+    put(&mut out,b"/");
+    let digits = [(48+at/10000%10) as u8,(48+at/1000%10) as u8,(48+at/100%10) as u8,
+        (48+at/10%10) as u8,(48+at%10) as u8];
+    put(&mut out,&digits);
+    put(&mut out,b".");
+    put(&mut out,&suffix);
+    finish(out)
+}
+
+fn frames(dir: &[u8], total: u64) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut suffixes = pool();
+    let mut buffer = [0u8;4096];
+    for k in 4usize..8 {
+        let given = os_arg(k,&mut buffer);
+        if given == -2 { break; }
+        let suffix = path_argument(k)?;
+        intern(&mut suffixes,&suffix)?;
+    }
+    if size(&suffixes) == 0 { return None; }
+    let mut out = writer();
+    for i in 0u64..total {
+        for k in 0usize..size(&suffixes) {
+            let suffix = entry(&suffixes,k)?;
+            let path = part(&dir,i,&suffix)?;
+            let data = match std::fs::read(&path,67108864) {
+                Ok(bytes) => bytes,
+                Err(_) => { return None; },
+            };
+            let length = [data.len() as u64];
+            std::byte_writer::words64_le(&mut out,&length);
+            put(&mut out,&data);
+        }
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"arithmetic") {
+        let runtime = read_argument(2,2097152)?;
+        let model = read_argument(3,536870912)?;
+        let raw = read_argument(4,67108864)?;
+        let spans = checked(&raw)?;
+        return arithmetic(&runtime,&model,&spans);
+    }
+    if equal(&mode,b"stubs") {
+        let raw = read_argument(2,16777216)?;
+        let bodies = checked(&raw)?;
+        let base = read_argument(3,12582912)?;
+        let first = read_argument(4,1048576)?;
+        let second = read_argument(5,1048576)?;
+        return stubs(&bodies,&base,&first,&second);
+    }
+    if equal(&mode,b"outside") {
+        let name = path_argument(2)?;
+        let one = read_argument(3,536870912)?;
+        let raw = read_argument(4,67108864)?;
+        let spans = checked(&raw)?;
+        let two = read_argument(5,536870912)?;
+        let also = read_argument(6,67108864)?;
+        let other = checked(&also)?;
+        return outside(&name,&one,&spans,&two,&other);
+    }
+    if equal(&mode,b"refusal") {
+        let raw = read_argument(2,67108864)?;
+        let trials = checked(&raw)?;
+        let label = path_argument(3)?;
+        let at = std::decimal::argument(4,1048576)?;
+        let detail = path_argument(5)?;
+        return refusal(&trials,&label,at as usize,&detail);
+    }
+    if equal(&mode,b"frames") {
+        let dir = path_argument(2)?;
+        let total = std::decimal::argument(3,65536)?;
+        return frames(&dir,total as u64);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => {
+            print_bytes(&data);
+            if data.len() == 0 { 1 } else { 0 }
+        },
+        None => { eprint_bytes(b"invalid joint sites\n"); 1 },
+    }
+}

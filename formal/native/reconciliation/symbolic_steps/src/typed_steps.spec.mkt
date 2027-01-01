@@ -1,0 +1,68 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+use solver_session::Session;
+use solver_session::idle;
+use batch_machine::Fixed;
+use batch_machine::Machine;
+use batch_machine::Value;
+use batch_machine::above;
+use batch_machine::empty;
+use batch_machine::unknown;
+use instruction_effects::Effect;
+use instruction_effects::nothing;
+
+/// The outcome of one comparison. text is empty if the solver refuted
+/// every difference in claims equations.
+pub struct Check { pub text: Vec<u8>, pub claims: usize }
+spec fn framed() -> Machine {
+    Machine { frame:0, sp:0, floor:0, x:[], v:[], stack:[0], out:[], zero:0, carry:0, path:[], safety:[],
+        reads:[], reason:[], told:0, at:0, fault:-1, sample:0 }
+}
+
+/// The address of an object as an independent constant. Objects are named
+/// like the pointers of batch_machine.
+pub fn origin(t: &mut Terms, space: u8, at: usize) -> Option<usize> uses alloc
+    ensures match result { Some(_) => 1 <= space && space <= 4, None => true, };
+example origin(blank() => blank(),0,0) admits None;
+example origin(blank() => blank(),0,0) forbids Some(0);
+
+/// The numeric form of a value: a word itself, or the base of its object
+/// plus the offset.
+pub fn physical(t: &mut Terms, value: Value) -> Option<usize> uses alloc
+    ensures value.space == 0 ==> result == Some(value.at);
+example physical(blank() => blank(),Value { space:0, at:7, offset:0 }) admits Some(7);
+example physical(blank() => blank(),Value { space:0, at:7, offset:0 }) forbids Some(8);
+
+/// Forget the values of a state. Pointers and undefined locations stay.
+pub fn typed(t: &mut Terms, before: &Machine) -> Option<Machine> uses alloc
+    ensures match result { Some(m) => m.sp == before.sp && m.frame == before.frame, None => true, };
+example typed(blank() => blank(),empty()) admits None;
+example typed(blank() => blank(),empty()) forbids Some(above());
+
+/// Independent lengths, totals and one row for typed states. The row has
+/// the index in X8, except at the entry.
+pub fn surroundings(t: &mut Terms, kinds: &[usize], entry: bool) -> Option<Fixed> uses alloc
+    ensures match result { Some(f) => f.kinds.len() == kinds.len(), None => true, };
+example surroundings(blank() => blank(),[1],false) admits None;
+example surroundings(blank() => blank(),[1],false) forbids Some(unknown());
+
+/// The value of a register as the effects number it, or None if it is
+/// undefined.
+pub fn seen(t: &mut Terms, m: &Machine, key: usize) -> Option<usize> uses alloc
+    ensures match result { Some(_) => key <= 64, None => true, };
+example seen(blank() => blank(),empty(),65) admits None;
+example seen(blank() => blank(),empty(),65) forbids Some(0);
+
+/// Whether a live slot lost its value or a slot outside written changed.
+/// A slot is twice its number, plus one for the published totals.
+pub fn unrecorded(prior: &Machine, after: &Machine, written: &[usize]) -> bool
+    ensures !result ==> prior.stack.len() == after.stack.len() && prior.out.len() == after.out.len();
+example unrecorded(empty(),empty(),[]) admits false;
+example unrecorded(empty(),framed(),[]) forbids false;
+
+/// Prove that one word of the symbolic batch and an effect agree on every
+/// register, flag, branch and memory transfer. before supplies the types.
+pub fn equivalent(s: &mut Session, f: &Fixed, before: &Machine, pc: usize, word: u32, e: &Effect) -> Option<Check> uses alloc,io
+    ensures match result { Some(c) => c.text.len() > 0 || c.claims > 0, None => true, };
+example equivalent(idle() => idle(),unknown(),empty(),0,0,nothing()) admits None;
+example equivalent(idle() => idle(),unknown(),empty(),0,0,nothing()) forbids Some(Check { text:[], claims:0 });

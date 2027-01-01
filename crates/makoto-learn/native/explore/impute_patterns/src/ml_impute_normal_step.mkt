@@ -1,0 +1,476 @@
+use ml_cholesky::{factor, inverse, log_determinant};
+use ml_impute_patterns::is_arranged;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_gram::fill_gram;
+use ml_vec::{filled, product, push, row_fits};
+use ml_vector::{add_scaled, dot};
+
+/// The rows whose products are added together.
+const BLOCK: usize = 64;
+
+// The distribution of a pattern
+
+fn places(missing: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..missing.len() {
+        if missing[j] {
+            push(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The elements of `k` in the rows and columns of `at`.
+fn pick(k: &[f64], p: usize, at: &[usize], out: &mut [f64], m: usize)
+    requires k.len() == p * p && at.len() == m && out.len() == m * m
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m {
+        for j in 0..m {
+            let a = at[i];
+            let b = at[j];
+            if a < p && b < p {
+                proof {
+                    cell_fits(a as int, b as int, p as int, p as int);
+                    cell_fits(i as int, j as int, m as int, m as int);
+                }
+                out[i * m + j] = k[a * p + b];
+            }
+        }
+    }
+}
+
+/// Subtract the products of `covariance` with the rows `at` of `k` from the weights.
+fn weigh(k: &[f64], p: usize, at: &[usize], covariance: &[f64], weights: &mut [f64], m: usize)
+    requires k.len() == p * p && at.len() == m
+    requires covariance.len() == m * m && weights.len() == m * p
+    ensures weights.len() == old(weights).len()
+{
+    for i in 0..m {
+        for l in 0..m {
+            let from = at[l];
+            if from < p {
+                proof {
+                    cell_fits(i as int, l as int, m as int, m as int);
+                    row_fits(i as int, m as int, p as int);
+                    row_fits(from as int, p as int, p as int);
+                }
+                let c = covariance[i * m + l];
+                add_scaled(-c, &k[from * p..from * p + p], &mut weights[i * p..i * p + p]);
+            }
+        }
+    }
+}
+
+/// Set the columns `at` of the weights to 0. They hold the negative identity before.
+fn blot(weights: &mut [f64], m: usize, p: usize, at: &[usize])
+    requires weights.len() == m * p && at.len() == m
+    ensures weights.len() == old(weights).len()
+{
+    for i in 0..m {
+        for l in 0..m {
+            let j = at[l];
+            if j < p {
+                proof {
+                    cell_fits(i as int, j as int, m as int, p as int);
+                }
+                weights[i * p + j] = 0.0;
+            }
+        }
+    }
+}
+
+/// Whether `n` is `a b`.
+fn is_product(n: usize, a: usize, b: usize) -> bool
+    ensures result ==> n == a * b
+{
+    match product(a, b) {
+        Some(k) => n == k,
+        None => false,
+    }
+}
+
+fn fill_weights(
+    k: &[f64],
+    p: usize,
+    holes: &[usize],
+    covariance: &[f64],
+    weights: &mut [f64],
+) -> Result<(), Error>
+    ensures weights.len() == old(weights).len()
+{
+    let m = holes.len();
+    if !is_product(k.len(), p, p) || !is_product(covariance.len(), m, m) {
+        return Err(Error::Shape);
+    }
+    if !is_product(weights.len(), m, p) {
+        return Err(Error::Shape);
+    }
+    weigh(&k, p, &holes, &covariance, &mut weights, m);
+    blot(&mut weights, m, p, &holes);
+    Ok(())
+}
+
+fn pick_square(k: &[f64], p: usize, holes: &[usize], out: &mut [f64]) -> Result<(), Error>
+    ensures out.len() == old(out).len()
+{
+    let m = holes.len();
+    if !is_product(k.len(), p, p) || !is_product(out.len(), m, m) {
+        return Err(Error::Shape);
+    }
+    pick(&k, p, &holes, &mut out, m);
+    Ok(())
+}
+
+pub fn conditional(k: &Matrix, missing: &[bool]) -> Result<Conditional, Error> {
+    let p = k.cols;
+    if missing.len() != p {
+        return Err(Error::Shape);
+    }
+    let holes = places(&missing)?;
+    let m = holes.len();
+    let mut part = zeros(m, m)?;
+    let mut weights = zeros(m, p)?;
+    pick_square(&k.data, p, &holes, &mut part.data)?;
+    let lower = factor(&part)?;
+    let covariance = inverse(&lower)?;
+    let log_det = log_determinant(&lower)?;
+    fill_weights(&k.data, p, &holes, &covariance.data, &mut weights.data)?;
+    Ok(
+        Conditional {
+            holes: holes,
+            weights: weights,
+            lower: lower,
+            covariance: covariance,
+            log_det: log_det,
+        },
+    )
+}
+
+fn fill_holes(weights: &[f64], holes: &[usize], r: &mut [f64], m: usize, p: usize)
+    requires weights.len() == m * p && holes.len() == m && r.len() == p
+    ensures r.len() == old(r).len()
+{
+    for i in 0..m {
+        proof {
+            row_fits(i as int, m as int, p as int);
+        }
+        let v = dot(&weights[i * p..i * p + p], &r);
+        let j = holes[i];
+        if j < p {
+            r[j] = v;
+        }
+    }
+}
+
+pub fn expect(c: &Conditional, r: &mut [f64]) {
+    // The weights of the holes are 0, so a hole that is filled does not matter to the next.
+    let m = c.holes.len();
+    let p = r.len();
+    if is_product(c.weights.data.len(), m, p) {
+        fill_holes(&c.weights.data, &c.holes, &mut r, m, p);
+    }
+}
+
+// The sums
+
+pub fn distances(row: &[f64], mean: &[f64], out: &mut [f64]) {
+    for j in 0..out.len() {
+        if j < row.len() && j < mean.len() {
+            let v = row[j];
+            out[j] = if v == v { v - mean[j] } else { 0.0 };
+        }
+    }
+}
+
+/// The distances of the rows from `from` on, with the holes filled.
+fn load(
+    t: &[f64],
+    rows: usize,
+    p: usize,
+    from: usize,
+    count: usize,
+    mean: &[f64],
+    c: &Conditional,
+    out: &mut [f64],
+)
+    requires t.len() == rows * p && from + count <= rows && out.len() == count * p
+    ensures out.len() == old(out).len()
+{
+    for i in 0..count {
+        let r = from + i;
+        proof {
+            row_fits(r as int, rows as int, p as int);
+            row_fits(i as int, count as int, p as int);
+        }
+        distances(&t[r * p..r * p + p], &mean, &mut out[i * p..i * p + p]);
+        if c.holes.len() > 0 {
+            expect(&c, &mut out[i * p..i * p + p]);
+        }
+    }
+}
+
+/// Add every row of `z` to `out`.
+fn add_rows(z: &[f64], rows: usize, p: usize, out: &mut [f64])
+    requires z.len() == rows * p && out.len() == p
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, p as int);
+        }
+        add_scaled(1.0, &z[i * p..i * p + p], &mut out);
+    }
+}
+
+fn add_all(x: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if x.len() == out.len() {
+        add_scaled(1.0, &x, &mut out);
+    }
+}
+
+/// Add the products and the sum of a block of rows.
+fn add_block(
+    z: &[f64],
+    count: usize,
+    p: usize,
+    g: &mut [f64],
+    products: &mut [f64],
+    sum: &mut [f64],
+)
+    requires z.len() == count * p
+    ensures g.len() == old(g).len()
+    ensures products.len() == old(products).len()
+    ensures sum.len() == old(sum).len()
+{
+    if is_product(g.len(), p, p) {
+        fill_gram(&z, count, p, &mut g);
+        add_all(&g, &mut products);
+    }
+    if sum.len() == p {
+        add_rows(&z, count, p, &mut sum);
+    }
+}
+
+struct Work {
+    /// A block of rows.
+    z: Vec<f64>,
+    /// Their products.
+    g: Vec<f64>,
+}
+
+/// One block, with the storage as slices.
+fn add_part(
+    t: &[f64],
+    rows: usize,
+    p: usize,
+    at: usize,
+    count: usize,
+    mean: &[f64],
+    c: &Conditional,
+    z: &mut [f64],
+    g: &mut [f64],
+    products: &mut [f64],
+    sum: &mut [f64],
+)
+    requires t.len() == rows * p && at + count <= rows
+    ensures products.len() == old(products).len()
+    ensures sum.len() == old(sum).len()
+{
+    let size = count *% p;
+    if is_product(size, count, p) && size <= z.len() {
+        load(&t, rows, p, at, count, &mean, &c, &mut z[0..size]);
+        add_block(&z[0..size], count, p, &mut g, &mut products, &mut sum);
+    }
+}
+
+/// Add the rows `from` to `to`, which have one pattern, to the sums.
+fn add_group(
+    t: &[f64],
+    rows: usize,
+    p: usize,
+    from: usize,
+    to: usize,
+    mean: &[f64],
+    c: &Conditional,
+    work: &mut Work,
+    s: &mut Sums,
+)
+    requires t.len() == rows * p && from <= to && to <= rows
+{
+    let mut at = from;
+    while at < to
+        invariant from <= at && at <= to
+        decreases to - at
+    {
+        let count: usize = if to - at > BLOCK { BLOCK } else { to - at };
+        add_part(
+            &t,
+            rows,
+            p,
+            at,
+            count,
+            &mean,
+            &c,
+            &mut work.z,
+            &mut work.g,
+            &mut s.products.data,
+            &mut s.distances,
+        );
+        at = at + count;
+    }
+}
+
+/// Add `n` times the covariance of the missing numbers.
+fn add_spread(c: &[f64], holes: &[usize], n: f64, out: &mut [f64], m: usize, p: usize)
+    requires c.len() == m * m && holes.len() == m && out.len() == p * p
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m {
+        for l in 0..m {
+            let a = holes[i];
+            let b = holes[l];
+            if a < p && b < p {
+                proof {
+                    cell_fits(a as int, b as int, p as int, p as int);
+                    cell_fits(i as int, l as int, m as int, m as int);
+                }
+                out[a * p + b] = out[a * p + b] + n * c[i * m + l];
+            }
+        }
+    }
+}
+
+fn spread_out(c: &[f64], holes: &[usize], n: f64, out: &mut [f64], p: usize)
+    ensures out.len() == old(out).len()
+{
+    let m = holes.len();
+    if is_product(c.len(), m, m) && is_product(out.len(), p, p) {
+        add_spread(&c, &holes, n, &mut out, m, p);
+    }
+}
+
+fn no_sums(p: usize) -> Result<Sums, Error>
+    uses alloc
+{
+    let distances = filled(p, 0.0)?;
+    let products = zeros(p, p)?;
+    let spread = zeros(p, p)?;
+    Ok(
+        Sums {
+            rows: 0.0,
+            numbers: 0.0,
+            distances: distances,
+            products: products,
+            spread: spread,
+            log_dets: 0.0,
+        },
+    )
+}
+
+/// The distribution for pattern `g`.
+fn conditional_of(k: &Matrix, missing: &[bool], count: usize, p: usize, g: usize) -> Result<
+    Conditional,
+    Error,
+>
+    uses alloc
+{
+    if !is_product(missing.len(), count, p) || g >= count {
+        return Err(Error::Shape);
+    }
+    proof {
+        row_fits(g as int, count as int, p as int);
+    }
+    conditional(&k, &missing[g * p..g * p + p])
+}
+
+/// The rows of a pattern, or none when it has no number.
+#[derive(Copy)]
+struct Stretch {
+    from: usize,
+    to: usize,
+    seen: usize,
+}
+
+fn stretch(q: &Patterns, g: usize, rows: usize) -> Stretch
+    ensures result.from <= result.to && result.to <= rows
+{
+    let none = Stretch { from: 0, to: 0, seen: 0 };
+    if g >= q.holes.len() || g >= q.starts.len() || g +% 1 >= q.starts.len() {
+        return none;
+    }
+    let from = q.starts[g];
+    let to = q.starts[g +% 1];
+    if q.holes[g] >= q.cols || from > to || to > rows {
+        return none;
+    }
+    Stretch { from: from, to: to, seen: q.cols - q.holes[g] }
+}
+
+/// Add the rows of pattern `g`.
+fn add_pattern(
+    t: &[f64],
+    rows: usize,
+    p: usize,
+    q: &Patterns,
+    g: usize,
+    mean: &[f64],
+    k: &Matrix,
+    work: &mut Work,
+    s: &mut Sums,
+) -> Result<(), Error>
+    uses alloc
+    requires t.len() == rows * p
+{
+    let at = stretch(&q, g, rows);
+    if at.seen == 0 {
+        return Ok(());
+    }
+    let c = conditional_of(&k, &q.missing, q.count, p, g)?;
+    add_group(&t, rows, p, at.from, at.to, &mean, &c, &mut work, &mut s);
+    let n = (at.to - at.from) as% f64;
+    spread_out(&c.covariance.data, &c.holes, n, &mut s.spread.data, p);
+    s.rows = s.rows + n;
+    s.numbers = s.numbers + n * (at.seen as% f64);
+    s.log_dets = s.log_dets + n * c.log_det;
+    Ok(())
+}
+
+fn added(t: &Matrix, q: &Patterns, mean: &[f64], k: &Matrix) -> Result<Sums, Error>
+    uses alloc
+{
+    let p = t.cols;
+    if !is_valid(&t) || !is_arranged(&q) || t.rows != q.rows || q.cols != p {
+        return Err(Error::Shape);
+    }
+    let mut s = no_sums(p)?;
+    let mut block = zeros(BLOCK, p)?;
+    let mut square = zeros(p, p)?;
+    let z = mem_replace(&mut block.data, vec_new());
+    let g = mem_replace(&mut square.data, vec_new());
+    let mut work = Work { z: z, g: g };
+    for i in 0..q.count {
+        add_pattern(&t.data, t.rows, p, &q, i, &mean, &k, &mut work, &mut s)?;
+    }
+    Ok(s)
+}
+
+fn is_square(m: &Matrix, n: usize) -> bool
+    ensures result ==> shaped(m, n as int, n as int)
+{
+    is_valid(&m) && m.rows == n && m.cols == n
+}
+
+pub fn sums(t: &Matrix, p: &Patterns, mean: &[f64], k: &Matrix) -> Result<Sums, Error> {
+    let s = added(&t, &p, &mean, &k)?;
+    let n = t.cols;
+    if s.distances.len() != n || !is_square(&s.products, n) || !is_square(&s.spread, n) {
+        return Err(Error::Shape);
+    }
+    Ok(s)
+}

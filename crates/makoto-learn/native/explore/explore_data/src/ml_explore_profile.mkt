@@ -1,0 +1,320 @@
+use ml_explore_day::order_of;
+use ml_real::is_infinite;
+use ml_table::{Values, kind};
+use ml_table_group::{Groups, crossed, ranked, sizes};
+use ml_texts::{Texts, span};
+use ml_vec::{filled, push};
+
+pub fn active(r: Role) -> bool {
+    r == Role::Number || r == Role::Date || r == Role::Category
+}
+
+pub fn profile(t: &Table) -> Result<Profile, Error> {
+    let mut p = Profile { facts: vec_new(), distinct: 0 };
+    let mut rows = Groups { codes: vec_new(), firsts: vec_new() };
+    for c in 0..t.columns.len() {
+        let g = ranked(&t.columns[c])?;
+        let f = of_groups(&t.columns[c], &g)?;
+        push(&mut p.facts, f)?;
+        if c == 0 {
+            rows = g;
+        } else if rows.firsts.len() < rows.codes.len() {
+            let next = crossed(&rows, &g)?;
+            rows = next;
+        }
+    }
+    p.distinct = rows.firsts.len();
+    Ok(p)
+}
+
+pub fn facts(c: &Column) -> Result<Facts, Error> {
+    let g = ranked(&c)?;
+    of_groups(&c, &g)
+}
+
+/// One step of a digest.
+fn mix(h: u64, x: u64) -> u64 {
+    let mut z = h *% 0x9e3779b97f4a7c15 +% x +% 0xd1b54a32d192ed03;
+    z = (z ^ z >> 30) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ z >> 27) *% 0x94d049bb133111eb;
+    z ^ z >> 31
+}
+
+fn of_groups(c: &Column, g: &Groups) -> Result<Facts, Error>
+    uses alloc
+{
+    let missing = count_false(&c.valid);
+    let present = c.valid.len() -% missing;
+    let distinct = g.firsts.len() -% (if missing > 0 { 1 } else { 0 });
+    let size = sizes(&g)?;
+    let digest = digests(&g.codes, &c.valid, distinct)?;
+    let mut f = Facts {
+        kind: kind(&c),
+        role: Role::Text,
+        given: false,
+        order: Order::Year,
+        present: present,
+        missing: missing,
+        distinct: distinct,
+        heaviest: largest(&size, distinct),
+        infinite: 0,
+        whole: false,
+        coded: false,
+        counter: false,
+        days: false,
+        years: false,
+        ranks: digest.ranks,
+        down: digest.down,
+        groups: digest.groups,
+        gaps: digest.gaps,
+    };
+    numbers(&mut f, &c.values, &c.valid);
+    f.role = role(&f, &c.values);
+    if f.role == Role::Text || f.role == Role::Category {
+        texts(&mut f, &c)?;
+    }
+    Ok(f)
+}
+
+fn count_false(v: &[bool]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..v.len() {
+        if !v[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The largest of the first `n` numbers.
+fn largest(v: &[usize], n: usize) -> usize {
+    let mut m: usize = 0;
+    for i in 0..v.len() {
+        if i < n && v[i] > m {
+            m = v[i];
+        }
+    }
+    m
+}
+
+#[derive(Copy)]
+struct Digests {
+    ranks: u64,
+    down: u64,
+    groups: u64,
+    gaps: u64,
+}
+
+fn digests(codes: &[usize], valid: &[bool], distinct: usize) -> Result<Digests, Error>
+    uses alloc
+{
+    let mut d = Digests { ranks: 1, down: 1, groups: 1, gaps: 1 };
+    // The place of each group in the order in which the groups first occur.
+    let mut seen: Vec<usize> = filled(distinct, 0usize)?;
+    let mut next: usize = 0;
+    for i in 0..codes.len() {
+        if i < valid.len() {
+            let k = codes[i];
+            if valid[i] && k < seen.len() {
+                if seen[k] == 0 {
+                    next = next +% 1;
+                    seen[k] = next;
+                }
+                d.ranks = mix(d.ranks, k as u64);
+                d.down = mix(d.down, (seen.len() -% 1 -% k) as u64);
+                d.groups = mix(d.groups, seen[k] as u64);
+                d.gaps = mix(d.gaps, 1);
+            } else {
+                d.ranks = mix(d.ranks, 0xffffffffffffffff);
+                d.down = mix(d.down, 0xffffffffffffffff);
+                d.groups = mix(d.groups, 0);
+                d.gaps = mix(d.gaps, 0);
+            }
+        }
+    }
+    Ok(d)
+}
+
+/// What only numbers have.
+fn numbers(f: &mut Facts, v: &Values, valid: &[bool]) {
+    match v {
+        Values::Integer(x) => integers(&mut f, &x, &valid),
+        Values::Real(x) => {
+            let mut whole = true;
+            for i in 0..x.len() {
+                if i < valid.len() && valid[i] {
+                    if is_infinite(x[i]) {
+                        f.infinite = f.infinite +% 1;
+                    }
+                    let near = f64_abs(x[i]) < 1e15;
+                    if !near || (x[i] as% i64) as% f64 != x[i] {
+                        whole = false;
+                    }
+                }
+            }
+            f.whole = whole;
+        }
+        _ => {}
+    }
+}
+
+fn integers(f: &mut Facts, x: &[i64], valid: &[bool]) {
+    let mut days = true;
+    let mut years = true;
+    let mut counter = true;
+    let mut last: i64 = 0;
+    for i in 0..x.len() {
+        if i < valid.len() && valid[i] {
+            if !is_day(x[i]) {
+                days = false;
+            }
+            if x[i] < 1900 || x[i] > 2100 {
+                years = false;
+            }
+            if i > 0 && x[i] != last +% 1 {
+                counter = false;
+            }
+            last = x[i];
+        } else {
+            counter = false;
+        }
+    }
+    f.whole = true;
+    f.coded = f.distinct <= 12 && f.distinct <= f.present / 5;
+    f.counter = counter && f.present >= 10;
+    f.days = days && f.present > 0;
+    f.years = years && f.present > 0;
+}
+
+/// Whether the digits of `x` are a year from 1800 to 2199, a month and a day.
+fn is_day(x: i64) -> bool {
+    if x < 18000101 || x > 21991231 {
+        return false;
+    }
+    let month = x / 100 % 100;
+    let day = x % 100;
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+fn role(f: &Facts, v: &Values) -> Role {
+    if f.present == 0 {
+        return Role::Empty;
+    }
+    if f.distinct == 1 {
+        return Role::Constant;
+    }
+    match v {
+        Values::Real(_) => Role::Number,
+        Values::Integer(x) => {
+            if f.distinct == 2 {
+                return Role::Category;
+            }
+            if names(&f, &x) { Role::Identifier } else { Role::Number }
+        }
+        Values::Boolean(_) => Role::Category,
+        Values::Category(_) => Role::Category,
+        Values::Text(_) => Role::Text,
+    }
+}
+
+/// Whether whole numbers name the rows: they all differ, and they are the row numbers or fill at
+/// least half of the range from the smallest to the largest.
+fn names(f: &Facts, x: &[i64]) -> bool {
+    if f.counter {
+        return true;
+    }
+    if f.present < 20 || f.distinct < f.present || f.missing > 0 {
+        return false;
+    }
+    let mut low = i64_max();
+    let mut high = 0 -% low;
+    for i in 0..x.len() {
+        if x[i] < low {
+            low = x[i];
+        }
+        if x[i] > high {
+            high = x[i];
+        }
+    }
+    let wide = high as% f64 - low as% f64;
+    wide < 2.0 * (f.present as% f64)
+}
+
+fn i64_max() -> i64 {
+    0x7fffffffffffffff
+}
+
+/// Tell days, names of rows and other texts apart.
+fn texts(f: &mut Facts, c: &Column) -> Result<(), Error>
+    uses alloc
+{
+    match c.values {
+        Values::Text(t) => of_texts(&mut f, &t, &c.valid),
+        Values::Category(k) => {
+            // Every label is in use, so the labels alone tell whether all cells are days.
+            let every: Vec<bool> = filled(k.labels.spans.len(), true)?;
+            if let Some(order) = order_of(&k.labels, &every) {
+                f.role = Role::Date;
+                f.order = order;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn of_texts(f: &mut Facts, t: &Texts, valid: &[bool]) {
+    if let Some(order) = order_of(&t, &valid) {
+        f.role = Role::Date;
+        f.order = order;
+        return;
+    }
+    if f.present >= 10 && f.distinct == f.present && total(&t, &valid) / f.present <= 24 {
+        f.role = Role::Identifier;
+    }
+}
+
+/// The bytes of the texts that are there.
+fn total(t: &Texts, valid: &[bool]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..valid.len() {
+        if valid[i] {
+            let x = span(&t, i);
+            n = n +% (x.end -% x.start);
+        }
+    }
+    n
+}
+
+pub fn assign(f: &mut Facts, c: &Column, r: Role) -> bool {
+    if f.role == Role::Empty || f.role == Role::Constant {
+        return r != Role::Empty && r != Role::Constant && r != Role::Text;
+    }
+    let order = dated(&f, &c);
+    let fits = match r {
+        Role::Number => f.kind == Kind::Integer || f.kind == Kind::Real,
+        Role::Category => f.kind != Kind::Real,
+        Role::Identifier => true,
+        Role::Date => order != None,
+        _ => false,
+    };
+    if fits {
+        f.role = r;
+        f.given = true;
+        if let Some(o) = order {
+            f.order = o;
+        }
+    }
+    fits
+}
+
+/// How the days of a column are written, or `None` unless every cell states one.
+fn dated(f: &Facts, c: &Column) -> Option<Order> {
+    if f.role == Role::Date || f.kind == Kind::Integer && f.days {
+        return Some(f.order);
+    }
+    match c.values {
+        Values::Text(t) => order_of(&t, &c.valid),
+        _ => None,
+    }
+}

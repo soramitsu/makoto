@@ -1,0 +1,282 @@
+use ml_real::NAN;
+
+pub fn no_sums() -> Sums {
+    Sums { weights: [0.0; 13], responses: [0.0; 7] }
+}
+
+pub fn add(s: Sums, u: f64, w: f64, y: f64) -> Sums {
+    let mut t = s;
+    let mut p = w;
+    for k in 0..13usize {
+        t.weights[k] = t.weights[k] + p;
+        if k < 7 {
+            t.responses[k] = t.responses[k] + p * y;
+        }
+        p = p * u;
+    }
+    t
+}
+
+fn empty() -> Fit {
+    Fit { value: NAN, slope: NAN, bend: NAN, leverage: NAN, spread: NAN, degree: 0, sound: true }
+}
+
+fn distance(x: f64, v: Window) -> f64 {
+    (x - v.at) / v.scale
+}
+
+fn kernel(u: f64, v: Window) -> f64 {
+    let t = v.ratio * u;
+    let k = 1.0 - t * t;
+    if !(k > 0.0) {
+        return 0.0;
+    }
+    if v.power == 2 { k * k } else { k }
+}
+
+/// The polynomials 1, `u - a` and `(u - b) (u - a) - c`, orthogonal on a window, with the sums
+/// `n0`, `n1` and `n2` of their weighted squares.
+#[derive(Copy)]
+struct Orthogonal {
+    a: f64,
+    b: f64,
+    c: f64,
+    n0: f64,
+    n1: f64,
+    n2: f64,
+    degree: usize,
+}
+
+fn first_of(o: Orthogonal, u: f64) -> f64 {
+    u - o.a
+}
+
+fn second_of(o: Orthogonal, u: f64) -> f64 {
+    (u - o.b) * (u - o.a) - o.c
+}
+
+/// The number of different places with a positive kernel weight, up to 3.
+fn occupied(x: &[f64], w: &[f64], v: Window) -> usize
+    requires w.len() == x.len()
+{
+    let mut n: usize = 0;
+    for i in 0..x.len() {
+        if n < 3 && w[i] * kernel(distance(x[i], v), v) > 0.0 {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// The polynomials for a window, and the sums `t0`, `t1`, `t2` of the responses times them.
+#[derive(Copy)]
+struct Projected {
+    o: Orthogonal,
+    t0: f64,
+    t1: f64,
+    t2: f64,
+}
+
+/// Each sum of responses after the first is over what the polynomials before leave of them. In
+/// exact numbers that is the same. When a place near the end of the window has a kernel weight of
+/// 1e-9 or less, a polynomial is as small at the others, and its rounding errors there times whole
+/// responses would count for more than that place.
+fn projected(x: &[f64], w: &[f64], y: &[f64], v: Window, degree: usize) -> Projected
+    requires w.len() == x.len() && y.len() == x.len()
+{
+    let mut o = Orthogonal { a: 0.0, b: 0.0, c: 0.0, n0: 0.0, n1: 0.0, n2: 0.0, degree: 0 };
+    let mut s = 0.0;
+    let mut t0 = 0.0;
+    for i in 0..x.len() {
+        let u = distance(x[i], v);
+        let k = w[i] * kernel(u, v);
+        o.n0 = o.n0 + k;
+        s = s + k * u;
+        t0 = t0 + k * y[i];
+    }
+    let places = occupied(&x, &w, v);
+    if !(o.n0 > 0.0) || places < 2 || degree == 0 {
+        return Projected { o: o, t0: t0, t1: 0.0, t2: 0.0 };
+    }
+    o.a = s / o.n0;
+    let mean = t0 / o.n0;
+    let mut t = 0.0;
+    let mut t1 = 0.0;
+    for i in 0..x.len() {
+        let u = distance(x[i], v);
+        let k = w[i] * kernel(u, v);
+        let p = u - o.a;
+        o.n1 = o.n1 + k * p * p;
+        t = t + k * u * p * p;
+        t1 = t1 + k * p * (y[i] - mean);
+    }
+    if !(o.n1 > 0.0) {
+        return Projected { o: o, t0: t0, t1: 0.0, t2: 0.0 };
+    }
+    o.degree = 1;
+    if places < 3 || degree == 1 {
+        return Projected { o: o, t0: t0, t1: t1, t2: 0.0 };
+    }
+    o.b = t / o.n1;
+    o.c = o.n1 / o.n0;
+    let rise = t1 / o.n1;
+    let mut t2 = 0.0;
+    for i in 0..x.len() {
+        let u = distance(x[i], v);
+        let k = w[i] * kernel(u, v);
+        let p = second_of(o, u);
+        o.n2 = o.n2 + k * p * p;
+        t2 = t2 + k * p * (y[i] - mean - rise * first_of(o, u));
+    }
+    if o.n2 > 0.0 {
+        o.degree = 2;
+    }
+    Projected { o: o, t0: t0, t1: t1, t2: t2 }
+}
+
+/// The factors `c0 + c1 (u - a) + c2 p2(u)` by which the kernel weights become those of the value.
+#[derive(Copy)]
+struct Factors {
+    c0: f64,
+    c1: f64,
+    c2: f64,
+}
+
+fn factors(o: Orthogonal) -> Factors {
+    Factors {
+        c0: 1.0 / o.n0,
+        c1: if o.degree >= 1 { first_of(o, 0.0) / o.n1 } else { 0.0 },
+        c2: if o.degree >= 2 { second_of(o, 0.0) / o.n2 } else { 0.0 },
+    }
+}
+
+/// The fit from the sums `t0`, `t1`, `t2` of the responses times the polynomials.
+fn assembled(o: Orthogonal, t0: f64, t1: f64, t2: f64, spread: f64) -> Fit {
+    let f = factors(o);
+    let one = if o.degree >= 1 { t1 / o.n1 } else { 0.0 };
+    let two = if o.degree >= 2 { t2 / o.n2 } else { 0.0 };
+    let p1 = first_of(o, 0.0);
+    let p2 = second_of(o, 0.0);
+    Fit {
+        value: t0 / o.n0 + (f.c1 * t1 + f.c2 * t2),
+        slope: one - two * (o.a + o.b),
+        bend: 2.0 * two,
+        leverage: f.c0 + (f.c1 * p1 + f.c2 * p2),
+        spread: spread,
+        degree: o.degree,
+        sound: true,
+    }
+}
+
+pub fn from_window(x: &[f64], w: &[f64], y: &[f64], v: Window, degree: usize) -> Fit {
+    if w.len() != x.len() || y.len() != x.len() {
+        return empty();
+    }
+    let q = projected(&x, &w, &y, v, degree);
+    let o = q.o;
+    if !(o.n0 > 0.0) {
+        return empty();
+    }
+    let f = factors(o);
+    let mut spread = 0.0;
+    for i in 0..x.len() {
+        let u = distance(x[i], v);
+        let l = kernel(u, v) * (f.c0 + (f.c1 * first_of(o, u) + f.c2 * second_of(o, u)));
+        spread = spread + w[i] * l * l;
+    }
+    assembled(o, q.t0, q.t1, q.t2, spread)
+}
+
+/// The sum of `(1 - q u^2)^power u^k` times the weights, from the plain powers, for a `power` of 1,
+/// 2 or 4.
+fn weighed(s: &[f64], power: usize, q: f64, k: usize) -> f64 {
+    if k >= s.len() || 2 * k_of(power) >= s.len() - k {
+        return NAN;
+    }
+    let a = s[k] - q * s[k + 2];
+    if power == 1 {
+        return a;
+    }
+    let b = s[k + 2] - q * s[k + 4];
+    if power == 2 {
+        return a - q * b;
+    }
+    let c = s[k + 4] - q * s[k + 6];
+    let d = s[k + 6] - q * s[k + 8];
+    (a - q * b) - 2.0 * q * (b - q * c) + q * q * (c - q * d)
+}
+
+/// The power that `weighed` takes `power` for.
+fn k_of(power: usize) -> usize
+    ensures result <= 4
+    ensures power == 1 ==> result == 1
+    ensures power == 2 ==> result == 2
+    ensures power != 1 && power != 2 ==> result == 4
+{
+    if power == 1 {
+        return 1;
+    }
+    if power == 2 { 2 } else { 4 }
+}
+
+/// Below these shares of the squared half width the spread of the observations is left to
+/// `from_window`.
+const NARROW: f64 = 1e-3;
+const NARROW_SECOND: f64 = 1e-5;
+
+pub fn from_sums(s: Sums, v: Window, degree: usize) -> Fit {
+    let mut bad = empty();
+    bad.sound = false;
+    let (all, right) = (s.weights, s.responses);
+    let q = v.ratio * v.ratio;
+    let power: usize = if v.power == 2 { 2 } else { 1 };
+    let v0 = weighed(&all, power, q, 0);
+    let v1 = weighed(&all, power, q, 1);
+    let v2 = weighed(&all, power, q, 2);
+    if !(v0 > NARROW * all[0]) {
+        return bad;
+    }
+    let mut o = Orthogonal { a: 0.0, b: 0.0, c: 0.0, n0: v0, n1: 0.0, n2: 0.0, degree: 0 };
+    if degree >= 1 {
+        o.a = v1 / v0;
+        o.n1 = v2 - o.a * v1;
+        o.degree = 1;
+        if !(o.n1 > NARROW * v0) {
+            return bad;
+        }
+    }
+    if degree >= 2 {
+        let v3 = weighed(&all, power, q, 3);
+        let v4 = weighed(&all, power, q, 4);
+        // The sums of `u p1^2` and of `u^2 p1^2`, with `p1 = u - a`.
+        let third = v3 - 2.0 * o.a * v2 + o.a * o.a * v1;
+        let fourth = v4 - 2.0 * o.a * v3 + o.a * o.a * v2;
+        o.b = third / o.n1;
+        o.c = o.n1 / o.n0;
+        o.n2 = fourth - o.b * third - o.c * o.n1;
+        o.degree = 2;
+        if !(o.n2 > NARROW_SECOND * v0) {
+            return bad;
+        }
+    }
+    let f = factors(o);
+    let y0 = weighed(&right, power, q, 0);
+    let y1 = weighed(&right, power, q, 1);
+    let y2 = if degree >= 2 { weighed(&right, power, q, 2) } else { 0.0 };
+    let t1 = y1 - o.a * y0;
+    let t2 = y2 - (o.a + o.b) * y1 + (o.a * o.b - o.c) * y0;
+    // The polynomial c0 + c1 p1 + c2 p2 in powers of u, and the sum of its square times the
+    // squared kernel.
+    let q0 = f.c0 - f.c1 * o.a + f.c2 * (o.a * o.b - o.c);
+    let q1 = f.c1 - f.c2 * (o.a + o.b);
+    let q2 = f.c2;
+    let twice: usize = if power == 2 { 4 } else { 2 };
+    let mut spread = q0 * q0 * weighed(&all, twice, q, 0)
+        + 2.0 * q0 * q1 * weighed(&all, twice, q, 1);
+    spread = spread + (q1 * q1 + 2.0 * q0 * q2) * weighed(&all, twice, q, 2);
+    if degree >= 2 {
+        spread = spread + 2.0 * q1 * q2 * weighed(&all, twice, q, 3);
+        spread = spread + q2 * q2 * weighed(&all, twice, q, 4);
+    }
+    assembled(o, y0, t1, t2, spread)
+}

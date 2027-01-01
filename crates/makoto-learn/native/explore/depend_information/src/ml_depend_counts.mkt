@@ -1,0 +1,239 @@
+use ml_exp::exp;
+use ml_gamma::ln_gamma;
+use ml_infer::{Alternative, Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_tail::put;
+use ml_log::ln;
+use ml_matrix_cells::cell_fits;
+use ml_real::NAN;
+use ml_stats_category::{information, is_table, sized};
+use ml_sum::{Pair, accumulate, total};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+/// `m ln m`, and 0 for 0.
+fn weighed(m: usize) -> f64 {
+    let x = m as% f64;
+    if m == 0 { 0.0 } else { x * ln(x) }
+}
+
+/// What `m ln m` loses when one observation goes.
+fn drop(m: usize) -> f64 {
+    if m == 0 { 0.0 } else { weighed(m) - weighed(m - 1) }
+}
+
+/// How many numbers are not 0.
+fn present(v: &[usize]) -> usize
+    ensures result <= v.len()
+{
+    let mut k: usize = 0;
+    for i in 0..v.len()
+        invariant k <= i
+    {
+        if v[i] > 0 {
+            k = k + 1;
+        }
+    }
+    k
+}
+
+/// The sum of `c (I_-ij - I)` over the cells, where `I_-ij` is the estimate without an observation of the cell. With
+/// `f = sum c ln c - sum r ln r - sum s ln s`, `I = f / n + ln n`.
+fn left_out(t: &Contingency) -> f64
+    requires sized(t, t.rows as int, t.cols as int)
+{
+    let n = t.used as% f64;
+    let mut f = ZERO;
+    for k in 0..t.counts.len() {
+        accumulate(&mut f, weighed(t.counts[k]));
+    }
+    for i in 0..t.rows {
+        accumulate(&mut f, -weighed(t.row_totals[i]));
+    }
+    for j in 0..t.cols {
+        accumulate(&mut f, -weighed(t.col_totals[j]));
+    }
+    // The change of `f / n + ln n` when `n` falls by 1 and `f` stays, for every observation.
+    let step = total(f) / (n - 1.0) / n + ln((n - 1.0) / n);
+    let mut s = ZERO;
+    for i in 0..t.rows {
+        for j in 0..t.cols {
+            proof {
+                cell_fits(i as int, j as int, t.rows as int, t.cols as int);
+            }
+            let c = t.counts[i * t.cols + j];
+            if c > 0 {
+                let more = drop(t.row_totals[i]) + drop(t.col_totals[j]) - drop(c);
+                accumulate(&mut s, c as% f64 * (step + more / (n - 1.0)));
+            }
+        }
+    }
+    total(s)
+}
+
+/// The totals of a row, of a column and of the table.
+#[derive(Copy)]
+struct Totals {
+    x: f64,
+    y: f64,
+    m: f64,
+    /// The largest number of counts that are possible.
+    steps: usize,
+}
+
+/// Add `q c / m ln(m c / (x y))` for the counts `c` from `top` down, where `q` is the probability of `top`.
+fn add_down(t: Totals, top: f64, p: f64, s: &mut Pair) {
+    let mut c = top;
+    let mut q = p;
+    for _i in 0..t.steps {
+        if !(c > 0.0 && q > 0.0) {
+            return;
+        }
+        accumulate(&mut s, q * (c / t.m) * ln(t.m * c / t.x / t.y));
+        q = q * (c / (t.x - c + 1.0)) * ((t.m - t.x - t.y + c) / (t.y - c + 1.0));
+        c = c - 1.0;
+    }
+}
+
+/// The same for the counts above `top`.
+fn add_up(t: Totals, top: f64, p: f64, s: &mut Pair) {
+    let mut c = top;
+    let mut q = p;
+    for _i in 0..t.steps {
+        q = q * ((t.x - c) / (c + 1.0)) * ((t.y - c) / (t.m - t.x - t.y + c + 1.0));
+        c = c + 1.0;
+        if !(q > 0.0) {
+            return;
+        }
+        accumulate(&mut s, q * (c / t.m) * ln(t.m * c / t.x / t.y));
+    }
+}
+
+/// The mean of `c / n ln(n c / (a b))` for a count `c` with the hypergeometric distribution: `a` observations in
+/// the row, `b` in the column and `n` in all.
+fn cell_chance(a: usize, b: usize, n: usize) -> f64 {
+    if a == 0 || b == 0 {
+        return 0.0;
+    }
+    let (x, y, m) = (a as% f64, b as% f64, n as% f64);
+    let t = Totals { x: x, y: y, m: m, steps: (if a < b { a } else { b }) +% 1 };
+    // Begin at the most probable count, whose probability is not too small for a number, and go to both sides. The
+    // recursions end at the first count with the probability 0.
+    let least = ml_real::max(0.0, x + y - m);
+    let top = ml_real::clamp(
+        f64_floor((x + 1.0) * (y + 1.0) / (m + 2.0)),
+        least,
+        ml_real::min(x, y),
+    );
+    let p = exp(probability(top, x, y, m));
+    let mut s = ZERO;
+    add_down(t, top, p, &mut s);
+    add_up(t, top, p, &mut s);
+    total(s)
+}
+
+fn factorial(x: f64) -> f64 {
+    ln_gamma(x + 1.0)
+}
+
+/// The logarithm of the probability of the count `c`.
+fn probability(c: f64, x: f64, y: f64, m: f64) -> f64 {
+    let mut s = ZERO;
+    accumulate(&mut s, factorial(x));
+    accumulate(&mut s, factorial(y));
+    accumulate(&mut s, factorial(m - x));
+    accumulate(&mut s, factorial(m - y));
+    accumulate(&mut s, -factorial(m));
+    accumulate(&mut s, -factorial(c));
+    accumulate(&mut s, -factorial(x - c));
+    accumulate(&mut s, -factorial(y - c));
+    accumulate(&mut s, -factorial(m - x - y + c));
+    total(s)
+}
+
+fn chance_of(t: &Contingency) -> f64
+    requires sized(t, t.rows as int, t.cols as int)
+{
+    let mut s = ZERO;
+    for i in 0..t.rows {
+        for j in 0..t.cols {
+            accumulate(&mut s, cell_chance(t.row_totals[i], t.col_totals[j], t.used));
+        }
+    }
+    total(s)
+}
+
+pub fn counted(t: &Contingency) -> Result<Counted, Error> {
+    if !is_table(&t) {
+        return Err(Error::Shape);
+    }
+    let i = information(&t)?;
+    let chance = chance_of(&t);
+    let most = ml_real::min(i.first_entropy, i.second_entropy);
+    let n = t.used as% f64;
+    let jackknife = if t.used > 1 { i.mutual - (n - 1.0) / n * left_out(&t) } else { i.mutual };
+    Ok(
+        Counted {
+            plugin: i.mutual,
+            miller: i.corrected,
+            jackknife: jackknife,
+            chance: chance,
+            adjusted: if most > chance { (i.mutual - chance) / (most - chance) } else { NAN },
+            most: most,
+            used: t.used,
+            missing: t.missing,
+        },
+    )
+}
+
+/// Cochran's rule: no expected count below 1 and at most a fifth of them below 5.
+fn cautious(t: &Contingency, cells: usize) -> Caution
+    requires sized(t, t.rows as int, t.cols as int)
+{
+    let mut few: usize = 0;
+    let mut tiny = false;
+    for i in 0..t.rows {
+        for j in 0..t.cols {
+            if t.row_totals[i] > 0 && t.col_totals[j] > 0 {
+                let e = t.row_totals[i] as% f64 * (t.col_totals[j] as% f64) / (t.used as% f64);
+                if e < 5.0 {
+                    few = few +% 1;
+                }
+                tiny = tiny || e < 1.0;
+            }
+        }
+    }
+    if tiny || few as% f64 > 0.2 * (cells as% f64) {
+        Caution::SmallExpected
+    } else {
+        Caution::Clear
+    }
+}
+
+pub fn counted_test(t: &Contingency) -> Result<Test, Error> {
+    if !is_table(&t) {
+        return Err(Error::Shape);
+    }
+    let i = information(&t)?;
+    let r = present(&t.row_totals);
+    let c = present(&t.col_totals);
+    if r < 2 || c < 2 {
+        return Err(Error::Domain);
+    }
+    let df = (r - 1) as% f64 * ((c - 1) as% f64);
+    let mut o = options();
+    o.alternative = Alternative::Greater;
+    let mut e = blank(Kind::LikelihoodRatioIndependence, o);
+    let x = 2.0 * (t.used as% f64) * i.mutual;
+    e.reference = Reference::ChiSquared;
+    e.effect_kind = Effect::MutualInformation;
+    e.effect = i.mutual;
+    e.estimate = i.mutual;
+    e.statistic = x;
+    e.df = df;
+    e.first = t.used;
+    e.missing = t.missing;
+    e.groups = r *% c;
+    e.caution = cautious(&t, r *% c);
+    put(&mut e, ml_infer_tail::chi_squared(Pair { hi: x, lo: 0.0 }, df));
+    Ok(e)
+}

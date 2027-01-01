@@ -1,0 +1,317 @@
+use ml_real::INFINITY;
+use ml_vec::push;
+
+/// No more steps than this in either direction.
+const STEPS: usize = 400;
+
+/// The number of minima among the steps that are searched further.
+const MINIMA: usize = 3;
+
+/// The search ends when the minimum is known to this distance in `z`.
+const CLOSE: f64 = 1e-6;
+
+/// `(3 - sqrt 5) / 2`.
+const GOLDEN: f64 = 0.3819660112501051;
+
+/// The values of `z` that were tried on the way in one direction, and their scores.
+struct Walk {
+    z: Vec<f64>,
+    scores: Vec<f64>,
+}
+
+fn number(x: f64) -> f64 {
+    if x == x { x } else { INFINITY }
+}
+
+fn walked<S: Smoother>(s: &mut S, range: Range, up: bool) -> Result<Walk, Error>
+    uses alloc
+{
+    let mut w = Walk { z: vec_new(), scores: vec_new() };
+    let mut z = range.start;
+    for _step in 0..STEPS {
+        z = if up { z + range.step } else { z - range.step };
+        if !(z <= range.high && z >= range.low) {
+            break;
+        }
+        let t = s.attempt(z);
+        push(&mut w.z, z)?;
+        push(&mut w.scores, number(t.score))?;
+        let last = if up {
+            t.freedom <= range.least_freedom
+        } else {
+            t.freedom >= range.most_freedom
+        };
+        if last {
+            break;
+        }
+    }
+    Ok(w)
+}
+
+/// Both walks in one list with increasing `z`.
+fn joined(down: &Walk, at: f64, score: f64, up: &Walk) -> Result<Walk, Error>
+    uses alloc
+{
+    let mut w = Walk { z: vec_new(), scores: vec_new() };
+    let n = down.z.len();
+    for i in 0..n {
+        let k = n - 1 - i;
+        if k < down.z.len() && k < down.scores.len() {
+            push(&mut w.z, down.z[k])?;
+            push(&mut w.scores, down.scores[k])?;
+        }
+    }
+    push(&mut w.z, at)?;
+    push(&mut w.scores, score)?;
+    ml_vec::extend(&mut w.z, &up.z)?;
+    ml_vec::extend(&mut w.scores, &up.scores)?;
+    Ok(w)
+}
+
+/// The position of the lowest minimum between two neighbours whose score is above `(floor, from)`
+/// in the order by score and position, or the length when there is none.
+fn next_minimum(v: &[f64], floor: f64, from: usize) -> usize
+    ensures result <= v.len()
+{
+    let mut best = v.len();
+    let mut low = INFINITY;
+    for i in 0..v.len()
+        invariant best <= v.len()
+    {
+        if i > 0 && i + 1 < v.len() {
+            let inner = v[i] < v[i - 1] && v[i] <= v[i + 1];
+            let after = v[i] > floor || (v[i] == floor && i > from);
+            if inner && after && v[i] < low {
+                best = i;
+                low = v[i];
+            }
+        }
+    }
+    best
+}
+
+#[derive(Copy)]
+struct Least {
+    z: f64,
+    score: f64,
+    trials: usize,
+}
+
+/// Brent's search for a minimum between `a` and `b`, from the point `x` between them: steps to
+/// the vertex of a parabola through three points where that is of use, and steps by the golden
+/// section elsewhere.
+fn narrowed<S: Smoother>(s: &mut S, a: f64, x: f64, fx: f64, b: f64) -> Least {
+    let (mut lo, mut hi) = (a, b);
+    let (mut x0, mut f0) = (x, fx);
+    let (mut x1, mut f1) = (x, fx);
+    let (mut x2, mut f2) = (x, fx);
+    let mut step = 0.0;
+    let mut earlier = 0.0;
+    let mut trials: usize = 0;
+    for _k in 0..60u32 {
+        let middle = 0.5 * (lo + hi);
+        if f64_abs(x0 - middle) + 0.5 * (hi - lo) <= 2.0 * CLOSE {
+            break;
+        }
+        let mut golden = true;
+        if f64_abs(earlier) > CLOSE {
+            let r = (x0 - x1) * (f0 - f2);
+            let q = (x0 - x2) * (f0 - f1);
+            let top = (x0 - x2) * q - (x0 - x1) * r;
+            let bottom = 2.0 * (q - r);
+            if bottom != 0.0 {
+                let move_by = -(top / bottom);
+                let u = x0 + move_by;
+                if f64_abs(move_by) < 0.5 * f64_abs(earlier) && u > lo && u < hi {
+                    golden = false;
+                    earlier = step;
+                    step = move_by;
+                    if u - lo < 2.0 * CLOSE || hi - u < 2.0 * CLOSE {
+                        step = if x0 < middle { CLOSE } else { -CLOSE };
+                    }
+                }
+            }
+        }
+        if golden {
+            earlier = if x0 < middle { hi - x0 } else { lo - x0 };
+            step = GOLDEN * earlier;
+        }
+        if f64_abs(step) < CLOSE {
+            step = if step > 0.0 { CLOSE } else { -CLOSE };
+        }
+        let u = x0 + step;
+        let t = s.attempt(u);
+        let fu = number(t.score);
+        trials = trials +% 1;
+        if fu <= f0 {
+            if u < x0 {
+                hi = x0;
+            } else {
+                lo = x0;
+            }
+            x2 = x1;
+            f2 = f1;
+            x1 = x0;
+            f1 = f0;
+            x0 = u;
+            f0 = fu;
+        } else {
+            if u < x0 {
+                lo = u;
+            } else {
+                hi = u;
+            }
+            if fu <= f1 || x1 == x0 {
+                x2 = x1;
+                f2 = f1;
+                x1 = u;
+                f1 = fu;
+            } else if fu <= f2 || x2 == x0 || x2 == x1 {
+                x2 = u;
+                f2 = fu;
+            }
+        }
+    }
+    Least { z: x0, score: f0, trials: trials }
+}
+
+/// The best of the ends and of the minima between them.
+fn chosen<S: Smoother>(s: &mut S, range: Range, z: &[f64], scores: &[f64]) -> Found {
+    let n = z.len();
+    if n == 0 || scores.len() != n {
+        return Found { z: range.start, trials: 0, edge: true };
+    }
+    // Without any penalty at all.
+    let top = s.attempt(range.high);
+    let mut best = Least { z: range.high, score: number(top.score), trials: 1 };
+    let mut edge = true;
+    if scores[0] < best.score {
+        best = Least { z: z[0], score: scores[0], trials: 1 };
+    }
+    let mut trials: usize = 1;
+    // The least score may lie between the lower end and its neighbour. A place close to the end tells.
+    if n > 1 && scores[0] < scores[1] {
+        let u = z[0] + 0.125 * (z[1] - z[0]);
+        let t = s.attempt(u);
+        let fu = number(t.score);
+        trials = trials +% 1;
+        if fu < scores[0] {
+            let found = narrowed(&mut s, z[0], u, fu, z[1]);
+            trials = trials +% found.trials;
+            if found.score <= best.score {
+                best = found;
+                edge = false;
+            }
+        }
+    }
+    let mut floor = -INFINITY;
+    let mut from: usize = 0;
+    for _k in 0..MINIMA {
+        let i = next_minimum(&scores, floor, from);
+        if i == 0 || i >= n || i + 1 >= n {
+            break;
+        }
+        floor = scores[i];
+        from = i;
+        let found = narrowed(&mut s, z[i - 1], z[i], scores[i], z[i + 1]);
+        trials = trials +% found.trials;
+        if found.score <= best.score {
+            best = found;
+            edge = false;
+        }
+    }
+    Found { z: best.z, trials: trials, edge: edge }
+}
+
+pub fn least<S: Smoother>(s: &mut S, range: Range) -> Result<Found, Error> {
+    let first = s.attempt(range.start);
+    let up = walked(&mut s, range, true)?;
+    let down = walked(&mut s, range, false)?;
+    let all = joined(&down, range.start, number(first.score), &up)?;
+    let found = chosen(&mut s, range, &all.z, &all.scores);
+    Ok(Found { z: found.z, trials: found.trials +% all.z.len(), edge: found.edge })
+}
+
+pub fn reach<S: Smoother>(s: &mut S, range: Range, freedom: f64) -> Found {
+    let first = s.attempt(range.start);
+    let mut trials: usize = 1;
+    // The freedom is above the wanted one at `lo` and at most that at `hi`.
+    let mut lo = range.start;
+    let mut f_lo = first.freedom - freedom;
+    let mut hi = lo;
+    let mut f_hi = f_lo;
+    let up = f_lo > 0.0;
+    let mut step = range.step;
+    let mut bracketed = false;
+    for _k in 0..STEPS {
+        let z = if up { hi + step } else { lo - step };
+        if !(z >= range.low && z <= range.high) {
+            break;
+        }
+        let t = s.attempt(z);
+        trials = trials +% 1;
+        let f = t.freedom - freedom;
+        if up {
+            hi = z;
+            f_hi = f;
+            bracketed = !(f > 0.0);
+        } else {
+            lo = z;
+            f_lo = f;
+            bracketed = f > 0.0;
+        }
+        if bracketed {
+            break;
+        }
+        if up {
+            lo = z;
+            f_lo = f;
+        } else {
+            hi = z;
+            f_hi = f;
+        }
+        step = 1.5 * step;
+    }
+    if !bracketed {
+        return Found { z: if up { hi } else { lo }, trials: trials, edge: true };
+    }
+    // The secant, with the kept end halved when it stays twice (the Illinois rule).
+    let mut z = lo;
+    let mut side: i32 = 0;
+    let close = freedom * 9.094947017729282e-13;
+    if f64_abs(f_hi) <= close {
+        return Found { z: hi, trials: trials, edge: false };
+    }
+    for k in 0..100u32 {
+        let mut u = hi - f_hi * (hi - lo) / (f_hi - f_lo);
+        if !(u > lo && u < hi) || k % 8 == 7 {
+            u = 0.5 * (lo + hi);
+        }
+        z = u;
+        if !(u > lo && u < hi) {
+            break;
+        }
+        let t = s.attempt(u);
+        trials = trials +% 1;
+        let f = t.freedom - freedom;
+        if f64_abs(f) <= close {
+            break;
+        }
+        if f > 0.0 {
+            lo = u;
+            f_lo = f;
+            if side == 1 {
+                f_hi = 0.5 * f_hi;
+            }
+            side = 1;
+        } else {
+            hi = u;
+            f_hi = f;
+            if side == -1 {
+                f_lo = 0.5 * f_lo;
+            }
+            side = -1;
+        }
+    }
+    Found { z: z, trials: trials, edge: false }
+}

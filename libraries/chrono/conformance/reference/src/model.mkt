@@ -1,0 +1,348 @@
+// chrono 0.4.45 write_rfc3339, TimeDelta, NaiveTime::overflowing_add_signed
+// and signed_duration_since.
+use std::bytes::equal;
+use calendar::NS;
+use calendar::DATE_DAY_MIN;
+use calendar::DATE_DAY_MAX;
+use calendar::Date;
+use calendar::floor_div;
+use calendar::floor_mod;
+use calendar::civil_from_days;
+use calendar::days_from_civil;
+use calendar::is_leap;
+use calendar::month_length;
+use calendar::valid_instant;
+use output::add;
+use output::add_byte;
+use output::add_int;
+use output::add_padded;
+use chrono::DATE;
+use separate::read;
+
+// The days whose year fits the library's calendar.
+const CIVIL_DAY_MIN: i64 = -365243219528;
+const CIVIL_DAY_MAX: i64 = 365241780837;
+// i64::MAX milliseconds, in seconds.
+const DELTA_SECS: i64 = 9223372036854775;
+
+// Seconds and nanoseconds, or none.
+#[derive(Copy)]
+struct Span {
+    some: bool,
+    secs: i64,
+    nanos: i64,
+}
+
+fn nothing() -> Span { Span { some: false, secs: 0, nanos: 0 } }
+
+fn span(secs: i64, nanos: i64) -> Span { Span { some: true, secs: secs, nanos: nanos } }
+
+// ---- Records ----
+
+fn unsigned(p: &[u8], from: usize, size: usize) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0usize..size { value = value * 256 + p[from + size - 1 - i] as u64; }
+    value
+}
+
+// A sign and eight bytes.
+fn signed(p: &[u8], from: usize) -> i64 {
+    let size = unsigned(&p, from + 1, 8);
+    if p[from] == 0 { return size as i64; }
+    if size == 9223372036854775808 { return i64::MIN; }
+    0 - size as i64
+}
+
+// ---- Dates ----
+
+fn add_year(out: &mut Vec<u8>, year: i64) uses alloc {
+    if year < 0 { add_byte(&mut out, 45); }
+    if year > 9999 { add_byte(&mut out, 43); }
+    let size = if year < 0 { 0 - year } else { year };
+    add_padded(&mut out, size, 4);
+}
+
+fn add_date(out: &mut Vec<u8>, d: Date, dash: bool) uses alloc {
+    if d.year < -999999 || d.year > 999999 {
+        if dash { add_byte(&mut out, 45); }
+        return;
+    }
+    add_year(&mut out, d.year);
+    if dash { add_byte(&mut out, 45); }
+    add_padded(&mut out, d.month, 2);
+    if dash { add_byte(&mut out, 45); }
+    add_padded(&mut out, d.day, 2);
+}
+
+fn add_fields(out: &mut Vec<u8>, day: i64, low: i64, high: i64) uses alloc {
+    if day < low || day > high {
+        add(&mut out, b" none none none");
+        return;
+    }
+    let d = civil_from_days(day);
+    add_byte(&mut out, 32);
+    add_int(&mut out, d.year);
+    add_byte(&mut out, 32);
+    add_int(&mut out, d.month);
+    add_byte(&mut out, 32);
+    add_int(&mut out, d.day);
+}
+
+pub fn add_reading(out: &mut Vec<u8>, r: Reading) uses alloc {
+    if r.kind != 0 {
+        add_byte(&mut out, 48);
+        return;
+    }
+    add_int(&mut out, r.a);
+    add_byte(&mut out, 44);
+    add_int(&mut out, r.b);
+    add_byte(&mut out, 44);
+    add_int(&mut out, r.c);
+}
+
+pub fn day_line(out: &mut Vec<u8>, payload: &[u8]) uses alloc {
+    let day = signed(&payload, 0);
+    add_byte(&mut out, 68);
+    add_fields(&mut out, day, CIVIL_DAY_MIN, CIVIL_DAY_MAX);
+    add_fields(&mut out, day, DATE_DAY_MIN, DATE_DAY_MAX);
+    add_byte(&mut out, 32);
+    add_int(&mut out, floor_mod(day + 3, 7) + 1);
+    if day < CIVIL_DAY_MIN || day > CIVIL_DAY_MAX {
+        add(&mut out, b" none");
+        return;
+    }
+    let d = civil_from_days(day);
+    let leap: i64 = if is_leap(d.year) { 1 } else { 0 };
+    add_byte(&mut out, 32);
+    add_int(&mut out, leap);
+    add_byte(&mut out, 32);
+    add_int(&mut out, month_length(d.year, d.month));
+    add_byte(&mut out, 32);
+    add_int(&mut out, days_from_civil(d.year, d.month, d.day));
+    let mut text: Vec<u8> = vec_new();
+    add_date(&mut text, d, true);
+    add_byte(&mut out, 32);
+    add(&mut out, &text);
+    add_byte(&mut out, 32);
+    let from = out.len();
+    add_date(&mut out, d, false);
+    if out.len() == from { add_byte(&mut out, 45); }
+    // The text again, first as a date and then in its canonical form. A
+    // written date is canonical, so the two agree.
+    let r = read(&text, DATE);
+    add_byte(&mut out, 32);
+    add_reading(&mut out, r);
+    let mut again: Vec<u8> = vec_new();
+    if r.kind == 0 { add_date(&mut again, Date { year: r.a, month: r.b, day: r.c }, true); }
+    let canonical = equal(&again, &text);
+    add_byte(&mut out, 32);
+    if canonical { add_reading(&mut out, r); } else { add_byte(&mut out, 48); }
+}
+
+// ---- Instants ----
+
+pub fn add_rfc3339(out: &mut Vec<u8>, secs: i64, nanos: i64, offset: i64, form: usize, zulu: bool) uses alloc {
+    let local = secs + 60 * offset;
+    let second = floor_mod(local, 86400);
+    let leap: i64 = if nanos >= NS { 1 } else { 0 };
+    let part = nanos - leap * NS;
+    add_date(&mut out, civil_from_days(floor_div(local, 86400)), true);
+    add_byte(&mut out, 84);
+    add_padded(&mut out, second / 3600, 2);
+    add_byte(&mut out, 58);
+    add_padded(&mut out, second % 3600 / 60, 2);
+    add_byte(&mut out, 58);
+    add_padded(&mut out, second % 60 + leap, 2);
+    let mut digits: usize = form * 3;
+    if form == 4 {
+        digits = if part == 0 { 0 } else if part % 1000000 == 0 { 3 } else if part % 1000 == 0 { 6 } else { 9 };
+    }
+    if digits > 0 {
+        let scale: i64 = if digits == 3 { 1000000 } else if digits == 6 { 1000 } else { 1 };
+        add_byte(&mut out, 46);
+        add_padded(&mut out, part / scale, digits);
+    }
+    if zulu && offset == 0 {
+        add_byte(&mut out, 90);
+        return;
+    }
+    let size = if offset < 0 { 0 - offset } else { offset };
+    let sign: u8 = if offset < 0 { 45 } else { 43 };
+    add_byte(&mut out, sign);
+    add_padded(&mut out, size / 60, 2);
+    add_byte(&mut out, 58);
+    add_padded(&mut out, size % 60, 2);
+}
+
+pub fn instant_line(out: &mut Vec<u8>, payload: &[u8]) uses alloc {
+    let secs = signed(&payload, 0);
+    let nanos = unsigned(&payload, 9, 4) as i64;
+    let wide = signed(&payload, 13);
+    let offset = if wide >= -100000 && wide <= 100000 { wide } else { 9999 };
+    if !valid_instant(secs, nanos) {
+        add(&mut out, b"I 0 none none none none");
+        return;
+    }
+    add(&mut out, b"I 1 ");
+    add_int(&mut out, secs * 1000 + nanos / 1000000);
+    add_byte(&mut out, 32);
+    add_int(&mut out, secs * 1000000 + nanos / 1000);
+    if offset < -1439 || offset > 1439 {
+        add(&mut out, b" none none");
+        return;
+    }
+    let local = secs + 60 * offset;
+    let day = floor_div(local, 86400);
+    let second = floor_mod(local, 86400);
+    add_byte(&mut out, 32);
+    add_int(&mut out, day);
+    add_fields(&mut out, day, day, day);
+    add_byte(&mut out, 32);
+    add_int(&mut out, second / 3600);
+    add_byte(&mut out, 32);
+    add_int(&mut out, second % 3600 / 60);
+    add_byte(&mut out, 32);
+    add_int(&mut out, second % 60);
+    add_byte(&mut out, 32);
+    add_int(&mut out, nanos);
+    for form in 0usize..10 {
+        add_byte(&mut out, 32);
+        add_rfc3339(&mut out, secs, nanos, offset, form % 5, form >= 5);
+    }
+}
+
+// ---- Durations ----
+
+fn delta_ok(secs: i64, nanos: i64) -> bool {
+    if nanos >= NS || secs > DELTA_SECS || secs < -DELTA_SECS - 1 { return false; }
+    if secs == DELTA_SECS { return nanos <= 807000000; }
+    secs != -DELTA_SECS - 1 || nanos >= 193000000
+}
+
+// TimeDelta::try_seconds of a product, which must fit an i64.
+fn try_seconds(n: i64, unit: i64) -> Span {
+    let secs = n as i128 * unit as i128;
+    if secs < -DELTA_SECS as i128 || secs > DELTA_SECS as i128 { return nothing(); }
+    span(secs as i64, 0)
+}
+
+fn num_seconds(t: Span) -> i64 {
+    if t.secs < 0 && t.nanos > 0 { t.secs + 1 } else { t.secs }
+}
+
+fn subsec_nanos(t: Span) -> i64 {
+    if t.secs < 0 && t.nanos > 0 { t.nanos - NS } else { t.nanos }
+}
+
+fn fits(value: i128) -> bool {
+    value >= i64::MIN as i128 && value <= i64::MAX as i128
+}
+
+fn add_delta(out: &mut Vec<u8>, t: Span) uses alloc {
+    add_byte(&mut out, 32);
+    if !t.some {
+        add(&mut out, b"none");
+        return;
+    }
+    let whole = num_seconds(t);
+    add_int(&mut out, t.secs);
+    add_byte(&mut out, 44);
+    add_int(&mut out, t.nanos);
+    add_byte(&mut out, 44);
+    add_int(&mut out, whole);
+    add_byte(&mut out, 44);
+    let days = if whole < 0 { 0 - (0 - whole) / 86400 } else { whole / 86400 };
+    add_int(&mut out, days);
+    add_byte(&mut out, 44);
+    // num_nanoseconds: checked_mul, then checked_add.
+    let product = whole as i128 * 1000000000;
+    let sum = product + subsec_nanos(t) as i128;
+    if fits(product) && fits(sum) { add_int(&mut out, sum as i64); } else { add(&mut out, b"none"); }
+}
+
+fn add_instant(out: &mut Vec<u8>, d: Span) uses alloc {
+    add_byte(&mut out, 32);
+    if !d.some {
+        add(&mut out, b"none");
+        return;
+    }
+    add_int(&mut out, d.secs);
+    add_byte(&mut out, 44);
+    add_int(&mut out, d.nanos);
+}
+
+fn negated(t: Span) -> Span {
+    if t.nanos == 0 { return span(0 - t.secs, 0); }
+    span(0 - t.secs - 1, NS - t.nanos)
+}
+
+fn checked_add(a: Span, t: Span) -> Span {
+    if !valid_instant(a.secs, a.nanos) { return nothing(); }
+    let more = num_seconds(t);
+    let part = subsec_nanos(t);
+    let mut secs = floor_mod(a.secs, 86400);
+    let mut nanos = a.nanos;
+    if nanos >= NS {
+        if more > 0 || (part > 0 && nanos >= 2 * NS - part) {
+            nanos -= NS;
+        } else if more < 0 {
+            nanos -= NS;
+            secs += 1;
+        } else {
+            // It stays in the leap second.
+            return span(a.secs, nanos + part);
+        }
+    }
+    secs += more;
+    nanos += part;
+    if nanos < 0 {
+        nanos += NS;
+        secs -= 1;
+    } else if nanos >= NS {
+        nanos -= NS;
+        secs += 1;
+    }
+    let second = floor_mod(secs, 86400);
+    let rest = secs - second;
+    if rest < -DELTA_SECS || rest > DELTA_SECS { return nothing(); }
+    let day = floor_div(a.secs, 86400) + rest / 86400;
+    if day < DATE_DAY_MIN || day > DATE_DAY_MAX { return nothing(); }
+    span(day * 86400 + second, nanos)
+}
+
+fn since(a: Span, b: Span) -> Span {
+    if !valid_instant(a.secs, a.nanos) || !valid_instant(b.secs, b.nanos) { return nothing(); }
+    let first = floor_mod(a.secs, 86400);
+    let second = floor_mod(b.secs, 86400);
+    let nanos = a.nanos - b.nanos;
+    let mut secs = a.secs - b.secs;
+    if first > second && b.nanos >= NS { secs += 1; }
+    else if first < second && a.nanos >= NS { secs -= 1; }
+    span(secs + floor_div(nanos, NS), floor_mod(nanos, NS))
+}
+
+pub fn duration_line(out: &mut Vec<u8>, payload: &[u8]) uses alloc {
+    let n = signed(&payload, 0);
+    let a = span(signed(&payload, 9), unsigned(&payload, 18, 4) as i64);
+    let b = span(signed(&payload, 22), unsigned(&payload, 31, 4) as i64);
+    add_byte(&mut out, 84);
+    add_delta(&mut out, try_seconds(n, 1));
+    add_delta(&mut out, try_seconds(n, 60));
+    add_delta(&mut out, try_seconds(n, 3600));
+    add_delta(&mut out, try_seconds(n, 86400));
+    // TimeDelta::try_milliseconds refuses only i64::MIN.
+    let mut millis = span(floor_div(n, 1000), floor_mod(n, 1000) * 1000000);
+    millis.some = n != i64::MIN;
+    add_delta(&mut out, millis);
+    millis.some = valid_instant(millis.secs, millis.nanos);
+    add_instant(&mut out, millis);
+    let mut later = nothing();
+    let mut earlier = nothing();
+    if delta_ok(b.secs, b.nanos) {
+        later = checked_add(a, b);
+        earlier = checked_add(a, negated(b));
+    }
+    add_instant(&mut out, later);
+    add_instant(&mut out, earlier);
+    add_delta(&mut out, since(a, b));
+}

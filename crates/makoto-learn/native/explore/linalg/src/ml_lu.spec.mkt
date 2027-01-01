@@ -1,0 +1,127 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The LU factorization of a square matrix with partial pivoting: solutions, the determinant,
+/// the inverse and an estimate of the condition number.
+///
+/// Step `j` moves the row whose element in column `j` has the largest magnitude, the first of
+/// equal ones, to place `j`. Element `(i, j)` of the factors is then
+/// `a[i][j] - l[i][0] u[0][j] - l[i][1] u[1][j] - ..`, subtracted in this order with one
+/// rounding for each product and each difference, and below the diagonal divided by the pivot
+/// `u[j][j]`. The work is done in blocks of 64 columns, which does not change the order, so the
+/// result has the same bits as the plain loops.
+///
+/// The computed factors are exact for a matrix that differs from `A` by about `n 2^-53` times
+/// the largest element met on the way, which for almost every matrix is close to the largest
+/// element of `A`.
+
+/// `L U` is the matrix with its rows in the order `order`.
+pub struct Lu {
+    /// The unit lower triangle `L` below the diagonal, and `U` on and above it.
+    pub factors: Matrix,
+    /// Row `i` of `L U` is row `order[i]` of the matrix.
+    pub order: Vec<usize>,
+    /// Whether an odd number of exchanges led to that order.
+    pub odd: bool,
+    /// An estimate of `1 / (|A| |A^-1|)` in the 1-norm, 0 for a singular matrix. See
+    /// `ml_condition`.
+    pub reciprocal_condition: f64,
+}
+
+/// Factor `a`. A singular matrix has factors too, with a zero on the diagonal of `U` and a
+/// `reciprocal_condition` of 0. `Error::Shape` when `a` is not square. `Error::Domain` for an
+/// infinity or a NaN in `a`, or when an element of the factors overflows.
+pub fn factor(a: &Matrix) -> Result<Lu, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => shaped(f.factors, a.rows as int, a.rows as int) && f.order.len() == a.rows,
+        Err(_) => true,
+    };
+
+/// Solve `A x = b`. `Error::Domain` when the matrix is singular to working precision, which
+/// here means a `reciprocal_condition` below `2^-53`: the solution need not have a correct
+/// digit then. `solve_anyway` leaves that test out. The error of `x` relative to its largest
+/// element is about `2^-53 / reciprocal_condition` at most.
+pub fn solve(f: &Lu, b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == b.len(),
+        Err(_) => true,
+    };
+
+/// Solve `A x = b` whatever the condition number is. The residual `b - A x` is small beside
+/// `|A| |x|` also when `x` is far from the solution. `Error::Domain` when a pivot is zero or
+/// the solution overflows.
+pub fn solve_anyway(f: &Lu, b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == b.len(),
+        Err(_) => true,
+    };
+
+/// Solve `A^T x = b`, with the errors of `solve`.
+pub fn solve_transposed(f: &Lu, b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == b.len(),
+        Err(_) => true,
+    };
+
+/// Solve `A X = B` for every column of `b`, with the errors of `solve`. The last bits can
+/// differ from those of `solve`, which adds in another order.
+pub fn solve_many(f: &Lu, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, b.rows as int, b.cols as int),
+        Err(_) => true,
+    };
+
+/// The inverse, `solve_many` of the identity. Solve with the factors instead where that is
+/// possible: it takes less work and is more accurate.
+pub fn inverse(f: &Lu) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, f.factors.rows as int, f.factors.rows as int),
+        Err(_) => true,
+    };
+
+#[derive(Copy)]
+pub struct Determinant {
+    /// 1, -1, or 0 for a singular matrix.
+    pub sign: f64,
+    /// The natural logarithm of the magnitude, negative infinity for a singular matrix.
+    pub log_magnitude: f64,
+    /// The determinant itself. It is infinite or 0 when it lies outside the range of `f64`,
+    /// where the other two fields still tell it.
+    pub value: f64,
+}
+
+/// The determinant: the product of the pivots with the sign of the exchanges. Their fractions
+/// are multiplied in order and their exponents added beside them, so no partial product
+/// overflows. The logarithm is the compensated sum of the logarithms of the pivots. 1 for a
+/// matrix of no rows.
+pub fn determinant(f: &Lu) -> Result<Determinant, Error>
+    uses alloc;
+
+/// A solution improved by iterative refinement.
+pub struct Refined {
+    pub x: Vec<f64>,
+    /// The number of corrections that were added.
+    pub steps: usize,
+    /// Whether the last correction was at most `2^-52` of the largest element of `x`. The
+    /// solution is then almost always correct to the last bits of its largest elements.
+    pub converged: bool,
+}
+
+/// Solve `A x = b` and correct the solution with residuals `b - A x` that are summed as if with
+/// twice the precision (`ml_sum`). It takes at most 10 corrections and stops before one that is
+/// not at most half as large as the one before it. `a` is the matrix that `f` came from.
+///
+/// While `reciprocal_condition` is well above `2^-53` the result is about as accurate as the
+/// exact solution rounded to `f64`. The errors are those of `solve`.
+pub fn solve_refined(a: &Matrix, f: &Lu, b: &[f64]) -> Result<Refined, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.x.len() == b.len(),
+        Err(_) => true,
+    };

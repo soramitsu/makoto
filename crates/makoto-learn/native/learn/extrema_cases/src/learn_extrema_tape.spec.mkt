@@ -1,0 +1,81 @@
+use learn_extrema_types::{Direction, Observation, Reader};
+use learn_failure::Failure;
+use ml_error::Error;
+
+// Recordings for unit tests that log every read.
+
+pub struct Tape {
+    pub row: Vec<u16>,
+    /// The count beyond the row.
+    pub rest: u16,
+    /// The times that were read.
+    pub times: Vec<usize>,
+    /// The number of reads that succeed. The next one gives `fault`, or fails with the message
+    /// `offline`.
+    pub good: usize,
+    pub fault: Option<u16>,
+}
+
+example Tape::read(
+    Tape { row: [], rest: 5, times: [], good: 0, fault: Some(7) } => Tape {
+        row: [],
+        rest: 5,
+        times: [4],
+        good: 0,
+        fault: Some(7),
+    },
+    4,
+) == Ok(7);
+example Tape::read(
+    Tape { row: [], rest: 5, times: [], good: 0, fault: Some(7) } => Tape {
+        row: [],
+        rest: 5,
+        times: [4],
+        good: 0,
+        fault: Some(7),
+    },
+    4,
+) forbids Err(Failure { kind: Error::Memory, text: [65] });
+
+/// A row that never fails.
+pub fn tape(row: &[u16]) -> Result<Tape, Failure>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.rest == 0,
+        Err(_) => true,
+    };
+
+example tape([]) == Ok(
+    Tape { row: [], rest: 0, times: [], good: 18446744073709551615, fault: None },
+);
+example tape([]) != Ok(
+    Tape { row: [], rest: 1, times: [], good: 18446744073709551615, fault: None },
+);
+
+/// A recording with one count at every time.
+pub fn flat(count: u16) -> Tape
+    ensures result.rest == count;
+
+example flat(3) == Tape { row: [], rest: 3, times: [], good: 18446744073709551615, fault: None };
+example flat(3) != Tape { row: [], rest: 4, times: [], good: 18446744073709551615, fault: None };
+
+/// Whether no time occurs twice.
+pub fn distinct(times: &[usize]) -> bool
+    ensures times.len() == 0 ==> result;
+
+example distinct([]) == true;
+example distinct([]) != false;
+
+/// Whether `a` holds the first `n` times of `b` and no others.
+pub fn first(a: &[usize], b: &[usize], n: usize) -> bool
+    ensures a.len() != n ==> !result;
+
+example first([4], [4, 5], 1) == true;
+example first([4], [4, 5], 2) != true;
+
+/// The first measurement with the best score, or time `usize::MAX` if there is none.
+pub fn winner(direction: Direction, row: &[u16], times: &[usize]) -> Observation
+    ensures times.len() == 0 ==> result.time == usize::MAX;
+
+example winner(Direction::Max, [1], []) == Observation { time: 18446744073709551615, count: 0 };
+example winner(Direction::Max, [1], []) != Observation { time: 0, count: 0 };

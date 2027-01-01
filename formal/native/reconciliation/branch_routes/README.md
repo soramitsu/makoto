@@ -4,14 +4,14 @@ Run the fixture from this checkout with its matching Kamotsu on PATH.
 
 ```sh
 sh formal/native/reconciliation/branch_routes/test.sh
-python3.12 -OB formal/native/reconciliation/branch_helpers.py --portable
+sh formal/native/reconciliation/branch_helpers.sh --portable
 ```
 
 The fixture supplies synthetic source headers and an eight-procedure
 program with two possible hint effects. It checks both reset destinations,
 the ordered table of 64 address configurations and 36 refusals. The
 portable observer also parses Sail and C snippets with the independent
-[shared grammars](../decode_syntax.py). It compares the address choices
+[shared grammars](../body_syntax/README.md). It compares the address choices
 and parser results with the separate [table checks](../branch_tables/README.md).
 
 ## How to reproduce a source comparison
@@ -30,13 +30,13 @@ paths at that revision. Use an uncompressed generated model for `model`.
 ```
 
 Only `old` and `new` authenticate complete files. The C model and aligned
-candidate are authenticated by the [caller](../branch_helpers.py). Extraction
+candidate are authenticated by the [caller](../branch_helpers.sh). Extraction
 checks the eight headers, reset continuation and every line mentioning
 the branch-type register. The profiling digest covers the three reviewed
 recording bodies. These summaries assume recording and sampling are disabled.
 The host supplies the parsed procedure rows in signature order. `generated`
 checks the 75 C declarations of the archived and aligned models. For
-`rebound` the [regenerated reader](../regenerated_projection.py) checks
+`rebound` the [regenerated reader](../regenerated_projection.sh) checks
 its own declaration digest before calling the interpreter.
 
 The interpreter preserves low slices and signed or unsigned extensions

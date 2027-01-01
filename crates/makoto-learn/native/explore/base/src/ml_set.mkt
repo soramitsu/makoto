@@ -1,0 +1,55 @@
+use ml_sort::lower_bound;
+use ml_vec::push;
+
+pub fn position<T: Key>(set: &[T], x: &T) -> Option<usize> {
+    let i: usize = lower_bound(&set, &x);
+    if i < set.len() && set[i].at_most(&x) { Some(i) } else { None }
+}
+
+/// Move the elements of `v[i..]` up by one, over the last element, and store `x` at `i`.
+fn sink<T: Copy>(v: &mut [T], i: usize, x: T)
+    requires i < v.len()
+    ensures v.len() == old(v).len()
+    ensures forall |q in 0..i| v[q] == old(v)[q]
+    ensures v[i] == x
+    ensures forall |q in i + 1..v.len()| v[q] == old(v)[q - 1]
+{
+    let mut k: usize = v.len() - 1;
+    while k > i
+        invariant i <= k && k < v.len() && v.len() == old(v).len()
+        invariant forall |q in 0..k + 1| v[q] == old(v)[q]
+        invariant forall |q in k + 1..v.len()| v[q] == old(v)[q - 1]
+        decreases k
+    {
+        v[k] = v[k - 1];
+        k = k - 1;
+    }
+    v[i] = x;
+}
+
+pub fn insert<T: Copy + Key>(set: &mut Vec<T>, x: T) -> Result<Slot, Error> {
+    let i: usize = lower_bound(&set, &x);
+    if i < set.len() && set[i].at_most(&x) {
+        return Ok(Slot::Found(i));
+    }
+    proof {
+        if i > 0 {
+            T::le_total(x, set[i - 1]);
+        }
+    }
+    ghost let before = set@;
+    push(&mut set, x)?;
+    ghost let grown = set@;
+    sink(&mut set, i, x);
+    proof {
+        sunk(set@, grown, before, i as int, x);
+        placed_run(set@, before, i as int, x);
+    }
+    Ok(Slot::Added(i))
+}
+
+pub fn insert_at<T: Copy>(v: &mut Vec<T>, i: usize, x: T) -> Result<(), Error> {
+    push(&mut v, x)?;
+    sink(&mut v, i, x);
+    Ok(())
+}

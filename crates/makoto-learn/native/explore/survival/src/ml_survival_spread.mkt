@@ -1,0 +1,226 @@
+use ml_real::NAN;
+use ml_stats_sums::{ZERO, difference, plain};
+use ml_sum::{pair_add, pair_div, pair_mul};
+use ml_survival_sample::{entry, weight};
+use ml_survival_ranges::{put_row, ranges, sum_after};
+use ml_survival_steps::Step;
+use ml_vec::{filled, push};
+
+const LOST: Pair = Pair { hi: NAN, lo: NAN };
+
+/// What the steps do to the derivative of an estimate by the weight of a row, divided by the
+/// estimate for the survival. The signs are those of the hazard.
+struct Changes {
+    /// It falls by this for a row at risk that stays. All are at least 0. The running sum is also
+    /// the variance.
+    risk: Vec<Pair>,
+    /// It rises by this for a row with the event, with the fall already taken off.
+    own: Vec<Pair>,
+    /// The estimate has a variance before this step.
+    known: usize,
+}
+
+/// The part of a step in the running sum: `d / (n (n - d))` or `d / n^2`.
+fn part(x: Step, q: Quantity) -> Pair {
+    let rest = match q {
+        Quantity::LogSurvival => x.staying,
+        Quantity::Hazard => x.risk,
+    };
+    if x.events.hi == 0.0 || rest.hi == 0.0 {
+        return ZERO;
+    }
+    pair_div(pair_div(x.events, x.risk), rest)
+}
+
+/// What the event adds, less the part of the step: `1 / n` or `(n - d) / n^2`.
+fn own_part(x: Step, q: Quantity) -> Pair {
+    let share = match q {
+        Quantity::LogSurvival => plain(1.0),
+        Quantity::Hazard => pair_div(x.staying, x.risk),
+    };
+    pair_div(share, x.risk)
+}
+
+fn is_last(x: Step, q: Quantity) -> bool {
+    match q {
+        Quantity::LogSurvival => x.events.hi > 0.0 && x.staying.hi == 0.0,
+        Quantity::Hazard => false,
+    }
+}
+
+fn changes(steps: &[Step], q: Quantity) -> Result<Changes, Error>
+    uses alloc
+{
+    let mut risk: Vec<Pair> = vec_new();
+    let mut own: Vec<Pair> = vec_new();
+    let mut known = steps.len();
+    for k in 0..steps.len() {
+        push(&mut risk, part(steps[k], q))?;
+        push(&mut own, own_part(steps[k], q))?;
+        if is_last(steps[k], q) && k < known {
+            known = k;
+        }
+    }
+    Ok(Changes { risk: risk, own: own, known: known })
+}
+
+/// `out[k] = xs[0] + .. + xs[k]`.
+fn add_up(xs: &[Pair], out: &mut [Pair])
+    ensures out.len() == old(out).len()
+{
+    let mut total = ZERO;
+    for k in 0..out.len() {
+        if k < xs.len() {
+            total = pair_add(total, xs[k]);
+        }
+        out[k] = total;
+    }
+}
+
+/// Write a NaN from step `known` on.
+fn lose(known: usize, out: &mut [Pair])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k >= known {
+            out[k] = LOST;
+        }
+    }
+}
+
+pub fn counted(x: &Steps, q: Quantity) -> Result<Vec<Pair>, Error> {
+    let c = changes(&x.steps, q)?;
+    let mut out = filled(x.steps.len(), ZERO)?;
+    add_up(&c.risk, &mut out);
+    lose(c.known, &mut out);
+    Ok(out)
+}
+
+fn at(x: &[Pair], k: usize) -> Pair {
+    if k < x.len() { x[k] } else { ZERO }
+}
+
+/// `w^2 u^2` for a row that ends at step `k` after its part fell by `before` at the earlier ones.
+fn closing(s: &Sample, i: usize, c: &Changes, k: usize, before: Pair) -> Pair {
+    let u = if i < s.seen.len() && s.seen[i] {
+        difference(at(&c.own, k), before)
+    } else {
+        pair_add(before, at(&c.risk, k))
+    };
+    let v = pair_mul(plain(weight(&s, i)), u);
+    pair_mul(v, v)
+}
+
+fn square_of(s: &Sample, i: usize) -> Pair {
+    let w = weight(&s, i);
+    pair_mul(plain(w), plain(w))
+}
+
+/// When all rows were there from the start. The rows still under observation after step `k` have
+/// the same derivative, so the sum of their squares, taken from the last step, is all it needs.
+fn from_start(s: &Sample, x: &Steps, c: &Changes, out: &mut [Pair]) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    let n = x.steps.len();
+    let mut level = filled(n, ZERO)?;
+    add_up(&c.risk, &mut level);
+    let mut open = ZERO;
+    for back in 0..n
+        invariant out.len() == old(out).len()
+    {
+        let k = n - 1 - back;
+        let fall = at(&level, k);
+        if k < out.len() {
+            out[k] = pair_mul(pair_mul(fall, fall), open);
+        }
+        let p = x.steps[k];
+        for r in p.first..(if p.end < p.first { p.first } else { p.end }) {
+            if r < x.rows.len() {
+                open = pair_add(open, square_of(&s, x.rows[r]));
+            }
+        }
+    }
+    let mut closed = ZERO;
+    for k in 0..n
+        invariant out.len() == old(out).len()
+    {
+        let before = if k == 0 { ZERO } else { at(&level, k - 1) };
+        let p = x.steps[k];
+        for r in p.first..(if p.end < p.first { p.first } else { p.end }) {
+            if r < x.rows.len() {
+                closed = pair_add(closed, closing(&s, x.rows[r], &c, k, before));
+            }
+        }
+        if k < out.len() {
+            out[k] = pair_add(out[k], closed);
+        }
+    }
+    Ok(())
+}
+
+/// The first step at which each row is under observation.
+fn starts_of(s: &Sample, x: &Steps) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(s.times.len(), 0usize)?;
+    let mut k: usize = 0;
+    for a in 0..x.arrivals.len() {
+        let i = x.arrivals[a];
+        while k < x.steps.len() && !(entry(&s, i) < x.steps[k].time)
+            decreases x.steps.len() - k
+        {
+            k = k + 1;
+        }
+        if i < out.len() {
+            out[i] = k;
+        }
+    }
+    Ok(out)
+}
+
+/// When rows enter at different times.
+fn from_entries(s: &Sample, x: &Steps, c: &Changes, out: &mut [Pair]) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    let starts = starts_of(&s, &x)?;
+    let mut tree = ranges(&c.risk)?;
+    let mut closed = ZERO;
+    for k in 0..x.steps.len()
+        invariant out.len() == old(out).len()
+    {
+        let p = x.steps[k];
+        for r in p.first..(if p.end < p.first { p.first } else { p.end }) {
+            if r < x.rows.len() && x.rows[r] < starts.len() {
+                let i = x.rows[r];
+                let before = put_row(&mut tree, starts[i], k, square_of(&s, i));
+                closed = pair_add(closed, closing(&s, i, &c, k, before));
+            }
+        }
+        if k < out.len() {
+            out[k] = closed;
+        }
+    }
+    for k in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[k] = pair_add(out[k], sum_after(&tree, k));
+    }
+    Ok(())
+}
+
+pub fn sampled(s: &Sample, x: &Steps, q: Quantity) -> Result<Vec<Pair>, Error> {
+    let c = changes(&x.steps, q)?;
+    let mut out = filled(x.steps.len(), ZERO)?;
+    if s.entries.len() == 0 {
+        from_start(&s, &x, &c, &mut out)?;
+    } else {
+        from_entries(&s, &x, &c, &mut out)?;
+    }
+    lose(c.known, &mut out);
+    if out.len() != x.steps.len() {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}

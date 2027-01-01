@@ -1,0 +1,105 @@
+use cmd_kind::Kind;
+use cmd_value::Value;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// The requests of the modes that name themselves in the field `mode`. The host's `modes.rs`
+// describes them.
+
+/// How a request to run rows ended.
+#[derive(Copy)]
+pub enum Ending {
+    /// Every row has an answer.
+    Done,
+    /// The function failed on the row after those with an answer.
+    Failed,
+    /// The host could not run anything.
+    Broken,
+}
+
+/// What the host tells of a function for some rows.
+pub struct Answers {
+    /// The outputs for each row, and none for one that violates the precondition.
+    pub rows: Vec<Vec<BigInt>>,
+    /// Whether the row satisfies the precondition.
+    pub inside: Vec<bool>,
+    pub end: Ending,
+    /// Why the function or the host failed.
+    pub reason: Vec<u8>,
+}
+
+/// The most rows of one request.
+pub const BATCH: usize = 4096;
+
+/// Send a request whose only fields are the mode and `key`, which has the text `value`. `key`
+/// comes after `mode` in byte order.
+pub fn inquire(kind: u8, mode: &[u8], key: &[u8], value: &[u8]) -> Result<Value, Error>
+    uses io, alloc
+    requires kind < 128
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example inquire(7, "evaluate", "package", "this") == Err(Error::Io(-5));
+example inquire(7, "evaluate", "package", "this") != Err(Error::Shape);
+
+/// A copy of the text of the entry `key` of an answer, and `None` without one.
+pub fn text_at(v: &Value, key: &[u8]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> result == Ok(None);
+
+example text_at(Value { bytes: [], nodes: [] }, "error") == Ok(None);
+example text_at(Value { bytes: [], nodes: [] }, "error") != Ok(Some([]));
+
+/// Run the function `of` on the rows from `start` on, at most `BATCH` of them. Unless the first one
+/// fails, there is an answer.
+pub fn answers(
+    mode: &[u8],
+    of: &[u8],
+    inputs: &[Kind],
+    outputs: &[Kind],
+    rows: &[Vec<BigInt>],
+    start: usize,
+) -> Result<Answers, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example answers("", "", [], [], [], 0) == Ok(
+    Answers { rows: [], inside: [], end: Ending::Done, reason: [] },
+);
+example answers("", "", [], [], [], 0) != Err(Error::Shape);
+
+/// End the command with a reason.
+pub fn fail(message: Buffer) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example fail(Buffer { data: [65], full: false }) == Ok(());
+example fail(Buffer { data: [65], full: false }) != Err(Error::Shape);
+
+/// End the command because the host broke its side of the protocol.
+pub fn lost() -> Error
+    uses io, alloc
+    ensures match result {
+        Error::Shape => false,
+        _ => true,
+    };
+
+example lost() == Error::Io(-5);
+example lost() != Error::Shape;

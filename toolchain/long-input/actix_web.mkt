@@ -1,0 +1,340 @@
+// The settings check. Then, over loopback, a streamed response whose status allows no
+// body, a long body, a long streamed piece and a Content-Length behind 1,100 zeros.
+// One task plays both sides: each message fits in the socket buffers.
+const BODY: usize = 100000;
+const ROUNDS: u64 = 100;
+
+fn main() uses io, alloc, net, time, thread {
+    let made: Option<aw_server::Server> = aw_server::new(4);
+    match made {
+        Some(srv) => { listen(&srv); }
+        None => { print_str("no server\n"); }
+    }
+}
+
+fn listen(srv: &aw_server::Server) uses io, alloc, net, time, thread {
+    let bound: Result<socket::TcpListener, socket::NetError> = socket::listen(b"127.0.0.1", 0, 4);
+    match bound {
+        Ok(lis) => {
+            dial(&lis, &srv);
+            let c: i64 = lis.close();
+        }
+        Err(e) => { print_str("no listener\n"); }
+    }
+}
+
+fn dial(lis: &socket::TcpListener, srv: &aw_server::Server) uses io, alloc, net, time, thread {
+    let mut port: u16 = 0;
+    let p: Result<u16, socket::NetError> = lis.local_port();
+    match p { Ok(n) => { port = n; } Err(e) => {} }
+    let dialled: Result<socket::TcpStream, socket::NetError> = socket::connect(b"127.0.0.1", port, 18446744073709551615);
+    match dialled {
+        Ok(client) => {
+            accept(&lis, &client, &srv);
+            let c: i64 = client.close();
+        }
+        Err(e) => { print_str("no client\n"); }
+    }
+}
+
+fn accept(lis: &socket::TcpListener, client: &socket::TcpStream, srv: &aw_server::Server) uses io, alloc, net, time, thread {
+    let opened: Option<aw_conn::Conn> = aw_conn::test_accept(&lis);
+    match opened {
+        Some(conn) => {
+            let cfg: aw_config::Settings = aw_config::defaults();
+            limits();
+            let mut st: aw_conn::State = aw_conn::state(&srv);
+            streamed(&conn, &mut st, &client, 204, &cfg);
+            streamed(&conn, &mut st, &client, 304, &cfg);
+            streamed(&conn, &mut st, &client, 200, &cfg);
+            let good: u64 = long_bodies(&conn, &mut st, &client, false, &cfg);
+            print_uint(good);
+            print_str(" ");
+            let pieces: u64 = long_bodies(&conn, &mut st, &client, true, &cfg);
+            print_uint(pieces);
+            print_str("\n");
+            zeros(&conn, &mut st, &client, &cfg);
+            let c: i64 = conn.close(&st, &cfg);
+        }
+        None => { print_str("no connection\n"); }
+    }
+}
+
+/// `check` on both sides of the limits, for lists that are used and lists that are not.
+fn limits() uses io, alloc {
+    limit(1000, 1000, 96, false);
+    limit(1001, 1001, 97, false);
+    limit(1001, 1001, 97, true);
+    limit(1001, 1000, 97, true);
+    limit(1001, 1000, 96, true);
+    print_str("\n");
+}
+
+fn limit(origins: usize, methods: usize, fields: u32, any: bool) uses io, alloc {
+    let mut set: aw_config::Settings = aw_config::defaults();
+    set.cors = true;
+    set.cors_any_origin = any;
+    commas(&mut set.cors_origins, origins);
+    commas(&mut set.cors_methods, methods);
+    set.max_fields = fields;
+    print_int(aw_config::check(&set));
+    print_str(" ");
+}
+
+fn commas(v: &mut Vec<u8>, n: usize) uses alloc {
+    let mut k: usize = 0;
+    while k < n
+        decreases n - k
+    {
+        let room: bool = vec_try_reserve(&mut v, 1);
+        if room {
+            vec_extend_from_slice(&mut v, b",");
+        }
+        k += 1;
+    }
+}
+
+fn long_bodies(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, stream: bool, cfg: &aw_config::Settings) -> u64
+    uses alloc, net, time, thread
+{
+    let rounds: u64 = if stream { 2 * ROUNDS } else { ROUNDS };
+    let mut good: u64 = 0;
+    let mut k: u64 = 0;
+    while k < rounds
+        decreases rounds - k
+    {
+        let ok: bool = long_body(&conn, &mut st, &client, stream, &cfg);
+        if ok {
+            good += 1;
+        }
+        k += 1;
+    }
+    good
+}
+
+fn ask(client: &socket::TcpStream) uses net, time {
+    let w: Result<usize, socket::NetError> = client.write_all(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n", 18446744073709551615);
+}
+
+fn stream_empty(conn: &aw_conn::Conn, st: &mut aw_conn::State, status: u16, cfg: &aw_config::Settings) -> bool
+    uses alloc, net, thread, time
+{
+    let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
+    match got {
+        Some(req) => {
+            let head: aw_response::Response = aw_response::new(status);
+            let ch: aw_conn::Chunked = conn.start_stream(&mut st, req, head, &cfg);
+            let ended: bool = conn.end_stream(&mut st, ch, &cfg);
+            return ended;
+        }
+        None => { return false; }
+    }
+}
+
+fn long_response() -> aw_response::Response uses alloc {
+    let mut resp: aw_response::Response = aw_response::new(200);
+    let mut piece: [u8; 1000] = [0u8; 1000];
+    let mut k: usize = 0;
+    while k < 1000
+        decreases 1000 - k
+    {
+        piece[k] = (k % 251) as u8;
+        k += 1;
+    }
+    k = 0;
+    while k < BODY
+        decreases BODY - k
+    {
+        let added: bool = resp.append(&piece);
+        k += 1000;
+    }
+    resp
+}
+
+/// Stream a long body in one piece, which `start_stream` takes from the response.
+fn stream_long(conn: &aw_conn::Conn, st: &mut aw_conn::State, cfg: &aw_config::Settings) -> bool
+    uses alloc, net, thread, time
+{
+    let resp: aw_response::Response = long_response();
+    let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
+    match got {
+        Some(req) => {
+            let ch: aw_conn::Chunked = conn.start_stream(&mut st, req, resp, &cfg);
+            let ended: bool = conn.end_stream(&mut st, ch, &cfg);
+            return ended;
+        }
+        None => { return false; }
+    }
+}
+
+fn send_long(conn: &aw_conn::Conn, st: &mut aw_conn::State, cfg: &aw_config::Settings) -> bool
+    uses alloc, net, thread, time
+{
+    let resp: aw_response::Response = long_response();
+    let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
+    match got {
+        Some(req) => {
+            let sent: bool = conn.respond(&mut st, req, resp, &cfg);
+            return sent;
+        }
+        None => { return false; }
+    }
+}
+
+fn answer_ok(conn: &aw_conn::Conn, st: &mut aw_conn::State, cfg: &aw_config::Settings) -> bool
+    uses alloc, net, thread, time
+{
+    let mut resp: aw_response::Response = aw_response::new(200);
+    let added: bool = resp.append(b"ok");
+    let got: Option<aw_conn::Request> = conn.next(&mut st, &cfg);
+    match got {
+        Some(req) => {
+            let sent: bool = conn.respond(&mut st, req, resp, &cfg);
+            return sent;
+        }
+        None => { return false; }
+    }
+}
+
+/// Print a streamed response and the next one on the connection, so that body bytes
+/// after a 204 or 304 show up between them.
+fn streamed(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, status: u16, cfg: &aw_config::Settings)
+    uses io, alloc, net, time, thread
+{
+    ask(&client);
+    let ended: bool = stream_empty(&conn, &mut st, status, &cfg);
+    ask(&client);
+    let answered: bool = answer_ok(&conn, &mut st, &cfg);
+    let mut one: [u8; 1] = [0u8; 1];
+    let mut last: u8 = 0;
+    let mut date: bool = false;
+    let mut n: u64 = 0;
+    while n < 1000
+        decreases 1000 - n
+    {
+        let r: Result<usize, socket::NetError> = client.read_exact(&mut one, 18446744073709551615);
+        match r { Ok(k) => {} Err(e) => { return; } }
+        // The date line differs from run to run.
+        if one[0] == 10 {
+            date = false;
+            print_str("|");
+        } else if one[0] != 13 {
+            if last == 10 && one[0] == 100 {
+                date = true;
+            }
+            if !date {
+                print_bytes(&one);
+            }
+        }
+        if last == 111 && one[0] == 107 {
+            print_str("\n");
+            return;
+        }
+        last = one[0];
+        n += 1;
+    }
+}
+
+/// The server answers this with 400 and goes on running.
+fn zeros(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, cfg: &aw_config::Settings)
+    uses io, alloc, net, time, thread
+{
+    let digits: [u8; 1100] = [48u8; 1100];
+    let a: Result<usize, socket::NetError> = client.write_all(b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: ", 18446744073709551615);
+    let b: Result<usize, socket::NetError> = client.write_all(&digits, 18446744073709551615);
+    let c: Result<usize, socket::NetError> = client.write_all(b"5\r\n\r\nhello", 18446744073709551615);
+    let served: bool = answer_ok(&conn, &mut st, &cfg);
+    print_bool(served);
+    let mut line: [u8; 24] = [0u8; 24];
+    let r: Result<usize, socket::NetError> = client.read_exact(&mut line, 18446744073709551615);
+    match r { Ok(k) => { print_bytes(&line); } Err(e) => {} }
+    print_str("\n");
+}
+
+/// Whether a long body arrives unchanged after a head that states its length, or as one
+/// chunk of a stream.
+fn long_body(conn: &aw_conn::Conn, st: &mut aw_conn::State, client: &socket::TcpStream, stream: bool, cfg: &aw_config::Settings) -> bool
+    uses alloc, net, time, thread
+{
+    ask(&client);
+    let mut sent: bool = false;
+    if stream {
+        let streamed: bool = stream_long(&conn, &mut st, &cfg);
+        sent = streamed;
+    } else {
+        let whole: bool = send_long(&conn, &mut st, &cfg);
+        sent = whole;
+    }
+    if !sent {
+        return false;
+    }
+    let mut one: [u8; 1] = [0u8; 1];
+    let mut ends: u64 = 0;
+    let mut n: u64 = 0;
+    let mut length: u64 = 0;
+    // The head: up to an empty line, keeping the value of the last field.
+    while ends < 2 && n < 1000
+        decreases 1000 - n
+    {
+        let r: Result<usize, socket::NetError> = client.read_exact(&mut one, 18446744073709551615);
+        match r { Ok(_) => {} Err(e) => { return false; } }
+        if one[0] == 10 {
+            ends += 1;
+        } else if one[0] != 13 {
+            if ends == 1 {
+                length = 0;
+            }
+            ends = 0;
+            if one[0] >= 48 && one[0] <= 57 && length < 100000000 {
+                length = length * 10 + ((one[0] - 48) as u64);
+            }
+        }
+        n += 1;
+    }
+    if stream {
+        let size: bool = expect(&client, b"186a0\r\n");
+        if !size {
+            return false;
+        }
+    } else if length != BODY as u64 {
+        return false;
+    }
+    let mut buf: [u8; 1000] = [0u8; 1000];
+    let mut at: usize = 0;
+    while at < BODY
+        decreases BODY - at
+    {
+        let r: Result<usize, socket::NetError> = client.read_exact(&mut buf, 18446744073709551615);
+        match r { Ok(_) => {} Err(e) => { return false; } }
+        let mut k: usize = 0;
+        while k < 1000
+            decreases 1000 - k
+        {
+            if buf[k] != (k % 251) as u8 {
+                return false;
+            }
+            k += 1;
+        }
+        at += 1000;
+    }
+    if stream {
+        return expect(&client, b"\r\n0\r\n\r\n");
+    }
+    true
+}
+
+fn expect(client: &socket::TcpStream, wanted: &[u8]) -> bool uses net, time {
+    let mut got: [u8; 7] = [0u8; 7];
+    let r: Result<usize, socket::NetError> = client.read_exact(&mut got, 18446744073709551615);
+    match r { Ok(_) => {} Err(e) => { return false; } }
+    let mut k: usize = 0;
+    while k < 7
+        decreases 7 - k
+    {
+        if wanted.len() != 7 || got[k] != wanted[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}

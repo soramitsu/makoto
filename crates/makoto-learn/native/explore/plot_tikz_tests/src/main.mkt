@@ -1,0 +1,307 @@
+mod layout;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_float_format;
+mod ml_font_face;
+mod ml_geometry;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_paint;
+mod ml_path;
+mod ml_pdf;
+mod ml_plot;
+mod ml_plot_fonts;
+mod ml_plot_gallery;
+mod ml_plot_tikz;
+mod ml_scene;
+mod ml_text;
+mod ml_tikz;
+mod ml_tikz_writer;
+mod ml_typeface;
+mod ml_typeface_load;
+mod ml_vec;
+
+use layout::labels;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_float_format::coordinate;
+use ml_font_face::Family;
+use ml_label_fonts::Loaded;
+use ml_plot::Figure;
+use ml_plot_fonts::read_fonts;
+use ml_typeface_load::replace_family;
+use ml_plot_gallery::{COUNT, figure};
+use ml_plot_tikz::{save, stem, tikz, tikz_in, tikz_standalone, tikz_standalone_in};
+use ml_scene::Lost;
+use ml_text::equal;
+use ml_tikz::{document, document_in, font_lines, options, write, write_in};
+
+/// Write every figure of the gallery into the folder that argument 1 names: `NN.tex` for `\input`,
+/// `NN-doc.tex` as a document, `NN-sizes.tex` with the sizes of the document, `NN-free.tex`
+/// without a limit for the widths of labels, `NN.labels` with the widths of the layout, the images, and `NN-ref.pdf` by the PDF writer.
+/// `index.txt` has a line for each with the sides of the page, the two amounts of memory and the
+/// losses. `verify.py` gives them to LaTeX.
+///
+/// With more arguments, write the figures laid out in loaded fonts instead. Argument 2 begins the names
+/// of the files. Then come the files of the regular, the bold, the italic and the bold italic font,
+/// and of the font that is asked for what these lack.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let name = argument(2);
+    let done = match name {
+        Ok(v) => in_fonts(&mut r, &folder, &v),
+        Err(_) => all(&mut r, &folder),
+    };
+    if let Err(e) = done {
+        return stop(e);
+    }
+    r.finish()
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}
+
+fn all(r: &mut Report, folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let mut index = Buffer::new();
+    for i in 0..COUNT {
+        let f = figure(i)?;
+        draw(&mut r, &folder, i, &f, &mut index)?;
+    }
+    let text = index.finish()?;
+    let place = joined(&folder, "index.txt")?;
+    write_file(&place, &text)?;
+    refusals(&mut r, &folder)
+}
+
+fn joined(folder: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    b.finish()
+}
+
+/// `folder/NN` and an ending.
+fn place(folder: &[u8], n: usize, ending: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.padded(n as u64, 2);
+    b.text(&ending);
+    b.finish()
+}
+
+fn draw(r: &mut Report, folder: &[u8], n: usize, f: &Figure, index: &mut Buffer) -> Result<
+    (),
+    Error,
+>
+    uses io, fs, alloc
+{
+    let path = place(&folder, n, ".tex")?;
+    let lost = tikz(&f, &path)?;
+    let alone = place(&folder, n, "-doc.tex")?;
+    let same = tikz_standalone(&f, &alone)?;
+    r.expect("the same losses", lost.len() == same.len());
+    let scene = f.scene()?;
+    let mut choice = options()?;
+    choice.name = stem(&path)?;
+    choice.postscript = true;
+    let made = write(&scene, &choice)?;
+    // `latex` needs the images as EPS files too. The figure is the same but for a line about them.
+    save(&made, &path)?;
+    choice.name = stem(&alone)?;
+    let none: [u8; 0] = [];
+    let page = document(&scene, &none, &choice)?;
+    save(&page, &alone)?;
+    choice.name = stem(&path)?;
+    choice.document_sizes = true;
+    let sized = write(&scene, &choice)?;
+    let sizes = place(&folder, n, "-sizes.tex")?;
+    write_file(&sizes, &sized.text)?;
+    choice.document_sizes = false;
+    choice.fit = false;
+    let free = write(&scene, &choice)?;
+    let wide = place(&folder, n, "-free.tex")?;
+    write_file(&wide, &free.text)?;
+    let usual = ml_pdf::options();
+    let reference = ml_pdf::write(&scene, &usual)?;
+    let beside = place(&folder, n, "-ref.pdf")?;
+    write_file(&beside, &reference.bytes)?;
+    let list = labels(&scene)?;
+    let told = place(&folder, n, ".labels")?;
+    write_file(&told, &list)?;
+    index.padded(n as u64, 2);
+    let sides = scene.page();
+    index.byte(32);
+    coordinate(&mut index, f64_to_bits(sides.width), 6);
+    index.byte(32);
+    coordinate(&mut index, f64_to_bits(sides.height), 6);
+    index.byte(32);
+    index.uint(made.pdftex);
+    index.byte(32);
+    index.uint(made.xetex);
+    index.text(" -");
+    for i in 0..lost.len() {
+        index.byte(
+            match lost[i].what {
+                Lost::Opacity => 111,
+                Lost::Glyph => 103,
+                Lost::Smoothing => 115,
+            },
+        );
+    }
+    index.byte(10);
+    Ok(())
+}
+
+/// `NAME-NN.tex`, `NAME-NN-doc.tex`, `NAME-NN.labels` and `NAME-NN-ref.pdf` for each figure, with the
+/// labels laid out in loaded fonts.
+fn in_fonts(r: &mut Report, folder: &[u8], name: &[u8]) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let regular = argument(3)?;
+    let bold = argument(4)?;
+    let italic = argument(5)?;
+    let both = argument(6)?;
+    let further = argument(7)?;
+    let mut fonts = read_fonts(Family::Helvetica, &regular, &bold, &italic, &both, &further)?;
+    replace_family(&mut fonts, Family::Times, 0)?;
+    replace_family(&mut fonts, Family::Courier, 0)?;
+    let lines = font_lines(&fonts)?;
+    let mut start = Buffer::new();
+    start.text(&name);
+    start.byte(45);
+    let mut preamble = Buffer::new();
+    preamble.text(&name);
+    preamble.text("-fonts.tex");
+    let beside = joined(&folder, &preamble.data)?;
+    write_file(&beside, &lines)?;
+    let mut full = Buffer::new();
+    let mut choice = options()?;
+    for i in 0..COUNT {
+        let f = figure(i)?;
+        let first = f.scene()?;
+        let laid = f.scene_in(&fonts);
+        let mut room = true;
+        if let Err(e) = laid {
+            // A page can lack the room for labels in a wide font.
+            if e != Error::Limit {
+                return Err(e);
+            }
+            room = false;
+        }
+        if !room {
+            full.padded(i as u64, 2);
+            full.byte(10);
+            continue;
+        }
+        let scene = laid?;
+        let path = begun(&folder, &start.data, i, ".tex")?;
+        choice.name = stem(&path)?;
+        choice.postscript = true;
+        let made = write_in(&scene, &fonts, &choice)?;
+        save(&made, &path)?;
+        r.expect("nothing is lost in loaded fonts", made.lost.len() == 0);
+        let before = first.page();
+        let page = scene.page();
+        r.expect("the sides stay", page.width == before.width && page.height == before.height);
+        let alone = begun(&folder, &start.data, i, "-doc.tex")?;
+        choice.name = stem(&alone)?;
+        let whole = document_in(&scene, &fonts, &lines, &choice)?;
+        save(&whole, &alone)?;
+        let usual = ml_pdf::options();
+        let reference = ml_pdf::write_in(&scene, &fonts, &usual)?;
+        let beside = begun(&folder, &start.data, i, "-ref.pdf")?;
+        write_file(&beside, &reference.bytes)?;
+        let list = labels(&scene)?;
+        let told = begun(&folder, &start.data, i, ".labels")?;
+        write_file(&told, &list)?;
+    }
+    let mut refused = Buffer::new();
+    refused.text(&name);
+    refused.text("-refused.txt");
+    let told = joined(&folder, &refused.data)?;
+    write_file(&told, &full.data)?;
+    // The functions for figures do the same.
+    let f = figure(0)?;
+    let path = begun(&folder, &start.data, 0, "-in.tex")?;
+    let one = tikz_in(&f, &fonts, &path)?;
+    let alone = begun(&folder, &start.data, 0, "-in-doc.tex")?;
+    let same = tikz_standalone_in(&f, &fonts, &alone)?;
+    let scene = f.scene_in(&fonts)?;
+    let mut lines: usize = 0;
+    let list = labels(&scene)?;
+    for i in 0..list.len() {
+        if list[i] == 10 {
+            lines = lines +% 1;
+        }
+    }
+    r.expect("every text is named", lines > 0 && one.named.len() >= lines);
+    r.expect("and in a document too", one.named.len() == same.named.len());
+    let shown = read_file(&path)?;
+    let first = begun(&folder, &start.data, 0, ".tex")?;
+    let known = read_file(&first)?;
+    r.expect("the same file in one call", equal(&shown, &known));
+    r.expect("no loss in the functions for figures", one.lost.len() == 0 && same.lost.len() == 0);
+    Ok(())
+}
+
+/// `folder/START` with two digits and an ending.
+fn begun(folder: &[u8], start: &[u8], n: usize, ending: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&start);
+    b.padded(n as u64, 2);
+    b.text(&ending);
+    joined(&folder, &b.data)
+}
+
+/// What is not written is told, and a file is replaced as a whole.
+fn refusals(r: &mut Report, folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let f = figure(0)?;
+    let nowhere = joined(&folder, "no-directory/figure.tex")?;
+    let failed = tikz(&f, &nowhere);
+    r.expect(
+        "a directory that is not there",
+        match failed {
+            Ok(_) => false,
+            Err(_) => true,
+        },
+    );
+    let path = joined(&folder, "again.tex")?;
+    write_file(&path, "something longer than nothing")?;
+    let lost = tikz(&f, &path)?;
+    let first = read_file(&path)?;
+    let other = place(&folder, 0, ".tex")?;
+    let second = read_file(&other)?;
+    r.expect("a file that is replaced", equal(&first, &second));
+    Ok(())
+}

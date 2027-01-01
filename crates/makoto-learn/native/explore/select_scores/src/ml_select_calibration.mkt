@@ -1,0 +1,297 @@
+use ml_real::order_key;
+use ml_select_exact::{quotient, whole, zero};
+use ml_sort::argsort;
+use ml_sum::{Pair, pair_add, pair_mul, two_sum};
+use ml_vec::filled;
+
+const MOST_BINS: usize = 1000000;
+
+fn all_probabilities(p: &[f64]) -> bool {
+    for i in 0..p.len() {
+        if !(p[i] >= 0.0 && p[i] <= 1.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `k / m`, rounded.
+fn edge(k: usize, m: usize) -> f64 {
+    k as% f64 / m as% f64
+}
+
+/// The bin of equal width that holds `p`.
+fn bin_of(p: f64, m: usize) -> usize
+    requires m >= 1 && m <= 1000000
+    ensures result < m
+{
+    let guess = (p * m as% f64) as% usize;
+    let k: usize = if guess < m { guess } else { m - 1 };
+    // The product is rounded, so the guess can miss by one next to an edge.
+    if k > 0 && p < edge(k, m) {
+        return k - 1;
+    }
+    if k + 1 < m && p >= edge(k + 1, m) {
+        return k + 1;
+    }
+    k
+}
+
+/// Sums over the rows of each bin. The parts of the sums of probabilities are kept apart, as
+/// vectors of plain numbers.
+struct Tally {
+    hi: Vec<f64>,
+    lo: Vec<f64>,
+    rows: Vec<u64>,
+    hits: Vec<u64>,
+}
+
+fn tally(bins: usize) -> Result<Tally, Error>
+    uses alloc
+{
+    Ok(
+        Tally {
+            hi: filled(bins, 0.0)?,
+            lo: filled(bins, 0.0)?,
+            rows: filled(bins, 0u64)?,
+            hits: filled(bins, 0u64)?,
+        },
+    )
+}
+
+/// Add a row with the probability `p` to bin `k`.
+fn enter(
+    hi: &mut [f64],
+    lo: &mut [f64],
+    rows: &mut [u64],
+    hits: &mut [u64],
+    k: usize,
+    p: f64,
+    hit: bool,
+)
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+    ensures rows.len() == old(rows).len()
+    ensures hits.len() == old(hits).len()
+{
+    if k < hi.len() && k < lo.len() && k < rows.len() && k < hits.len() {
+        let s = pair_add(Pair { hi: hi[k], lo: lo[k] }, Pair { hi: p, lo: 0.0 });
+        hi[k] = s.hi;
+        lo[k] = s.lo;
+        rows[k] = rows[k] +% 1;
+        if hit {
+            hits[k] = hits[k] +% 1;
+        }
+    }
+}
+
+/// The means and fractions of the bins, written over `predicted` and `observed`.
+fn settle(t: &Tally, predicted: &mut [f64], observed: &mut [f64])
+    ensures predicted.len() == old(predicted).len()
+    ensures observed.len() == old(observed).len()
+{
+    for k in 0..predicted.len()
+        invariant predicted.len() == old(predicted).len()
+        invariant observed.len() == old(observed).len()
+    {
+        if k < t.hi.len() && k < t.lo.len() && k < t.rows.len() && k < t.hits.len() {
+            let n = whole(t.rows[k]);
+            predicted[k] = quotient(Pair { hi: t.hi[k], lo: t.lo[k] }, n);
+            if k < observed.len() {
+                observed[k] = quotient(whole(t.hits[k]), n);
+            }
+        }
+    }
+}
+
+fn fill_edges(low: &mut [f64], high: &mut [f64])
+    requires high.len() == low.len()
+    ensures low.len() == old(low).len()
+    ensures high.len() == old(high).len()
+{
+    let m: usize = low.len();
+    for k in 0..m
+        invariant low.len() == m && high.len() == m
+    {
+        low[k] = edge(k, m);
+        high[k] = edge(k + 1, m);
+    }
+}
+
+/// `c` itself after a test of its lengths, which proves the contract of `calibration`.
+fn sealed(c: Calibration) -> Result<Calibration, Error>
+    ensures match result {
+        Ok(d) => binned(d),
+        Err(_) => true,
+    }
+{
+    let n: usize = c.low.len();
+    if c.high.len() != n || c.rows.len() != n || c.predicted.len() != n || c.observed.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+/// The curve from the sums over its bins.
+fn finished(t: Tally, low: Vec<f64>, high: Vec<f64>) -> Result<Calibration, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => binned(c),
+        Err(_) => true,
+    }
+{
+    let mut predicted = filled(low.len(), 0.0)?;
+    let mut observed = filled(low.len(), 0.0)?;
+    settle(&t, &mut predicted, &mut observed);
+    let mut own = t;
+    let rows = mem_replace(&mut own.rows, vec_new());
+    sealed(
+        Calibration { low: low, high: high, rows: rows, predicted: predicted, observed: observed },
+    )
+}
+
+fn by_width(truth: &[bool], p: &[f64], m: usize) -> Result<Calibration, Error>
+    uses alloc
+    requires truth.len() == p.len() && m >= 1 && m <= 1000000
+    ensures match result {
+        Ok(c) => binned(c),
+        Err(_) => true,
+    }
+{
+    let mut low = filled(m, 0.0)?;
+    let mut high = filled(m, 0.0)?;
+    fill_edges(&mut low, &mut high);
+    let mut t = tally(m)?;
+    for i in 0..p.len() {
+        let k = bin_of(p[i], m);
+        enter(&mut t.hi, &mut t.lo, &mut t.rows, &mut t.hits, k, p[i], truth[i]);
+    }
+    finished(t, low, high)
+}
+
+/// `floor(i m / n)`.
+fn slot(i: usize, m: usize, n: usize) -> u128
+    requires n >= 1
+{
+    (i as u128) * (m as u128) / (n as u128)
+}
+
+/// Put the bin of each row into `bin` and return the number of bins. `order` visits the rows by
+/// rising probability.
+fn fill_bins(p: &[f64], order: &[usize], m: usize, bin: &mut [usize]) -> usize
+    requires m <= 1000000
+    ensures bin.len() == old(bin).len()
+    ensures result <= order.len()
+{
+    let mut bins: usize = 0;
+    let mut last: u128 = 0;
+    let mut before: f64 = -1.0;
+    for i in 0..order.len()
+        invariant bin.len() == old(bin).len()
+        invariant bins <= i
+    {
+        let r: usize = order[i];
+        if r < p.len() && r < bin.len() {
+            if p[r] != before {
+                let s = slot(i, m, order.len());
+                if bins == 0 || s != last {
+                    bins = bins + 1;
+                    last = s;
+                }
+                before = p[r];
+            }
+            if bins > 0 {
+                bin[r] = bins - 1;
+            }
+        }
+    }
+    bins
+}
+
+/// Widen the bin `k` so that it holds `p`.
+fn stretch(low: &mut [f64], high: &mut [f64], k: usize, p: f64)
+    ensures low.len() == old(low).len()
+    ensures high.len() == old(high).len()
+{
+    if k < low.len() && p < low[k] {
+        low[k] = p;
+    }
+    if k < high.len() && p > high[k] {
+        high[k] = p;
+    }
+}
+
+fn fill_keys(p: &[f64], keys: &mut [i64])
+    ensures keys.len() == old(keys).len()
+{
+    for i in 0..keys.len()
+        invariant keys.len() == old(keys).len()
+    {
+        if i < p.len() {
+            keys[i] = order_key(p[i] + 0.0);
+        }
+    }
+}
+
+fn by_rows(truth: &[bool], p: &[f64], m: usize) -> Result<Calibration, Error>
+    uses alloc
+    requires truth.len() == p.len() && m >= 1 && m <= 1000000
+    ensures match result {
+        Ok(c) => binned(c),
+        Err(_) => true,
+    }
+{
+    let mut keys = filled(p.len(), 0i64)?;
+    fill_keys(&p, &mut keys);
+    let order = argsort(&keys)?;
+    let mut bin = filled(p.len(), 0usize)?;
+    let bins = fill_bins(&p, &order, m, &mut bin);
+    let mut low = filled(bins, 1.0)?;
+    let mut high = filled(bins, 0.0)?;
+    let mut t = tally(bins)?;
+    for i in 0..p.len() {
+        if i < bin.len() {
+            let k: usize = bin[i];
+            enter(&mut t.hi, &mut t.lo, &mut t.rows, &mut t.hits, k, p[i], truth[i]);
+            stretch(&mut low, &mut high, k, p[i]);
+        }
+    }
+    finished(t, low, high)
+}
+
+pub fn calibration(truth: &[bool], p: &[f64], bins: Bins) -> Result<Calibration, Error> {
+    if truth.len() != p.len() {
+        return Err(Error::Shape);
+    }
+    if !all_probabilities(&p) {
+        return Err(Error::Domain);
+    }
+    let m: usize = match bins {
+        Bins::Width(k) => k,
+        Bins::Rows(k) => k,
+    };
+    if m == 0 {
+        return Err(Error::Domain);
+    }
+    if m > MOST_BINS {
+        return Err(Error::Limit);
+    }
+    match bins {
+        Bins::Width(_) => by_width(&truth, &p, m),
+        Bins::Rows(_) => by_rows(&truth, &p, m),
+    }
+}
+
+pub fn calibration_error(c: &Calibration) -> f64 {
+    let mut s = zero();
+    let mut n: u64 = 0;
+    for k in 0..c.rows.len() {
+        if c.rows[k] > 0 && k < c.observed.len() && k < c.predicted.len() {
+            let d = two_sum(c.observed[k], -c.predicted[k]);
+            let gap = if d.hi < 0.0 { Pair { hi: -d.hi, lo: -d.lo } } else { d };
+            s = pair_add(s, pair_mul(whole(c.rows[k]), gap));
+            n = n +% c.rows[k];
+        }
+    }
+    quotient(s, whole(n))
+}

@@ -1,0 +1,503 @@
+use learn_extrema_code::{features, gap};
+use learn_extrema_lag::{BINS, LagModel, OFFSETS, priority};
+use learn_extrema_packed::{
+    begin_allocated,
+    complete,
+    complete_readings,
+    copied_model,
+    fixed,
+    pilot_of,
+};
+use learn_extrema_phase::{copied, fit, uniform_calls};
+use learn_extrema_phase_fit::fit_phases;
+use learn_extrema_region::{RegionFeature, omitted_masks};
+use learn_extrema_types::lost;
+use learn_failure::{made, plain, put, refuse};
+use ml_error::Error;
+use ml_exp::exp;
+use ml_real::min;
+use ml_sort::argsort;
+
+/// The allocations that a fit compares, the fixed one first.
+const CHOICES: usize = 9;
+
+fn choice(j: usize) -> Allocation {
+    // The nine pairs of 6, 7, 8 sixteenths with 1, 2, 3 eighths, without the fixed one at 7.
+    if j == 0 {
+        return fixed();
+    }
+    let i: usize = if j < 8 { j - 1 } else { 8 };
+    Allocation { share: 6 + i / 3, bonus: (1 + i % 3) as u16 }
+}
+
+fn share_of(p: &Option<Phases>) -> usize {
+    match p {
+        Some(x) => x.share,
+        None => 0,
+    }
+}
+
+fn settings_of(p: &Option<Phases>) -> PhaseSettings {
+    match p {
+        Some(x) => PhaseSettings { period: x.period, preferred: x.preferred.len(), score: x.score },
+        None => PhaseSettings { period: 0, preferred: 0, score: 0.0 },
+    }
+}
+
+fn weights_of(p: &Option<Phases>) -> Result<Vec<Weight>, Failure>
+    uses alloc
+{
+    match p {
+        Some(x) => {
+            let mut q = copied(&x)?;
+            let weights = mem_replace(&mut q.weights, vec_new());
+            Ok(weights)
+        }
+        None => Ok(vec_new()),
+    }
+}
+
+fn copied_phases(p: &Option<Phases>) -> Result<Option<Phases>, Failure>
+    uses alloc
+{
+    match p {
+        Some(x) => {
+            let q = copied(&x)?;
+            Ok(Some(q))
+        }
+        None => Ok(None),
+    }
+}
+
+impl TunedPlan {
+    pub fn pilot_calls(&self, len: usize) -> usize {
+        pilot_of(self.allocation, if self.budget < len { self.budget } else { len })
+    }
+
+    pub fn phased_uniform_calls(&self, len: usize) -> usize {
+        uniform_calls(self.pilot_calls(len), share_of(&self.phases))
+    }
+
+    pub fn learned_uniform_calls(&self, len: usize) -> usize {
+        uniform_calls(self.pilot_calls(len), share_of(&self.learned_phases))
+    }
+
+    pub fn phase_settings(&self) -> PhaseSettings {
+        settings_of(&self.learned_phases)
+    }
+
+    pub fn phase_weights(&self) -> Result<Vec<Weight>, Failure> {
+        weights_of(&self.learned_phases)
+    }
+
+    pub fn begin(&self, pilot: Pilot, len: usize, seed: Option<u64>) -> Result<PackedRun, Failure> {
+        let none: Option<Phases> = None;
+        let a = self.allocation;
+        let n: usize = self.budget;
+        match pilot {
+            Pilot::Uniform => begin_allocated(&self.model, len, n, seed, a, &none, false),
+            Pilot::Phased => begin_allocated(&self.model, len, n, seed, a, &self.phases, false),
+            Pilot::Learned => {
+                begin_allocated(&self.model, len, n, seed, a, &self.learned_phases, false)
+            }
+            Pilot::Weighted => {
+                begin_allocated(&self.model, len, n, seed, a, &self.learned_phases, true)
+            }
+        }
+    }
+}
+
+pub fn search<T: Readings>(
+    plan: &TunedPlan,
+    pilot: Pilot,
+    len: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Found, Failure> {
+    let mut run = plan.begin(pilot, len, seed)?;
+    complete(&mut run, &plan.model, &mut read)
+}
+
+pub fn search_readings(
+    plan: &TunedPlan,
+    pilot: Pilot,
+    row: &[[u8; 32]],
+    seed: Option<u64>,
+) -> Result<Found, Failure> {
+    let mut run = plan.begin(pilot, row.len(), seed)?;
+    complete_readings(&mut run, &plan.model, &row)
+}
+
+/// The class of offset `j` from a source in bin `b`.
+fn class_of(b: usize, preferred: bool, j: usize) -> usize {
+    (b +% (if preferred { BINS } else { 0 })) *% OFFSETS +% j
+}
+
+fn classes(lag: &LagModel) -> Result<Vec<Class>, Failure>
+    uses alloc
+{
+    let mut all: Vec<Class> = vec_new();
+    for p in 0..2usize {
+        for i in 0..lag.ranked.len() {
+            put(&mut all, Class { rate: lag.ranked[i].rate, preferred: p == 1, frequency: 0.0 })?;
+        }
+    }
+    Ok(all)
+}
+
+fn least(v: &[f64]) -> f64 {
+    let mut low: f64 = 1.0 / 0.0;
+    for i in 0..v.len() {
+        low = min(low, v[i]);
+    }
+    low
+}
+
+/// Exponential upper-tail utility at scale 1/B. Near full scale this approximates x^B, proportional
+/// to the expected improvement of x over the best of B-1 independent uniform [0,1] values. Subtract
+/// the row's smallest gap in the exponent to avoid underflow on low-valued rows. The result is the
+/// sum.
+fn utilities(weights: &mut [f64], gaps: &[f64], best: f64, budget: usize) -> f64 {
+    let mut sum: f64 = 0.0;
+    for i in 0..weights.len() {
+        if i < gaps.len() {
+            let w: f64 = exp(-(budget as% f64) * (gaps[i] - best));
+            weights[i] = w;
+            sum = sum + w;
+        }
+    }
+    sum
+}
+
+/// Add the proposals of one source to the counts and the rewards.
+fn propose(
+    counts: &mut [usize],
+    reward: &mut [f64],
+    lag: &LagModel,
+    weights: &[f64],
+    t: usize,
+    b: usize,
+    preferred: bool,
+) {
+    for j in 0..OFFSETS {
+        let at: usize = b *% OFFSETS +% j;
+        if at < lag.ranked.len() {
+            let target: usize = (t as% i64 +% lag.ranked[at].delta) as% usize;
+            let c: usize = class_of(b, preferred, j);
+            if target < weights.len() && c < counts.len() && c < reward.len() {
+                counts[c] = counts[c] +% 1;
+                reward[c] = reward[c] + weights[target];
+            }
+        }
+    }
+}
+
+/// Whether the section of time `t` out of `n` is preferred.
+fn section(mask: &[bool], t: usize, n: usize) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let s: u128 = (t as u128) * (mask.len() as u128) / (n as u128);
+    if s < mask.len() as u128 { mask[s as usize] } else { false }
+}
+
+/// Turn the counts into frequencies and the rewards into excesses.
+fn settle(all: &mut [Class], reward: &mut [f64], counts: &[usize], n: usize, sum: f64) {
+    for c in 0..all.len() {
+        if c < counts.len() && c < reward.len() {
+            let f: f64 = (counts[c] as% f64) / (n as% f64);
+            all[c].frequency = f;
+            reward[c] = reward[c] / sum - f;
+        }
+    }
+}
+
+/// The same compressed features and offset order used by the lag search, with the rewards of the
+/// proposals in a held-out row.
+fn proposals(
+    direction: Direction,
+    row: &[[u8; 32]],
+    codes: &[u16],
+    mask: &[bool],
+    lag: &LagModel,
+    budgets: &[usize],
+) -> Result<Classes, Failure>
+    uses alloc
+{
+    let n: usize = row.len();
+    let mut all = classes(&lag)?;
+    let mut rewards: Vec<Vec<f64>> = vec_new();
+    let mut gaps: Vec<f64> = vec_new();
+    for t in 0..n {
+        put(&mut gaps, gap(direction, &row[t]))?;
+    }
+    let best: f64 = least(&gaps);
+    let mut weights = made(n, 0.0f64)?;
+    for k in 0..budgets.len() {
+        let budget: usize = budgets[k];
+        let mut reward = made(all.len(), 0.0f64)?;
+        if budget < n && budget != 1 {
+            let sum: f64 = utilities(&mut weights, &gaps, best, budget);
+            let mut counts = made(all.len(), 0usize)?;
+            for t in 0..codes.len() {
+                let preferred: bool = section(&mask, t, n);
+                let b: usize = (codes[t] / 4) as usize;
+                propose(&mut counts, &mut reward, &lag, &weights, t, b, preferred);
+            }
+            settle(&mut all, &mut reward, &counts, n, sum);
+        }
+        put(&mut rewards, reward)?;
+    }
+    Ok(Classes { all: all, reward: rewards })
+}
+
+/// Classes with proposals, with keys whose increasing order is the decreasing order of priority.
+struct Ordered {
+    class: Vec<usize>,
+    key: Vec<i64>,
+    order: Vec<usize>,
+}
+
+fn ordered(classes: &Classes, allocation: Allocation) -> Result<Ordered, Failure>
+    uses alloc
+{
+    let mut class: Vec<usize> = vec_new();
+    let mut key: Vec<i64> = vec_new();
+    for c in 0..classes.all.len() {
+        let x = classes.all[c];
+        if x.frequency > 0.0 {
+            put(&mut class, c)?;
+            put(&mut key, priority(x.rate, x.preferred, allocation.bonus) ^ -1)?;
+        }
+    }
+    let order = match argsort(&key) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    Ok(Ordered { class: class, key: key, order: order })
+}
+
+/// Classes of one priority, up to position `end`.
+#[derive(Copy)]
+struct Group {
+    end: usize,
+    frequency: f64,
+    reward: f64,
+}
+
+fn group(classes: &Classes, o: &Ordered, start: usize, k: usize) -> Group {
+    let mut g = Group { end: start, frequency: -0.0, reward: -0.0 };
+    let mut key: i64 = 0;
+    for d in 0..o.order.len() -% start {
+        let i: usize = start +% d;
+        let p: usize = if i < o.order.len() { o.order[i] } else { usize::MAX };
+        if p < o.key.len() && p < o.class.len() {
+            if d == 0 {
+                key = o.key[p];
+            }
+            if o.key[p] != key {
+                return g;
+            }
+            let c: usize = o.class[p];
+            if c < classes.all.len() {
+                g.frequency = g.frequency + classes.all[c].frequency;
+            }
+            if k < classes.reward.len() && c < classes.reward[k].len() {
+                g.reward = g.reward + classes.reward[k][c];
+            }
+        }
+        g.end = i +% 1;
+    }
+    g
+}
+
+pub fn frontier(classes: &Classes, allocation: Allocation, budget: usize, k: usize) -> Result<
+    f64,
+    Failure,
+> {
+    let o = ordered(&classes, allocation)?;
+    let pilot: usize = pilot_of(allocation, budget);
+    let mut remaining: f64 = ((budget -% pilot) as% f64) / (budget as% f64);
+    let mut value: f64 = 0.0;
+    let mut start: usize = 0;
+    for _ in 0..o.order.len() {
+        if remaining <= 0.0 || start >= o.order.len() {
+            break;
+        }
+        let g = group(&classes, &o, start, k);
+        value = value + min(remaining / g.frequency, 1.0) * g.reward;
+        remaining = remaining - g.frequency;
+        start = g.end;
+    }
+    Ok(value)
+}
+
+fn refused(budgets: &[usize]) -> bool {
+    for i in 0..budgets.len() {
+        if budgets[i] == 0 {
+            return true;
+        }
+    }
+    budgets.len() == 0
+}
+
+fn shortest(codes: &[Vec<u16>]) -> usize {
+    let mut n: usize = usize::MAX;
+    for i in 0..codes.len() {
+        if codes[i].len() < n {
+            n = codes[i].len();
+        }
+    }
+    n
+}
+
+/// Add the lift of each allocation over the fixed one in a held-out row to its score.
+fn compared(
+    scores: [f64; 9],
+    classes: &Classes,
+    budget: usize,
+    k: usize,
+    margin: f64,
+    rows: usize,
+) -> Result<[f64; 9], Failure>
+    uses alloc
+{
+    let mut s: [f64; 9] = scores;
+    let base: f64 = frontier(&classes, fixed(), budget, k)?;
+    for j in 1..9usize {
+        let value: f64 = frontier(&classes, choice(j), budget, k)?;
+        let delta: f64 = value - base;
+        s[j] = if delta <= margin { -1.0 / 0.0 } else { s[j] + delta / (rows as% f64) };
+    }
+    Ok(s)
+}
+
+fn best_of(s: [f64; 9]) -> usize
+    ensures result < 9
+{
+    let mut best: usize = 0;
+    for j in 1..9usize
+        invariant best < 9
+    {
+        if s[j] > s[best] + 1e-12 {
+            best = j;
+        }
+    }
+    best
+}
+
+/// The scores of all allocations for every budget.
+fn scored(
+    direction: Direction,
+    training: &[Vec<[u8; 32]>],
+    codes: &[Vec<u16>],
+    masks: &[Vec<bool>],
+    budgets: &[usize],
+) -> Result<Vec<[f64; 9]>, Failure>
+    uses alloc
+{
+    let mut scores: Vec<[f64; 9]> = vec_new();
+    for _ in 0..budgets.len() {
+        put(&mut scores, [0.0f64; 9])?;
+    }
+    let least: usize = shortest(&codes);
+    for i in 0..masks.len() {
+        if i < training.len() && i < codes.len() {
+            let lag = LagModel::fit_without(Direction::Max, &codes, i)?;
+            let c = proposals(direction, &training[i], &codes[i], &masks[i], &lag, &budgets)?;
+            for k in 0..budgets.len() {
+                if k < scores.len() {
+                    // Under a uniform reference the smallest row contributes roughly N/B units of
+                    // tail mass. Allow two units of slack.
+                    let margin: f64 = 2.0 * (budgets[k] as% f64) / (least as% f64);
+                    let before: [f64; 9] = scores[k];
+                    let after = compared(before, &c, budgets[k], k, margin, training.len())?;
+                    if k < scores.len() {
+                        scores[k] = after;
+                    }
+                }
+            }
+        }
+    }
+    Ok(scores)
+}
+
+pub fn fit_for_budgets(
+    direction: Direction,
+    training: &[Vec<[u8; 32]>],
+    budgets: &[usize],
+) -> Result<Vec<TunedPlan>, Failure> {
+    if refused(&budgets) {
+        return Err(refuse(Error::Domain, "tuning needs positive query budgets"));
+    }
+    let mut codes: Vec<Vec<u16>> = vec_new();
+    for i in 0..training.len() {
+        let row = features(direction, &training[i])?;
+        put(&mut codes, row)?;
+    }
+    let masks = omitted_masks(Direction::Max, &codes, RegionFeature::Position(16))?;
+    let scores = scored(direction, &training, &codes, &masks, &budgets)?;
+    let model = PackedModel::from_features(direction, &codes)?;
+    let phases = fit(&codes)?;
+    let learned = fit_phases(direction, &training, &codes, &budgets)?;
+    let mut plans: Vec<TunedPlan> = vec_new();
+    for k in 0..budgets.len() {
+        if k >= scores.len() || k >= learned.len() {
+            return Err(lost());
+        }
+        let best: usize = best_of(scores[k]);
+        let score: f64 = scores[k][best];
+        let of_budget = copied_phases(&learned[k])?;
+        let common = copied_phases(&phases)?;
+        let own = copied_model(&model)?;
+        put(
+            &mut plans,
+            TunedPlan {
+                model: own,
+                phases: common,
+                learned_phases: of_budget,
+                budget: budgets[k],
+                allocation: choice(best),
+                score: score,
+            },
+        )?;
+    }
+    Ok(plans)
+}
+
+pub fn fit_for_budget(direction: Direction, training: &[Vec<[u8; 32]>], budget: usize) -> Result<
+    TunedPlan,
+    Failure,
+> {
+    let one: [usize; 1] = [budget];
+    let mut plans = fit_for_budgets(direction, &training, &one)?;
+    if plans.len() == 0 {
+        return Err(lost());
+    }
+    let p = first_of(&plans)?;
+    Ok(p)
+}
+
+/// A copy of the first plan.
+fn first_of(plans: &[TunedPlan]) -> Result<TunedPlan, Failure>
+    uses alloc
+{
+    if plans.len() == 0 {
+        return Err(lost());
+    }
+    let common = copied_phases(&plans[0].phases)?;
+    let of_budget = copied_phases(&plans[0].learned_phases)?;
+    let model = copied_model(&plans[0].model)?;
+    Ok(
+        TunedPlan {
+            model: model,
+            phases: common,
+            learned_phases: of_budget,
+            budget: plans[0].budget,
+            allocation: plans[0].allocation,
+            score: plans[0].score,
+        },
+    )
+}

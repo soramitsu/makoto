@@ -1,0 +1,276 @@
+// A second copy of the composition of `ml_plot`, which this module holds and nothing else. It is to go as soon as
+// `ml_plot` says itself which items of a scene belong to which part of a figure.
+//
+// It was written against `ml_plot` as commit efc626ac left it, and repeats these private functions of
+// `ml_plot_compose`: `started`, `draw_grids`, `draw_marks`, `draw_layer`, `finish`, `finish_cell`, `zero_line`,
+// `draw_bar` and `write_all`. The layout and the places of the legends are not repeated: `Figure::drawn` gives
+// them. `verify.py` of `plot_html_tests` compares the result with `Figure::scene` for every figure of the
+// gallery, byte for byte, and names the figure when the two part.
+
+use ml_geometry::{Rect, unmoved};
+use ml_html_thin::draw_or_image;
+use ml_paint::stroke;
+use ml_path::Path;
+use ml_plot_axes::{draw_grid, draw_side};
+use ml_plot_key::draw_samples;
+use ml_plot_maps::fill_bar;
+use ml_plot_model::{LAYERS, layer_of};
+use ml_plot_note::draw_pointers;
+use ml_plot_plan::Sample;
+use ml_plot_reach::needs;
+use ml_plot_scale::place;
+use ml_plot_stages::stage_of;
+use ml_plot_theme::{Frame, Grid, Theme};
+use ml_vec::push;
+
+/// A scene under construction.
+struct Sheet {
+    scene: Scene,
+    parts: Vec<Part>,
+}
+
+impl Sheet {
+    fn begin(&mut self, act: Act, panel: usize, which: usize) -> Result<(), Error>
+        uses alloc
+    {
+        push(&mut self.parts, Part { act: act, panel: panel, which: which })?;
+        self.scene.begin(unmoved(), 1.0);
+        Ok(())
+    }
+}
+
+pub fn composed(f: &Figure, most: usize) -> Result<Composed, Error> {
+    let mut d = f.drawn()?;
+    let need = needs(&f)?;
+    let mut s = Scene::new(f.theme.width, f.theme.height);
+    if f.theme.painted {
+        s.background(f.theme.paper);
+    }
+    s.describe(&f.title, &f.about);
+    let mut w = Sheet { scene: s, parts: vec_new() };
+    grids(&mut w, &f, &d.cells)?;
+    contents(&mut w, &f, &d.cells, &need, most)?;
+    finish(&mut w, &f, &mut d.cells, &need)?;
+    headings(&mut w, &d.heading, &f.theme)?;
+    if let Some(e) = w.scene.fault() {
+        return Err(e);
+    }
+    let scene = mem_replace(&mut w.scene, Scene::new(1.0, 1.0));
+    let parts = mem_replace(&mut w.parts, vec_new());
+    let cells = mem_replace(&mut d.cells, vec_new());
+    let heading = mem_replace(&mut d.heading, vec_new());
+    Ok(Composed { scene: scene, cells: cells, heading: heading, parts: parts, need: need })
+}
+
+fn contents(w: &mut Sheet, f: &Figure, cells: &[Cell], need: &[Need], most: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for i in 0..cells.len() {
+        if i < need.len() {
+            marks(&mut w, &f, &cells[i], &need[i], most)?;
+        }
+    }
+    Ok(())
+}
+
+fn headings(w: &mut Sheet, texts: &[Written], t: &Theme) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..texts.len() {
+        w.begin(Act::Text(Role::Heading), 0, i)?;
+        write(&mut w.scene, &texts[i], &t);
+        w.scene.end();
+    }
+    Ok(())
+}
+
+fn write(s: &mut Scene, w: &Written, t: &Theme)
+    uses alloc
+{
+    let k = w.spot;
+    s.label(&w.label, k.at, k.anchor, k.baseline, k.turn, t.ink);
+}
+
+fn grids(w: &mut Sheet, f: &Figure, cells: &[Cell]) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let upright = match t.grid {
+        Grid::Off => false,
+        _ => true,
+    };
+    let across = match t.grid {
+        Grid::Both => true,
+        _ => false,
+    };
+    for i in 0..cells.len() {
+        let turned = cells[i].x.upright;
+        if upright && !turned || across && turned {
+            w.begin(Act::Grid, i, 1)?;
+            draw_grid(&mut w.scene, &t, &cells[i].y, cells[i].plot);
+            w.scene.end();
+        }
+        if across && !turned || upright && turned {
+            w.begin(Act::Grid, i, 0)?;
+            draw_grid(&mut w.scene, &t, &cells[i].x, cells[i].plot);
+            w.scene.end();
+        }
+    }
+    Ok(())
+}
+
+fn marks(w: &mut Sheet, f: &Figure, c: &Cell, need: &Need, most: usize) -> Result<(), Error>
+    uses alloc
+{
+    for rank in 0..LAYERS {
+        for i in 0..f.marks.len() {
+            if f.marks[i].panel == c.panel && layer_of(&f.marks[i]) == rank {
+                let on = stage_of(&f, &c, &need, i);
+                w.begin(Act::Mark, c.panel, i)?;
+                draw_or_image(&mut w.scene, &f.marks[i], &on, &f.theme, need.histograms > 1, most)?;
+                w.scene.end();
+            }
+        }
+    }
+    w.begin(Act::Pointers, c.panel, 0)?;
+    draw_pointers(&mut w.scene, &f, &c);
+    w.scene.end();
+    Ok(())
+}
+
+fn finish(w: &mut Sheet, f: &Figure, cells: &mut Vec<Cell>, need: &[Need]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..need.len() {
+        if i < cells.len() {
+            around(&mut w, &f, &cells[i], &need[i])?;
+        }
+        samples(&mut w, &f, &mut cells, i, &need[i])?;
+        if i < cells.len() {
+            texts(&mut w, &f, &cells[i])?;
+        }
+    }
+    Ok(())
+}
+
+/// Draw the frame, the axes and the colour bar of a panel.
+fn around(w: &mut Sheet, f: &Figure, c: &Cell, need: &Need) -> Result<(), Error>
+    uses alloc
+{
+    if c.panel < f.panels.len() && f.panels[c.panel].lines {
+        lines(&mut w, &f, &c, &need)?;
+    }
+    let t = f.theme;
+    if let Some(r) = c.bar {
+        w.begin(Act::Bar, c.panel, 0)?;
+        if need.valued < f.marks.len() {
+            fill_bar(&mut w.scene, &f.marks[need.valued], need.values.low, need.values.high, r)?;
+        }
+        w.scene.end();
+        if c.scale.len() > 0 {
+            w.begin(Act::Scale, c.panel, 0)?;
+            draw_side(&mut w.scene, &t, &c.scale[0], r, true);
+            w.scene.end();
+        }
+    }
+    Ok(())
+}
+
+fn lines(w: &mut Sheet, f: &Figure, c: &Cell, need: &Need) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let boxed = match t.frame {
+        Frame::Open => need.x_tight && need.y_tight,
+        Frame::Box => true,
+    };
+    if boxed {
+        w.begin(Act::Frame, c.panel, 0)?;
+        let mut path = Path::new();
+        path.rect(c.plot);
+        w.scene.draw(&path, stroke(t.ink, t.axis));
+        w.scene.end();
+    }
+    let p = zero(&c, &need);
+    let crossed = p > 0.0 && p < 1.0;
+    if crossed {
+        w.begin(Act::Zero, c.panel, 0)?;
+        zero_line(&mut w.scene, &t, &c, p);
+        w.scene.end();
+    }
+    if !crossed || !c.x.named {
+        w.begin(Act::Axis, c.panel, 0)?;
+        draw_side(&mut w.scene, &t, &c.x, c.plot, false);
+        w.scene.end();
+    }
+    w.begin(Act::Axis, c.panel, 1)?;
+    draw_side(&mut w.scene, &t, &c.y, c.plot, false);
+    w.scene.end();
+    Ok(())
+}
+
+/// Where 0 lies on the axis of values, if bars stand on it, and a NaN otherwise.
+fn zero(c: &Cell, need: &Need) -> f64 {
+    if !need.y_tight || need.x_tight && need.lanes == 0 {
+        return 0.0 / 0.0;
+    }
+    place(&c.y.map, 0.0)
+}
+
+fn zero_line(s: &mut Scene, t: &Theme, c: &Cell, p: f64)
+    uses alloc
+{
+    let r: Rect = c.plot;
+    let mut path = Path::new();
+    if c.x.upright {
+        let x = r.left + p * (r.right - r.left);
+        path.move_to(x, r.bottom);
+        path.line_to(x, r.top);
+    } else {
+        let y = r.bottom + p * (r.top - r.bottom);
+        path.move_to(r.left, y);
+        path.line_to(r.right, y);
+    }
+    s.draw(&path, stroke(t.ink, t.axis));
+}
+
+/// Draw the samples of a legend one by one.
+fn samples(w: &mut Sheet, f: &Figure, cells: &mut [Cell], i: usize, need: &Need) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if i >= cells.len() {
+        return Ok(());
+    }
+    let all = mem_replace(&mut cells[i].samples, vec_new());
+    for k in 0..all.len() {
+        if k < all.len() && i < cells.len() {
+            let mut one: Vec<Sample> = vec_new();
+            push(&mut one, all[k])?;
+            cells[i].samples = one;
+            w.begin(Act::Sample, i, all[k].series)?;
+            draw_samples(&mut w.scene, &f, &cells[i], &need)?;
+            w.scene.end();
+        }
+    }
+    if i < cells.len() {
+        cells[i].samples = all;
+    }
+    Ok(())
+}
+
+fn texts(w: &mut Sheet, f: &Figure, c: &Cell) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..c.texts.len() {
+        w.begin(Act::Text(c.texts[i].role), c.panel, i)?;
+        write(&mut w.scene, &c.texts[i], &f.theme);
+        w.scene.end();
+    }
+    Ok(())
+}

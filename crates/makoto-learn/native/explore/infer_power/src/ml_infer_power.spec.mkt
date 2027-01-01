@@ -1,0 +1,85 @@
+use ml_error::Error;
+use ml_infer::Alternative;
+
+/// The power of tests, and the sizes of samples: given three of the effect, the size, the level and
+/// the power, the fourth.
+///
+/// The power is the probability that a test rejects its hypothesis when the effect in the
+/// population has a given value. `level` is the probability of a rejection when there is no effect,
+/// so it is 0.05 where the options of a test have 0.95.
+
+/// A test, with what its effect and its size are.
+#[derive(Copy)]
+pub enum Plan {
+    /// `one_sample` or `paired` of `ml_infer_t`. The effect is Cohen's d, and for pairs the mean
+    /// difference in units of the deviation of the differences. The size is the number of values
+    /// or pairs.
+    OneSampleT,
+    /// `ml_infer_t::pooled`. The effect is Cohen's d and the size that of the first sample. The second
+    /// has this many times as many values, rounded up to a whole number.
+    TwoSampleT(f64),
+    /// `ml_infer_anova::one_way` for this many groups. The effect is Cohen's f, the deviation of the
+    /// means of the groups in units of the deviation within them, and the size is that of each
+    /// group. `f^2 = eta^2 / (1 - eta^2)`.
+    OneWay(usize),
+    /// `ml_infer_correlation::pearson_test` for two normal variables. The effect is their
+    /// correlation, and the size the number of pairs.
+    Correlation,
+    /// `ml_infer_binomial::binomial`, the exact test for the probability given here. The effect
+    /// is the true probability.
+    OneProportion(f64),
+    /// `ml_infer_chi::independence` without its correction for a table with two rows and two columns,
+    /// or the test of the difference of two proportions with the same statistic. The first
+    /// proportion is given here with the ratio of the second size to the first. The effect is
+    /// the second proportion. `Greater` means that the first is greater.
+    TwoProportions(f64, f64),
+    /// `fit` or `independence` of `ml_infer_chi` with this many degrees of freedom. The effect is
+    /// Cohen's w, the root of `sum (p - q)^2 / q` for the true probabilities `p` and those of the
+    /// hypothesis, `q`. The size is the number of observations.
+    ChiSquared(f64),
+}
+
+/// The probability of a rejection.
+///
+/// - For the t tests, `OneWay` and `Correlation` it is exact for normal data, from the noncentral
+///   distributions. For `Correlation` this is a mean over the distribution of the first variable.
+/// - For `OneProportion` it is the sum of the probabilities of all counts that the exact test
+///   rejects. The level of this test is at most `level`, mostly less, and its power does not always
+///   grow with the size.
+/// - For `TwoProportions` it is the usual approximation by normal distributions, with the variance
+///   under the hypothesis for the test and the true one for the difference. For `ChiSquared`
+///   it is the noncentral chi-squared distribution, a limit for many observations.
+///   `infer_power_tests` compares both with exact sums, and README.md has the results.
+/// - For `TwoSided` a rejection on the wrong side counts too. `OneWay` and `ChiSquared` have no
+///   sides, and ignore `side`.
+///
+/// `Error::Domain` for a level that is not between 0 and 1, an effect or a parameter that is out of
+/// its range, and a size too small for the test. `Error::Limit` for a noncentrality above 1e4, or 1e8
+/// for `OneWay` and `ChiSquared`, and from 2^32 observations on.
+pub fn power(plan: Plan, effect: f64, size: usize, level: f64, side: Alternative) -> Result<
+    f64,
+    Error,
+>;
+
+/// The least size with at least this power, up to 10 million, and up to 10000 for `OneProportion`.
+/// For that test a somewhat greater size may have less power again. `Error::Limit` when there is
+/// none.
+pub fn needed_size(plan: Plan, effect: f64, level: f64, wanted: f64, side: Alternative) -> Result<
+    usize,
+    Error,
+>;
+
+/// The least effect with this power. It is negative for the t tests and `Correlation` with `Less`. For
+/// `OneProportion` it is the probability nearest to the one of the hypothesis, above it except
+/// for `Less`, and for `TwoProportions` the second proportion nearest to the first, below it
+/// except for `Less`. `Error::Limit` when no effect has this power.
+pub fn needed_effect(plan: Plan, size: usize, level: f64, wanted: f64, side: Alternative) -> Result<
+    f64,
+    Error,
+>;
+
+/// The least level with this power.
+pub fn needed_level(plan: Plan, effect: f64, size: usize, wanted: f64, side: Alternative) -> Result<
+    f64,
+    Error,
+>;

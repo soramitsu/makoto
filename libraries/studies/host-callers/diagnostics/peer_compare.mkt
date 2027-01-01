@@ -1,0 +1,196 @@
+// Compare the PeerId key readers with the implementations they replaced and
+// with answers computed here from the compact encoding. The original tests
+// also run against the current readers.
+// packages: iroha_model_base norito
+mod probe;
+mod random_bits;
+mod peer_prior;
+mod peer_tests;
+use probe::Calls;
+use std::bytes::equal;
+use std::mt19937::seed;
+
+struct Tally {
+    accepted: Calls,
+    refused: Calls,
+}
+
+fn width(tag: u8) -> usize {
+    if tag == 0 { 32 } else if tag == 1 { 33 } else { 48 }
+}
+
+// The layout of a whole record of this tag, read by position. It must agree
+// with the verdict given for each case.
+fn holds(tag: u8, data: &[u8], start: usize, end: usize, key: &[u8]) -> bool {
+    let size = width(tag);
+    if start > end || end > data.len() || end - start != 11 + 2 * size { return false; }
+    let head = [(10 + 2 * size) as u8, size as u8 + 1, 0, 0, 0, 0, 0, 0, 0, 1, tag];
+    if !equal(&data[start..start + 11], &head) { return false; }
+    for i in 0usize..size {
+        if data[start + 11 + 2 * i] != 1 || data[start + 12 + 2 * i] != key[i] { return false; }
+    }
+    tag != 1 || data[start + 12] == 2 || data[start + 12] == 3
+}
+
+// Both readers must return this key, or both must refuse.
+fn check(t: &mut Tally, tag: u8, data: &[u8], start: usize, end: usize, key: &[u8], good: bool) {
+    let mut now = false;
+    let mut before = false;
+    if tag == 0 {
+        now = match peer_id::ed25519_key(&data, start, end) { Some(k) => good && equal(&k, &key), None => !good };
+        before = match peer_prior::ed25519_key(&data, start, end) { Some(k) => good && equal(&k, &key), None => !good };
+    } else if tag == 1 {
+        now = match peer_id::secp256k1_key(&data, start, end) { Some(k) => good && equal(&k, &key), None => !good };
+        before = match peer_prior::secp256k1_key(&data, start, end) { Some(k) => good && equal(&k, &key), None => !good };
+    } else {
+        now = match peer_id::bls_normal_key(&data, start, end) { Some(k) => good && equal(&k, &key), None => !good };
+        before = match peer_prior::bls_normal_key(&data, start, end) { Some(k) => good && equal(&k, &key), None => !good };
+    }
+    // A refused record can hold other key bytes, so compare those of the case.
+    let same = now && before && holds(tag, &data, start, end, &key) == good;
+    if good { probe::record(&mut t.accepted, same); } else { probe::record(&mut t.refused, same); }
+}
+
+// The record holds its length, a fixed-width count and one framed byte each
+// for the algorithm and the key.
+fn encode(out: &mut [u8], from: usize, algorithm: u8, key: &[u8]) -> usize {
+    let mut at: usize = from;
+    let mut left: usize = 8 + 2 * (key.len() + 1);
+    while left >= 128
+        decreases left
+    {
+        out[at] = (128 + left % 128) as u8;
+        left = left / 128;
+        at += 1;
+    }
+    out[at] = left as u8;
+    let count = key.len() + 1;
+    for i in 0usize..8 { out[at + 1 + i] = 0; }
+    out[at + 1] = (count % 256) as u8;
+    out[at + 2] = (count / 256) as u8;
+    out[at + 9] = 1;
+    out[at + 10] = algorithm;
+    for i in 0usize..key.len() {
+        out[at + 11 + 2 * i] = 1;
+        out[at + 12 + 2 * i] = key[i];
+    }
+    at + 11 + 2 * key.len()
+}
+
+// A record between other bytes, cut at every position and read through
+// spans that leave the record or wrap around.
+fn boundaries(t: &mut Tally, tag: u8, wire: &[u8], end: usize, key: &[u8]) {
+    let size = end - 3;
+    let top: usize = usize::MAX;
+    check(&mut t, tag, &wire[3..end], 0, size, &key, true);
+    check(&mut t, tag, &wire, 3, end, &key, true);
+    for cut in 3usize..end {
+        check(&mut t, tag, &wire[0..cut], 3, cut, &key, false);
+        check(&mut t, tag, &wire, 3, cut, &key, false);
+        check(&mut t, tag, &wire[0..cut], 3, end, &key, false);
+    }
+    let starts = [0usize, end, 3, 4, 2, 3, top, top, top - size, top - size + 1];
+    let ends = [0usize, 3, end + 1, end + 1, end - 1, top, top, 0, top, 0];
+    for i in 0usize..10 { check(&mut t, tag, &wire, starts[i], ends[i], &key, false); }
+    // The same field length in two bytes.
+    let mut long = [0u8; 160];
+    long[0] = wire[3] | 128;
+    for i in 1usize..size { long[1 + i] = wire[3 + i]; }
+    check(&mut t, tag, &long[0..size + 1], 0, size + 1, &key, false);
+}
+
+fn widths(t: &mut Tally, tag: u8) {
+    let payload = [2u8; 256];
+    let algorithms = [0u8, 1, 2, 3, 255];
+    let wide = [127usize, 128, 255, 256];
+    for i in 0usize..69 {
+        let size = if i < 65 { i } else { wide[i - 65] };
+        for k in 0usize..5 {
+            let mut field = [0u8; 600];
+            let end = encode(&mut field, 0, algorithms[k], &payload[0..size]);
+            let good = size == width(tag) && algorithms[k] == tag;
+            check(&mut t, tag, &field[0..end], 0, end, &payload[0..size], good);
+        }
+    }
+}
+
+// Change every byte to every other value. Only the key bytes may vary.
+fn substitutions(t: &mut Tally, tag: u8, wire: &[u8], end: usize, key: &[u8]) {
+    let mut changed = [0u8; 160];
+    let mut expected = [0u8; 48];
+    for i in 0usize..wire.len() { changed[i] = wire[i]; }
+    for i in 0usize..key.len() { expected[i] = key[i]; }
+    for at in 3usize..end {
+        for value in 0usize..256 {
+            let byte = value as u8;
+            if byte != wire[at] {
+                changed[at] = byte;
+                let holds_key = at >= 15 && at % 2 == 1;
+                if holds_key { expected[(at - 15) / 2] = byte; }
+                let good = holds_key && (tag != 1 || expected[0] == 2 || expected[0] == 3);
+                check(&mut t, tag, &changed[0..wire.len()], 3, end, &expected[0..key.len()], good);
+            }
+        }
+        changed[at] = wire[at];
+        if at >= 15 && at % 2 == 1 { expected[(at - 15) / 2] = key[(at - 15) / 2]; }
+    }
+}
+
+fn random(t: &mut Tally, tag: u8) {
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 103094 + tag as u32);
+    let size = width(tag);
+    for i in 0usize..1024 {
+        let mut key = [0u8; 48];
+        random_bits::draw(&mut state, &mut cursor, 8 * size, &mut key);
+        if tag == 1 { key[0] = (2 + i % 2) as u8; }
+        let start = i % 37;
+        let after = i % 31;
+        let mut wire = [0u8; 256];
+        random_bits::draw(&mut state, &mut cursor, 8 * start, &mut wire[0..start]);
+        let end = encode(&mut wire, start, tag, &key[0..size]);
+        random_bits::draw(&mut state, &mut cursor, 8 * after, &mut wire[end..end + after]);
+        check(&mut t, tag, &wire[0..end + after], start, end, &key[0..size], true);
+        random_bits::draw(&mut state, &mut cursor, 8 * (end + after), &mut wire);
+        wire[start] = 0;
+        check(&mut t, tag, &wire[0..end + after], start, end, &key[0..size], false);
+    }
+}
+
+fn reader(tag: u8) -> Tally {
+    let mut t = Tally { accepted: probe::calls(), refused: probe::calls() };
+    let mut whole = [0u8; 48];
+    for i in 0usize..48 { whole[i] = ((2 + 157 * i) % 256) as u8; }
+    let size = width(tag);
+    let mut wire = [0u8; 160];
+    wire[0] = 0x34;
+    wire[1] = 0x55;
+    wire[2] = 0xfa;
+    let end = encode(&mut wire, 3, tag, &whole[0..size]);
+    wire[end] = 0x90;
+    wire[end + 1] = 0xfc;
+    boundaries(&mut t, tag, &wire[0..end + 2], end, &whole[0..size]);
+    widths(&mut t, tag);
+    substitutions(&mut t, tag, &wire[0..end + 2], end, &whole[0..size]);
+    random(&mut t, tag);
+    t
+}
+
+fn main() -> u8 uses io {
+    peer_tests::bls_key_checks_the_tag_width_and_complete_record();
+    peer_tests::offset_roundtrip_and_short_buffer();
+    peer_tests::rejects_noncanonical_record();
+    peer_tests::secp_key_requires_its_own_tag_width_and_compressed_prefix();
+    print_bytes(b"The current key readers passed their 4 original tests\n");
+    let ed = reader(0);
+    let secp = reader(1);
+    let bls = reader(2);
+    let a = probe::report(&ed.accepted, b"peer_id::ed25519_key accepting");
+    let b = probe::report(&ed.refused, b"peer_id::ed25519_key refusing");
+    let c = probe::report(&secp.accepted, b"peer_id::secp256k1_key accepting");
+    let d = probe::report(&secp.refused, b"peer_id::secp256k1_key refusing");
+    let e = probe::report(&bls.accepted, b"peer_id::bls_normal_key accepting");
+    let f = probe::report(&bls.refused, b"peer_id::bls_normal_key refusing");
+    if a && b && c && d && e && f { 0 } else { 1 }
+}

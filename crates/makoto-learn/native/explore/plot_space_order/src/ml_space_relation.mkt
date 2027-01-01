@@ -1,0 +1,230 @@
+use ml_geometry::{Point, Rect};
+use ml_real::{max, min};
+use ml_space_bins::{Bins, bins, column, entry, row};
+use ml_space_facet::{MOST, corner_at, depth, facet_at};
+use ml_vec::push;
+
+/// The corners that the shared part of two facets can have, each with up to `ml_space_cut::FULL` ones.
+const ROOM: usize = 48;
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.bottom < b.top && b.bottom < a.top
+}
+
+/// Copy to `to` the part of the outline `from[0..n]` on the inner side of the line from `p` to `q`, which
+/// is the left one for `sense` 1 and the right one for -1. Return its number of corners.
+fn trimmed(from: &[Point], n: usize, p: Point, q: Point, sense: f64, to: &mut [Point]) -> usize {
+    let dx = (q.x - p.x) * sense;
+    let dy = (q.y - p.y) * sense;
+    let mut count: usize = 0;
+    if n == 0 || n > from.len() {
+        return 0;
+    }
+    let mut last = from[n - 1];
+    let mut was = dx * (last.y - p.y) - dy * (last.x - p.x);
+    for i in 0..n {
+        let r = from[i];
+        let now = dx * (r.y - p.y) - dy * (r.x - p.x);
+        if (was < 0.0) != (now < 0.0) {
+            let t = was / (was - now);
+            if count < to.len() {
+                to[count] = Point {
+                    x: last.x + t * (r.x - last.x),
+                    y: last.y + t * (r.y - last.y),
+                };
+            }
+            count = count +% 1;
+        }
+        if now >= 0.0 {
+            if count < to.len() {
+                to[count] = r;
+            }
+            count = count +% 1;
+        }
+        last = r;
+        was = now;
+    }
+    if count > to.len() { to.len() } else { count }
+}
+
+fn flat(p: Place) -> Point {
+    Point { x: p.x, y: p.y }
+}
+
+/// Twice the signed area of an outline.
+fn doubled(at: &[Point], n: usize) -> f64 {
+    let mut s: f64 = 0.0;
+    if n < 3 || n > at.len() {
+        return 0.0;
+    }
+    let o = at[0];
+    let mut last = at[n - 1];
+    for i in 0..n {
+        let p = at[i];
+        s += (last.x - o.x) * (p.y - o.y) - (last.y - o.y) * (p.x - o.x);
+        last = p;
+    }
+    s
+}
+
+/// The relation of the planes of `a` and `b` on an outline.
+fn compared(at: &[Point], n: usize, a: &Facet, b: &Facet) -> Relation {
+    if !(f64_abs(doubled(&at, n)) > 2.0 * SPECK) || n > at.len() {
+        return Relation::Apart;
+    }
+    let mut low: f64 = 1e300;
+    let mut high: f64 = -1e300;
+    for i in 0..n {
+        let d = depth(&a, at[i].x, at[i].y) - depth(&b, at[i].x, at[i].y);
+        low = min(low, d);
+        high = max(high, d);
+    }
+    if high > TOUCH && low < 0.0 - TOUCH {
+        return Relation::Crossed;
+    }
+    if high > TOUCH {
+        return Relation::Before;
+    }
+    if low < 0.0 - TOUCH {
+        return Relation::Behind;
+    }
+    Relation::Level
+}
+
+pub fn relation(corners: &[Place], a: &Facet, b: &Facet) -> Relation {
+    if !overlap(a.bounds, b.bounds) || a.count > ROOM || a.count == 0 || b.count == 0 {
+        return Relation::Apart;
+    }
+    let zero = Point { x: 0.0, y: 0.0 };
+    let mut one = [zero; ROOM];
+    let mut two = [zero; ROOM];
+    for i in 0..a.count {
+        one[i] = flat(corner_at(&corners, a.first +% i));
+    }
+    let mut n = a.count;
+    let sense = if b.area > 0.0 { 1.0 } else { -1.0 };
+    let mut last = flat(corner_at(&corners, b.first +% b.count -% 1));
+    let mut swapped = false;
+    for i in 0..b.count {
+        let next = flat(corner_at(&corners, b.first +% i));
+        if swapped {
+            n = trimmed(&two, n, last, next, sense, &mut one);
+        } else {
+            n = trimmed(&one, n, last, next, sense, &mut two);
+        }
+        if n < 3 {
+            return Relation::Apart;
+        }
+        swapped = !swapped;
+        last = next;
+    }
+    if swapped { compared(&two, n, &a, &b) } else { compared(&one, n, &a, &b) }
+}
+
+pub fn is_earlier(all: &[Facet], a: usize, b: usize) -> bool {
+    let p = facet_at(&all, a).source;
+    let q = facet_at(&all, b).source;
+    if p == q { a < b } else { p < q }
+}
+
+fn no_pairs() -> Pairs {
+    Pairs { behind: vec_new(), before: vec_new(), small: vec_new(), large: vec_new() }
+}
+
+fn boxes(all: &[Facet]) -> Result<Vec<Rect>, Error>
+    uses alloc
+{
+    let mut out: Vec<Rect> = vec_new();
+    for i in 0..all.len() {
+        let mut r = all[i].bounds;
+        if all[i].count == 0 {
+            r = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+        }
+        push(&mut out, r)?;
+    }
+    Ok(out)
+}
+
+pub fn pairs(f: &Facets) -> Result<Pairs, Error> {
+    let around = boxes(&f.all)?;
+    let b = bins(&around)?;
+    let mut out = no_pairs();
+    for i in 0..b.high {
+        for j in 0..b.wide {
+            pair_square(&f.corners, &f.all, &b, i, j, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Find the pairs of the facets in a square that meet there first.
+fn pair_square(
+    corners: &[Place],
+    all: &[Facet],
+    b: &Bins,
+    i: usize,
+    j: usize,
+    out: &mut Pairs,
+) -> Result<(), Error>
+    uses alloc
+{
+    let k: usize = i *% b.wide +% j;
+    let from = entry(&b.starts, k);
+    let to = entry(&b.starts, k +% 1);
+    if from >= to || to > b.items.len() {
+        return Ok(());
+    }
+    for m in from..to {
+        let one = entry(&b.items, m);
+        let p = facet_at(&all, one);
+        for n in 0..m - from {
+            let two = entry(&b.items, from +% n);
+            let q = facet_at(&all, two);
+            if overlap(p.bounds, q.bounds)
+                && column(&b, max(p.bounds.left, q.bounds.left)) == j
+                && row(&b, max(p.bounds.bottom, q.bounds.bottom)) == i {
+                let r = relation(&corners, &p, &q);
+                let smaller = f64_abs(p.area) < f64_abs(q.area);
+                note(&mut out, r, one, two, is_earlier(&all, one, two), smaller)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Record the relation of `one` to `two`.
+fn note(
+    out: &mut Pairs,
+    r: Relation,
+    one: usize,
+    two: usize,
+    earlier: bool,
+    smaller: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    match r {
+        Relation::Apart => Ok(()),
+        Relation::Behind => add(&mut out.behind, &mut out.before, one, two),
+        Relation::Before => add(&mut out.behind, &mut out.before, two, one),
+        Relation::Level => add(
+            &mut out.behind,
+            &mut out.before,
+            if earlier { one } else { two },
+            if earlier { two } else { one },
+        ),
+        Relation::Crossed => add(
+            &mut out.small,
+            &mut out.large,
+            if smaller { one } else { two },
+            if smaller { two } else { one },
+        ),
+    }
+}
+
+fn add(a: &mut Vec<usize>, b: &mut Vec<usize>, x: usize, y: usize) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut a, x)?;
+    push(&mut b, y)
+}

@@ -1,0 +1,87 @@
+use ml_plot_plan::{Role, Side, around, quad};
+use ml_plot_theme::Theme;
+use ml_real::{max, min};
+
+pub fn near_side(t: Track) -> f64 {
+    max(t.deep + t.name, t.other)
+}
+
+pub fn rim(f: &Figure, c: &Cell, need: &Need, avail: Rect, at: Rim) -> Rim {
+    let t = f.theme;
+    let least = need.pad + 0.5;
+    let slack_x = c.plot.left - avail.left;
+    let slack_y = c.plot.bottom - avail.bottom;
+    let mut col = Track { deep: 0.0, name: 0.0, other: least, far: least };
+    let mut row = Track { deep: 0.0, name: 0.0, other: least, far: least };
+    let left = if c.x.upright { bare(&t, &c.x) } else { bare(&t, &c.y) };
+    let low = if c.x.upright { bare(&t, &c.y) } else { bare(&t, &c.x) };
+    col.deep = left;
+    row.deep = low;
+    // The least corner of the names, and the upper end of what stands under the title.
+    let mut name_left: f64 = 1e300;
+    let mut name_low: f64 = 1e300;
+    let mut under = c.plot.top;
+    let mut head: f64 = 0.0;
+    let mut head_top: f64 = -1e300;
+    let mut head_low: f64 = 1e300;
+    for i in 0..c.texts.len() {
+        let r = around(quad(&c.texts[i].label, c.texts[i].spot));
+        let role = c.texts[i].role;
+        match role {
+            Role::Beside => {
+                col.deep = max(col.deep, c.plot.left - r.left);
+            }
+            Role::Below => {
+                row.deep = max(row.deep, c.plot.bottom - r.bottom);
+            }
+            Role::NameBeside => {
+                name_left = min(name_left, r.left);
+            }
+            Role::NameBelow => {
+                name_low = min(name_low, r.bottom);
+            }
+            _ => {}
+        }
+        if role == Role::Power && r.bottom < c.plot.bottom {
+            name_low = min(name_low, r.bottom);
+        }
+        if role == Role::Title || role == Role::Letter {
+            head_top = max(head_top, r.top);
+            head_low = min(head_low, r.bottom);
+            head = head_top - head_low;
+        } else {
+            under = max(under, r.top);
+        }
+        if role != Role::Letter {
+            col.far = max(col.far, r.right - avail.right);
+        }
+        if role != Role::Beside && role != Role::NameBeside && role != Role::Letter {
+            col.other = max(col.other, avail.left - r.left);
+        }
+        if role != Role::Below && role != Role::NameBelow && role != Role::Power {
+            row.other = max(row.other, avail.bottom - r.bottom);
+        }
+    }
+    if let Some(b) = c.bar {
+        col.far = max(col.far, b.right + t.tick - avail.right);
+    }
+    row.far = max(row.far, under - avail.top);
+    if head > 0.0 {
+        row.far = max(row.far, under - avail.top + 0.3 * t.size + head);
+    }
+    if name_left < 1e300 {
+        // Measured from where the numbers of the whole column end.
+        col.name = c.plot.left - at.col.deep - name_left;
+    }
+    if name_low < 1e300 {
+        row.name = c.plot.bottom - at.row.deep - name_low;
+    }
+    col.name = col.name - slack_x;
+    row.name = row.name - slack_y;
+    Rim { col: col, row: row }
+}
+
+/// The room of an axis without its numbers.
+fn bare(t: &Theme, a: &Side) -> f64 {
+    a.gap + if a.named { 0.0 } else { t.tick }
+}

@@ -1,0 +1,163 @@
+use ml_model_inference::{Intervals, Test, critical, p_value};
+use ml_model_sandwich::{Kind, robust};
+
+fn print_table(name: &[u8], v: &[f64], rows: usize, cols: usize)
+    uses io
+{
+    print_str("table ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(rows as u64);
+    print_str(" ");
+    print_uint(cols as u64);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(v[i]));
+    }
+    println();
+}
+
+fn print_vector(name: &[u8], v: &[f64])
+    uses io
+{
+    print_table(&name, &v, v.len(), 1);
+}
+
+fn print_indices(name: &[u8], v: &[usize])
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(v[i] as u64);
+    }
+    println();
+}
+
+fn print_flags(name: &[u8], v: &[bool])
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(if v[i] { 1 } else { 0 });
+    }
+    println();
+}
+
+fn print_case(name: &[u8], parameter: u64)
+    uses io
+{
+    print_str("case ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(parameter);
+    println();
+}
+
+fn print_matrix(name: &[u8], m: &Matrix)
+    uses io
+{
+    print_table(&name, &m.data, m.rows, m.cols);
+}
+
+fn print_intervals(estimates: &[f64], errors: &[f64], v: &Intervals)
+    uses io
+{
+    let about = [v.critical, v.df, v.level];
+    print_vector("about", &about);
+    print_vector("estimates", &estimates);
+    print_vector("errors", &errors);
+    print_vector("p_values", &v.p_values);
+    print_vector("lower", &v.lower);
+    print_vector("upper", &v.upper);
+}
+
+fn print_test(t: &Test)
+    uses io
+{
+    let v = [t.statistic, t.df, t.residual_df, t.p_value];
+    print_vector("test", &v);
+}
+
+pub fn show_grid(most: f64) {
+    let ratios = [0.0, 1.0e-9, 0.1, 0.7, 1.0, 1.96, 2.5, 4.0, 9.0, 30.0, most, -2.0];
+    let degrees = [1.0, 2.0, 3.0, 4.0, 7.0, 10.0, 29.0, 100.0, 1.0e3, 1.0e5, 1.0 / 0.0];
+    let levels = [0.5, 0.8, 0.9, 0.95, 0.99, 0.999, 0.01];
+    print_case("grid", 0);
+    for j in 0..degrees.len() {
+        for i in 0..ratios.len() {
+            let v = [ratios[i], degrees[j], p_value(ratios[i], degrees[j])];
+            print_vector("ratio", &v);
+        }
+        for i in 0..levels.len() {
+            let v = [levels[i], degrees[j], critical(levels[i], degrees[j])];
+            print_vector("critical", &v);
+        }
+    }
+}
+
+pub fn show_linear(
+    parameter: u64,
+    x: &Matrix,
+    small: &Matrix,
+    y: &[f64],
+    w: &[f64],
+    level: f64,
+) -> Result<(), Error> {
+    let o = ml_model_linear::defaults();
+    let f = ml_model_linear::fit_weighted(&x, &y, &w, &o)?;
+    let g = ml_model_linear::fit_weighted(&small, &y, &w, &o)?;
+    print_case("linear", parameter);
+    print_matrix("x", &x);
+    print_matrix("small", &small);
+    print_vector("y", &y);
+    print_vector("w", &w);
+    let own = ml_model_inference::for_coefficients(&f, level)?;
+    print_intervals(&f.coefficients, &f.errors, &own);
+    let r = robust(&x, &f, Kind::Hc3)?;
+    let other = ml_model_inference::for_robust(&f, &r, level)?;
+    print_intervals(&f.coefficients, &r.errors, &other);
+    let p = ml_model_linear::predict(&f, &x)?;
+    let means = ml_model_inference::for_means(&f, &p, level)?;
+    print_intervals(&p.mean, &p.mean_error, &means);
+    let new = ml_model_inference::for_observations(&f, &p, level)?;
+    print_intervals(&p.mean, &p.new_error, &new);
+    let all = ml_model_inference::overall(&f);
+    print_test(&all);
+    let part = ml_model_inference::nested(&g, &f)?;
+    print_test(&part);
+    Ok(())
+}
+
+pub fn show_glm(parameter: u64, family: Family, x: &Matrix, small: &Matrix, y: &[f64]) -> Result<
+    (),
+    Error,
+> {
+    let o = ml_model_glm::defaults(family);
+    let f = ml_model_glm::fit(&x, &y, &o)?;
+    let g = ml_model_glm::fit(&small, &y, &o)?;
+    print_case("general", parameter);
+    let own = ml_model_inference_glm::for_coefficients(&f, 0.95)?;
+    print_intervals(&f.coefficients, &f.errors, &own);
+    let none: Vec<f64> = vec_new();
+    let p = ml_model_glm::predict(&g, &small, &none)?;
+    let means = ml_model_inference_glm::for_means(&g, &p, 0.95)?;
+    print_intervals(&p.linear, &p.linear_error, &means);
+    let (s, l) = (g.statistics, f.statistics);
+    let v = [
+        s.deviance,
+        l.deviance,
+        s.rank as% f64,
+        l.rank as% f64,
+        l.dispersion,
+        l.residual_df,
+        if l.estimated { 1.0 } else { 0.0 },
+    ];
+    print_vector("deviances", &v);
+    let part = ml_model_inference_glm::nested(&g, &f)?;
+    print_test(&part);
+    Ok(())
+}

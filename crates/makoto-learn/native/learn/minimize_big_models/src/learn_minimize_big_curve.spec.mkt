@@ -1,0 +1,112 @@
+use learn_minimize_big_knots::Knot;
+
+/// Exact polynomials through measurements on one line.
+///
+/// An integer polynomial has integral divided differences (after a fixed factor for halves,
+/// thirds and so on). When distant measurements divide exactly, chance is an unlikely
+/// explanation. Such a fit is `recognized`.
+///
+/// The value at `t` is `(coefs[0] + coefs[1] u + ...) / den` with `u = t - origin`. Rust keeps a
+/// vector of `degree + 1` coefficients. Here the unused ones are zero.
+#[derive(Copy)]
+pub struct Curve {
+    pub origin: BigInt,
+    pub coefs: [BigInt; 7],
+    pub degree: usize,
+    pub den: BigInt,
+    pub recognized: bool,
+    /// A lower degree already explains at least one further measurement.
+    pub verified: bool,
+}
+
+/// Slope and curvature of a curve at a point, both times `den`. Curvature is the second
+/// derivative.
+#[derive(Copy)]
+pub struct Local {
+    pub slope: BigInt,
+    pub bend: BigInt,
+    pub den: BigInt,
+}
+
+/// `5 u^2 + 3` around `origin`, for examples.
+pub spec fn bowl(origin: BigInt) -> Curve {
+    Curve {
+        origin: origin,
+        coefs: [3, 0, 5, 0, 0, 0, 0],
+        degree: 2,
+        den: 1,
+        recognized: true,
+        verified: false,
+    }
+}
+
+/// The parabola through three knots with ascending positions.
+pub fn parabola(left: Knot, mid: Knot, right: Knot) -> Curve
+    ensures result.origin == mid.t && result.degree == 2;
+
+example parabola(Knot { t: 6, y: 8 }, Knot { t: 7, y: 3 }, Knot { t: 8, y: 8 }) == Curve {
+    origin: 7,
+    coefs: [6, 0, 10, 0, 0, 0, 0],
+    degree: 2,
+    den: 2,
+    recognized: false,
+    verified: false,
+};
+example parabola(Knot { t: 6, y: 8 }, Knot { t: 7, y: 3 }, Knot { t: 8, y: 8 }) != bowl(8);
+
+/// Interpolate the longest run of knots nearest `b` with integral divided differences. Return
+/// nothing if fewer than three qualify.
+pub fn recognize(k: &[Knot], b: usize) -> Option<Curve>
+    ensures k.len() < 3 ==> result == None;
+
+example recognize([Knot { t: 6, y: 8 }, Knot { t: 7, y: 3 }], 1) == None;
+example recognize([Knot { t: 6, y: 8 }, Knot { t: 7, y: 3 }], 1) != Some(bowl(7));
+
+/// Express the same polynomial relative to another origin.
+pub fn rebase(c: Curve, origin: BigInt) -> Curve
+    ensures result.origin == origin && result.degree == c.degree && result.den == c.den
+    ensures result.recognized == c.recognized && result.verified == c.verified;
+
+example rebase(bowl(7), 8) == Curve {
+    origin: 8,
+    coefs: [8, 10, 5, 0, 0, 0, 0],
+    degree: 2,
+    den: 1,
+    recognized: true,
+    verified: false,
+};
+example rebase(bowl(7), 8) != bowl(7);
+
+/// The value of the curve at `t`, rounded to the nearest integer.
+pub fn value(c: Curve, t: BigInt) -> BigInt
+    ensures c.den == 0 ==> result == 0;
+
+example value(bowl(7), 9) == 23;
+example value(
+    Curve { origin: 0, coefs: [0; 7], degree: 0, den: 0, recognized: false, verified: false },
+    9,
+) != 23;
+
+/// An integer near a low critical point, or nothing if the curve has no minimum below the
+/// measurement at its origin.
+pub fn minimizer(c: Curve) -> Option<BigInt>
+    ensures c.degree < 2 ==> result == None;
+
+example minimizer(bowl(7)) == Some(7);
+example minimizer(
+    Curve { origin: 0, coefs: [0; 7], degree: 0, den: 1, recognized: false, verified: false },
+) != Some(7);
+
+/// Slope and curvature at `t`.
+pub fn local(c: Curve, t: BigInt) -> Local
+    ensures result.den == c.den;
+
+example local(bowl(7), 9) == Local { slope: 20, bend: 10, den: 1 };
+example local(bowl(7), 9) != Local { slope: 20, bend: 10, den: 2 };
+
+/// Bits of a relative error. Exact predictions score below any other.
+pub fn miss(predicted: BigInt, actual: BigInt, spread: BigInt) -> i64
+    ensures predicted == actual ==> result == -0x10000000000;
+
+example miss(9, 1, 2) == 2;
+example miss(9, 9, 2) != 2;

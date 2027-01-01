@@ -1,0 +1,438 @@
+use learn_exact_grid::{cells, grid, line};
+use learn_exact_integer::{bits, positive};
+use learn_failure::{made, plain, put};
+use ml_error::Error;
+use ml_vec::{product, row_fits};
+
+/// 2^61 - 1
+const PRIME: u64 = 2305843009213693951;
+
+fn residue(n: BigInt) -> u64
+    ensures result < PRIME
+{
+    let r: BigInt = n % 2305843009213693951;
+    if r < 0 {
+        return (r + 2305843009213693951) as u64;
+    }
+    r as u64
+}
+
+fn mul(a: u64, b: u64) -> u64
+    ensures result < PRIME
+{
+    ((a as u128) * (b as u128) % (PRIME as u128)) as u64
+}
+
+/// `x - k b` modulo the prime.
+fn less(x: u64, k: u64, b: u64) -> u64
+    ensures result < PRIME
+{
+    let m = mul(k, b);
+    (((x as u128) + ((PRIME - m) as u128)) % (PRIME as u128)) as u64
+}
+
+/// The inverse of a nonzero residue, as its power `PRIME - 2`.
+fn inverse(a: u64) -> u64
+    ensures result < PRIME
+{
+    let mut product: u64 = 1;
+    let mut base: u64 = a;
+    let mut e: u64 = PRIME - 2;
+    while e != 0
+        invariant product < PRIME
+        decreases e
+    {
+        if e % 2 == 1 {
+            product = mul(product, base);
+        }
+        base = mul(base, base);
+        e = e / 2;
+    }
+    product
+}
+
+/// Clear one entry of `row` with a row whose entry there is 1.
+fn eliminate(row: &mut [u64], base: &[u64], pivot: usize)
+    requires row.len() == base.len() && pivot < row.len()
+{
+    let k: u64 = row[pivot];
+    if k == 0 {
+        return;
+    }
+    for j in 0..row.len() {
+        row[j] = less(row[j], k, base[j]);
+    }
+}
+
+fn scale(row: &mut [u64], k: u64) {
+    for j in 0..row.len() {
+        row[j] = mul(row[j], k);
+    }
+}
+
+/// The first nonzero entry, or the length.
+fn lead(row: &[u64]) -> usize
+    ensures result <= row.len()
+{
+    for j in 0..row.len() {
+        if row[j] != 0 {
+            return j;
+        }
+    }
+    row.len()
+}
+
+/// The residues of the cells from `start` on.
+fn residues(row: &mut [u64], data: &[BigInt], start: usize)
+    requires start + row.len() <= data.len()
+{
+    for j in 0..row.len() {
+        row[j] = residue(data[start + j]);
+    }
+}
+
+/// Clear the pivot entries of all rows in the basis.
+fn reduced(row: &mut [u64], basis: &[Vec<u64>], pivots: &[usize]) -> Result<(), Failure>
+    ensures row.len() == old(row).len()
+{
+    if basis.len() != pivots.len() {
+        return Err(plain(Error::Shape));
+    }
+    for k in 0..basis.len()
+        invariant row.len() == old(row).len()
+    {
+        if basis[k].len() != row.len() || pivots[k] >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        eliminate(&mut row, &basis[k], pivots[k]);
+    }
+    Ok(())
+}
+
+/// Set a flag that was clear.
+fn mark(flags: &mut [bool], i: usize) -> bool
+    requires i < flags.len()
+    ensures flags.len() == old(flags).len()
+{
+    let fresh = !flags[i];
+    flags[i] = true;
+    fresh
+}
+
+/// The positions of the flags that are set.
+fn marked(flags: &[bool]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..flags.len() {
+        if flags[i] {
+            put(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The residues of one row of a table with `rows` rows of `n` cells.
+fn load(data: &[BigInt], rows: usize, n: usize, i: usize) -> Result<Vec<u64>, Failure>
+    uses alloc
+    requires data.len() == rows * n && i < rows
+{
+    let mut row = made(n, 0u64)?;
+    proof {
+        row_fits(i as int, rows as int, n as int);
+    }
+    residues(&mut row, &data, i * n);
+    Ok(row)
+}
+
+/// Add a row to the basis unless it depends on the rows there. The result says whether it was
+/// added.
+fn offer(
+    basis: &mut Vec<Vec<u64>>,
+    pivots: &mut Vec<usize>,
+    leading: &mut [bool],
+    given: Vec<u64>,
+) -> Result<bool, Failure>
+    uses alloc
+    ensures leading.len() == old(leading).len()
+{
+    let mut row = given;
+    reduced(&mut row, &basis, &pivots)?;
+    let pivot = lead(&row);
+    if pivot >= row.len() || pivot >= leading.len() {
+        return Ok(false);
+    }
+    let k = inverse(row[pivot]);
+    scale(&mut row, k);
+    put(&mut basis, row)?;
+    put(&mut pivots, pivot)?;
+    let fresh = mark(&mut leading, pivot);
+    Ok(fresh)
+}
+
+/// The search of `independent`.
+fn collect(matrix: &Grid, order: &[usize], columns: usize) -> Result<Independent, Failure>
+    uses alloc
+    requires full(matrix)
+{
+    let mut rows: Vec<usize> = vec_new();
+    let mut pivots: Vec<usize> = vec_new();
+    let mut basis: Vec<Vec<u64>> = vec_new();
+    let mut leading = made(matrix.cols, false)?;
+    for at in 0..order.len()
+        invariant leading.len() == matrix.cols
+    {
+        if rows.len() == columns {
+            break;
+        }
+        let i: usize = order[at];
+        if i >= matrix.rows {
+            return Err(plain(Error::Shape));
+        }
+        let row = load(&matrix.data, matrix.rows, matrix.cols, i)?;
+        let added = offer(&mut basis, &mut pivots, &mut leading, row)?;
+        if added {
+            put(&mut rows, i)?;
+        }
+    }
+    let found = marked(&leading)?;
+    Ok(Independent { rows: rows, columns: found })
+}
+
+pub fn independent(matrix: &Grid, order: &[usize], columns: usize) -> Result<Independent, Failure> {
+    let found = collect(&matrix, &order, columns)?;
+    if found.rows.len() > columns {
+        return Err(plain(Error::Shape));
+    }
+    Ok(found)
+}
+
+/// `(row * pivot - factor * base) / previous`, which leaves no remainder in `solve`.
+fn combine(row: &mut [BigInt], base: &[BigInt], pivot: BigInt, factor: BigInt, previous: BigInt)
+    requires row.len() == base.len() && previous != 0
+{
+    for j in 0..row.len() {
+        row[j] = (row[j] * pivot - factor * base[j]) / previous;
+    }
+}
+
+/// The first row from `k` on whose nonzero entry in column `k` is shortest.
+fn shortest(a: &[BigInt], n: usize, k: usize) -> Option<usize>
+    requires a.len() == n * n && k < n
+    ensures match result {
+        Some(i) => i < n,
+        None => true,
+    }
+{
+    let mut best: Option<usize> = None;
+    let mut least: u64 = 0;
+    for i in k..n
+        invariant match best {
+            Some(b) => b < n,
+            None => true,
+        }
+    {
+        if a[i * n + k] != 0 {
+            let size = bits(a[i * n + k]);
+            if best == None || size < least {
+                best = Some(i);
+                least = size;
+            }
+        }
+    }
+    best
+}
+
+fn swap(data: &mut [BigInt], rows: usize, cols: usize, a: usize, b: usize)
+    requires data.len() == rows * cols && a < rows && b < rows
+{
+    for j in 0..cols {
+        let t: BigInt = data[a * cols + j];
+        data[a * cols + j] = data[b * cols + j];
+        data[b * cols + j] = t;
+    }
+}
+
+/// Clear column `k` in every row but `k`, whose entries are `base` and `extra`.
+fn clear(
+    a: &mut [BigInt],
+    b: &mut [BigInt],
+    n: usize,
+    m: usize,
+    k: usize,
+    base: &[BigInt],
+    extra: &[BigInt],
+    previous: BigInt,
+)
+    requires a.len() == n * n && b.len() == n * m && k < n
+    requires base.len() == n && extra.len() == m && previous != 0
+{
+    let pivot: BigInt = base[k];
+    for i in 0..n {
+        if i != k {
+            proof {
+                row_fits(i as int, n as int, n as int);
+                row_fits(i as int, n as int, m as int);
+            }
+            let factor: BigInt = a[i * n + k];
+            combine(&mut a[i * n..i * n + n], &base, pivot, factor, previous);
+            combine(&mut b[i * m..i * m + m], &extra, pivot, factor, previous);
+        }
+    }
+}
+
+fn negate(data: &mut [BigInt]) {
+    for i in 0..data.len() {
+        data[i] = -data[i];
+    }
+}
+
+pub fn solve(a: &mut Grid, b: &mut Grid) -> Result<Option<Positive>, Failure> {
+    let n: usize = a.rows;
+    let m: usize = b.cols;
+    let mut previous: BigInt = 1;
+    for k in 0..n
+        invariant previous != 0
+        invariant a.data.len() == n * n
+        invariant b.data.len() == n * m
+        invariant b.rows == n && b.cols == m
+    {
+        match shortest(&a.data, n, k) {
+            None => {
+                return Ok(None);
+            }
+            Some(i) => {
+                swap(&mut a.data, n, n, k, i);
+                swap(&mut b.data, n, m, k, i);
+            }
+        }
+        let base = line(&a.data, n, n, k)?;
+        let extra = line(&b.data, n, m, k)?;
+        clear(&mut a.data, &mut b.data, n, m, k, &base, &extra, previous);
+        previous = base[k];
+        if previous == 0 {
+            return Err(plain(Error::Domain));
+        }
+    }
+    // Every diagonal entry now equals the final pivot.
+    if previous < 0 {
+        previous = -previous;
+        negate(&mut b.data);
+    }
+    Ok(Some(positive(previous)?))
+}
+
+/// Add the products of one row, on and above the diagonal, and of the row with its label. The
+/// row is the `n` cells from `start` on.
+fn accumulate(
+    normal: &mut [BigInt],
+    right: &mut [BigInt],
+    data: &[BigInt],
+    start: usize,
+    y: BigInt,
+    n: usize,
+)
+    requires normal.len() == n * n && right.len() == n && start + n <= data.len()
+{
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        let x: BigInt = data[start + i];
+        for j in i..n {
+            normal[i * n + j] = normal[i * n + j] + x * data[start + j];
+        }
+        right[i] = right[i] + x * y;
+    }
+}
+
+/// Copy the entries above the diagonal to the places below it.
+fn mirror(normal: &mut [BigInt], n: usize)
+    requires normal.len() == n * n
+{
+    for i in 0..n {
+        for j in 0..i {
+            normal[i * n + j] = normal[j * n + i];
+        }
+    }
+}
+
+/// Add the products of all rows of a table with `rows` rows of `n` cells.
+fn accumulate_all(
+    normal: &mut [BigInt],
+    right: &mut [BigInt],
+    data: &[BigInt],
+    rows: usize,
+    n: usize,
+    labels: &[BigInt],
+)
+    requires data.len() == rows * n && labels.len() == rows
+    requires normal.len() == n * n && right.len() == n
+{
+    for r in 0..rows {
+        proof {
+            row_fits(r as int, rows as int, n as int);
+        }
+        accumulate(&mut normal, &mut right, &data, r * n, labels[r], n);
+    }
+}
+
+fn solution(b: Grid, divisor: Positive) -> Solution
+    requires full(b) && b.cols == 1
+    ensures result.x.len() == b.rows
+{
+    Solution { x: cells(b), divisor: divisor }
+}
+
+/// `s`, after a test that it has `n` values.
+fn sized(s: Solution, n: usize) -> Result<Option<Solution>, Failure>
+    ensures match result {
+        Ok(found) => match found {
+            Some(t) => t.x.len() == n,
+            None => true,
+        },
+        Err(_) => true,
+    }
+{
+    if s.x.len() != n {
+        return Err(plain(Error::Shape));
+    }
+    Ok(Some(s))
+}
+
+pub fn least_squares(matrix: &Grid, labels: &[BigInt]) -> Result<Option<Solution>, Failure> {
+    let n: usize = matrix.cols;
+    if matrix.rows == 0 {
+        return Ok(None);
+    }
+    let size: usize = match product(n, n) {
+        Some(size) => size,
+        None => {
+            return Err(plain(Error::Limit));
+        }
+    };
+    let mut normal = made(size, 0BigInt)?;
+    let mut right = made(n, 0BigInt)?;
+    accumulate_all(&mut normal, &mut right, &matrix.data, matrix.rows, n, &labels);
+    mirror(&mut normal, n);
+    let mut a = grid(normal, n, n);
+    let mut b = grid(right, n, 1);
+    let found = solve(&mut a, &mut b)?;
+    finished(found, b, matrix.cols)
+}
+
+fn finished(found: Option<Positive>, b: Grid, n: usize) -> Result<Option<Solution>, Failure>
+    requires full(b) && b.cols == 1
+    ensures match result {
+        Ok(found) => match found {
+            Some(t) => t.x.len() == n,
+            None => true,
+        },
+        Err(_) => true,
+    }
+{
+    if let Some(divisor) = found {
+        return sized(solution(b, divisor), n);
+    }
+    Ok(None)
+}

@@ -54,8 +54,8 @@ def primary(base):
 
 def check_frames(path, size):
     """Require a whole-image match, even when the stack instructions are intact."""
-    raw = mixes.arm.linked(path)
-    actual, changes = mixes.arm.frame_controls(raw)
+    raw = mixes.linked(path)
+    actual, changes = json.loads(mixes.native("timed_closure", "frame-edits", "-", data=raw))
     require(actual == size, "unexpected private stack bound")
     require(changes * 4 == len(raw), "incomplete adaptive frame controls")
     return changes
@@ -83,11 +83,11 @@ def replay(base, slices, chain, fixture, seen):
         inputs = {**control.inputs, "main.rs": source}
         require(room_chain.files(folder, inputs) == inputs, "changed build inputs")
         require(grouped_runs.rust_body(image) == expected, "changed Rust loop")
-        require(sha256(mixes.arm.linked(image)).hexdigest() == fixture.body, "changed batch")
+        require(sha256(mixes.linked(image)).hexdigest() == fixture.body, "changed batch")
     require(room_chain.harness(chain / "measure") == room_chain.harness(base / "measure"),
             "different adapter or timing calls")
     if fixture.body == ORIGINAL.body:
-        mixes.replay(slices, mixes.arm.linked(base / "measure"), control)
+        mixes.replay(slices, mixes.linked(base / "measure"), control)
         room_chain.check(base, chain, fixture=control)
     else:
         info = grouped_runs.load(slices)
@@ -127,8 +127,8 @@ def main():
         (root / "base", 1796, "e0676329e6faa0ad46b6b46fbca14def0bcfb84dfa90a65da9e36da843bf061d"),
     ]:
         require(mixes.digest(folder / "manifest.json") == digest, "different primary archive")
-        mixes.arm.run_checker("reconciliation/baseline_checks", ["inputs", folder, root / "tools", str(expected)],
-                              [mixes.arm.encoded(mixes.recipe())])
+        mixes.native("baseline_checks", "inputs", folder, root / "tools", str(expected), "-",
+                     data=mixes.encoded(mixes.recipe()))
     seen = set()
     paired_stats.read_blocks(args.base / "trials.csv", 120, seen=seen)
     paired_stats.read_blocks(root / "base/trials.csv", 120, seen=seen)
@@ -146,7 +146,7 @@ def main():
     }
     for name, kernel in (("faster", GUARDED), ("delta-current", current)):
         folder = root / (name + "-threshold")
-        require(sha256(mixes.arm.linked(folder / "measure")).hexdigest() == kernel.body
+        require(sha256(mixes.linked(folder / "measure")).hexdigest() == kernel.body
                 and mixes.digest(folder / "kernel.o") == kernel.obj, "changed snapshot kernel")
         require((root / "adaptive-threshold/snapshots.csv").read_bytes()
                 == (folder / "snapshots.csv").read_bytes(), "changed guarded snapshots")

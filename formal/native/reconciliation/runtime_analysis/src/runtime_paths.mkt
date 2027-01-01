@@ -1,0 +1,351 @@
+use access_state::blank_state;
+use access_state::refuse;
+use access_state::held;
+use access_state::hold;
+use access_state::forget;
+use access_state::untouched;
+use access_state::store;
+use access_state::load;
+use access_state::release;
+use access_state::payload;
+use access_walk::walk;
+use access_walk::declare;
+use access_walk::offset;
+use access_walk::original;
+use access_walk::Bindings;
+use access_walk::bind;
+use access_walk::known;
+use access_walk::evaluate;
+use instruction_operands::decode;
+use instruction_effects::effects;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use solver_session::holds;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::pair;
+use solver_terms::extract;
+use solver_terms::width;
+use solver_terms::constant;
+use std::bytes::append;
+use std::little_endian::load32;
+
+const SP: usize = 31;
+const PC: usize = 65;
+const BASE: u64 = 4294967296;
+const THUNK: usize = 13864;
+const PANIC: usize = 285560;
+const STOP: usize = 136392;
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn fail(f: &mut Frame, text: &[u8]) -> Option<()> uses alloc {
+    let bad = refuse(&mut f.w.p,&text)?;
+    None
+}
+
+pub fn frame() -> Frame {
+    Frame { w:walk(), capture:0, header:0, output:0, sites:vec_new() }
+}
+
+pub fn prepare(f: &mut Frame) -> Option<()> {
+    declare(&mut f.w)?;
+    let high = variable(&mut f.w.p.s.terms,b"aligned_sp",60)?;
+    let low = literal(&mut f.w.p.s.terms,0,4)?;
+    f.w.stack = pair(&mut f.w.p.s.terms,b"concat",high,low)?;
+    f.capture = variable(&mut f.w.p.s.terms,b"outer_capture",64)?;
+    f.header = variable(&mut f.w.p.s.terms,b"column_headers",64)?;
+    f.output = variable(&mut f.w.p.s.terms,b"tuple_output",64)?;
+    if f.w.saved.len() != 66 { return None; }
+    Some(())
+}
+
+pub fn stack_at(f: &mut Frame, at: i64) -> Option<usize> {
+    if at <= -1048576 || at >= 1048576 { return None; }
+    if at == 0 { return Some(f.w.stack); }
+    let gap = literal(&mut f.w.p.s.terms,at as% u64,64)?;
+    pair(&mut f.w.p.s.terms,b"bvadd",f.w.stack,gap)
+}
+
+pub fn image_at(f: &mut Frame, at: i64) -> Option<usize> {
+    if at <= -1048576 || at >= 1048576 { return None; }
+    literal(&mut f.w.p.s.terms,BASE +% (at as% u64),64)
+}
+
+pub fn same(f: &mut Frame, a: usize, b: usize, label: &[u8]) -> Option<()> {
+    let wa = width(&f.w.p.s.terms,a)?;
+    let wb = width(&f.w.p.s.terms,b)?;
+    if wa != wb { fail(&mut f,&label)?; return None; }
+    let claim = pair(&mut f.w.p.s.terms,b"=",a,b)?;
+    let yes = holds(&mut f.w.p.s,claim)?;
+    if !yes { fail(&mut f,&label)?; return None; }
+    if f.w.p.problem.len() != f.w.p.skipped { return None; }
+    Some(())
+}
+
+fn decodable(address: u64, word: u32) -> bool uses alloc {
+    match decode(address,word) { Some(_) => true, None => false, }
+}
+
+pub fn fetch(f: &mut Frame, data: &[u8], pc: usize) -> Option<Effect> {
+    if pc%4 != 0 || pc < 2104 || pc >= 303448 { fail(&mut f,b"outside linked text")?; return None; }
+    if data.len() < 4 || pc > data.len()-4 { fail(&mut f,b"incomplete disassembly")?; return None; }
+    let address = BASE +% (pc as u64);
+    let word = load32(&data,pc);
+    if !decodable(address,word) { fail(&mut f,b"incomplete disassembly")?; return None; }
+    let ins = decode(address,word)?;
+    let e = effects(&mut f.w.p.s.terms,&ins,true)?;
+    if e.problem.len() > 0 { fail(&mut f,&e.problem)?; return None; }
+    if pc >= data.len() { return None; }
+    Some(e)
+}
+
+fn transfer(f: &mut Frame, s: &mut State, e: &Effect, b: &mut Bindings, level: i64, captured: bool) -> Option<()> uses alloc,io {
+    for i in 0usize..e.writes.len() {
+        if i >= e.writes.len() || i >= e.addresses.len() || i >= e.values.len() { return None; }
+        let writes = e.writes[i] != 0;
+        let value = e.values[i];
+        let address = evaluate(&mut f.w,&b,e.addresses[i])?;
+        let bits = width(&f.w.p.s.terms,value)?;
+        if bits == 0 || bits > 128 { return None; }
+        let size = bits/8;
+        if captured && address == f.capture {
+            if writes || size != 8 { return fail(&mut f,b"capture access"); }
+            let header = f.header;
+            known(&mut b,value,header)?;
+        } else {
+            let stack = f.w.stack;
+            let at = offset(&mut f.w,address,stack)?;
+            let mut fits = at.known && at.at >= -1024 && at.at <= 0 && size > 0;
+            if fits { fits = level <= at.at && at.at+(size as i64) <= 0 && at.at%(size as i64) == 0; }
+            if !fits { return fail(&mut f,b"nonprivate or misaligned access"); }
+            if writes {
+                let stored = evaluate(&mut f.w,&b,value)?;
+                store(&mut f.w.p,&mut s,at.at,stored)?;
+            } else {
+                let loaded = load(&mut f.w.p,&s,at.at,size)?;
+                known(&mut b,value,loaded)?;
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn advance(f: &mut Frame, s: &mut State, e: &Effect, bottom: i64, captured: bool) -> Option<usize> {
+    if bottom < -1024 || bottom > 0 { return None; }
+    let mut b = bind(&mut f.w,&s,&e,b"undefined register",false)?;
+    let stack = f.w.stack;
+    let top = held(&s,SP)?;
+    let start = offset(&mut f.w,top,stack)?;
+    let mut fixed = start.known;
+    let mut lowered = start.at;
+    let after = match change(&e,SP) { Some(a) => a, None => usize::MAX, };
+    if after != usize::MAX {
+        let moved = evaluate(&mut f.w,&b,after)?;
+        let place = offset(&mut f.w,moved,stack)?;
+        fixed = place.known;
+        lowered = place.at;
+    }
+    if !fixed || !start.known || lowered < bottom || lowered > 0 || lowered%16 != 0 || start.at < -1024 || start.at > 0 {
+        fail(&mut f,b"invalid frame")?;
+        return None;
+    }
+    transfer(&mut f,&mut s,&e,&mut b,if lowered < start.at { lowered } else { start.at },captured)?;
+    for i in 0usize..e.changes.len() {
+        if i >= e.changes.len() { return None; }
+        let key = e.changes[i];
+        if key != PC {
+            let expression = change(&e,key)?;
+            let value = evaluate(&mut f.w,&b,expression)?;
+            hold(&mut s,key,value)?;
+        }
+    }
+    if lowered > start.at {
+        let gone = release(&mut s,start.at,lowered);
+        if !gone { return None; }
+    }
+    let target = change(&e,PC)?;
+    evaluate(&mut f.w,&b,target)
+}
+
+// The refusal of a step that uses a register without a value is short.
+fn inherited(f: &mut Frame, s: &mut State) -> Option<()> uses alloc {
+    for key in 18usize..48 {
+        if key < 31 || key >= 40 {
+            let a = original(&f.w,key)?;
+            hold(&mut s,key,a)?;
+        }
+    }
+    hold(&mut s,SP,f.w.stack)
+}
+
+fn register_is(f: &mut Frame, s: &State, key: usize, value: usize, label: &[u8]) -> Option<()> uses alloc,io {
+    let a = match held(&s,key) { Some(x) => x, None => usize::MAX, };
+    if a == usize::MAX { return fail(&mut f,&label); }
+    same(&mut f,a,value,&label)
+}
+
+fn low_half(f: &mut Frame, a: usize) -> Option<usize> uses alloc { extract(&mut f.w.p.s.terms,63,0,a) }
+
+// Volatile registers have no value after the call. The upper halves of
+// the preserved vector registers are arbitrary.
+fn returned(f: &mut Frame, s: &mut State) -> Option<()> uses alloc {
+    for key in 0usize..66 {
+        let kept = (key >= 18 && key <= 31) || (key >= 40 && key < 48);
+        if !kept { let gone = forget(&mut s,key); }
+    }
+    for key in 40usize..48 {
+        let a = held(&s,key)?;
+        let low = low_half(&mut f,a)?;
+        let high = payload(&mut f.w.p,64)?;
+        let whole = pair(&mut f.w.p.s.terms,b"concat",high,low)?;
+        hold(&mut s,key,whole)?;
+    }
+    Some(())
+}
+
+fn called(f: &mut Frame, s: &mut State, target: usize, pc: usize) -> Option<()> uses alloc,io {
+    let closure = image_at(&mut f,12416)?;
+    same(&mut f,target,closure,b"closure call target")?;
+    let bottom = stack_at(&mut f,-32)?;
+    register_is(&mut f,&s,SP,bottom,b"closure frame")?;
+    let capture = stack_at(&mut f,-24)?;
+    register_is(&mut f,&s,0,capture,b"closure capture")?;
+    let cell = load(&mut f.w.p,&s,-24,8)?;
+    let header = f.header;
+    same(&mut f,cell,header,b"capture contents")?;
+    let output = f.output;
+    register_is(&mut f,&s,8,output,b"tuple output")?;
+    let back = image_at(&mut f,(pc as% i64) +% 4)?;
+    register_is(&mut f,&s,30,back,b"continuation")?;
+    returned(&mut f,&mut s)
+}
+
+fn left(f: &mut Frame, s: &State, target: usize) -> Option<()> uses alloc,io {
+    let back = original(&f.w,30)?;
+    same(&mut f,target,back,b"outer return target")?;
+    let stack = f.w.stack;
+    register_is(&mut f,&s,SP,stack,b"outer return SP")?;
+    for key in 18usize..48 {
+        if key < 31 || key >= 40 {
+            let a = held(&s,key)?;
+            let expected = original(&f.w,key)?;
+            let low = low_half(&mut f,a)?;
+            let first = low_half(&mut f,expected)?;
+            same(&mut f,low,first,b"outer nonvolatile state")?;
+        }
+    }
+    if !untouched(&s) { return fail(&mut f,b"outer live frame"); }
+    Some(())
+}
+
+pub fn thunk(f: &mut Frame, data: &[u8]) -> Option<()> {
+    let mut s = blank_state()?;
+    inherited(&mut f,&mut s)?;
+    hold(&mut s,0,f.capture)?;
+    hold(&mut s,8,f.output)?;
+    let mut sites: Vec<usize> = vec_new();
+    for i in 0usize..10 {
+        let pc = THUNK+4*i;
+        let e = fetch(&mut f,&data,pc)?;
+        push(&mut sites,pc)?;
+        let target = advance(&mut f,&mut s,&e,-32,true)?;
+        if i == 6 { called(&mut f,&mut s,target,pc)?; }
+        else if i == 9 { left(&mut f,&s,target)?; }
+        else {
+            let next = image_at(&mut f,(pc as% i64) +% 4)?;
+            same(&mut f,target,next,b"outer next pc")?;
+        }
+    }
+    f.sites = sites;
+    if f.sites.len() != 10 { return None; }
+    Some(())
+}
+
+fn stored(f: &mut Frame, s: &State, at: i64, base: usize, n: i64) -> Option<()> uses alloc,io {
+    let cell = load(&mut f.w.p,&s,at,8)?;
+    let mut expected = 0usize;
+    if base == 1 { expected = stack_at(&mut f,n)?; } else { expected = image_at(&mut f,n)?; }
+    same(&mut f,cell,expected,b"assertion object")
+}
+
+fn boundary(f: &mut Frame, s: &State, key: usize, kind: usize, n: i64) -> Option<()> uses alloc,io {
+    let mut label: Vec<u8> = vec_new();
+    let first = append(&mut label,b"runtime boundary ");
+    if !first { return None; }
+    let name = key_name(key)?;
+    let second = append(&mut label,&name);
+    if !second { return None; }
+    let mut expected = 0usize;
+    if kind == 1 { expected = stack_at(&mut f,n)?; }
+    else if kind == 2 { expected = image_at(&mut f,n)?; }
+    else { expected = literal(&mut f.w.p.s.terms,n as% u64,64)?; }
+    register_is(&mut f,&s,key,expected,&label)
+}
+
+// The two compared objects are still referred to indirectly. Only the
+// pointers have been moved.
+fn assertion(f: &mut Frame, s: &State) -> Option<()> uses alloc,io {
+    stored(&mut f,&s,-32,1,96)?;
+    stored(&mut f,&s,-24,1,112)?;
+    stored(&mut f,&s,-176,1,-32)?;
+    stored(&mut f,&s,-160,1,-24)?;
+    stored(&mut f,&s,-168,2,377008)?;
+    stored(&mut f,&s,-152,2,377008)?;
+    stored(&mut f,&s,-232,2,330117)?;
+    stored(&mut f,&s,-224,1,-112)?;
+    stored(&mut f,&s,-216,1,-232)?;
+    stored(&mut f,&s,-208,2,377384)?;
+    boundary(&mut f,&s,SP,1,-608)?;
+    boundary(&mut f,&s,0,1,-368)?;
+    boundary(&mut f,&s,1,2,382320)?;
+    boundary(&mut f,&s,2,2,377384)?;
+    boundary(&mut f,&s,3,0,1)?;
+    boundary(&mut f,&s,4,0,0)?;
+    boundary(&mut f,&s,9,2,396496)?;
+    boundary(&mut f,&s,10,0,1)
+}
+
+fn seen(sites: &[usize], pc: usize) -> bool {
+    for i in 0usize..sites.len() { if sites[i] == pc { return true; } }
+    false
+}
+
+pub fn handler(f: &mut Frame, data: &[u8]) -> Option<State> {
+    // Each call of the assertion gives these two pointers in a live frame
+    // of 176 bytes. Nothing above the entry stack pointer can be read.
+    let mut s = blank_state()?;
+    inherited(&mut f,&mut s)?;
+    let first = stack_at(&mut f,96)?;
+    hold(&mut s,0,first)?;
+    let second = stack_at(&mut f,112)?;
+    hold(&mut s,1,second)?;
+    let back = image_at(&mut f,13540)?;
+    hold(&mut s,30,back)?;
+    let mut sites: Vec<usize> = vec_new();
+    let mut pc = PANIC;
+    for fuel in 0usize..92 {
+        if pc == STOP { break; }
+        if seen(&sites,pc) || sites.len() >= 91 { fail(&mut f,b"unknown runtime continuation")?; return None; }
+        let e = fetch(&mut f,&data,pc)?;
+        push(&mut sites,pc)?;
+        let target = advance(&mut f,&mut s,&e,-608,false)?;
+        let value = match constant(&f.w.p.s.terms,target) { Some(v) => v, None => [0,1], };
+        if value[1] != 0 { fail(&mut f,b"undetermined runtime branch")?; return None; }
+        let gap = value[0] -% BASE;
+        if gap > 1099511627776 { fail(&mut f,b"outside linked text")?; return None; }
+        pc = gap as usize;
+    }
+    let mut whole = pc == STOP && sites.len() == 91 && data.len() >= STOP+4;
+    if whole { whole = load32(&data,STOP) == 4163502377; }
+    if !whole { fail(&mut f,b"unexpected atomic boundary")?; return None; }
+    assertion(&mut f,&s)?;
+    f.sites = sites;
+    if f.sites.len() != 91 || s.written != 0 { return None; }
+    Some(s)
+}

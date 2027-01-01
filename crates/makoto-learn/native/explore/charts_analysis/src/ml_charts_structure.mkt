@@ -1,0 +1,314 @@
+use ml_buffer::Buffer;
+use ml_charts_clustering::linkage_map;
+use ml_charts_columns::{levels_of, number_columns};
+use ml_charts_components::{component_loadings, component_shares, plane_of};
+use ml_charts_data::{Levels, Numbers, drawn_rows, levels};
+use ml_charts_parts::{biplot_by_on, biplot_on};
+use ml_charts_text::{count, counted};
+use ml_cluster_tree::{Merging, cluster, cluster_condensed};
+use ml_decompose::{Pca, defaults, fit};
+use ml_matrix::{Matrix, from_vec, transposed};
+use ml_neighbors_metric::Metric;
+use ml_neighbors_pairs::pairwise;
+use ml_real::{is_finite, max, min};
+use ml_stats::Estimate;
+use ml_stats_moments::{mean, variance};
+use ml_vec::{copied, push};
+
+/// The standardized numbers of the rows that have all of them.
+struct Block {
+    names: Vec<Vec<u8>>,
+    points: Matrix,
+    /// The row of the table that each row comes from.
+    rows: Vec<usize>,
+    columns_lost: usize,
+    rows_lost: usize,
+}
+
+/// Whether a column has half of its numbers and they are not all the same.
+fn usable(x: &Numbers) -> bool {
+    if x.used < 3 || x.used < x.values.len() -% x.used {
+        return false;
+    }
+    let mut low: f64 = 1.0 / 0.0;
+    let mut high: f64 = -1.0 / 0.0;
+    for i in 0..x.values.len() {
+        if is_finite(x.values[i]) {
+            low = min(low, x.values[i]);
+            high = max(high, x.values[i]);
+        }
+    }
+    low < high
+}
+
+/// The rows in which every usable column has a number.
+fn complete(all: &[Numbers], rows: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..rows {
+        if whole(&all, i) {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+fn whole(all: &[Numbers], i: usize) -> bool {
+    for j in 0..all.len() {
+        if all[j].used > 0 && !(i < all[j].values.len() && is_finite(all[j].values[i])) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The numbers at `rows` less their mean over their standard deviation, or nothing for equal ones. They are first
+/// divided by the largest magnitude, so that no square overflows.
+fn standard(xs: &[f64], rows: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut far: f64 = 0.0;
+    for i in 0..rows.len() {
+        if rows[i] < xs.len() {
+            far = max(far, f64_abs(xs[rows[i]]));
+        }
+    }
+    let mut out: Vec<f64> = vec_new();
+    if !(far > 0.0) {
+        return Ok(out);
+    }
+    let mut own: Vec<f64> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i] < xs.len() {
+            push(&mut own, xs[rows[i]] / far)?;
+        }
+    }
+    let middle = mean(&own)?;
+    let wide = f64_sqrt(variance(&own, Estimate::Sample)?);
+    if !(wide > 0.0) {
+        return Ok(out);
+    }
+    for i in 0..own.len() {
+        if i < own.len() {
+            push(&mut out, (own[i] - middle) / wide)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The columns of numbers that can be used.
+fn chosen(all: &[Numbers]) -> Result<Vec<Numbers>, Error>
+    uses alloc
+{
+    let mut out: Vec<Numbers> = vec_new();
+    for j in 0..all.len() {
+        if usable(&all[j]) {
+            push(&mut out, ml_charts_data::numbers(&all[j].name, &all[j].values)?)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The rows that are kept of `all`.
+fn sampled(all: &[usize], most: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let keep = drawn_rows(all.len(), most)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..all.len() {
+        if i < keep.len() && keep[i] {
+            push(&mut out, all[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Columns of equal length as the rows of a matrix.
+fn joined(columns: &[Vec<f64>], rows: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut data: Vec<f64> = vec_new();
+    for j in 0..columns.len() {
+        for i in 0..columns[j].len() {
+            push(&mut data, columns[j][i])?;
+        }
+    }
+    from_vec(data, columns.len(), rows)
+}
+
+fn block(t: &Table, most: usize) -> Result<Block, Error>
+    uses alloc
+{
+    let all = number_columns(&t)?;
+    let own = chosen(&all)?;
+    let there = complete(&own, t.rows)?;
+    let rows = sampled(&there, most)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut columns: Vec<Vec<f64>> = vec_new();
+    for j in 0..own.len() {
+        if j < own.len() {
+            let xs = standard(&own[j].values, &rows)?;
+            if xs.len() > 0 {
+                push(&mut names, copied::<u8>(&own[j].name)?)?;
+                push(&mut columns, xs)?;
+            }
+        }
+    }
+    if columns.len() < 2 || rows.len() < 3 {
+        return Err(Error::Domain);
+    }
+    let lying = joined(&columns, rows.len())?;
+    Ok(
+        Block {
+            columns_lost: all.len() -% names.len(),
+            rows_lost: t.rows -% there.len(),
+            names: names,
+            points: transposed(&lying)?,
+            rows: rows,
+        },
+    )
+}
+
+/// How much of the table is in the figure.
+fn head(f: &mut Figure, b: &Block, all: usize)
+    uses alloc
+{
+    let mut c = Buffer::new();
+    if b.rows.len() +% b.rows_lost < all {
+        count(&mut c, b.rows.len());
+        c.text(" of ");
+    }
+    counted(&mut c, all -% b.rows_lost, "row");
+    c.text(" and ");
+    counted(&mut c, b.names.len(), "column");
+    if b.rows_lost +% b.columns_lost > 0 {
+        c.text("; ");
+    }
+    if b.rows_lost > 0 {
+        counted(&mut c, b.rows_lost, "row");
+        c.text(" with missing values");
+        if b.columns_lost > 0 {
+            c.text(" and ");
+        }
+    }
+    if b.columns_lost > 0 {
+        counted(&mut c, b.columns_lost, "column");
+    }
+    if b.rows_lost +% b.columns_lost > 0 {
+        c.text(" left out");
+    }
+    let done = c.finish();
+    match done {
+        Ok(text) => f.heading(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+fn components_of(b: &Block) -> Result<Pca, Error>
+    uses alloc
+{
+    // The columns have the mean 0 and the variance 1 already.
+    let own = defaults();
+    fit(&b.points, &own)
+}
+
+/// An empty page for a biplot under its heading. The names of the arrows find their places in the plot, so all that takes room from it comes first.
+fn begun(b: &Block, all: usize, o: PartOptions) -> Figure
+    uses alloc
+{
+    let mut t = o.theme;
+    t.height = 0.95 * t.width;
+    let mut f = Figure::new(t);
+    if o.stated {
+        head(&mut f, &b, all);
+    }
+    f
+}
+
+pub fn components(t: &Table, o: PartOptions) -> Result<Figure, Error> {
+    let b = block(&t, usize::MAX)?;
+    let p = components_of(&b)?;
+    let plane = plane_of(&p, &b.names)?;
+    let mut f = begun(&b, t.rows, o);
+    biplot_on(&mut f, &plane, o)?;
+    Ok(f)
+}
+
+/// The levels of the rows that are used.
+fn levels_at(l: &Levels, rows: &[usize]) -> Result<Levels, Error>
+    uses alloc
+{
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..rows.len() {
+        push(&mut codes, if rows[i] < l.codes.len() { l.codes[rows[i]] } else { l.names.len() })?;
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for k in 0..l.names.len() {
+        push(&mut names, copied::<u8>(&l.names[k])?)?;
+    }
+    levels(&l.name, names, &codes)
+}
+
+pub fn components_by(t: &Table, among: usize, o: PartOptions) -> Result<Figure, Error> {
+    if among >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let all = levels_of(&t.columns[among])?;
+    let b = block(&t, usize::MAX)?;
+    let l = levels_at(&all, &b.rows)?;
+    let p = components_of(&b)?;
+    let plane = plane_of(&p, &b.names)?;
+    let mut f = begun(&b, t.rows, o);
+    biplot_by_on(&mut f, &plane, &l, o)?;
+    Ok(f)
+}
+
+pub fn shares(t: &Table, o: PartOptions) -> Result<Figure, Error> {
+    let b = block(&t, usize::MAX)?;
+    let p = components_of(&b)?;
+    let mut f = component_shares(&p, o)?;
+    if o.stated {
+        head(&mut f, &b, t.rows);
+    }
+    Ok(f)
+}
+
+pub fn loading_map(t: &Table, o: LoadingOptions) -> Result<Figure, Error> {
+    let b = block(&t, usize::MAX)?;
+    let p = components_of(&b)?;
+    let mut f = component_loadings(&p, &b.names, 0, o)?;
+    if o.stated {
+        head(&mut f, &b, t.rows);
+    }
+    Ok(f)
+}
+
+/// The numbers of the rows in the table, counted from 1, as names.
+fn row_names(rows: &[usize]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..rows.len() {
+        let mut b = Buffer::new();
+        b.uint(rows[i] as u64 +% 1);
+        push(&mut out, b.finish()?)?;
+    }
+    Ok(out)
+}
+
+pub fn clustered(t: &Table, o: TreeOptions) -> Result<Figure, Error> {
+    let b = block(&t, MOST_ROWS)?;
+    let metric = Metric::Euclidean;
+    let down = cluster(&b.points, &metric, Merging::Ward)?;
+    let sides = transposed(&b.points)?;
+    let alike = Metric::Correlation;
+    let apart = pairwise(&sides, &alike)?;
+    let across = cluster_condensed(&apart, b.names.len(), Merging::Average)?;
+    let names = row_names(&b.rows)?;
+    let mut f = linkage_map(&b.points, &names, &b.names, &down, &across, "Standard deviations", o)?;
+    if o.stated {
+        head(&mut f, &b, t.rows);
+    }
+    Ok(f)
+}

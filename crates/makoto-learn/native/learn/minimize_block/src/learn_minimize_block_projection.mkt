@@ -1,0 +1,813 @@
+use learn_failure::{cloned, made, plain};
+use learn_minimize_big_shared::word;
+use learn_minimize_block_consider::{Opening, consider, opening};
+use learn_minimize_block_costs::{at, back, low, min};
+use learn_minimize_block_cycles::{
+    Change,
+    DELAYED,
+    EXTENDED,
+    LOCAL,
+    PREVIEW_BATCH,
+    PREVIEW_ROWS,
+    Position,
+    RECOVERY,
+    REGROUP,
+    REVIEW_BATCH,
+    State,
+    WIDTH,
+    WINDOW,
+};
+use learn_minimize_block_delayed::{regroup_delayed, review_wait, start_delayed};
+use learn_minimize_block_early::review_early;
+use learn_minimize_block_model::{Place, located};
+use learn_minimize_block_number::{delta, magnitude, step_size};
+use learn_minimize_block_regroup::{
+    Verdict,
+    confirm_sparse,
+    defer_second,
+    regroup_pair,
+    regroup_preview,
+    regroup_rising_fits,
+    regroup_sparse,
+    regroup_winning_preview,
+    review_fit,
+};
+use learn_minimize_block_table::{
+    PROBES,
+    balance,
+    lowered,
+    narrow,
+    raised,
+    scatter,
+    select,
+    select_wide,
+    unpack,
+    widen,
+};
+use learn_minimize_block_visited::{point, step_key};
+use learn_minimize_block_walsh::transform;
+use ml_error::Error;
+use ml_real::{max, round};
+
+pub fn balanced(cycle: Cycle) -> Directions {
+    Directions::Balanced(
+        Schedule {
+            radius: (cycle.radius as f64) / 1000.0,
+            stride: (cycle.stride as f64) / 1000.0,
+            period: cycle.period,
+        },
+    )
+}
+
+pub fn scales_at(directions: Directions, batch: usize, dimension: usize) -> Scales {
+    let t = ((batch *% WIDTH) as% f64) / (dimension as% f64);
+    match directions {
+        Directions::Balanced(s) => {
+            let decay = 1.0 + 4.0 * t + 4.0 * max(t - 1.0, 0.0);
+            Scales { radius: s.radius / decay, stride: s.stride / decay }
+        }
+        _ => {
+            let decay = 1.0 + 2.0 * t;
+            Scales { radius: 0.035 / decay, stride: 0.09 / decay }
+        }
+    }
+}
+
+fn is_random(d: Directions) -> bool {
+    match d {
+        Directions::Random => true,
+        _ => false,
+    }
+}
+
+/// The period of a cycle of balanced directions, or 0 for the others.
+fn period_of(d: Directions) -> usize {
+    match d {
+        Directions::Balanced(s) => s.period,
+        _ => 0,
+    }
+}
+
+/// The next power of two, for up to 2^62 axes.
+fn covering(n: usize) -> usize {
+    let mut p: usize = 1;
+    for _ in 0..62u32 {
+        if p >= n {
+            break;
+        }
+        p = p *% 2;
+    }
+    p
+}
+
+fn ceiling(n: usize, k: usize) -> usize
+    requires k > 0
+{
+    if n % k == 0 { n / k } else { n / k + 1 }
+}
+
+/// A count that the rules can calculate with. No search comes near the limit.
+fn position(n: usize) -> Position
+    ensures n <= 0x1000000000000 ==> result == n
+{
+    if n <= 0x1000000000000 { n } else { 0x1000000000000 }
+}
+
+/// A position that no search reaches.
+fn lost() -> Failure {
+    plain(Error::Limit)
+}
+
+/// Write the step of each axis to `steps`.
+fn measure_steps(steps: &mut [u128], spans: &[u128], first: u128, common: u128, radius: f64)
+    requires steps.len() == spans.len()
+    ensures steps.len() == old(steps).len()
+{
+    for j in 0..spans.len()
+        invariant steps.len() == spans.len()
+    {
+        steps[j] = if spans[j] == first {
+            common
+        } else {
+            step_size(round(magnitude(spans[j]) * radius))
+        };
+    }
+}
+
+/// The contrasts of the measured probes. Unseen rows contribute zero to a provisional contrast,
+/// including for a constant cost.
+fn contrasts(costs: &[u128], probes: &[usize], rows: usize, values: &mut [f64])
+    requires probes.len() == 16 && values.len() == 16 && rows <= 16
+    ensures values.len() == old(values).len()
+{
+    let base: u128 = at(&costs, probes[0]);
+    for i in 0..rows
+        invariant values.len() == 16
+    {
+        values[i] = delta(at(&costs, probes[i]), base);
+    }
+    if rows < 16 {
+        // Mean-center the observed rows.
+        let mut sum = 0.0;
+        for i in 0..16usize {
+            sum = sum + values[i];
+        }
+        let mean = sum / (rows as f64);
+        for i in 0..rows
+            invariant values.len() == 16
+        {
+            values[i] = values[i] - mean;
+        }
+    }
+    transform(&mut values);
+}
+
+/// The root mean square of the contrasts over the axes. Keep their shuffled order in the sum,
+/// including repeated columns.
+fn norm_of(axes: &[usize], columns: &[u8], values: &[f64]) -> f64
+    requires values.len() == 16
+{
+    let mut sum = 0.0;
+    for i in 0..axes.len() {
+        let j: usize = axes[i];
+        if j < columns.len() {
+            let c: usize = (columns[j] as usize / 2) % 16;
+            sum = sum + values[c] * values[c];
+        }
+    }
+    f64_sqrt(sum / 16.0)
+}
+
+/// What a fitted step needs besides the coordinates.
+#[derive(Copy)]
+struct Fit {
+    /// The first active span. Equal spans and columns imply identical step magnitudes, so one is
+    /// kept per column for this span.
+    first: u128,
+    stride: f64,
+    norm: f64,
+}
+
+/// Descend against the contrast unless the column is flipped. Either direction gives the same
+/// zero step when the contrast vanishes. Fixed axes have span zero, so neither direction can move
+/// them.
+fn descend(x: &mut [u128], spans: &[u128], columns: &[u8], values: &[f64], fit: Fit)
+    requires values.len() == 16 && spans.len() == x.len() && columns.len() == x.len()
+    ensures x.len() == old(x).len()
+{
+    let scale = magnitude(fit.first) * fit.stride;
+    let mut amounts = [0u128; 16];
+    for c in 0..16usize {
+        amounts[c] = step_size(round(f64_abs(scale * values[c] / fit.norm)));
+    }
+    for j in 0..x.len()
+        invariant spans.len() == x.len()
+        invariant columns.len() == x.len()
+    {
+        let column: usize = (columns[j] % 32) as usize;
+        let c: usize = column / 2;
+        let amount: u128 = if spans[j] == fit.first {
+            amounts[c]
+        } else {
+            step_size(round(f64_abs(magnitude(spans[j]) * fit.stride * values[c] / fit.norm)))
+        };
+        let falls: bool = (values[c] > 0.0) != (column % 2 == 1);
+        x[j] = if falls { lowered(x[j], amount) } else { raised(x[j], amount, spans[j]) };
+    }
+}
+
+/// Allocate a vector for `d` coordinates unless it is there.
+fn sized<T: Copy>(v: &mut Vec<T>, d: usize, zero: T) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> v.len() == d
+{
+    if v.len() != d {
+        let fresh = made(d, zero)?;
+        v = fresh;
+    }
+    Ok(())
+}
+
+impl Projection {
+    pub fn consider(model: &Surrogate, dimension: usize, uniform_word: bool) -> Result<
+        Option<Projection>,
+        Failure,
+    > {
+        let o: Opening = opening(&model.costs);
+        if magnitude(o.peak) * (dimension as% f64) <= 8.0 * magnitude(o.spread) {
+            return Ok(None);
+        }
+        let plan = consider(&model.costs, dimension, o);
+        if let Some(p) = plan {
+            let directions: Directions = match p.cycle {
+                Some(c) => balanced(c),
+                None => Directions::Random,
+            };
+            let mut made_up = Projection {
+                start: p.start,
+                keys: [0u128; 16],
+                columns: vec_new(),
+                signs: vec_new(),
+                upper: vec_new(),
+                lower: vec_new(),
+                high: vec_new(),
+                low: vec_new(),
+                packed: false,
+                cycle_seed: 0,
+                batch: 0,
+                rows: 0,
+                probes: [0usize; 16],
+                center: vec_new(),
+                measured: None,
+                uniform_word: uniform_word,
+                preview: false,
+                extend_review: false,
+                blend_after: None,
+                directions: directions,
+            };
+            made_up.go_to(&model, p.center)?;
+            return Ok(Some(made_up));
+        }
+        Ok(None)
+    }
+
+    /// Sample around another place from now on.
+    fn go_to(&mut self, model: &Surrogate, place: Place) -> Result<(), Failure>
+        uses alloc
+    {
+        let x = located(&model, place)?;
+        self.center = x;
+        self.measured = if place.halvings == 0 { Some(place.from) } else { None };
+        Ok(())
+    }
+
+    /// Follow the answer of a review.
+    fn apply(&mut self, model: &Surrogate, change: Change) -> Result<(), Failure>
+        uses alloc
+    {
+        self.directions = balanced(change.cycle);
+        if let Some(place) = change.center {
+            self.go_to(&model, place)?;
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> State {
+        let deferred: bool = match self.blend_after {
+            Some(_) => true,
+            None => false,
+        };
+        State {
+            start: position(self.start),
+            batch: position(self.batch),
+            preview: self.preview,
+            deferred: deferred,
+        }
+    }
+
+    pub fn review_wait(&mut self, model: &Surrogate, best: usize) -> Result<(), Failure> {
+        let answer = review_wait(&model.costs, best);
+        if let Some(change) = answer {
+            self.start = RECOVERY;
+            self.apply(&model, change)?;
+        }
+        Ok(())
+    }
+
+    /// Choose the columns and tables of a batch: Rust `Projection::prepare`.
+    fn prepare(&mut self, axes: &[usize], model: &Surrogate, rng: &mut u64) -> Result<(), Failure>
+        uses alloc
+    {
+        let d: usize = model.spans.len();
+        if axes.len() == 0 || axes[0] >= d {
+            return Err(lost());
+        }
+        if let Some(i) = self.measured {
+            // The row of a fitted center is measured after the center was chosen.
+            if i >= model.observations.len() {
+                return Err(lost());
+            }
+            let x = cloned(&model.observations[i].input)?;
+            self.center = x;
+        }
+        if self.center.len() != d {
+            return Err(lost());
+        }
+        let scales: Scales = scales_at(self.directions, self.batch, axes.len());
+        let first: u128 = model.spans[axes[0]];
+        let common: u128 = step_size(round(magnitude(first) * scales.radius));
+        self.assign(&axes, d, &mut rng)?;
+        sized(&mut self.signs, d, 0u16)?;
+        if self.uniform_word {
+            sized(&mut self.upper, d, 0u64)?;
+            sized(&mut self.lower, d, 0u64)?;
+            self.fill_words(first, min(common, first))
+        } else {
+            sized(&mut self.high, d, 0u128)?;
+            sized(&mut self.low, d, 0u128)?;
+            self.fill_wide(&model.spans, first, common, scales.radius)
+        }
+    }
+
+    /// Give every axis its signed column. The random stream must follow the shuffled axes.
+    fn assign(&mut self, axes: &[usize], d: usize, rng: &mut u64) -> Result<(), Failure>
+        uses alloc
+    {
+        // A fixed axis keeps column 0.
+        sized(&mut self.columns, d, 0u8)?;
+        match self.directions {
+            Directions::Balanced(s) => {
+                let phase: usize = if s.period == 0 { 0 } else { self.batch % s.period };
+                if phase == 0 {
+                    let w: u128 = word(&mut rng);
+                    self.cycle_seed = w as% u64;
+                }
+                balance(&mut self.columns, &axes, phase, self.cycle_seed);
+            }
+            _ => {
+                scatter(&mut self.columns, &axes, &mut rng);
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_words(&mut self, span: u128, step: u128) -> Result<(), Failure> {
+        let d: usize = self.columns.len();
+        if self.center.len() != d || self.signs.len() != d {
+            return Err(lost());
+        }
+        if self.upper.len() != d || self.lower.len() != d {
+            return Err(lost());
+        }
+        let packed: bool = narrow(
+            &self.columns,
+            &self.center,
+            span as% u64,
+            step as% u64,
+            &mut self.signs,
+            &mut self.upper,
+            &mut self.lower,
+            &mut self.keys,
+        );
+        self.packed = packed;
+        Ok(())
+    }
+
+    fn fill_wide(&mut self, spans: &[u128], first: u128, common: u128, radius: f64) -> Result<
+        (),
+        Failure,
+    > {
+        let d: usize = self.columns.len();
+        if self.center.len() != d || self.signs.len() != d || spans.len() != d {
+            return Err(lost());
+        }
+        if self.high.len() != d || self.low.len() != d {
+            return Err(lost());
+        }
+        measure_steps(&mut self.high, &spans, first, common, radius);
+        if self.high.len() != d {
+            return Err(lost());
+        }
+        widen(
+            &self.columns,
+            &self.center,
+            &spans,
+            &mut self.signs,
+            &mut self.high,
+            &mut self.low,
+            &mut self.keys,
+        );
+        self.packed = false;
+        Ok(())
+    }
+
+    /// The input of row `row` of the batch.
+    fn probe(&self, row: usize) -> Result<Vec<u128>, Failure>
+        uses alloc
+    {
+        let d: usize = self.columns.len();
+        if row >= PROBES {
+            return Err(lost());
+        }
+        let mut x = made(d, 0u128)?;
+        if self.uniform_word {
+            if self.upper.len() != d || self.lower.len() != d || self.signs.len() != d {
+                return Err(lost());
+            }
+            if self.packed {
+                unpack(&self.upper, &self.lower, row, &mut x);
+            } else {
+                select(&self.upper, &self.lower, &self.signs, row, &mut x);
+            }
+        } else {
+            if self.high.len() != d || self.low.len() != d || self.signs.len() != d {
+                return Err(lost());
+            }
+            select_wide(&self.high, &self.low, &self.signs, row, &mut x);
+        }
+        Ok(x)
+    }
+
+    /// The step fitted to the probes of the batch: Rust `Projection::step`.
+    fn step(&self, axes: &[usize], model: &Surrogate) -> Result<Option<Vec<u128>>, Failure>
+        uses alloc
+    {
+        let d: usize = model.spans.len();
+        if self.rows > PROBES || axes.len() == 0 || axes[0] >= d {
+            return Err(lost());
+        }
+        let mut values = [0.0; 16];
+        contrasts(&model.costs, &self.probes, self.rows, &mut values);
+        let norm = norm_of(&axes, &self.columns, &values);
+        if norm == 0.0 {
+            return Ok(None);
+        }
+        let mut x = cloned(&self.center)?;
+        if x.len() != d || self.columns.len() != d {
+            return Err(lost());
+        }
+        let scales: Scales = scales_at(self.directions, self.batch, axes.len());
+        let fit = Fit { first: model.spans[axes[0]], stride: scales.stride, norm: norm };
+        descend(&mut x, &model.spans, &self.columns, &values, fit);
+        Ok(Some(x))
+    }
+
+    /// Review the start, once, before the first joint probe.
+    fn launch(&mut self, model: &Surrogate, best: usize, dimension: usize) -> Result<(), Failure>
+        uses alloc
+    {
+        let answer = start_delayed(&model.costs, best);
+        if let Some(place) = answer.center {
+            self.go_to(&model, place)?;
+        }
+        if let Some(cycle) = answer.cycle {
+            if answer.tentative {
+                let radius = scales_at(balanced(LOCAL), 1, dimension).radius;
+                if !moves(&model.spans, radius) {
+                    return Ok(());
+                }
+            }
+            self.directions = balanced(cycle);
+        }
+        Ok(())
+    }
+
+    /// Reviews of a search that started late, at the end of a batch.
+    fn review_delayed(
+        &mut self,
+        model: &Surrogate,
+        best: usize,
+        axes: usize,
+        rng: &mut u64,
+    ) -> Result<(), Failure>
+        uses alloc
+    {
+        // After an incomplete sweep, check the first three centers only if all were measured and
+        // nothing beat the pre-switch winner. On a strict reversal, return to the middle center
+        // and regroup the axes, keeping the probe radius schedule's initial scale.
+        if is_random(self.directions) && axes > self.start && best < self.start && self.batch == 3 {
+            let first: usize = position(self.start) + PROBES;
+            let second: usize = first + WIDTH;
+            let u: u128 = at(&model.costs, second);
+            if u < at(&model.costs, first) && at(&model.costs, second + WIDTH) > u {
+                let cycle = Cycle { radius: 35, stride: 140, period: 16 };
+                self.apply(
+                    &model,
+                    Change {
+                        center: Some(Place { from: second, to: second, halvings: 0 }),
+                        cycle: cycle,
+                    },
+                )?;
+                let w: u128 = word(&mut rng);
+                self.cycle_seed = w as% u64;
+            }
+        }
+        if axes <= 2 * RECOVERY {
+            return Ok(());
+        }
+        let period: usize = period_of(self.directions);
+        let answer = regroup_delayed(
+            &model.costs,
+            self.state(),
+            best,
+            axes,
+            period,
+            self.extend_review,
+        );
+        if answer.extend {
+            self.extend_review = true;
+        }
+        if let Some(change) = answer.change {
+            self.apply(&model, change)?;
+            // At a cycle boundary `prepare` already draws the seed.
+            if change.cycle.period > 0 && self.batch % change.cycle.period != 0 {
+                let w: u128 = word(&mut rng);
+                self.cycle_seed = w as% u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow a review and start a new cycle of signs.
+    fn turn(&mut self, model: &Surrogate, change: Option<Change>, rng: &mut u64) -> Result<
+        (),
+        Failure,
+    >
+        uses alloc
+    {
+        if let Some(c) = change {
+            self.apply(&model, c)?;
+            let w: u128 = word(&mut rng);
+            self.cycle_seed = w as% u64;
+        }
+        Ok(())
+    }
+
+    /// Reviews of a wide search that started at the first window, at the end of a batch.
+    fn review_window(
+        &mut self,
+        model: &Surrogate,
+        best: usize,
+        axes: usize,
+        rng: &mut u64,
+    ) -> Result<(), Failure>
+        uses alloc
+    {
+        if is_random(self.directions) {
+            let change = window_change(&model.costs, self.state(), best, self.probes[13]);
+            self.turn(&model, change, &mut rng)?;
+        }
+        let s: State = self.state();
+        if self.batch == PREVIEW_BATCH && !s.deferred && is_random(self.directions) {
+            match review_fit(&model.costs, s) {
+                Verdict::Random => {}
+                Verdict::AfterPreview => {
+                    self.directions = Directions::AfterPreview;
+                }
+                Verdict::AfterReview => {
+                    self.directions = Directions::AfterReview;
+                }
+            }
+        }
+        // Finish a pending provisional step and its batch before moving the center. An earlier
+        // strong fit gets until the 256-call review.
+        let mut regroup: Option<Change> = None;
+        match self.directions {
+            Directions::AfterPreview => {
+                if !self.preview {
+                    let last: usize = back(model.costs.len(), 1);
+                    let place = Place { from: last, to: best, halvings: 1 };
+                    regroup = Some(Change { center: Some(place), cycle: REGROUP });
+                }
+            }
+            Directions::AfterReview => {
+                if self.batch == REVIEW_BATCH {
+                    regroup = Some(Change { center: None, cycle: REGROUP });
+                }
+            }
+            Directions::Random => {
+                if !s.deferred {
+                    let half: usize = ceiling(axes, 2 * PROBES);
+                    regroup = if self.batch == ceiling(half, 2) {
+                        confirm_sparse(&model.costs, s, best)
+                    } else {
+                        regroup_preview(&model.costs, s, best, half)
+                    };
+                }
+            }
+            Directions::Balanced(_) => {}
+        }
+        self.turn(&model, regroup, &mut rng)?;
+        if is_random(self.directions) && asks_early(self.batch) {
+            let change = review_early(&model.costs, s, best);
+            self.turn(&model, change, &mut rng)?;
+        }
+        Ok(())
+    }
+
+    /// The end of a batch. A center comes back when it is to be measured now.
+    fn finish(&mut self, axes: &[usize], model: &Surrogate) -> Result<Finished, Failure>
+        uses alloc
+    {
+        let fitted = self.step(&axes, &model)?;
+        match fitted {
+            None => Ok(Finished::Flat),
+            Some(x) => {
+                self.batch = self.batch % 0x1000000000000 + 1;
+                self.rows = 0;
+                let n: usize = model.costs.len();
+                // When a probe improves the midpoint but the incumbent is better still, keep
+                // sampling from the fitted center and spend its check on a better informed
+                // direction. Only measurements can update the winner or stop search.
+                if self.batch == 1 && self.start == WINDOW {
+                    let mut probe: u128 = u128::MAX;
+                    for i in 0..16usize {
+                        probe = min(probe, at(&model.costs, self.probes[i]));
+                    }
+                    if low(&model.costs, 0, self.start) < probe && probe < at(&model.costs, 0) {
+                        self.center = x;
+                        self.measured = None;
+                        self.preview = true;
+                        return Ok(Finished::Again);
+                    }
+                }
+                if self.batch == 2 && self.start != RECOVERY {
+                    if defer_second(&model.costs, self.state(), self.probes[0]) {
+                        // Spend the saved call after the last complete batch within the first
+                        // power of two covering all axes. Even a delayed start leaves at least
+                        // seven batches.
+                        let horizon: usize = covering(axes.len());
+                        self.blend_after = Some(back(horizon, self.start) / WIDTH);
+                        self.center = x;
+                        self.measured = None;
+                        return Ok(Finished::Again);
+                    }
+                }
+                self.measured = Some(n);
+                let span: Option<u128> = if self.uniform_word && model.spans.len() > 0 {
+                    Some(model.spans[0])
+                } else {
+                    None
+                };
+                let key: u128 = step_key(&x, span);
+                Ok(Finished::Center(Point { input: x, key: key }))
+            }
+        }
+    }
+
+    pub fn next(
+        &mut self,
+        model: &Surrogate,
+        best: usize,
+        axes: &[usize],
+        rng: &mut u64,
+        seen: &Visited,
+    ) -> Result<Option<Point>, Failure> {
+        let n: usize = model.costs.len();
+        if n == 0 || axes.len() > 0x1000000000000 {
+            return Err(lost());
+        }
+        let wide: bool = axes.len() > 2 * RECOVERY;
+        if self.start == EXTENDED && n == self.start {
+            self.go_to(&model, Place { from: 0, to: best, halvings: 1 })?;
+        }
+        if wide && n == self.start && self.reviews_start() {
+            self.launch(&model, best, axes.len())?;
+        }
+        if self.rows == 0 {
+            let deferred: bool = self.state().deferred;
+            if self.start == DELAYED && !deferred {
+                self.review_delayed(&model, best, axes.len(), &mut rng)?;
+            }
+            if self.start == WINDOW && wide {
+                self.review_window(&model, best, axes.len(), &mut rng)?;
+            }
+        }
+        if self.blend_after == Some(self.batch) {
+            self.blend_after = None;
+            // Sample between centers separated by roughly one 64-call window. Both centers follow
+            // the early skipped measurements, with exactly 16 probes and one measured center per
+            // intervening batch.
+            let last: usize = back(n, 1);
+            let place = Place { from: last, to: back(last, 4 * WIDTH), halvings: 1 };
+            let x = located(&model, place)?;
+            let blend: Point = point(x);
+            if !seen.contains(&model.observations, &blend.input, blend.key) {
+                return Ok(Some(blend));
+            }
+        }
+        if self.rows == PROBES {
+            let end = self.finish(&axes, &model)?;
+            match end {
+                Finished::Flat => {
+                    return Ok(None);
+                }
+                Finished::Center(p) => {
+                    return Ok(Some(p));
+                }
+                Finished::Again => {}
+            }
+        }
+        if self.rows == 0 {
+            self.prepare(&axes, &model, &mut rng)?;
+        }
+        if self.preview && self.batch == PREVIEW_BATCH && self.rows == PREVIEW_ROWS {
+            self.preview = false;
+            let early = self.step(&axes, &model)?;
+            if let Some(x) = early {
+                return Ok(Some(point(x)));
+            }
+        }
+        let probe: Point = self.advance(n)?;
+        Ok(Some(probe))
+    }
+
+    /// Take the next probe of the batch, which will be row `n` of the log. Only probes are recorded.
+    /// A provisional step must never become an extra row of the transform.
+    fn advance(&mut self, n: usize) -> Result<Point, Failure>
+        uses alloc
+    {
+        let row: usize = self.rows;
+        if row >= PROBES {
+            return Err(lost());
+        }
+        self.probes[row] = n;
+        self.rows = row + 1;
+        let x = self.probe(row)?;
+        Ok(Point { input: x, key: self.keys[row] })
+    }
+
+    /// Whether the start is one that `start_delayed` reviews.
+    fn reviews_start(&self) -> bool {
+        if self.start == DELAYED {
+            return true;
+        }
+        self.start == RECOVERY && self.measured == Some(0) && period_of(self.directions) > 0
+    }
+}
+
+/// How a batch ended.
+enum Finished {
+    /// The costs show no direction.
+    Flat,
+    /// Go on from the fitted center without measuring it.
+    Again,
+    Center(Point),
+}
+
+/// Whether a radius moves some coordinate by at least one unit.
+fn moves(spans: &[u128], radius: f64) -> bool {
+    for j in 0..spans.len() {
+        if magnitude(spans[j]) * radius >= 0.5 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The batches after which `review_early` looks at a search with random directions.
+fn asks_early(batch: usize) -> bool {
+    (batch >= 1 && batch <= 4) || batch == 6 || batch == REVIEW_BATCH || batch == PROBES
+}
+
+/// The first reviews after the second, third and fourth batch.
+fn window_change(costs: &[u128], s: State, best: usize, follower: usize) -> Option<Change> {
+    if s.batch == 2 && !s.deferred {
+        return regroup_pair(&costs, s, best);
+    }
+    if s.batch == PREVIEW_BATCH {
+        return regroup_rising_fits(&costs, s, best);
+    }
+    if s.batch != PREVIEW_BATCH + 1 {
+        return None;
+    }
+    let sparse = regroup_sparse(&costs, s, best);
+    if sparse != None {
+        return sparse;
+    }
+    let winning = regroup_winning_preview(&costs, s, best, follower);
+    if winning != None {
+        return winning;
+    }
+    regroup_rising_fits(&costs, s, best)
+}

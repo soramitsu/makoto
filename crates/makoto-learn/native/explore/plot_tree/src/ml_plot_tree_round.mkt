@@ -1,0 +1,339 @@
+use ml_diagram_block::{
+    Block,
+    Bow,
+    Room,
+    STEPS,
+    block_quad,
+    bow,
+    fitted,
+    reach_of,
+    share,
+    stacked,
+    write_fitted,
+};
+use ml_diagram_curve::{clock, sector};
+use ml_diagram_ink::{on_color, tinted};
+use ml_diagram_place::{Crowd, crowd, is_free, take, take_disc};
+use ml_diagram_text::{Type, small_type};
+use ml_geometry::{Point, Rect, Turn, level, point};
+use ml_label::Anchor;
+use ml_paint::{Rgba, outlined, pen};
+use ml_path::Path;
+use ml_plot_tree::{Plan, Sorting, index, plan};
+use ml_plot_tree_bubbles::bubbles;
+use ml_plot_tree_enclose::Circle;
+use ml_plot_tree_look::{Stage, has_kids, node_color, size_of, stage, unit_of};
+use ml_plot_tree_rings::{Interval, intervals, ring};
+use ml_real::{TAU, min};
+use ml_shapes::circle;
+use ml_vec::push;
+
+pub fn sunburst(fonts: &[Loaded], t: &Tree, title: &[u8], what: &[u8], o: &TreeOptions) -> Result<
+    Sheet,
+    Error,
+> {
+    let p = plan(&t, Sorting::Given)?;
+    let mut s = Sheet::new(&o.theme);
+    let st = stage(&mut s, &fonts, &t, &p, &title, &what, &o, false)?;
+    let all = intervals(&p)?;
+    paint_rings(&mut s, &st, &fonts, &t, &p, &all, &o)?;
+    s.sound()?;
+    Ok(s)
+}
+
+fn middle_of(r: Rect) -> Point {
+    point(0.5 * (r.left + r.right), 0.5 * (r.bottom + r.top))
+}
+
+fn half_side(r: Rect) -> f64 {
+    0.5 * min(r.right - r.left, r.top - r.bottom)
+}
+
+fn paint_rings(
+    s: &mut Sheet,
+    st: &Stage,
+    fonts: &[Loaded],
+    t: &Tree,
+    p: &Plan,
+    all: &[Interval],
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let theme = o.theme;
+    let ty = small_type(&fonts, &theme, o.markup);
+    let unit = unit_of(&t, &p);
+    let middle = middle_of(st.area);
+    let r = half_side(st.area);
+    let levels = p.deepest as% f64 + 1.0;
+    let core = if o.equal { r / f64_sqrt(levels) } else { r / levels };
+    for i in 0..all.len() {
+        let u = all[i];
+        if u.to > u.from {
+            let d = index(&p.depths, i);
+            let inner = if d == 0 { 0.0 } else { ring(d -% 1, p.deepest, core, r, o.equal) };
+            let outer = if p.deepest == 0 { r } else { ring(d, p.deepest, core, r, o.equal) };
+            let color = node_color(&st.paint, &t, &p, &theme, i);
+            let mut path = Path::new();
+            sector(&mut path, middle, inner, outer, u.from, u.to);
+            let wide = min(outer - inner, TAU * outer * (u.to - u.from));
+            s.scene.draw(&path, outlined(color, pen(theme.paper, min(0.7, 0.12 * wide))));
+            let size = if o.numbers { size_of(&t, &p, unit, i) } else { 0.0 / 0.0 };
+            if i < t.names.len() {
+                let under = on_color(&theme, color);
+                if d == 0 {
+                    let c = Circle { x: middle.x, y: middle.y, r: outer };
+                    disc_name(&mut s, &fonts, ty, &t.names[i], i, size, c, under, &o)?;
+                } else {
+                    let b = bow(inner, outer, u.to - u.from);
+                    let half = 0.5 * (u.from + u.to);
+                    ring_name(
+                        &mut s,
+                        &fonts,
+                        ty,
+                        &t.names[i],
+                        i,
+                        size,
+                        middle,
+                        b,
+                        half,
+                        under,
+                        &o,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write a name into its part of a ring: along the ring or, if that has no room in the same size, outward.
+fn ring_name(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    owner: usize,
+    number: f64,
+    middle: Point,
+    b: Bow,
+    u: f64,
+    ink: Rgba,
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let rooms = [Room::Along(b), Room::Outward(b)];
+    let all = fitted(&fonts, ty, &name, number, o.digits, &rooms, 0.22, 3, o.least)?;
+    let d = clock(u);
+    let (near, far) = reach_of(
+        b,
+        0.5 * (if all.room == 0 { all.wide } else { all.tall }),
+        0.22 * all.size,
+    );
+    // The middle of the block, between the arcs as its corners meet them.
+    let r = 0.5 * (near + far);
+    // The direction of reading. Letters are upright everywhere, so below the middle they stand the other way round.
+    let turn = if all.room == 0 {
+        if d.sin >= 0.0 {
+            Turn { cos: d.sin, sin: 0.0 - d.cos }
+        } else {
+            Turn { cos: 0.0 - d.sin, sin: d.cos }
+        }
+    } else {
+        if d.cos >= 0.0 { d } else { Turn { cos: 0.0 - d.cos, sin: 0.0 - d.sin } }
+    };
+    let up = 0.5 * all.tall;
+    let at = point(middle.x + r * d.cos - up * turn.sin, middle.y + r * d.sin + up * turn.cos);
+    write_fitted(&mut s, &all, owner, at, turn, Anchor::Center, ink, ty.size, &name, number)
+}
+
+/// Write a name around the middle of a disc.
+fn disc_name(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    owner: usize,
+    number: f64,
+    c: Circle,
+    ink: Rgba,
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let rooms = [Room::Disc(c.r)];
+    let b = fitted(&fonts, ty, &name, number, o.digits, &rooms, 0.15, 3, o.least)?;
+    let at = point(c.x, c.y + 0.5 * b.tall);
+    write_fitted(&mut s, &b, owner, at, level(), Anchor::Center, ink, ty.size, &name, number)
+}
+
+pub fn circle_packing(
+    fonts: &[Loaded],
+    t: &Tree,
+    title: &[u8],
+    what: &[u8],
+    o: &TreeOptions,
+) -> Result<Sheet, Error> {
+    let p = plan(&t, Sorting::Largest)?;
+    let mut s = Sheet::new(&o.theme);
+    let st = stage(&mut s, &fonts, &t, &p, &title, &what, &o, true)?;
+    let r = half_side(st.area);
+    // The gap is given in points, and the scale is known only when the circles are packed.
+    let first = bubbles(&p, 0.0)?;
+    let scale = if first.len() > 0 && first[0].r > 0.0 { r / first[0].r } else { 1.0 };
+    let gap = min(1.5 / scale, 0.12 * mean_radius(&p));
+    let all = bubbles(&p, gap)?;
+    paint_discs(&mut s, &st, &fonts, &t, &p, &all, &o)?;
+    s.sound()?;
+    Ok(s)
+}
+
+/// The mean radius of the parts without parts.
+fn mean_radius(p: &Plan) -> f64 {
+    let mut sum: f64 = 0.0;
+    let mut n: f64 = 0.0;
+    for i in 0..p.totals.len() {
+        if !has_kids(&p, i) {
+            sum += f64_sqrt(p.totals[i]);
+            n += 1.0;
+        }
+    }
+    if n > 0.0 { sum / n } else { 0.0 }
+}
+
+fn paint_discs(
+    s: &mut Sheet,
+    st: &Stage,
+    fonts: &[Loaded],
+    t: &Tree,
+    p: &Plan,
+    all: &[Circle],
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    if all.len() == 0 {
+        return Ok(());
+    }
+    let theme = o.theme;
+    let ty = small_type(&fonts, &theme, o.markup);
+    let unit = unit_of(&t, &p);
+    let middle = middle_of(st.area);
+    let scale = half_side(st.area) / all[0].r;
+    let mut page = crowd(st.area, 8.0)?;
+    let mut parents: Vec<usize> = vec_new();
+    for i in 0..all.len() {
+        let c = Circle {
+            x: middle.x + scale * all[i].x,
+            y: middle.y + scale * all[i].y,
+            r: scale * all[i].r,
+        };
+        if c.r > 0.0 {
+            let mut path = Path::new();
+            circle(&mut path, c.x, c.y, c.r);
+            let color = node_color(&st.paint, &t, &p, &theme, i);
+            if has_kids(&p, i) {
+                let light = if i == 0 { theme.paper } else { tinted(&theme, color, 0.3) };
+                s.scene.draw(&path, outlined(light, pen(theme.quiet, 0.5 * theme.axis)));
+                push(&mut parents, i)?;
+            } else {
+                s.scene.draw(&path, ml_paint::fill(color));
+                take_disc(&mut page, c.x, c.y, c.r)?;
+                let size = if o.numbers { size_of(&t, &p, unit, i) } else { 0.0 / 0.0 };
+                if i < t.names.len() {
+                    disc_name(
+                        &mut s,
+                        &fonts,
+                        ty,
+                        &t.names[i],
+                        i,
+                        size,
+                        c,
+                        on_color(&theme, color),
+                        &o,
+                    )?;
+                }
+            }
+        }
+    }
+    for k in 0..parents.len() {
+        let i = index(&parents, k);
+        // The title names the whole.
+        if i > 0 && i < all.len() && i < t.names.len() && t.names[i].len() > 0 {
+            let c = Circle {
+                x: middle.x + scale * all[i].x,
+                y: middle.y + scale * all[i].y,
+                r: scale * all[i].r,
+            };
+            rim_name(&mut s, &mut page, &fonts, ty, &t.names[i], i, c, theme.ink, o.least)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write the name of a circle inside its rim, at the first of 24 places from the top on, alternately to both sides, where it
+/// lies free of discs and other names: on one line, on two or on three, and then in the next smaller size.
+fn rim_name(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    owner: usize,
+    c: Circle,
+    ink: Rgba,
+    least: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..STEPS {
+        let own = Type { font: ty.font, size: ty.size * share(k, least), markup: ty.markup };
+        for count in 1..4usize {
+            let b = stacked(&fonts, own, &name, count)?;
+            // With fewer lines than asked for it was tried before.
+            if b.lines.len() == count {
+                let found = rim_place(&page, &b, c);
+                if let Some(at) = found {
+                    take(&mut page, block_quad(&b, at, level(), Anchor::Center), false)?;
+                    return write_fitted(
+                        &mut s,
+                        &b,
+                        owner,
+                        at,
+                        level(),
+                        Anchor::Center,
+                        ink,
+                        ty.size,
+                        &name,
+                        0.0 / 0.0,
+                    );
+                }
+            }
+        }
+    }
+    push(&mut s.unnamed, owner)
+}
+
+/// The middle of the upper edge of a block at the first free place inside a rim.
+fn rim_place(page: &Crowd, b: &Block, c: Circle) -> Option<Point> {
+    let wide = 0.5 * b.wide;
+    let tall = 0.5 * b.tall;
+    // A little inside.
+    let r = c.r - 1.0;
+    for k in 0..24usize {
+        let step = ((k +% 1) / 2) as% f64;
+        let d = clock(if k % 2 == 0 { step / 24.0 } else { 0.0 - step / 24.0 });
+        // How far a box can go out until its farthest corner is on the circle.
+        let e = f64_abs(d.cos) * wide + f64_abs(d.sin) * tall;
+        let q = e * e + r * r - wide * wide - tall * tall;
+        if q > 0.0 && f64_sqrt(q) > e {
+            let go = f64_sqrt(q) - e;
+            let at = point(c.x + go * d.cos, c.y + go * d.sin + tall);
+            if is_free(&page, block_quad(&b, at, level(), Anchor::Center)) {
+                return Some(at);
+            }
+        }
+    }
+    None
+}

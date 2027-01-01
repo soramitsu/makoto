@@ -1,0 +1,116 @@
+use ml_impute_factor::{factor, solve, spread};
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_vec::{copied, filled, push};
+
+/// The products of the chosen columns.
+fn pick(g: &[f64], n: usize, columns: &[usize], out: &mut [f64], k: usize)
+    requires g.len() == n * n && columns.len() == k && out.len() == k * k
+    ensures out.len() == old(out).len()
+{
+    for i in 0..k {
+        for j in 0..k {
+            let a = columns[i];
+            let b = columns[j];
+            if a < n && b < n {
+                proof {
+                    cell_fits(a as int, b as int, n as int, n as int);
+                    cell_fits(i as int, j as int, k as int, k as int);
+                }
+                out[i * k + j] = g[a * n + b];
+            }
+        }
+    }
+}
+
+fn all_below(columns: &[usize], n: usize) -> bool {
+    for i in 0..columns.len() {
+        if columns[i] >= n {
+            return false;
+        }
+    }
+    true
+}
+
+/// The products of the chosen columns with the target.
+fn right_side(g: &[f64], n: usize, columns: &[usize], target: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires g.len() == n * n && target < n
+{
+    let mut b: Vec<f64> = vec_new();
+    for i in 0..columns.len() {
+        let a = columns[i];
+        if a < n {
+            proof {
+                cell_fits(a as int, target as int, n as int, n as int);
+            }
+            push(&mut b, g[a * n + target])?;
+        }
+    }
+    Ok(b)
+}
+
+pub fn regress(g: &Matrix, columns: &[usize], target: usize) -> Result<Regression, Error> {
+    let n = g.rows;
+    let k = columns.len();
+    if !is_valid(&g) || g.cols != n || target >= n || !all_below(&columns, n) {
+        return Err(Error::Shape);
+    }
+    let mut a = zeros(k, k)?;
+    pick(&g.data, n, &columns, &mut a.data, k);
+    let b = right_side(&g.data, n, &columns, target)?;
+    let f = factor(&a)?;
+    let estimates = solve(&f, &b)?;
+    let own = copied(&columns)?;
+    Ok(Regression { columns: own, factor: f, estimates: estimates })
+}
+
+/// `out = a + s b`.
+fn combine(a: &[f64], s: f64, b: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < a.len() && i < b.len() {
+            out[i] = a[i] + s * b[i];
+        }
+    }
+}
+
+pub fn draw(r: &Regression, rss: f64, rows: usize, chance: f64, normals: &[f64]) -> Result<
+    Drawn,
+    Error,
+> {
+    if rows <= r.factor.rank || !(rss >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let k = r.estimates.len();
+    if normals.len() != k {
+        return Err(Error::Shape);
+    }
+    let df = (rows - r.factor.rank) as% f64;
+    let sigma = f64_sqrt(rss / ml_chi_squared::quantile(chance, df));
+    if !(sigma >= 0.0) || ml_real::is_infinite(sigma) {
+        return Err(Error::Domain);
+    }
+    let e = spread(&r.factor, &normals)?;
+    let mut b = filled(k, 0.0)?;
+    combine(&r.estimates, sigma, &e, &mut b);
+    Ok(Drawn { sigma: sigma, coefficients: b })
+}
+
+fn place(columns: &[usize], b: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..columns.len() {
+        let j = columns[i];
+        if i < b.len() && j < out.len() {
+            out[j] = b[i];
+        }
+    }
+}
+
+pub fn widened(columns: &[usize], b: &[f64], width: usize) -> Result<Vec<f64>, Error> {
+    let mut out = filled(width, 0.0)?;
+    place(&columns, &b, &mut out);
+    Ok(out)
+}

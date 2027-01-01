@@ -1,0 +1,277 @@
+use learn_extrema_cases::{Counts, chained, counts};
+use learn_extrema_combined::CombinedModel;
+use learn_extrema_lag::{Guidance, LagModel, LagRun};
+use learn_extrema_lines::{
+    direction,
+    is,
+    put_counted,
+    put_failure,
+    put_real,
+    put_whole,
+    whole,
+    words,
+};
+use learn_extrema_region::{Candidate, RegionFeature, RegionModel, candidate, candidates};
+use learn_extrema_region_budget::fit_for_budget;
+use learn_extrema_types::{Report, checked_read};
+use learn_failure::put;
+use ml_text::Span;
+
+fn at(line: &[u8], f: &[Span], i: usize) -> usize {
+    whole(&line, &f, i) as usize
+}
+
+/// The recordings whose number is word `from`, each a kind, a seed and a length.
+fn training(line: &[u8], f: &[Span], from: usize) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    for i in 0..at(&line, &f, from) {
+        let k: usize = from +% 1 +% i *% 3;
+        let row = counts(whole(&line, &f, k), whole(&line, &f, k +% 1), at(&line, &f, k +% 2))?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+fn marks(d: u64, mask: &[bool]) -> u64 {
+    let mut e: u64 = d;
+    for i in 0..mask.len() {
+        e = chained(e, if mask[i] { 1 } else { 0 });
+    }
+    e
+}
+
+/// The gain of a candidate, and a digest of its masks.
+fn put_candidate(out: &mut Buffer, c: &Candidate)
+    uses alloc
+{
+    let mut d: u64 = marks(0, &c.model.preferred);
+    for k in 0..c.omitted.len() {
+        d = marks(d, &c.omitted[k]);
+    }
+    put_real(&mut out, c.model.validation_gain);
+    put_whole(&mut out, d);
+}
+
+fn fits_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let rows = training(&line, &f, 2)?;
+    let got = candidates(direction(whole(&line, &f, 1)), &rows, usize::MAX);
+    match got {
+        Ok(all) => {
+            for i in 0..all.len() {
+                put_candidate(&mut out, &all[i]);
+            }
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+    Ok(())
+}
+
+fn put_ranks(out: &mut Buffer, m: &LagModel)
+    uses alloc
+{
+    let mut d: u64 = 0;
+    for i in 0..m.ranked.len() {
+        d = chained(d, m.ranked[i].rate as% u64);
+        d = chained(d, m.ranked[i].delta as% u64);
+    }
+    put_whole(&mut out, d);
+}
+
+fn ranks_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let rows = training(&line, &f, 2)?;
+    let got = LagModel::fit(direction(whole(&line, &f, 1)), &rows);
+    match got {
+        Ok(m) => {
+            put_ranks(&mut out, &m);
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+    Ok(())
+}
+
+fn number_of(f: RegionFeature) -> u64 {
+    for i in 0..6usize {
+        if candidate(i) == f {
+            return i as u64;
+        }
+    }
+    9
+}
+
+/// The feature and the share of a plan, 9 and 0 without a region.
+fn put_choice(out: &mut Buffer, m: &Option<RegionModel>)
+    uses alloc
+{
+    match m {
+        Some(r) => {
+            put_whole(&mut out, number_of(r.feature));
+            put_whole(&mut out, r.preferred_eighths as u64);
+        }
+        None => {
+            out.text(" 9 0");
+        }
+    }
+}
+
+fn plan_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = training(&line, &f, 7)?;
+    let got = fit_for_budget(direction(whole(&line, &f, 1)), &rows, at(&line, &f, 2));
+    match got {
+        Ok(plan) => {
+            let mut t = Counts { kind: whole(&line, &f, 4), seed: whole(&line, &f, 5), digest: 0 };
+            let r = learn_extrema_region_budget::search(
+                &plan,
+                at(&line, &f, 3),
+                Some(whole(&line, &f, 6)),
+                &mut t,
+            );
+            out.text(" ^");
+            out.hex(f64_to_bits(plan.validation_gain), 16);
+            put_choice(&mut out, &plan.model);
+            put_counted(&mut out, t.digest, &r);
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+    Ok(())
+}
+
+/// The listed times of a mixed pilot.
+fn starts(total: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for j in 0..total *% 3 +% 3 {
+        put(&mut v, j *% 7 % 1000)?;
+    }
+    Ok(v)
+}
+
+fn drive(run: &mut LagRun, both: &CombinedModel, t: &mut Counts) -> Result<Report, Failure>
+    uses io, alloc
+{
+    for _ in 0..usize::MAX {
+        let time = learn_extrema_lag::next(&mut run, &both.lag, &both.region)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(x) => {
+                let count = checked_read(&mut t, x)?;
+                let better = learn_extrema_lag::tell(&mut run, &both.lag, &both.region, count)?;
+            }
+        }
+    }
+    learn_extrema_lag::report(&run)
+}
+
+/// A search with a pilot of `pilot` uniform draws and listed times up to `total` calls.
+fn weighted(both: &CombinedModel, line: &[u8], f: &[Span], t: &mut Counts) -> Result<
+    Report,
+    Failure,
+>
+    uses io, alloc
+{
+    let total: usize = at(&line, &f, 9);
+    let listed = starts(total)?;
+    let guidance = Guidance::Weighted {
+        pilot: at(&line, &f, 8),
+        bonus_eighths: whole(&line, &f, 10) as% u16,
+    };
+    let mut run = both.lag.begin(
+        guidance,
+        &both.region,
+        at(&line, &f, 4),
+        at(&line, &f, 3),
+        Some(whole(&line, &f, 7)),
+        total,
+        listed,
+    )?;
+    drive(&mut run, &both, &mut t)
+}
+
+fn guided(both: &CombinedModel, line: &[u8], f: &[Span], t: &mut Counts) -> Result<Report, Failure>
+    uses io, alloc
+{
+    let way: u64 = whole(&line, &f, 1);
+    let budget: usize = at(&line, &f, 3);
+    let len: usize = at(&line, &f, 4);
+    let seed: Option<u64> = Some(whole(&line, &f, 7));
+    if way == 0 {
+        return learn_extrema_region::search(&both.region, len, budget, seed, &mut t);
+    }
+    if way == 1 {
+        return learn_extrema_lag::search(&both.lag, len, budget, seed, &mut t);
+    }
+    if way == 2 {
+        return learn_extrema_combined::search(&both, len, budget, seed, &mut t);
+    }
+    if way == 3 {
+        return learn_extrema_combined::search_tiebreak(&both, len, budget, seed, &mut t);
+    }
+    weighted(&both, &line, &f, &mut t)
+}
+
+fn guided_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = training(&line, &f, 11)?;
+    let both = CombinedModel::fit(direction(whole(&line, &f, 2)), &rows)?;
+    let mut t = Counts { kind: whole(&line, &f, 5), seed: whole(&line, &f, 6), digest: 0 };
+    let got = guided(&both, &line, &f, &mut t);
+    put_whole(&mut out, number_of(both.region.feature));
+    put_counted(&mut out, t.digest, &got);
+    Ok(())
+}
+
+fn answer(line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+    uses io, alloc
+    ensures line.len() == 0
+        ==> match result {
+            Ok(known) => !known,
+            Err(_) => true,
+        }
+{
+    if line.len() == 0 {
+        return Ok(false);
+    }
+    let f = words(&line)?;
+    if is(&line, &f, 0, "fits") {
+        fits_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "ranks") {
+        ranks_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "plan") {
+        plan_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "guided") {
+        guided_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+impl Answers for Regions {
+    fn answer(&mut self, line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+        uses io, alloc
+    {
+        answer(&line, &mut out)
+    }
+}

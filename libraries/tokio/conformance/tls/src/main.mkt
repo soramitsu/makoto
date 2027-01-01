@@ -145,7 +145,7 @@ fn alpn_list(mode: &[u8]) -> Vec<u8>
     v
 }
 
-fn report_error(what: &[u8], e: socket::NetError) -> u8
+fn report_error(what: &[u8], e: &socket::NetError) -> u8
     uses io
 {
     print_bytes(&what);
@@ -158,6 +158,27 @@ fn report_error(what: &[u8], e: socket::NetError) -> u8
         return 210;
     }
     10 + e.kind
+}
+
+fn connect_failed(e: socket::NetError) -> u8
+    uses io
+{
+    let code: u8 = report_error(b"connect", &e);
+    code
+}
+
+fn handshake_failed(e: socket::NetError) -> u8
+    uses io
+{
+    let code: u8 = report_error(b"handshake", &e);
+    code
+}
+
+fn listen_failed(e: socket::NetError) -> u8
+    uses io
+{
+    let code: u8 = report_error(b"listen", &e);
+    code
 }
 
 fn print_alpn(s: &socket::TlsStream)
@@ -221,6 +242,44 @@ fn read_line(s: &socket::TlsStream, out: &mut [u8], deadline_ms: u64) -> Result<
     Ok(used)
 }
 
+/// Send "ping\n" and print the reply line.
+fn ping(tls: &socket::TlsStream) -> u8
+    uses io, net, time
+{
+    print_str("handshake ok");
+    println();
+    print_alpn(&tls);
+    let mut clock: deadline::Clock = deadline::clock();
+    let d: u64 = clock.after(STEP_MS);
+    let wrote: Result<usize, socket::NetError> = tls.write_all(b"ping\n", d);
+    match wrote {
+        Ok(_) => {}
+        Err(e) => {
+            let code: u8 = report_error(b"write", &e);
+            return code;
+        }
+    }
+    let mut line: [u8; 256] = [0u8; 256];
+    let got: Result<usize, socket::NetError> = read_line(&tls, &mut line, d);
+    let code: u8 = match got {
+        Ok(n) => {
+            print_str("reply ");
+            print_bytes(&line[0..n]);
+            println();
+            if n == 0 {
+                print_str("read error kind 2 status 0");
+                println();
+                12
+            } else {
+                0
+            }
+        }
+        Err(e) => report_error(b"read", &e),
+    };
+    let shut: Result<(), socket::NetError> = tls.shutdown_write();
+    code
+}
+
 fn client() -> u8
     uses io, env, fs, alloc, net, time
 {
@@ -243,47 +302,19 @@ fn client() -> u8
     let tcp: socket::TcpStream = match opened {
         Ok(s) => s,
         Err(e) => {
-            return report_error(b"connect", e);
+            let code: u8 = connect_failed(e);
+            return code;
         }
     };
     let upgraded: Result<socket::TlsStream, socket::NetError> = tcp.tls_client(&verify_host, &roots, &cert, &key, &alpn, require, d);
     let tls: socket::TlsStream = match upgraded {
         Ok(s) => s,
         Err(e) => {
-            return report_error(b"handshake", e);
-        }
-    };
-    print_str("handshake ok");
-    println();
-    print_alpn(&tls);
-    let d2: u64 = clock.after(STEP_MS);
-    let wrote: Result<usize, socket::NetError> = tls.write_all(b"ping\n", d2);
-    match wrote {
-        Ok(_) => {}
-        Err(e) => {
-            let code: u8 = report_error(b"write", e);
-            let c: i64 = tls.close();
+            let code: u8 = handshake_failed(e);
             return code;
         }
-    }
-    let mut line: [u8; 256] = [0u8; 256];
-    let got: Result<usize, socket::NetError> = read_line(&tls, &mut line, d2);
-    let code: u8 = match got {
-        Ok(n) => {
-            print_str("reply ");
-            print_bytes(&line[0..n]);
-            println();
-            if n == 0 {
-                print_str("read error kind 2 status 0");
-                println();
-                12
-            } else {
-                0
-            }
-        }
-        Err(e) => report_error(b"read", e),
     };
-    let shut: Result<(), socket::NetError> = tls.shutdown_write();
+    let code: u8 = ping(&tls);
     let c: i64 = tls.close();
     code
 }
@@ -323,7 +354,7 @@ fn raw_client() -> u8
     let t: i64 = match upgraded {
         Ok(t) => t,
         Err(e) => {
-            let code: u8 = report_error(b"handshake", e);
+            let code: u8 = report_error(b"handshake", &e);
             let again: i64 = os_net_close(h);
             print_str("handle after failure: close ");
             print_int(again);
@@ -480,28 +511,88 @@ fn answer(s: &socket::TlsStream) -> bool
     }
 }
 
-fn server() -> u8
-    uses io, env, fs, alloc, net, time
+/// Answer one connection after its TLS handshake.
+fn serve_tls(s: socket::TlsStream) -> bool
+    uses io, net, time
 {
-    let port_n: u64 = arg_number(2);
-    let port: u16 = if port_n <= 65535 { port_n as u16 } else { 0 };
-    let cert_arg: Vec<u8> = arg_bytes(3);
-    let cert: Vec<u8> = read_file(&cert_arg);
-    let key_arg: Vec<u8> = arg_bytes(4);
-    let key: Vec<u8> = read_file(&key_arg);
-    let client_roots_arg: Vec<u8> = arg_bytes(5);
-    let client_roots: Vec<u8> = read_file(&client_roots_arg);
-    let no_client_auth: bool = same(&client_roots_arg, b"-");
-    let alpn_arg: Vec<u8> = arg_bytes(6);
-    let alpn: Vec<u8> = alpn_list(&alpn_arg);
-    let count: u64 = arg_number(7);
-    let opened: Result<socket::TcpListener, socket::NetError> = socket::listen(b"127.0.0.1", port, 64);
-    let listener: socket::TcpListener = match opened {
-        Ok(l) => l,
-        Err(e) => {
-            return report_error(b"listen", e);
+    print_str("conn handshake ok ");
+    print_alpn(&s);
+    let ok: bool = answer(&s);
+    let shut: Result<(), socket::NetError> = s.shutdown_write();
+    let c: i64 = s.close();
+    ok
+}
+
+fn refused(e: socket::NetError) -> bool
+    uses io
+{
+    let code: u8 = report_error(b"conn handshake", &e);
+    false
+}
+
+/// The files and the ALPN list of a server. CLIENT_CA `-` asks for no client
+/// certificate. A named file, even an empty one, requires client certificates.
+struct Settings {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    client_roots: Vec<u8>,
+    alpn: Vec<u8>,
+    no_client_auth: bool,
+}
+
+/// Serve one connection. A client certificate is not asked for.
+fn serve_open(tcp: socket::TcpStream, set: &Settings) -> bool
+    uses io, net, time
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let d: u64 = clock.after(STEP_MS);
+    let up: Result<socket::TlsStream, socket::NetError> = tcp.tls_server_no_client_auth(&set.cert, &set.key, &set.alpn, d);
+    match up {
+        Ok(s) => {
+            let ok: bool = serve_tls(s);
+            return ok;
         }
-    };
+        Err(e) => {
+            let ok: bool = refused(e);
+            return ok;
+        }
+    }
+}
+
+/// Serve one connection of a client that must have a certificate.
+fn serve_mutual(tcp: socket::TcpStream, set: &Settings) -> bool
+    uses io, net, time
+{
+    let mut clock: deadline::Clock = deadline::clock();
+    let d: u64 = clock.after(STEP_MS);
+    let up: Result<socket::TlsStream, socket::NetError> = tcp.tls_server(&set.client_roots, &set.cert, &set.key, &set.alpn, d);
+    match up {
+        Ok(s) => {
+            let ok: bool = serve_tls(s);
+            return ok;
+        }
+        Err(e) => {
+            let ok: bool = refused(e);
+            return ok;
+        }
+    }
+}
+
+fn serve(tcp: socket::TcpStream, set: &Settings) -> bool
+    uses io, net, time
+{
+    if set.no_client_auth {
+        let ok: bool = serve_open(tcp, &set);
+        return ok;
+    }
+    let ok: bool = serve_mutual(tcp, &set);
+    ok
+}
+
+/// Accept `count` connections one after another.
+fn serve_all(listener: &socket::TcpListener, count: u64, set: &Settings) -> u8
+    uses io, net, time
+{
     let bound: Result<u16, socket::NetError> = listener.local_port();
     match bound {
         Ok(p) => {
@@ -510,62 +601,68 @@ fn server() -> u8
             println();
         }
         Err(e) => {
-            let c: i64 = listener.close();
-            return report_error(b"local_port", e);
+            return report_error(b"local_port", &e);
         }
     }
     let mut clock: deadline::Clock = deadline::clock();
     let mut served: u64 = 0;
     let mut failed: u64 = 0;
-    let mut i: u64 = 0;
-    while i < count
-        invariant served <= i && failed <= i
-        decreases count - i
+    while served + failed < count
+        invariant served + failed <= count
+        decreases count - served - failed
     {
         let d: u64 = clock.after(60000);
         let conn: Result<socket::TcpStream, socket::NetError> = listener.accept(d);
-        let tcp: socket::TcpStream = match conn {
-            Ok(s) => s,
-            Err(e) => {
-                let code: u8 = report_error(b"accept", e);
-                break;
-            }
-        };
-        let d2: u64 = clock.after(STEP_MS);
-        // CLIENT_CA `-` asks for no client certificate; a named file (even an
-        // empty one) requires client certificates.
-        let upgraded: Result<socket::TlsStream, socket::NetError> = if no_client_auth {
-            tcp.tls_server_no_client_auth(&cert, &key, &alpn, d2)
-        } else {
-            tcp.tls_server(&client_roots, &cert, &key, &alpn, d2)
-        };
-        match upgraded {
-            Ok(s) => {
-                print_str("conn handshake ok ");
-                print_alpn(&s);
-                let ok: bool = answer(&s);
+        match conn {
+            Ok(tcp) => {
+                let ok: bool = serve(tcp, &set);
                 if ok {
                     served = served + 1;
                 } else {
                     failed = failed + 1;
                 }
-                let shut: Result<(), socket::NetError> = s.shutdown_write();
-                let c: i64 = s.close();
             }
             Err(e) => {
-                let code: u8 = report_error(b"conn handshake", e);
-                failed = failed + 1;
+                let code: u8 = report_error(b"accept", &e);
+                break;
             }
         }
-        i = i + 1;
     }
-    let c: i64 = listener.close();
     print_str("server served ");
     print_uint(served);
     print_str(" failed ");
     print_uint(failed);
     println();
     0
+}
+
+fn server() -> u8
+    uses io, env, fs, alloc, net, time
+{
+    let port_n: u64 = arg_number(2);
+    let port: u16 = if port_n <= 65535 { port_n as u16 } else { 0 };
+    let cert_arg: Vec<u8> = arg_bytes(3);
+    let key_arg: Vec<u8> = arg_bytes(4);
+    let client_roots_arg: Vec<u8> = arg_bytes(5);
+    let no_client_auth: bool = same(&client_roots_arg, b"-");
+    let alpn_arg: Vec<u8> = arg_bytes(6);
+    let count: u64 = arg_number(7);
+    let cert: Vec<u8> = read_file(&cert_arg);
+    let key: Vec<u8> = read_file(&key_arg);
+    let client_roots: Vec<u8> = read_file(&client_roots_arg);
+    let alpn: Vec<u8> = alpn_list(&alpn_arg);
+    let set: Settings = Settings { cert: cert, key: key, client_roots: client_roots, alpn: alpn, no_client_auth: no_client_auth };
+    let opened: Result<socket::TcpListener, socket::NetError> = socket::listen(b"127.0.0.1", port, 64);
+    let listener: socket::TcpListener = match opened {
+        Ok(l) => l,
+        Err(e) => {
+            let code: u8 = listen_failed(e);
+            return code;
+        }
+    };
+    let code: u8 = serve_all(&listener, count, &set);
+    let c: i64 = listener.close();
+    code
 }
 
 partial fn main() -> u8

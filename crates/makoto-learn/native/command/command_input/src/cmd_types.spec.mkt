@@ -1,0 +1,95 @@
+use cmd_value::Value;
+use ml_buffer::Buffer;
+
+// The types in the host's description of a function. Its `describe.rs` gives their form.
+
+/// The parts of an array or a struct.
+#[derive(Copy)]
+pub struct Group {
+    /// The definition of a struct, or 0 for an array.
+    pub definition: usize,
+    pub count: u64,
+    /// The node of the element type, or of the first field. A field is a list of its name and its
+    /// type.
+    pub first: usize,
+}
+
+#[derive(Copy)]
+pub enum Parts {
+    /// An array with elements, or a `Copy` struct with fields.
+    Group(Group),
+    /// The definition of any other struct.
+    Struct(usize),
+    /// Any other type.
+    Other,
+}
+
+/// Whether node `k` is the text `s`.
+pub fn says(v: &Value, k: usize, s: &[u8]) -> bool
+    ensures k >= v.nodes.len() ==> !result;
+
+example says(Value { bytes: [], nodes: [] }, 0, "u8") == false;
+example says(Value { bytes: [], nodes: [] }, 0, "u8") != true;
+
+/// The first entry of the list or map at node `k`.
+pub fn head(k: usize) -> usize
+    ensures k < usize::MAX ==> result == k + 1;
+
+example head(3) == 4;
+example head(3) != 3;
+
+/// The definition that a type with a number refers to. `k` is the node of its kind, and `types`
+/// that of the definitions.
+pub fn definition(v: &Value, types: usize, k: usize) -> Option<usize>
+    ensures types >= v.nodes.len() ==> result == None;
+
+example definition(Value { bytes: [], nodes: [] }, 0, 1) == None;
+example definition(Value { bytes: [], nodes: [] }, 0, 1) != Some(1);
+
+/// The parts of the type at node `k`.
+pub fn parts(v: &Value, types: usize, k: usize) -> Parts
+    ensures k >= v.nodes.len()
+        ==> match result {
+            Parts::Other => true,
+            _ => false,
+        };
+
+example parts(Value { bytes: [], nodes: [] }, 0, 1) == Parts::Other;
+example parts(Value { bytes: [], nodes: [] }, 0, 1) != Parts::Struct(1);
+
+/// Append the type at node `k` as the learner written in Rust prints one that it refuses, as in
+/// `Slice(Int(U8))`.
+pub fn put_debug(v: &Value, types: usize, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_debug(
+    Value { bytes: [], nodes: [] },
+    0,
+    0,
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example put_debug(
+    Value { bytes: [], nodes: [] },
+    0,
+    0,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Whether anything can be learned from the calls of the function at node `f`: it has inputs and
+/// no precondition, and it changes none of its arguments. Otherwise `why` gets the reason.
+pub fn eligible(v: &Value, f: usize, why: &mut Buffer) -> bool
+    uses alloc
+    ensures f >= v.nodes.len() ==> !result
+    ensures why.data.len() >= old(why).data.len();
+
+example eligible(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+) == false;
+example eligible(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids false;

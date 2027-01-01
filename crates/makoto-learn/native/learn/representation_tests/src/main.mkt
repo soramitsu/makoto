@@ -1,0 +1,1019 @@
+mod learn_failure;
+mod learn_interventions;
+mod learn_interventions_cases;
+mod learn_interventions_choice;
+mod learn_interventions_index;
+mod learn_interventions_wide;
+mod learn_representation;
+mod learn_representation_emit;
+mod learn_representation_model;
+mod learn_representation_places;
+mod learn_representation_terms;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_set;
+mod ml_text;
+mod ml_vec;
+
+use learn_failure::{Failure, cloned, closed, hushed, join, made, plain, put, silent};
+use learn_interventions::{Always, Monitor, Teacher};
+use learn_interventions_cases::{
+    Asked,
+    Case,
+    Panel,
+    answer_width,
+    asked,
+    below,
+    cases,
+    draw,
+    drawn,
+    entry,
+    line,
+    mask,
+    names,
+    number,
+    panel,
+    seeds,
+};
+use learn_representation::learn;
+use learn_representation_model::Model;
+use learn_representation_places::infer;
+use learn_representation_terms::{Axis, Term};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_text::equal;
+
+/// Run the ported unit tests. With a directory as argument 1, also run the cases that the Rust
+/// harness recorded, and write the reports that must equal the files in `golden/`.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(f) => {
+            print_str("stopped by an error: ");
+            print_bytes(&f.text);
+            println();
+            status(f.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    units(&mut r)?;
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            let text = load(&d, "/../../models.txt")?;
+            models(&d, &text)?;
+            let text = load(&d, "/../../cases.txt")?;
+            differential(&d, &text)
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+fn load(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Failure>
+    uses fs, alloc
+{
+    let mut path = cloned(&directory)?;
+    join(&mut path, &name)?;
+    match read_file(&path) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+fn save(directory: &[u8], name: &[u8], data: &[u8]) -> Result<(), Failure>
+    uses fs, alloc
+{
+    let mut path = cloned(&directory)?;
+    join(&mut path, &name)?;
+    match write_file(&path, &data) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// Learn every recorded case. `results.txt` is compared with the golden file, and `full.txt`
+/// has the whole reports, for a look at a difference.
+fn differential(directory: &[u8], text: &[u8]) -> Result<(), Failure>
+    uses io, fs, alloc
+{
+    let list = cases(&text)?;
+    let mut golden = Buffer::new();
+    let mut full = Buffer::new();
+    each(&list, &mut golden, &mut full)?;
+    let bytes = closed(golden)?;
+    save(&directory, "/results.txt", &bytes)?;
+    let whole = closed(full)?;
+    save(&directory, "/full.txt", &whole)
+}
+
+fn each(list: &[Case], golden: &mut Buffer, full: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..list.len() {
+        one(&list[i], &mut golden, &mut full)?;
+    }
+    Ok(())
+}
+
+fn one(case: &Case, golden: &mut Buffer, full: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut teacher = asked(&case)?;
+    let p = panel(&case)?;
+    let model = learn(&p.rows, &p.widths, &p.labels, case.output, &mut teacher);
+    let mut out = Buffer::new();
+    match model {
+        Ok(m) => describe(&m, &p, &mut out)?,
+        Err(f) => {
+            out.text("error ");
+            out.text(&f.text);
+        }
+    }
+    let text = closed(out)?;
+    line(&mut golden, case.id, &teacher, &text);
+    full.uint(case.id);
+    full.text(" ");
+    full.uint(teacher.calls);
+    full.text(" ");
+    full.uint(teacher.digest);
+    full.text(" ");
+    full.text(&text);
+    full.text("\n");
+    Ok(())
+}
+
+fn count(out: &mut Buffer, x: usize)
+    uses alloc
+{
+    out.text(" ");
+    out.uint(x as u64);
+}
+
+/// A number that may be negative.
+fn signed(out: &mut Buffer, x: i128)
+    uses alloc
+{
+    if x < 0 {
+        out.text(" -");
+        out.wide((0 -% x) as% u128);
+    } else {
+        out.text(" ");
+        out.wide(x as% u128);
+    }
+}
+
+fn describe(m: &Model, p: &Panel, out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    out.text("queries");
+    count(&mut out, m.queries);
+    out.text(" intercept");
+    signed(&mut out, m.intercept);
+    out.text(" output");
+    count(&mut out, m.output_width as usize);
+    out.text(" axes");
+    for a in 0..m.axes.len() {
+        coordinate(&m.axes[a], &mut out);
+    }
+    for t in 0..m.terms.len() {
+        out.text(" term");
+        signed(&mut out, m.terms[t].coefficient);
+        factors(&m.terms[t].factors, &mut out);
+    }
+    predictions(&m, &p.probes, &mut out)?;
+    let n: usize = p.widths.len();
+    source(&m, n, &p.widths, &mut out)?;
+    let guards = made(n, 1u32)?;
+    source(&m, n, &guards, &mut out)?;
+    source(&m, n / 2, &p.widths, &mut out)
+}
+
+fn coordinate(a: &Axis, out: &mut Buffer)
+    uses alloc
+{
+    out.text(" column");
+    count(&mut out, a.column);
+    for i in 0..a.scales.len() {
+        out.text(" ");
+        out.uint(a.scales[i]);
+    }
+}
+
+fn factors(list: &[(usize, usize)], out: &mut Buffer)
+    uses alloc
+{
+    for k in 0..list.len() {
+        let (a, i) = list[k];
+        count(&mut out, a);
+        count(&mut out, i);
+    }
+}
+
+/// The answers on the probes, on a row without fields and on one with every bit set, which
+/// most widths cannot hold.
+fn predictions(m: &Model, probes: &[Vec<u64>], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    out.text(" predict");
+    for i in 0..probes.len() {
+        prediction(&m, &probes[i], &mut out)?;
+    }
+    let none: Vec<u64> = vec_new();
+    prediction(&m, &none, &mut out)?;
+    let n: usize = if probes.len() > 0 { probes[0].len() } else { 1 };
+    let most = made(n, u64::MAX)?;
+    prediction(&m, &most, &mut out)
+}
+
+fn prediction(m: &Model, row: &[u64], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let y = m.predict(&row);
+    match y {
+        Some(y) => {
+            out.text(" ");
+            out.uint(y);
+        }
+        None => out.text(" none"),
+    }
+    Ok(())
+}
+
+fn source(m: &Model, n: usize, widths: &[u32], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let fields = names(n)?;
+    let text = m.expression(&fields, &widths);
+    match text {
+        Ok(s) => {
+            out.text(" source ");
+            out.text(&s);
+        }
+        Err(f) => {
+            out.text(" refused ");
+            out.text(&f.text);
+        }
+    }
+    Ok(())
+}
+
+// Models that no fit produced. `differential/src/models.rs` draws the same ones.
+
+/// Report the model of every seed. `models.txt` is compared with the golden file, and
+/// `full-models.txt` has the whole reports.
+fn models(directory: &[u8], text: &[u8]) -> Result<(), Failure>
+    uses fs, alloc
+{
+    let list = seeds(&text)?;
+    let mut golden = Buffer::new();
+    let mut full = Buffer::new();
+    drawn_models(&list, &mut golden, &mut full)?;
+    let bytes = closed(golden)?;
+    save(&directory, "/models.txt", &bytes)?;
+    let whole = closed(full)?;
+    save(&directory, "/full-models.txt", &whole)
+}
+
+fn drawn_models(list: &[u64], golden: &mut Buffer, full: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..list.len() {
+        let text = report(list[i])?;
+        entry(&mut golden, list[i], &text);
+        full.uint(list[i]);
+        full.text(" ");
+        full.text(&text);
+        full.text("\n");
+    }
+    Ok(())
+}
+
+/// One place for each bit.
+fn bits(n: u32) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut scales: Vec<u64> = vec_new();
+    for i in 0..n {
+        if i < 64 {
+            put(&mut scales, 1 <<% i)?;
+        }
+    }
+    Ok(scales)
+}
+
+/// Places that begin with 1 and mostly are values of a field of `w` bits.
+fn places_drawn(state: &mut u64, w: u32) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut scales: Vec<u64> = vec_new();
+    let mut last: u64 = 1;
+    put(&mut scales, last)?;
+    let n = below(&mut state, 4);
+    for i in 0..n {
+        let k = below(&mut state, 9);
+        let next: u64 = last *% (k +% 2);
+        let mut good: bool = next <= mask(w);
+        if !good {
+            let rare = below(&mut state, 16);
+            good = rare == 0;
+        }
+        if good {
+            put(&mut scales, next)?;
+            last = next;
+        }
+    }
+    Ok(scales)
+}
+
+fn start_with(scales: &mut [u64], x: u64) {
+    if scales.len() > 0 {
+        scales[0] = x;
+    }
+}
+
+fn axis_drawn(state: &mut u64, widths: &[u32], whole: bool) -> Result<Axis, Failure>
+    uses alloc
+{
+    let beyond = below(&mut state, 12);
+    let n: u64 = widths.len() as u64;
+    let c = below(&mut state, if beyond == 0 { n +% 1 } else { n });
+    let column: usize = c as usize;
+    let w: u32 = if column < widths.len() { widths[column] } else { 8 };
+    let mut scales: Vec<u64> = vec_new();
+    if whole {
+        scales = bits(w)?;
+    } else {
+        scales = places_drawn(&mut state, w)?;
+    }
+    let fault = below(&mut state, 40);
+    if fault == 0 {
+        put(&mut scales, 0u64)?;
+    } else if fault == 1 {
+        scales = vec_new();
+    } else if fault == 2 {
+        start_with(&mut scales, 2);
+    }
+    Ok(Axis { column: column, scales: scales })
+}
+
+fn term_drawn(state: &mut u64, axes: &[Axis], wild: bool) -> Result<Term, Failure>
+    uses alloc
+{
+    let coefficient = number(&mut state, wild);
+    let mut factors: Vec<(usize, usize)> = vec_new();
+    if axes.len() > 0 {
+        let n = below(&mut state, 4);
+        for k in 0..n {
+            let a = below(&mut state, axes.len() as u64);
+            let more = below(&mut state, 40);
+            let i = below(&mut state, room(&axes, a as usize) +% (if more == 0 { 1 } else { 0 }));
+            put(&mut factors, (a as usize, i as usize))?;
+        }
+    }
+    Ok(Term { coefficient: coefficient, factors: factors })
+}
+
+/// The number of places of an axis, or 1 when it has none.
+fn room(axes: &[Axis], a: usize) -> u64 {
+    if a < axes.len() && axes[a].scales.len() > 0 { axes[a].scales.len() as u64 } else { 1 }
+}
+
+/// The coefficients of the products x, y and x y of one bit, and the constant, which together
+/// make a word operation.
+fn form(k: u64) -> [i128; 4] {
+    match k {
+        0 => [0, 0, 1, 0],
+        1 => [1, 1, -1, 0],
+        2 => [1, 1, -2, 0],
+        3 => [1, 0, -1, 0],
+        4 => [-1, 0, 0, 1],
+        _ => [-1, 0, 1, 1],
+    }
+}
+
+/// The factors x, y or both in place `i`, and the `bool` if there is one.
+fn bit_factors(k: u8, i: usize, guard: bool) -> Result<Vec<(usize, usize)>, Failure>
+    uses alloc
+{
+    let mut factors: Vec<(usize, usize)> = vec_new();
+    if k != 1 {
+        put(&mut factors, (0usize, i))?;
+    }
+    if k != 0 {
+        put(&mut factors, (1usize, i))?;
+    }
+    if guard {
+        put(&mut factors, (2usize, 0usize))?;
+    }
+    Ok(factors)
+}
+
+/// One operation at every bit of two words, under a `bool` or not, with now and then one
+/// coefficient that breaks it. The result is the intercept.
+fn operation(state: &mut u64, output: u32, terms: &mut Vec<Term>) -> Result<i128, Failure>
+    uses alloc
+{
+    let which = below(&mut state, 6);
+    let table: [i128; 4] = form(which);
+    let g = below(&mut state, 2);
+    let guard: bool = g == 0;
+    let rare = below(&mut state, 4);
+    let mut broken: u64 = u64::MAX;
+    if rare == 0 {
+        broken = below(&mut state, if output == 0 { 1 } else { output as u64 });
+    }
+    for i in 0..output {
+        if i < 64 {
+            for k in 0..3u8 {
+                let spoilt: bool = broken == i as u64 && k == 0;
+                let c: i128 = table[k as usize] +% (if spoilt { 1 } else { 0 });
+                if c != 0 {
+                    let factors = bit_factors(k, i as usize, guard)?;
+                    put(&mut terms, Term { coefficient: c <<% i, factors: factors })?;
+                }
+            }
+        }
+    }
+    let whole: i128 = mask(output) as i128;
+    if guard && table[3] != 0 {
+        let mut factors: Vec<(usize, usize)> = vec_new();
+        put(&mut factors, (2usize, 0usize))?;
+        put(&mut terms, Term { coefficient: whole, factors: factors })?;
+        return Ok(0);
+    }
+    if table[3] == 0 { Ok(0) } else { Ok(whole) }
+}
+
+struct Drawn {
+    model: Model,
+    widths: Vec<u32>,
+}
+
+/// Two words and a `bool`, with a word operation or something close to one.
+fn aligned(state: &mut u64, output: u32) -> Result<Drawn, Failure>
+    uses alloc
+{
+    let mut widths = made(2, output)?;
+    put(&mut widths, 1u32)?;
+    let s = below(&mut state, 2);
+    let swap: usize = s as usize;
+    let mut axes: Vec<Axis> = vec_new();
+    let x = bits(output)?;
+    put(&mut axes, Axis { column: swap, scales: x })?;
+    let y = bits(output)?;
+    put(&mut axes, Axis { column: 1 -% swap, scales: y })?;
+    let q = made(1, 1u64)?;
+    put(&mut axes, Axis { column: 2, scales: q })?;
+    let mut terms: Vec<Term> = vec_new();
+    let intercept = operation(&mut state, output, &mut terms)?;
+    let model = Model {
+        axes: axes,
+        terms: terms,
+        intercept: intercept,
+        output_width: output,
+        queries: 0,
+    };
+    Ok(Drawn { model: model, widths: widths })
+}
+
+fn width_drawn(state: &mut u64, output: u32) -> u32 {
+    let k = below(&mut state, 8);
+    let rare = below(&mut state, 40);
+    if rare == 0 {
+        return 7;
+    }
+    match k {
+        1 => 8,
+        2 => 16,
+        3 => 32,
+        4 => 64,
+        5 => output,
+        6 => 8,
+        _ => 1,
+    }
+}
+
+fn scattered(state: &mut u64, output: u32, wild: bool) -> Result<Drawn, Failure>
+    uses alloc
+{
+    let n = below(&mut state, 4);
+    let mut widths: Vec<u32> = vec_new();
+    for j in 0..n +% 1 {
+        let w = width_drawn(&mut state, output);
+        put(&mut widths, w)?;
+    }
+    let mut axes: Vec<Axis> = vec_new();
+    let count = below(&mut state, 4);
+    for k in 0..count {
+        let whole = below(&mut state, 6);
+        let a = axis_drawn(&mut state, &widths, whole == 0)?;
+        put(&mut axes, a)?;
+    }
+    let mut terms: Vec<Term> = vec_new();
+    let more = below(&mut state, 7);
+    for k in 0..more {
+        let t = term_drawn(&mut state, &axes, wild)?;
+        put(&mut terms, t)?;
+    }
+    let intercept = number(&mut state, wild);
+    let model = Model {
+        axes: axes,
+        terms: terms,
+        intercept: intercept,
+        output_width: output,
+        queries: 0,
+    };
+    Ok(Drawn { model: model, widths: widths })
+}
+
+fn drawn_one(state: &mut u64) -> Result<Drawn, Failure>
+    uses alloc
+{
+    let style = below(&mut state, 3);
+    let output = answer_width(&mut state);
+    if style == 0 {
+        return aligned(&mut state, output);
+    }
+    scattered(&mut state, output, style == 2)
+}
+
+/// Whether a layout is one that `expression` accepts. Another may have places that the Rust
+/// `predict` cannot divide by.
+fn laid_out(m: &Model, widths: &[u32]) -> Result<bool, Failure>
+    uses alloc
+{
+    let fields = names(widths.len())?;
+    let text = m.expression(&fields, &widths);
+    match text {
+        Ok(_) => Ok(true),
+        Err(f) => Ok(!equal(&f.text, "invalid numeric representation layout")),
+    }
+}
+
+fn report(seed: u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut state: u64 = seed;
+    let d = drawn_one(&mut state)?;
+    let mut probes: Vec<Vec<u64>> = vec_new();
+    for i in 0..12u8 {
+        let row = drawn(&d.widths, &mut state)?;
+        put(&mut probes, row)?;
+    }
+    let mut out = Buffer::new();
+    out.text("representation");
+    let good = laid_out(&d.model, &d.widths)?;
+    if good {
+        predictions(&d.model, &probes, &mut out)?;
+    }
+    source(&d.model, d.widths.len(), &d.widths, &mut out)?;
+    let ones = made(d.widths.len(), 1u32)?;
+    source(&d.model, d.widths.len(), &ones, &mut out)?;
+    closed(out)
+}
+
+// The unit tests of `src/representation/tests.rs`, and then those of
+// `src/representation/places.rs`, in their order.
+
+/// The functions that the tests teach.
+#[derive(Copy)]
+enum Rule {
+    Whole,
+    Ternary,
+    Product,
+    Sum,
+    Mixed,
+    Masked(usize, usize),
+    Zero,
+}
+
+struct Rules {
+    rule: Rule,
+    calls: usize,
+}
+
+fn cell(r: &[u64], j: usize) -> u64 {
+    if j < r.len() { r[j] } else { 0 }
+}
+
+fn truth(rule: Rule, r: &[u64]) -> u64 {
+    match rule {
+        Rule::Whole => cell(&r, 0),
+        Rule::Ternary => cell(&r, 0) % 3,
+        Rule::Product => folded(&r, true),
+        Rule::Sum => folded(&r, false),
+        Rule::Mixed => (cell(&r, 0) % 3) *% (cell(&r, 1) / 10) +% cell(&r, 2),
+        Rule::Masked(i, j) => {
+            if cell(&r, 2) == 1 { cell(&r, i) & !cell(&r, j) } else { cell(&r, i) }
+        }
+        Rule::Zero => 0,
+    }
+}
+
+/// The product or the sum of the values.
+fn folded(r: &[u64], product: bool) -> u64 {
+    let mut y: u64 = if product { 1 } else { 0 };
+    for j in 0..r.len() {
+        y = if product { y *% r[j] } else { y +% r[j] };
+    }
+    y
+}
+
+impl Teacher for Rules {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        Ok(truth(self.rule, &row))
+    }
+}
+
+example Rules::answer(
+    Rules { rule: Rule::Zero, calls: 0 } => Rules { rule: Rule::Zero, calls: 1 },
+    [4],
+) == Ok(0);
+example Rules::answer(
+    Rules { rule: Rule::Zero, calls: 0 } => Rules { rule: Rule::Zero, calls: 1 },
+    [4],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Fit a rule with an answer of 32 bits, and check the number of questions.
+fn fit(r: &mut Report, rows: &[Vec<u64>], widths: &[u32], rule: Rule) -> Result<Model, Failure>
+    uses io, alloc
+{
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut labels, truth(rule, &rows[i]))?;
+    }
+    let mut teacher = Rules { rule: rule, calls: 0 };
+    let m = learn(&rows, &widths, &labels, 32, &mut teacher)?;
+    r.expect("fit: queries counts the calls", m.queries == teacher.calls);
+    Ok(m)
+}
+
+/// Whether axis `a` has exactly these scales.
+fn scaled(m: &Model, a: usize, scales: &[u64]) -> bool {
+    a < m.axes.len() && same(&m.axes[a].scales, &scales)
+}
+
+fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn units(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    same_observations_support_whole_and_nonbinary_coordinates(&mut r)?;
+    a_single_interaction_can_involve_twenty_four_fields(&mut r)?;
+    many_inputs_can_change_the_same_output_position(&mut r)?;
+    coefficients_can_mix_different_places_and_radices(&mut r)?;
+    conflicting_interventions_cannot_be_published(&mut r)?;
+    aligned_integer_terms_are_packed_only_after_fitting(&mut r)?;
+    affine_whole_fields_include_the_full_unsigned_domain(&mut r)?;
+    scales_are_contextual_and_can_differ_by_field(&mut r)?;
+    mixed_radices_and_large_breakpoints(&mut r)
+}
+
+fn same_observations_support_whole_and_nonbinary_coordinates(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..128u64 {
+        let row = made(1, i)?;
+        put(&mut rows, row)?;
+    }
+    let widths: [u32; 1] = [32];
+    let whole = fit(&mut r, &rows, &widths, Rule::Whole)?;
+    let ternary = fit(&mut r, &rows, &widths, Rule::Ternary)?;
+    let one: [u64; 1] = [1];
+    let three: [u64; 2] = [1, 3];
+    r.expect("same_observations: whole", scaled(&whole, 0, &one));
+    r.expect("same_observations: ternary", scaled(&ternary, 0, &three));
+    let points: [u64; 5] = [0, 1, 128, 10000, 4294967295];
+    for k in 0..5usize {
+        let row: [u64; 1] = [points[k]];
+        r.expect("same_observations: a whole value", whole.predict(&row) == Some(points[k]));
+        r.expect("same_observations: a remainder", ternary.predict(&row) == Some(points[k] % 3));
+    }
+    Ok(())
+}
+
+fn a_single_interaction_can_involve_twenty_four_fields(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let ones = made(24, 1u64)?;
+    put(&mut rows, ones)?;
+    for j in 0..24usize {
+        let mut row = made(24, 1u64)?;
+        if j < row.len() {
+            row[j] = 0;
+        }
+        put(&mut rows, row)?;
+    }
+    let widths = made(24, 1u32)?;
+    let m = fit(&mut r, &rows, &widths, Rule::Product)?;
+    r.expect("single_interaction: one term", m.terms.len() == 1);
+    r.expect("single_interaction: 24 factors", m.terms.len() > 0 && m.terms[0].factors.len() == 24);
+    let none = made(24, 0u64)?;
+    r.expect("single_interaction: all zero", m.predict(&none) == Some(0));
+    let all = made(24, 1u64)?;
+    r.expect("single_interaction: all one", m.predict(&all) == Some(1));
+    Ok(())
+}
+
+fn many_inputs_can_change_the_same_output_position(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..32u64 {
+        let mut row: Vec<u64> = vec_new();
+        for j in 0..24u64 {
+            put(&mut row, (i +% 3 *% j) % 256)?;
+        }
+        put(&mut rows, row)?;
+    }
+    let widths = made(24, 8u32)?;
+    let m = fit(&mut r, &rows, &widths, Rule::Sum)?;
+    r.expect("many_inputs: 24 axes", m.axes.len() == 24);
+    let one: [u64; 1] = [1];
+    let mut whole = true;
+    for a in 0..m.axes.len() {
+        whole = whole && scaled(&m, a, &one);
+    }
+    r.expect("many_inputs: whole fields", whole);
+    for j in 0..24usize {
+        let mut row = made(24, 0u64)?;
+        if j < row.len() {
+            row[j] = 1;
+        }
+        r.expect("many_inputs: one unit", m.predict(&row) == Some(1));
+    }
+    let most = made(24, 255u64)?;
+    r.expect("many_inputs: the largest sum", m.predict(&most) == Some(6120));
+    Ok(())
+}
+
+fn coefficients_can_mix_different_places_and_radices(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 1..129u64 {
+        let mut row = made(1, i)?;
+        put(&mut row, (i *% 29) % 256)?;
+        put(&mut row, i *% 3)?;
+        put(&mut rows, row)?;
+    }
+    let widths: [u32; 3] = [8, 8, 16];
+    let m = fit(&mut r, &rows, &widths, Rule::Mixed)?;
+    let three: [u64; 2] = [1, 3];
+    let ten: [u64; 2] = [1, 10];
+    let one: [u64; 1] = [1];
+    r.expect("coefficients: a remainder by 3", scaled(&m, 0, &three));
+    r.expect("coefficients: a quotient by 10", scaled(&m, 1, &ten));
+    r.expect("coefficients: a whole field", scaled(&m, 2, &one));
+    let row: [u64; 3] = [200, 255, 999];
+    r.expect("coefficients: a further row", m.predict(&row) == Some(1049));
+    Ok(())
+}
+
+fn conflicting_interventions_cannot_be_published(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let a = refused(1, 8);
+    r.expect("conflicting: a label that no question confirms", a);
+    let b = refused(2, 1);
+    r.expect("conflicting: a value beyond its width", b);
+    Ok(())
+}
+
+/// Whether the rows 0 and `x` with the labels 0 and 1 are refused, given a teacher of zeros.
+fn refused(x: u64, width: u32) -> bool
+    uses io, alloc
+{
+    let y = attempt(x, width);
+    match y {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn attempt(x: u64, width: u32) -> Result<Model, Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let first = made(1, 0u64)?;
+    put(&mut rows, first)?;
+    let second = made(1, x)?;
+    put(&mut rows, second)?;
+    let widths: [u32; 1] = [width];
+    let labels: [u64; 2] = [0, 1];
+    let mut teacher = Rules { rule: Rule::Zero, calls: 0 };
+    learn(&rows, &widths, &labels, width, &mut teacher)
+}
+
+/// Two words of 32 bits and a `bool`.
+fn guarded(state: &mut u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..3u8 {
+        let word = draw(&mut state);
+        put(&mut row, word & (if j == 2 { 1 } else { 4294967295 }))?;
+    }
+    Ok(row)
+}
+
+/// Three names of one letter.
+fn lettered(a: u8, b: u8) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut all: Vec<Vec<u8>> = vec_new();
+    let first = made(1, a)?;
+    put(&mut all, first)?;
+    let second = made(1, b)?;
+    put(&mut all, second)?;
+    let third = made(1, 113u8)?;
+    put(&mut all, third)?;
+    Ok(all)
+}
+
+fn aligned_integer_terms_are_packed_only_after_fitting(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 1987;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..1024u32 {
+        let row = guarded(&mut state)?;
+        put(&mut rows, row)?;
+    }
+    for order in 0..2u8 {
+        let swap: bool = order == 1;
+        let rule = if swap { Rule::Masked(0, 1) } else { Rule::Masked(1, 0) };
+        let widths: [u32; 3] = [32, 32, 1];
+        let m = fit(&mut r, &rows, &widths, rule)?;
+        r.expect("aligned_terms: 64 terms", m.terms.len() == 64);
+        let fields = if swap { lettered(120, 121)? } else { lettered(121, 120)? };
+        let text = m.expression(&fields, &widths)?;
+        r.expect("aligned_terms: the expression", equal(&text, "if q { (x & (!y)) } else { x }"));
+        let mut right = true;
+        for i in 0..512u32 {
+            let row = guarded(&mut state)?;
+            right = right && m.predict(&row) == Some(truth(rule, &row));
+        }
+        r.expect("aligned_terms: 512 further rows", right);
+    }
+    Ok(())
+}
+
+/// What the tests of `places.rs` ask about. The answers may be negative, so a monitor gives
+/// them, and the teacher's own answer is not used.
+#[derive(Copy)]
+enum Curve {
+    Slope,
+    Gated,
+    Third,
+    Large,
+}
+
+struct Answers {
+    curve: Curve,
+    calls: usize,
+}
+
+fn height(curve: Curve, x: &[u64]) -> i128 {
+    match curve {
+        Curve::Slope => (cell(&x, 1) as i128) -% 2 *% (cell(&x, 0) as i128),
+        Curve::Gated => (cell(&x, 2) *% (cell(&x, 0) % 3) +% cell(&x, 1) % 10) as i128,
+        Curve::Third => ((cell(&x, 0) / 3) % 5) as i128,
+        Curve::Large => (cell(&x, 0) % 1000003) as i128,
+    }
+}
+
+impl Monitor for Answers {
+    fn before(&mut self) -> Result<(), Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        Ok(())
+    }
+
+    fn after(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses io, alloc
+    {
+        Ok(height(self.curve, &row))
+    }
+}
+
+example Answers::before(
+    Answers { curve: Curve::Slope, calls: 0 } => Answers { curve: Curve::Slope, calls: 1 },
+) == Ok(());
+example Answers::before(
+    Answers { curve: Curve::Slope, calls: 0 } => Answers { curve: Curve::Slope, calls: 1 },
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example Answers::after(
+    Answers { curve: Curve::Slope, calls: 1 } => Answers { curve: Curve::Slope, calls: 1 },
+    [4],
+    0,
+) == Ok(-8);
+example Answers::after(
+    Answers { curve: Curve::Slope, calls: 1 } => Answers { curve: Curve::Slope, calls: 1 },
+    [4],
+    0,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Whether a curve has exactly these places in field `field`.
+fn found(curve: Curve, field: usize, most: u64, rows: &[Vec<u64>], scales: &[u64]) -> Result<
+    bool,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut teacher = Always { answer: 0 };
+    let mut answers = Answers { curve: curve, calls: 0 };
+    let got = infer(field, most, &rows, &mut teacher, &mut answers)?;
+    Ok(same(&got, &scales) && (most < u64::MAX || scales.len() > 1 || answers.calls <= 12))
+}
+
+fn affine_whole_fields_include_the_full_unsigned_domain(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut low = made(1, 0u64)?;
+    put(&mut low, 17u64)?;
+    put(&mut rows, low)?;
+    let mut high = made(1, u64::MAX)?;
+    put(&mut high, 23u64)?;
+    put(&mut rows, high)?;
+    let one: [u64; 1] = [1];
+    // `found` also checks for this domain that there are at most 12 questions.
+    let good = found(Curve::Slope, 0, u64::MAX, &rows, &one)?;
+    r.expect("affine_whole: one place, at most 12 questions", good);
+    Ok(())
+}
+
+fn scales_are_contextual_and_can_differ_by_field(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut a = made(1, 4u64)?;
+    put(&mut a, 2u64)?;
+    put(&mut a, 0u64)?;
+    put(&mut rows, a)?;
+    let mut b = made(1, 50u64)?;
+    put(&mut b, 56u64)?;
+    put(&mut b, 1u64)?;
+    put(&mut rows, b)?;
+    let three: [u64; 2] = [1, 3];
+    let ten: [u64; 2] = [1, 10];
+    let one: [u64; 1] = [1];
+    let x = found(Curve::Gated, 0, 255, &rows, &three)?;
+    r.expect("contextual: the gated remainder", x);
+    let y = found(Curve::Gated, 1, 255, &rows, &ten)?;
+    r.expect("contextual: the decimal digit", y);
+    let z = found(Curve::Gated, 2, 1, &rows, &one)?;
+    r.expect("contextual: the gate", z);
+    Ok(())
+}
+
+fn mixed_radices_and_large_breakpoints(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let row = made(1, 17u64)?;
+    put(&mut rows, row)?;
+    let mixed: [u64; 3] = [1, 3, 15];
+    let large: [u64; 2] = [1, 1000003];
+    let x = found(Curve::Third, 0, 255, &rows, &mixed)?;
+    r.expect("mixed_radices: 3 and 15", x);
+    let y = found(Curve::Large, 0, u64::MAX, &rows, &large)?;
+    r.expect("mixed_radices: 1000003", y);
+    // Not a Rust test: `learn` never passes contexts that `infer` refuses.
+    let none = found(Curve::Large, 0, 9, &rows, &large);
+    let refused = match none {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, "invalid numeric place contexts"),
+    };
+    r.expect("infer: a context beyond the largest value", refused);
+    Ok(())
+}

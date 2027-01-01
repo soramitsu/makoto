@@ -1,0 +1,38 @@
+use ml_error::Error;
+use ml_manifold_lanczos::Effort;
+use ml_neighbors::Links;
+use ml_random::Rng;
+
+/// The first eigenvectors of the normalized Laplacian of a weighted graph.
+///
+/// `W` is the symmetric table of weights, `d_i` the sum of row `i` and `A = D^-1/2 W D^-1/2`. The
+/// normalized Laplacian is `L = I - A`. Its eigenvalues lie between 0 and 2, and 0 belongs to
+/// `sqrt(d_i)`. That is the only vector for 0 when the graph is connected, and it is left out here.
+
+pub struct Harmonics {
+    /// The least eigenvalues of `L` after 0, going up. Each is computed from its vector `u` as
+    /// the sum of `w_ij (f_i - f_j)^2` over the edges, divided by `sum d_i f_i^2`, with
+    /// `f_i = u_i / sqrt(d_i)`. So small ones keep their digits.
+    pub values: Vec<f64>,
+    /// `f` for each value one after the other, scaled so that `sum d_i f_i^2 = sum d_i`. The mean of
+    /// `f` weighted with `d` is then 0 and its mean square 1. The largest component is positive
+    /// (`ml_linalg::points_down`).
+    pub vectors: Vec<f64>,
+    /// The largest norm of `L u - value u` over the unit vectors `u`.
+    pub residual: f64,
+    pub products: usize,
+    /// Whether the iteration met its tolerance. The residual is then small.
+    pub converged: bool,
+}
+
+/// The first `count` of them, fewer when the graph has not more than `count` points.
+///
+/// They are the vectors of the largest eigenvalues of `((I + A) / 2)^16`, which
+/// `ml_manifold_lanczos::largest` finds with the known vector for 0 set aside. The power keeps
+/// their order and pulls the eigenvalues near 1 apart, so that a quarter of the steps suffices.
+///
+/// `Error::Shape` when `g` is not a graph on its own rows, and `Error::Domain` when a weight is not
+/// positive and finite, or a point has no edge while there are others. The weights must be
+/// symmetric, which is not tested.
+pub fn harmonics(g: &Links, count: usize, effort: Effort, r: &mut Rng) -> Result<Harmonics, Error>
+    uses alloc;

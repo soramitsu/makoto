@@ -1,0 +1,170 @@
+/// 2^27 + 1. Multiplying by it splits 53 bits into two halves of at most 26.
+const SPLITTER: f64 = 134217729.0;
+
+/// Slices up to this length are added from left to right.
+const BLOCK: usize = 32;
+
+pub fn two_sum(a: f64, b: f64) -> Pair {
+    let s = a + b;
+    let v = s - a;
+    Pair { hi: s, lo: (a - (s - v)) + (b - v) }
+}
+
+pub fn fast_two_sum(a: f64, b: f64) -> Pair {
+    let s = a + b;
+    Pair { hi: s, lo: b - (s - a) }
+}
+
+pub fn two_product(a: f64, b: f64) -> Pair {
+    let p = a * b;
+    let s = SPLITTER * a;
+    let ah = s - (s - a);
+    let al = a - ah;
+    let t = SPLITTER * b;
+    let bh = t - (t - b);
+    let bl = b - bh;
+    Pair { hi: p, lo: ((ah * bh - p) + ah * bl + al * bh) + al * bl }
+}
+
+pub fn two_square(a: f64) -> Pair {
+    let p = a * a;
+    let s = SPLITTER * a;
+    let ah = s - (s - a);
+    let al = a - ah;
+    Pair { hi: p, lo: ((ah * ah - p) + 2.0 * (ah * al)) + al * al }
+}
+
+pub fn pair_add(p: Pair, q: Pair) -> Pair {
+    let s = two_sum(p.hi, q.hi);
+    let t = two_sum(p.lo, q.lo);
+    let u = fast_two_sum(s.hi, s.lo + t.hi);
+    fast_two_sum(u.hi, u.lo + t.lo)
+}
+
+pub fn pair_mul(p: Pair, q: Pair) -> Pair {
+    let m = two_product(p.hi, q.hi);
+    fast_two_sum(m.hi, m.lo + (p.hi * q.lo + p.lo * q.hi))
+}
+
+pub fn pair_div(p: Pair, q: Pair) -> Pair {
+    let a = p.hi / q.hi;
+    let m = two_product(a, q.hi);
+    // `p.hi - m.hi` is exact because `m.hi` is within a few units of `p.hi`.
+    let r = ((p.hi - m.hi) - m.lo) + (p.lo - a * q.lo);
+    fast_two_sum(a, r / q.hi)
+}
+
+pub fn pair_sqrt(p: Pair) -> Pair {
+    if p.hi == 0.0 {
+        return p;
+    }
+    let a = f64_sqrt(p.hi);
+    let m = two_square(a);
+    let r = ((p.hi - m.hi) - m.lo) + p.lo;
+    fast_two_sum(a, r / (2.0 * a))
+}
+
+pub fn accumulate(s: &mut Pair, x: f64) {
+    let t = two_sum(s.hi, x);
+    s.hi = t.hi;
+    s.lo = s.lo + t.lo;
+}
+
+pub fn accumulate_product(s: &mut Pair, x: f64, y: f64) {
+    let p = two_product(x, y);
+    let t = two_sum(s.hi, p.hi);
+    s.hi = t.hi;
+    s.lo = s.lo + (t.lo + p.lo);
+}
+
+pub fn total(s: Pair) -> f64 {
+    let t = s.hi + s.lo;
+    // The difference of a value and itself is a NaN for an infinity and for a NaN.
+    if t - t == 0.0 { t } else { s.hi }
+}
+
+pub fn sum(xs: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..xs.len() {
+        accumulate(&mut s, xs[i]);
+    }
+    total(s)
+}
+
+fn plain_sum(xs: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..xs.len() {
+        s = s + xs[i];
+    }
+    s
+}
+
+/// The largest `32 2^k` below `n`.
+fn half(n: usize) -> usize
+    requires n > BLOCK
+    ensures result >= 1 && result < n
+{
+    let mut m: usize = BLOCK;
+    for _k in 0..64u32
+        invariant m >= 1 && m < n
+    {
+        if m >= n - m {
+            return m;
+        }
+        m = m * 2;
+    }
+    m
+}
+
+pub fn pairwise_sum(xs: &[f64]) -> f64 {
+    let n: usize = xs.len();
+    if n <= BLOCK {
+        return plain_sum(&xs);
+    }
+    let m: usize = half(n);
+    pairwise_sum(&xs[0..m]) + pairwise_sum(&xs[m..n])
+}
+
+pub fn dot(xs: &[f64], ys: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..xs.len() {
+        accumulate_product(&mut s, xs[i], ys[i]);
+    }
+    total(s)
+}
+
+pub fn sum_squares(xs: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..xs.len() {
+        accumulate_product(&mut s, xs[i], xs[i]);
+    }
+    total(s)
+}
+
+pub fn horner(c: &[f64], x: f64) -> f64 {
+    let n: usize = c.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut s = c[n - 1];
+    for k in 1..n {
+        s = s * x + c[n - 1 - k];
+    }
+    s
+}
+
+pub fn horner_accurate(c: &[f64], x: f64) -> f64 {
+    let n: usize = c.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut s = c[n - 1];
+    let mut e = 0.0;
+    for k in 1..n {
+        let p = two_product(s, x);
+        let t = two_sum(p.hi, c[n - 1 - k]);
+        s = t.hi;
+        e = e * x + (p.lo + t.lo);
+    }
+    total(Pair { hi: s, lo: e })
+}

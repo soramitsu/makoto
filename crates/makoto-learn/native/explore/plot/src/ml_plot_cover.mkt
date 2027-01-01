@@ -1,0 +1,388 @@
+use ml_bounds::{bounds_of, common};
+use ml_geometry::swing;
+use ml_paint::Rule;
+use ml_path::{Pen, trace};
+use ml_real::{max, min};
+use ml_scene::origin;
+use ml_vec::{filled, push};
+
+pub fn cover(width: f64, height: f64, skip: usize) -> Result<Cover, Error> {
+    let step = max(2.0, f64_sqrt(width * height / 40000.0));
+    let wide: usize = f64_ceil(width / step) as% usize;
+    let high: usize = f64_ceil(height / step) as% usize;
+    let n = match ml_vec::product(wide, high) {
+        Some(n) => n,
+        None => 0,
+    };
+    if n == 0 || n > 10000000 {
+        return Err(Error::Limit);
+    }
+    Ok(
+        Cover {
+            wide: wide,
+            high: high,
+            step: step,
+            used: filled(n, 0u8)?,
+            skip: skip,
+            clips: vec_new(),
+            symbols: vec_new(),
+            full: false,
+        },
+    )
+}
+
+pub fn cell_of(x: f64, step: f64, n: usize) -> usize {
+    let i: usize = f64_floor(max(x, 0.0) / step) as% usize;
+    if i < n { i } else { n -% 1 }
+}
+
+/// The part of `r` that the open clip shows.
+fn shown(c: &Cover, r: Rect) -> Option<Rect> {
+    let page = Rect {
+        left: 0.0,
+        bottom: 0.0,
+        right: c.wide as% f64 * c.step,
+        top: c.high as% f64 * c.step,
+    };
+    let part = common(r, page);
+    let n = c.clips.len();
+    if n == 0 {
+        return part;
+    }
+    match part {
+        Some(p) => common(p, c.clips[n - 1]),
+        None => None,
+    }
+}
+
+pub fn take(c: &mut Cover, r: Rect) {
+    stain(&mut c, r);
+}
+
+/// Mark the squares under a rectangle.
+fn stain(c: &mut Cover, r: Rect) {
+    let part = shown(&c, r);
+    if let Some(p) = part {
+        let step = c.step;
+        let wide = c.wide;
+        let high = c.high;
+        let a = cell_of(p.left, step, wide);
+        let b = cell_of(p.right, step, wide);
+        let from = cell_of(p.bottom, step, high);
+        let to = cell_of(p.top, step, high);
+        stain_cells(&mut c.used, wide, a, b, from, to);
+    }
+}
+
+fn stain_cells(used: &mut [u8], wide: usize, a: usize, b: usize, from: usize, to: usize) {
+    let mut row = from;
+    while row <= to && row < 1000000
+        decreases 1000000 - row
+    {
+        let mut col = a;
+        while col <= b && col < 1000000
+            decreases 1000000 - col
+        {
+            let k: usize = row *% wide +% col;
+            if k < used.len() {
+                used[k] = 1;
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+}
+
+/// Mark the squares along a segment.
+fn walk(c: &mut Cover, a: Point, b: Point, half: f64) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let long = f64_abs(dx) + f64_abs(dy);
+    let n: usize = min(f64_ceil(long / (0.7 * c.step)), 100000.0) as% usize;
+    let parts: usize = if n == 0 { 1 } else { n };
+    for i in 0..parts {
+        let t = (i as% f64 + 0.5) / parts as% f64;
+        let x = a.x + t * dx;
+        let y = a.y + t * dy;
+        stain(&mut c, Rect { left: x - half, bottom: y - half, right: x + half, top: y + half });
+    }
+}
+
+impl Pen for Lines {
+    fn move_to(&mut self, p: Point)
+        uses alloc
+    {
+        let n = self.points.len();
+        let done = push(&mut self.starts, n);
+        if let Err(_) = done {
+            self.full = true;
+        }
+        self.line_to(p);
+    }
+
+    fn line_to(&mut self, p: Point)
+        uses alloc
+    {
+        let done = push(&mut self.points, p);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc
+    {
+        self.line_to(a);
+        self.line_to(b);
+        self.line_to(c);
+    }
+
+    fn close(&mut self, at: Point)
+        uses alloc
+    {
+        self.line_to(at);
+    }
+}
+
+/// Mark the squares along all lines.
+fn walk_all(c: &mut Cover, points: &[Point], starts: &[usize], half: f64) {
+    let mut next: usize = 0;
+    for i in 0..points.len() {
+        let begins = next < starts.len() && starts[next] == i;
+        if begins {
+            next = next + 1;
+        }
+        if i > 0 && !begins {
+            walk(&mut c, points[i - 1], points[i], half);
+        }
+    }
+}
+
+/// Mark the squares whose middles lie inside the lines, each closed.
+fn flood(c: &mut Cover, points: &[Point], starts: &[usize], rule: Rule) -> Result<(), Error>
+    uses alloc
+{
+    let step = c.step;
+    let wide = c.wide;
+    let mut low: f64 = 1e300;
+    let mut high: f64 = -1e300;
+    for i in 0..points.len() {
+        low = min(low, points[i].y);
+        high = max(high, points[i].y);
+    }
+    if !(low <= high) {
+        return Ok(());
+    }
+    let from = cell_of(low, step, c.high);
+    let to = cell_of(high, step, c.high);
+    let mut turns: Vec<i32> = filled(if wide < 10000000 { wide + 1 } else { 1 }, 0i32)?;
+    let mut row = from;
+    while row <= to && row < 1000000
+        decreases 1000000 - row
+    {
+        let y = (row as% f64 + 0.5) * step;
+        ml_vec::fill(&mut turns, 0i32);
+        crossings(&mut turns, &points, &starts, y, step);
+        spill(&mut c, &turns, row, y, rule);
+        row = row + 1;
+    }
+    Ok(())
+}
+
+/// Count in `turns` the edges that cross the height `y`, at the first square right of each.
+fn crossings(turns: &mut [i32], points: &[Point], starts: &[usize], y: f64, step: f64) {
+    let mut next: usize = 0;
+    let mut first: usize = 0;
+    for i in 0..points.len() {
+        let begins = next < starts.len() && starts[next] == i;
+        if begins {
+            next = next + 1;
+            if i > 0 && first < points.len() {
+                edge(&mut turns, points[i - 1], points[first], y, step);
+            }
+            first = i;
+        } else {
+            if i > 0 {
+                edge(&mut turns, points[i - 1], points[i], y, step);
+            }
+        }
+    }
+    let n = points.len();
+    if n > 0 && first < n {
+        edge(&mut turns, points[n - 1], points[first], y, step);
+    }
+}
+
+fn edge(turns: &mut [i32], a: Point, b: Point, y: f64, step: f64) {
+    if (a.y <= y) == (b.y <= y) {
+        return;
+    }
+    let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x);
+    let k: usize = f64_ceil(max(x / step - 0.5, 0.0)) as% usize;
+    if k < turns.len() {
+        turns[k] = turns[k] +% if a.y <= y { 1 } else { -1 };
+    }
+}
+
+fn spill(c: &mut Cover, turns: &[i32], row: usize, y: f64, rule: Rule) {
+    let step = c.step;
+    let mut winding: i32 = 0;
+    for i in 0..turns.len() {
+        winding = winding +% turns[i];
+        let inside = match rule {
+            Rule::NonZero => winding != 0,
+            Rule::EvenOdd => winding % 2 != 0,
+        };
+        if inside && i < c.wide {
+            let x = (i as% f64 + 0.5) * step;
+            stain(&mut c, Rect { left: x, bottom: y, right: x, top: y });
+        }
+    }
+}
+
+fn half_width(style: &Style) -> f64 {
+    match style.stroke {
+        Some(p) => p.width / 2.0,
+        None => 0.0,
+    }
+}
+
+/// The box of a symbol.
+fn symbol_box(all: &[Rect], i: usize) -> Rect {
+    if i < all.len() { all[i] } else { Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 } }
+}
+
+impl Device for Cover {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {}
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let b = bounds_of(&verbs, &points);
+        let r = match b {
+            Some(r) => r,
+            None => Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+        };
+        let done = push(&mut self.symbols, r);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        if item < self.skip {
+            return;
+        }
+        let mut lines = Lines { points: vec_new(), starts: vec_new(), full: false };
+        trace(&verbs, &points, &mut lines);
+        if lines.full {
+            self.full = true;
+        }
+        walk_all(&mut self, &lines.points, &lines.starts, half_width(&style));
+        if let Some(f) = style.fill {
+            let done = flood(&mut self, &lines.points, &lines.starts, f.rule);
+            if let Err(_) = done {
+                self.full = true;
+            }
+        }
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        if item < self.skip {
+            return;
+        }
+        let b = symbol_box(&self.symbols, symbol);
+        let half = half_width(&style);
+        for i in 0..at.len() {
+            let k = if i < sizes.len() { sizes[i] } else { 1.0 };
+            let p = at[i];
+            stain(
+                &mut self,
+                Rect {
+                    left: p.x + k * b.left - half,
+                    bottom: p.y + k * b.bottom - half,
+                    right: p.x + k * b.right + half,
+                    top: p.y + k * b.top + half,
+                },
+            );
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        if item >= self.skip {
+            stain(&mut self, image.place);
+        }
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {}
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let o = origin(&text);
+        let a = swing(text.turn, span.x, span.y);
+        let b = swing(text.turn, span.x + span.width, span.y + 0.35 * span.size);
+        walk(
+            &mut self,
+            Point { x: o.x + a.x, y: o.y + a.y },
+            Point { x: o.x + b.x, y: o.y + b.y },
+            0.4 * span.size,
+        );
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {}
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        // The figures here use groups only for clips, without a map.
+        let n = self.clips.len();
+        let whole = Rect { left: -1e6, bottom: -1e6, right: 1e6, top: 1e6 };
+        let mut r = if n > 0 { self.clips[n - 1] } else { whole };
+        if group.clip != None {
+            let b = bounds_of(&verbs, &points);
+            let nothing = Rect { left: -1e6, bottom: -1e6, right: -1e6, top: -1e6 };
+            r = match b {
+                Some(q) => match common(r, q) {
+                    Some(p) => p,
+                    None => nothing,
+                },
+                None => nothing,
+            };
+        }
+        let done = push(&mut self.clips, r);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        let last = ml_vec::pop(&mut self.clips);
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}

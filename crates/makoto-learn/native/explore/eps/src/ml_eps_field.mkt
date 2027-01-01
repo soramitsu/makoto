@@ -1,0 +1,251 @@
+use ml_bounds::{bounds_of, common, mapped, union};
+use ml_eps_reach::{holds, magnification, overlap};
+use ml_eps_shape::{corners, is_flat};
+use ml_geometry::{compose, unmoved};
+use ml_paint::grey;
+use ml_vec::{pop, push};
+
+/// How many painted rectangles are told apart. Later ones count as one, which can only make an
+/// answer less exact.
+const MOST: usize = 8192;
+
+pub fn paper() -> Rgba {
+    grey(1.0)
+}
+
+pub fn over(color: Rgba, beneath: Rgba) -> Rgba {
+    if color.a >= 1.0 {
+        return color;
+    }
+    let a = color.a;
+    let b = 1.0 - a;
+    Rgba {
+        r: a * color.r + b * beneath.r,
+        g: a * color.g + b * beneath.g,
+        b: a * color.b + b * beneath.b,
+        a: 1.0,
+    }
+}
+
+pub fn upright(map: &Affine) -> bool {
+    (map.b == 0.0 && map.c == 0.0) || (map.a == 0.0 && map.d == 0.0)
+}
+
+fn same_color(a: Rgba, b: Rgba) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b
+}
+
+fn is_rectangle(verbs: &[Verb], points: &[Point]) -> bool {
+    match corners(&verbs, &points) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether nothing can be seen under `map`: all content becomes smaller than a thousandth of a
+/// point, or lies on a line. PostScript interpreters refuse text and lines there.
+fn vanishes(m: &Affine) -> bool {
+    let p = m.a * m.d;
+    let q = m.b * m.c;
+    let det = f64_abs(p - q);
+    !(det > 1e-9 * magnification(&m)) || !(det > 1e-6 * (f64_abs(p) + f64_abs(q)))
+}
+
+impl Field {
+    pub fn new(page: &Page) -> Field {
+        let base: Beneath = match page.background {
+            Some(c) => Beneath { color: c, exact: true },
+            None => Beneath { color: paper(), exact: false },
+        };
+        Field {
+            now: Frame {
+                map: unmoved(),
+                clip: Rect { left: 0.0, bottom: 0.0, right: page.width, top: page.height },
+                whole: true,
+                hidden: false,
+                base: base,
+                floor: 0,
+                opacity: 1.0,
+                known: true,
+                strength: 1.0,
+                rest: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+            },
+            outer: vec_new(),
+            covers: vec_new(),
+            full: false,
+        }
+    }
+
+    pub fn enter(&mut self, group: &Group, verbs: &[Verb], points: &[Point]) {
+        let mut f = self.now;
+        let done = push(&mut self.outer, f);
+        if let Err(_) = done {
+            self.full = true;
+        }
+        f.opacity = 1.0;
+        f.map = compose(group.transform, f.map);
+        if group.opacity == 0.0 || vanishes(&f.map) {
+            f.hidden = true;
+        }
+        if let Some(_) = group.clip {
+            // What is visible is empty until the clip turns out to surround something.
+            let mut seen: Option<Rect> = None;
+            if let Some(r) = bounds_of(&verbs, &points) {
+                if !is_flat(&points) {
+                    seen = common(f.clip, mapped(r, f.map));
+                }
+            }
+            match seen {
+                Some(r) => {
+                    f.clip = r;
+                }
+                None => {
+                    f.hidden = true;
+                }
+            }
+            f.whole = f.whole && upright(&f.map) && is_rectangle(&verbs, &points);
+        }
+        self.now = f;
+    }
+
+    pub fn isolate(&mut self, opacity: f64, area: &Rect) -> bool {
+        let base = self.beneath(&area);
+        let mut f = self.now;
+        let rest = f.strength * (1.0 - opacity);
+        f.rest = Rgba {
+            r: f.rest.r + rest * base.color.r,
+            g: f.rest.g + rest * base.color.g,
+            b: f.rest.b + rest * base.color.b,
+            a: 0.0,
+        };
+        f.strength = f.strength * opacity;
+        f.opacity = opacity;
+        f.known = base.exact;
+        // A guess is reported for the group once, and its items are then exact on it.
+        f.base = Beneath { color: base.color, exact: true };
+        f.floor = self.covers.len();
+        self.now = f;
+        base.exact
+    }
+
+    pub fn leave(&mut self) {
+        let f = self.now;
+        if f.opacity < 1.0 {
+            settle(&mut self.covers, &f);
+        }
+        let last = pop(&mut self.outer);
+        if let Some(g) = last {
+            self.now = g;
+        }
+    }
+
+    pub fn visible(&self, area: &Rect) -> Option<Rect> {
+        common(self.now.clip, area)
+    }
+
+    pub fn paint(&mut self, area: Rect) {
+        self.add(Cover { area: area, color: paper(), solid: false });
+    }
+
+    pub fn flood(&mut self, area: Rect, color: Rgba) {
+        if let Some(r) = common(self.now.clip, area) {
+            let whole = self.now.whole;
+            self.add(Cover { area: r, color: color, solid: whole });
+        }
+    }
+
+    fn add(&mut self, c: Cover)
+        uses alloc
+    {
+        let n = self.covers.len();
+        if n >= MOST && n > self.now.floor {
+            merge(&mut self.covers, c.area);
+            return;
+        }
+        let done = push(&mut self.covers, c);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    pub fn beneath(&self, area: &Rect) -> Beneath {
+        let base = self.now.base;
+        if self.now.floor > self.covers.len() {
+            return Beneath { color: base.color, exact: false };
+        }
+        let found = search(&self.covers, self.now.floor, &area);
+        match found.solid {
+            Some(c) => Beneath { color: c, exact: !found.mixed },
+            None => Beneath { color: base.color, exact: !found.mixed && base.exact },
+        }
+    }
+
+    pub fn beneath_all(&self, areas: &[Rect]) -> Beneath {
+        let mut all = self.now.base;
+        for i in 0..areas.len() {
+            let b = self.beneath(&areas[i]);
+            if i == 0 {
+                all = b;
+            } else if !b.exact || !same_color(b.color, all.color) {
+                all.exact = false;
+            }
+        }
+        all
+    }
+
+    pub fn shown(&self, color: Rgba) -> Rgba {
+        let f = self.now;
+        Rgba {
+            r: f.strength * color.r + f.rest.r,
+            g: f.strength * color.g + f.rest.g,
+            b: f.strength * color.b + f.rest.b,
+            a: 1.0,
+        }
+    }
+}
+
+/// What a search downward meets: the first solid rectangle that holds the area, and whether
+/// anything else lies above it.
+#[derive(Copy)]
+struct Found {
+    solid: Option<Rgba>,
+    mixed: bool,
+}
+
+fn search(covers: &[Cover], floor: usize, area: &Rect) -> Found
+    requires floor <= covers.len()
+{
+    let mut mixed = false;
+    for k in floor..covers.len() {
+        let c = covers[covers.len() - 1 - (k - floor)];
+        if overlap(&c.area, &area) {
+            if c.solid && holds(&c.area, &area) {
+                return Found { solid: Some(c.color), mixed: mixed };
+            }
+            mixed = true;
+        }
+    }
+    Found { solid: None, mixed: mixed }
+}
+
+/// Add an area to the last rectangle.
+fn merge(covers: &mut [Cover], area: Rect) {
+    let n = covers.len();
+    if n > 0 {
+        let r = union(covers[n - 1].area, area);
+        covers[n - 1] = Cover { area: r, color: paper(), solid: false };
+    }
+}
+
+/// Give what a group has painted the colours that it has outside of the group.
+fn settle(covers: &mut [Cover], f: &Frame) {
+    for i in 0..covers.len() {
+        if i >= f.floor {
+            let mut c = covers[i];
+            c.color.a = f.opacity;
+            c.color = over(c.color, f.base.color);
+            c.solid = c.solid && f.known;
+            covers[i] = c;
+        }
+    }
+}

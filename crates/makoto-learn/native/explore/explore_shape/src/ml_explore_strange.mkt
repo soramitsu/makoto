@@ -1,0 +1,276 @@
+use ml_matrix::from_vec;
+use ml_outlier::describe;
+use ml_outlier_book::{ALL, Finding, State, describe_state};
+use ml_outlier_survey::{Survey, plan_default, survey};
+use ml_random::seeded;
+use ml_vec::{filled, push};
+
+/// The column of a row that is farthest beyond a threshold, and which columns have a flag.
+struct Trace {
+    best: Vec<f64>,
+    column: Vec<usize>,
+    value: Vec<f64>,
+    seen: Vec<u64>,
+}
+
+pub fn strange(
+    f: &[Field],
+    out: &[bool],
+    firm: &Cloud,
+    count: usize,
+    most: usize,
+    seed: u64,
+) -> Result<Strange, Error> {
+    let mut s = Strange {
+        fields: vec_new(),
+        rows: vec_new(),
+        outcomes: vec_new(),
+        level: 0.0 / 0.0,
+        flagged: [0; 7],
+        any: 0,
+        whole: vec_new(),
+        free: vec_new(),
+        spread: vec_new(),
+        complete: 0,
+        few: firm.rows.len() < PLENTY *% firm.fields.len(),
+        infinite: 0,
+        near: nearby(firm.fields.len()),
+    };
+    let mut own: Vec<usize> = vec_new();
+    for i in 0..f.len() {
+        if own.len() < most && (i >= out.len() || !out[i]) && f[i].numeric && !f[i].gap {
+            push(&mut own, i)?;
+        }
+    }
+    if own.len() == 0 || own.len() > 60 || count < 3 {
+        return Ok(s);
+    }
+    let mut data: Vec<f64> = vec_new();
+    for row in 0..count {
+        spelled(&mut data, &f, &own, row)?;
+    }
+    let x = from_vec(data, count, own.len())?;
+    let mut plan = plan_default();
+    plan.near_rows = s.near;
+    s.level = plan.level / own.len() as% f64;
+    plan.level = s.level;
+    let mut r = seeded(seed);
+    let made = survey(&x, &plan, &mut r)?;
+    s.infinite = made.infinite;
+    kept(&mut s.outcomes, &made.outcomes)?;
+    tally(&mut s.flagged, &made.marks);
+    named(&mut s.whole, &made.columns, &own)?;
+    named(&mut s.free, &made.free_columns, &own)?;
+    named(&mut s.spread, &made.spread_columns, &own)?;
+    s.complete = made.complete.len();
+    judge(&mut s, &made, &own, count)?;
+    s.fields = own;
+    Ok(s)
+}
+
+fn kept(to: &mut Vec<Outcome>, from: &[Outcome]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..from.len() {
+        push(&mut to, from[i])?;
+    }
+    Ok(())
+}
+
+/// The largest number of rows with at most 4e9 differences between two numbers.
+fn nearby(columns: usize) -> usize {
+    let p: f64 = if columns < 2 { 1.0 } else { columns as% f64 };
+    f64_sqrt(4e9 / p) as% usize
+}
+
+fn spelled(data: &mut Vec<f64>, f: &[Field], own: &[usize], row: usize) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..own.len() {
+        let c = own[k];
+        if c < f.len() && row < f[c].numbers.len() {
+            push(&mut data, f[c].numbers[row])?;
+        } else {
+            push(&mut data, f64_from_bits(0x7ff8000000000000))?;
+        }
+    }
+    Ok(())
+}
+
+fn tally(flagged: &mut [usize], marks: &[bool]) {
+    for i in 0..marks.len() {
+        let k = i % 7;
+        if marks[i] && k < flagged.len() {
+            flagged[k] = flagged[k] +% 1;
+        }
+    }
+}
+
+fn named(to: &mut Vec<usize>, places: &[usize], own: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..places.len() {
+        if places[i] < own.len() {
+            push(&mut to, own[places[i]])?;
+        }
+    }
+    Ok(())
+}
+
+/// Collect the rows that stand out.
+fn judge(to: &mut Strange, s: &Survey, own: &[usize], count: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut t = Trace {
+        best: filled(count, 0.0)?,
+        column: filled(count, 0usize)?,
+        value: filled(count, 0.0)?,
+        seen: filled(count, 0u64)?,
+    };
+    for i in 0..s.findings.len() {
+        if s.findings[i].column != ALL {
+            note(&mut t, s.findings[i]);
+        }
+    }
+    let few = to.few;
+    let mut any: usize = 0;
+    for less in 0..7usize {
+        for row in 0..count {
+            let mut o = Odd {
+                row: row,
+                rules: 0,
+                marks: [false; 7],
+                columns: 0,
+                field: 0,
+                value: f64_from_bits(0x7ff8000000000000),
+            };
+            marked(&mut o, &s.marks, few);
+            // Those with the most rules come first.
+            if o.rules == 7 - less {
+                any = any +% 1;
+                placed(&mut o, &t, &own);
+                if judged(&o, few) {
+                    push(&mut to.rows, o)?;
+                }
+            }
+        }
+    }
+    to.any = any;
+    Ok(())
+}
+
+pub fn strict(k: usize) -> bool {
+    k == 2 || k == 3 || k == 4
+}
+
+fn judged(o: &Odd, few: bool) -> bool {
+    let sure = o.marks[2] || o.marks[3] || o.marks[4] && !few;
+    sure && (o.rules >= AGREE || o.columns == 0 && o.rules >= 2)
+}
+
+/// Enter the columns in which a rule on one column flags the row.
+fn placed(o: &mut Odd, t: &Trace, own: &[usize]) {
+    if o.row < t.seen.len() && o.row < t.column.len() && o.row < t.value.len() {
+        o.columns = ones(t.seen[o.row]);
+        if o.columns > 0 && t.column[o.row] < own.len() {
+            o.field = own[t.column[o.row]];
+            o.value = t.value[o.row];
+        }
+    }
+}
+
+fn note(t: &mut Trace, g: Finding) {
+    let i = g.row;
+    if i < t.best.len() && i < t.column.len() && i < t.value.len() && i < t.seen.len() {
+        if g.column < 64 {
+            t.seen[i] = t.seen[i] | 1u64 << g.column as u32;
+        }
+        let far = g.score / g.threshold;
+        if far > t.best[i] {
+            t.best[i] = far;
+            t.column[i] = g.column;
+            t.value[i] = g.value;
+        }
+    }
+}
+
+/// The marks of a row, and their number without the robust distance if there are few rows for it.
+fn marked(o: &mut Odd, marks: &[bool], few: bool) {
+    for k in 0..7usize {
+        let at = 7 *% o.row +% k;
+        if at < marks.len() && marks[at] {
+            o.marks[k] = true;
+            if k != 4 || !few {
+                o.rules = o.rules +% 1;
+            }
+        }
+    }
+}
+
+/// How many bits of `x` are set.
+fn ones(x: u64) -> usize {
+    let mut n: usize = 0;
+    for k in 0..64usize {
+        if x >> k as u32 & 1 == 1 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn voters(s: &Strange) -> usize {
+    let mut on = [false; 7];
+    for i in 0..s.outcomes.len() {
+        let k = s.outcomes[i].number;
+        if k < 7 && s.outcomes[i].state == State::Ran && (k != 4 || !s.few) {
+            on[s.outcomes[i].number] = true;
+        }
+    }
+    let mut n: usize = 0;
+    for k in 0..7usize {
+        if on[k] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn verdict(s: &Strange, k: usize) -> Verdict {
+    let none = f64_from_bits(0x7ff8000000000000);
+    let mut v = Verdict { ran: 0, refused: 0, least: none, most: none };
+    for i in 0..s.outcomes.len() {
+        let o = s.outcomes[i];
+        if o.number == k {
+            if o.state == State::Ran {
+                if v.ran == 0 || o.threshold < v.least {
+                    v.least = o.threshold;
+                }
+                if v.ran == 0 || o.threshold > v.most {
+                    v.most = o.threshold;
+                }
+                v.ran = v.ran +% 1;
+            } else {
+                v.refused = v.refused +% 1;
+            }
+        }
+    }
+    v
+}
+
+pub fn name_rule(b: &mut Buffer, s: &Strange, k: usize) {
+    for i in 0..s.outcomes.len() {
+        if s.outcomes[i].number == k {
+            describe(&mut b, s.outcomes[i].rule);
+            return;
+        }
+    }
+}
+
+pub fn name_refusal(b: &mut Buffer, s: &Strange, k: usize) {
+    for i in 0..s.outcomes.len() {
+        if s.outcomes[i].number == k && s.outcomes[i].state != State::Ran {
+            describe_state(&mut b, s.outcomes[i].state);
+            return;
+        }
+    }
+}

@@ -1,0 +1,682 @@
+// Join loops that stand side by side and run over the same index, then cut
+// the result as cm_control does. Rust's contract_model/fusion.rs.
+//
+//    i = 0; while i < s.len() { a = f(a, s[i]); i += 1 }
+//    j = 0; while j < s.len() { b = g(b, s[j]); j += 1 }
+// becomes one loop with both steps, the second with i for j. The same holds
+// for nests of such loops, level by level. Nothing depends on the lengths,
+// which can be 0.
+//
+// CONDITIONS, each one checked here for every loop that is joined. A LANE is
+// "let i = 0" followed by its while loop:
+// 1. The loop is "while i < s.len() { ...; i = i + 1 }", i a usize that
+//    starts at 0 and s a whole array or slice. Its head and its last two
+//    statements hold nothing else. A body that is exactly a let and a while
+//    is a further level of the lane.
+// 2. The step is only unsigned arithmetic that cannot overflow or fail for
+//    any contents, by the bounds of the types and constants. A division, a
+//    subtraction that can fail, a signed number, a call or a store in the
+//    middle stops it. An if may hold only lets.
+// 3. Every read is at the index itself, after its check, in s or, only at
+//    the innermost level, in an array of fixed length. The shortest such
+//    array is the LIMIT. Lanes with the same sources and the same limit fail
+//    at the same first index or not at all, and the first lane still gets
+//    there first.
+// 4. The only store is the last statement of the step, into a local that is
+//    no parameter. Everything else that a lane writes is used nowhere else.
+// 5. Lanes that are joined follow each other without anything in between and
+//    have the same sources at every level and the same limit.
+// 6. Independent lanes: each stores into its own scalar, and none names the
+//    scalar of another.
+// 7. A producer and its consumer: exactly two lanes. The first writes
+//    buffer[i], an array of u8 that is not its own source, on a lane of one
+//    level. The second reads the buffer at its index and stores into a
+//    scalar that the first does not name. The buffer is named once outside
+//    the two, where it gets its first value.
+//
+// `model` with `successful` removes all reservations before, which keeps
+// the behaviour only of runs where every reservation succeeds; `with_failures`
+// removes the ones that cannot fail. cm_reservations has their conditions,
+// and says what is left to the caller: proven space for every push.
+//
+// A function with a &mut parameter, a precondition or a ghost parameter is
+// refused. cm_model names the conditions that are left to the caller.
+use cm_work::Work;
+use cm_control::Control;
+use cm_blocks::Number;
+use cm_blocks::add;
+use cm_blocks::kind;
+use cm_blocks::number;
+use cm_blocks::parts;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+
+// `first_loop` counts the loops of the block that holds the lanes, from 0.
+// `depth` is that of the innermost loop, 1 for an outermost one, and
+// `levels` how many of them were joined at once. `array_limit` is the limit
+// plus one, or 0 without an array.
+#[derive(Copy)]
+pub struct FusionRewrite {
+    pub function: u64,
+    pub first_loop: u64,
+    pub depth: u64,
+    pub levels: u64,
+    pub loops: u64,
+    pub accumulators: u64,
+    pub dependencies: u64,
+    pub bounds_checks: u64,
+    pub array_limit: u64,
+}
+
+pub struct Fusion { pub control: Control, pub rewrites: Vec<FusionRewrite>, pub reservations: u64 }
+
+// The cost of the analysis of all lanes of one model.
+const BUDGET: u64 = 4000000;
+
+// The locals of one level: the index, the source, and the three temporaries
+// of the head and of the increment.
+#[derive(Copy)]
+struct Axis { index: u64, source: u64, size: u64, flag: u64, next: u64 }
+
+// `axes`, `touches` and `loads` are places in the lists of all lanes. The
+// touches count the uses of every local in the lane.
+#[derive(Copy)]
+struct Lane { axes: usize, levels: usize, element: bool, target: u64, touches: usize, loads: usize, loads_end: usize, checks: u64, limit: u64 }
+
+// Lanes that can be joined, from the statement `start` on.
+#[derive(Copy)]
+struct Group { start: usize, first_loop: u64, first: usize, count: usize }
+
+struct Pass {
+    types: Vec<u64>,
+    parameter: Vec<u64>,
+    total: Vec<u64>,
+    touches: Vec<u64>,
+    loads: Vec<u64>,
+    left: u64,
+}
+
+fn copies(q: &Image, x: u64, id: u64) -> bool { tag(&q,x) == core_ids::OPERAND_COPY && payload(&q,x) == id }
+
+fn is_number(q: &Image, x: u64, value: u128) -> bool {
+    let n = number(&q,x);
+    n.known && n.value == value
+}
+
+// The operands of a binary operation, or zeros.
+fn binary(q: &Image, rv: u64, op: u64) -> [u64; 2] {
+    let no = [0u64,0u64];
+    if tag(&q,rv) != core_ids::RVALUE_BINARY { return no; }
+    let r = payload(&q,rv);
+    if get(&q,r,core_ids::RVBINARY_OP) != op { return no; }
+    let out = [get(&q,r,core_ids::RVBINARY_LHS),get(&q,r,core_ids::RVBINARY_RHS)];
+    out
+}
+
+// Read the level whose let is at `at` of a block.
+fn axis(q: &Image, types: &[u64], list: u64, at: usize) -> Option<Axis> {
+    let start = item(&q,list,at);
+    let whole = item(&q,list,at+1);
+    if kind(&q,start) != core_ids::STMTKIND_LET || kind(&q,whole) != core_ids::STMTKIND_WHILE { return None; }
+    let zero = parts(&q,start);
+    let index = get(&q,zero,core_ids::STMTLET_DST);
+    let begin = get(&q,zero,core_ids::STMTLET_RV);
+    if tag(&q,begin) != core_ids::RVALUE_USE || !is_number(&q,payload(&q,begin),0) { return None; }
+    let ty = types[index as usize];
+    if tag(&q,ty) != core_ids::TY_INT || payload(&q,ty) != core_ids::INTTY_USIZE { return None; }
+    let r = parts(&q,whole);
+    let head = get(&q,r,core_ids::STMTWHILE_HEAD);
+    let body = get(&q,r,core_ids::STMTWHILE_BODY);
+    let steps = len(&q,body);
+    if len(&q,head) != 2 || steps < 4 { return None; }
+    let measure = item(&q,head,0);
+    let test = item(&q,head,1);
+    if kind(&q,measure) != core_ids::STMTKIND_LET || kind(&q,test) != core_ids::STMTKIND_LET { return None; }
+    let size = get(&q,parts(&q,measure),core_ids::STMTLET_DST);
+    let length = get(&q,parts(&q,measure),core_ids::STMTLET_RV);
+    if tag(&q,length) != core_ids::RVALUE_LEN { return None; }
+    let base = payload(&q,length);
+    let source = get(&q,base,core_ids::PLACE_LOCAL);
+    let form = tag(&q,types[source as usize]);
+    if len(&q,get(&q,base,core_ids::PLACE_PROJ)) > 0 || (form != core_ids::TY_ARRAY && form != core_ids::TY_SLICE) { return None; }
+    let flag = get(&q,parts(&q,test),core_ids::STMTLET_DST);
+    let less = binary(&q,get(&q,parts(&q,test),core_ids::STMTLET_RV),core_ids::BINOP_LT);
+    if less[0] == 0 || !copies(&q,less[0],index) || !copies(&q,less[1],size) { return None; }
+    if !copies(&q,get(&q,r,core_ids::STMTWHILE_COND),flag) { return None; }
+    let sum = item(&q,body,steps-2);
+    let store = item(&q,body,steps-1);
+    if kind(&q,sum) != core_ids::STMTKIND_LET || kind(&q,store) != core_ids::STMTKIND_ASSIGN { return None; }
+    let next = get(&q,parts(&q,sum),core_ids::STMTLET_DST);
+    let plus = binary(&q,get(&q,parts(&q,sum),core_ids::STMTLET_RV),core_ids::BINOP_ADD);
+    if plus[0] == 0 || !copies(&q,plus[0],index) || !is_number(&q,plus[1],1) { return None; }
+    let place = get(&q,parts(&q,store),core_ids::STMTASSIGN_PLACE);
+    if len(&q,get(&q,place,core_ids::PLACE_PROJ)) > 0 || get(&q,place,core_ids::PLACE_LOCAL) != index
+        || !copies(&q,get(&q,parts(&q,store),core_ids::STMTASSIGN_SRC),next) { return None; }
+    Some(Axis { index: index, source: source, size: size, flag: flag, next: next })
+}
+
+// The analysis of one lane. `defined` marks its own locals. `checked` has the
+// array of a checked index plus one, `limit` is the shortest array plus one.
+// A list `upper` beside it has what is known about each local beyond its type.
+struct Check {
+    defined: Vec<u64>,
+    checked: Vec<u64>,
+    checks: u64,
+    loads: Vec<u64>,
+    limit: u64,
+}
+
+fn unknown() -> Number { Number { known: false, value: 0 } }
+
+// The largest value of an unsigned local.
+fn largest(q: &Image, types: &[u64], id: u64) -> Number {
+    let ty = types[id as usize];
+    if tag(&q,ty) != core_ids::TY_INT { return unknown(); }
+    let k = payload(&q,ty);
+    let mut value = 0u128;
+    if k == core_ids::INTTY_U8 { value = 255; }
+    else if k == core_ids::INTTY_U16 { value = 65535; }
+    else if k == core_ids::INTTY_U32 { value = 4294967295; }
+    else if k == core_ids::INTTY_U64 || k == core_ids::INTTY_USIZE { value = 18446744073709551615u128; }
+    else if k == core_ids::INTTY_U128 { value = 340282366920938463463374607431768211455u128; }
+    else { return unknown(); }
+    Number { known: true, value: value }
+}
+
+fn bound(q: &Image, types: &[u64], upper: &[Number], x: u64) -> Number {
+    if tag(&q,x) != core_ids::OPERAND_COPY { return number(&q,x); }
+    let id = payload(&q,x);
+    let known = upper[id as usize];
+    if known.known { return known; }
+    largest(&q,&types,id)
+}
+
+fn sum_of(a: u128, b: u128) -> Number {
+    if a > 340282366920938463463374607431768211455u128-b { return unknown(); }
+    Number { known: true, value: a+b }
+}
+
+fn product_of(a: u128, b: u128) -> Number {
+    if b > 0 && a > 340282366920938463463374607431768211455u128/b { return unknown(); }
+    Number { known: true, value: a*b }
+}
+
+// Take one let. False when it can fail or is no part of a lane, None
+// without memory.
+fn bind(q: &Image, types: &[u64], c: &mut Check, upper: &mut Vec<Number>, let_parts: u64) -> Option<bool> uses alloc {
+    let dst = get(&q,let_parts,core_ids::STMTLET_DST);
+    let rv = get(&q,let_parts,core_ids::STMTLET_RV);
+    c.defined[dst as usize] = 1;
+    let most = largest(&q,&types,dst);
+    let k = tag(&q,rv);
+    let r = payload(&q,rv);
+    let mut hi = unknown();
+    if k == core_ids::RVALUE_USE { hi = bound(&q,&types,&upper,r); }
+    else if k == core_ids::RVALUE_LOAD {
+        let from = get(&q,r,core_ids::PLACE_LOCAL);
+        let path = get(&q,r,core_ids::PLACE_PROJ);
+        if len(&q,path) != 1 || tag(&q,item(&q,path,0)) != core_ids::PROJ_INDEX { return Some(false); }
+        if c.checked[payload(&q,item(&q,path,0)) as usize] != from+1 { return Some(false); }
+        add(&mut c.loads,from)?;
+        hi = most;
+    } else if k == core_ids::RVALUE_CAST {
+        hi = bound(&q,&types,&upper,get(&q,r,core_ids::RVCAST_ARG));
+        if hi.known && get(&q,r,core_ids::RVCAST_WRAPPING) != 0 { hi = most; }
+    } else if k == core_ids::RVALUE_BINARY {
+        let op = get(&q,r,core_ids::RVBINARY_OP);
+        let x = bound(&q,&types,&upper,get(&q,r,core_ids::RVBINARY_LHS));
+        let y = bound(&q,&types,&upper,get(&q,r,core_ids::RVBINARY_RHS));
+        if !x.known || !y.known { return Some(false); }
+        // The result of a comparison is a bool and cannot fail.
+        if op >= core_ids::BINOP_EQ && op <= core_ids::BINOP_GE { return Some(true); }
+        if op == core_ids::BINOP_ADD { hi = sum_of(x.value,y.value); }
+        else if op == core_ids::BINOP_MUL { hi = product_of(x.value,y.value); }
+        else if op == core_ids::BINOP_ADDWRAP || op == core_ids::BINOP_SUBWRAP || op == core_ids::BINOP_MULWRAP
+            || op == core_ids::BINOP_BITAND || op == core_ids::BINOP_BITOR || op == core_ids::BINOP_BITXOR { hi = most; }
+    }
+    if !hi.known || !most.known || hi.value > most.value { return Some(false); }
+    upper[dst as usize] = hi;
+    Some(true)
+}
+
+// One arm of an if after the comparison `before`. Inside the arm the
+// compared local is bounded by the constant. After the arm its lets have the
+// bounds of their types again.
+fn arm(q: &Image, types: &[u64], c: &mut Check, upper: &mut Vec<Number>, before: u64, test: u64, block: u64, yes: bool) -> Option<bool> uses alloc {
+    if kind(&q,before) != core_ids::STMTKIND_LET { return Some(false); }
+    let r = parts(&q,before);
+    let rv = get(&q,r,core_ids::STMTLET_RV);
+    if get(&q,r,core_ids::STMTLET_DST) != test || tag(&q,rv) != core_ids::RVALUE_BINARY { return Some(false); }
+    let op = get(&q,payload(&q,rv),core_ids::RVBINARY_OP);
+    let x = get(&q,payload(&q,rv),core_ids::RVBINARY_LHS);
+    if tag(&q,x) != core_ids::OPERAND_COPY { return Some(false); }
+    let id = payload(&q,x) as usize;
+    let prior = upper[id];
+    let edge = number(&q,get(&q,payload(&q,rv),core_ids::RVBINARY_RHS));
+    let most = (yes && (op == core_ids::BINOP_LE || op == core_ids::BINOP_EQ))
+        || (!yes && (op == core_ids::BINOP_GT || op == core_ids::BINOP_NE));
+    let below = (yes && op == core_ids::BINOP_LT) || (!yes && op == core_ids::BINOP_GE);
+    if edge.known && (most || below) {
+        let now = bound(&q,&types,&upper,x);
+        if !now.known { return Some(false); }
+        let mut hi = edge.value;
+        if below && hi > 0 { hi -= 1; }
+        if hi > now.value { hi = now.value; }
+        upper[id] = Number { known: true, value: hi };
+    }
+    let size = len(&q,block);
+    for i in 0usize..size {
+        let s = item(&q,block,i);
+        if kind(&q,s) != core_ids::STMTKIND_LET { return Some(false); }
+        let good = bind(&q,&types,&mut c,&mut upper,parts(&q,s))?;
+        if !good { return Some(false); }
+    }
+    for i in 0usize..size { upper[get(&q,parts(&q,item(&q,block,i)),core_ids::STMTLET_DST) as usize] = unknown(); }
+    upper[id] = prior;
+    Some(true)
+}
+
+// An index check in the step.
+fn check(q: &Image, types: &[u64], axes: &[Axis], c: &mut Check, r: u64) -> bool {
+    let index = get(&q,r,core_ids::STMTBOUNDSCHECK_INDEX);
+    let place = get(&q,r,core_ids::STMTBOUNDSCHECK_PLACE);
+    if tag(&q,index) != core_ids::OPERAND_COPY || len(&q,get(&q,place,core_ids::PLACE_PROJ)) > 0 { return false; }
+    let from = get(&q,place,core_ids::PLACE_LOCAL);
+    let levels = axes.len();
+    let mut at = levels;
+    for i in 0usize..levels {
+        let one = axes[i];
+        if at == levels && one.index == payload(&q,index) { at = i; }
+    }
+    if at == levels { return false; }
+    let own = axes[at];
+    if from != own.source {
+        let ty = types[from as usize];
+        if at+1 != levels || tag(&q,ty) != core_ids::TY_ARRAY { return false; }
+        let size = get(&q,payload(&q,ty),core_ids::ARRAYTY_1)+1;
+        if c.limit == 0 || size < c.limit { c.limit = size; }
+    }
+    let dst = get(&q,r,core_ids::STMTBOUNDSCHECK_DST) as usize;
+    c.defined[dst] = 1;
+    if c.checked[dst] == 0 { c.checks += 1; }
+    c.checked[dst] = from+1;
+    true
+}
+
+// The step of a lane without its store.
+fn compute(q: &Image, types: &[u64], axes: &[Axis], c: &mut Check, upper: &mut Vec<Number>, body: u64, count: usize) -> Option<bool> uses alloc {
+    for i in 0usize..count {
+        let s = item(&q,body,i);
+        let k = kind(&q,s);
+        let r = parts(&q,s);
+        if k == core_ids::STMTKIND_LET {
+            let good = bind(&q,&types,&mut c,&mut upper,r)?;
+            if !good { return Some(false); }
+        } else if k == core_ids::STMTKIND_BOUNDSCHECK {
+            let good = check(&q,&types,&axes,&mut c,r);
+            if !good { return Some(false); }
+        } else if k == core_ids::STMTKIND_IF && i > 0 {
+            let cond = get(&q,r,core_ids::STMTIF_COND);
+            if tag(&q,cond) != core_ids::OPERAND_COPY { return Some(false); }
+            let before = item(&q,body,i-1);
+            let test = payload(&q,cond);
+            let first = arm(&q,&types,&mut c,&mut upper,before,test,get(&q,r,core_ids::STMTIF_THEN_BLOCK),true)?;
+            if !first { return Some(false); }
+            let second = arm(&q,&types,&mut c,&mut upper,before,test,get(&q,r,core_ids::STMTIF_ELSE_BLOCK),false)?;
+            if !second { return Some(false); }
+        } else { return Some(false); }
+    }
+    Some(true)
+}
+
+fn level(axes: &mut Vec<Axis>, one: Axis) -> Option<()> uses alloc {
+    let ready = vec_try_reserve(&mut axes,1);
+    if !ready { return None; }
+    vec_push(&mut axes,one);
+    Some(())
+}
+
+fn define(c: &mut Check, id: u64) -> bool {
+    let at = id as usize;
+    if c.defined[at] == 1 { return false; }
+    c.defined[at] = 1;
+    true
+}
+
+// Read the lane whose let is at `at` of a block and keep it in the pass.
+// False when it is none.
+fn analyze(w: &mut Work, pass: &mut Pass, axes: &mut Vec<Axis>, lanes: &mut Vec<Lane>, block: u64, at: usize) -> Option<bool> uses alloc {
+    let count = pass.types.len();
+    let defined = cm_blocks::zeros(count)?;
+    let checked = cm_blocks::zeros(count)?;
+    let mut upper: Vec<Number> = vec_new();
+    let room = vec_try_reserve(&mut upper,count);
+    if !room { return None; }
+    for i in 0usize..count { vec_push(&mut upper,unknown()); }
+    let mut own_axes: Vec<Axis> = vec_new();
+    let mut c = Check { defined: defined, checked: checked, checks: 0, loads: vec_new(), limit: 0 };
+    let mut list = block;
+    let mut from = at;
+    let mut steps = 0usize;
+    let mut inner = true;
+    // Every level defines new locals.
+    let mut left = count+1;
+    while inner && left > 0 decreases left {
+        left -= 1;
+        let one = match axis(&w.q,&pass.types,list,from) { Some(x) => x, None => { return Some(false); }, };
+        let own = [one.index,one.size,one.flag,one.next];
+        for i in 0usize..4 {
+            let fresh = define(&mut c,own[i]);
+            if !fresh { return Some(false); }
+        }
+        level(&mut own_axes,one)?;
+        list = get(&w.q,parts(&w.q,item(&w.q,list,from+1)),core_ids::STMTWHILE_BODY);
+        from = 0;
+        steps = len(&w.q,list)-2;
+        if steps != 2 || kind(&w.q,item(&w.q,list,1)) != core_ids::STMTKIND_WHILE { inner = false; }
+    }
+    let levels = own_axes.len();
+    let store = item(&w.q,list,steps-1);
+    if kind(&w.q,store) != core_ids::STMTKIND_ASSIGN { return Some(false); }
+    let place = get(&w.q,parts(&w.q,store),core_ids::STMTASSIGN_PLACE);
+    let target = get(&w.q,place,core_ids::PLACE_LOCAL);
+    if pass.parameter[target as usize] == 1 { return Some(false); }
+    let good = compute(&w.q,&pass.types,&own_axes,&mut c,&mut upper,list,steps-1)?;
+    if !good || c.defined[target as usize] == 1 || c.checks == 0 { return Some(false); }
+    let amount = bound(&w.q,&pass.types,&upper,get(&w.q,parts(&w.q,store),core_ids::STMTASSIGN_SRC));
+    if !amount.known { return Some(false); }
+    let path = get(&w.q,place,core_ids::PLACE_PROJ);
+    let outer = own_axes[0];
+    let mut element = false;
+    if len(&w.q,path) > 0 {
+        let ty = pass.types[target as usize];
+        if len(&w.q,path) != 1 || levels != 1 || outer.source == target || tag(&w.q,ty) != core_ids::TY_ARRAY { return Some(false); }
+        let step = item(&w.q,path,0);
+        let part = get(&w.q,payload(&w.q,ty),core_ids::ARRAYTY_0);
+        if tag(&w.q,step) != core_ids::PROJ_INDEX || c.checked[payload(&w.q,step) as usize] != target+1
+            || tag(&w.q,part) != core_ids::TY_INT || payload(&w.q,part) != core_ids::INTTY_U8 { return Some(false); }
+        element = true;
+    }
+    // Everything that the lane defines is used in it only, and what
+    // disappears with its head and increment is read exactly once.
+    let mut slots = cm_walk::all(count,true)?;
+    let ty = w.stmt;
+    let begin = item(&w.q,block,at);
+    let whole = item(&w.q,block,at+1);
+    cm_walk::look(&mut w,&mut slots,ty,begin)?;
+    cm_walk::look(&mut w,&mut slots,ty,whole)?;
+    let seen = cm_walk::take(&mut slots);
+    let mut touches = cm_blocks::zeros(count)?;
+    for i in 0usize..seen.len() { touches[seen[i] as usize] += 1; }
+    for i in 0usize..levels {
+        let one = own_axes[i];
+        if touches[one.size as usize] != 2 || touches[one.flag as usize] != 2 || touches[one.next as usize] != 2 { return Some(false); }
+    }
+    for i in 0usize..count { if c.defined[i] == 1 && touches[i] != pass.total[i] { return Some(false); } }
+    let lane = Lane { axes: axes.len(), levels: levels, element: element, target: target, touches: pass.touches.len(),
+        loads: pass.loads.len(), loads_end: pass.loads.len()+c.loads.len(), checks: c.checks, limit: c.limit };
+    for i in 0usize..levels {
+        let one = own_axes[i];
+        level(&mut axes,one)?;
+    }
+    for i in 0usize..count { add(&mut pass.touches,touches[i])?; }
+    for i in 0usize..c.loads.len() { add(&mut pass.loads,c.loads[i])?; }
+    let more = vec_try_reserve(&mut lanes,1);
+    if !more { return None; }
+    vec_push(&mut lanes,lane);
+    Some(true)
+}
+
+fn touched(pass: &Pass, lane: Lane, id: u64) -> u64 { pass.touches[lane.touches+(id as usize)] }
+
+fn same_shape(axes: &[Axis], a: Lane, b: Lane) -> bool {
+    if a.limit != b.limit || a.levels != b.levels { return false; }
+    for i in 0usize..a.levels {
+        let x = axes[a.axes+i];
+        let y = axes[b.axes+i];
+        if x.source != y.source { return false; }
+    }
+    true
+}
+
+// Whether the lane at the statement `at` can join a group of independent
+// ones.
+fn accepts(pass: &Pass, axes: &[Axis], lanes: &[Lane], group: Group, at: usize, next: Lane) -> bool {
+    if next.element || group.start+2*group.count != at { return false; }
+    for i in 0usize..group.count {
+        let lane = lanes[group.first+i];
+        if lane.element || !same_shape(&axes,lane,next) || touched(&pass,lane,next.target) > 0
+            || touched(&pass,next,lane.target) > 0 { return false; }
+    }
+    true
+}
+
+// Whether the first group is a producer for the second.
+fn feeds(pass: &Pass, axes: &[Axis], lanes: &[Lane], group: Group, next: Group) -> bool {
+    if group.count != 1 || next.count != 1 || group.start+2 != next.start { return false; }
+    let producer = lanes[group.first];
+    let consumer = lanes[next.first];
+    if !producer.element || consumer.element || !same_shape(&axes,producer,consumer) { return false; }
+    let buffer = producer.target;
+    let writes = touched(&pass,producer,buffer);
+    let reads = touched(&pass,consumer,buffer);
+    let mut loaded = false;
+    for i in consumer.loads..consumer.loads_end { if pass.loads[i] == buffer { loaded = true; } }
+    // In the producer the buffer has its index check and its store.
+    loaded && writes == 2 && reads > 0 && touched(&pass,producer,consumer.target) == 0
+        && pass.total[buffer as usize] == 1+writes+reads
+}
+
+// Find the groups of one block.
+fn scan(w: &mut Work, pass: &mut Pass, axes: &mut Vec<Axis>, lanes: &mut Vec<Lane>, groups: &mut Vec<Group>, list: u64) -> Option<()> uses alloc {
+    let size = len(&w.q,list);
+    let own = groups.len();
+    let mut ordinal = 0u64;
+    for i in 0usize..size {
+        if kind(&w.q,item(&w.q,list,i)) != core_ids::STMTKIND_WHILE { continue; }
+        let index = ordinal;
+        ordinal += 1;
+        let followed = i+2 < size && kind(&w.q,item(&w.q,list,i+2)) == core_ids::STMTKIND_WHILE;
+        let preceded = i >= 3 && kind(&w.q,item(&w.q,list,i-2)) == core_ids::STMTKIND_WHILE;
+        if i == 0 || !(preceded || followed) || kind(&w.q,item(&w.q,list,i-1)) != core_ids::STMTKIND_LET { continue; }
+        let cost = pass.total.len() as u64+1;
+        if pass.left < cost { w.refusal = cm_work::BUDGET; return None; }
+        pass.left -= cost;
+        let good = analyze(&mut w,&mut pass,&mut axes,&mut lanes,list,i-1)?;
+        if !good { continue; }
+        let at = lanes.len()-1;
+        let lane = lanes[at];
+        let last = groups.len();
+        if last > own {
+            let group = groups[last-1];
+            if accepts(&pass,&axes,&lanes,group,i-1,lane) {
+                groups[last-1] = Group { start: group.start, first_loop: group.first_loop, first: group.first, count: group.count+1 };
+                continue;
+            }
+        }
+        let ready = vec_try_reserve(&mut groups,1);
+        if !ready { return None; }
+        vec_push(&mut groups,Group { start: i-1, first_loop: index, first: at, count: 1 });
+    }
+    Some(())
+}
+
+fn body_place(q: &Image, s: u64) -> u64 { parts(&q,s)+(core_ids::STMTWHILE_BODY as u64) }
+
+// Put the step of the loop body at `right` behind that of the body at `left`,
+// level by level. The increment of the innermost level is that of the right
+// one, and so are those around it.
+fn merge(w: &mut Work, left: u64, right: u64, levels: usize) -> Option<()> uses alloc {
+    let mut to = left;
+    let mut from = right;
+    for level in 0usize..levels {
+        let base = w.q.cells[to as usize];
+        let more = w.q.cells[from as usize];
+        let kept = len(&w.q,base);
+        let size = len(&w.q,more);
+        if kept < 2 || size < 2 { return None; }
+        let last = level+1 == levels;
+        let mut out: Vec<u64> = vec_new();
+        for i in 0usize..kept-2 { add(&mut out,item(&w.q,base,i))?; }
+        let begin = if last { 0usize } else { size-2 };
+        for i in begin..size { add(&mut out,item(&w.q,more,i))?; }
+        let joined = image::list(&mut w.q,&out)?;
+        w.q.cells[to as usize] = joined;
+        if last { return Some(()); }
+        if kept < 4 || size < 4 { return None; }
+        to = body_place(&w.q,item(&w.q,base,1));
+        from = body_place(&w.q,item(&w.q,more,1));
+    }
+    None
+}
+
+// Join the lanes of the groups `first..end` of one block.
+fn join(w: &mut Work, pass: &Pass, axes: &[Axis], lanes: &[Lane], groups: &[Group], place: u64, outer: u64, first: usize, end: usize, number: u64, rewrites: &mut Vec<FusionRewrite>) -> Option<()> uses alloc {
+    let count = pass.types.len();
+    let mut used = 0usize;
+    let mut skip = false;
+    for g in first..end {
+        if skip { skip = false; continue; }
+        let group = groups[g];
+        let mut dependencies = 0u64;
+        if g+1 < end {
+            let next = groups[g+1];
+            if feeds(&pass,&axes,&lanes,group,next) { dependencies = 1; }
+        }
+        let size = group.count+(dependencies as usize);
+        if dependencies > 0 { skip = true; }
+        if size < 2 { continue; }
+        let lead = lanes[group.first];
+        let list = w.q.cells[place as usize];
+        let at = group.start-used;
+        let gone = 2*(size-1);
+        let mut out: Vec<u64> = vec_new();
+        for i in 0usize..len(&w.q,list) { if i < at+2 || i >= at+2+gone { add(&mut out,item(&w.q,list,i))?; } }
+        let body = body_place(&w.q,item(&w.q,list,at+1));
+        let mut checks = lead.checks;
+        for k in 1usize..size {
+            let lane = lanes[group.first+k];
+            checks += lane.checks;
+            let step = body_place(&w.q,item(&w.q,list,at+1+2*k));
+            let mut slots = cm_walk::all(count,false)?;
+            for i in 0usize..lead.levels {
+                let own = axes[lane.axes+i];
+                let new = axes[lead.axes+i];
+                slots.map[own.index as usize] = new.index+1;
+            }
+            let steps = w.q.cells[step as usize];
+            cm_walk::block(&mut w,&mut slots,steps)?;
+            merge(&mut w,body,step,lead.levels)?;
+        }
+        let shorter = image::list(&mut w.q,&out)?;
+        w.q.cells[place as usize] = shorter;
+        used += gone;
+        let ready = vec_try_reserve(&mut rewrites,1);
+        if !ready { return None; }
+        vec_push(&mut rewrites,FusionRewrite { function: number, first_loop: group.first_loop, depth: outer+(lead.levels as u64),
+            levels: lead.levels as u64, loops: size as u64, accumulators: size as u64-dependencies, dependencies: dependencies,
+            bounds_checks: checks, array_limit: lead.limit });
+    }
+    Some(())
+}
+
+// A block that waits: first for the search, then, after all blocks inside
+// it, for the joining of its groups.
+#[derive(Copy)]
+struct Open { place: u64, outer: u64, found: bool, first: usize, end: usize }
+
+fn enter(open: &mut Vec<Open>, depth: usize, one: Open) -> Option<()> uses alloc {
+    if depth < open.len() { open[depth] = one; return Some(()); }
+    let ready = vec_try_reserve(&mut open,1);
+    if !ready { return None; }
+    vec_push(&mut open,one);
+    Some(())
+}
+
+fn function(w: &mut Work, pass: &mut Pass, f: u64, number: u64, rewrites: &mut Vec<FusionRewrite>) -> Option<()> uses alloc {
+    let mut open: Vec<Open> = vec_new();
+    enter(&mut open,0,Open { place: f+(cm_work::FUNCTION_BODY as u64), outer: 0, found: false, first: 0, end: 0 })?;
+    let mut axes: Vec<Axis> = vec_new();
+    let mut lanes: Vec<Lane> = vec_new();
+    let mut groups: Vec<Group> = vec_new();
+    let mut depth = 1usize;
+    // Each block is taken up twice.
+    let mut left = w.q.cells.len()*2+2;
+    while depth > 0 && left > 0 decreases left {
+        left -= 1;
+        depth -= 1;
+        let one = open[depth];
+        if one.found {
+            join(&mut w,&pass,&axes,&lanes,&groups,one.place,one.outer,one.first,one.end,number,&mut rewrites)?;
+            continue;
+        }
+        let list = w.q.cells[one.place as usize];
+        let first = groups.len();
+        scan(&mut w,&mut pass,&mut axes,&mut lanes,&mut groups,list)?;
+        enter(&mut open,depth,Open { place: one.place, outer: one.outer, found: true, first: first, end: groups.len() })?;
+        depth += 1;
+        // The last block goes in first. Rust does not look into loop heads.
+        let size = len(&w.q,list);
+        for i in 0usize..size {
+            let s = item(&w.q,list,size-1-i);
+            let mut inside: Vec<u64> = vec_new();
+            cm_blocks::nested(&w.q,s,&mut inside)?;
+            let around = kind(&w.q,s) == core_ids::STMTKIND_WHILE;
+            let outer = if around { one.outer+1 } else { one.outer };
+            let count = inside.len();
+            for j in 0usize..count {
+                if around && j+1 == count { continue; }
+                enter(&mut open,depth,Open { place: inside[count-1-j], outer: outer, found: false, first: 0, end: 0 })?;
+                depth += 1;
+            }
+        }
+    }
+    if depth > 0 { return None; }
+    Some(())
+}
+
+fn finish(w: &mut Work, m: u64, reservations: u64) -> Option<Fusion> uses alloc {
+    let fns = get(&w.q,m,cm_work::MODEL_FNS);
+    let mut rewrites: Vec<FusionRewrite> = vec_new();
+    let mut left = BUDGET;
+    for i in 0usize..len(&w.q,fns) {
+        let f = item(&w.q,fns,i);
+        let types = cm_blocks::items(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS))?;
+        let total = cm_blocks::uses_of(&mut w,f)?;
+        let mut parameter = cm_blocks::zeros(types.len())?;
+        let params = get(&w.q,f,cm_work::FUNCTION_PARAMS);
+        for j in 0usize..len(&w.q,params) { parameter[get(&w.q,item(&w.q,params,j),core_ids::PARAM_LOCAL) as usize] = 1; }
+        let mut pass = Pass { types: types, parameter: parameter, total: total, touches: vec_new(), loads: vec_new(), left: left };
+        function(&mut w,&mut pass,f,i as u64,&mut rewrites)?;
+        left = pass.left;
+    }
+    let control = cm_control::factor(&mut w,m)?;
+    let out = Fusion { control: control, rewrites: rewrites, reservations: reservations };
+    Some(out)
+}
+
+// With `successful` equal models say something only about the runs in which
+// all reservations of both functions succeed.
+pub fn model(w: &mut Work, p: &Image, root: u64, successful: bool) -> Option<Fusion> uses alloc {
+    cm_model::comparable(&mut w,&p,root,false)?;
+    if !successful {
+        let m = cm_model::closure(&mut w,&p,root,b"makoto.fusion-skeleton.v1")?;
+        return finish(&mut w,m,0);
+    }
+    let m = cm_model::closure(&mut w,&p,root,b"makoto.successful-fusion-skeleton.v1")?;
+    let gone = cm_reservations::successful(&mut w,m)?;
+    finish(&mut w,m,gone)
+}
+
+// For every outcome of the allocator: only reservations that cannot fail are
+// removed.
+pub fn with_failures(w: &mut Work, p: &Image, root: u64) -> Option<Fusion> uses alloc {
+    cm_model::comparable(&mut w,&p,root,false)?;
+    let m = cm_model::closure(&mut w,&p,root,b"makoto.fusion-skeleton.v1")?;
+    let gone = cm_reservations::redundant(&mut w,m)?;
+    finish(&mut w,m,gone)
+}

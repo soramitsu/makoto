@@ -327,7 +327,8 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     invert-zv-commit invert-zv-reserve invert-zv-scan invert-zv-choose invert-zv-close \
     invert-zv-return invert-zv-opened invert-zv-miss invert-zv-run invert-zv-descriptor \
     invert-zv-node invert-zv-slot invert-zv-carry invert-zv-input invert-zv-tick \
-    invert-zv-edit invert-zv-change invert-zv-issue invert-zv-history; do
+    invert-zv-edit invert-zv-change invert-zv-issue invert-zv-history \
+    invert-zw-read invert-zw-result invert-zw-call invert-zw-follow; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -1223,6 +1224,10 @@ change_conclusion ZvEdit '/^(check ZvEdit$/,/^(/s/(action G U)/(action F U)/'
 change_conclusion ZvChange '/^(check ZvChange$/,/^(/s/(paired F) (paired H)/(paired F) (paired F)/'
 change_conclusion ZvIssue '/^(check ZvIssue$/,/^(/s/(paired F) (paired H)/(paired F) (paired F)/'
 change_conclusion ZvHistory '/^(check ZvHistory$/,/^(/s/(hi G) (state G)/(hi F) (state G)/'
+change_conclusion ZwRead '/^(check ZwRead$/,/^(/s/(ZgGet (addr G) (len G) max i off T)/(ZgGet (addr F) (len G) max i off T)/'
+change_conclusion ZwResult '/^(check ZwResult$/,/^(/s/U c (CxExit U c z)/U c (CxExit H c z)/'
+change_conclusion ZwCall '/^(check ZwCall$/,/^(/s/(ZbInputs view word slot G k x y)/(ZbInputs view word slot F k x y)/'
+change_conclusion ZwFollow '/^(check ZwFollow$/,/^(/s/(addr U) (len U) max (idx w) off CxSome/(addr U) (len U) max (idx x) off CxSome/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(CxOk (cont v) H b ok)/(CxOk (cont v) H (BiS b) ok)/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(McWordEq v r)/(McWordEq v (H (D j)))/'
 change_conclusion ZjLowerRun '/^(check ZjLowerRun$/,/^(/s/CxSub max (idx r) (BiS BiZ)/CxSub max (idx r) BiZ/'
@@ -3610,6 +3615,16 @@ mutate physical-node-fresh '/^(thm ZvIssue$/,/^(/s/frame slot active/frame b act
 mutate physical-node-history '/^(thm ZvHistory$/,/^(/s/history paired seed/history hi seed/' ZvHistory
 mutate physical-node-initial '/^(thm ZvHistory$/,/^(/s/(len origin) origin/(last origin) origin/' ZvHistory
 mutate physical-node-physical '/^(thm ZvHistory$/,/^(/s/actual bare origin state/bare actual origin state/' ZvHistory
+mutate guarded-read-address '/^(thm ZwRead$/,/^(/s/sizes F G atKey peak run/sizes G F atKey peak run/' ZwRead
+mutate guarded-read-bound '/^(thm ZwRead$/,/^(/s/max i off S T/i max off S T/' ZwRead
+mutate guarded-read-output '/^(thm ZwResult$/,/^(/s/(P U c w)/(P H c w)/' ZwResult
+mutate guarded-read-slot '/^(thm ZwCall$/,/^(/s/frame slot active/frame b active/' ZwCall
+mutate guarded-read-older '/^(thm ZwCall$/,/^(/s/use ready syntax prior checked node/use ready syntax prior checked run/' ZwCall
+mutate guarded-read-return '/^(thm ZwCall$/,/^(/s/give U after post/give G after post/' ZwCall
+mutate guarded-read-source '/^(thm ZwFollow$/,/^(/s/histories F input R/histories H input R/' ZwFollow
+mutate guarded-read-guard '/^(thm ZwFollow$/,/^(/s/valid before translate call R/valid before translate run R/' ZwFollow
+mutate guarded-read-reach '/^(thm ZwFollow$/,/^(/s/G b U c w ready logical/G b H c w ready logical/' ZwFollow
+mutate guarded-read-read '/^(thm ZwFollow$/,/^(/s/H U c max (idx w) off z/H U c max (idx x) off z/' ZwFollow
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
 # Re-translate changed source. Skip the review copy comparison here so
 # the HOL proof itself must reject these well-formed translated programs.

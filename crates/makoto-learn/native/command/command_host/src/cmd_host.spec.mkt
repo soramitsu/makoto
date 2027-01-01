@@ -1,0 +1,447 @@
+use cmd_value::Value;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// What the host says about the command when the conversation starts.
+pub struct Hello {
+    /// The processor, as in `aarch64`.
+    pub architecture: Vec<u8>,
+    /// The arguments after `learn`. They are UTF-8.
+    pub arguments: Vec<Vec<u8>>,
+    /// Whether results are printed for people. Otherwise they are printed as JSON records.
+    pub human: bool,
+    /// The version of the host's own language.
+    pub language: Vec<u8>,
+}
+
+/// How the command ended.
+#[derive(Copy)]
+pub enum Class {
+    /// Exit status 0.
+    Success,
+    /// Exit status 1. `refuse` has said why, or the answer is negative.
+    Failure,
+    /// Exit status 3. Something other than the user's program or data stopped the command.
+    Infrastructure,
+    /// This program does not have the mode. Nothing may have been printed.
+    Unported,
+}
+
+/// A file as the host found it.
+pub enum Contents {
+    Bytes(Vec<u8>),
+    /// The system's reason, as in `No such file or directory (os error 2)`.
+    Failed(Vec<u8>),
+    /// The file has more bytes than the limit.
+    Over,
+}
+
+// Every function here returns `Error::Memory` when a reservation was refused, and
+// `Error::Io(-5)` when the host has gone or an exchange failed. The reason is then on standard
+// error. A program cannot recover from the second one, because the messages are out of step. It
+// should end with a status other than 0.
+
+/// Start the conversation. This comes first and once.
+pub fn hello() -> Result<Hello, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example hello() == Err(Error::Io(-5));
+example hello() != Err(Error::Shape);
+
+/// The contents of a file that an argument names exactly. The host stops a program that asks for
+/// any other. `limit` is at most 67108800.
+pub fn read(path: &[u8], limit: u64) -> Result<Contents, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example read("a", 1) == Err(Error::Io(-5));
+example read("a", 1) != Err(Error::Shape);
+
+/// Read the saved search for `--inspect` or `--resume`. Blocks share one open file and a total
+/// limit of 1 GiB. A short block ends the stream.
+pub fn read_saved(path: &[u8]) -> Result<Contents, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example read_saved("a") == Err(Error::Io(-5));
+example read_saved("a") != Err(Error::Shape);
+
+/// Print a line about the progress of the command.
+pub fn status(message: &[u8]) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example status("a") == Ok(());
+example status("a") != Err(Error::Shape);
+
+/// Print a result for people, which must be UTF-8 and hold its own line feeds. A long one goes
+/// out in several messages.
+pub fn text(s: &[u8]) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example text("a") == Ok(());
+example text("a") != Err(Error::Shape);
+
+/// Print the reason why the command fails. `finish(Class::Failure)` has to follow.
+pub fn refuse(message: &[u8]) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example refuse("a") == Ok(());
+example refuse("a") != Err(Error::Shape);
+
+/// Print a JSON record of kind `learn`. `fields` is an encoded map with the entry `report`. The
+/// host prints only reports of a schema that makes no claim about a published package.
+pub fn record(fields: &[u8]) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example record([8, 0, 0, 0, 0]) == Ok(());
+example record([8, 0, 0, 0, 0]) != Err(Error::Shape);
+
+/// Tell the host that the program is still at work. It stops a program that sends nothing for ten
+/// minutes, so a long search calls this now and then. Nothing is printed.
+pub fn alive() -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example alive() == Ok(());
+example alive() != Err(Error::Shape);
+
+/// End the command. Nothing may be sent afterwards, and the program has to end with status 0.
+pub fn finish(class: Class) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example finish(Class::Success) == Ok(());
+example finish(Class::Success) != Err(Error::Shape);
+
+/// End the command with a usage message for wrong arguments, exit status 2.
+pub fn usage(message: &[u8]) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example usage("a") == Ok(());
+example usage("a") != Err(Error::Shape);
+
+// The operations of a command that fits a function. They come in this order: `destination`,
+// `open`, `read` for the examples, `freeze` or `freeze_existing`, `attempt` until a candidate
+// passes, `run` on it, `publish`, `finish(Class::Success)`. After one of the first two the
+// command can no longer end with `Class::Unported`.
+
+/// Where the learned package goes.
+pub enum Destination {
+    Free(Vec<u8>),
+    /// The path cannot be used. The second text is the reason.
+    Refused(Vec<u8>, Vec<u8>),
+    /// The host has reported a reason to the user. The command ends with `finish` of this class.
+    Stopped(Class),
+}
+
+/// The package that the function joins.
+pub struct Package {
+    /// Whether the target is declared. The function then keeps its interface.
+    pub declared: bool,
+    /// Whether this is a new library for a table alone.
+    pub standalone: bool,
+    /// Whether the function to learn from has values that only exact learning reads.
+    pub exact: bool,
+    pub modules: Vec<Vec<u8>>,
+    /// The files of the target's module. An absent one is empty.
+    pub implementation: Vec<u8>,
+    pub specification: Vec<u8>,
+    /// The examples that the package's policy wants for a public function.
+    pub positive_examples: u64,
+    pub negative_examples: u64,
+}
+
+/// `Stopped` in these answers says that the host has reported a reason to the user. The command
+/// ends with `finish` of the same class.
+pub enum Opened {
+    Package(Package),
+    Stopped(Class),
+}
+
+pub enum Described {
+    /// The answer, whose entry `function` holds the signature.
+    Function(Value),
+    /// The function cannot be learned or does not exist.
+    Refused(Vec<u8>),
+}
+
+pub enum Tried {
+    /// The number of the attempt, which passed every check.
+    Candidate(u64),
+    /// The candidate was rejected. Only an attempt with `report` has told the user why.
+    Stopped(Class),
+}
+
+/// Ask whether the package can be written to the place that the arguments name.
+pub fn destination() -> Result<Destination, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example destination() == Err(Error::Io(-5));
+example destination() != Err(Error::Shape);
+
+/// Compile and check the package of the command, or a new library for a table alone.
+pub fn open() -> Result<Opened, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example open() == Err(Error::Io(-5));
+example open() != Err(Error::Shape);
+
+/// The signature of a function of the opened package, as in `model::predict`.
+pub fn describe(name: &[u8]) -> Result<Described, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example describe("a::b") == Err(Error::Io(-5));
+example describe("a::b") != Err(Error::Shape);
+
+/// Declare the target, whose body is `{ unreachable }` here. The two texts join the files of its
+/// module and have nothing but the target and its examples. `None` means that they compile.
+pub fn freeze(implementation: &[u8], specification: &[u8]) -> Result<Option<Class>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example freeze("a", "b") == Err(Error::Io(-5));
+example freeze("a", "b") != Err(Error::Shape);
+
+/// Keep the interface of a target that exists.
+pub fn freeze_existing() -> Result<Option<Class>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example freeze_existing() == Err(Error::Io(-5));
+example freeze_existing() != Err(Error::Shape);
+
+/// Check a body for the target, with its braces. `helper` is one more function for the end of the
+/// file, or empty. The host proves the package, runs its tests and compares the function with the
+/// examples. It takes 16 attempts, and only the last one should `report`.
+pub fn attempt(body: &[u8], helper: &[u8], report: bool) -> Result<Tried, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example attempt("{ 1 }", "", true) == Err(Error::Io(-5));
+example attempt("{ 1 }", "", true) != Err(Error::Shape);
+
+/// Run a candidate on `count` rows, at most 4096. `cmd_row` writes the rows and reads the answer.
+pub fn run(candidate: u64, count: u64, rows: &[u8]) -> Result<Vec<u8>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example run(0, 1, [7]) == Err(Error::Io(-5));
+example run(0, 1, [7]) != Err(Error::Shape);
+
+/// Format source text as `kamotsu fmt` does. `None` means that it does not parse.
+pub fn format(source: &[u8]) -> Result<Option<Vec<u8>>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example format("a") == Err(Error::Io(-5));
+example format("a") != Err(Error::Shape);
+
+/// A copy of the text or the bytes of the entry `key` of an answer. Without one the exchange has
+/// failed.
+pub fn entry(v: &Value, key: &[u8]) -> Result<Vec<u8>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example entry(Value { bytes: [], nodes: [] }, "a") == Err(Error::Io(-5));
+example entry(Value { bytes: [], nodes: [] }, "a") != Err(Error::Shape);
+
+/// Hand over the report of a candidate and the text for people. `report` is an encoded map with
+/// the entries `attempts`, `model`, `optimize`, `selected_attempt`, `selection`, `validation`, and
+/// `generated_target` after `freeze`. The host compares all of them but `model` with what it knows
+/// and adds the rest. It writes the package once the program has ended after
+/// `finish(Class::Success)`, which has to follow.
+pub fn publish(candidate: u64, report: &[u8], text: &[u8]) -> Result<Option<Class>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example publish(0, [8, 0, 0, 0, 0], "a") == Err(Error::Io(-5));
+example publish(0, [8, 0, 0, 0, 0], "a") != Err(Error::Shape);
+
+// For modules with operations of their own.
+
+/// Send a request of the operation `kind`, which is below 128, and wait for its answer. `message`
+/// holds one encoded value.
+pub fn request(kind: u8, message: Buffer) -> Result<Value, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example request(7, Buffer { data: [], full: true }) == Err(Error::Memory);
+example request(7, Buffer { data: [], full: true }) != Err(Error::Shape);
+
+/// The class of the status with which the host stopped a request, if it did.
+pub fn stopped(answer: &Value) -> Option<Class>
+    ensures answer.nodes.len() == 0 ==> result == None;
+
+example stopped(Value { bytes: [], nodes: [] }) == None;
+example stopped(Value { bytes: [], nodes: [] }) != Some(Class::Failure);
+
+/// The failure for an answer without an entry that the operation promises.
+pub fn incomplete() -> Error
+    uses io, alloc
+    ensures match result {
+        Error::Shape => false,
+        _ => true,
+    };
+
+example incomplete() == Error::Io(-5);
+example incomplete() != Error::Shape;
+
+/// The error that every function here promises. Data of a form that the host never sends counts as
+/// a broken exchange.
+pub fn broken(e: Error) -> Error
+    ensures match result {
+        Error::Shape => false,
+        _ => true,
+    };
+
+example broken(Error::Shape) == Error::Io(-5);
+example broken(Error::Shape) != Error::Shape;
+
+/// The bytes of a buffer, with the errors of `broken`.
+pub fn built(b: Buffer) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example built(Buffer { data: [97], full: false }) admits Ok([97]);
+example built(Buffer { data: [97], full: true }) != Err(Error::Shape);

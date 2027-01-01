@@ -9,7 +9,7 @@ sh formal/native/reconciliation/concrete_abi/test.sh
 ```
 
 The [case builder](src/main.mkt) writes the two input banks in target
-order, with two copies of each request. The [execution host](../concrete_replay.py)
+order, with two copies of each request. The [execution host](../concrete_replay.sh)
 binds each target to its authenticated formal signature. The supplement
 and closure hosts reuse the same request layout. The [width reader](src/widths.mkt)
 follows the declared types in the C preamble and the field references in

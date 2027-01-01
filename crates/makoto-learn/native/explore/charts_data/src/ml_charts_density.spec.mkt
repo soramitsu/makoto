@@ -1,0 +1,66 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_stats_bandwidth::Bandwidth;
+use ml_stats_density::Density;
+
+/// Density estimates for charts, with an account of how they came about, which every chart states.
+
+/// What happened with all the estimates of a chart.
+#[derive(Copy)]
+pub struct Account {
+    /// How many curves there are.
+    pub curves: usize,
+    /// Groups with values but without a curve, as fewer than two of them are different or they are too close
+    /// together for a bandwidth.
+    pub absent: usize,
+    /// Curves with Silverman's bandwidth because fewer than half of the values are different. The equation
+    /// of Sheather and Jones then follows the rounding of the values.
+    pub tied: usize,
+    /// Curves with Silverman's bandwidth because that equation has no solution.
+    pub unsolved: usize,
+    /// Groups without a curve because the bandwidth is less than a thousandth of the axis. A line through points
+    /// would then miss parts of the curve.
+    pub narrow: usize,
+    /// Curves of values mirrored at 0, as `density_of` says.
+    pub mirrored: usize,
+    /// Curves from binned values, and the greatest bound on their error as a share of the highest value of
+    /// the curve.
+    pub binned: usize,
+    pub error: f64,
+}
+
+/// An account of nothing yet.
+pub fn account() -> Account;
+
+/// Whether sorted numbers end abruptly at 0: none is below it, and the 5% quantile is less than an eighth of the
+/// median. This holds for waiting times and prices, for example.
+pub fn ends_at_zero(sorted: &[f64]) -> bool;
+
+/// The density of sorted finite numbers from `low` to `high`, with a Gaussian kernel. It has `points` points, or
+/// more if these are farther apart than half a bandwidth. Without
+/// a `wanted` rule the bandwidth is that of Sheather and Jones, with the exceptions of `Account`. A
+/// wanted equation without a solution gives way to Silverman's rule, too. `None` where there is no curve.
+///
+/// With `mirror`, numbers that end at 0 are taken together with their mirror images below it, and the density
+/// above 0 is twice that of all. A plain estimate would fall to half its height at such an end, and its
+/// bandwidth would be too small. The values of the result are 0 below 0, and `used` counts the images too.
+pub fn density_of(
+    sorted: &[f64],
+    wanted: Option<Bandwidth>,
+    low: f64,
+    high: f64,
+    points: usize,
+    mirror: bool,
+    a: &mut Account,
+) -> Result<Option<Density>, Error>
+    uses alloc;
+
+/// Append to the line above a panel what changes how its curves are to be read: a bandwidth without a solution
+/// and sums over binned values. Nothing if there is neither.
+pub fn flag_density(b: &mut Buffer, a: Account)
+    uses alloc;
+
+/// Append sentences for the description: the kernel, the rule for the bandwidths, every exception with its
+/// reason and the bound on the error.
+pub fn tell_density(b: &mut Buffer, a: Account)
+    uses alloc;

@@ -1,0 +1,346 @@
+use ml_atrig::atan2;
+use ml_raster_fill::{NEAR, curve_edges, mapped};
+use ml_trig::sin_cos;
+
+pub fn nib(stroke: &Stroke, map: &Affine) -> Nib {
+    let half = 0.5 * stroke.width;
+    let scale = magnified(&map);
+    let radius = half * scale;
+    // The arc between two points at a distance of `t` radians is within `radius * t^2 / 8` of the
+    // straight line.
+    let step = f64_sqrt(8.0 * NEAR / radius);
+    let tip = if stroke.join == Join::Miter && stroke.miter > 1.5 { stroke.miter } else { 1.5 };
+    Nib {
+        map: map,
+        half: half,
+        cap: stroke.cap,
+        join: stroke.join,
+        miter: stroke.miter,
+        scale: scale,
+        step: if step < 1.0 { step } else { 1.0 },
+        reach: radius * tip + 1.0,
+    }
+}
+
+/// The larger singular value of a map.
+fn magnified(m: &Affine) -> f64 {
+    let e = 0.5 * (m.a + m.d);
+    let f = 0.5 * (m.a - m.d);
+    let g = 0.5 * (m.b + m.c);
+    let h = 0.5 * (m.b - m.c);
+    f64_sqrt(e * e + h * h) + f64_sqrt(f * f + g * g)
+}
+
+pub fn unbegun() -> Trail {
+    let none = Stand { p: Point { x: 0.0, y: 0.0 }, n: Point { x: 0.0, y: 0.0 } };
+    Trail { open: false, first: none, last: none }
+}
+
+pub fn unseen(nib: &Nib, p: Point, q: Point, view: Window) -> bool {
+    let y0 = nib.map.b * p.x + nib.map.d * p.y + nib.map.f;
+    let y1 = nib.map.b * q.x + nib.map.d * q.y + nib.map.f;
+    let low = view.top - nib.reach;
+    let high = view.bottom + nib.reach;
+    (y0 < low && y1 < low) || (y0 > high && y1 > high)
+}
+
+/// The point `s` half widths from `p` along `n`.
+fn beside(p: Point, n: Point, s: f64) -> Point {
+    Point { x: p.x + s * n.x, y: p.y + s * n.y }
+}
+
+fn edge(map: &Affine, p: Point, q: Point, band: &mut Band)
+    uses alloc
+{
+    let a = mapped(&map, p.x, p.y);
+    let b = mapped(&map, q.x, q.y);
+    band.edge(a.x, a.y, b.x, b.y);
+}
+
+fn equal(p: Point, q: Point) -> bool {
+    p.x == q.x && p.y == q.y
+}
+
+pub fn go(t: &mut Trail, nib: &Nib, from: Stand, to: Stand, smooth: bool, band: &mut Band) {
+    let mut a = from;
+    let mut b = to;
+    if t.open {
+        let turn = t.last.n.x * a.n.y - t.last.n.y * a.n.x;
+        let along = t.last.n.x * a.n.x + t.last.n.y * a.n.y;
+        if along > 0.0 && f64_abs(turn) < 0.000000000001 {
+            // The same direction but for rounding.
+            if equal(a.n, b.n) {
+                b.n = t.last.n;
+            }
+            a.n = t.last.n;
+        } else {
+            corner(&nib, t.last, a, smooth, &mut band);
+        }
+    } else {
+        t.open = true;
+        t.first = a;
+    }
+    sides(&nib, a, b, &mut band);
+    t.last = b;
+}
+
+/// Both sides of a part.
+fn sides(nib: &Nib, a: Stand, b: Stand, band: &mut Band)
+    uses alloc
+{
+    if unseen(&nib, a.p, b.p, band.view()) {
+        return;
+    }
+    let h = nib.half;
+    let r0 = beside(a.p, a.n, -h);
+    let r1 = beside(b.p, b.n, -h);
+    let l0 = beside(a.p, a.n, h);
+    let l1 = beside(b.p, b.n, h);
+    if equal(a.n, b.n) {
+        edge(&nib.map, r0, r1, &mut band);
+        edge(&nib.map, l1, l0, &mut band);
+        return;
+    }
+    side(&nib.map, a.p, b.p, r0, r1, false, &mut band);
+    side(&nib.map, a.p, b.p, l0, l1, true, &mut band);
+}
+
+/// Twice the area of a triangle, positive if its corners turn to the left.
+fn twice(p: Point, q: Point, r: Point) -> f64 {
+    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+}
+
+/// One side of a part of a curve, between the middle `p` to `q` and the rim `a` to `b`. Where the
+/// curve is tighter than its line is wide, the rim runs backward. Then the area is given as
+/// two triangles, each turning to the left.
+fn side(map: &Affine, p: Point, q: Point, a: Point, b: Point, left: bool, band: &mut Band)
+    uses alloc
+{
+    let first = twice(p, a, b);
+    let last = twice(p, b, q);
+    if left {
+        if first <= 0.0 && last <= 0.0 {
+            edge(&map, b, a, &mut band);
+            return;
+        }
+        // Close the rim before and open it again behind.
+        edge(&map, p, a, &mut band);
+        edge(&map, b, q, &mut band);
+        edge(&map, q, p, &mut band);
+    } else {
+        if first >= 0.0 && last >= 0.0 {
+            edge(&map, a, b, &mut band);
+            return;
+        }
+        edge(&map, a, p, &mut band);
+        edge(&map, q, b, &mut band);
+        edge(&map, p, q, &mut band);
+    }
+    // Where a line bends more tightly than it is wide, `pa` and `qb` cross, and the line sweeps over
+    // the two triangles that meet there.
+    let ux = a.x - p.x;
+    let uy = a.y - p.y;
+    let vx = b.x - q.x;
+    let vy = b.y - q.y;
+    let wx = q.x - p.x;
+    let wy = q.y - p.y;
+    let whole = ux * vy - uy * vx;
+    let s = (wx * vy - wy * vx) / whole;
+    let t = (wx * uy - wy * ux) / whole;
+    if s > 0.0 && s < 1.0 && t > 0.0 && t < 1.0 {
+        let x = Point { x: p.x + s * ux, y: p.y + s * uy };
+        triangle(&map, p, x, q, twice(p, x, q), &mut band);
+        triangle(&map, x, a, b, twice(x, a, b), &mut band);
+        return;
+    }
+    triangle(&map, p, a, b, first, &mut band);
+    triangle(&map, p, b, q, last, &mut band);
+}
+
+fn triangle(map: &Affine, p: Point, q: Point, r: Point, area: f64, band: &mut Band)
+    uses alloc
+{
+    if area > 0.0 {
+        edge(&map, p, q, &mut band);
+        edge(&map, q, r, &mut band);
+        edge(&map, r, p, &mut band);
+    } else {
+        edge(&map, p, r, &mut band);
+        edge(&map, r, q, &mut band);
+        edge(&map, q, p, &mut band);
+    }
+}
+
+pub fn corner(nib: &Nib, from: Stand, to: Stand, smooth: bool, band: &mut Band) {
+    if equal(from.n, to.n) || unseen(&nib, from.p, to.p, band.view()) {
+        return;
+    }
+    let p = to.p;
+    let m = from.n;
+    let n = to.n;
+    let h = nib.half;
+    let turn = m.x * n.y - m.y * n.x;
+    let join = if smooth { Join::Round } else { nib.join };
+    if turn > 0.0 {
+        // The wedge is on the right.
+        wedge(&nib, p, Point { x: -m.x, y: -m.y }, Point { x: -n.x, y: -n.y }, join, &mut band);
+        edge(&nib.map, beside(p, n, h), p, &mut band);
+        edge(&nib.map, p, beside(p, m, h), &mut band);
+    } else {
+        wedge(&nib, p, n, m, join, &mut band);
+        edge(&nib.map, beside(p, m, -h), p, &mut band);
+        edge(&nib.map, p, beside(p, n, -h), &mut band);
+    }
+}
+
+pub fn swing(nib: &Nib, from: Stand, to: Stand, band: &mut Band) {
+    if equal(from.n, to.n) || unseen(&nib, from.p, to.p, band.view()) {
+        return;
+    }
+    corner(&nib, from, to, true, &mut band);
+    let p = to.p;
+    let m = from.n;
+    let n = to.n;
+    let h = nib.half;
+    if m.x * n.y - m.y * n.x > 0.0 {
+        edge(&nib.map, p, beside(p, m, h), &mut band);
+        wedge(&nib, p, m, n, Join::Round, &mut band);
+        edge(&nib.map, beside(p, n, h), p, &mut band);
+    } else {
+        let a = Point { x: -n.x, y: -n.y };
+        let b = Point { x: -m.x, y: -m.y };
+        edge(&nib.map, p, beside(p, a, h), &mut band);
+        wedge(&nib, p, a, b, Join::Round, &mut band);
+        edge(&nib.map, beside(p, b, h), p, &mut band);
+    }
+}
+
+/// The outer rim of a corner at `p` from the direction `u` to `v`, which is on its left.
+fn wedge(nib: &Nib, p: Point, u: Point, v: Point, join: Join, band: &mut Band)
+    uses alloc
+{
+    let h = nib.half;
+    let a = beside(p, u, h);
+    let b = beside(p, v, h);
+    let along = u.x * v.x + u.y * v.y;
+    match join {
+        Join::Bevel => edge(&nib.map, a, b, &mut band),
+        Join::Round => {
+            let turn = atan2(u.x * v.y - u.y * v.x, along);
+            arc(&nib, p, a, b, u, f64_abs(turn), &mut band);
+        }
+        Join::Miter => {
+            // The point is `1 / cos(t / 2)` half widths away for a turn of `t`, and that is also
+            // its length in line widths.
+            let half = 0.5 * (1.0 + along);
+            if half * nib.miter * nib.miter >= 1.0 && half > 0.000000000001 {
+                let s = 0.5 * h / half;
+                let tip = Point { x: p.x + s * (u.x + v.x), y: p.y + s * (u.y + v.y) };
+                edge(&nib.map, a, tip, &mut band);
+                edge(&nib.map, tip, b, &mut band);
+            } else {
+                edge(&nib.map, a, b, &mut band);
+            }
+        }
+    }
+}
+
+/// An arc about `p` from `a`, in the direction `u` from it, to `b`, by a turn of at most half a
+/// circle to the left.
+fn arc(nib: &Nib, p: Point, a: Point, b: Point, u: Point, turn: f64, band: &mut Band)
+    uses alloc
+{
+    let count = f64_ceil(turn / nib.step) as% usize;
+    if count <= 1 {
+        edge(&nib.map, a, b, &mut band);
+        return;
+    }
+    let long = count > 64;
+    let k: usize = if long { arcs(nib.half * nib.scale, turn) } else { count };
+    let t = sin_cos(turn / k as% f64);
+    let bend = nib.half * handle(turn / k as% f64);
+    let mut last = a;
+    let mut w = u;
+    for i in 0..k {
+        let v = Point { x: w.x * t.cos - w.y * t.sin, y: w.x * t.sin + w.y * t.cos };
+        let next = if i +% 1 == k { b } else { beside(p, v, nib.half) };
+        if long {
+            curve(
+                &nib.map,
+                last,
+                beside(last, Point { x: -w.y, y: w.x }, bend),
+                beside(next, Point { x: v.y, y: -v.x }, bend),
+                next,
+                &mut band,
+            );
+        } else {
+            edge(&nib.map, last, next, &mut band);
+        }
+        last = next;
+        w = v;
+    }
+}
+
+/// The distance of the control points from the ends of the cubic curve that stands for an arc
+/// of radius 1.
+fn handle(turn: f64) -> f64 {
+    let t = sin_cos(0.25 * turn);
+    4.0 / 3.0 * t.sin / t.cos
+}
+
+/// How many cubic curves stand for an arc of a large radius in pixels. One over a turn of `t` is
+/// within `4 / 27 * (t / 4)^6` radii, for a small `t`.
+fn arcs(radius: f64, turn: f64) -> usize {
+    let mut k: usize = 1;
+    for tries in 0..100u32 {
+        let t = 0.25 * turn / k as% f64;
+        let cube = t * t * t;
+        if cube * cube * radius * 4.0 / 27.0 > 0.5 * NEAR {
+            k = k +% 1;
+        }
+    }
+    k
+}
+
+fn curve(map: &Affine, a: Point, b: Point, c: Point, d: Point, band: &mut Band)
+    uses alloc
+{
+    curve_edges(
+        mapped(&map, a.x, a.y),
+        mapped(&map, b.x, b.y),
+        mapped(&map, c.x, c.y),
+        mapped(&map, d.x, d.y),
+        &mut band,
+    );
+}
+
+pub fn end(nib: &Nib, at: Stand, begins: bool, band: &mut Band) {
+    if unseen(&nib, at.p, at.p, band.view()) {
+        return;
+    }
+    let h = if begins { nib.half } else { -nib.half };
+    let p = at.p;
+    let a = beside(p, at.n, h);
+    let b = beside(p, at.n, -h);
+    // A quarter turn to the left of the direction to `a`, away from the line.
+    let out = Point { x: -at.n.y, y: at.n.x };
+    match nib.cap {
+        Cap::Butt => edge(&nib.map, a, b, &mut band),
+        Cap::Square => {
+            let c = beside(a, out, h);
+            let d = beside(b, out, h);
+            edge(&nib.map, a, c, &mut band);
+            edge(&nib.map, c, d, &mut band);
+            edge(&nib.map, d, b, &mut band);
+        }
+        Cap::Round => {
+            let s = if begins { 1.0 } else { -1.0 };
+            let u = Point { x: s * at.n.x, y: s * at.n.y };
+            let w = Point { x: s * out.x, y: s * out.y };
+            let tip = beside(p, out, h);
+            let quarter = 1.5707963267948966;
+            arc(&nib, p, a, tip, u, quarter, &mut band);
+            arc(&nib, p, tip, b, w, quarter, &mut band);
+        }
+    }
+}

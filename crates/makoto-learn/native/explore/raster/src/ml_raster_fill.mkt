@@ -1,0 +1,179 @@
+use ml_raster_band::Window;
+
+/// The largest coordinate in pixels.
+const FAR: f64 = 1000000000.0;
+
+/// `x`, or the nearest number within `FAR`, or 0 for NaN.
+fn near(x: f64) -> f64 {
+    if x > FAR {
+        return FAR;
+    }
+    if x < 0.0 - FAR {
+        return 0.0 - FAR;
+    }
+    if x == x { x } else { 0.0 }
+}
+
+pub fn mapped(map: &Affine, x: f64, y: f64) -> Point {
+    Point { x: near(map.a * x + map.c * y + map.e), y: near(map.b * x + map.d * y + map.f) }
+}
+
+pub fn landed(place: &Place, p: Point) -> Point {
+    mapped(&place.map, place.at.x + place.size * p.x, place.at.y + place.size * p.y)
+}
+
+pub fn fill_edges(verbs: &[Verb], points: &[Point], place: &Place, band: &mut Band) {
+    let mut start = Point { x: 0.0, y: 0.0 };
+    let mut from = start;
+    let mut p: usize = 0;
+    for i in 0..verbs.len()
+        invariant p <= points.len()
+    {
+        match verbs[i] {
+            Verb::Move => {
+                if points.len() - p >= 1 {
+                    band.edge(from.x, from.y, start.x, start.y);
+                    start = landed(&place, points[p]);
+                    from = start;
+                    p = p + 1;
+                }
+            }
+            Verb::Line => {
+                if points.len() - p >= 1 {
+                    let to = landed(&place, points[p]);
+                    band.edge(from.x, from.y, to.x, to.y);
+                    from = to;
+                    p = p + 1;
+                }
+            }
+            Verb::Curve => {
+                if points.len() - p >= 3 {
+                    let b = landed(&place, points[p]);
+                    let c = landed(&place, points[p + 1]);
+                    let d = landed(&place, points[p + 2]);
+                    curve_edges(from, b, c, d, &mut band);
+                    from = d;
+                    p = p + 3;
+                }
+            }
+            Verb::Close => {
+                band.edge(from.x, from.y, start.x, start.y);
+                from = start;
+            }
+        }
+    }
+    band.edge(from.x, from.y, start.x, start.y);
+}
+
+#[derive(Copy)]
+struct Cubic {
+    a: Point,
+    b: Point,
+    c: Point,
+    d: Point,
+}
+
+/// Curves with more lines than this are halved, so that a part outside the window costs little.
+const LINES: usize = 16;
+
+/// How often a curve is halved at most. Each time takes a quarter of the distance from the
+/// line, and coordinates are at most `FAR`, so 24 are enough.
+const DEEP: usize = 24;
+
+pub fn curve_edges(a: Point, b: Point, c: Point, d: Point, band: &mut Band) {
+    let whole = Cubic { a: a, b: b, c: c, d: d };
+    let first = lines_for(whole);
+    if first <= LINES {
+        pieces(whole, first, &mut band);
+        return;
+    }
+    let view = band.view();
+    let mut stack: [Cubic; 25] = [whole; 25];
+    let mut n: usize = 1;
+    // The halves of a curve take the place of the curve, so this ends when all are drawn. The
+    // bound is never reached: a window holds no more lines than its pixels allow.
+    let mut left: usize = 100000000;
+    while n > 0 && left > 0
+        invariant n <= 25
+        decreases left
+    {
+        left = left - 1;
+        n = n - 1;
+        let c = stack[n];
+        if outside(c, view) {
+            band.edge(c.a.x, c.a.y, c.d.x, c.d.y);
+        } else {
+            let k = lines_for(c);
+            if k <= LINES || n >= DEEP {
+                pieces(c, k, &mut band);
+            } else {
+                let ab = middle(c.a, c.b);
+                let bc = middle(c.b, c.c);
+                let cd = middle(c.c, c.d);
+                let l = middle(ab, bc);
+                let r = middle(bc, cd);
+                let m = middle(l, r);
+                stack[n] = Cubic { a: m, b: r, c: cd, d: c.d };
+                stack[n + 1] = Cubic { a: c.a, b: ab, c: l, d: m };
+                n = n + 2;
+            }
+        }
+    }
+}
+
+fn middle(p: Point, q: Point) -> Point {
+    Point { x: 0.5 * (p.x + q.x), y: 0.5 * (p.y + q.y) }
+}
+
+fn size(x: f64) -> f64 {
+    f64_abs(x)
+}
+
+/// How many lines a curve needs so that none is further than `NEAR` from it. A line over a
+/// step `h` of the parameter is within `h^2 / 8` times the second derivative, which is at most
+/// six times the larger second difference of the control points.
+fn lines_for(c: Cubic) -> usize {
+    let ax = size(c.a.x - 2.0 * c.b.x + c.c.x);
+    let ay = size(c.a.y - 2.0 * c.b.y + c.c.y);
+    let bx = size(c.b.x - 2.0 * c.c.x + c.d.x);
+    let by_ = size(c.b.y - 2.0 * c.c.y + c.d.y);
+    let first = ax * ax + ay * ay;
+    let last = bx * bx + by_ * by_;
+    let most = f64_sqrt(if first > last { first } else { last });
+    let n = f64_ceil(f64_sqrt(0.75 * most / NEAR)) as% usize;
+    if n < 1 { 1 } else { n }
+}
+
+/// Whether a curve lies on one side of the window, where it counts like the line between its
+/// ends.
+fn outside(c: Cubic, w: Window) -> bool {
+    (c.a.y <= w.top && c.b.y <= w.top && c.c.y <= w.top && c.d.y <= w.top)
+        || (c.a.y >= w.bottom && c.b.y >= w.bottom && c.c.y >= w.bottom && c.d.y >= w.bottom)
+        || (c.a.x <= w.left && c.b.x <= w.left && c.c.x <= w.left && c.d.x <= w.left)
+        || (c.a.x >= w.right && c.b.x >= w.right && c.c.x >= w.right && c.d.x >= w.right)
+}
+
+/// Draw a curve as `n` lines.
+fn pieces(c: Cubic, n: usize, band: &mut Band)
+    uses alloc
+{
+    let ux = c.d.x - c.a.x + 3.0 * (c.b.x - c.c.x);
+    let uy = c.d.y - c.a.y + 3.0 * (c.b.y - c.c.y);
+    let vx = 3.0 * (c.a.x - 2.0 * c.b.x + c.c.x);
+    let vy = 3.0 * (c.a.y - 2.0 * c.b.y + c.c.y);
+    let wx = 3.0 * (c.b.x - c.a.x);
+    let wy = 3.0 * (c.b.y - c.a.y);
+    let step = 1.0 / n as% f64;
+    let mut from = c.a;
+    let last: usize = if n < 1 { 1 } else { n };
+    for i in 1..last {
+        let t = i as% f64 * step;
+        let to = Point {
+            x: ((ux * t + vx) * t + wx) * t + c.a.x,
+            y: ((uy * t + vy) * t + wy) * t + c.a.y,
+        };
+        band.edge(from.x, from.y, to.x, to.y);
+        from = to;
+    }
+    band.edge(from.x, from.y, c.d.x, c.d.y);
+}

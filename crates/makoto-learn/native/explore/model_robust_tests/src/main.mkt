@@ -1,0 +1,401 @@
+// Checks of `ml_model_robust`, `ml_model_theil` and `ml_model_quantile`.
+//
+// The program prints problems with everything that the package says about them. `verify.py`
+// finds the same results in other ways.
+//
+// Without an argument only the first problems are printed, few enough for the interpreter.
+
+mod ml_check;
+mod ml_error;
+mod robust_show;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_model_robust::{Kind, Options, defaults};
+use ml_random::{Rng, below, next, seeded};
+use ml_vec::filled;
+use robust_show::{show_line, show_quantiles, show_robust};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 8];
+    let given = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // -2 stands for a missing argument.
+    let done = all(&mut r, given != -2);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    robust(1)?;
+    lines(1, 12)?;
+    quantiles(1)?;
+    if full {
+        for seed in 2..9u64 {
+            robust(seed)?;
+            lines(seed, 20 + seed as usize)?;
+            quantiles(seed)?;
+        }
+        lines(20, 700)?;
+        lines(21, 2000)?;
+        tied_lines()?;
+        hard_robust()?;
+        hard_quantiles()?;
+        long_quantiles()?;
+        refusals(&mut r)?;
+    }
+    Ok(())
+}
+
+// Data
+
+/// A number from 0 to 1 with 53 random bits.
+fn uniform(g: &mut Rng) -> f64 {
+    let v = next(&mut g);
+    (v >> 11) as% f64 * 1.1102230246251565e-16
+}
+
+/// A number from -3 to 3, more often near 0.
+fn noise(g: &mut Rng) -> f64 {
+    let a = uniform(&mut g);
+    let b = uniform(&mut g);
+    let c = uniform(&mut g);
+    2.0 * (a + b + c) - 3.0
+}
+
+/// Whole numbers from -9 to 9 beside a column of ones.
+fn fill_design(a: &mut [f64], n: usize, p: usize, g: &mut Rng)
+    requires a.len() == n * p
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * p
+    {
+        for j in 0..p
+            invariant a.len() == n * p
+        {
+            let d = below(&mut g, 19);
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            a[i * p + j] = if j == 0 { 1.0 } else { d as% f64 - 9.0 };
+        }
+    }
+}
+
+fn design(n: usize, p: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(n, p)?;
+    if is_valid(&x) {
+        fill_design(&mut x.data, n, p, &mut g);
+    }
+    Ok(x)
+}
+
+/// Factors 2, -1, 1/2, .. of the columns plus `spread` times noise, and `far` more in one
+/// observation of `every`.
+fn respond(
+    a: &[f64],
+    n: usize,
+    p: usize,
+    g: &mut Rng,
+    spread: f64,
+    every: usize,
+    far: f64,
+    y: &mut [f64],
+)
+    requires a.len() == n * p && y.len() == n
+    ensures y.len() == old(y).len()
+{
+    for i in 0..n
+        invariant y.len() == n
+    {
+        let mut u = 0.0;
+        let mut c = 2.0;
+        for j in 0..p
+            invariant y.len() == n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            u = u + c * a[i * p + j];
+            c = -0.5 * c;
+        }
+        let e = noise(&mut g);
+        let more = if every > 0 && i % every == 1 { far } else { 0.0 };
+        y[i] = u + spread * e + more;
+    }
+}
+
+fn response(x: &Matrix, g: &mut Rng, spread: f64, every: usize, far: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut y = filled(x.rows, 0.0)?;
+    if is_valid(&x) && y.len() == x.rows {
+        respond(&x.data, x.rows, x.cols, &mut g, spread, every, far, &mut y);
+    }
+    Ok(y)
+}
+
+/// Whole numbers, so that many residuals are equal.
+fn round_all(y: &mut [f64]) {
+    for i in 0..y.len() {
+        y[i] = f64_floor(y[i] + 0.5);
+    }
+}
+
+fn scale_all(y: &mut [f64], c: f64) {
+    for i in 0..y.len() {
+        y[i] = c * y[i];
+    }
+}
+
+/// Column `j` becomes `c` times column `k`.
+fn mix(a: &mut Matrix, j: usize, c: f64, k: usize) {
+    let (n, p) = (a.rows, a.cols);
+    if !is_valid(&a) || j >= p || k >= p {
+        return;
+    }
+    mix_of(&mut a.data, n, p, j, c, k);
+}
+
+fn mix_of(a: &mut [f64], n: usize, p: usize, j: usize, c: f64, k: usize)
+    requires a.len() == n * p && j < p && k < p
+{
+    for i in 0..n
+        invariant a.len() == n * p
+    {
+        proof {
+            cell_fits(i as int, j as int, n as int, p as int);
+            cell_fits(i as int, k as int, n as int, p as int);
+        }
+        a[i * p + j] = c * a[i * p + k];
+    }
+}
+
+// M-estimates
+
+fn with_constant(kind: Kind, c: f64) -> Options {
+    let mut o = defaults(kind);
+    o.constant = Some(c);
+    o
+}
+
+fn robust(seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed +% 100);
+    let p = 2 + (seed % 3) as usize;
+    let x = design(16 + 2 * p, p, &mut g)?;
+    let y = response(&x, &mut g, 1.0, 5, 40.0)?;
+    show_robust("huber", seed, &x, &y, defaults(Kind::Huber))?;
+    show_robust("bisquare", seed, &x, &y, defaults(Kind::Bisquare))?;
+    if seed % 4 == 2 {
+        show_robust("huber_two", seed, &x, &y, with_constant(Kind::Huber, 2.0))?;
+        show_robust("bisquare_six", seed, &x, &y, with_constant(Kind::Bisquare, 6.0))?;
+    }
+    Ok(())
+}
+
+fn hard_robust() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(150);
+    let x = design(24, 4, &mut g)?;
+    let y = response(&x, &mut g, 1.0, 6, 30.0)?;
+    let mut twice = ml_matrix::copied(&x)?;
+    mix(&mut twice, 2, 3.0, 1);
+    show_robust("twice", 0, &twice, &y, defaults(Kind::Huber))?;
+    show_robust("twice", 1, &twice, &y, defaults(Kind::Bisquare))?;
+    let mut far = ml_vec::copied(&y)?;
+    scale_all(&mut far, 1.0e200);
+    show_robust("scales", 0, &x, &far, defaults(Kind::Huber))?;
+    scale_all(&mut far, 1.0e-300);
+    scale_all(&mut far, 1.0e-150);
+    show_robust("scales", 1, &x, &far, defaults(Kind::Bisquare))?;
+    // Nineteen of twenty-four observations are on a plane.
+    let mut on = response(&x, &mut g, 0.0, 5, 20.0)?;
+    show_robust("exact", 0, &x, &on, defaults(Kind::Huber))?;
+    show_robust("exact", 1, &x, &on, defaults(Kind::Bisquare))?;
+    on = response(&x, &mut g, 0.0, 0, 0.0)?;
+    show_robust("exact", 2, &x, &on, defaults(Kind::Huber))?;
+    let zero = filled(24, 0.0)?;
+    show_robust("exact", 3, &x, &zero, defaults(Kind::Huber))?;
+    // One observation, and as many as columns.
+    let one = design(1, 1, &mut g)?;
+    let own = filled(1, 3.0)?;
+    show_robust("exact", 4, &one, &own, defaults(Kind::Huber))?;
+    let square = design(3, 3, &mut g)?;
+    let three = response(&square, &mut g, 1.0, 0, 0.0)?;
+    show_robust("exact", 5, &square, &three, defaults(Kind::Bisquare))?;
+    // Only a constant: the location of a sample.
+    let level = design(15, 1, &mut g)?;
+    let sample = response(&level, &mut g, 1.0, 4, 9.0)?;
+    show_robust("location", 0, &level, &sample, defaults(Kind::Huber))?;
+    show_robust("location", 1, &level, &sample, defaults(Kind::Bisquare))
+}
+
+// Theil and Sen
+
+fn lines(seed: u64, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed +% 200);
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..n {
+        let d = below(&mut g, 40);
+        let u = uniform(&mut g);
+        let v = d as% f64 + if seed % 2 == 0 { u } else { 0.0 };
+        let e = noise(&mut g);
+        ml_vec::push(&mut x, v)?;
+        ml_vec::push(&mut y, 1.5 * v - 4.0 + e + if i % 5 == 2 { 30.0 } else { 0.0 })?;
+    }
+    if seed % 3 == 0 {
+        round_all(&mut y);
+    }
+    show_line("line", seed, &x, &y)
+}
+
+fn tied_lines() -> Result<(), Error>
+    uses io, alloc
+{
+    let two = [1.0, 3.0];
+    let other = [5.0, 4.0];
+    show_line("line_tied", 0, &two, &other)?;
+    let x = [0.0, 0.0, 1.0, 1.0, 1.0, 2.0];
+    let y = [1.0, 3.0, 2.0, 2.0, 5.0, -1.0];
+    show_line("line_tied", 1, &x, &y)?;
+    let flat = [7.0, 7.0, 7.0, 7.0, 7.0, 7.0];
+    show_line("line_tied", 2, &x, &flat)?;
+    // Few different slopes among very many pairs.
+    let mut a: Vec<f64> = vec_new();
+    let mut b: Vec<f64> = vec_new();
+    let mut g = seeded(210);
+    for i in 0..600usize {
+        let u = below(&mut g, 2);
+        let v = below(&mut g, 3);
+        ml_vec::push(&mut a, u as% f64)?;
+        ml_vec::push(&mut b, v as% f64)?;
+    }
+    show_line("line_tied", 3, &a, &b)?;
+    // Nearly all `x` are equal.
+    let mut c = filled(600, 2.0)?;
+    if c.len() > 5 {
+        c[5] = 3.0;
+    }
+    show_line("line_tied", 4, &c, &b)
+}
+
+// Quantiles
+
+fn quantiles(seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed +% 300);
+    let p = 1 + (seed % 4) as usize;
+    let x = design(9 + (seed % 3) as usize, p, &mut g)?;
+    let mut y = response(&x, &mut g, 2.0, 4, 11.0)?;
+    let tau = [0.1, 0.25, 0.5, 0.8125, 0.9];
+    show_quantiles("quantile", seed, &x, &y, &tau)?;
+    // Whole numbers put more observations on the fit than it needs.
+    round_all(&mut y);
+    show_quantiles("quantile_tied", seed, &x, &y, &tau)
+}
+
+fn hard_quantiles() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(350);
+    let tau = [0.5, 0.2, 0.95];
+    let x = design(12, 3, &mut g)?;
+    let mut y = response(&x, &mut g, 1.0, 5, 9.0)?;
+    let mut twice = ml_matrix::copied(&x)?;
+    mix(&mut twice, 1, -2.0, 0);
+    show_quantiles("quantile_twice", 0, &twice, &y, &tau)?;
+    let zero = filled(12, 0.0)?;
+    show_quantiles("quantile_flat", 0, &x, &zero, &tau)?;
+    let on = response(&x, &mut g, 0.0, 0, 0.0)?;
+    show_quantiles("quantile_flat", 1, &x, &on, &tau)?;
+    scale_all(&mut y, 1.0e250);
+    show_quantiles("quantile_scales", 0, &x, &y, &tau)?;
+    scale_all(&mut y, 1.0e-300);
+    scale_all(&mut y, 1.0e-200);
+    show_quantiles("quantile_scales", 1, &x, &y, &tau)?;
+    let one = design(1, 1, &mut g)?;
+    let own = filled(1, 3.0)?;
+    show_quantiles("quantile_one", 0, &one, &own, &tau)?;
+    // More columns than observations.
+    let wide = design(4, 6, &mut g)?;
+    let four = response(&wide, &mut g, 1.0, 0, 0.0)?;
+    show_quantiles("quantile_one", 1, &wide, &four, &tau)
+}
+
+fn long_quantiles() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(360);
+    let tau = [0.05, 0.3, 0.5, 0.75, 0.99];
+    let x = design(400, 5, &mut g)?;
+    let mut y = response(&x, &mut g, 1.0, 9, 20.0)?;
+    show_quantiles("quantile_long", 0, &x, &y, &tau)?;
+    round_all(&mut y);
+    show_quantiles("quantile_long", 1, &x, &y, &tau)
+}
+
+// Refusals
+
+fn refused<T>(f: Result<T, Error>, want: Error) -> bool {
+    match f {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = zeros(3, 1)?;
+    let two = [1.0, 2.0];
+    let three = [1.0, 2.0, 4.0];
+    let bad = [1.0, 0.0 / 0.0, 2.0];
+    let same = [2.0, 2.0, 2.0];
+    let huge = [-1.0e308, 1.0e308, 0.0];
+    let o = defaults(Kind::Huber);
+    let mut zero = o;
+    zero.constant = Some(0.0);
+    let q = ml_model_quantile::defaults();
+    let half = [0.5];
+    let end = [0.5, 1.0];
+    let none: [f64; 0] = [];
+    r.expect("robust, lengths", refused(ml_model_robust::fit(&x, &two, &o), Error::Shape));
+    r.expect("robust, NaN", refused(ml_model_robust::fit(&x, &bad, &o), Error::Domain));
+    r.expect("robust, constant", refused(ml_model_robust::fit(&x, &three, &zero), Error::Domain));
+    r.expect("line, lengths", refused(ml_model_theil::fit(&two, &three), Error::Shape));
+    r.expect("line, NaN", refused(ml_model_theil::fit(&three, &bad), Error::Domain));
+    r.expect("line, equal", refused(ml_model_theil::fit(&same, &three), Error::Domain));
+    r.expect("line, empty", refused(ml_model_theil::fit(&none, &none), Error::Domain));
+    r.expect("line, range", refused(ml_model_theil::fit(&three, &huge), Error::Domain));
+    let steep = [0.0, 1.0e20, 2.0e20];
+    let near = [0.0, 1.0e-300, 2.0e-300];
+    r.expect("line, slope", refused(ml_model_theil::fit(&near, &steep), Error::Domain));
+    r.expect(
+        "quantile, lengths",
+        refused(ml_model_quantile::fit(&x, &two, &half, &q), Error::Shape),
+    );
+    r.expect("quantile, NaN", refused(ml_model_quantile::fit(&x, &bad, &half, &q), Error::Domain));
+    r.expect("quantile, 1", refused(ml_model_quantile::fit(&x, &three, &end, &q), Error::Domain));
+    let f = ml_model_quantile::fit(&x, &three, &none, &q)?;
+    r.expect("no probabilities", f.coefficients.rows == 0 && f.coefficients.cols == 1);
+    Ok(())
+}

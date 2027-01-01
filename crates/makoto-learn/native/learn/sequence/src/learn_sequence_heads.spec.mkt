@@ -1,0 +1,56 @@
+use learn_failure::Failure;
+use learn_sequence_decoder::{Context, Head};
+
+// Learn clipped affine heads from observed rows. Every function takes one context for each
+// sequence, in the same order. Sequences without a context do not count.
+
+/// The head that gives the length of every sequence, as its low byte, or `None` when no
+/// combination of up to `width` coefficients does.
+pub fn lengths(labels: &[Vec<Vec<u8>>], contexts: &[Context], width: usize) -> Result<
+    Option<Head>,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(Some(h)) => h.weights.len() == width,
+        _ => true,
+    };
+
+example lengths([[[5], [6]]], [[2, 0, 0, 0]], 1) == Ok(Some(Head { weights: [0], bias: 2 }));
+example lengths([[[5], [6]]], [[2, 0, 0, 0]], 1) != Ok(Some(Head { weights: [], bias: 2 }));
+
+/// Fit the initial heads using examples with an observed first row, one for each channel.
+pub fn first_rows(
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    channels: usize,
+) -> Result<Vec<Head>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == channels,
+        Err(_) => true,
+    };
+
+example first_rows([[[5], [6]]], [[2, 0, 0, 0]], 1, 1) == Ok([Head { weights: [0], bias: 5 }]);
+example first_rows([[[5], [6]]], [[2, 0, 0, 0]], 1, 1) != Ok([]);
+
+/// Teacher-forced update, excluding any unobserved terminal row. The heads see the previous row
+/// only if `recurrent` is set.
+pub fn steps(
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    channels: usize,
+    recurrent: bool,
+) -> Result<Vec<Head>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == channels,
+        Err(_) => true,
+    };
+
+example steps([[[5], [6]]], [[2, 0, 0, 0]], 1, 1, true) == Ok(
+    [Head { weights: [0, 0, 0], bias: 6 }],
+);
+example steps([[[5], [6]]], [[2, 0, 0, 0]], 1, 1, true) != Ok([]);

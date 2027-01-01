@@ -1,0 +1,215 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+use arena::fail;
+
+// The parser keeps its own stack, so nested input cannot exhaust the stack of
+// the process. A frame belongs to one rule of the grammar. The rule's step
+// function reads tokens, and then either asks for a child, asks to be called
+// again in another state, or is done. A finished child becomes the frame's
+// node when it has none, and otherwise the last child of that node.
+
+pub const RULE: usize = 0;
+pub const ARG: usize = 1;
+pub const NODE: usize = 2;
+pub const STATE: usize = 3;
+pub const UP: usize = 4;
+pub const DOWN: usize = 5;
+pub const WANT: usize = 6;
+pub const DEPTH: usize = 7;
+pub const KEEP: usize = 8;
+pub const COUNT: usize = 9;
+pub const FRAME_SIZE: usize = 10;
+
+pub const DONE: usize = 0;
+pub const AGAIN: usize = 1;
+
+// Rules that count as one level of nesting.
+pub const TYPE: usize = 2;
+pub const PATTERN: usize = 3;
+pub const EXPR: usize = 4;
+pub const BLOCK: usize = 5;
+// Rules that do not. A condition after `else` does, and has the argument 1.
+pub const LEVELS: usize = 6;
+pub const ARGUMENT: usize = 6;
+pub const FIELD_VALUE: usize = 7;
+pub const LINK: usize = 8;
+pub const BINDER: usize = 9;
+pub const IF: usize = 10;
+pub const IF_LET: usize = 11;
+pub const MATCH: usize = 12;
+pub const ARM: usize = 13;
+pub const FIELD_PATTERN: usize = 14;
+pub const STATEMENT: usize = 15;
+pub const CLAUSES: usize = 16;
+pub const CLAUSE: usize = 17;
+pub const ITEM: usize = 18;
+pub const GENERICS: usize = 19;
+pub const PARAMETER: usize = 20;
+pub const PARAMS: usize = 21;
+pub const PARAM: usize = 22;
+pub const RETURNS: usize = 23;
+pub const MEMBER: usize = 24;
+pub const VARIANT: usize = 25;
+pub const EXAMPLE_ARGUMENT: usize = 26;
+pub const SECTION: usize = 27;
+pub const FILE: usize = 28;
+
+// The argument of an expression. Its low four bits are the weakest operator
+// that the expression may contain outside its own delimiters.
+pub const LOWEST: usize = 2;
+pub const NO_RECORD: usize = 16;
+
+pub fn here(m: &[usize]) -> usize {
+    return global(&m, arena::TOKENS) +% global(&m, arena::CURSOR) *% 4;
+}
+
+// The kind of a token ahead of the cursor. Beyond the table it is FINISH.
+pub fn ahead(m: &[usize], distance: usize) -> usize {
+    let at: usize = global(&m, arena::CURSOR) +% distance;
+    if at >= global(&m, arena::TOKEN_COUNT) { return 0; }
+    return get(&m, global(&m, arena::TOKENS) +% at *% 4, 0);
+}
+
+pub fn look(m: &[usize]) -> usize { return ahead(&m, 0); }
+
+pub fn bump(m: &mut [usize]) {
+    let at: usize = global(&m, arena::CURSOR);
+    if at < global(&m, arena::TOKEN_COUNT) { set_global(&mut m, arena::CURSOR, at +% 1); }
+}
+
+pub fn accept(m: &mut [usize], kind: usize) -> bool {
+    if look(&m) != kind { return false; }
+    bump(&mut m);
+    return true;
+}
+
+pub fn wrong(m: &mut [usize], reason: usize) {
+    let token: usize = here(&m);
+    fail(&mut m, reason, token);
+}
+
+pub fn expect(m: &mut [usize], kind: usize) {
+    if look(&m) == kind { bump(&mut m); }
+    else { wrong(&mut m, faults::SYNTAX); }
+}
+
+// The word number of the name at the cursor, or zero.
+pub fn code(m: &[usize]) -> usize {
+    if look(&m) != scanner::IDENT { return 0; }
+    return get(&m, get(&m, here(&m), scanner::NAME), scanner::CODE);
+}
+
+// Whether a word names a built-in type or one of its values and is therefore
+// never the name of something else.
+pub fn taken(word: usize) -> bool {
+    return (word >= words::BOOL && word <= words::STR) || word == words::SEQ || (word >= words::OPTION && word <= words::NONE);
+}
+
+// A name that a program can give. The text of the compiler declares the
+// built-in names in the same way.
+pub fn name(m: &mut [usize]) -> usize {
+    if taken(code(&m)) && get(&m, here(&m), scanner::START) >= global(&m, arena::PROGRAM_AT) { wrong(&mut m, faults::RESERVED); }
+    return segment(&mut m);
+}
+
+// A name inside a path, which may be a built-in one.
+pub fn segment(m: &mut [usize]) -> usize {
+    if look(&m) != scanner::IDENT {
+        wrong(&mut m, faults::NAME);
+        return 0;
+    }
+    if code(&m) == words::UNDERSCORE { wrong(&mut m, faults::NAME); }
+    let found: usize = get(&m, here(&m), scanner::NAME);
+    bump(&mut m);
+    return found;
+}
+
+// A type closes with one `>` at a time. The rest of a longer operator stays
+// at the cursor as a token of its own.
+pub fn close_angle(m: &mut [usize]) {
+    let kind: usize = look(&m);
+    let token: usize = here(&m);
+    let mut rest: usize = 0;
+    if kind == 62 { bump(&mut m); return; }
+    if kind == scanner::SHIFT_RIGHT { rest = 62; }
+    if kind == scanner::MORE_EQ { rest = 61; }
+    if kind == scanner::SHR_EQ { rest = scanner::MORE_EQ; }
+    if rest == 0 { wrong(&mut m, faults::SYNTAX); return; }
+    let start: usize = get(&m, token, scanner::START);
+    put(&mut m, token, scanner::KIND, rest);
+    put(&mut m, token, scanner::START, start +% 1);
+}
+
+pub fn closes(m: &[usize]) -> bool {
+    let kind: usize = look(&m);
+    return kind == 62 || kind == scanner::SHIFT_RIGHT || kind == scanner::MORE_EQ || kind == scanner::SHR_EQ;
+}
+
+pub fn ask(m: &mut [usize], f: usize, state: usize, rule: usize, arg: usize) -> usize {
+    put(&mut m, f, STATE, state);
+    put(&mut m, f, WANT, arg);
+    return rule;
+}
+
+pub fn again(m: &mut [usize], f: usize, state: usize) -> usize {
+    put(&mut m, f, STATE, state);
+    return AGAIN;
+}
+
+pub fn refuse(m: &mut [usize], reason: usize) -> usize {
+    wrong(&mut m, reason);
+    return DONE;
+}
+
+// Give the frame a new node at the cursor.
+pub fn open(m: &mut Vec<usize>, f: usize, kind: usize) -> usize {
+    let token: usize = here(&m);
+    let made: usize = tree::node(&mut m, kind, token);
+    put(&mut m, f, NODE, made);
+    return made;
+}
+
+// Give the frame a new node whose first child is the old one.
+pub fn wrap(m: &mut Vec<usize>, f: usize, kind: usize) -> usize {
+    let inner: usize = get(&m, f, NODE);
+    let made: usize = open(&mut m, f, kind);
+    tree::adopt(&mut m, made, inner);
+    return made;
+}
+
+pub fn absent(m: &mut Vec<usize>, f: usize) {
+    let token: usize = here(&m);
+    let made: usize = tree::node(&mut m, tree::NOTHING, token);
+    let parent: usize = get(&m, f, NODE);
+    tree::adopt(&mut m, parent, made);
+}
+
+pub fn receive(m: &mut [usize], f: usize, child: usize) {
+    let mine: usize = get(&m, f, NODE);
+    if mine == 0 { put(&mut m, f, NODE, child); }
+    else { tree::adopt(&mut m, mine, child); }
+}
+
+// A frame below `up`, reusing the one that an earlier child has left there.
+pub fn push(m: &mut Vec<usize>, up: usize, rule: usize, arg: usize) -> usize {
+    let mut f: usize = get(&m, up, DOWN);
+    if f == 0 {
+        f = take(&mut m, FRAME_SIZE);
+        put(&mut m, up, DOWN, f);
+        put(&mut m, f, UP, up);
+    }
+    let mut depth: usize = get(&m, up, DEPTH);
+    if rule < LEVELS || (arg == 1 && (rule == IF || rule == IF_LET)) { depth = depth +% 1; }
+    put(&mut m, f, RULE, rule);
+    put(&mut m, f, ARG, arg);
+    put(&mut m, f, NODE, 0);
+    put(&mut m, f, STATE, 0);
+    put(&mut m, f, DEPTH, depth);
+    put(&mut m, f, KEEP, 0);
+    put(&mut m, f, COUNT, 0);
+    if depth > 64 { wrong(&mut m, faults::DEEP); }
+    return f;
+}

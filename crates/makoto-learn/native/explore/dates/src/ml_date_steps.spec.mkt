@@ -1,0 +1,160 @@
+use ml_date_moment::{Moment, Unit, clocked};
+use ml_error::Error;
+
+/// Periods that divide time: hours, days, weeks, months and their multiples. They number the
+/// moments for grouping, and their beginnings are where a moment is rounded to.
+
+#[derive(Copy)]
+pub enum Every {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    /// From Monday to Sunday.
+    Week,
+    Month,
+    /// Three months from January, April, July or October.
+    Quarter,
+    Year,
+}
+
+/// Periods of `count` seconds, days, months and so on, one after the other.
+///
+/// Seconds to days are counted from midnight before 1 January 1970, so that a number of hours that
+/// divides 24 starts anew each midnight. Weeks are counted from Monday, 29 December 1969. Months
+/// to years are counted from January of year 0, so that ten years begin in years that end in 0.
+#[derive(Copy)]
+pub struct Step {
+    /// From 1 to 10^9.
+    pub count: i64,
+    pub every: Every,
+    /// How much later than that each period begins: in seconds for seconds, minutes and hours, in
+    /// days for days and weeks, and in months for months, quarters and years. -1 lets weeks begin
+    /// on Sunday, and 3 lets years begin in April. At most 10^10 in magnitude.
+    pub shift: i64,
+}
+
+/// One period after the other without a shift.
+pub fn step(count: i64, every: Every) -> Step
+    ensures result.count == count && result.shift == 0;
+
+example step(15, Every::Minute) == Step { count: 15, every: Every::Minute, shift: 0 };
+example step(15, Every::Minute) != Step { count: 15, every: Every::Minute, shift: 1 };
+
+/// The number of the period that holds `m`. Consecutive periods have consecutive numbers.
+/// `Error::Domain` for a step beyond the ranges that `Step` states, and for a moment beyond
+/// `ml_date::FIRST_DAY` and `LAST_DAY` or with a `nano` that is no time of a day.
+pub fn period(m: Moment, s: Step) -> Result<i64, Error>
+    ensures s.count < 1 || s.count > 1000000000 ==> is_err(result);
+
+example period(
+    Moment { day: 0, nano: 3600000000000 },
+    Step { count: 1, every: Every::Hour, shift: 0 },
+) == Ok(1);
+example period(
+    Moment { day: 0, nano: 3600000000000 },
+    Step { count: 0, every: Every::Hour, shift: 0 },
+) != Ok(1);
+
+/// When period `n` begins. `Error::Domain` for a step beyond the ranges that `Step` states, and
+/// for a beginning beyond the range of days.
+pub fn begins(n: i64, s: Step) -> Result<Moment, Error>
+    ensures match result {
+        Ok(m) => clocked(m),
+        Err(_) => true,
+    };
+
+example begins(1, Step { count: 1, every: Every::Hour, shift: 0 }) == Ok(
+    Moment { day: 0, nano: 3600000000000 },
+);
+example begins(1, Step { count: 1, every: Every::Hour, shift: 0 }) != Ok(
+    Moment { day: 1, nano: -3600000000000 },
+);
+
+/// Which end of its period a moment is rounded to.
+#[derive(Copy)]
+pub enum Toward {
+    /// Where the period begins.
+    Down,
+    /// Where the next one begins, unless the moment is itself a beginning.
+    Up,
+    /// The nearer of the two, and from the middle the later one.
+    Near,
+}
+
+/// Round a moment to the beginning of a period. The errors are those of `period` and `begins`.
+pub fn rounded(m: Moment, s: Step, toward: Toward) -> Result<Moment, Error>
+    ensures match result {
+        Ok(r) => clocked(r),
+        Err(_) => true,
+    };
+
+example rounded(
+    Moment { day: 0, nano: 7 },
+    Step { count: 1, every: Every::Month, shift: 0 },
+    Toward::Up,
+) == Ok(Moment { day: 31, nano: 0 });
+example rounded(
+    Moment { day: 0, nano: 7 },
+    Step { count: 1, every: Every::Month, shift: 0 },
+    Toward::Up,
+) != Ok(Moment { day: 31, nano: -1 });
+
+/// The beginnings of all periods from the one that holds `low` to the one after that with `high`,
+/// as counts of `u` for a histogram or an axis. There is one more than there are periods.
+///
+/// `Error::Domain` when `high` is before `low`, and when a beginning is no whole number of `u`, as
+/// for hours in days. `Error::Limit` for more than `most` periods.
+pub fn edges(low: i64, high: i64, u: Unit, s: Step, most: usize) -> Result<Vec<i64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= 2,
+        Err(_) => true,
+    };
+
+example edges(3, 40, Unit::Day, Step { count: 1, every: Every::Month, shift: 0 }, 5) == Ok(
+    [0, 31, 59],
+);
+example edges(3, 40, Unit::Day, Step { count: 1, every: Every::Month, shift: 0 }, 5) != Ok([0]);
+
+/// The number of the period for each entry of `counts`. An entry whose `valid` is false gets 0.
+/// `Error::Shape` when the lengths differ. The other errors are those of `period`.
+pub fn periods(counts: &[i64], valid: &[bool], u: Unit, s: Step) -> Result<Vec<i64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == counts.len(),
+        Err(_) => true,
+    };
+
+example periods([40], [true], Unit::Day, Step { count: 1, every: Every::Year, shift: 0 }) == Ok(
+    [1970],
+);
+example periods([40], [true], Unit::Day, Step { count: 1, every: Every::Year, shift: 0 }) != Ok([]);
+
+/// `rounded` for each entry of `counts`, in the same unit. An entry whose `valid` is false gets 0.
+/// `Error::Shape` when the lengths differ, and `Error::Domain` when a result is no whole number of
+/// `u`.
+pub fn rounded_all(counts: &[i64], valid: &[bool], u: Unit, s: Step, toward: Toward) -> Result<
+    Vec<i64>,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == counts.len(),
+        Err(_) => true,
+    };
+
+example rounded_all(
+    [40],
+    [true],
+    Unit::Day,
+    Step { count: 1, every: Every::Month, shift: 0 },
+    Toward::Down,
+) == Ok([31]);
+example rounded_all(
+    [40],
+    [true],
+    Unit::Day,
+    Step { count: 1, every: Every::Month, shift: 0 },
+    Toward::Down,
+) != Ok([]);

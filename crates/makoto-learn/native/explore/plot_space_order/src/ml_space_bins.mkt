@@ -1,0 +1,148 @@
+use ml_real::{clamp, max, min};
+use ml_vec::filled;
+
+pub fn entry(list: &[usize], i: usize) -> usize {
+    if i < list.len() { list[i] } else { 0 }
+}
+
+fn is_used(r: Rect) -> bool {
+    r.left < r.right
+}
+
+/// The most squares of a table.
+const LARGEST: f64 = 16000000.0;
+
+pub fn bins(boxes: &[Rect]) -> Result<Bins, Error> {
+    let mut whole = Rect { left: 1e300, bottom: 1e300, right: -1e300, top: -1e300 };
+    let mut sides: f64 = 0.0;
+    let mut n: f64 = 0.0;
+    for i in 0..boxes.len() {
+        let r = boxes[i];
+        if is_used(r) {
+            whole.left = min(whole.left, r.left);
+            whole.bottom = min(whole.bottom, r.bottom);
+            whole.right = max(whole.right, r.right);
+            whole.top = max(whole.top, r.top);
+            sides += (r.right - r.left + r.top - r.bottom) / 2.0;
+            n += 1.0;
+        }
+    }
+    if n == 0.0 {
+        whole = Rect { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 };
+    }
+    let w = whole.right - whole.left;
+    let h = whole.top - whole.bottom;
+    let least = f64_sqrt(w * h / min(2.0 * n + 1.0, LARGEST));
+    // A flat strip of rectangles needs squares along its length only.
+    let mut step = max(max(sides / max(n, 1.0), least), (w + h) / min(2.0 * n + 1.0, LARGEST));
+    if !(step > 1e-9) {
+        step = 1.0;
+    }
+    let wide: usize = clamp(f64_ceil(w / step), 1.0, LARGEST) as% usize;
+    let high: usize = clamp(f64_ceil(h / step), 1.0, LARGEST) as% usize;
+    let Some(count) = ml_vec::product(wide, high) else {
+        return Err(Error::Limit);
+    };
+    if count > 100000000 {
+        return Err(Error::Limit);
+    }
+    let mut out = Bins {
+        left: whole.left,
+        bottom: whole.bottom,
+        step: step,
+        wide: wide,
+        high: high,
+        starts: vec_new(),
+        items: vec_new(),
+    };
+    let mut starts = filled(count + 1, 0usize)?;
+    count_all(&out, &boxes, &mut starts);
+    let total = summed(&mut starts);
+    let mut items = filled(total, 0usize)?;
+    let mut next = ml_vec::copied(&starts)?;
+    sort_in(&out, &boxes, &mut next, &mut items);
+    out.starts = starts;
+    out.items = items;
+    Ok(out)
+}
+
+fn index_of(x: f64, step: f64, n: usize) -> usize {
+    let i: usize = f64_floor(max(x, 0.0) / step) as% usize;
+    if i < n { i } else { n -% 1 }
+}
+
+pub fn column(b: &Bins, x: f64) -> usize {
+    index_of(x - b.left, b.step, b.wide)
+}
+
+pub fn row(b: &Bins, y: f64) -> usize {
+    index_of(y - b.bottom, b.step, b.high)
+}
+
+/// Count in `starts[k + 1]` the rectangles in square `k`.
+fn count_all(b: &Bins, boxes: &[Rect], starts: &mut [usize]) {
+    for i in 0..boxes.len() {
+        if is_used(boxes[i]) {
+            count_one(&b, boxes[i], &mut starts);
+        }
+    }
+}
+
+fn count_one(b: &Bins, r: Rect, starts: &mut [usize]) {
+    let from = column(&b, r.left);
+    let to = column(&b, r.right);
+    let low = row(&b, r.bottom);
+    let high = row(&b, r.top);
+    if low > high || from > to || high >= 100000000 || to >= 100000000 {
+        return;
+    }
+    for i in low..high + 1 {
+        for j in from..to + 1 {
+            let k: usize = i *% b.wide +% j +% 1;
+            if k < starts.len() {
+                starts[k] = starts[k] +% 1;
+            }
+        }
+    }
+}
+
+/// Turn counts into starts, and return the sum.
+fn summed(starts: &mut [usize]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..starts.len() {
+        n = n +% starts[i];
+        starts[i] = n;
+    }
+    n
+}
+
+/// Put the numbers of the rectangles in their places. `next[k]` is the next free one of square `k`.
+fn sort_in(b: &Bins, boxes: &[Rect], next: &mut [usize], items: &mut [usize]) {
+    for i in 0..boxes.len() {
+        if is_used(boxes[i]) {
+            sort_one(&b, boxes[i], i, &mut next, &mut items);
+        }
+    }
+}
+
+fn sort_one(b: &Bins, r: Rect, n: usize, next: &mut [usize], items: &mut [usize]) {
+    let from = column(&b, r.left);
+    let to = column(&b, r.right);
+    let low = row(&b, r.bottom);
+    let high = row(&b, r.top);
+    if low > high || from > to || high >= 100000000 || to >= 100000000 {
+        return;
+    }
+    for i in low..high + 1 {
+        for j in from..to + 1 {
+            let k: usize = i *% b.wide +% j;
+            if k < next.len() {
+                let at = next[k];
+                if at < items.len() {
+                    items[at] = n;
+                }
+                next[k] = at +% 1;
+            }
+        }
+    }
+}

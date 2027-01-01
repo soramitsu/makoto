@@ -1,0 +1,137 @@
+// The HPACK, Huffman and frame functions of the library under test. Their
+// answers become lines of text that the checks compare.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use report::Report;
+use report::hex;
+use report::count;
+use lists::built;
+
+/// Decode a header block with the library's table.
+pub fn decode(r: &mut Report, table: &mut hpack::Table, block: &[u8]) -> Vec<u8> uses io, alloc {
+    report::call(&mut r, b"D", &block);
+    let mut fields = [0u8; 65535];
+    let read = hpack::decode_block(&mut table, &block, &mut fields, 0, 16384);
+    let mut out = writer();
+    if read.status != hpack::DECODED {
+        put(&mut out, b"rejected");
+        return built(&mut out);
+    }
+    if report::damaged(&r) { fields[4] = fields[4] ^ 1; }
+    let mut entries = writer();
+    let mut entry = [0u8; 8200];
+    for i in 1usize..hpack::table_len(&table) + 1 {
+        let size = hpack::table_entry(&table, i as u64, &mut entry, 0);
+        put(&mut entries, &entry[0..size]);
+    }
+    let list = built(&mut entries);
+    decoded(hpack::table_size(&table), &fields[0..read.used], &list)
+}
+
+/// The line for a decoded block: the size of the table, the fields and the
+/// entries of the table.
+pub fn decoded(size: usize, fields: &[u8], entries: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"ok");
+    count(&mut out, size);
+    put(&mut out, b" ");
+    hex(&mut out, &fields);
+    put(&mut out, b" ");
+    hex(&mut out, &entries);
+    built(&mut out)
+}
+
+/// Encode a list. The first byte of the call holds the choices: 1 allows
+/// Huffman strings, 2 starts with a size update to 0.
+pub fn encode(r: &mut Report, call: &[u8]) -> Vec<u8> uses io, alloc {
+    report::call(&mut r, b"E", &call);
+    let mut out = [0u8; 65535];
+    let size = hpack::encode_block(&call, 1, call.len(), &mut out, 0, call[0] % 2 == 1, call[0] >= 2);
+    if report::damaged(&r) { out[0] = out[0] ^ 1; }
+    let mut bytes = writer();
+    put(&mut bytes, &out[0..size]);
+    built(&mut bytes)
+}
+
+pub fn huffman_encode(r: &mut Report, data: &[u8]) -> Vec<u8> uses io, alloc {
+    report::call(&mut r, b"h", &data);
+    let mut out = [0u8; 1024];
+    let size = huffman::encode(&data, &mut out, 0);
+    if report::damaged(&r) { out[0] = out[0] ^ 1; }
+    huffman_line(huffman::encoded_len(&data), &out[0..size])
+}
+
+pub fn huffman_line(size: usize, bytes: &[u8]) -> Vec<u8> uses alloc {
+    let mut line = writer();
+    put(&mut line, b"ok");
+    count(&mut line, size);
+    put(&mut line, b" ");
+    hex(&mut line, &bytes);
+    built(&mut line)
+}
+
+pub fn huffman_decode(r: &mut Report, data: &[u8]) -> Vec<u8> uses io, alloc {
+    report::call(&mut r, b"H", &data);
+    let mut out = [0u8; 1024];
+    let most = out.len();
+    let done = huffman::decode(&data, &mut out, 0, most);
+    if report::damaged(&r) { out[0] = out[0] ^ 1; }
+    match done {
+        Some(size) => huffman_line(size, &out[0..size]),
+        None => {
+            let mut line = writer();
+            put(&mut line, b"rejected");
+            built(&mut line)
+        }
+    }
+}
+
+/// Split bytes into frames.
+pub fn frames(r: &mut Report, data: &[u8]) -> Vec<u8> uses io, alloc {
+    report::call(&mut r, b"F", &data);
+    let mut out = writer();
+    if report::damaged(&r) { put(&mut out, b" "); }
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let found = h2_frame::read_head(&data, at);
+        let mut head = h2_frame::Head { length: 0, kind: 0, flags: 0, stream: 0 };
+        match found {
+            Some(h) => { head = h; }
+            None => {
+                put(&mut out, b" rest");
+                count(&mut out, data.len() - at);
+                return built(&mut out);
+            }
+        }
+        let start = at + 9;
+        if head.length as usize > data.len() - start {
+            put(&mut out, b" partial");
+            count(&mut out, data.len() - at);
+            return built(&mut out);
+        }
+        let end = start + head.length as usize;
+        put(&mut out, b" [");
+        count(&mut out, head.length as usize);
+        count(&mut out, head.kind as usize);
+        count(&mut out, head.flags as usize);
+        count(&mut out, head.stream as usize);
+        if head.kind == h2_frame::DATA || head.kind == h2_frame::HEADERS {
+            let body = if head.kind == h2_frame::DATA { h2_frame::data_body(&data, start, end, head.flags) }
+                else { h2_frame::headers_body(&data, start, end, head.flags) };
+            if body.ok {
+                put(&mut out, b" ok");
+                count(&mut out, body.start - start);
+                count(&mut out, end - body.end);
+                count(&mut out, body.dep as usize);
+            } else {
+                put(&mut out, b" error");
+                count(&mut out, body.code as usize);
+            }
+        }
+        put(&mut out, b"]");
+        at = end;
+    }
+    built(&mut out)
+}

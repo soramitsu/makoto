@@ -1,0 +1,271 @@
+use ml_vec::extend;
+
+/// The first 32 bits of the fractional parts of the cube roots of the first 64 primes.
+const ROUND: [u32; 64] = [
+    1116352408,
+    1899447441,
+    3049323471,
+    3921009573,
+    961987163,
+    1508970993,
+    2453635748,
+    2870763221,
+    3624381080,
+    310598401,
+    607225278,
+    1426881987,
+    1925078388,
+    2162078206,
+    2614888103,
+    3248222580,
+    3835390401,
+    4022224774,
+    264347078,
+    604807628,
+    770255983,
+    1249150122,
+    1555081692,
+    1996064986,
+    2554220882,
+    2821834349,
+    2952996808,
+    3210313671,
+    3336571891,
+    3584528711,
+    113926993,
+    338241895,
+    666307205,
+    773529912,
+    1294757372,
+    1396182291,
+    1695183700,
+    1986661051,
+    2177026350,
+    2456956037,
+    2730485921,
+    2820302411,
+    3259730800,
+    3345764771,
+    3516065817,
+    3600352804,
+    4094571909,
+    275423344,
+    430227734,
+    506948616,
+    659060556,
+    883997877,
+    958139571,
+    1322822218,
+    1537002063,
+    1747873779,
+    1955562222,
+    2024104815,
+    2227730452,
+    2361852424,
+    2428436474,
+    2756734187,
+    3204031479,
+    3329325298,
+];
+
+/// The same of the square roots of the first eight primes.
+const START: [u32; 8] = [
+    1779033703,
+    3144134277,
+    1013904242,
+    2773480762,
+    1359893119,
+    2600822924,
+    528734635,
+    1541459225,
+];
+
+/// Byte `i` of the padded message, which is `first`, `second`, 128, zeros and the length in bits.
+fn byte(first: &[u8], second: &[u8], i: usize) -> u8 {
+    let a: usize = first.len();
+    let b: usize = second.len();
+    if i < a {
+        return first[i];
+    }
+    let j = i - a;
+    if j < b {
+        return second[j];
+    }
+    if j == b { 128 } else { 0 }
+}
+
+fn rotate_right(x: u32, n: u32) -> u32
+    requires 0 < n && n < 32
+{
+    (x >> n) | (x <<% (32 - n))
+}
+
+/// Mix one block into the state.
+fn mix(state: [u32; 8], block: [u32; 16]) -> [u32; 8] {
+    let mut w: [u32; 64] = [0u32; 64];
+    for i in 0..16usize {
+        w[i] = block[i];
+    }
+    for i in 16..64usize {
+        let x = w[i - 15];
+        let y = w[i - 2];
+        let s0 = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
+        let s1 = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10);
+        w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1;
+    }
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+    for i in 0..64usize {
+        let s1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
+        let t1 = h +% s1 +% ((e & f) ^ ((!e) & g)) +% ROUND[i] +% w[i];
+        let s0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
+        let t2 = s0 +% ((a & b) ^ (a & c) ^ (b & c));
+        h = g;
+        g = f;
+        f = e;
+        e = d +% t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 +% t2;
+    }
+    [
+        state[0] +% a,
+        state[1] +% b,
+        state[2] +% c,
+        state[3] +% d,
+        state[4] +% e,
+        state[5] +% f,
+        state[6] +% g,
+        state[7] +% h,
+    ]
+}
+
+/// Block `k` of the padded message, without its length.
+fn block(first: &[u8], second: &[u8], k: usize) -> [u32; 16] {
+    let mut out: [u32; 16] = [0u32; 16];
+    let mut i = k *% 64;
+    for j in 0..16usize {
+        let mut word: u32 = 0;
+        for part in 0..4usize {
+            word = (word <<% 8) | (byte(&first, &second, i) as u32);
+            i = i +% 1;
+        }
+        out[j] = word;
+    }
+    out
+}
+
+/// The state with the high byte of each word first.
+fn bytes_of(state: [u32; 8]) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    for i in 0..32usize {
+        out[i] = ((state[i / 4] >> ((24 - 8 * (i % 4)) as u32)) & 255) as u8;
+    }
+    out
+}
+
+fn hash(first: &[u8], second: &[u8]) -> [u8; 32] {
+    let n = first.len() +% second.len();
+    // One byte marks the end and eight hold the length.
+    let last = (n +% 8) / 64;
+    let mut state = START;
+    for k in 0..last {
+        let words = block(&first, &second, k);
+        state = mix(state, words);
+    }
+    let mut words = block(&first, &second, last);
+    let bits = (n as u64) *% 8;
+    words[14] = (bits >> 32) as u32;
+    words[15] = (bits & 4294967295) as u32;
+    state = mix(state, words);
+    bytes_of(state)
+}
+
+fn digit(x: u8) -> u8
+    requires x < 16
+{
+    if x < 10 { 48 + x } else { 87 + x }
+}
+
+fn put_hex(digest: [u8; 32], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    for i in 0..32usize
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte(digit(digest[i] >> 4));
+        b.byte(digit(digest[i] & 15));
+    }
+}
+
+pub fn put_hash(first: &[u8], second: &[u8], b: &mut Buffer) {
+    let digest = hash(&first, &second);
+    put_hex(digest, &mut b);
+}
+
+pub fn put_source(bytes: &[u8], b: &mut Buffer) {
+    b.text("sha256:");
+    put_hash("makoto.source.v1\0", &bytes, &mut b);
+}
+
+pub fn started() -> Hash {
+    Hash { state: START, rest: vec_new(), length: 0 }
+}
+
+/// The bytes after the blocks that `rest` and `bytes` fill together.
+fn remainder(rest: &[u8], bytes: &[u8], used: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut left: Vec<u8> = vec_new();
+    if used < rest.len() {
+        extend(&mut left, &rest[used..rest.len()])?;
+        extend(&mut left, &bytes)?;
+    } else if used - rest.len() <= bytes.len() {
+        extend(&mut left, &bytes[used - rest.len()..bytes.len()])?;
+    }
+    Ok(left)
+}
+
+pub fn add_bytes(h: &mut Hash, bytes: &[u8]) -> Result<(), Error> {
+    let blocks = (h.rest.len() +% bytes.len()) / 64;
+    let mut state = h.state;
+    let rest = mem_replace(&mut h.rest, vec_new());
+    for k in 0..blocks {
+        let words = block(&rest, &bytes, k);
+        state = mix(state, words);
+    }
+    h.state = state;
+    h.length = h.length +% bytes.len() as u64;
+    let left = remainder(&rest, &bytes, blocks *% 64);
+    match left {
+        Ok(v) => {
+            h.rest = v;
+            return Ok(());
+        }
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    }
+}
+
+pub fn put_digits(h: &Hash, b: &mut Buffer) {
+    let mut state = h.state;
+    let mut words = block(&h.rest, "", 0);
+    if h.rest.len() > 55 {
+        state = mix(state, words);
+        words = [0u32; 16];
+    }
+    let bits = h.length *% 8;
+    words[14] = (bits >> 32) as u32;
+    words[15] = (bits & 4294967295) as u32;
+    let digest = bytes_of(mix(state, words));
+    put_hex(digest, &mut b);
+}

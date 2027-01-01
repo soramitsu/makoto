@@ -127,7 +127,7 @@ Deviation: aws-lc accepts moduli up to 8192 bits; this library stops at 4096
   signatures. This is nonlinear big-number arithmetic, outside
   makoto-linear/4. It is covered by the conformance harness (RSAVP1 compared
   byte for byte with Python's `pow` on random and boundary operands, and
-  decisions compared with OpenSSL and a Python verifier).
+  decisions compared with OpenSSL and an independent verifier).
 - `limbs_to_be` has no functional contract (checker limit 5); `byte_of`'s
   per-byte contract is proved.
 - `sha2::digest` correctness is sha2's own contract, not re-proved here.
@@ -143,21 +143,31 @@ Deviation: aws-lc accepts moduli up to 8192 bits; this library stops at 4096
 
 ## Conformance (`conformance/`)
 
-- `conformance/` is a Kamotsu binary package `rsa_vectors` (it is itself
-  proved) reading length-prefixed records on stdin; `compare.py` builds the
-  corpus, runs the checked native build and compares every line.
-- Keys: generated per run with `openssl genpkey` into
-  `conformance/target/keys` and deleted afterwards (`--keep` keeps them):
-  2048, 2050, 2056, 2110, 3000, 3072, 4090, 4096 bits with e = 65537; 2048 and
-  3072 with e = 3; 2048 with e = 2^32 + 1; 2056 with e = 17; plus 2047 and 4104
-  bits (outside the range).
-- Command:
+```sh
+sh libraries/rsa/conformance/compare.sh "$LIBS"    # from the repository root
+```
 
-      /opt/homebrew/bin/python3.12 libraries/rsa/conformance/compare.py \
-          --kamotsu target/head-d5d61bd/kamotsu
+`LIBS` is a directory with the pinned `sha2`. Without it the script looks in
+`libraries/`. `BIN` names the directory of the
+[self-hosted tools](../../toolchain/README.md) and `SANITIZE=1` adds
+AddressSanitizer and UndefinedBehaviorSanitizer.
 
-  (from the makoto checkout; `--skip-build`, `--timing-trials 0`, `--seed`).
-- Last run (seed 20261218): see "Last results" below.
+[compare.sh](conformance/compare.sh) builds the
+[driver](conformance/src/main.mkt) with and without the companion contracts,
+gives it [records.gz](conformance/cases/records.gz) and compares every line
+with [answers.gz](conformance/cases/answers.gz). A line of the answers holds a
+label, a tab and what the driver must print.
+
+The files were written by `compare.py` in this directory at revision
+`924fb0a69` (`signature_cases`, `policy_cases` and `rsavp1_cases`, seed
+20261218). OpenSSL 4.1.1 made the keys and the genuine signatures, the
+answers come from an independent verifier and `pow` in Python 3.12, and
+`openssl dgst -verify` agreed on 90 of the signatures (38 valid). The keys
+were made for these files. Only their public halves were kept.
+
+Keys: 2048, 2050, 2056, 2110, 3000, 3072, 4090 and 4096 bits with e = 65537;
+2048 and 3072 with e = 3; 2048 with e = 2^32 + 1; 2056 with e = 17; and 2047
+and 4104 bits, which are outside the range.
 
 Corpus per key: genuine signatures from `openssl dgst -sha256 -sign` (default
 and exact-size policy, prehashed and message-level), flipped signature bits
@@ -181,28 +191,23 @@ boundary size (2048, 2049, 2111..2113, 2175, 2176, 3071..3073, 4031..4033,
 4095, 4096) with random, all-ones and minimal-top moduli and signatures
 0, 1, 2, n - 1, n - 2 and random, and the output-window cases.
 
-The Python verifier implements the policy and the full-block comparison
-independently (`ref_verify`); `aws_lc_key_ok` encodes the aws-lc rule with
-the 8192-bit cap and `key_ok` applies the 4096-bit cap. OpenSSL
-(`openssl dgst -verify`) cross-checks every genuine signature and a sample of
-negatives (flipped bit, PSS, e = 3 forgery, out-of-range sizes).
+The reference checked the policy and the whole block independently of the
+library. It took the aws-lc rule with its cap of 8192 bits and applied the
+4096-bit cap of this port on top.
 
 ### Last results
 
-Final run 2026-12-18, seed 20261218, `--timing-trials 0`, checked native
-build of `rsa_vectors` (1278 obligations proved, including the library and
-sha2's working tree; driver binary sha256 d275bd7f…, the same binary that was
-timed):
+Self-hosted compiler, 2026-12-31, macOS arm64, `build` and `build-checked`: all
+2,475 records matched, 158 of them accepted.
 
-- All 2477 records matched the Python reference; 158 expected accepts.
-  Keys are fresh per run, so key-dependent counts (sig-ge-n, malformed blocks
-  that happen to exceed n) vary slightly between runs (an earlier run: 2475).
-- By kind: genuine 36, genuine-bits 36, message 36, message-altered 36,
-  message-flipped 36, flipped-sig 144, wrong-digest 108, length-short /
-  length-long / length-long-tail / length-empty 36 each, policy-min 36,
-  policy-max 36, pss 36, sig-ge-n 45, sig-small 48, raw-good 12, malformed 204,
-  forgery-e3 6, outside-range 2, policy 92, rsavp1 1384.
-- OpenSSL `dgst -verify` agreed on all 90 sampled signatures (38 valid).
+By kind: genuine 36, genuine-bits 36, message 36, message-altered 36,
+message-flipped 36, flipped-sig 144, wrong-digest 108, length-short /
+length-long / length-long-tail / length-empty 36 each, policy-min 36,
+policy-max 36, pss 36, sig-ge-n 43, sig-small 48, raw-good 12, malformed 204,
+forgery-e3 6, outside-range 2, policy 92, rsavp1 1384.
+
+Earlier results with the frozen Rust compiler (2026-12-18, seed 20261218):
+
 - Mutation check: with `mont_mul`'s final reduction weakened
   (`top != 0 && ge_limbs(..)` instead of `||`, which still passes `check`),
   the harness reported 191 mismatches, the first on a genuine 2048-bit
@@ -210,8 +215,23 @@ timed):
 
 ## Performance
 
+Self-hosted compiler, 2027-01-01, Apple M1 Ultra, load average about 210, `build`, from
+`KEEP="$PWD/target/rsa" sh libraries/rsa/conformance/compare.sh "$LIBS"` and
+`sh libraries/rsa/conformance/cpu.sh "$PWD/target/rsa" 2000`:
+
+| Modulus | N | Median of 5 | Min | Max |
+| --- | --- | --- | --- | --- |
+| 2048 bits | 2000 | 1.24 ms | 1.23 ms | 1.27 ms |
+| 3072 bits | 1000 | 1.72 ms | 1.63 ms | 1.85 ms |
+| 4096 bits | 500 | 2.42 ms | 2.38 ms | 2.54 ms |
+
+The self-hosted C also checks loop invariants when the program runs, which the native build
+below does not. `build-checked` takes about the same time as `build`.
+
+Earlier results, 2026-12-18:
+
 CPU time per default verification (e = 65537, prehashed), checked native
-build (`kamotsu build`, runtime safety checks retained), Apple M1 Ultra shared
+build (the retired Rust `kamotsu build`, runtime safety checks retained), Apple M1 Ultra shared
 with other jobs (load average about 270), user + system CPU of a run of N
 verifications minus an idle run, divided by N, median of 31 runs:
 

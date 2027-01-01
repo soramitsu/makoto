@@ -1,0 +1,339 @@
+use cmd_draft::Draft;
+use cmd_rule::{At, Pick, Reads, Write};
+use cmd_site::{Ends, Pair, Site, Slot};
+use ml_text::Span;
+
+// Pieces of the rules that schedule the reads of the two arms apart from each other.
+
+/// The parts of the returned value that rules move: an argument, or one operand of the first one.
+#[derive(Copy)]
+pub enum Part {
+    First,
+    Second,
+    Left,
+    Right,
+}
+
+/// Read `part` at `first` in the first arm and at `second` in the second one.
+pub fn pick(site: Option<Site>, part: Part, first: At, second: At) -> Pick
+    ensures result.first == first && result.second == second;
+
+example pick(None, Part::First, At::Match, At::Return) == Pick {
+    at: Span { start: 0, end: 0 },
+    first: At::Match,
+    second: At::Return,
+};
+example pick(None, Part::First, At::Match, At::Return) != Pick {
+    at: Span { start: 0, end: 0 },
+    first: At::Match,
+    second: At::Match,
+};
+
+/// Save parts of the value that a true test returns.
+pub fn saved(d: &mut Draft, site: Option<Site>, picks: &[Pick], prefix: &[u8]) -> Reads
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example saved(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    [],
+    "a",
+) == Reads { shared: 0, before: [0, 0], after: [0, 0], returns: [0, 0] };
+example saved(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+    [],
+    "a",
+) != Reads { shared: 0, before: [0, 0], after: [0, 0], returns: [0, 0] };
+
+/// Save parts of the first argument of that value, and return the argument.
+pub fn operands(d: &mut Draft, site: Option<Site>, picks: &[Pick], prefix: &[u8]) -> Reads
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example operands(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    [],
+    "a",
+) == Reads { shared: 0, before: [0, 0], after: [0, 0], returns: [0, 0] };
+example operands(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+    [],
+    "a",
+) != Reads { shared: 0, before: [0, 0], after: [0, 0], returns: [0, 0] };
+
+/// The last test that returns `value` when it holds.
+pub fn ending(
+    d: &mut Draft,
+    site: Option<Site>,
+    write: Write,
+    condition: usize,
+    store: usize,
+    value: usize,
+) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example ending(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    Write::Before,
+    0,
+    0,
+    0,
+) == 0;
+example ending(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+    Write::Before,
+    0,
+    0,
+    0,
+) != 0;
+
+/// The match with these texts at the ends of its arms, and a line feed.
+pub fn fork(d: &mut Draft, site: Option<Site>, first: usize, second: usize) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example fork(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    0,
+    0,
+) == 0;
+example fork(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+    0,
+    0,
+) != 0;
+
+/// The match with a text at the end of one arm. The other arm keeps its value.
+pub fn kept(d: &mut Draft, site: Option<Site>, arm: usize, end: usize) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example kept(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    0,
+    0,
+) == 0;
+example kept(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+    0,
+    0,
+) != 0;
+
+/// Propose the text `shared` and the match that `scheduled` makes, behind the lines before the
+/// match, and inside the last exit turned around. An arm may have no statement at the slot, and
+/// then there is no proposal.
+pub fn spread(
+    d: &mut Draft,
+    site: Option<Site>,
+    family: &[u8],
+    shared: usize,
+    ends: Ends,
+    headers: Pair,
+    slot: Option<Slot>,
+)
+    uses alloc
+    ensures site == None ==> d.bodies.len() == old(d).bodies.len();
+
+example spread(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    "a",
+    0,
+    Ends { first: None, second: None },
+    Pair { first: 0, second: 0 },
+    None,
+);
+example spread(
+    Draft { bytes: [], texts: [], families: [], bodies: [1], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    "a",
+    0,
+    Ends { first: None, second: None },
+    Pair { first: 0, second: 0 },
+    None,
+) forbids ();
+
+/// The last two exits before the match as one, which tests each condition once.
+pub fn fused(d: &mut Draft, site: Option<Site>) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len();
+
+example fused(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+) == 0;
+example fused(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [1],
+        hashes: [],
+        full: true,
+    },
+    None,
+) != 0;
+
+/// The same with the text `before` at the start of the second arm, and `after` behind its first
+/// statement.
+pub fn placed(
+    d: &mut Draft,
+    site: Option<Site>,
+    family: &[u8],
+    shared: usize,
+    ends: Pair,
+    before: usize,
+    after: usize,
+)
+    uses alloc
+    ensures site == None ==> d.bodies.len() == old(d).bodies.len();
+
+example placed(
+    Draft { bytes: [], texts: [], families: [], bodies: [], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    "a",
+    0,
+    Pair { first: 0, second: 0 },
+    0,
+    0,
+);
+example placed(
+    Draft { bytes: [], texts: [], families: [], bodies: [1], hashes: [], full: true } => Draft {
+        bytes: [],
+        texts: [],
+        families: [],
+        bodies: [],
+        hashes: [],
+        full: true,
+    },
+    None,
+    "a",
+    0,
+    Pair { first: 0, second: 0 },
+    0,
+    0,
+) forbids ();
+
+/// The two operands of the first argument, and where each arm reads them.
+pub fn halves(site: Option<Site>, firsts: [At; 2], seconds: [At; 2]) -> [Pick; 2]
+    ensures result[0].first == firsts[0] && result[1].second == seconds[1];
+
+example halves(None, [At::Match; 2], [At::Return; 2]) == [Pick {
+    at: Span { start: 0, end: 0 },
+    first: At::Match,
+    second: At::Return,
+}; 2];
+example halves(None, [At::Match; 2], [At::Return; 2]) != [Pick {
+    at: Span { start: 0, end: 0 },
+    first: At::Return,
+    second: At::Return,
+}; 2];

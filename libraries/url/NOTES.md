@@ -13,8 +13,7 @@ serialization lives in a caller buffer and `Url` holds the spans of its parts.
 | `$K --package libraries/url check` | passed: 1,212 obligations proved, 0 open; 74 functions, 3 spec functions, 0 lemmas, 26 examples |
 | `$K --package libraries/url test --native` | 26 of 26 examples pass in the interpreter; 26 agree natively, 0 disagree |
 | `$K --package libraries/url/conformance build` | passed: 1,376 obligations (library and harness) |
-| `python3.12 -I -B conformance/compare.py` (full) | 966,318 records (571,571 parses, 266,547 accepted; 94,298 mutator chains; 50,169 origin pairs; 50,256 form serializations; 200,024 form bodies), 0 mismatches, 0 disagreements with Python, ~2 min |
-| `python3.12 -I -B conformance/compare.py --quick` | 79,730 records (39,793 parses, 15,920 accepted), 0 mismatches, 0 disagreements with Python, ~10 s |
+| Conformance (below) | 966,318 records (571,571 parses, 266,547 accepted; 94,298 mutator chains; 50,169 origin pairs; 50,256 form serializations; 200,024 form bodies), 0 mismatches |
 
 `$K = /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`.
 
@@ -110,21 +109,37 @@ the result does not fit the caller's buffer. Encoders refuse inputs over
 
 ## Conformance
 
-```
-cd libraries/url
-$K --package conformance build
-/opt/homebrew/bin/python3.12 -I -B conformance/compare.py --quick
-/opt/homebrew/bin/python3.12 -I -B conformance/compare.py
+```sh
+sh libraries/url/conformance/compare.sh    # from the repository root
 ```
 
-References: (1) the strict profile written with regular expressions, the WHATWG
-IPv6 parser and serializer transliterated from url 2.5.9 `host.rs`, url's
-encode sets and mutators; every output line is compared, including error codes
-and whether untouched bytes stayed untouched. (2) `urllib.parse.urlsplit` and
-`ipaddress` on every accepted URL (scheme, host or address value, port, path,
-query, fragment). (3) `urllib.parse.quote_plus(safe="*")` with `~` encoded for
-the form serializer, `parse_qsl(keep_blank_values=True, errors="replace")` on
-ASCII bodies, and `bytes.decode("utf-8", "replace")` for the lossy decoder.
+`BIN` names the directory of the [self-hosted tools](../../toolchain/README.md) and
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer to every build. The
+driver then takes about 50 times as long, because the self-hosted C checks loop invariants
+when it runs and the sanitizers keep the C compiler from simplifying those checks. With
+`SAMPLE=N` as well, only one more build has them. It reads every Nth record of each kind,
+the last and longest ones, and all refused URLs, which the shared
+[sampler](../conformance/sample/src/main.mkt) chooses.
+
+Last run, 2027-01-01, macOS arm64: both builds matched all 966,318 records (571,571
+parses with 266,547 accepted, 94,298 mutator chains, 50,169 origin pairs, 50,256 form
+serializations and 200,024 form bodies). With `SAMPLE=47` the sanitized build matched
+335,711 of them, among them all 320,672 with a refused URL. The full set has not run with
+the sanitizers.
+
+[compare.sh](conformance/compare.sh) builds the [driver](conformance/src/main.mkt) with
+and without the companion contracts and compares every line with a
+[reference](conformance/reference/src/main.mkt) that shares nothing with the library:
+the strict profile, the WHATWG IPv6 parser and serializer after url 2.5.9 `host.rs`,
+and url's encode sets, mutators and forms. A line holds the error codes and whether
+untouched bytes stayed untouched.
+
+The digests in the script are those of the Python reference that this one replaced
+(`compare.py` in this directory at revision `924fb0a69`, seed 20261218). Python 3.12's
+own parsers agreed with it on the same records: `urllib.parse.urlsplit` and `ipaddress`
+on every accepted URL (scheme, host or address value, port, path, query, fragment),
+`urllib.parse.quote_plus(safe="*")` with `~` encoded for the form serializer, and
+`parse_qsl(keep_blank_values=True, errors="replace")` on ASCII bodies.
 
 Corpus: service URLs, every byte value in host, port, path, query, fragment and
 IPv6 positions, every port 0..69,999, random URLs (half from a generator that

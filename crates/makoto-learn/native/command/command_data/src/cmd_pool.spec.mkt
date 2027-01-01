@@ -1,0 +1,70 @@
+use learn_failure::Failure;
+use learn_sample::Bounds;
+
+// The rows on which a new function has to agree with an old one. All cells stand in one vector,
+// row after row.
+
+/// Where the rows come from, by the name that a report gives it.
+#[derive(Copy)]
+pub enum Mode {
+    /// Every input of the domain.
+    Exhaustive,
+    Generated,
+    /// The file of `--inputs`.
+    Provided,
+}
+
+pub struct Pool {
+    pub cells: Vec<i64>,
+    pub count: usize,
+    pub mode: Mode,
+    /// Whether the rows are the whole domain, in whatever way they were chosen.
+    pub exhaustive: bool,
+}
+
+/// The number of different rows, or the greatest `u64` for more than that.
+pub fn domain(bounds: &[Bounds]) -> u64
+    ensures bounds.len() == 0 ==> result == 1;
+
+example domain([Bounds { min: 0, max: 255 }, Bounds { min: -1, max: 0 }]) admits 512;
+example domain([]) != 0;
+
+/// The rows for `--samples`, or all of a domain of at most 65536 rows. Generated rows hold the
+/// ends of the ranges and the rows around zero. They are distinct and in increasing order.
+pub fn drawn(bounds: &[Bounds], samples: Option<u64>) -> Result<Pool, Failure>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.mode != Mode::Provided,
+        Err(_) => true,
+    };
+
+example drawn([Bounds { min: 0, max: 1 }], None) admits Ok(
+    Pool { cells: [0, 1], count: 2, mode: Mode::Exhaustive, exhaustive: true },
+);
+example drawn([Bounds { min: 0, max: 1 }], None) forbids Ok(
+    Pool { cells: [0, 1], count: 2, mode: Mode::Provided, exhaustive: true },
+);
+
+/// The first row that is equal to an earlier one.
+pub fn repeated(cells: &[i64], width: usize) -> Result<Option<usize>, Failure>
+    uses alloc
+    ensures width == 0
+        ==> match result {
+            Ok(x) => x == None,
+            Err(_) => false,
+        };
+
+example repeated([1, 2, 1], 1) admits Ok(Some(2));
+example repeated([1, 2, 1], 0) != Ok(Some(2));
+
+/// At most `limit` of `rows` rows for a measurement of time, in increasing order with the first
+/// and the last one. The others are drawn one from each of equal parts of the table.
+pub fn spread(rows: usize, limit: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= limit,
+        Err(_) => true,
+    };
+
+example spread(3, 8) admits Ok([0, 1, 2]);
+example spread(3, 1) forbids Ok([0, 1, 2]);

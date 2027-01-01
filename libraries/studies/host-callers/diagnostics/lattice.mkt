@@ -1,310 +1,303 @@
-// Modules: polynomial_encoding mlkem768 mldsa65
-// ML-KEM, ML-DSA and polynomial codecs against rows of an operation, a
-// parameter, a source and a target. The answers come from the pinned
-// conformance files and from integer arithmetic in lattice.py.
-#[derive(Copy)]
-struct Counts {
-    encode: usize,
-    decode: usize,
-    reduced: usize,
-    small: usize,
-    large: usize,
-    compress: usize,
-    decompress: usize,
-    keys: usize,
-    sealed: usize,
-    opened: usize,
-    verified: usize,
-    ranged: usize,
+// Check the linked polynomial encodings, field transforms, ML-KEM-768 and
+// ML-DSA-65 against independent integer results and archived known answers.
+// packages: ml_kem ml_dsa module_lattice
+// append: mlkem768 mlkem768_access
+// append: mldsa65 mldsa65_access
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+const LIMIT: usize = 18446744073709551615;
+
+struct Totals {
+    encode: Calls,
+    decode: Calls,
+    reduced: Calls,
+    kem_transform: Calls,
+    dsa_transform: Calls,
+    compress: Calls,
+    decompress: Calls,
+    public_key: Calls,
+    encapsulate: Calls,
+    decapsulate: Calls,
+    verify: Calls,
+    verify_range: Calls,
 }
 
-fn word32(data: &[u8], at: usize) -> u32 {
-    return data[at] as u32 + data[at + 1] as u32 * 256 + data[at + 2] as u32 * 65536 + data[at + 3] as u32 * 16777216;
-}
-
-fn coefficients(text: &[u8]) -> [u32; 256] uses alloc {
-    let mut raw: Vec<u8> = vec_new();
-    trial::decode(&text, &mut raw);
-    assert raw.len() == 1024;
-    let mut out: [u32; 256] = [0; 256];
-    for i in 0usize..256 { out[i] = word32(&raw, 4 * i); }
-    return out;
-}
-
-fn narrow(values: &[u32; 256]) -> [u16; 256] {
-    let mut out: [u16; 256] = [0; 256];
+// 256 little-endian words.
+fn words(raw: &[u8], out: &mut [u32; 256]) -> bool {
+    if raw.len() != 1024 { return false; }
     for i in 0usize..256 {
-        assert values[i] < 65536;
-        out[i] = values[i] as u16;
+        out[i] = raw[4 * i] as u32 + raw[4 * i + 1] as u32 * 256
+            + raw[4 * i + 2] as u32 * 65536 + raw[4 * i + 3] as u32 * 16777216;
     }
-    return out;
+    true
 }
 
-// Three unrelated bytes, the packed polynomial and four unrelated bytes.
-fn encodes(values: &[u16; 256], width: u8, at: usize, packed: &[u8], some: bool, n: &mut Counts) uses io, alloc {
-    let mut out: Vec<u8> = vec_new();
-    let mut want: Vec<u8> = vec_new();
-    trial::fill(&mut out, 3, 0x5a);
-    trial::fill(&mut want, 3, 0x5a);
-    for i in 0usize..packed.len() {
-        let mut after: u8 = packed[i];
-        if !some { after = after ^ 255; }
-        let room: bool = vec_try_reserve(&mut out, 1);
-        let more: bool = vec_try_reserve(&mut want, 1);
-        assert room && more;
-        vec_push(&mut out, packed[i] ^ 255);
-        vec_push(&mut want, after);
-    }
-    trial::fill(&mut out, 4, 0xa5);
-    trial::fill(&mut want, 4, 0xa5);
-    let ok: bool = polynomial_encoding::encode(&values, width, &mut out, at);
-    trial::agree(ok == some && trial::same(&out, &want), b"polynomial_encoding::encode", n.encode);
-    n.encode += 1;
-}
-
-fn decodes(wire: &[u8], at: usize, width: u8, values: &[u16; 256], some: bool, n: &mut Counts) uses io {
-    let initial: [u16; 256] = [0x5aa5; 256];
-    let mut out: [u16; 256] = [0x5aa5; 256];
-    let ok: bool = polynomial_encoding::decode(&wire, at, width, &mut out);
-    let good: bool = (some && out == values) || (!some && out == initial);
-    trial::agree(ok == some && good, b"polynomial_encoding::decode", n.decode);
-    n.decode += 1;
-}
-
-fn residues(wire: &[u8], at: usize, values: &[u16; 256], some: bool, n: &mut Counts) uses io {
-    let mut out: [u16; 256] = [0x5aa5; 256];
-    let ok: bool = polynomial_encoding::decode12_mod_q(&wire, at, &mut out);
-    let mut good: bool = ok == some;
+fn halves(raw: &[u32; 256], out: &mut [u16; 256]) -> bool {
+    let mut fits = true;
     for i in 0usize..256 {
-        let mut want: u16 = 0x5aa5;
-        if some { want = values[i] % 3329; }
-        if out[i] != want { good = false; }
+        if raw[i] > 65535 { fits = false; } else { out[i] = raw[i] as u16; }
     }
-    trial::agree(good, b"polynomial_encoding::decode12_mod_q", n.reduced);
-    n.reduced += 1;
+    fits
 }
 
-fn packing(width: u8, source: &[u8], target: &[u8], n: &mut Counts) uses io, alloc {
-    let wide: [u32; 256] = coefficients(&source);
-    let values: [u16; 256] = narrow(&wide);
-    let mut packed: Vec<u8> = vec_new();
-    trial::decode(&target, &mut packed);
-    assert packed.len() == 32 * width as usize;
-    let mut wire: Vec<u8> = vec_new();
-    trial::fill(&mut wire, 3, 0x5a);
-    trial::append(&mut wire, &packed);
-    trial::fill(&mut wire, 4, 0xa5);
-    encodes(&values, width, 3, &packed, true, &mut n);
-    decodes(&wire, 3, width, &values, true, &mut n);
-    if width == 12 { residues(&wire, 3, &values, true, &mut n); }
+fn same_halves(a: &[u16; 256], b: &[u16; 256]) -> bool {
+    let mut same = true;
+    for i in 0usize..256 { if a[i] != b[i] { same = false; } }
+    same
+}
+
+fn same_words(a: &[u32; 256], b: &[u32; 256]) -> bool {
+    let mut same = true;
+    for i in 0usize..256 { if a[i] != b[i] { same = false; } }
+    same
+}
+
+struct Packed {
+    width: u8,
+    size: usize,
+    values: [u16; 256],
+    residues: [u16; 256],
+    before: [u8; 519],
+    wire: [u8; 519],
+}
+
+// A refused call leaves the complete destination unchanged.
+fn encoded(calls: &mut Calls, p: &Packed, values: &[u16; 256], width: u8, at: usize, ok: bool) {
+    let mut out = p.before;
+    let answer = polynomial_encoding::encode(&values, width, &mut out[0..p.size], at);
+    let same = if ok { equal(&out, &p.wire) } else { equal(&out, &p.before) };
+    probe::record(&mut calls, answer == ok && same);
+}
+
+fn decoded(calls: &mut Calls, p: &Packed, width: u8, at: usize, ok: bool) {
+    let mut out = [0x5aa5u16; 256];
+    let start = [0x5aa5u16; 256];
+    let answer = polynomial_encoding::decode(&p.wire[0..p.size], at, width, &mut out);
+    let same = if ok { same_halves(&out, &p.values) } else { same_halves(&out, &start) };
+    probe::record(&mut calls, answer == ok && same);
+}
+
+fn residue(calls: &mut Calls, p: &Packed, at: usize, ok: bool) {
+    let mut out = [0x5aa5u16; 256];
+    let start = [0x5aa5u16; 256];
+    let answer = polynomial_encoding::decode12_mod_q(&p.wire[0..p.size], at, &mut out);
+    let same = if ok { same_halves(&out, &p.residues) } else { same_halves(&out, &start) };
+    probe::record(&mut calls, answer == ok && same);
+}
+
+fn packing(t: &mut Totals, width: u8, raw: &[u32; 256], packed: &[u8]) -> bool {
+    if width < 1 || width > 16 || packed.len() != 32 * width as usize { return false; }
+    let n = packed.len();
+    let mut p = Packed {
+        width: width, size: n + 7, values: [0u16; 256], residues: [0u16; 256],
+        before: [0xa5u8; 519], wire: [0xa5u8; 519],
+    };
+    if !halves(&raw, &mut p.values) { return false; }
+    for i in 0usize..256 { p.residues[i] = p.values[i] % 3329; }
+    for i in 0usize..3 {
+        p.before[i] = 0x5a;
+        p.wire[i] = 0x5a;
+    }
+    for i in 0usize..n {
+        p.before[3 + i] = 255 - packed[i];
+        p.wire[3 + i] = packed[i];
+    }
+    encoded(&mut t.encode, &p, &p.values, width, 3, true);
+    decoded(&mut t.decode, &p, width, 3, true);
+    if width == 12 { residue(&mut t.reduced, &p, 3, true); }
     if width < 16 {
-        // One coefficient needs one bit more than the width.
-        let mut bad: [u16; 256] = values;
-        let mut limit: u16 = 1;
-        for i in 0..width as usize { limit = limit * 2; }
-        bad[255] = limit;
-        encodes(&bad, width, 3, &packed, false, &mut n);
+        let mut bad = p.values;
+        bad[255] = 1u16 << (width as u32);
+        encoded(&mut t.encode, &p, &bad, width, 3, false);
     }
-    let offsets: [usize; 4] = [8, 18446744073709551615, 0, 0];
+    let offsets: [usize; 4] = [8, LIMIT, 0, 0];
     let widths: [u8; 4] = [width, width, 0, 17];
     for i in 0usize..4 {
-        encodes(&values, widths[i], offsets[i], &packed, false, &mut n);
-        decodes(&wire, offsets[i], widths[i], &values, false, &mut n);
-        if widths[i] == 12 { residues(&wire, offsets[i], &values, false, &mut n); }
+        encoded(&mut t.encode, &p, &p.values, widths[i], offsets[i], false);
+        decoded(&mut t.decode, &p, widths[i], offsets[i], false);
+        if widths[i] == 12 { residue(&mut t.reduced, &p, offsets[i], false); }
     }
+    true
 }
 
-fn transforms(small: bool, source: &[u8], target: &[u8], n: &mut Counts) uses io, alloc {
-    let raw: [u32; 256] = coefficients(&source);
-    let turned: [u32; 256] = coefficients(&target);
-    if small {
-        let before: [u16; 256] = narrow(&raw);
-        let after: [u16; 256] = narrow(&turned);
-        let mut a: [u16; 256] = before;
-        mlkem768::trial_transform(&mut a, false);
-        trial::agree(a == after, b"mlkem768::transform", n.small);
-        mlkem768::trial_transform(&mut a, true);
-        trial::agree(a == before, b"mlkem768::transform", n.small + 1);
-        n.small += 2;
+fn transforms(t: &mut Totals, name: &[u8], raw: [u32; 256], turned: [u32; 256]) -> bool {
+    if equal(&name, b"mldsa65") {
+        let mut a = raw;
+        mldsa65::transformed(&mut a, false);
+        probe::record(&mut t.dsa_transform, same_words(&a, &turned));
+        let mut b = turned;
+        mldsa65::transformed(&mut b, true);
+        probe::record(&mut t.dsa_transform, same_words(&b, &raw));
+        return true;
+    }
+    let mut one = [0u16; 256];
+    let mut two = [0u16; 256];
+    if !equal(&name, b"mlkem768") || !halves(&raw, &mut one) || !halves(&turned, &mut two) { return false; }
+    let mut a = one;
+    mlkem768::transformed(&mut a, false);
+    probe::record(&mut t.kem_transform, same_halves(&a, &two));
+    let mut b = two;
+    mlkem768::transformed(&mut b, true);
+    probe::record(&mut t.kem_transform, same_halves(&b, &one));
+    true
+}
+
+fn rounding(t: &mut Totals, width: u8, down: bool, raw: &[u32; 256], target: &[u32; 256]) -> bool {
+    let mut value = [0u16; 256];
+    let mut want = [0u16; 256];
+    if width != 1 && width != 4 && width != 10 { return false; }
+    if !halves(&raw, &mut value) || !halves(&target, &mut want) { return false; }
+    if down {
+        mlkem768::compressed(&mut value, width);
+        probe::record(&mut t.compress, same_halves(&value, &want));
     } else {
-        let mut a: [u32; 256] = raw;
-        mldsa65::trial_transform(&mut a, false);
-        trial::agree(a == turned, b"mldsa65::transform", n.large);
-        mldsa65::trial_transform(&mut a, true);
-        trial::agree(a == raw, b"mldsa65::transform", n.large + 1);
-        n.large += 2;
+        mlkem768::decompressed(&mut value, width);
+        probe::record(&mut t.decompress, same_halves(&value, &want));
     }
+    true
 }
 
-fn rounding(up: bool, width: u8, source: &[u8], target: &[u8], n: &mut Counts) uses io, alloc {
-    let raw: [u32; 256] = coefficients(&source);
-    let answer: [u32; 256] = coefficients(&target);
-    let mut a: [u16; 256] = narrow(&raw);
-    let want: [u16; 256] = narrow(&answer);
-    if up {
-        mlkem768::trial_decompress(&mut a, width);
-        trial::agree(a == want, b"mlkem768::decompress", n.decompress);
-        n.decompress += 1;
-    } else {
-        mlkem768::trial_compress(&mut a, width);
-        trial::agree(a == want, b"mlkem768::compress", n.compress);
-        n.compress += 1;
+fn known(t: &mut Totals, op: u64, data: &[u8], want: &[u8]) -> bool {
+    if op == 1 && data.len() == 64 && want.len() == 1184 {
+        let mut seed = [0u8; 64];
+        for i in 0usize..64 { seed[i] = data[i]; }
+        let mut out = [0u8; 1184];
+        for i in 0usize..1184 { out[i] = 255 - want[i]; }
+        let answer = mlkem768::public_key(&seed, &mut out);
+        probe::record(&mut t.public_key, answer && equal(&out, &want));
+        return true;
     }
-}
-
-fn first64(data: &[u8]) -> [u8; 64] {
-    let mut out: [u8; 64] = [0; 64];
-    for i in 0usize..64 { out[i] = data[i]; }
-    return out;
-}
-
-// Every destination starts as the inverse of its expected contents.
-fn public(data: &[u8], want: &[u8], n: &mut Counts) uses io {
-    assert data.len() == 64 && want.len() == 1184;
-    let seed: [u8; 64] = first64(&data);
-    let mut out: [u8; 1184] = [0; 1184];
-    for i in 0usize..1184 { out[i] = want[i] ^ 255; }
-    let ok: bool = mlkem768::public_key(&seed, &mut out);
-    trial::agree(ok && trial::same(&out, &want), b"mlkem768::public_key", n.keys);
-    n.keys += 1;
-}
-
-fn encapsulated(data: &[u8], answer: &[u8], n: &mut Counts) uses io {
-    assert data.len() == 1216;
-    let some: bool = answer.len() == 1121;
-    if some { assert answer[0] == 1; } else { assert answer.len() == 1 && answer[0] == 0; }
-    let mut key: [u8; 1184] = [0; 1184];
-    let mut message: [u8; 32] = [0; 32];
-    for i in 0usize..1184 { key[i] = data[i]; }
-    for i in 0usize..32 { message[i] = data[1184 + i]; }
-    let mut sealed: [u8; 1088] = [0xa5; 1088];
-    let mut shared: [u8; 32] = [0x5a; 32];
-    if some {
-        for i in 0usize..1088 { sealed[i] = answer[1 + i] ^ 255; }
-        for i in 0usize..32 { shared[i] = answer[1089 + i] ^ 255; }
-    }
-    let ok: bool = mlkem768::encapsulate(&key, &message, &mut sealed, &mut shared);
-    let mut good: bool = ok == some;
-    if some { good = good && trial::same(&sealed, &answer[1..1089]) && trial::same(&shared, &answer[1089..1121]); }
-    else { good = good && trial::starts(&sealed, b"", 0xa5) && trial::starts(&shared, b"", 0x5a); }
-    trial::agree(good, b"mlkem768::encapsulate", n.sealed);
-    n.sealed += 1;
-}
-
-fn decapsulated(data: &[u8], want: &[u8], n: &mut Counts) uses io {
-    assert data.len() == 1152 && want.len() == 32;
-    let seed: [u8; 64] = first64(&data);
-    let mut sealed: [u8; 1088] = [0; 1088];
-    for i in 0usize..1088 { sealed[i] = data[64 + i]; }
-    let mut out: [u8; 32] = [0; 32];
-    for i in 0usize..32 { out[i] = want[i] ^ 255; }
-    let ok: bool = mlkem768::decapsulate(&seed, &sealed, &mut out);
-    trial::agree(ok && trial::same(&out, &want), b"mlkem768::decapsulate", n.opened);
-    n.opened += 1;
-}
-
-fn signature(range: bool, want: bool, pair: &[u8], frame: &[u8], n: &mut Counts) uses io, alloc {
-    assert pair.len() == 5261;
-    let mut key: [u8; 1952] = [0; 1952];
-    let mut sig: [u8; 3309] = [0; 3309];
-    for i in 0usize..1952 { key[i] = pair[i]; }
-    for i in 0usize..3309 { sig[i] = pair[1952 + i]; }
-    let size: usize = frame[0] as usize + 256 * frame[1] as usize;
-    let mut context: Vec<u8> = vec_new();
-    trial::append(&mut context, &frame[2..2 + size]);
-    let at: usize = 4 + size;
-    let length: usize = frame[at - 2] as usize + 256 * frame[at - 1] as usize;
-    assert frame.len() == at + length;
-    // A range starts after three other bytes. Four more follow each message.
-    let mut start: usize = 0;
-    if range { start = 3; }
-    let mut message: Vec<u8> = vec_new();
-    trial::fill(&mut message, start, 0x7f);
-    trial::append(&mut message, &frame[at..frame.len()]);
-    let end: usize = message.len();
-    trial::fill(&mut message, 4, 0x80);
-    if range {
-        let ok: bool = mldsa65::verify_range(&key, &message, start, end, &context, size, &sig);
-        trial::agree(ok == want, b"mldsa65::verify_range", n.ranged);
-        n.ranged += 1;
-    } else {
-        let ok: bool = mldsa65::verify(&key, &message, end, &context, size, &sig);
-        trial::agree(ok == want, b"mldsa65::verify", n.verified);
-        n.verified += 1;
-    }
-}
-
-fn answers(operation: u64, source: &[u8], target: &[u8], n: &mut Counts) uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::decode(&source, &mut data);
-    let mut want: Vec<u8> = vec_new();
-    trial::decode(&target, &mut want);
-    if operation == 1 { public(&data, &want, &mut n); }
-    else if operation == 2 { encapsulated(&data, &want, &mut n); }
-    else {
-        assert operation == 3;
-        decapsulated(&data, &want, &mut n);
-    }
-}
-
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    let mut n: Counts = Counts {
-        encode: 0, decode: 0, reduced: 0, small: 0, large: 0, compress: 0, decompress: 0,
-        keys: 0, sealed: 0, opened: 0, verified: 0, ranged: 0,
-    };
-    let mut rows: usize = 0;
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        assert row.count == 4;
-        let a: usize = row.start[0];
-        let b: usize = row.stop[0];
-        let c: usize = row.start[1];
-        let d: usize = row.stop[1];
-        if trial::same(&data[a..b], b"ntt") {
-            let small: bool = trial::same(&data[c..d], b"mlkem768");
-            assert small || trial::same(&data[c..d], b"mldsa65");
-            transforms(small, &data[row.start[2]..row.stop[2]], &data[row.start[3]..row.stop[3]], &mut n);
-        } else {
-            let value: u64 = trial::number(&data[c..d]);
-            assert value < 256;
-            if trial::same(&data[a..b], b"bits") {
-                packing(value as u8, &data[row.start[2]..row.stop[2]], &data[row.start[3]..row.stop[3]], &mut n);
-            } else if trial::same(&data[a..b], b"compress") {
-                rounding(false, value as u8, &data[row.start[2]..row.stop[2]], &data[row.start[3]..row.stop[3]], &mut n);
-            } else if trial::same(&data[a..b], b"decompress") {
-                rounding(true, value as u8, &data[row.start[2]..row.stop[2]], &data[row.start[3]..row.stop[3]], &mut n);
-            } else if trial::same(&data[a..b], b"kem") {
-                answers(value, &data[row.start[2]..row.stop[2]], &data[row.start[3]..row.stop[3]], &mut n);
-            } else {
-                let range: bool = trial::same(&data[a..b], b"range");
-                assert value < 2 && (range || trial::same(&data[a..b], b"sig"));
-                let mut pair: Vec<u8> = vec_new();
-                trial::decode(&data[row.start[2]..row.stop[2]], &mut pair);
-                let mut frame: Vec<u8> = vec_new();
-                trial::decode(&data[row.start[3]..row.stop[3]], &mut frame);
-                signature(range, value == 1, &pair, &frame, &mut n);
+    if op == 2 && data.len() == 1216 && (want.len() == 1 || want.len() == 1121) {
+        let ok = want.len() == 1121;
+        if (want[0] == 1) != ok || want[0] > 1 { return false; }
+        let mut key = [0u8; 1184];
+        for i in 0usize..1184 { key[i] = data[i]; }
+        let mut message = [0u8; 32];
+        for i in 0usize..32 { message[i] = data[1184 + i]; }
+        let mut ct = [0xa5u8; 1088];
+        let mut shared = [0x5au8; 32];
+        let mut want_ct = [0xa5u8; 1088];
+        let mut want_shared = [0x5au8; 32];
+        if ok {
+            for i in 0usize..1088 {
+                want_ct[i] = want[1 + i];
+                ct[i] = 255 - want_ct[i];
+            }
+            for i in 0usize..32 {
+                want_shared[i] = want[1089 + i];
+                shared[i] = 255 - want_shared[i];
             }
         }
-        rows += 1;
-        at = stop + 1;
+        let answer = mlkem768::encapsulate(&key, &message, &mut ct, &mut shared);
+        probe::record(&mut t.encapsulate, answer == ok && equal(&ct, &want_ct) && equal(&shared, &want_shared));
+        return true;
     }
-    assert rows == 101;
-    trial::matched(b"mldsa65::transform", n.large);
-    trial::matched(b"mldsa65::verify", n.verified);
-    trial::matched(b"mldsa65::verify_range", n.ranged);
-    trial::matched(b"mlkem768::compress", n.compress);
-    trial::matched(b"mlkem768::decapsulate", n.opened);
-    trial::matched(b"mlkem768::decompress", n.decompress);
-    trial::matched(b"mlkem768::encapsulate", n.sealed);
-    trial::matched(b"mlkem768::public_key", n.keys);
-    trial::matched(b"mlkem768::transform", n.small);
-    trial::matched(b"polynomial_encoding::decode", n.decode);
-    trial::matched(b"polynomial_encoding::decode12_mod_q", n.reduced);
-    trial::matched(b"polynomial_encoding::encode", n.encode);
+    if op == 3 && data.len() == 1152 && want.len() == 32 {
+        let mut seed = [0u8; 64];
+        for i in 0usize..64 { seed[i] = data[i]; }
+        let mut ct = [0u8; 1088];
+        for i in 0usize..1088 { ct[i] = data[64 + i]; }
+        let mut out = [0u8; 32];
+        for i in 0usize..32 { out[i] = 255 - want[i]; }
+        let answer = mlkem768::decapsulate(&seed, &ct, &mut out);
+        probe::record(&mut t.decapsulate, answer && equal(&out, &want));
+        return true;
+    }
+    false
+}
+
+fn padded(before: &[u8], data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &before);
+    put(&mut out, &data);
+    put(&mut out, b"\x80\x80\x80\x80");
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+// The key and signature, then a counted context and a counted message.
+fn signature(t: &mut Totals, range: bool, valid: bool, first: &[u8], frame: &[u8]) -> bool uses alloc {
+    if first.len() != 5261 || frame.len() < 4 { return false; }
+    let mut key = [0u8; 1952];
+    for i in 0usize..1952 { key[i] = first[i]; }
+    let mut sig = [0u8; 3309];
+    for i in 0usize..3309 { sig[i] = first[1952 + i]; }
+    let n = frame[0] as usize + 256 * frame[1] as usize;
+    if n > frame.len() - 4 { return false; }
+    let size = frame[2 + n] as usize + 256 * frame[3 + n] as usize;
+    if size != frame.len() - 4 - n { return false; }
+    let context = 2 + n;
+    let body = 4 + n;
+    if range {
+        let data = padded(b"\x7f\x7f\x7f", &frame[body..frame.len()]);
+        if data.len() != size + 7 { return false; }
+        let answer = mldsa65::verify_range(&key, &data, 3, 3 + size, &frame[2..context], n, &sig);
+        probe::record(&mut t.verify_range, answer == valid);
+    } else {
+        let data = padded(b"", &frame[body..frame.len()]);
+        if data.len() != size + 4 { return false; }
+        let answer = mldsa65::verify(&key, &data, size, &frame[2..context], n, &sig);
+        probe::record(&mut t.verify, answer == valid);
+    }
+    true
+}
+
+fn row(t: &mut Totals, c: &mut Cases) -> bool uses alloc {
+    let kind = probe::token(&mut c);
+    let parameter = probe::token(&mut c);
+    let first = probe::octets(&mut c);
+    let second = probe::octets(&mut c);
+    if !probe::complete(&c) { return false; }
+    let mut a = [0u32; 256];
+    let mut b = [0u32; 256];
+    if equal(&kind, b"ntt") {
+        return words(&first, &mut a) && words(&second, &mut b) && transforms(&mut t, &parameter, a, b);
+    }
+    let parsed = canonical_u64(&parameter);
+    let n: u64 = match parsed { Some(v) => v, None => 99 };
+    if n > 16 { return false; }
+    if equal(&kind, b"bits") { return words(&first, &mut a) && packing(&mut t, n as u8, &a, &second); }
+    if equal(&kind, b"kem") { return known(&mut t, n, &first, &second); }
+    if equal(&kind, b"sig") { return n < 2 && signature(&mut t, false, n == 1, &first, &second); }
+    if equal(&kind, b"range") { return n < 2 && signature(&mut t, true, n == 1, &first, &second); }
+    let down = equal(&kind, b"compress");
+    if !down && !equal(&kind, b"decompress") { return false; }
+    words(&first, &mut a) && words(&second, &mut b) && rounding(&mut t, n as u8, down, &a, &b)
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut t = Totals {
+        encode: probe::calls(), decode: probe::calls(), reduced: probe::calls(),
+        kem_transform: probe::calls(), dsa_transform: probe::calls(), compress: probe::calls(),
+        decompress: probe::calls(), public_key: probe::calls(), encapsulate: probe::calls(),
+        decapsulate: probe::calls(), verify: probe::calls(), verify_range: probe::calls(),
+    };
+    let mut cases = probe::cases(1048576);
+    while probe::more(&cases) {
+        if !row(&mut t, &mut cases) { probe::refuse(&mut cases); }
+    }
+    let a = probe::report(&t.dsa_transform, b"mldsa65::transform");
+    let b = probe::report(&t.verify, b"mldsa65::verify");
+    let c = probe::report(&t.verify_range, b"mldsa65::verify_range");
+    let d = probe::report(&t.compress, b"mlkem768::compress");
+    let e = probe::report(&t.decapsulate, b"mlkem768::decapsulate");
+    let f = probe::report(&t.decompress, b"mlkem768::decompress");
+    let g = probe::report(&t.encapsulate, b"mlkem768::encapsulate");
+    let h = probe::report(&t.public_key, b"mlkem768::public_key");
+    let i = probe::report(&t.kem_transform, b"mlkem768::transform");
+    let j = probe::report(&t.decode, b"polynomial_encoding::decode");
+    let k = probe::report(&t.reduced, b"polynomial_encoding::decode12_mod_q");
+    let l = probe::report(&t.encode, b"polynomial_encoding::encode");
+    probe::status(&cases, a && b && c && d && e && f && g && h && i && j && k && l)
 }

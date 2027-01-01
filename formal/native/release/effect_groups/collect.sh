@@ -6,7 +6,6 @@ set -euo pipefail
 bad() { echo 'invalid effect arguments, see normal_effects.sh --help' >&2; exit 2; }
 native=$(cd -- "$(dirname "$0")/../.." && pwd -P)
 root=$(cd -- "$native/../.." && pwd -P)
-python=${PYTHON:-python3}
 portable=0
 previous= archive= scalar= encoder= replay=
 case ${1-} in
@@ -67,7 +66,7 @@ if [[ -n $archive ]]; then
     bash "$release/effect_groups/witnesses.sh" "$archive" "$work/witnesses"
     export MAKOTO_CORE_WITNESS_INDEX="$work/witnesses"
 fi
-"$python" -IB "$native/core_verify.py" --effect-catalog >"$work/catalog"
+cp "$native/core_entries.json" "$work/catalog"
 verify_entries() {
     local key=$1 directory=$2 retained=$3 name
     local -a args=(--object "$work/image" --core "$work/core" --output "$stage/$directory")
@@ -75,7 +74,7 @@ verify_entries() {
     jq -er '.[]' "$work/selected-$key" >"$work/names-$key"
     while IFS= read -r name; do args+=(--only "$name"); done <"$work/names-$key"
     if [[ -n $retained ]]; then args+=(--replay "$retained"); fi
-    "$python" -IB "$native/core_verify.py" "${args[@]}"
+    bash "$native/core_verify.sh" "${args[@]}"
     "$checker" checked-entries "$work/selected-$key" "$stage/$directory/core-results.json" >"$work/rows/$key"
 }
 crc() {

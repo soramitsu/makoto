@@ -1,3 +1,12 @@
+mod source_frontend;
+mod check_compiler;
+mod check_statements;
+mod check_expr;
+mod check_storage;
+mod check_scan;
+mod check_modules;
+mod check_symbols;
+mod check_emit;
 mod execution;
 mod ordering;
 mod formula;
@@ -25,7 +34,25 @@ mod number;
 mod emit;
 mod lex;
 
+use symbols::is_enum;
+use execution::unit_count;
+use execution::view_goals;
+use execution::view_record_end;
+use execution::decision_goals;
+use execution::decision_model;
+use execution::decision_record_end;
+use execution::layout_goals;
+use execution::unit_goals;
 use execution::sa_invoke;
+use execution::prefix_shape;
+use execution::prefix_goals;
+use execution::width_model;
+use execution::width_induction;
+use execution::width_code;
+use execution::width_goals;
+use execution::nibble_shape;
+use execution::nibble_model;
+use execution::nibble_goals;
 use goals::sa_goals;
 use ordering::order_body;
 use formula::sa_word_model;
@@ -33,6 +60,7 @@ use truncation::signed_model;
 use sequence::seq_sum_model;
 use sequence::seq_induction;
 use formula::sa_digit_model;
+use formula::sa_membership;
 use symbols::array_len;
 use goals::sa_digest;
 use resolver::resolve_pinned;
@@ -41,10 +69,13 @@ use files::argument_absent;
 use files::append_bytes;
 use files::read_file;
 use files::bytes_equal;
+use source_frontend::source_typed;
 use compiler::compile;
 use modules::companions;
 use modules::imports;
 use modules::root_items;
+use modules::private_constant;
+use number::number_type;
 use symbols::find_fn;
 use symbols::console_name;
 use symbols::host_name;
@@ -71,6 +102,33 @@ fn sa_case(s: &[u8], name: usize, specs: usize, call: usize, test: bool, tag: u6
     let mut mode: usize = 0;
     let mut owner: usize = name;
     if call < s.len() { mode = 2; owner = call; }
+    if mode == 0 && !test {
+        let first_kind: usize = param_type(&s, name, 0);
+        if name < specs && is_enum(first_kind) && result_type(&s, name) == 6 {
+            let table: bool = unit_goals(&s, &mut arena, name, specs, first_kind);
+            if !table { return false; }
+            return sa_goals(&arena, owner, &base, &certs, &mut state, &mut out);
+        }
+        let mut width: [u64; 16] = [0; 16];
+        if name >= specs && width_model(&s, name, &mut width) {
+            let induction: bool = width_induction(&mut arena, &width);
+            if !induction { return false; }
+            return sa_goals(&arena, owner, &base, &certs, &mut state, &mut out);
+        }
+        if name < specs && width_code(&s, name, &mut width) {
+            let loop_ok: bool = width_goals(&s, &mut arena, name, &width);
+            if !loop_ok { return false; }
+            return sa_goals(&arena, owner, &base, &certs, &mut state, &mut out);
+        }
+    }
+    if mode == 0 && name < specs && !test && param_type(&s, name, 0) == 27 {
+        let mut slots: [u64; 16] = [0; 16];
+        if nibble_shape(&s, name, false, &mut slots) {
+            let proved: bool = nibble_goals(&s, &mut arena, name, &slots);
+            if !proved { return false; }
+            return sa_goals(&arena, owner, &base, &certs, &mut state, &mut out);
+        }
+    }
     let mut x: usize = 0;
     if name >= specs && param_type(&s, name, 0) == 34 {
         if mode != 0 { return false; }
@@ -119,6 +177,15 @@ fn sa_specs(s: &[u8]) -> usize {
     return p;
 }
 
+fn prefix_case(s: &[u8], name: usize, specs: usize, prior: usize, fields: &[u64],
+    base: &[u8], certs: &[u8], state: &mut [u64; 2], out: &mut Vec<u8>) -> bool uses alloc, io
+{
+    let mut arena: [u64; 65535] = [0; 65535];
+    arena[7] = specs as u64;
+    let ok: bool = prefix_goals(&s, &mut arena, name, prior, &fields);
+    if !ok { return false; }
+    return sa_goals(&arena, name, &base, &certs, &mut state, &mut out);
+}
 fn sa_program(s: &[u8], base: &[u8], certs: &[u8], state: &mut [u64; 2],
     out: &mut Vec<u8>) -> bool uses alloc, io
 {
@@ -132,11 +199,15 @@ fn sa_program(s: &[u8], base: &[u8], certs: &[u8], state: &mut [u64; 2],
     let mut entry: bool = false;
     let mut root: bool = true;
     let mut pending: usize = skip(&s, 0);
+    let mut proven_prefix: usize = 0;
+    let mut proven_width: usize = 0;
     while p < specs
         decreases specs - p
     {
         let before: usize = p;
         if at(&s, p, b"#") && at(&s, next(&s, p), b"file") {
+            proven_prefix = 0;
+            proven_width = 0;
             let file: usize = next(&s, next(&s, p));
             let expected: usize = next(&s, pending);
             if !at(&s, pending, b"mod") || !same_token(&s, file, expected) { return false; }
@@ -144,6 +215,25 @@ fn sa_program(s: &[u8], base: &[u8], certs: &[u8], state: &mut [u64; 2],
             root = false;
             p = imports(&empty[0..0], &s, next(&s, file));
         }
+        // A private u64 literal has no executable subexpression. Require
+        // the frontend's actual declaration check, including uniqueness
+        // and suffix, in addition to this restricted syntax.
+        if at(&s, p, b"const") {
+            let id: usize = next(&s, p);
+            let colon: usize = next(&s, id);
+            let ty: usize = next(&s, colon);
+            let eq: usize = next(&s, ty);
+            let lit: usize = next(&s, eq);
+            let end: usize = next(&s, lit);
+            if !at(&s, colon, b":") || !at(&s, ty, b"u64") || !at(&s, eq, b"=")
+                || number_type(&s, lit) == 0 || !at(&s, end, b";") { return false; }
+            let semi: usize = private_constant(&empty[0..0], &s, p, false);
+            if semi != end || semi >= specs { return false; }
+            p = next(&s, semi);
+            if p <= before || p > specs { return false; }
+            continue;
+        }
+        let local_function: bool = !root && at(&s, p, b"fn");
         let test: bool = at(&s, p, b"#");
         if test {
             let open: usize = next(&s, p);
@@ -169,8 +259,43 @@ fn sa_program(s: &[u8], base: &[u8], certs: &[u8], state: &mut [u64; 2],
         if test && (ty != 1 || param_type(&s, name, 0) != 0) { return false; }
         let close: usize = closing(&s, body_start(&s, name));
         if close >= specs { return false; }
-        let accepted: bool = sa_item(&s, name, specs, s.len(), test, &base, &certs, &mut state, &mut out);
-        if !accepted { return false; }
+        let mut fields: [u64; 6] = [0; 6];
+        if prefix_shape(&s, name, &mut fields) {
+            if !local_function || proven_width == 0 { return false; }
+            let ok: bool = prefix_case(&s, name, specs, proven_width, &fields, &base, &certs, &mut state, &mut out);
+            if !ok { return false; }
+            proven_prefix = name;
+        } else if !root && !test && !local_function && is_enum(param_type(&s, name, 0)) && param_type(&s, name, 1) == 5 {
+            let mut arena: [u64; 65535] = [0; 65535];
+            arena[7] = specs as u64;
+            let valid: bool = layout_goals(&s, &mut arena, name, proven_prefix);
+            if !valid { return false; }
+            let done: bool = sa_goals(&arena, name, &base, &certs, &mut state, &mut out);
+            if !done { return false; }
+        } else if !root && !test && !local_function && ty == 6
+            && param_type(&s, name, 0) >= 100000100 && param_type(&s, name, 0) <= 116777316 {
+            let mut arena: [u64; 65535] = [0; 65535];
+            arena[7] = specs as u64;
+            let valid: bool = view_goals(&s, &mut arena, name, specs);
+            if !valid { return false; }
+            let done: bool = sa_goals(&arena, name, &base, &certs, &mut state, &mut out);
+            if !done { return false; }
+        } else if local_function && ty == 2 && param_type(&s, name, 0) >= 100
+            && param_type(&s, name, 0) <= 16777316 && param_type(&s, name, 1) == 6 {
+            let mut arena: [u64; 65535] = [0; 65535];
+            arena[7] = specs as u64;
+            let valid: bool = decision_goals(&s, &mut arena, name, specs);
+            if !valid { return false; }
+            let done: bool = sa_goals(&arena, name, &base, &certs, &mut state, &mut out);
+            if !done { return false; }
+        } else {
+            let accepted: bool = sa_item(&s, name, specs, s.len(), test, &base, &certs, &mut state, &mut out);
+            if !accepted { return false; }
+            // Only the universal, private, effect-free width case reaches
+            // this record. The source stream and its order are immutable.
+            let mut candidate: [u64; 16] = [0; 16];
+            if local_function && width_code(&s, name, &mut candidate) { proven_width = name; }
+        }
         p = next(&s, close);
         if p <= before || p > specs { return false; }
     }
@@ -180,8 +305,27 @@ fn sa_program(s: &[u8], base: &[u8], certs: &[u8], state: &mut [u64; 2],
     {
         let before: usize = p;
         if at(&s, p, b"#") {
-            if !at(&s, next(&s, p), b"spec") && !at(&s, next(&s, p), b"proof") { return false; }
-            p = next(&s, next(&s, next(&s, p)));
+            let header: usize = next(&s, p);
+            let spec_section: bool = at(&s, header, b"spec");
+            if !spec_section && !at(&s, header, b"proof") { return false; }
+            p = next(&s, next(&s, header));
+            if spec_section {
+                let first: usize = imports(&empty[0..0], &s, p);
+                if first != p && (first >= s.len() || !at(&s, first, b"#") || !at(&s, next(&s, first), b"[")) { return false; }
+                if first < s.len() && at(&s, first, b"#") && at(&s, next(&s, first), b"[") {
+                    let stop: usize = decision_record_end(&s, first);
+                    if stop <= first || stop > s.len() { return false; }
+                    p = stop;
+                }
+            }
+        } else if at(&s, p, b"pub") && at(&s, next(&s, p), b"struct") {
+            let stop: usize = view_record_end(&s, p);
+            if stop <= p || stop > s.len() { return false; }
+            p = stop;
+        } else if at(&s, p, b"pub") && at(&s, next(&s, p), b"enum") {
+            let decl: usize = next(&s, next(&s, p));
+            if unit_count(&s, decl) == 0 { return false; }
+            p = next(&s, closing(&s, next(&s, decl)));
         } else if at(&s, p, b"lemma") || (at(&s, p, b"pub") && at(&s, next(&s, p), b"lemma")) {
             if at(&s, p, b"pub") { p = next(&s, p); }
             let lemma_name: usize = next(&s, p);
@@ -192,7 +336,14 @@ fn sa_program(s: &[u8], base: &[u8], certs: &[u8], state: &mut [u64; 2],
             if at(&s, p, b"pub") { p = next(&s, p); }
             let decl: usize = next(&s, next(&s, p));
             let mut close: usize = order_body(&s, decl);
-            if close >= s.len() && (sa_digit_model(&s, decl) || signed_model(&s, decl) != 0) { close = closing(&s, body_start(&s, decl)); }
+            let mut shape: [u64; 16] = [0; 16];
+            if width_model(&s, decl, &mut shape) {
+                let certified: bool = sa_item(&s, decl, specs, s.len(), false, &base, &certs, &mut state, &mut out);
+                if !certified { return false; }
+                close = closing(&s, body_start(&s, decl));
+            }
+            if close >= s.len() && decision_model(&s, decl) { close = closing(&s, body_start(&s, decl)); }
+            if close >= s.len() && (nibble_model(&s, decl) || sa_membership(&s, decl) || sa_digit_model(&s, decl) || signed_model(&s, decl) != 0) { close = closing(&s, body_start(&s, decl)); }
             if close >= s.len() && (sa_word_model(&s, decl) || seq_sum_model(&s, decl)) {
                 let valid: bool = sa_item(&s, decl, specs, s.len(), false, &base, &certs, &mut state, &mut out);
                 if !valid { return false; }
@@ -240,9 +391,9 @@ fn source_command(mode: &[u8], dir: &[u8], lock: &[u8], file: &[u8]) -> u8 uses 
     let mut payload: Vec<u8> = vec_new();
     let mut base: Vec<u8> = vec_new();
     let mut header: Vec<u8> = vec_new();
-    if !append_bytes(&mut payload, b"makoto-seed-affine/7\n") || !append_bytes(&mut payload, &pin)
+    if !append_bytes(&mut payload, b"makoto-seed-affine/7-word/15-local/1\n") || !append_bytes(&mut payload, &pin)
         || !append_bytes(&mut payload, &s) || !sa_digest(&payload, &mut base)
-        || !append_bytes(&mut header, b"makoto-seed-affine/7 ") || !append_bytes(&mut header, &base)
+        || !append_bytes(&mut header, b"makoto-seed-affine/7-word/15-local/1 ") || !append_bytes(&mut header, &base)
         || !append_bytes(&mut header, b"\n") { return 1; }
     let mut certs: Vec<u8> = vec_new();
     let mut out: Vec<u8> = vec_new();
@@ -264,10 +415,14 @@ fn source_command(mode: &[u8], dir: &[u8], lock: &[u8], file: &[u8]) -> u8 uses 
     if s.len() >= 6 && bytes_equal(&s[0..6], b"#io01\n") { start = 6; }
     let ok: bool = sa_program(&s[start..s.len()], &base, &certs, &mut state, &mut out);
     if !ok { eprint_bytes(b"Source proof incomplete or rejected.\n"); return 1; }
+    // Check the bounded fragment first. Keep evidence private until the
+    // ordinary frontend also accepts these exact bytes, including #io01.
+    let typed: bool = source_typed(&s);
+    if !typed { return 1; }
     if proving { print_bytes(&out); return 0; }
     if bytes_equal(&mode, b"emit") { return compile(&s); }
     print_uint(state[1]);
-    print_str(" makoto-seed-affine/7 source obligations verified.\n");
+    print_str(" makoto-seed-affine/7-word/15-local/1 source obligations verified.\n");
     return 0;
 }
 

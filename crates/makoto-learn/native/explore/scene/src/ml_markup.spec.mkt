@@ -1,0 +1,78 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_font_face::Face;
+use ml_label::{Font, Label};
+use ml_label_fonts::Loaded;
+
+/// Lay out a scientific label. The text is UTF-8 with these signs, which follow TeX:
+///
+/// * `^` and `_` raise and lower what follows: a group in braces, one symbol, one character, or
+///   a whole number with its sign, so `10^-3` needs no braces. A subscript and a superscript
+///   that follow each other stand one above the other, as in `x_i^2`.
+/// * `\it{…}`, `\bf{…}` and `\rm{…}` set a group in italics, bold and upright regular.
+/// * `\name` is a Greek letter or a sign, by the names that `symbol` knows. The space that
+///   separates a Greek letter, `\degree`, `\micro`, `\angstrom`, `\partial`, `\nabla`, `\sum`,
+///   `\prod`, `\int` or `\sqrt` from a letter is not shown: `\mu m` is a micrometre. Every
+///   other space is, as in `a \le b` and `\Phi / 2`.
+/// * `\\`, `\^`, `\_`, `\{`, `\}` and `\-` are the characters themselves. `escape` writes them.
+/// * `-` is a minus sign, as in `-log p`, `e^{-x}` and `a - b`. It stays a hyphen directly after a
+///   letter, a digit, a closing bracket, `.` or a character beyond ASCII, as in `2019-12`, and
+///   beside another `-`.
+///
+/// Greek letters and most signs come from the font Symbol, which has one upright regular
+/// design. A script has 0.7 times the size around it, and at least half the size of the label.
+///
+/// `Error::Format` gives the position of bytes that are not UTF-8, of an unknown name, of a
+/// brace without a partner and of a script without content. Groups nest up to 15 deep, and
+/// more is `Error::Limit`. The size is limited as in `ml_label::plain`.
+pub fn markup(face: Face, size: f64, text: &[u8]) -> Result<Label, Error>
+    uses alloc;
+
+/// `markup` in any font. In a loaded font, `\it{…}`, `\bf{…}` and `\rm{…}` choose among the fonts of
+/// its family, and Greek letters and signs that these lack come from the fonts that follow them.
+/// `Error::Domain` also means a font that is not in `fonts`.
+pub fn markup_in(fonts: &[Loaded], font: Font, size: f64, text: &[u8]) -> Result<Label, Error>
+    uses alloc;
+
+/// The character of a name in markup, such as `alpha`, `Omega`, `times`, `le` or `degree`.
+pub fn symbol(name: &[u8]) -> Option<u32>
+    ensures name.len() == 0 ==> result == None;
+
+example symbol("mu") == Some(956);
+example symbol([]) != Some(956);
+
+/// Append text so that `markup` shows it as it is. Use it for names that come from data, where
+/// `_` is common.
+pub fn escape(b: &mut Buffer, text: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example escape(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 120, 92, 95, 49], full: false },
+    "x_1",
+);
+example escape(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    "x_1",
+) forbids ();
+
+/// Append plain text with the minus signs that `markup` would show. Use it for tick labels,
+/// which `ml_label::plain` then sets.
+pub fn signed(b: &mut Buffer, text: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example signed(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 226, 136, 146, 53], full: false },
+    "-5",
+);
+example signed(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    "-5",
+) forbids ();
+
+/// Append markup for `x` with `digits` significant digits and a power of ten, such as
+/// `3 \times 10^{8}`. Trailing zeros are left out, and so are a power of 0 and a factor of 1.
+/// A number that is not finite gives `NaN`, `Inf` or `-Inf`.
+pub fn scientific(b: &mut Buffer, x: f64, digits: usize)
+    uses alloc;

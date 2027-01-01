@@ -1,0 +1,275 @@
+// Independent reference for the http1 library, written from the grammars of
+// RFC 9110, RFC 9112 and RFC 3986 and from the actix-cors source. It writes
+// the calls for the harness, the lines the harness should print, or compares
+// the lines on standard input with them.
+mod grammar;
+mod text;
+mod heads;
+mod framing;
+mod values;
+mod targets;
+mod output;
+mod cors;
+mod corpus;
+mod fuzz;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::decimal::argument;
+
+/// Disagreements to print in full.
+const SHOWN: u64 = 20;
+
+#[derive(Copy)]
+struct Plan {
+    /// 0 writes calls, 1 the expected lines, 2 compares.
+    mode: u8,
+    random: bool,
+    seed: u32,
+    count: u64,
+}
+
+/// The last line read.
+struct Line {
+    bytes: Vec<u8>,
+}
+
+struct Tally {
+    agree: [u64; 10],
+    differ: [u64; 10],
+    different: u64,
+}
+
+fn expected(out: &mut Writer, op: u8, p: [u32; 4], data: &[u8]) uses alloc {
+    let limits = framing::Limits { body: p[2] as u64, line: (p[3] % 65536) as usize, trailer: (p[3] / 65536) as usize };
+    if op == corpus::REQUEST || op == corpus::RESPONSE {
+        let head = heads::parse(&data, op == corpus::RESPONSE, p[0] as usize, p[1] as usize, p[2] as usize);
+        heads::report(&mut out, &head);
+    } else if op == corpus::REQUEST_BODY {
+        let head = heads::parse(&data, false, p[0] as usize, 4096, p[1] as usize);
+        framing::message(&mut out, &data, &head, false, false, limits);
+    } else if op == corpus::RESPONSE_BODY {
+        let head = heads::parse(&data, true, p[0] as usize, 4096, 64);
+        framing::message(&mut out, &data, &head, true, p[1] % 2 == 1, limits);
+    } else if op == corpus::FIELD {
+        values::report(&mut out, &data);
+    } else if op == corpus::TARGET {
+        targets::report(&mut out, &data, p[0], p[1], p[2]);
+    } else if op == corpus::WRITE {
+        output::report(&mut out, &data, p[0], p[1], p[2], p[3]);
+    } else if op == corpus::CORS {
+        cors::report(&mut out, &data, p[0]);
+    } else {
+        // The size of the pieces must not matter.
+        let whole = framing::Limits { body: p[1] as u64, line: p[2] as usize, trailer: p[3] as usize };
+        framing::chunked(&mut out, &data, whole);
+    }
+}
+
+fn print_done(out: &mut Writer) -> bool uses io, alloc {
+    let done = take(&mut out);
+    match done {
+        Some(bytes) => { print_bytes(&bytes); true },
+        None => false,
+    }
+}
+
+/// Read one line. Return false at the end of the input.
+fn read_line(line: &mut Line) -> bool uses io, alloc {
+    line = Line { bytes: vec_new() };
+    while line.bytes.len() < 1000000
+        decreases 1000000 - line.bytes.len()
+    {
+        match read_byte() {
+            Some(b) => {
+                if b == 10 { return true; }
+                let room = vec_try_reserve(&mut line.bytes, 1);
+                if !room { return false; }
+                vec_push(&mut line.bytes, b);
+            }
+            None => { return false; }
+        }
+    }
+    false
+}
+
+fn shorten(v: &[u8]) -> usize { if v.len() < 300 { v.len() } else { 300 } }
+
+fn show(name: &[u8], op: u8, numbers: [u32; 4], data: &[u8]) -> Writer uses alloc {
+    let mut out = writer();
+    put(&mut out, b"DISAGREE ");
+    put(&mut out, &name);
+    put(&mut out, b": op=");
+    number(&mut out, op as u64);
+    put(&mut out, b" numbers=");
+    for i in 0usize..4 {
+        number(&mut out, numbers[i] as u64);
+        put(&mut out, b" ");
+    }
+    put(&mut out, b"data=");
+    text::hex(&mut out, &data[0..shorten(&data)]);
+    out
+}
+
+/// Compare the next line on standard input with the reference.
+fn check(tally: &mut Tally, name: &[u8], op: u8, numbers: [u32; 4], data: &[u8], line: &mut Line) -> bool
+    uses io, alloc
+{
+    let mut out = writer();
+    expected(&mut out, op, numbers, &data);
+    let done = take(&mut out);
+    let whole = read_line(&mut line);
+    let i = op as usize;
+    match done {
+        Some(want) => {
+            if whole && equal(&want, &line.bytes) {
+                tally.agree[i] += 1;
+                return true;
+            }
+            tally.differ[i] += 1;
+            tally.different += 1;
+            if tally.different > SHOWN { return true; }
+            out = show(&name, op, numbers, &data);
+            put(&mut out, b"\n   reference: ");
+            put(&mut out, &want[0..shorten(&want)]);
+            put(&mut out, b"\n   makoto   : ");
+            put(&mut out, &line.bytes[0..shorten(&line.bytes)]);
+            if !whole { put(&mut out, b"<missing>"); }
+            put(&mut out, b"\n");
+            print_done(&mut out)
+        },
+        None => false,
+    }
+}
+
+fn step(plan: Plan, tally: &mut Tally, name: &[u8], op: u8, numbers: [u32; 4], data: &[u8], line: &mut Line) -> bool
+    uses io, alloc
+{
+    if plan.mode == 2 { return check(&mut tally, &name, op, numbers, &data, &mut line); }
+    let mut out = writer();
+    if plan.mode == 0 {
+        corpus::call(&mut out, op, numbers, &data);
+    } else {
+        expected(&mut out, op, numbers, &data);
+        put(&mut out, b"\n");
+    }
+    print_done(&mut out)
+}
+
+fn run(plan: Plan, tally: &mut Tally) -> bool uses io, alloc {
+    let cases = corpus::all();
+    let mut line = Line { bytes: vec_new() };
+    if !plan.random {
+        let mut start: usize = 0;
+        while start < cases.len()
+            decreases cases.len() - start
+        {
+            let c = corpus::at(&cases, start);
+            let done = step(plan, &mut tally, &cases[c.name..c.name_end], c.op, c.numbers,
+                &cases[c.data..c.end], &mut line);
+            if !done { return false; }
+            start = c.end;
+        }
+        return start > 0;
+    }
+    let small = fuzz::small(&cases);
+    if small.len() == 0 { return false; }
+    let mut r = fuzz::random(plan.seed);
+    let mut c = fuzz::Call { op: 0, numbers: [0u32; 4], data: vec_new() };
+    for i in 0u64..plan.count {
+        let made = fuzz::next(&mut r, &cases, &small, &mut c);
+        if !made { return false; }
+        let done = step(plan, &mut tally, b"fuzz", c.op, c.numbers, &c.data, &mut line);
+        if !done { return false; }
+    }
+    true
+}
+
+fn title(op: usize) uses io {
+    if op == 1 { print_str("request heads"); }
+    else if op == 2 { print_str("response heads"); }
+    else if op == 3 { print_str("request messages"); }
+    else if op == 4 { print_str("response messages"); }
+    else if op == 5 { print_str("field values"); }
+    else if op == 6 { print_str("targets"); }
+    else if op == 7 { print_str("writer"); }
+    else if op == 8 { print_str("cors"); }
+    else { print_str("chunked split"); }
+}
+
+fn counts(agree: u64, differ: u64) uses io {
+    print_str(": ");
+    print_uint(agree);
+    print_str(" agree, ");
+    print_uint(differ);
+    print_str(" disagree");
+    println();
+}
+
+/// Every line must agree and none may be left over.
+fn summary(tally: &Tally) -> u8 uses io {
+    let mut agree: u64 = 0;
+    for op in 1usize..10 {
+        if tally.agree[op] + tally.differ[op] > 0 {
+            title(op);
+            counts(tally.agree[op], tally.differ[op]);
+        }
+        agree += tally.agree[op];
+    }
+    print_str("total");
+    counts(agree, tally.different);
+    let extra = read_byte();
+    let ended = extra == None;
+    if !ended {
+        print_str("The input has more lines than cases.");
+        println();
+    }
+    if ended && tally.different == 0 { 0 } else { 1 }
+}
+
+fn argument_is(index: usize, want: &[u8]) -> bool uses env {
+    let mut text = [0u8; 16];
+    let n = os_arg(index, &mut text);
+    n == want.len() as i64 && equal(&text[0..want.len()], &want)
+}
+
+fn plan() -> Option<Plan> uses env, alloc {
+    let compare = argument_is(1, b"compare");
+    let expected = argument_is(1, b"expected");
+    let calls = argument_is(1, b"calls");
+    if !compare && !expected && !calls { return None; }
+    let mode: u8 = if compare { 2 } else if expected { 1 } else { 0 };
+    let mut extra = [0u8; 1];
+    if argument_is(2, b"corpus") {
+        let more = os_arg(3, &mut extra);
+        if more != -2 { return None; }
+        return Some(Plan { mode: mode, random: false, seed: 0, count: 0 });
+    }
+    let random = argument_is(2, b"fuzz");
+    let more = os_arg(5, &mut extra);
+    if !random || more != -2 { return None; }
+    let seed = argument(3, 4294967295)?;
+    let count = argument(4, 1000000000)?;
+    Some(Plan { mode: mode, random: true, seed: seed as u32, count: count })
+}
+
+fn main() -> u8 uses io, env, alloc {
+    let chosen = plan();
+    let wanted = match chosen {
+        Some(p) => p,
+        None => {
+            eprint_bytes(b"usage: http1_reference calls|expected|compare corpus|fuzz SEED COUNT\n");
+            return 2;
+        }
+    };
+    let mut tally = Tally { agree: [0u64; 10], differ: [0u64; 10], different: 0 };
+    let done = run(wanted, &mut tally);
+    if !done {
+        eprint_bytes(b"Not enough memory for the cases.\n");
+        return 1;
+    }
+    if wanted.mode == 2 { summary(&tally) } else { 0 }
+}

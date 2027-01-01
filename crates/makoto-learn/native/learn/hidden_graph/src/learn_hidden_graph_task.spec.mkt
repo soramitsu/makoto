@@ -1,0 +1,87 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_graph_examples::Example;
+use learn_hidden_graph::Scope;
+use learn_length_gate::Gate;
+
+// What `learn_hidden_graph_fit` fits: which vertices have labels, and the examples in the order in
+// which the search takes them.
+
+/// What the labels of a search describe.
+#[derive(Copy)]
+pub struct Task {
+    pub scope: Scope,
+    pub gate: Option<Gate>,
+}
+
+/// How many labels belong to vertex `i`.
+pub fn copies(task: Task, graph: &Graph, i: usize) -> usize
+    ensures match task.gate {
+        Some(_) => i >= graph.nodes.len() ==> result == 0,
+        None => result <= 1,
+    };
+
+example copies(
+    Task { scope: Scope::Nodes, gate: None },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    3,
+) == 1;
+example copies(
+    Task { scope: Scope::Nodes, gate: None },
+    Graph { nodes: [], edges: [], edge_features: [], root: 0 },
+    3,
+) != 2;
+
+/// Whether two examples have the same graph and different labels.
+pub fn conflicting(graphs: &[Graph], labels: &[Vec<Vec<u8>>], examples: &[Example]) -> bool
+    ensures examples.len() == 0 ==> !result;
+
+example conflicting([], [], []) == false;
+example conflicting([], [], []) != true;
+
+/// Whether the graphs are valid, the gate is on a feature that they have, and every graph has the
+/// rows of labels that the task needs, with 1..=8 outputs.
+pub fn valid(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    task: Task,
+    outputs: usize,
+) -> bool
+    ensures result ==> graphs.len() > 0;
+
+example valid([], [], 1, 0, Task { scope: Scope::Nodes, gate: None }, 1) == false;
+example valid([], [], 1, 0, Task { scope: Scope::Nodes, gate: None }, 1) != true;
+
+/// The graphs with rows, in ascending order of the first label of the first row. A graph with
+/// no emitted rows has no readout observations. Its length was checked against the gate.
+pub fn ranked(labels: &[Vec<Vec<u8>>]) -> Result<Vec<Example>, Failure>
+    uses alloc
+    ensures labels.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example ranked([]) == Ok([]);
+example ranked([]) != Ok([Example { origin: 0, near: None }]);
+
+/// `count` of the examples over their range. For a task whose `scope` is the root alone, vertices
+/// that cannot affect it within `hops` steps are left out.
+pub fn observed(
+    graphs: &[Graph],
+    examples: &[Example],
+    count: usize,
+    hops: usize,
+    scope: Scope,
+) -> Result<Vec<Example>, Failure>
+    uses alloc
+    ensures count == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example observed([], [], 0, 1, Scope::Root) == Ok([]);
+example observed([], [], 0, 1, Scope::Root) != Ok([Example { origin: 0, near: None }]);

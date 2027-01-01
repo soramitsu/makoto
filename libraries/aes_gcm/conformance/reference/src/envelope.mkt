@@ -1,0 +1,111 @@
+// The Niue Pay envelope formats, written from crypto.rs of the KYC vault
+// (RecordAad::encode, chunk_nonce) and totp_crypto.rs of FI Core
+// (associated_data). Each sealed envelope is written as the example in
+// ../../../src/envelope.spec.mkt that must hold for the library.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::take;
+
+fn taken(out: &mut Writer) -> Vec<u8> uses alloc {
+    let made = take(&mut out);
+    let text: Vec<u8> = match made {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return text;
+}
+
+// The length in eight big-endian bytes, then the bytes.
+fn part(out: &mut Writer, data: &[u8]) uses alloc {
+    let mut size = [0u8; 8];
+    let mut left = data.len();
+    let mut i: usize = 8;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        size[i] = (left % 256) as u8;
+        left = left / 256;
+    }
+    put(&mut out, &size);
+    put(&mut out, &data);
+}
+
+fn record_aad(scheme: &[u8], field: &[u8], item: &[u8], chunk: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    part(&mut out, b"niue.kyc-vault.envelope");
+    part(&mut out, b"2");
+    part(&mut out, &scheme);
+    part(&mut out, b"kyc_submission");
+    part(&mut out, b"ds");
+    part(&mut out, b"r1");
+    part(&mut out, &field);
+    part(&mut out, &item);
+    part(&mut out, &chunk);
+    taken(&mut out)
+}
+
+fn answer(out: &mut Writer, sealed: &[u8]) uses alloc {
+    put(&mut out, b") == Ok([");
+    for i in 0usize..sealed.len() {
+        if i > 0 { put(&mut out, b", "); }
+        put(&mut out, b"0x");
+        hexadecimal(&mut out, sealed[i] as u64, 2);
+    }
+    put(&mut out, b"]);\n");
+}
+
+fn record(out: &mut Writer) uses alloc {
+    let key = [7u8; 32];
+    let nonce = [5u8; 12];
+    let aad = record_aad(b"aesgcm", b"payload", b"", b"");
+    let sealed = gcm::seal(&key, &nonce, &aad, b"hi");
+    put(&mut out, b"example seal_record([7u8; 32], [5u8; 12], b\"kyc_submission\", b\"ds\", b\"r1\", b\"payload\", b\"\", b\"hi\"");
+    answer(&mut out, &sealed);
+}
+
+// The nonce of a chunk has its index in the last four bytes.
+fn chunk(out: &mut Writer, index: u32) uses alloc {
+    let key = [9u8; 32];
+    let mut nonce = [6u8; 12];
+    let mut left = index;
+    let mut i: usize = 12;
+    while i > 8
+        decreases i
+    {
+        i -= 1;
+        nonce[i] = nonce[i] ^ ((left % 256) as u8);
+        left = left / 256;
+    }
+    let mut digits = writer();
+    number(&mut digits, index as u64);
+    let text = taken(&mut digits);
+    let aad = record_aad(b"aesgcm-chunked", b"document", b"d1", &text);
+    let sealed = gcm::seal(&key, &nonce, &aad, b"ta");
+    put(&mut out, b"example seal_record_chunk([9u8; 32], [6u8; 12], ");
+    put(&mut out, &text);
+    put(&mut out, b"u32, b\"kyc_submission\", b\"ds\", b\"r1\", b\"document\", b\"d1\", b\"ta\"");
+    answer(&mut out, &sealed);
+}
+
+fn totp(out: &mut Writer) uses alloc {
+    let key = [0x42u8; 32];
+    let nonce = [3u8; 12];
+    let sealed = gcm::seal(&key, &nonce, b"niue.fi-core.totp-record.v1\x00ndb.niue\x00u1\x00test-v1", b"JBSW");
+    put(&mut out, b"example seal_totp([0x42u8; 32], [3u8; 12], b\"ndb.niue\", b\"u1\", b\"test-v1\", b\"JBSW\"");
+    answer(&mut out, &sealed);
+}
+
+pub fn examples() uses io, alloc {
+    let mut out = writer();
+    record(&mut out);
+    chunk(&mut out, 2);
+    chunk(&mut out, 4294967295);
+    chunk(&mut out, 10);
+    totp(&mut out);
+    let text = taken(&mut out);
+    print_bytes(&text);
+}

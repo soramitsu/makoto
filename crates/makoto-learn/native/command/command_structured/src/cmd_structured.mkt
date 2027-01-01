@@ -1,0 +1,574 @@
+use cmd_items::size;
+use cmd_outcome::{Extent, read, volume};
+use cmd_pool::spread;
+use cmd_steps::reason;
+use cmd_teach::{compare, teach};
+use learn_failure::{closed, cloned, join, plain, put, refuse};
+use learn_sequence_decoder::MAX_ROWS;
+
+/// The most rows of integers in one request, and the most rows of bytes.
+const INTEGERS: usize = 4096;
+const BYTES: usize = 64;
+/// The rows that a sequence has without a bound of the caller.
+const STEPS: usize = 4096;
+/// The bytes of a request that is not split any further.
+const REQUEST: usize = 8388608;
+
+/// The end of the rows of the next request.
+fn part(rows: &[Vec<u8>], from: usize, most: usize) -> usize
+    ensures result <= rows.len()
+    ensures from < rows.len() && most > 0 ==> result > from
+{
+    if from >= rows.len() || most == 0 {
+        return rows.len();
+    }
+    let mut to: usize = from + 1;
+    let mut bytes: usize = rows[from].len();
+    while to < rows.len() && to - from < most && bytes < REQUEST
+        invariant from < to && to <= rows.len()
+        decreases rows.len() - to
+    {
+        bytes = bytes +% rows[to].len();
+        to = to + 1;
+    }
+    to
+}
+
+/// The answer of the host for some rows.
+fn asked(rows: &[Vec<u8>], candidate: Option<u64>) -> Result<Vec<u8>, Failure>
+    uses io, alloc
+{
+    let mut sent: Vec<u8> = vec_new();
+    for i in 0..rows.len() {
+        join(&mut sent, &rows[i])?;
+    }
+    let count = rows.len() as u64;
+    match candidate {
+        Some(n) => {
+            let done = compare(n, count, &sent);
+            match done {
+                Ok(x) => {
+                    let mut x = x;
+                    let own = mem_replace(&mut x.candidate, vec_new());
+                    Ok(own)
+                }
+                Err(e) => Err(plain(e)),
+            }
+        }
+        None => {
+            let done = teach(count, &sent);
+            match done {
+                Ok(x) => Ok(x),
+                Err(e) => Err(plain(e)),
+            }
+        }
+    }
+}
+
+pub fn observed(
+    rows: &[Vec<u8>],
+    nodes: &[usize],
+    name: &[u8],
+    candidate: Option<u64>,
+    l: &Option<Layout>,
+    how: Reading,
+) -> Result<Seen, Failure> {
+    if rows.len() != nodes.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut seen = Seen { labels: vec_new(), lengths: vec_new(), steps: 0 };
+    let most: usize = match how {
+        Reading::Integer(_) => INTEGERS,
+        Reading::Bytes(_) => BYTES,
+    };
+    let mut from: usize = 0;
+    let mut fuel: usize = rows.len();
+    while from < rows.len() && fuel > 0
+        invariant from <= rows.len() && rows.len() == nodes.len()
+        decreases fuel
+    {
+        let to = part(&rows, from, most);
+        if to < from || to > rows.len() {
+            return Err(plain(Error::Shape));
+        }
+        let answer = asked(&rows[from..to], candidate)?;
+        read(&answer, &name, from, &nodes[from..to], &l, how, &mut seen)?;
+        from = to;
+        fuel = fuel - 1;
+    }
+    Ok(seen)
+}
+
+/// Whether the command learns when a sequence ends.
+fn ending(length: Length) -> bool {
+    match length {
+        Length::Stop => true,
+        Length::Predicate => true,
+        Length::Function => true,
+        Length::Generalize => true,
+        _ => false,
+    }
+}
+
+/// Whether every result is as long as it may be.
+fn endless(lengths: &[usize], limits: &Option<Vec<usize>>, width: usize) -> bool {
+    if width == 0 {
+        return false;
+    }
+    for i in 0..lengths.len()
+        invariant width > 0
+    {
+        let limit = match limits {
+            Some(v) => if i < v.len() { v[i] } else { STEPS },
+            None => STEPS,
+        };
+        if lengths[i] / width != limit {
+            return false;
+        }
+    }
+    true
+}
+
+/// The bytes of a row.
+fn breadth(l: &Option<Layout>) -> usize {
+    match l {
+        Some(x) => x.width,
+        None => 1,
+    }
+}
+
+fn reading(l: &Option<Layout>, length: Length, answer: Type) -> Reading {
+    match l {
+        Some(_) => Reading::Bytes(
+            match length {
+                Length::Aligned => Extent::Vertices,
+                Length::Learned => Extent::Copies,
+                _ => Extent::Free,
+            },
+        ),
+        None => Reading::Integer(answer),
+    }
+}
+
+pub fn started(
+    t: &Option<Training>,
+    rows: Option<Inputs>,
+    l: Option<Layout>,
+    answer: Type,
+) -> Result<Option<Fit>, Failure> {
+    match rows {
+        Some(own) => match t {
+            Some(t) => {
+                let made = begun(&t, own, l, answer)?;
+                Ok(Some(made))
+            }
+            None => Ok(None),
+        },
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn begun(t: &Training, own: Inputs, l: Option<Layout>, answer: Type) -> Result<Fit, Failure>
+    uses io, alloc
+{
+    let how = reading(&l, t.length, answer);
+    let mut seen = observed(&own.arguments, &own.nodes, &t.teacher, None, &l, how)?;
+    let width = breadth(&l);
+    let mut length = t.length;
+    let labels = mem_replace(&mut seen.labels, vec_new());
+    let lengths = mem_replace(&mut seen.lengths, vec_new());
+    if t.stop.len() == 0 && ending(length) && endless(&lengths, &own.limits, width) {
+        let e = refuse(
+            Error::Domain,
+            "learning a stop test needs an example that ends before its safety limit",
+        );
+        return Err(e);
+    }
+    if length == Length::Sequence {
+        // A longer result needs a number of rows that no byte holds.
+        for i in 0..lengths.len() {
+            if lengths[i] > MAX_ROWS *% width {
+                length = Length::Stream;
+            }
+        }
+    }
+    Ok(
+        Fit {
+            budget: t.max_error,
+            objective: t.objective,
+            inputs: own,
+            layout: l,
+            reading: how,
+            labels: labels,
+            lengths: if t.length == Length::Aligned { None } else { Some(lengths) },
+            length: length,
+            steps: seen.steps,
+            trials: vec_new(),
+            models: vec_new(),
+        },
+    )
+}
+
+pub fn row_labels(f: &Option<Fit>, width: usize) -> Result<Vec<Vec<Vec<u8>>>, Failure> {
+    if width == 0 {
+        return Err(plain(Error::Shape));
+    }
+    match f {
+        Some(own) => split(&own, width),
+        None => Ok(vec_new()),
+    }
+}
+
+fn split(f: &Fit, width: usize) -> Result<Vec<Vec<Vec<u8>>>, Failure>
+    uses alloc
+    requires width > 0
+{
+    let mut out: Vec<Vec<Vec<u8>>> = vec_new();
+    let rows = f.inputs.nodes.len();
+    let mut at: usize = 0;
+    let labels = cloned::<i64>(&f.labels)?;
+    for i in 0..rows
+        invariant width > 0
+    {
+        let size: usize = match f.lengths {
+            Some(v) => if i < v.len() { v[i] } else { 0 },
+            None => match f.layout {
+                Some(l) => if i < f.inputs.nodes.len() { volume(&l, f.inputs.nodes[i]) } else { 0 },
+                None => 0,
+            },
+        };
+        let mut own: Vec<Vec<u8>> = vec_new();
+        for _ in 0..size / width {
+            let mut row: Vec<u8> = vec_new();
+            for _ in 0..width {
+                let x: i64 = if at < labels.len() { labels[at] } else { 0 };
+                put(&mut row, x as% u8)?;
+                at = at +% 1;
+            }
+            put(&mut own, row)?;
+        }
+        put(&mut out, own)?;
+    }
+    Ok(out)
+}
+
+/// Whether the results from `from` up to `to` are the same.
+fn alike(a: &[i64], b: &[i64], from: usize, to: usize) -> bool {
+    if from > to || to > a.len() || to > b.len() {
+        return false;
+    }
+    for i in from..to
+        invariant to <= a.len() && to <= b.len()
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The rows whose results have no error.
+fn whole(f: &Fit, l: &Layout, predictions: &[i64]) -> Result<u64, Failure>
+    uses alloc
+{
+    let labels = cloned::<i64>(&f.labels)?;
+    let nodes = cloned::<usize>(&f.inputs.nodes)?;
+    let mut exact: u64 = 0;
+    let mut start: usize = 0;
+    for i in 0..nodes.len() {
+        let size: usize = match f.lengths {
+            Some(v) => if i < v.len() { v[i] } else { 0 },
+            None => volume(&l, nodes[i]),
+        };
+        let end = start +% size;
+        if alike(&labels, &predictions, start, end) {
+            exact = exact +% 1;
+        }
+        start = end;
+    }
+    Ok(exact)
+}
+
+fn distance(a: i64, b: i64) -> u64 {
+    if a > b { (a -% b) as% u64 } else { (b -% a) as% u64 }
+}
+
+pub fn propose(f: &mut Option<Fit>, x: Option<Offer>) -> Result<(), Failure> {
+    let own = match x {
+        Some(x) => x,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    let taken = mem_replace(&mut f, None);
+    match taken {
+        Some(fit) => {
+            let mut fit = fit;
+            let done = judged(&mut fit, own);
+            f = Some(fit);
+            done
+        }
+        None => Ok(()),
+    }
+}
+
+fn judged(f: &mut Fit, x: Offer) -> Result<(), Failure>
+    uses alloc
+{
+    let mut own = x;
+    if own.predictions.len() != f.labels.len() {
+        let e = refuse(Error::Domain, "wrong number of predictions");
+        return Err(e);
+    }
+    let mut values: u64 = 0;
+    let mut total: u64 = 0;
+    let mut worst: u64 = 0;
+    for i in 0..own.predictions.len()
+        invariant own.predictions.len() == f.labels.len()
+    {
+        let e = distance(f.labels[i], own.predictions[i]);
+        if e == 0 {
+            values = values +% 1;
+        }
+        total = total +% e;
+        if e > worst {
+            worst = e;
+        }
+    }
+    let exact = match f.layout {
+        Some(l) => whole(&f, &l, &own.predictions)?,
+        None => values,
+    };
+    // A parent at its limit can hide a wrong result of a child.
+    let greatest: u64 = match own.subtree {
+        Some(e) => if e > worst { e } else { worst },
+        None => worst,
+    };
+    let accepted = greatest <= f.budget as u64;
+    let size = own.code.len() +% own.helper.len();
+    let family = cloned::<u8>(&own.family)?;
+    let trial = f.trials.len();
+    put(
+        &mut f.trials,
+        Trial {
+            family: family,
+            capacity: own.capacity,
+            rank: None,
+            exact: exact,
+            values: values,
+            worst: worst,
+            total: total,
+            size: size,
+            accepted: accepted,
+            subtree: own.subtree,
+            width: own.width,
+            hops: own.hops,
+        },
+    )?;
+    if !accepted {
+        return Ok(());
+    }
+    let order: [u64; 3] = match f.objective {
+        Objective::Accuracy => [greatest, total, size as u64],
+        Objective::Size => [size as u64, greatest, total],
+        Objective::Latency => [own.capacity as u64, size as u64, total],
+    };
+    let mut said = Buffer::new();
+    said.text(&own.family);
+    match own.divisor {
+        Some(d) => if d >= 0 {
+            said.text(" with divisor ");
+            said.sint(d);
+        },
+        None => {}
+    }
+    let said = closed(said)?;
+    let params = mem_replace(&mut own.params, cmd_entries::none());
+    let predictions = mem_replace(&mut own.predictions, vec_new());
+    let code = mem_replace(&mut own.code, vec_new());
+    let helper = mem_replace(&mut own.helper, vec_new());
+    let variant = mem_replace(&mut own.variant, None);
+    let m = Model {
+        trial: trial,
+        code: code,
+        helper: helper,
+        variant: variant,
+        params: params,
+        expected: predictions,
+        worst: greatest,
+        order: order,
+        said: said,
+    };
+    put(&mut f.models, m)
+}
+
+pub fn wanted(hidden: Hidden, width: usize, found: bool) -> bool {
+    match hidden {
+        Hidden::Adaptive => !found,
+        Hidden::Compare => true,
+        Hidden::Fixed(n) => n == width as u64,
+    }
+}
+
+pub fn scalar(hidden: Hidden) -> bool {
+    match hidden {
+        Hidden::Fixed(n) => n <= 1,
+        _ => true,
+    }
+}
+
+pub fn limits(f: &Option<Fit>) -> Result<Option<Vec<usize>>, Failure> {
+    match f {
+        Some(own) => match own.inputs.limits {
+            Some(v) => {
+                let all = cloned::<usize>(&v)?;
+                Ok(Some(all))
+            }
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+pub fn answers(f: &Option<Fit>) -> Result<Vec<i64>, Failure> {
+    match f {
+        Some(own) => cloned::<i64>(&own.labels),
+        None => Ok(vec_new()),
+    }
+}
+
+pub fn work(f: &Option<Fit>) -> u64 {
+    match f {
+        Some(own) => own.steps,
+        None => 0,
+    }
+}
+
+pub fn found(f: &Option<Fit>) -> bool {
+    match f {
+        Some(own) => own.models.len() > 0,
+        None => false,
+    }
+}
+
+pub fn learned(f: &Option<Fit>) -> Length {
+    match f {
+        Some(own) => own.length,
+        None => Length::Aligned,
+    }
+}
+
+fn before(a: [u64; 3], b: [u64; 3]) -> bool {
+    if a[0] != b[0] {
+        return a[0] < b[0];
+    }
+    if a[1] != b[1] {
+        return a[1] < b[1];
+    }
+    a[2] < b[2]
+}
+
+pub fn ordered(f: &mut Option<Fit>) -> Result<Vec<usize>, Failure> {
+    let taken = mem_replace(&mut f, None);
+    match taken {
+        Some(fit) => {
+            let mut fit = fit;
+            let done = sorted(&mut fit);
+            f = Some(fit);
+            done
+        }
+        None => Ok(vec_new()),
+    }
+}
+
+fn sorted(f: &mut Fit) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut keys: Vec<[u64; 3]> = vec_new();
+    if f.models.len() == 0 {
+        return Ok(out);
+    }
+    for i in 0..f.models.len() {
+        let key = f.models[i].order;
+        // The first of two equal models stays in front.
+        put(&mut out, i)?;
+        put(&mut keys, key)?;
+        let mut at = i;
+        while at > 0
+            decreases at
+        {
+            if at >= keys.len() || at >= out.len() {
+                break;
+            }
+            if !before(keys[at], keys[at - 1]) {
+                break;
+            }
+            let k = keys[at - 1];
+            keys[at - 1] = keys[at];
+            keys[at] = k;
+            let j = out[at - 1];
+            out[at - 1] = out[at];
+            out[at] = j;
+            at = at - 1;
+        }
+    }
+    for i in 0..out.len() {
+        if out[i] < f.models.len() {
+            let k = f.models[out[i]].trial;
+            if k < f.trials.len() {
+                f.trials[k].rank = Some(i);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The smallest greatest error of any trial.
+fn nearest(f: &Fit) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for i in 0..f.trials.len() {
+        let mut e = f.trials[i].worst;
+        match f.trials[i].subtree {
+            Some(x) => if x > e {
+                e = x;
+            },
+            None => {}
+        }
+        best = match best {
+            Some(x) => if e < x { Some(e) } else { Some(x) },
+            None => Some(e),
+        };
+    }
+    best
+}
+
+pub fn unfit(f: &Option<Fit>, graph: bool) -> Failure {
+    let mut best: Option<u64> = None;
+    let mut budget: u32 = 0;
+    match f {
+        Some(own) => {
+            best = nearest(&own);
+            budget = own.budget;
+        }
+        None => {}
+    }
+    let mut b = Buffer::new();
+    b.text("no ");
+    if graph {
+        b.text("graph");
+    } else {
+        b.text("fold");
+    }
+    b.text(" model fits --max-error ");
+    b.uint(budget as u64);
+    match best {
+        Some(x) => {
+            b.text(" (best measured error ");
+            b.uint(x);
+            b.byte(41);
+        }
+        None => {}
+    }
+    reason(b)
+}

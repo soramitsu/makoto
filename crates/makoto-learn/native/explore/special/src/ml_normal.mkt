@@ -1,0 +1,60 @@
+use ml_erf::{normal_quantile_far, normal_quantile_middle, normal_tail};
+use ml_extended::{exactly, ln_extended, logarithm, negated, rounded, times};
+use ml_real::{INFINITY, NAN};
+use ml_special_tables::ROOT_TAU_INVERSE;
+use ml_sum::{pair_mul, two_sum};
+
+/// Above it the square leaves the range of binary64.
+const FAR: f64 = 1e150;
+
+pub fn density(z: Pair) -> Tail {
+    let log = if f64_abs(z.hi) > FAR { exactly(-INFINITY) } else { times(pair_mul(z, z), -0.5) };
+    Tail { log: log, factor: Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] } }
+}
+
+pub fn pdf(x: f64) -> f64 {
+    if x != x { x } else { rounded(density(exactly(x))) }
+}
+
+pub fn ln_pdf(x: f64) -> f64 {
+    if x != x { x } else { logarithm(density(exactly(x))) }
+}
+
+pub fn cdf(x: f64) -> f64 {
+    if x != x { x } else { rounded(normal_tail(exactly(x), false)) }
+}
+
+pub fn sf(x: f64) -> f64 {
+    if x != x { x } else { rounded(normal_tail(exactly(x), true)) }
+}
+
+pub fn extended_sf_quantile(q: f64) -> Pair {
+    if q < 0.075 {
+        return normal_quantile_far(ln_extended(exactly(q)));
+    }
+    if q > 0.925 {
+        // `1 - q` is exact.
+        return negated(normal_quantile_far(ln_extended(exactly(1.0 - q))));
+    }
+    let d = two_sum(0.5, -q);
+    if d.hi < 0.0 { negated(normal_quantile_middle(negated(d))) } else { normal_quantile_middle(d) }
+}
+
+pub fn sf_quantile(q: f64) -> f64 {
+    if !(q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 {
+        return INFINITY;
+    }
+    if q == 1.0 {
+        return -INFINITY;
+    }
+    let z = extended_sf_quantile(q);
+    z.hi + z.lo
+}
+
+pub fn quantile(p: f64) -> f64 {
+    // Without a negative zero for 1/2.
+    0.0 - sf_quantile(p)
+}

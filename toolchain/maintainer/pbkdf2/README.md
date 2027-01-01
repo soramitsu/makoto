@@ -34,8 +34,8 @@ compiler, selected by `CC`. It runs offline.
 The 303-line pin covers 301 combinations of password, salt, output length
 and iterations plus two BIP-39 inputs at 2,048 iterations. It was computed
 from the independent `expected()` in
-`libraries/pbkdf2/conformance/lengths.py` with a newline after each
-record, including empty records. The script requires no Python or Rust.
+`libraries/pbkdf2/conformance/lengths.py` at revision `924fb0a69`, with a
+newline after each record, including empty records. The script requires no Python or Rust.
 
 These checks establish executable test results on the alternative
 dependency graph. The original catalog stays unchanged. Native source

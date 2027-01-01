@@ -1,0 +1,370 @@
+// Check a proof-coverage report of the prover against the recorded result.
+use inventory::Expected;
+use inventory::refused;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::finalize;
+use std::sha256::stream;
+use std::sha256::update;
+
+/// One gibibyte. The largest report has 40581 goals and about 10 MB.
+const LIMIT: usize = 1073741824;
+
+// The names that are read from a report, and one more for the others
+const KIND: usize = 0;
+const ADMISSION: usize = 1;
+const UNADMITTED: usize = 2;
+const TOTAL: usize = 3;
+const REPLAYED: usize = 4;
+const OPEN: usize = 5;
+const PROFILE: usize = 6;
+const TREE: usize = 7;
+const OBLIGATIONS: usize = 8;
+const OTHER: usize = 9;
+
+// One message of the prover in compact form: where the value of each name
+// starts, or 0 if it is missing, and where each obligation starts
+struct Message {
+    doc: Vec<u8>,
+    at: [usize; 10],
+    rows: Vec<usize>,
+}
+
+// The goals of a report. `order` sorts them by ID.
+struct Goals {
+    ids: Vec<Vec<u8>>,
+    order: Vec<usize>,
+}
+
+fn place(name: &[u8]) -> usize {
+    if equal(&name, b"kind") { return KIND; }
+    if equal(&name, b"definition_admission_error") { return ADMISSION; }
+    if equal(&name, b"unadmitted_definitions") { return UNADMITTED; }
+    if equal(&name, b"total") { return TOTAL; }
+    if equal(&name, b"replayed") { return REPLAYED; }
+    if equal(&name, b"open") { return OPEN; }
+    if equal(&name, b"profile") { return PROFILE; }
+    if equal(&name, b"source_tree") { return TREE; }
+    if equal(&name, b"obligations") { return OBLIGATIONS; }
+    OTHER
+}
+
+fn structural(c: u8) -> bool {
+    c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58
+}
+
+// JSON without the spaces between its tokens. A space between two values isn't
+// JSON, and dropping it could make another value of them.
+fn stripped(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, text.len());
+    if !room { return None; }
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut spaced = false;
+    let mut before: u8 = 44;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if !quoted && (c == 32 || c == 9) { spaced = true; }
+        else {
+            if spaced && !structural(before) && !structural(c) { return None; }
+            vec_push(&mut out, c);
+            if escaped { escaped = false; }
+            else if quoted && c == 92 { escaped = true; }
+            else if c == 34 { quoted = !quoted; }
+            spaced = false;
+            before = c;
+        }
+    }
+    Some(out)
+}
+
+// The end of the JSON value at `pos`, which must have the compact form
+fn value(doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    if pos >= doc.len() { return None; }
+    let end = std::json::end(&doc, pos);
+    if end <= pos || end > doc.len() { return None; }
+    let checked = std::json_object::checked(&doc[pos..end])?;
+    if checked.len() != end - pos { return None; }
+    Some(end)
+}
+
+// Read one line of output. The list of goals can have ten megabytes, so its
+// elements are checked one by one: the functions of std::json_text take time
+// that grows with the square of the length.
+fn message(line: &[u8]) -> Option<Message> uses alloc {
+    let doc = stripped(&line)?;
+    let mut at = [0usize; 10];
+    let mut rows: Vec<usize> = vec_new();
+    if doc.len() < 2 || doc[0] != 123 { return None; }
+    let mut pos: usize = 1;
+    let mut more = doc[1] != 125;
+    while more {
+        if doc[pos] != 34 { return None; }
+        let key = value(&doc, pos)?;
+        let name = string(&doc, pos)?;
+        if key >= doc.len() || doc[key] != 58 { return None; }
+        let which = place(&name);
+        if which != OTHER && at[which] != 0 { return None; }
+        at[which] = key + 1;
+        pos = key + 1;
+        if which == OBLIGATIONS && pos + 1 < doc.len() && doc[pos] == 91 && doc[pos + 1] != 93 {
+            let mut list = true;
+            while list {
+                pos += 1;
+                let end = value(&doc, pos)?;
+                let room = vec_try_reserve(&mut rows, 1);
+                if !room || end >= doc.len() { return None; }
+                vec_push(&mut rows, pos);
+                if doc[end] != 44 && doc[end] != 93 { return None; }
+                list = doc[end] == 44;
+                pos = end;
+            }
+            pos += 1;
+        } else {
+            let end = value(&doc, pos)?;
+            pos = end;
+        }
+        if pos >= doc.len() || (doc[pos] != 44 && doc[pos] != 125) { return None; }
+        more = doc[pos] == 44;
+        if more {
+            pos += 1;
+            if pos >= doc.len() { return None; }
+        }
+    }
+    if pos + 1 != doc.len() { return None; }
+    Some(Message { doc: doc, at: at, rows: rows })
+}
+
+// The start of the line with the report. Nothing if there is none or two, or
+// if another line isn't a JSON object.
+fn reported(text: &[u8]) -> Option<usize> uses io, alloc {
+    let mut found = text.len();
+    let mut start: usize = 0;
+    while start < text.len() {
+        let end = line_end(&text, start);
+        let m: Message = match message(&text[start..end]) {
+            Some(v) => v,
+            None => { refused(b"The prover's output has a line that isn't a JSON object."); return None; }
+        };
+        if is_value(&m.doc, m.at[KIND], b"\"proof-coverage\"") {
+            if found < text.len() { refused(b"Duplicate report"); return None; }
+            found = start;
+        }
+        start = end + 1;
+        if start < text.len() && text[end] == 13 && text[start] == 10 { start += 1; }
+    }
+    if found >= text.len() { refused(b"Missing report"); return None; }
+    Some(found)
+}
+
+// A carriage return ends a line too, alone or with the line feed after it.
+fn line_end(text: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < text.len() && text[end] != 10 && text[end] != 13 { end += 1; }
+    end
+}
+
+fn less(a: &[u8], b: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len()
+        decreases a.len() - i
+    {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+// The positions of the IDs in their order, by merge sort. UTF-8 has the order
+// of Python's strings.
+fn sorted(ids: &[Vec<u8>]) -> Option<Vec<usize>> uses alloc {
+    let n = ids.len();
+    let mut order: Vec<usize> = vec_new();
+    let first = vec_try_reserve(&mut order, n);
+    if !first { return None; }
+    for i in 0usize..n { vec_push(&mut order, i); }
+    let mut width: usize = 1;
+    while width < n {
+        let mut next: Vec<usize> = vec_new();
+        let room = vec_try_reserve(&mut next, n);
+        if !room { return None; }
+        let mut start: usize = 0;
+        while start < n {
+            let middle: usize = if n - start > width { start + width } else { n };
+            let end: usize = if n - middle > width { middle + width } else { n };
+            let mut i = start;
+            let mut j = middle;
+            while i < middle || j < end {
+                let mut left = i < middle;
+                if left && j < end {
+                    let a = order[i];
+                    let b = order[j];
+                    left = !less(&ids[b], &ids[a]);
+                }
+                if left { vec_push(&mut next, order[i]); i += 1; } else { vec_push(&mut next, order[j]); j += 1; }
+            }
+            start = end;
+        }
+        order = next;
+        width = width * 2;
+    }
+    Some(order)
+}
+
+fn goals(m: &Message) -> Option<Goals> uses alloc {
+    let mut ids: Vec<Vec<u8>> = vec_new();
+    let room = vec_try_reserve(&mut ids, m.rows.len());
+    if !room { return None; }
+    for i in 0usize..m.rows.len() {
+        if m.doc[m.rows[i]] != 123 { return None; }
+        let id = string(&m.doc, field(&m.doc, m.rows[i], b"id"))?;
+        vec_push(&mut ids, id);
+    }
+    let order = sorted(&ids)?;
+    Some(Goals { ids: ids, order: order })
+}
+
+// A string as Python's json.dumps writes it: other than printable ASCII, in
+// UTF-16 with lowercase hexadecimal digits
+fn python_string(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    put(&mut out, b"\"");
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        let c = text[i];
+        if c == 34 { put(&mut out, b"\\\""); i += 1; }
+        else if c == 92 { put(&mut out, b"\\\\"); i += 1; }
+        else if c == 10 { put(&mut out, b"\\n"); i += 1; }
+        else if c == 13 { put(&mut out, b"\\r"); i += 1; }
+        else if c == 9 { put(&mut out, b"\\t"); i += 1; }
+        else if c == 12 { put(&mut out, b"\\f"); i += 1; }
+        else if c == 8 { put(&mut out, b"\\b"); i += 1; }
+        else if c >= 32 && c < 127 { put(&mut out, &text[i..i + 1]); i += 1; }
+        else if c < 128 { put(&mut out, b"\\u"); hexadecimal(&mut out, c as u64, 4); i += 1; }
+        else {
+            let size: usize = if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
+            if i + size > text.len() { return None; }
+            let mut scalar: u64 = if size == 2 { c as u64 - 192 } else if size == 3 { c as u64 - 224 } else { c as u64 - 240 };
+            for k in 1..size { scalar = scalar * 64 + (text[i + k] as u64 - 128); }
+            put(&mut out, b"\\u");
+            if scalar < 65536 { hexadecimal(&mut out, scalar, 4); }
+            else {
+                hexadecimal(&mut out, 55296 + (scalar - 65536) / 1024, 4);
+                put(&mut out, b"\\u");
+                hexadecimal(&mut out, 56320 + (scalar - 65536) % 1024, 4);
+            }
+            i += size;
+        }
+    }
+    put(&mut out, b"\"");
+    Some(())
+}
+
+// A string or null
+fn python_value(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    if is_value(&doc, pos, b"null") { put(&mut out, b"null"); return Some(()); }
+    let text = string(&doc, pos)?;
+    python_string(&mut out, &text)
+}
+
+/// SHA-256 of the replayed goals as Python writes them with json.dumps and
+/// separators=(",", ":"): a list of the ID, goal digest, verdict, evidence
+/// profile and open reason of each goal, by ID. Optionally without the goals
+/// of the program itself.
+fn digest(m: &Message, g: &Goals, linked: bool) -> Option<[u8; 64]> uses alloc {
+    let mut state = stream();
+    let opened = update(&mut state, b"[");
+    if !opened { return None; }
+    let mut first = true;
+    for k in 0usize..g.order.len() {
+        let i = g.order[k];
+        if !linked || !starts_with(&g.ids[i], b"main::") {
+            let mut out = writer();
+            if !first { put(&mut out, b","); }
+            first = false;
+            put(&mut out, b"[");
+            python_string(&mut out, &g.ids[i])?;
+            put(&mut out, b",");
+            python_value(&mut out, &m.doc, field(&m.doc, m.rows[i], b"goal_digest"))?;
+            put(&mut out, b",true,");
+            python_value(&mut out, &m.doc, field(&m.doc, m.rows[i], b"evidence_profile"))?;
+            put(&mut out, b",");
+            python_value(&mut out, &m.doc, field(&m.doc, m.rows[i], b"open_reason"))?;
+            put(&mut out, b"]");
+            let row = finish(out)?;
+            let added = update(&mut state, &row);
+            if !added { return None; }
+        }
+    }
+    let closed = update(&mut state, b"]");
+    if !closed { return None; }
+    finalize(&state)
+}
+
+fn counts(m: &Message, g: &Goals, want: &Expected) -> Option<()> uses io, alloc {
+    if !is_value(&m.doc, m.at[ADMISSION], b"null") || !is_value(&m.doc, m.at[UNADMITTED], b"[]") {
+        refused(b"Unadmitted definitions");
+        return None;
+    }
+    let n = g.ids.len();
+    let mut distinct = n > 0;
+    for k in 1..n {
+        let a = g.order[k - 1];
+        let b = g.order[k];
+        if equal(&g.ids[a], &g.ids[b]) { distinct = false; }
+    }
+    if !distinct || unsigned(&m.doc, m.at[TOTAL])? != n as u64 {
+        refused(b"Missing or duplicate goals");
+        return None;
+    }
+    let profile = string(&m.doc, m.at[PROFILE])?;
+    if !equal(&profile, &want.profile) { refused(b"Wrong package proof profile"); return None; }
+    for i in 0usize..n {
+        if !is_value(&m.doc, field(&m.doc, m.rows[i], b"replayed"), b"true") {
+            refused(&g.ids[i]);
+            refused(b"The report has open obligations. This is the first.");
+            return None;
+        }
+    }
+    if unsigned(&m.doc, m.at[REPLAYED])? != n as u64 || unsigned(&m.doc, m.at[OPEN])? != 0 {
+        refused(b"Inconsistent replay counters");
+        return None;
+    }
+    Some(())
+}
+
+/// Check the prover's output. Returns the number of goals.
+pub fn check(path: &[u8], want: &Expected) -> Option<u64> uses io, fs, alloc {
+    let text: Vec<u8> = match std::fs::read(&path, LIMIT) {
+        Ok(v) => v,
+        Err(_) => { refused(b"The report can't be read."); return None; }
+    };
+    let start = reported(&text)?;
+    let m = message(&text[start..line_end(&text, start)])?;
+    let g = goals(&m)?;
+    counts(&m, &g, &want)?;
+    if want.dependencies.len() > 0 {
+        let linked = digest(&m, &g, true)?;
+        if !equal(&linked, &want.dependencies) { refused(b"A linked library goal changed"); return None; }
+    }
+    let mut own = false;
+    for i in 0usize..g.ids.len() { if starts_with(&g.ids[i], b"main::") { own = true; } }
+    if want.driver && !own { refused(b"Missing driver goals"); return None; }
+    if want.total != g.ids.len() as u64 { refused(b"Unexpected total goal count"); return None; }
+    let tree = string(&m.doc, m.at[TREE])?;
+    if !equal(&tree, &want.source_tree) { refused(b"Different source tree"); return None; }
+    let all = digest(&m, &g, false)?;
+    if !equal(&all, &want.goals) { refused(b"The goals differ from the recorded ones"); return None; }
+    Some(want.total)
+}

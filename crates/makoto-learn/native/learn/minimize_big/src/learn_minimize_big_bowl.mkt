@@ -1,0 +1,393 @@
+use learn_minimize_big_curve::Local;
+use learn_minimize_big_envelope::Interval;
+use learn_minimize_big_int::{abs, ascending, bits, max, min, nth, round};
+use learn_minimize_big_knots::{Knot, at};
+use learn_minimize_big_newton::broad;
+use learn_minimize_big_path::{axis_of, limits, place, raise};
+use learn_minimize_big_run::{admit, input, probe, value};
+use learn_minimize_big_shared::{add, lost};
+use learn_minimize_big_solve::Solution;
+use learn_minimize_big_system::{System, couple, demand, exact, place_cell, stretch, system};
+
+/// A rise of `(slope * t + bend * t * t) / den` over the origin, through the most distant
+/// measurement `far` and one at `other`.
+#[derive(Copy)]
+struct Parabola {
+    slope: BigInt,
+    bend: BigInt,
+    den: BigInt,
+    far: Knot,
+    other: BigInt,
+}
+
+/// Move from observation `from` to where the model with these units along the axes is lowest.
+fn follow<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    axes: &[usize],
+    units: &[BigInt],
+    s: &System,
+) -> Result<bool, Halt>
+    uses io, alloc
+{
+    let found = exact(&s)?;
+    let best: Solution = match found {
+        Some(x) => x,
+        None => {
+            return Ok(false);
+        }
+    };
+    let mut x = input(&r, from)?;
+    for i in 0..axes.len() {
+        raise(&mut x, axes[i], round(nth(&best.x, i) * nth(&units, i), best.det))?;
+    }
+    admit(&r, &mut x)?;
+    probe(&mut r, &mut o, x)?;
+    Ok(true)
+}
+
+fn coordinates(paths: &[Path]) -> Result<Vec<usize>, Halt>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == paths.len(),
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..paths.len()
+        invariant out.len() == i
+    {
+        let j = axis_of(&paths[i])?;
+        add(&mut out, j)?;
+    }
+    Ok(out)
+}
+
+/// What moving axes `i` and `j` by their units adds to the two rises alone.
+fn interaction<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    axes: &[usize],
+    units: &[BigInt],
+    rises: &[BigInt],
+    i: usize,
+    j: usize,
+) -> Result<BigInt, Halt>
+    uses io, alloc
+{
+    if i >= axes.len() || j >= axes.len() {
+        return Err(lost());
+    }
+    let mut x = input(&r, from)?;
+    raise(&mut x, axes[i], nth(&units, i))?;
+    raise(&mut x, axes[j], nth(&units, j))?;
+    let k = probe(&mut r, &mut o, x)?;
+    let y = value(&r, k)?;
+    let base = value(&r, from)?;
+    Ok(y - base - nth(&rises, i) - nth(&rises, j))
+}
+
+fn some_zero(v: &[BigInt]) -> bool {
+    for i in 0..v.len() {
+        if v[i] == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The rise measured at the offset of every line.
+fn rises_at(paths: &[Path], offsets: &[BigInt], base: BigInt) -> Result<Vec<BigInt>, Halt>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..paths.len() {
+        match at(&paths[i].line.knots, nth(&offsets, i)) {
+            Some(y) => {
+                add(&mut out, y - base)?;
+            }
+            None => {
+                return Err(lost());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn quadratic<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    paths: &mut Vec<Path>,
+    offsets: &[BigInt],
+    gap: BigInt,
+) -> Result<(), Halt> {
+    let d: usize = offsets.len();
+    if d == 0 || some_zero(&offsets) {
+        return Ok(());
+    }
+    let axes = coordinates(&paths)?;
+    let base = value(&r, from)?;
+    let single = rises_at(&paths, &offsets, base)?;
+    let mut s = system(d)?;
+    let mut left: BigInt = gap;
+    for i in 0..d {
+        for j in i + 1..d {
+            let mut both: BigInt = left;
+            if i +% 2 != d || j +% 1 != d {
+                both = interaction(&mut r, &mut o, from, &axes, &offsets, &single, i, j)?;
+            }
+            left = left - both;
+            couple(&mut s, i, j, both);
+        }
+    }
+    for i in 0..d {
+        if i >= paths.len() {
+            return Err(lost());
+        }
+        let near = paths[i].line.local(0);
+        let c: Local = match near {
+            Some(c) => c,
+            None => {
+                return Ok(());
+            }
+        };
+        let a: BigInt = nth(&offsets, i);
+        stretch(&mut s, i, c.den);
+        place_cell(&mut s, i, i, c.bend * a * a);
+        demand(&mut s, i, -c.slope * a);
+    }
+    follow(&mut r, &mut o, from, &axes, &offsets, &s)?;
+    Ok(())
+}
+
+pub fn bowl<O: Objective>(r: &mut Run, o: &mut O, from: usize, paths: &[Path]) -> Result<
+    bool,
+    Halt,
+> {
+    if r.observations.len() < r.doubtful || paths.len() == 0 {
+        return Ok(false);
+    }
+    let first: usize = r.best;
+    let axes = coordinates(&paths)?;
+    let fitted = fit(&mut r, &mut o, from, &paths, &axes)?;
+    if !fitted {
+        r.doubtful = 2 *% r.observations.len();
+        return Ok(false);
+    }
+    if r.best != first {
+        broad(&mut r, &mut o, from, &axes)?;
+    }
+    Ok(r.best != first)
+}
+
+/// The measurements with a clear change of their own as offsets and rises, most distant first.
+fn clear(k: &[Knot], base: BigInt) -> Result<Vec<Knot>, Halt>
+    uses alloc
+{
+    let mut kept: Vec<Knot> = vec_new();
+    let mut keys: Vec<BigInt> = vec_new();
+    for i in 0..k.len() {
+        let y: BigInt = k[i].y - base;
+        if bits(y) > 16 {
+            add(&mut kept, Knot { t: k[i].t, y: y })?;
+            add(&mut keys, -abs(k[i].t))?;
+        }
+    }
+    let order = ascending(&keys)?;
+    let mut out: Vec<Knot> = vec_new();
+    for i in 0..order.len() {
+        if i < order.len() && order[i] < kept.len() {
+            add(&mut out, kept[order[i]])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The rise at position `t` of a line, or nothing at its origin.
+fn rise<O: Objective>(r: &mut Run, o: &mut O, p: &Path, base: BigInt, t: BigInt) -> Result<
+    Option<Knot>,
+    Halt,
+>
+    uses io, alloc
+{
+    if t == 0 {
+        return Ok(None);
+    }
+    let x = place(&p.base, &p.dir, t)?;
+    let i = probe(&mut r, &mut o, x)?;
+    let y = value(&r, i)?;
+    Ok(Some(Knot { t: t, y: y - base }))
+}
+
+/// The most distant measurement on a line and a convex parabola through it, the origin and
+/// another point.
+fn parabola<O: Objective>(r: &mut Run, o: &mut O, p: &Path, base: BigInt, reach: BigInt) -> Result<
+    Option<Parabola>,
+    Halt,
+>
+    uses io, alloc
+{
+    let w = limits(&r, &p.base, &p.dir)?;
+    let knots = clear(&p.line.knots, base)?;
+    // A coordinate that happens to be level here may have no such point. Then go as far as the
+    // other coordinates did.
+    let mut far: Option<Knot> = None;
+    if knots.len() > 0 {
+        far = Some(knots[0]);
+    } else {
+        let t: BigInt = if -w.lo > w.hi { max(w.lo, -reach) } else { min(w.hi, reach) };
+        far = rise(&mut r, &mut o, &p, base, t)?;
+    }
+    let a: Knot = match far {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut other: Option<Knot> = None;
+    if knots.len() > 1 {
+        other = Some(knots[1]);
+    } else {
+        let t: BigInt = if w.lo <= -a.t && -a.t <= w.hi { -a.t } else { a.t >> 1 };
+        other = rise(&mut r, &mut o, &p, base, t)?;
+    }
+    match other {
+        Some(b) => Ok(through(a, b)),
+        None => Ok(None),
+    }
+}
+
+/// A rise of g t + h t^2 at two points gives g and h.
+fn through(a: Knot, b: Knot) -> Option<Parabola> {
+    if a.t == b.t {
+        return None;
+    }
+    let mut den: BigInt = b.t * a.t * (b.t - a.t);
+    let mut slope: BigInt = a.y * b.t * b.t - b.y * a.t * a.t;
+    let mut bend: BigInt = b.y * a.t - a.y * b.t;
+    if den < 0 {
+        den = -den;
+        slope = -slope;
+        bend = -bend;
+    }
+    if bend <= 0 {
+        return None;
+    }
+    Some(Parabola { slope: slope, bend: bend, den: den, far: a, other: b.t })
+}
+
+/// Whether `t` keeps its distance from the points that the parabola passes through. A point next
+/// to one of them would agree with any function.
+fn apart(c: Parabola, t: BigInt) -> bool {
+    let far: BigInt = abs(c.far.t);
+    abs(t) * 8 >= far && abs(t - c.far.t) * 8 >= far && abs(t - c.other) * 8 >= far
+}
+
+/// Where to compare the parabola with the objective.
+fn test_place(c: Parabola, w: Interval) -> Option<BigInt> {
+    let places: [BigInt; 4] = [
+        round(-c.slope, c.bend * 2),
+        c.far.t >> 1,
+        -(c.far.t >> 1),
+        c.far.t >> 2,
+    ];
+    for i in 0..4usize {
+        let t: BigInt = places[i];
+        if w.lo <= t && t <= w.hi && apart(c, t) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Whether one more measurement agrees with the parabola.
+fn agrees<O: Objective>(r: &mut Run, o: &mut O, p: &Path, base: BigInt, c: Parabola) -> Result<
+    bool,
+    Halt,
+>
+    uses io, alloc
+{
+    let w = limits(&r, &p.base, &p.dir)?;
+    let t: BigInt = match test_place(c, w) {
+        Some(t) => t,
+        None => {
+            return Ok(false);
+        }
+    };
+    let wanted: BigInt = round((c.slope + c.bend * t) * t, c.den);
+    let x = place(&p.base, &p.dir, t)?;
+    let i = probe(&mut r, &mut o, x)?;
+    let y = value(&r, i)?;
+    let error: BigInt = abs(y - base - wanted);
+    Ok(bits(wanted) >= 5 && (error << 8) <= abs(wanted))
+}
+
+/// The distance of the farthest measurement on any of the lines.
+fn extent(paths: &[Path]) -> BigInt {
+    let mut most: BigInt = 0;
+    for i in 0..paths.len() {
+        most = max(most, longest(&paths[i].line.knots));
+    }
+    most
+}
+
+fn longest(k: &[Knot]) -> BigInt {
+    let mut most: BigInt = 0;
+    for i in 0..k.len() {
+        most = max(most, abs(k[i].t));
+    }
+    most
+}
+
+/// Measure where the quadratic through distant points is lowest. False if none describes the
+/// objective.
+fn fit<O: Objective>(r: &mut Run, o: &mut O, from: usize, paths: &[Path], axes: &[usize]) -> Result<
+    bool,
+    Halt,
+>
+    uses io, alloc
+{
+    let base = value(&r, from)?;
+    let reach: BigInt = extent(&paths);
+    let mut fits: Vec<Parabola> = vec_new();
+    let mut units: Vec<BigInt> = vec_new();
+    let mut rises: Vec<BigInt> = vec_new();
+    for i in 0..paths.len() {
+        let one = parabola(&mut r, &mut o, &paths[i], base, reach)?;
+        let c: Parabola = match one {
+            Some(c) => c,
+            None => {
+                return Ok(false);
+            }
+        };
+        // One axis can agree by accident.
+        if i < 2 {
+            let good = agrees(&mut r, &mut o, &paths[i], base, c)?;
+            if !good {
+                return Ok(false);
+            }
+        }
+        add(&mut fits, c)?;
+        add(&mut units, c.far.t)?;
+        add(&mut rises, c.far.y)?;
+    }
+    // Work in units of the distant offsets, where the curvature is the mixed rise itself.
+    let d: usize = axes.len();
+    let mut s = system(d)?;
+    for i in 0..d {
+        for j in i + 1..d {
+            let both = interaction(&mut r, &mut o, from, &axes, &units, &rises, i, j)?;
+            couple(&mut s, i, j, both);
+        }
+    }
+    for i in 0..fits.len() {
+        let c: Parabola = fits[i];
+        stretch(&mut s, i, c.den);
+        place_cell(&mut s, i, i, c.bend * c.far.t * c.far.t * 2);
+        demand(&mut s, i, -c.slope * c.far.t);
+    }
+    follow(&mut r, &mut o, from, &axes, &units, &s)
+}

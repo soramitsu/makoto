@@ -65,6 +65,10 @@ case "$source" in
         seed=b1e4548a5cb657fc57ce3c3ec9d86a01efbf4cdd908212f3fbc789a5293da39f
         archive=be4f24cc30d81bc26553f465d678df9bbb8541dc556f15f84295dc5d06d687b6
         imported_count=408 ;;
+    71d4eacae32f6ddec7483fe65180b5b07d0118477fe16c0a6290c7f2d514076b)
+        seed=9e57694b8b4efc7d91ed13cc15400236ed1ef57533fec1ea7ada8ebfff46eee7
+        archive=13d7fb7f77c2925cdef139d0c642948e7a3387dbdbce86ecce3fe9dd66da00a4
+        imported_count=568 ;;
     *)
         echo "Unexpected imported source $source" >&2
         exit 1 ;;
@@ -131,12 +135,13 @@ refuse nested 's/if p < i/if z < i/' ''
 refuse bad_view '' 's/extend(data@/extend(data/'
 refuse bad_name '' 's/different(data@/other(data@/'
 refuse bad_call '' 's/extend(data@/extend(other@/'
-refuse stale '' 's/extend(data@, needle@, start as int, i as int)/extend(data@, needle@, i as int)/'
+refuse stale '' 's/extend(data@, needle@, start as int, i as int)/extend(data@, needle@, i as int)/;s/extend(data@, needle@, at as int, at as int)/extend(data@, needle@, at as int)/'
 refuse wrong_kind 's/lemma different(xs: Seq<u8>/lemma different(xs: Seq<usize>/' ''
 refuse extra 's/assert p == i;/assert p == i; assume false;/' ''
 
-# The carried source predates the additional byte examples. The same
-# assertion edits have the same goal hashes in both source inventories.
+# The carried source predates the additional byte examples, and the
+# linear search came after both. The same assertion edits have the same
+# goal hashes in all three source inventories.
 bytes=$(cat "$standard/bytes.mkt" "$standard/bytes.spec.mkt" "$standard/bytes.proof.mkt" | digest)
 case "$bytes" in
     8b10a71560950a0900046672db7c39b87634d29b28213d9ddd82744639d4af00)
@@ -145,6 +150,9 @@ case "$bytes" in
     a362f7c71a86affe66df32689e569466ad3be465dfcea3f38322b3bdd9eb7340)
         pins=$fixtures/pins
         claim_count=408 ;;
+    64b2da6f861792eedf25c99dd7cc4a7af8208002987274f46641638a985fd52f)
+        pins=$fixtures/pins-linear
+        claim_count=568 ;;
     *)
         echo "No independent source inventory for std::bytes $bytes" >&2
         exit 1 ;;

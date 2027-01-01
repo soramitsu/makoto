@@ -1,0 +1,183 @@
+use ml_geometry::{Point, level};
+use ml_label::{Anchor, Baseline, Font, plain_in};
+use ml_paint::hex;
+use ml_pdf::Document;
+use ml_svg::Letters;
+use ml_typeface_load::load;
+use ml_vec::{copied, push};
+
+/// Fonts by the letters of their files.
+fn fonts_of(a: &[u8], b: &[u8], which: &[u8]) -> Result<Vec<Loaded>, Error>
+    uses alloc
+{
+    let mut out: Vec<Loaded> = vec_new();
+    for i in 0..which.len() {
+        let data = if which[i] == 97 { copied::<u8>(&a)? } else { copied::<u8>(&b)? };
+        push(&mut out, load(data, 0)?)?;
+    }
+    Ok(out)
+}
+
+pub fn drawing(fonts: &[Loaded], text: &[u8]) -> Result<Scene, Error> {
+    in_font(&fonts, 0, &text)
+}
+
+fn in_font(fonts: &[Loaded], k: u16, text: &[u8]) -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(240.0, 80.0);
+    let l = plain_in(&fonts, Font::Loaded(k), 40.0, &text, true)?;
+    s.label(&l, Point { x: 20.0, y: 20.0 }, Anchor::Left, Baseline::Base, level(), hex(0x000000));
+    match s.fault() {
+        Some(e) => Err(e),
+        None => Ok(s),
+    }
+}
+
+/// 0 for a file, 1 for `Error::Domain` and 2 for another error.
+fn verdict(e: Error) -> u8 {
+    match e {
+        Error::Domain => 1,
+        _ => 2,
+    }
+}
+
+fn written(s: &Scene, fonts: &[Loaded], kind: usize) -> u8
+    uses alloc
+{
+    let done = match kind {
+        0 => {
+            let choice = ml_pdf::options();
+            ml_pdf::write_in(&s, &fonts, &choice)
+        }
+        1 => {
+            let choice = ml_eps::options();
+            ml_eps::write_in(&s, &fonts, &choice)
+        }
+        2 => {
+            let choice = ml_svg::options();
+            ml_svg::write_in(&s, &fonts, Letters::Shapes, &choice)
+        }
+        _ => {
+            let choice = ml_svg::options();
+            ml_svg::write_in(&s, &fonts, Letters::Embedded, &choice)
+        }
+    };
+    match done {
+        Ok(_) => 0,
+        Err(e) => verdict(e),
+    }
+}
+
+fn tell(name: &[u8], kind: usize, found: u8)
+    uses io
+{
+    print_str("== lent ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(kind as u64);
+    match found {
+        0 => print_str(" written"),
+        1 => print_str(" refused"),
+        _ => print_str(" error"),
+    }
+    println();
+}
+
+fn attempt(name: &[u8], s: &Scene, fonts: &[Loaded])
+    uses io, alloc
+{
+    for kind in 0..4usize {
+        tell(&name, kind, written(&s, &fonts, kind));
+    }
+}
+
+pub fn attempts(a: &[u8], b: &[u8]) -> Result<(), Error> {
+    if a.len() == 0 {
+        return Err(Error::Format(0));
+    }
+    let both = fonts_of(&a, &b, "ab")?;
+    let turned = fonts_of(&a, &b, "ba")?;
+    let first = fonts_of(&a, &b, "a")?;
+    let second = fonts_of(&a, &b, "b")?;
+    let twice = fonts_of(&a, &b, "aa")?;
+    let more = fonts_of(&a, &b, "aba")?;
+    let none: Vec<Loaded> = vec_new();
+    let s = in_font(&both, 0, "Hag")?;
+    attempt("same", &s, &both);
+    attempt("swapped", &s, &turned);
+    attempt("alone", &s, &first);
+    attempt("other", &s, &second);
+    attempt("none", &s, &none);
+    attempt("longer", &s, &more);
+    let t = in_font(&both, 1, "Hag")?;
+    attempt("second", &t, &both);
+    attempt("second-swapped", &t, &turned);
+    attempt("second-missing", &t, &first);
+    attempt("second-twice", &t, &twice);
+    let u = in_font(&twice, 1, "Hag")?;
+    attempt("twice", &u, &twice);
+    attempt("twice-missing", &u, &first);
+    attempt("twice-other", &u, &both);
+    tell("pages", 4, pages(&s, &t, &both, &both, &both));
+    tell("pages-swapped", 4, pages(&s, &t, &both, &turned, &both));
+    tell("end-swapped", 4, pages(&s, &t, &both, &both, &turned));
+    tell("end-missing", 4, pages(&s, &t, &both, &both, &first));
+    Ok(())
+}
+
+/// A document of two pages, with the fonts that each step is lent.
+fn pages(s: &Scene, t: &Scene, one: &[Loaded], two: &[Loaded], end: &[Loaded]) -> u8
+    uses alloc
+{
+    let choice = ml_pdf::options();
+    let mut d = Document::new(&choice);
+    let a = d.add_in(&s, &one);
+    if let Err(e) = a {
+        return verdict(e);
+    }
+    let b = d.add_in(&t, &two);
+    if let Err(e) = b {
+        return verdict(e);
+    }
+    match d.finish_in(&end) {
+        Ok(_) => 0,
+        Err(e) => verdict(e),
+    }
+}
+
+pub fn changes(a: &[u8], count: usize) -> Result<(), Error> {
+    if a.len() == 0 {
+        return Err(Error::Format(0));
+    }
+    let own = fonts_of(&a, &a, "a")?;
+    let s = in_font(&own, 0, "Hag")?;
+    let mut read: u64 = 0;
+    let mut refused: u64 = 0;
+    let step = if count > 0 { a.len() / count } else { 0 };
+    for i in 0..count {
+        let mut data = copied::<u8>(&a)?;
+        let at = i *% step;
+        if at < data.len() {
+            data[at] = data[at] ^ 1;
+        }
+        if let Ok(f) = load(data, 0) {
+            read = read +% 1;
+            let mut other: Vec<Loaded> = vec_new();
+            push(&mut other, f)?;
+            let mut all_ = true;
+            for kind in 0..4usize {
+                all_ = all_ && written(&s, &other, kind) == 1;
+            }
+            if all_ {
+                refused = refused +% 1;
+            }
+        }
+    }
+    print_str("== changed ");
+    print_uint(read);
+    print_str(" ");
+    print_uint(refused);
+    println();
+    Ok(())
+}

@@ -1,0 +1,257 @@
+use ml_plot_tree::{at, index, kids_of};
+use ml_real::{INFINITY, max};
+use ml_vec::filled;
+
+pub fn ratio(r: Rect) -> f64 {
+    sides(r.right - r.left, r.top - r.bottom)
+}
+
+fn sides(w: f64, h: f64) -> f64 {
+    if !(w > 0.0) || !(h > 0.0) {
+        return INFINITY;
+    }
+    max(w / h, h / w)
+}
+
+pub fn below_head(r: Rect, depth: usize, head: f64) -> Rect {
+    if depth == 0 || !(head > 0.0) {
+        return r;
+    }
+    if r.top - r.bottom < 3.0 * head || r.right - r.left < 3.0 * head {
+        return r;
+    }
+    let mut out = r;
+    out.top = r.top - head;
+    out
+}
+
+pub fn tiles(p: &Plan, area: Rect, rule: Tiling, head: f64) -> Result<Vec<Rect>, Error> {
+    let n = p.totals.len();
+    let mut cells = filled(n, area)?;
+    // What the children from each place in `kids` on have together with the later ones of the same parent.
+    let mut rest = filled(p.kids.len(), 0.0)?;
+    for i in 0..n {
+        let k = kids_of(&p, i);
+        if k.first < k.end {
+            let depth = index(&p.depths, i);
+            let own = below_head(cell(&cells, i), depth, head);
+            add_up(&mut rest, &p.totals, &p.kids, k.first, k.end);
+            match rule {
+                Tiling::Squarified => {
+                    squarify(&mut cells, &p.totals, &p.kids, &rest, k.first, k.end, own);
+                }
+                Tiling::Strip => {
+                    strips(&mut cells, &p.totals, &p.kids, &rest, k.first, k.end, own);
+                }
+                Tiling::SliceAndDice => {
+                    lay(&mut cells, &p.totals, &p.kids, k.first, k.end, own, depth % 2 == 0);
+                }
+            }
+        }
+    }
+    Ok(cells)
+}
+
+fn cell(cells: &[Rect], i: usize) -> Rect {
+    if i < cells.len() {
+        return cells[i];
+    }
+    Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 }
+}
+
+fn put(cells: &mut [Rect], i: usize, r: Rect) {
+    if i < cells.len() {
+        cells[i] = r;
+    }
+}
+
+fn add_up(rest: &mut [f64], totals: &[f64], kids: &[usize], first: usize, end: usize)
+    requires first <= end && end <= kids.len()
+{
+    let mut sum: f64 = 0.0;
+    for back in 0..end - first {
+        let k = end - 1 - back;
+        sum += at(&totals, kids[k]);
+        if k < rest.len() {
+            rest[k] = sum;
+        }
+    }
+}
+
+/// Divide `r` among the children `kids[first..end]`, side by side if `across` and else from the top down. The last one with a
+/// size reaches to the end of `r`.
+fn lay(
+    cells: &mut [Rect],
+    totals: &[f64],
+    kids: &[usize],
+    first: usize,
+    end: usize,
+    r: Rect,
+    across: bool,
+)
+    requires first <= end && end <= kids.len()
+{
+    let mut all: f64 = 0.0;
+    for k in first..end {
+        all += at(&totals, kids[k]);
+    }
+    let mut sum: f64 = 0.0;
+    let mut from: f64 = 0.0;
+    for k in first..end {
+        sum += at(&totals, kids[k]);
+        // The sum runs in the same order as `all`, so the last share is 1.
+        let to = if all > 0.0 { sum / all } else { 0.0 };
+        put(&mut cells, kids[k], slice(r, from, to, across));
+        from = to;
+    }
+}
+
+/// The part of `r` between two shares of its width from the left or of its height from the top.
+fn slice(r: Rect, from: f64, to: f64, across: bool) -> Rect {
+    let mut out = r;
+    if across {
+        out.left = between(r.left, r.right, from);
+        out.right = between(r.left, r.right, to);
+    } else {
+        out.top = between(r.top, r.bottom, from);
+        out.bottom = between(r.top, r.bottom, to);
+    }
+    out
+}
+
+/// The place at the share `t` of the way from `a` to `b`, which is `a` and `b` themselves at the ends.
+fn between(a: f64, b: f64, t: f64) -> f64 {
+    if t >= 1.0 { b } else { a + t * (b - a) }
+}
+
+fn squarify(
+    cells: &mut [Rect],
+    totals: &[f64],
+    kids: &[usize],
+    rest: &[f64],
+    first: usize,
+    end: usize,
+    area: Rect,
+)
+    requires first <= end && end <= kids.len()
+{
+    let mut left = area;
+    let mut start = first;
+    while start < end
+        invariant first <= start && start <= end
+        decreases end - start
+    {
+        let w = left.right - left.left;
+        let h = left.top - left.bottom;
+        // A row at the left side of a wide rectangle, and along the top of a high one.
+        let wide = w >= h;
+        let short = if wide { h } else { w };
+        let long = if wide { w } else { h };
+        let all = at(&rest, start);
+        let mut stop = start + 1;
+        let mut sum = at(&totals, kids[start]);
+        let largest = sum;
+        let mut worst = row_ratio(largest, sum, sum, all, short, long);
+        while stop < end
+            invariant start < stop && stop <= end
+            decreases end - stop
+        {
+            let x = at(&totals, kids[stop]);
+            let next = row_ratio(largest, x, sum + x, all, short, long);
+            if !(next <= worst) {
+                break;
+            }
+            worst = next;
+            sum += x;
+            stop = stop + 1;
+        }
+        let share = part_taken(&rest, stop, end, sum / all);
+        lay(&mut cells, &totals, &kids, start, stop, slice(left, 0.0, share, wide), !wide);
+        left = slice(left, share, 1.0, wide);
+        start = stop;
+    }
+}
+
+/// The share of what is left that a row takes: all of it if nothing with a size comes after it.
+fn part_taken(rest: &[f64], stop: usize, end: usize, share: f64) -> f64 {
+    if stop < end && at(&rest, stop) > 0.0 { share } else { 1.0 }
+}
+
+/// The largest ratio of sides in a row whose sizes add up to `sum` and lie between `least` and `largest`, along a side of
+/// length `short` of a rectangle for sizes that add up to `all`.
+fn row_ratio(largest: f64, least: f64, sum: f64, all: f64, short: f64, long: f64) -> f64 {
+    let thick = sum / all * long;
+    max(sides(largest / sum * short, thick), sides(least / sum * short, thick))
+}
+
+fn strips(
+    cells: &mut [Rect],
+    totals: &[f64],
+    kids: &[usize],
+    rest: &[f64],
+    first: usize,
+    end: usize,
+    area: Rect,
+)
+    requires first <= end && end <= kids.len()
+{
+    let mut left = area;
+    let mut start = first;
+    while start < end
+        invariant first <= start && start <= end
+        decreases end - start
+    {
+        let w = left.right - left.left;
+        let h = left.top - left.bottom;
+        let all = at(&rest, start);
+        let mut stop = start + 1;
+        let mut sum = at(&totals, kids[start]);
+        let mut mean = mean_ratio(&totals, &kids, start, stop, sum, all, w, h);
+        while stop < end
+            invariant start < stop && stop <= end
+            decreases end - stop
+        {
+            let x = at(&totals, kids[stop]);
+            let next = mean_ratio(&totals, &kids, start, stop + 1, sum + x, all, w, h);
+            if !(next <= mean) {
+                break;
+            }
+            mean = next;
+            sum += x;
+            stop = stop + 1;
+        }
+        let share = part_taken(&rest, stop, end, sum / all);
+        lay(&mut cells, &totals, &kids, start, stop, slice(left, 0.0, share, false), true);
+        left = slice(left, share, 1.0, false);
+        start = stop;
+    }
+}
+
+/// The mean ratio of sides of the children `kids[start..stop]` in one strip. Those without a size do not count.
+fn mean_ratio(
+    totals: &[f64],
+    kids: &[usize],
+    start: usize,
+    stop: usize,
+    sum: f64,
+    all: f64,
+    w: f64,
+    h: f64,
+) -> f64
+    requires start <= stop && stop <= kids.len()
+{
+    let thick = sum / all * h;
+    let mut ratios: f64 = 0.0;
+    let mut count: f64 = 0.0;
+    for k in start..stop {
+        let x = at(&totals, kids[k]);
+        if x > 0.0 {
+            ratios += sides(x / sum * w, thick);
+            count += 1.0;
+        }
+    }
+    if count == 0.0 {
+        return INFINITY;
+    }
+    ratios / count
+}

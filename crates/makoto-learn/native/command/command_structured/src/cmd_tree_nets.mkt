@@ -1,0 +1,920 @@
+use cmd_columns::mark;
+use cmd_ends::{Ending, tree_ends};
+use cmd_entries::{Entries, add, add_text, add_uint, none};
+use cmd_fold_emit::{Folded, Harvest, Tree, emit_fold};
+use cmd_fold_rule::emit_rule;
+use cmd_form::copied;
+use cmd_guard_emit::bare;
+use cmd_hidden_emit::{Listing, Record};
+use cmd_net_record::{
+    add_bool,
+    add_gate,
+    add_matrices,
+    add_matrix,
+    add_names,
+    add_null,
+    add_readout,
+    add_readouts,
+    add_row,
+    put_numeric,
+};
+use cmd_options::{Hidden, Length, Structure};
+use cmd_outcome::{Extent, Layout, Reading, twin};
+use cmd_rows_emit::Rows;
+use cmd_sequence_end::{Readout, describe};
+use cmd_structured::{
+    Offer,
+    answers,
+    found,
+    learned,
+    limits,
+    observed,
+    propose,
+    row_labels,
+    scalar,
+    started,
+    wanted,
+    work,
+};
+use cmd_table::{Type, greatest, least};
+use cmd_tree_rows::{Forest, trees};
+use learn_config::{Architecture, Config};
+use learn_failure::{cloned, closed, plain, put, refuse};
+use learn_hidden_fold::MultiNetwork;
+use learn_length_gate::Gate;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+
+/// The greatest width of a hidden state.
+const WIDTH: usize = 4;
+/// The most features of a rule, with the values and the bits of the children.
+const FEATURES: usize = 16;
+
+/// The names of the fields that are links, or of the others.
+fn titles(t: &Tree, links: bool) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..t.fields.len() {
+        if t.fields[i].link == links {
+            let own = cloned::<u8>(&t.fields[i].name)?;
+            put(&mut out, own)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The names and the ranges of all features of a rule.
+struct Schema {
+    names: Vec<Vec<u8>>,
+    bounds: Vec<Bounds>,
+}
+
+fn suffixed(name: &[u8], end: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(&end);
+    closed(b)
+}
+
+fn schema(t: &Tree, output: Bounds) -> Result<Schema, Failure>
+    uses alloc
+{
+    let mut out = Schema { names: vec_new(), bounds: vec_new() };
+    let bit = Bounds { min: 0, max: 1 };
+    for i in 0..t.fields.len() {
+        if !t.fields[i].link {
+            let own = cloned::<u8>(&t.fields[i].name)?;
+            put(&mut out.names, own)?;
+            let range = match t.fields[i].kind {
+                Some(x) => if x == Type::Bool {
+                    bit
+                } else {
+                    Bounds { min: least(x), max: greatest(x) }
+                },
+                None => bit,
+            };
+            put(&mut out.bounds, range)?;
+        }
+    }
+    for i in 0..t.fields.len() {
+        if t.fields[i].link {
+            let own = suffixed(&t.fields[i].name, ".result")?;
+            put(&mut out.names, own)?;
+            put(&mut out.bounds, output)?;
+        }
+    }
+    for i in 0..t.fields.len() {
+        if t.fields[i].link {
+            let own = suffixed(&t.fields[i].name, "?")?;
+            put(&mut out.names, own)?;
+            put(&mut out.bounds, bit)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Let an error of the entries be one of the fit.
+fn made(x: Result<Entries, Error>) -> Result<Entries, Failure> {
+    match x {
+        Ok(e) => Ok(e),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// The entries that all rules for a tree have.
+fn common(t: &Training, encoder: &[u8], width: usize, nodes: usize) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = none();
+    if t.structure == Structure::Fold {
+        add_text(&mut e, "architecture", "fold")?;
+    } else {
+        add_text(&mut e, "architecture", "auto")?;
+    }
+    add_text(&mut e, "family", "fold")?;
+    add_text(&mut e, "encoder", &encoder)?;
+    add_uint(&mut e, "hidden_width", width as u64)?;
+    add_uint(&mut e, "training_nodes", nodes as u64)?;
+    Ok(e)
+}
+
+/// What a rule was compared with: the results at all subtrees and the work of the teacher.
+struct Seen {
+    labels: Vec<i64>,
+    steps: u64,
+}
+
+fn rule_entries(
+    t: &Training,
+    s: &Schema,
+    r: &learn_fold_fit::Rule,
+    used: &[bool],
+    seen: &Seen,
+    worst: u64,
+    family: &[u8],
+    active: &[Vec<u8>],
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = common(&t, "postorder", 1, seen.labels.len())?;
+    add_names(&mut e, "features", &s.names)?;
+    add_names(&mut e, "active_features", &active)?;
+    add_text(&mut e, "rule_family", &family)?;
+    let mut b = Buffer::new();
+    put_numeric(&r.model, &mut b);
+    add(&mut e, "rule", b)?;
+    add_uint(&mut e, "subtree_teacher_steps", seen.steps)?;
+    add_uint(&mut e, "subtree_max_error", worst)?;
+    Ok(e)
+}
+
+/// The weights of a network whose nodes have several bytes.
+fn net_entries(e: &mut Entries, m: &MultiNetwork, t: &Tree) -> Result<(), Error>
+    uses alloc
+{
+    add_text(&mut e, "activation", "clamp_u8")?;
+    add_matrix(&mut e, "payload_weights", &m.payload)?;
+    add_matrices(&mut e, "child_weights", &m.children)?;
+    add_row(&mut e, "bias", &m.bias)
+}
+
+fn distance(a: i64, b: i64) -> u64 {
+    if a > b { (a -% b) as% u64 } else { (b -% a) as% u64 }
+}
+
+/// The greatest difference of two lists.
+fn furthest(a: &[i64], b: &[i64]) -> u64 {
+    let mut out: u64 = 0;
+    for i in 0..a.len() {
+        if i < b.len() {
+            let e = distance(a[i], b[i]);
+            if e > out {
+                out = e;
+            }
+        }
+    }
+    out
+}
+
+fn offer(
+    width: usize,
+    capacity: usize,
+    worst: Option<u64>,
+    e: Entries,
+    own: Vec<i64>,
+    x: Folded,
+) -> Result<Option<Offer>, Failure>
+    uses alloc
+{
+    let mut x = x;
+    let family = cloned::<u8>("fold")?;
+    let body = mem_replace(&mut x.body, vec_new());
+    let helper = mem_replace(&mut x.helper, vec_new());
+    let other = mem_replace(&mut x.variant, None);
+    let made = Offer {
+        family: family,
+        capacity: capacity,
+        width: Some(width as u64),
+        hops: None,
+        subtree: worst,
+        divisor: None,
+        params: e,
+        predictions: own,
+        code: body,
+        helper: helper,
+        variant: other,
+    };
+    Ok(Some(made))
+}
+
+/// Rules that compute one integer for each node.
+fn propose_rules(
+    t: &Training,
+    f: &mut Option<Fit>,
+    tree: &Tree,
+    forest: &Forest,
+    s: &Schema,
+    seen: &Seen,
+    answer: Type,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let config = Config {
+        architecture: Architecture::Auto,
+        objective: t.objective,
+        max_error: t.max_error,
+    };
+    let rules = learn_fold_fit::fit(&forest.nodes, &seen.labels, &s.bounds, t.output, config)?;
+    for k in 0..rules.len() {
+        if k < rules.len() {
+            propose_rule(&t, &mut f, &tree, &forest, &s, &seen, answer, &rules[k])?;
+        }
+    }
+    Ok(())
+}
+
+fn propose_rule(
+    t: &Training,
+    f: &mut Option<Fit>,
+    tree: &Tree,
+    forest: &Forest,
+    s: &Schema,
+    seen: &Seen,
+    answer: Type,
+    r: &learn_fold_fit::Rule,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut used: Vec<bool> = vec_new();
+    for _ in 0..s.names.len() {
+        put(&mut used, false)?;
+    }
+    mark(&r.model, &mut used);
+    let done = emit_rule(&tree, answer, &r.model, &s.bounds, t.output, &used)?;
+    let code = match done {
+        Some(x) => x,
+        None => {
+            return Ok(());
+        }
+    };
+    let mut own: Vec<i64> = vec_new();
+    for i in 0..forest.roots.len() {
+        let k = forest.roots[i];
+        if k >= r.predictions.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut own, r.predictions[k])?;
+    }
+    let mut family = Buffer::new();
+    r.architecture.name(&mut family);
+    let family = closed(family)?;
+    let mut active: Vec<Vec<u8>> = vec_new();
+    for i in 0..s.names.len() {
+        if i < used.len() && used[i] {
+            let one = cloned::<u8>(&s.names[i])?;
+            put(&mut active, one)?;
+        }
+    }
+    let worst = furthest(&r.predictions, &seen.labels);
+    let e = made(rule_entries(&t, &s, &r, &used, &seen, worst, &family, &active))?;
+    let x = offer(1, r.capacity, Some(worst), e, own, code)?;
+    propose(&mut f, x)
+}
+
+fn vector_entries(
+    t: &Training,
+    tree: &Tree,
+    m: &MultiNetwork,
+    width: usize,
+    seen: &Seen,
+    worst: u64,
+    fields: &[Vec<u8>],
+    links: &[Vec<u8>],
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = common(&t, "hidden-fold", width, seen.labels.len())?;
+    add_names(&mut e, "features", &fields)?;
+    add_names(&mut e, "links", &links)?;
+    net_entries(&mut e, &m, &tree)?;
+    if m.readout.len() != 1 || m.output_bias.len() != 1 {
+        return Err(Error::Shape);
+    }
+    add_readout(&mut e, &m.readout[0], m.output_bias[0])?;
+    add_uint(&mut e, "subtree_teacher_steps", seen.steps)?;
+    add_uint(&mut e, "subtree_max_error", worst)?;
+    Ok(e)
+}
+
+/// Rules that compute up to four bytes for each node, of which the root's give the result.
+fn propose_vectors(
+    t: &Training,
+    f: &mut Option<Fit>,
+    tree: &Tree,
+    forest: &Forest,
+    seen: &Seen,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut labels: Vec<u8> = vec_new();
+    for i in 0..seen.labels.len() {
+        put(&mut labels, seen.labels[i] as% u8)?;
+    }
+    let fields = titles(&tree, false)?;
+    let links = titles(&tree, true)?;
+    for width in 2..WIDTH + 1 {
+        if wanted(t.hidden, width, found(&f)) {
+            let mut net = learn_hidden_fold_fit::fit(&forest.nodes, &labels, width)?;
+            let states = net.predict(&forest.nodes)?;
+            let all = match states {
+                Some(x) => x,
+                None => {
+                    let e = refuse(Error::Domain, "invalid vector fold");
+                    return Err(e);
+                }
+            };
+            let mut wide: Vec<i64> = vec_new();
+            for i in 0..all.len() {
+                put(&mut wide, if i < all.len() { all[i] as i64 } else { 0 })?;
+            }
+            let worst = furthest(&wide, &seen.labels);
+            let mut own: Vec<i64> = vec_new();
+            for i in 0..forest.roots.len() {
+                let k = forest.roots[i];
+                if k >= wide.len() {
+                    return Err(plain(Error::Shape));
+                }
+                put(&mut own, wide[k])?;
+            }
+            let mut readout: Vec<Vec<i32>> = vec_new();
+            let one = mem_replace(&mut net.readout, vec_new());
+            put(&mut readout, one)?;
+            let mut bias: Vec<i32> = vec_new();
+            put(&mut bias, net.output_bias)?;
+            let payload = mem_replace(&mut net.payload, vec_new());
+            let children = mem_replace(&mut net.children, vec_new());
+            let own_bias = mem_replace(&mut net.bias, vec_new());
+            let m = MultiNetwork {
+                payload: payload,
+                children: children,
+                bias: own_bias,
+                readout: readout,
+                output_bias: bias,
+            };
+            let one = Harvest::Byte;
+            let code = emit_fold(&tree, &m, &one, 0)?;
+            let e = made(vector_entries(&t, &tree, &m, width, &seen, worst, &fields, &links))?;
+            let x = offer(width, width, Some(worst), e, own, code)?;
+            propose(&mut f, x)?;
+        }
+    }
+    Ok(())
+}
+
+// Results with several bytes.
+
+/// What the results of a function are, apart from their bytes.
+struct Outputs {
+    width: usize,
+    record: Option<Record>,
+    rows: Option<Rows>,
+}
+
+fn harvest(o: &Outputs, gate: Option<Gate>, readout: Option<Readout>, total: bool) -> Result<
+    Harvest,
+    Failure,
+>
+    uses alloc
+{
+    match o.rows {
+        Some(r) => {
+            return Ok(Harvest::Rows(Listing { rows: r, gate: gate, end: readout, total: total }));
+        }
+        None => {}
+    }
+    let record = twin(&o.record)?;
+    match record {
+        Some(x) => Ok(Harvest::Named(x)),
+        None => Ok(Harvest::Array),
+    }
+}
+
+fn end_entries(
+    t: &Training,
+    tree: &Tree,
+    m: &MultiNetwork,
+    r: &Option<Readout>,
+    o: &Outputs,
+    width: usize,
+    nodes: usize,
+    fields: &[Vec<u8>],
+    links: &[Vec<u8>],
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = common(&t, "hidden-fold", width, nodes)?;
+    add_names(&mut e, "features", &fields)?;
+    add_names(&mut e, "links", &links)?;
+    net_entries(&mut e, &m, &tree)?;
+    add_uint(&mut e, "output_channels", o.width as u64)?;
+    add_bool(&mut e, "variable_length", true)?;
+    describe(&r, "root", &mut e)?;
+    Ok(e)
+}
+
+/// Rules whose state at the root gives a sequence.
+fn propose_ends(
+    t: &Training,
+    f: &mut Option<Fit>,
+    tree: &Tree,
+    forest: &Forest,
+    sequences: &Option<Vec<Vec<Vec<u8>>>>,
+    o: &Outputs,
+    width: usize,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let stop = cloned::<u8>(&t.stop)?;
+    let most = limits(&f)?;
+    let last = if t.args.len() > 0 { cloned::<u8>(&t.args[t.args.len() - 1])? } else { vec_new() };
+    let end = Ending { length: learned(&f), stop: stop, limits: most, limit: last };
+    let fields = titles(&tree, false)?;
+    let links = titles(&tree, true)?;
+    let mut models = match sequences {
+        Some(rows) => tree_ends(&forest.nodes, &forest.roots, &rows, width, o.width, &end)?,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    for k in 0..models.len() {
+        if k < models.len() {
+            let own = mem_replace(&mut models[k].predictions, vec_new());
+            let readout = mem_replace(&mut models[k].readout, None);
+            let network = mem_replace(&mut models[k].network, None);
+            match network {
+                Some(m) => {
+                    let e = made(
+                        end_entries(
+                            &t,
+                            &tree,
+                            &m,
+                            &readout,
+                            &o,
+                            width,
+                            forest.nodes.len(),
+                            &fields,
+                            &links,
+                        ),
+                    )?;
+                    let h = harvest(&o, None, readout, t.total)?;
+                    let code = emit_fold(&tree, &m, &h, 0)?;
+                    let x = offer(width, width, None, e, own, code)?;
+                    propose(&mut f, x)?;
+                }
+                None => {
+                    return Err(plain(Error::Shape));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A rule and its bytes for all nodes, or for all rows that a gate lets through.
+struct Whole {
+    network: Option<MultiNetwork>,
+    gate: Option<Gate>,
+    flat: Vec<i64>,
+}
+
+fn widened(own: Option<Vec<u8>>, text: &[u8]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    match own {
+        Some(x) => {
+            for i in 0..x.len() {
+                put(&mut out, if i < x.len() { x[i] as i64 } else { 0 })?;
+            }
+            Ok(out)
+        }
+        None => {
+            let e = refuse(Error::Domain, &text);
+            Err(e)
+        }
+    }
+}
+
+/// The rows of the nodes from `from` up to `to`, counting the copies of each.
+fn copies(forest: &Forest, g: Gate, from: usize, to: usize) -> usize {
+    let mut n: usize = 0;
+    if from > to || to > forest.nodes.len() {
+        return 0;
+    }
+    for i in from..to
+        invariant to <= forest.nodes.len()
+    {
+        if g.feature < forest.nodes[i].payload.len() {
+            n = n +% g.count(forest.nodes[i].payload[g.feature]);
+        }
+    }
+    n
+}
+
+fn gated(forest: &Forest, labels: &[Vec<Vec<u8>>], width: usize, channels: usize) -> Result<
+    Whole,
+    Failure,
+>
+    uses alloc
+{
+    let mut own = learn_length_fit::fit_tree(
+        &forest.nodes,
+        &forest.roots,
+        &labels,
+        width,
+        channels,
+    )?;
+    let g = own.gate;
+    let mut from: usize = 0;
+    for i in 0..forest.roots.len() {
+        let to = forest.roots[i] +% 1;
+        if i < labels.len() && copies(&forest, g, from, to) != labels[i].len() {
+            let e = refuse(Error::Domain, "wrong predicted tree length");
+            return Err(e);
+        }
+        from = to;
+    }
+    let y = own.predict_flat(&forest.nodes)?;
+    let flat = widened(y, "invalid tree emission model")?;
+    let blank = MultiNetwork {
+        payload: vec_new(),
+        children: vec_new(),
+        bias: vec_new(),
+        readout: vec_new(),
+        output_bias: vec_new(),
+    };
+    let network = mem_replace(&mut own.network, blank);
+    Ok(Whole { network: Some(network), gate: Some(g), flat: flat })
+}
+
+fn aligned(forest: &Forest, labels: &[Vec<u8>], width: usize) -> Result<Whole, Failure>
+    uses alloc
+{
+    let net = learn_hidden_fold_fit::fit_multi(&forest.nodes, &labels, width)?;
+    let y = net.predict_flat(&forest.nodes)?;
+    let flat = widened(y, "invalid tree output model")?;
+    Ok(Whole { network: Some(net), gate: None, flat: flat })
+}
+
+fn whole_entries(
+    t: &Training,
+    tree: &Tree,
+    m: &MultiNetwork,
+    gate: Option<Gate>,
+    o: &Outputs,
+    width: usize,
+    nodes: usize,
+    steps: u64,
+    worst: u64,
+    fields: &[Vec<u8>],
+    links: &[Vec<u8>],
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let every = match o.rows {
+        Some(_) => true,
+        None => false,
+    };
+    let mut e = common(&t, "hidden-fold", width, nodes)?;
+    add_names(&mut e, "features", &fields)?;
+    add_names(&mut e, "links", &links)?;
+    net_entries(&mut e, &m, &tree)?;
+    add_readouts(&mut e, &m.readout, &m.output_bias)?;
+    add_uint(&mut e, "subtree_teacher_steps", steps)?;
+    if every {
+        add_text(&mut e, "output_scope", "nodes")?;
+        add_text(&mut e, "output_order", "postorder")?;
+    } else {
+        add_text(&mut e, "output_scope", "root")?;
+        add_null(&mut e, "output_order")?;
+    }
+    add_uint(&mut e, "output_channels", o.width as u64)?;
+    match o.record {
+        Some(r) => {
+            add_names(&mut e, "output_fields", &r.fields)?;
+        }
+        None => {
+            add_null(&mut e, "output_fields")?;
+        }
+    }
+    add_bool(&mut e, "variable_length", every)?;
+    add_gate(&mut e, gate)?;
+    match gate {
+        Some(_) => {}
+        None => {
+            // With a gate the error of a node says nothing about a row.
+            add_uint(&mut e, "subtree_max_error", worst)?;
+        }
+    }
+    Ok(e)
+}
+
+/// The rows of `width` bytes in a list.
+fn split(labels: &[i64], width: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if width == 0 {
+        return Ok(out);
+    }
+    for i in 0..labels.len() / width
+        invariant width > 0
+    {
+        let mut row: Vec<u8> = vec_new();
+        for j in 0..width {
+            let k = i *% width +% j;
+            put(&mut row, if k < labels.len() { labels[k] as% u8 } else { 0 })?;
+        }
+        put(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+/// The first number of rows for which the code reserves space.
+fn hint(rows: usize, trees: usize) -> usize {
+    if trees == 0 {
+        return 64;
+    }
+    let mut n = rows / trees;
+    if rows % trees != 0 {
+        n = n +% 1;
+    }
+    if n < 64 { n } else { 64 }
+}
+
+/// Rules whose state gives a row of bytes for the root, or for each node.
+fn propose_whole(
+    t: &Training,
+    f: &mut Option<Fit>,
+    tree: &Tree,
+    forest: &Forest,
+    seen: &Seen,
+    sequences: &Option<Vec<Vec<Vec<u8>>>>,
+    o: &Outputs,
+    width: usize,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let fields = titles(&tree, false)?;
+    let links = titles(&tree, true)?;
+    let labels = split(&seen.labels, o.width)?;
+    let mut all = match sequences {
+        Some(rows) => gated(&forest, &rows, width, o.width)?,
+        None => aligned(&forest, &labels, width)?,
+    };
+    let flat = mem_replace(&mut all.flat, vec_new());
+    let worst = furthest(&flat, &seen.labels);
+    let every = match o.rows {
+        Some(_) => true,
+        None => false,
+    };
+    let mut own: Vec<i64> = vec_new();
+    if every {
+        own = flat;
+    } else {
+        for i in 0..forest.roots.len() {
+            for j in 0..o.width
+                invariant i < forest.roots.len()
+            {
+                let k = forest.roots[i] *% o.width +% j;
+                if k >= flat.len() {
+                    return Err(plain(Error::Shape));
+                }
+                put(&mut own, flat[k])?;
+            }
+        }
+    }
+    let gate = all.gate;
+    let network = mem_replace(&mut all.network, None);
+    match network {
+        Some(m) => {
+            let e = made(
+                whole_entries(
+                    &t,
+                    &tree,
+                    &m,
+                    gate,
+                    &o,
+                    width,
+                    forest.nodes.len(),
+                    seen.steps,
+                    worst,
+                    &fields,
+                    &links,
+                ),
+            )?;
+            let h = harvest(&o, gate, None, t.total)?;
+            let code = emit_fold(&tree, &m, &h, hint(labels.len(), forest.roots.len()))?;
+            let bound = match gate {
+                Some(_) => None,
+                None => Some(worst),
+            };
+            let x = offer(width, width, bound, e, own, code)?;
+            propose(&mut f, x)
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn propose_outputs(
+    t: &Training,
+    f: &mut Option<Fit>,
+    tree: &Tree,
+    forest: &Forest,
+    seen: &Seen,
+    o: &Outputs,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut sequences: Option<Vec<Vec<Vec<u8>>>> = None;
+    if t.length != Length::Aligned {
+        let rows = row_labels(&f, o.width)?;
+        sequences = Some(rows);
+    }
+    let whole = t.length == Length::Aligned || t.length == Length::Learned;
+    for width in 1..WIDTH + 1 {
+        if wanted(t.hidden, width, found(&f)) {
+            if whole {
+                propose_whole(&t, &mut f, &tree, &forest, &seen, &sequences, &o, width)?;
+            } else {
+                propose_ends(&t, &mut f, &tree, &forest, &sequences, &o, width)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn outputs(l: &Option<Layout>) -> Result<Option<Outputs>, Failure>
+    uses alloc
+{
+    match l {
+        Some(own) => {
+            let record = twin(&own.record)?;
+            let x = Outputs { width: own.width, record: record, rows: own.rows };
+            Ok(Some(x))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Whether the results have a row for each node.
+fn listing(o: &Option<Outputs>) -> bool {
+    match o {
+        Some(own) => match own.rows {
+            Some(_) => true,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The results of the teacher at all subtrees.
+fn asked(t: &Training, forest: &Forest, l: &Option<Layout>, how: Reading) -> Result<Seen, Failure>
+    uses io, alloc
+{
+    let mut own = observed(&forest.queries, &forest.sizes, &t.teacher, None, &l, how)?;
+    let labels = mem_replace(&mut own.labels, vec_new());
+    Ok(Seen { labels: labels, steps: own.steps })
+}
+
+/// The features of a rule for one integer.
+fn train_integer(
+    t: &Training,
+    f: &mut Option<Fit>,
+    tree: &Tree,
+    forest: &Forest,
+    answer: Type,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let s = schema(&tree, t.output)?;
+    let blank: Option<Layout> = None;
+    let seen = asked(&t, &forest, &blank, Reading::Integer(answer))?;
+    let few = s.bounds.len() <= FEATURES;
+    let one = match t.hidden {
+        Hidden::Fixed(n) => n == 1,
+        _ => false,
+    };
+    if scalar(t.hidden) && few {
+        propose_rules(&t, &mut f, &tree, &forest, &s, &seen, answer)?;
+    } else if one {
+        let e = refuse(
+            Error::Limit,
+            "scalar tree folds support at most 16 features including child results and presence bits",
+        );
+        return Err(e);
+    }
+    let mut fields: usize = 0;
+    for i in 0..tree.fields.len() {
+        if !tree.fields[i].link {
+            fields = fields +% 1;
+        }
+    }
+    if answer == Type::U8 && fields >= 1 && fields <= FEATURES {
+        return propose_vectors(&t, &mut f, &tree, &forest, &seen);
+    }
+    if !scalar(t.hidden) || !few {
+        let e = refuse(
+            Error::Limit,
+            "vector tree folds need 1..=16 payload fields and a u8 result",
+        );
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn trained(t: &Training, all: &Option<Training>, form: Form, text: &[u8]) -> Result<
+    Option<Fit>,
+    Failure,
+>
+    uses io, alloc
+{
+    let form = Some(form);
+    let mut forest = trees(&form, &text)?;
+    let rows = mem_replace(&mut forest.inputs, None);
+    let mut l: Option<Layout> = None;
+    let mut answer: Option<Type> = None;
+    let mut tree = Tree { ty: vec_new(), fields: vec_new(), args: vec_new(), prefix: vec_new() };
+    match form {
+        Some(x) => {
+            let mut x = x;
+            l = mem_replace(&mut x.layout, None);
+            answer = x.answer;
+            tree.ty = mem_replace(&mut x.tree.name, vec_new());
+            tree.fields = mem_replace(&mut x.tree.form.fields, vec_new());
+        }
+        None => {}
+    }
+    tree.args = copied(&t.args)?;
+    tree.prefix = cloned::<u8>(&t.prefix)?;
+    let o = outputs(&l)?;
+    let one = match answer {
+        Some(x) => x,
+        None => Type::U8,
+    };
+    let mut seen = Seen { labels: vec_new(), steps: 0 };
+    let every = listing(&o);
+    let copy = if every { None } else { cmd_outcome::root_layout(&l)? };
+    let mut f = started(&all, rows, l, one)?;
+    match o {
+        Some(own) => {
+            if every {
+                seen.labels = answers(&f)?;
+                seen.steps = work(&f);
+            } else {
+                seen = asked(&t, &forest, &copy, Reading::Bytes(Extent::Vertices))?;
+            }
+            propose_outputs(&t, &mut f, &tree, &forest, &seen, &own)?;
+        }
+        None => {
+            train_integer(&t, &mut f, &tree, &forest, one)?;
+        }
+    }
+    Ok(f)
+}
+
+pub fn train_trees(t: &Option<Training>, f: Option<Form>, text: &[u8]) -> Result<
+    Option<Fit>,
+    Failure,
+> {
+    match f {
+        Some(form) => match t {
+            Some(own) => trained(&own, &t, form, &text),
+            None => Ok(None),
+        },
+        None => Err(plain(Error::Shape)),
+    }
+}

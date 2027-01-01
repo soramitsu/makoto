@@ -1,0 +1,375 @@
+use learn_failure::{cloned, made, put};
+use learn_feature_graph::MAX_CHANNELS;
+use learn_graph_layer::{MAX_HOPS, clip};
+use learn_hidden_graph_walk::{Projection, Step, propagate};
+use learn_hidden_readout::{MAX_OUTPUTS, MAX_WIDTH};
+use learn_matrix::{equal, is_identity, is_zero, small, within};
+
+/// The number of cells of the first row.
+fn columns(m: &[Vec<i32>]) -> usize
+    ensures m.len() == 0 ==> result == 0
+{
+    if m.len() == 0 { 0 } else { m[0].len() }
+}
+
+fn valid_projections(node_weights: &[Vec<i32>], edge_weights: &[Vec<i32>], width: usize) -> bool
+    ensures result ==> width == node_weights.len() && width <= 4 && 0 < width
+{
+    if width == 0 || width > MAX_WIDTH {
+        return false;
+    }
+    let n: usize = columns(&node_weights);
+    let e: usize = columns(&edge_weights);
+    if n == 0 || n > MAX_CHANNELS || e > MAX_CHANNELS {
+        return false;
+    }
+    if !small(&node_weights, width, n) {
+        return false;
+    }
+    small(&edge_weights, width, e)
+}
+
+fn valid_layer(layer: &Layer, width: usize) -> bool {
+    small(&layer.own, width, width)
+        && small(&layer.incoming, width, width)
+        && layer.bias.len() == width
+        && within(&layer.bias, 255)
+}
+
+fn valid_layers(layers: &[Layer], width: usize) -> bool
+    ensures result ==> 0 < layers.len() && layers.len() <= 8
+{
+    if layers.len() == 0 || layers.len() > MAX_HOPS {
+        return false;
+    }
+    for i in 0..layers.len() {
+        if !valid_layer(&layers[i], width) {
+            return false;
+        }
+    }
+    true
+}
+
+fn projection(row: &[i32]) -> Projection {
+    let mut out: Projection = [0, 0, 0, 0, 0, 0, 0, 0];
+    for j in 0..8usize {
+        if j < row.len() {
+            out[j] = row[j];
+        }
+    }
+    out
+}
+
+fn projections(m: &[Vec<i32>]) -> [Projection; 4] {
+    let mut out: [Projection; 4] = [[0; 8]; 4];
+    for c in 0..4usize {
+        if c < m.len() {
+            out[c] = projection(&m[c]);
+        }
+    }
+    out
+}
+
+fn vector(row: &[i32]) -> Vector {
+    let mut out: Vector = [0, 0, 0, 0];
+    for j in 0..4usize {
+        if j < row.len() {
+            out[j] = row[j];
+        }
+    }
+    out
+}
+
+fn vectors(m: &[Vec<i32>]) -> [Vector; 4] {
+    let mut out: [Vector; 4] = [[0; 4]; 4];
+    for c in 0..4usize {
+        if c < m.len() {
+            out[c] = vector(&m[c]);
+        }
+    }
+    out
+}
+
+fn steps(layers: &[Layer]) -> Result<Vec<Step>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Step> = vec_new();
+    for k in 0..layers.len() {
+        let own = vectors(&layers[k].own);
+        let incoming = vectors(&layers[k].incoming);
+        put(&mut out, Step { own: own, incoming: incoming, bias: vector(&layers[k].bias) })?;
+    }
+    Ok(out)
+}
+
+/// The states after all layers. With `root_only` only the one at the root is final.
+fn settled(
+    graph: &Graph,
+    node_weights: &[Vec<i32>],
+    edge_weights: &[Vec<i32>],
+    layers: &[Layer],
+    root_only: bool,
+) -> Result<Vec<Vector>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == graph.nodes.len(),
+        Err(_) => true,
+    }
+{
+    let nodes = projections(&node_weights);
+    let edges = projections(&edge_weights);
+    let updates = steps(&layers)?;
+    let zero: Vector = [0, 0, 0, 0];
+    let mut offsets = made(graph.edges.len(), zero)?;
+    let mut sums = made(graph.nodes.len(), zero)?;
+    let mut states = made(graph.nodes.len(), zero)?;
+    let inside = propagate(
+        &mut states,
+        &mut offsets,
+        &mut sums,
+        &graph.nodes,
+        &graph.edges,
+        &graph.edge_features,
+        graph.root,
+        node_weights.len(),
+        &nodes,
+        &edges,
+        &updates,
+        root_only,
+    );
+    Ok(states)
+}
+
+/// The sum of the products of a row of weights and a state.
+fn product(row: &[i32], state: Vector) -> i32 {
+    let mut sum: i32 = 0;
+    for j in 0..4usize {
+        if j < row.len() {
+            sum = sum +% row[j] *% state[j];
+        }
+    }
+    sum
+}
+
+fn same_layers(a: &[Layer], b: &[Layer]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !a[i].same(&b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copied_layers(layers: &[Layer]) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Layer> = vec_new();
+    for i in 0..layers.len() {
+        let layer = layers[i].copied()?;
+        put(&mut out, layer)?;
+    }
+    Ok(out)
+}
+
+impl Layer {
+    pub fn copied(&self) -> Result<Layer, Failure> {
+        let own = learn_matrix::copied(&self.own)?;
+        let incoming = learn_matrix::copied(&self.incoming)?;
+        let bias = cloned(&self.bias)?;
+        Ok(Layer { own: own, incoming: incoming, bias: bias })
+    }
+
+    pub fn same(&self, other: &Layer) -> bool {
+        if !equal(&self.bias, &other.bias) {
+            return false;
+        }
+        learn_matrix::same(&self.own, &other.own)
+            && learn_matrix::same(&self.incoming, &other.incoming)
+    }
+}
+
+impl Network {
+    pub fn valid(&self) -> bool {
+        let width: usize = self.readout.len();
+        if width < 2 || !valid_projections(&self.node_weights, &self.edge_weights, width) {
+            return false;
+        }
+        if !valid_layers(&self.layers, width) {
+            return false;
+        }
+        within(&self.readout, 2) && -255 <= self.bias && self.bias <= 255
+    }
+
+    pub fn predict(&self, graph: &Graph) -> Result<Option<u8>, Failure> {
+        let n: usize = columns(&self.node_weights);
+        let e: usize = columns(&self.edge_weights);
+        if !self.valid() || !graph.valid(n, e) {
+            return Ok(None);
+        }
+        let states = settled(&graph, &self.node_weights, &self.edge_weights, &self.layers, true)?;
+        if graph.root >= states.len() {
+            return Ok(None);
+        }
+        Ok(Some(clip(product(&self.readout, states[graph.root]) +% self.bias)))
+    }
+
+    pub fn same(&self, other: &Network) -> bool {
+        if self.bias != other.bias || !equal(&self.readout, &other.readout) {
+            return false;
+        }
+        if !learn_matrix::same(&self.node_weights, &other.node_weights) {
+            return false;
+        }
+        learn_matrix::same(&self.edge_weights, &other.edge_weights)
+            && same_layers(&self.layers, &other.layers)
+    }
+}
+
+/// Add the features of every sender to the state of its receiver. Every addend is a nonnegative
+/// byte, so clipping after each add equals clipping the full sum, including parallel edges and
+/// loops.
+fn summed(states: &mut [Vector], nodes: &[Vec<u8>], edges: &[[usize; 2]], width: usize) {
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        let v: usize = edges[i][1];
+        if u < nodes.len() && v < states.len() {
+            states[v] = added(states[v], &nodes[u], width);
+        }
+    }
+}
+
+fn added(state: Vector, row: &[u8], width: usize) -> Vector {
+    let mut out: Vector = state;
+    for c in 0..4usize {
+        if c < width && c < row.len() {
+            out[c] = clip(out[c] +% (row[c] as i32)) as i32;
+        }
+    }
+    out
+}
+
+impl MultiNetwork {
+    pub fn valid(&self) -> bool {
+        let width: usize = self.node_weights.len();
+        if !valid_projections(&self.node_weights, &self.edge_weights, width) {
+            return false;
+        }
+        if !valid_layers(&self.layers, width) {
+            return false;
+        }
+        let outputs: usize = self.readout.len();
+        if outputs == 0 || outputs > MAX_OUTPUTS || self.bias.len() != outputs {
+            return false;
+        }
+        within(&self.bias, 255) && small(&self.readout, outputs, width)
+    }
+
+    pub fn node_width(&self) -> usize {
+        columns(&self.node_weights)
+    }
+
+    pub fn edge_width(&self) -> usize {
+        columns(&self.edge_weights)
+    }
+
+    pub fn row(&self, state: Vector, out: &mut Vec<u8>) -> Result<(), Failure> {
+        for i in 0..self.readout.len()
+            invariant out.len() == old(out).len() + i
+        {
+            let bias: i32 = if i < self.bias.len() { self.bias[i] } else { 0 };
+            let y: u8 = clip(product(&self.readout[i], state) +% bias);
+            put(&mut out, y)?;
+        }
+        Ok(())
+    }
+
+    /// Whether every state is the unweighted sum over one hop.
+    fn plain_sum(&self) -> bool {
+        if self.layers.len() != 1 {
+            return false;
+        }
+        if !is_identity(&self.node_weights) || !is_zero(&self.edge_weights) {
+            return false;
+        }
+        if !is_identity(&self.layers[0].incoming) || !is_zero(&self.layers[0].own) {
+            return false;
+        }
+        within(&self.layers[0].bias, 0)
+    }
+
+    pub fn vertex_states(&self, graph: &Graph) -> Result<Vec<Vector>, Failure> {
+        // An unweighted one-hop sum needs no sender or edge workspaces.
+        if self.plain_sum() {
+            let zero: Vector = [0, 0, 0, 0];
+            let mut states = made(graph.nodes.len(), zero)?;
+            summed(&mut states, &graph.nodes, &graph.edges, self.node_weights.len());
+            return Ok(states);
+        }
+        settled(&graph, &self.node_weights, &self.edge_weights, &self.layers, false)
+    }
+
+    pub fn predict(&self, graph: &Graph, scope: Scope) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if !self.valid() || !graph.valid(self.node_width(), self.edge_width()) {
+            return Ok(None);
+        }
+        let root_only = scope == Scope::Root;
+        let states = settled(
+            &graph,
+            &self.node_weights,
+            &self.edge_weights,
+            &self.layers,
+            root_only,
+        )?;
+        let rows = self.rows(&states, graph.root, root_only)?;
+        Ok(Some(rows))
+    }
+
+    /// The outputs of all states, or only of the one at `root`.
+    fn rows(&self, states: &[Vector], root: usize, root_only: bool) -> Result<Vec<Vec<u8>>, Failure>
+        uses alloc
+    {
+        let mut out: Vec<Vec<u8>> = vec_new();
+        for i in 0..states.len() {
+            if !root_only || i == root {
+                let mut one: Vec<u8> = vec_new();
+                self.row(states[i], &mut one)?;
+                put(&mut out, one)?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn same(&self, other: &MultiNetwork) -> bool {
+        if !equal(&self.bias, &other.bias) {
+            return false;
+        }
+        if !learn_matrix::same(&self.readout, &other.readout) {
+            return false;
+        }
+        if !learn_matrix::same(&self.node_weights, &other.node_weights) {
+            return false;
+        }
+        learn_matrix::same(&self.edge_weights, &other.edge_weights)
+            && same_layers(&self.layers, &other.layers)
+    }
+
+    pub fn copied(&self) -> Result<MultiNetwork, Failure> {
+        let nodes = learn_matrix::copied(&self.node_weights)?;
+        let edges = learn_matrix::copied(&self.edge_weights)?;
+        let layers = copied_layers(&self.layers)?;
+        let readout = learn_matrix::copied(&self.readout)?;
+        let bias = cloned(&self.bias)?;
+        Ok(
+            MultiNetwork {
+                node_weights: nodes,
+                edge_weights: edges,
+                layers: layers,
+                readout: readout,
+                bias: bias,
+            },
+        )
+    }
+}

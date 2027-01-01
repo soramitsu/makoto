@@ -1,0 +1,435 @@
+use ml_exp::exp2;
+use ml_log::{ln, log2};
+use ml_model_choice::{around, factor, generalized};
+use ml_model_points::{Points, prepare, segment, within_groups};
+use ml_model_smooth_pass::{
+    ARRIVALS,
+    Forward,
+    Measure,
+    SPREAD,
+    System,
+    curvature,
+    forward,
+    measure,
+    roughness,
+    system,
+    trace,
+};
+use ml_model_smooth_piece::{Piece, slope, slope_variance, value, value_variance};
+use ml_model_tune::{Found, Range, Smoother, Trial, least, reach};
+use ml_real::{INFINITY, LN_2, NAN, ldexp};
+use ml_vec::{filled, push};
+
+/// The logarithms of the penalties that stand for infinity and for 0, in the units of `Points`.
+/// No predictors are closer than 2^-60 there, so the curves are those limits up to rounding.
+const HIGH: f64 = 200.0;
+const LOW: f64 = -400.0;
+
+/// One set of data, tried with several penalties.
+struct Workshop {
+    points: Points,
+    system: System,
+    kept: Vec<f64>,
+    /// Empty until the penalty is found.
+    arrivals: Vec<f64>,
+    /// The sum of the weighted squares about the means at the predictors.
+    within: f64,
+    choice: Smoothing,
+}
+
+struct Outcome {
+    forward: Forward,
+    measure: Measure,
+}
+
+/// `-2` times the logarithm of the restricted likelihood, up to a constant.
+fn restricted(w: &Workshop, f: Forward, z: f64) -> f64 {
+    let n = w.points.used as% f64;
+    let m = w.points.xs.len() as% f64;
+    (n - 2.0) * ln(f.least + w.within) + LN_2 * (2.0 * f.half_log - (2.0 * m - 2.0) * z)
+}
+
+fn half_power(z: f64) -> f64 {
+    exp2(0.5 * z)
+}
+
+impl Smoother for Workshop {
+    fn attempt(&mut self, z: f64) -> Trial {
+        let f = forward(&self.system, half_power(z), &mut self.kept, &mut self.arrivals);
+        let m = measure(&self.points, &self.kept);
+        let n = self.points.used as% f64;
+        let score = match self.choice {
+            Smoothing::LeaveOneOut => m.deleted / n,
+            Smoothing::Likelihood => restricted(&self, f, z),
+            _ => generalized(self.points.used, m.freedom, m.squares),
+        };
+        Trial { freedom: m.freedom, score: score }
+    }
+}
+
+/// Where the search goes. `m` predictors at even distances give a curve of about 5 degrees of
+/// freedom at the start.
+fn range_of(p: &Points) -> Range {
+    let m = p.supported as% f64;
+    let mut total = 0.0;
+    for i in 0..p.sums.len() {
+        total = total + p.sums[i];
+    }
+    Range {
+        start: f64_floor(log2(total / 14600.0)),
+        step: if p.supported <= 2000 { 1.0 } else { 2.0 },
+        least_freedom: 2.001,
+        most_freedom: 2.0 + 0.95 * (m - 2.0),
+        low: LOW,
+        high: HIGH,
+    }
+}
+
+/// Whether the best straight line leaves nothing but rounding errors.
+fn straight(w: &mut Workshop) -> bool {
+    let f = forward(&w.system, half_power(HIGH), &mut w.kept, &mut w.arrivals);
+    f.least + w.within <= w.points.used as% f64 * 7.888609052210118e-31
+}
+
+fn outcome(w: &mut Workshop, z: f64) -> Outcome {
+    let f = forward(&w.system, half_power(z), &mut w.kept, &mut w.arrivals);
+    let m = measure(&w.points, &w.kept);
+    Outcome { forward: f, measure: m }
+}
+
+/// The exponent that takes a penalty in the units of `Points` to the units of the caller.
+fn penalty_scale(p: &Points) -> i32 {
+    p.w_scale +% 3 *% p.x_scale
+}
+
+fn searched(w: &mut Workshop) -> Result<Found, Error>
+    uses alloc
+{
+    let r = range_of(&w.points);
+    let unit = penalty_scale(&w.points) as f64;
+    match w.choice {
+        Smoothing::Penalty(v) => {
+            if !(v >= 0.0) {
+                return Err(Error::Domain);
+            }
+            let z = log2(v) - unit;
+            Ok(Found { z: ml_real::clamp(z, LOW, HIGH), trials: 1, edge: false })
+        }
+        Smoothing::Freedom(p) => {
+            if !(p > 2.0 && p < w.points.supported as% f64) {
+                return Err(Error::Domain);
+            }
+            let f = reach(&mut w, r, p);
+            Ok(f)
+        }
+        _ => {
+            let line = straight(&mut w);
+            if line || w.points.supported <= 2 {
+                return Ok(Found { z: HIGH, trials: 1, edge: true });
+            }
+            let f = least(&mut w, r)?;
+            Ok(f)
+        }
+    }
+}
+
+fn statistics(w: &Workshop, o: &Outcome, found: Found, rough: f64) -> Statistics {
+    let n = w.points.used as% f64;
+    let p = o.measure.freedom;
+    let left = n - p;
+    let none = !(left > 1e-12 * n);
+    let y2 = 2 *% w.points.y_scale +% w.points.w_scale;
+    let squares = ldexp(o.measure.squares, y2);
+    let penalty = match w.choice {
+        Smoothing::Penalty(v) => v,
+        _ => if found.z >= HIGH {
+            INFINITY
+        } else {
+            if found.z <= LOW { 0.0 } else { ldexp(exp2(found.z), penalty_scale(&w.points)) }
+        },
+    };
+    Statistics {
+        observations: w.points.used,
+        distinct: w.points.supported,
+        penalty: penalty,
+        freedom: p,
+        residual_freedom: if none { 0.0 } else { left },
+        residual_squares: squares,
+        roughness: ldexp(rough, 2 *% w.points.y_scale -% 3 *% w.points.x_scale),
+        variance: if none { NAN } else { squares / left },
+        generalized: if none { NAN } else { generalized(w.points.used, p, squares) },
+        leave_one_out: if none { NAN } else { ldexp(o.measure.deleted / n, y2) },
+        restricted: restricted(&w, o.forward, found.z),
+        trials: found.trials,
+        edge: found.edge,
+    }
+}
+
+/// Fill the numbers of the rows from those of the predictors.
+fn spread_rows(
+    p: &Points,
+    values: &[f64],
+    spread: &[f64],
+    fitted: &mut [f64],
+    residuals: &mut [f64],
+    leverages: &mut [f64],
+)
+    ensures fitted.len() == old(fitted).len()
+    ensures residuals.len() == old(residuals).len()
+    ensures leverages.len() == old(leverages).len()
+{
+    let n = fitted.len();
+    if residuals.len() != n || leverages.len() != n {
+        return;
+    }
+    for k in 0..values.len()
+        invariant fitted.len() == n && residuals.len() == n && leverages.len() == n
+        invariant fitted.len() == old(fitted).len()
+        invariant residuals.len() == old(residuals).len()
+        invariant leverages.len() == old(leverages).len()
+    {
+        if k + 1 >= p.start.len() || SPREAD *% k >= spread.len() {
+            break;
+        }
+        let value = values[k];
+        let own = spread[SPREAD *% k];
+        for j in p.start[k]..max_of(p.start[k], p.start[k + 1])
+            invariant fitted.len() == n && residuals.len() == n && leverages.len() == n
+            invariant fitted.len() == old(fitted).len()
+            invariant residuals.len() == old(residuals).len()
+            invariant leverages.len() == old(leverages).len()
+        {
+            if j < p.order.len() && j < p.ys.len() && j < p.ws.len() {
+                let row = p.order[j];
+                if row < n {
+                    fitted[row] = ldexp(value + p.centre, p.y_scale);
+                    residuals[row] = ldexp(p.ys[j] - value, p.y_scale);
+                    leverages[row] = p.ws[j] * own;
+                }
+            }
+        }
+    }
+}
+
+fn max_of(a: usize, b: usize) -> usize
+    ensures result >= a
+{
+    if a > b { a } else { b }
+}
+
+/// `x[i] = (x[i] + add) 2^scale`.
+fn rescale(x: &mut [f64], add: f64, scale: i32)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = ldexp(x[i] + add, scale);
+    }
+}
+
+/// The variances in the units of the caller.
+fn rescale_spread(x: &mut [f64], w: i32, g: i32)
+    ensures x.len() == old(x).len()
+{
+    // How many slopes there are in each covariance.
+    let slopes: [i32; 7] = [0, 1, 2, 0, 1, 1, 2];
+    for i in 0..x.len() {
+        x[i] = ldexp(x[i], 0 -% w -% slopes[i % 7] *% g);
+    }
+}
+
+/// The curve for the penalty that was found.
+fn finished(w: Workshop, found: Found, n: usize) -> Result<Curve, Error>
+    uses alloc
+{
+    let mut v = w;
+    let m = v.points.xs.len();
+    let size = match ml_vec::product(SPREAD, m) {
+        Some(s) => s,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let room = match ml_vec::product(ARRIVALS, m) {
+        Some(s) => s,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    v.arrivals = filled(room, 0.0)?;
+    let o = outcome(&mut v, found.z);
+    let mut values = filled(m, 0.0)?;
+    let mut slopes = filled(m, 0.0)?;
+    let mut bends = filled(m, 0.0)?;
+    let mut spread = filled(size, 0.0)?;
+    let mut fitted = filled(n, 0.0)?;
+    let mut residuals = filled(n, 0.0)?;
+    let mut leverages = filled(n, 0.0)?;
+    trace(&v.kept, &mut values, &mut slopes, &mut spread);
+    spread_rows(&v.points, &values, &spread, &mut fitted, &mut residuals, &mut leverages);
+    let half = half_power(found.z);
+    curvature(&v.system, half, &v.arrivals, &values, &slopes, &mut bends);
+    let rough = roughness(&v.system, &bends);
+    let s = statistics(&v, &o, found, rough);
+    rescale(&mut values, v.points.centre, v.points.y_scale);
+    rescale(&mut slopes, 0.0, v.points.y_scale -% v.points.x_scale);
+    rescale(&mut bends, 0.0, v.points.y_scale -% 2 *% v.points.x_scale);
+    rescale_spread(&mut spread, v.points.w_scale, v.points.x_scale);
+    let xs = mem_replace(&mut v.points.xs, vec_new());
+    Ok(
+        Curve {
+            xs: xs,
+            values: values,
+            slopes: slopes,
+            bends: bends,
+            spread: spread,
+            fitted: fitted,
+            residuals: residuals,
+            leverages: leverages,
+            statistics: s,
+        },
+    )
+}
+
+/// Whether the parts of `c` belong together.
+fn whole(c: &Curve, n: usize) -> bool
+    ensures result ==> curved(c, n as int, c.xs.len())
+{
+    let m = c.xs.len();
+    let knots = c.values.len() == m && c.slopes.len() == m && c.bends.len() == m;
+    knots
+        && c.spread.len() / SPREAD == m
+        && c.spread.len() % SPREAD == 0
+        && c.fitted.len() == n
+        && c.residuals.len() == n
+        && c.leverages.len() == n
+}
+
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], choice: Smoothing) -> Result<Curve, Error> {
+    let c = fitted_curve(&xs, &ys, &weights, choice)?;
+    if !whole(&c, xs.len()) {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn fitted_curve(xs: &[f64], ys: &[f64], weights: &[f64], choice: Smoothing) -> Result<Curve, Error>
+    uses alloc
+{
+    let p = prepare(&xs, &ys, &weights)?;
+    let s = system(&p)?;
+    let size = match ml_vec::product(9, p.xs.len()) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let kept = filled(size, 0.0)?;
+    let arrivals: Vec<f64> = vec_new();
+    let within = within_groups(&p);
+    let mut w = Workshop {
+        points: p,
+        system: s,
+        kept: kept,
+        arrivals: arrivals,
+        within: within,
+        choice: choice,
+    };
+    let found = searched(&mut w)?;
+    finished(w, found, xs.len())
+}
+
+fn root(x: f64) -> f64 {
+    if x > 0.0 { f64_sqrt(x) } else { if x == x { 0.0 } else { x } }
+}
+
+fn nowhere() -> Place {
+    Place { value: NAN, slope: NAN, bend: NAN, error: NAN, slope_error: NAN }
+}
+
+/// The straight line at the distance `s` from an end with the variances `v`.
+fn beyond(g: f64, b: f64, v: &[f64], s: f64, prior: f64, sigma: f64) -> Place {
+    if v.len() != SPREAD {
+        return nowhere();
+    }
+    let far = f64_abs(s);
+    let more = if far > 0.0 { prior * far } else { 0.0 };
+    let value = v[0] + 2.0 * s * v[1] + s * s * v[2] + more * s * s / 3.0;
+    Place {
+        value: g + s * b,
+        slope: b,
+        bend: 0.0,
+        error: sigma * root(value),
+        slope_error: sigma * root(v[2] + more),
+    }
+}
+
+pub fn at(c: &Curve, x: f64) -> Place {
+    let m = c.xs.len();
+    if m < 2 || c.values.len() != m || c.slopes.len() != m || c.bends.len() != m || !(x == x) {
+        return nowhere();
+    }
+    if c.spread.len() / SPREAD != m {
+        return nowhere();
+    }
+    let sigma = f64_sqrt(c.statistics.variance);
+    let prior = 1.0 / c.statistics.penalty;
+    let k = segment(&c.xs, x);
+    if k >= m {
+        return nowhere();
+    }
+    let s = x - c.xs[k];
+    let a = SPREAD *% k;
+    if a > c.spread.len() - SPREAD {
+        return nowhere();
+    }
+    if s < 0.0 || k + 1 >= m {
+        return beyond(c.values[k], c.slopes[k], &c.spread[a..a + SPREAD], s, prior, sigma);
+    }
+    if a + SPREAD > c.spread.len() - SPREAD {
+        return nowhere();
+    }
+    let h = c.xs[k + 1] - c.xs[k];
+    let p = Piece { h: h, u: s / h, r: (c.xs[k + 1] - x) / h };
+    let (b1, b2) = (c.slopes[k], c.slopes[k + 1]);
+    let own = value_variance(
+        p,
+        &c.spread[a..a + SPREAD],
+        &c.spread[a + SPREAD..a + 2 * SPREAD],
+        prior,
+    );
+    let steep = slope_variance(
+        p,
+        &c.spread[a..a + SPREAD],
+        &c.spread[a + SPREAD..a + 2 * SPREAD],
+        prior,
+    );
+    Place {
+        value: value(p, c.values[k], b1, c.values[k + 1], b2),
+        slope: slope(p, b1, b2, c.bends[k], c.bends[k + 1]),
+        bend: p.r * c.bends[k] + p.u * c.bends[k + 1],
+        error: sigma * root(own),
+        slope_error: sigma * root(steep),
+    }
+}
+
+pub fn band(c: &Curve, xs: &[f64], level: f64) -> Result<Band, Error> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut values = filled(xs.len(), 0.0)?;
+    let mut errors = filled(xs.len(), 0.0)?;
+    evaluate_at(&c, &xs, &mut values, &mut errors);
+    around(values, &errors, factor(level, c.statistics.residual_freedom))
+}
+
+fn evaluate_at(c: &Curve, xs: &[f64], values: &mut [f64], errors: &mut [f64])
+    requires values.len() == xs.len() && errors.len() == xs.len()
+    ensures values.len() == old(values).len()
+    ensures errors.len() == old(errors).len()
+{
+    for i in 0..xs.len() {
+        let p = at(&c, xs[i]);
+        values[i] = p.value;
+        errors[i] = p.error;
+    }
+}

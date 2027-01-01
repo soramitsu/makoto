@@ -1,0 +1,50 @@
+use ml_error::Error;
+
+// Weights and targets as whole numbers of a unit that is a power of two. Sums of them are
+// exact, so a tree does not depend on the order of the rows, and two splits can be compared
+// without rounding.
+
+/// The weight of row `i` is `units[i] * 2^exponent`. The units add up to at most 2^53, and so
+/// do the units of any `units.len()` rows drawn with replacement.
+pub struct Weights {
+    pub units: Vec<u64>,
+    pub exponent: i32,
+}
+
+/// Row weights in whole units. No weights stand for a weight of 1 in every row.
+///
+/// Whole numbers whose largest, times the number of rows, is at most about 2^53 are taken as
+/// they are. Other weights are rounded to a multiple of `2^e`, half to even, where `e` is the
+/// least exponent with `rows * largest <= 2^(53 + e)` after both factors are rounded up to a
+/// power of two. A weight below half a unit becomes zero.
+///
+/// `Error::Shape` when the number of weights is neither 0 nor `rows`, and `Error::Domain` for
+/// a weight that is negative or not finite, and when no weight is above zero.
+pub fn whole_weights(weights: &[f64], rows: usize) -> Result<Weights, Error>
+    uses alloc
+    ensures match result {
+        Ok(w) => w.units.len() == rows,
+        Err(_) => true,
+    };
+
+/// The target of row `i` is `units[i] * 2^exponent`, and no unit is above 2^73 in magnitude.
+pub struct Targets {
+    pub units: Vec<i128>,
+    pub exponent: i32,
+}
+
+/// Targets in whole units. The largest one in a row whose weight in `weights` is not zero is
+/// between 2^72 and 2^73 in magnitude. A target is exact when it is at least 2^-20 times as
+/// large as that one, or has few enough digits, and is rounded to a multiple of `2^exponent`
+/// otherwise. The targets of the other rows are 0. `Error::Domain` for an infinity or NaN in
+/// any row, and `Error::Shape` when the lengths differ.
+pub fn whole_targets(y: &[f64], weights: &[u64]) -> Result<Targets, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.units.len() == y.len(),
+        Err(_) => true,
+    };
+
+/// `sum / weight`, rounded, and exact when `weight` divides `sum` and the quotient is a float.
+/// The error is below one unit in the last place. 0 for a weight of zero.
+pub fn quotient(sum: i128, weight: u64) -> f64;

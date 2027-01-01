@@ -1,0 +1,118 @@
+use ml_diagram::{Quad, Sheet};
+use ml_diagram_text::Type;
+use ml_error::Error;
+use ml_geometry::{Point, Turn};
+use ml_label::{Anchor, Label};
+use ml_label_fonts::Loaded;
+use ml_paint::Rgba;
+
+/// Names in shapes. All diagrams use one rule for the size of a name and for its lines:
+///
+/// 1. A name is broken at spaces only. It has the size of `Type` and as few lines as have room.
+/// 2. If it has no room, it is tried smaller: in `STEPS` sizes from the full one down to the share `least` of it. The first size with room
+///    is taken, so names of one figure can differ in size.
+/// 3. If a number belongs to the name, it stands below it in the same size. If both have no room together, both get smaller
+///    until they have, down to the same share. If they never have, the name stands alone, in its own size.
+/// 4. A name without room at any size is left out. `Sheet` lists what is left out, and which names are smaller.
+
+/// How many sizes are tried, the full one and the least one included.
+pub const STEPS: usize = 4;
+
+/// The size of step `k` as a share of the full one, from 1 to `least`. A `least` outside of 0.1 to 1 counts as the nearer of these.
+pub fn share(k: usize, least: f64) -> f64;
+
+/// A part of a ring between two radii whose straight sides go outward.
+#[derive(Copy)]
+pub struct Bow {
+    pub inner: f64,
+    pub outer: f64,
+    /// Cosine and sine of half its angle, for a part of less than half a ring. A larger one has the sine 1 and the cosine 0.
+    pub half: Turn,
+}
+
+/// The part of a ring with this angle, in turns.
+pub fn bow(inner: f64, outer: f64, angle: f64) -> Bow;
+
+/// The shape that a block of lines must keep to.
+#[derive(Copy)]
+pub enum Room {
+    /// A rectangle as wide and as high as this, in the direction of reading.
+    Cell(f64, f64),
+    /// A disc of this radius, with the block around its middle.
+    Disc(f64),
+    /// A part of a ring, with lines across its middle direction.
+    Along(Bow),
+    /// The same with lines in its middle direction.
+    Outward(Bow),
+}
+
+/// The widest block of the height `tall` that fits and keeps the distance `pad` from all borders. 0 or less if none does.
+pub fn room_for(room: Room, tall: f64, pad: f64) -> f64;
+
+/// The least and the largest distance from the middle of the ring between which a block fits whose half extent across the middle direction
+/// is `side`, with the distance `pad` from all borders.
+pub fn reach_of(b: Bow, side: f64, pad: f64) -> (f64, f64);
+
+/// Lines below each other: those of a name, and then that of a number if it has one.
+pub struct Block {
+    pub lines: Vec<Label>,
+    /// How many of the lines belong to the name.
+    pub named: usize,
+    /// The size of the type.
+    pub size: f64,
+    pub wide: f64,
+    pub tall: f64,
+    /// Which of the rooms it fits.
+    pub room: usize,
+}
+
+/// A name, and `number` if it is one, for the first of the `rooms` that it fits by the rule above, on at most `most` lines. The
+/// rooms are tried in their order at each size. The block keeps `pad` times the size of its type from all borders. Without lines if nothing fits. A number without a name stands alone.
+pub fn fitted(
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    number: f64,
+    digits: usize,
+    rooms: &[Room],
+    pad: f64,
+    most: usize,
+    least: f64,
+) -> Result<Block, Error>
+    uses alloc;
+
+/// A name on `count` lines, or fewer, of about the same width.
+pub fn stacked(fonts: &[Loaded], ty: Type, name: &[u8], count: usize) -> Result<Block, Error>
+    uses alloc;
+
+/// Write a block. `at` is the point of its upper edge that `side` names, in the direction of reading. Lines begin, end or have
+/// their middles below each other as `side` says. An empty block writes nothing.
+pub fn write_block(
+    s: &mut Sheet,
+    b: &Block,
+    owner: usize,
+    at: Point,
+    turn: Turn,
+    side: Anchor,
+    ink: Rgba,
+) -> Result<(), Error>
+    uses alloc;
+
+/// The box around a block that is written like that.
+pub fn block_quad(b: &Block, at: Point, turn: Turn, side: Anchor) -> Quad;
+
+/// Write a block, and add its owner to the lists of `Sheet` if the name, the number or the full size is missing. `full` is the
+/// size that was asked for.
+pub fn write_fitted(
+    s: &mut Sheet,
+    b: &Block,
+    owner: usize,
+    at: Point,
+    turn: Turn,
+    side: Anchor,
+    ink: Rgba,
+    full: f64,
+    name: &[u8],
+    number: f64,
+) -> Result<(), Error>
+    uses alloc;

@@ -1,0 +1,87 @@
+use ml_extended::{
+    Tail,
+    exactly,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    logarithm,
+    negated,
+    over,
+    rounded,
+};
+use ml_igamma::shape;
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_div, pair_mul};
+
+/// Below it `1 - e^-r` is `r`.
+const NEAR: f64 = 1e-250;
+
+/// `x / scale` for `x >= 0`. A quotient that is out of range has no second part.
+fn quotient(x: f64, scale: f64) -> Pair {
+    let r = x / scale;
+    if r < NEAR || r > 1e250 { exactly(r) } else { pair_div(exactly(x), exactly(scale)) }
+}
+
+fn density(x: f64, scale: f64) -> Tail {
+    let log = if x < 0.0 { exactly(-INFINITY) } else { negated(quotient(x, scale)) };
+    over(Tail { log: log, factor: exactly(1.0) }, scale)
+}
+
+pub fn pdf(x: f64, scale: f64) -> f64 {
+    if x != x || !shape(scale) { NAN } else { rounded(density(x, scale)) }
+}
+
+pub fn ln_pdf(x: f64, scale: f64) -> f64 {
+    if x != x || !shape(scale) { NAN } else { logarithm(density(x, scale)) }
+}
+
+pub fn cdf(x: f64, scale: f64) -> f64 {
+    if x != x || !shape(scale) {
+        return NAN;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let r = quotient(x, scale);
+    if r.hi < NEAR {
+        return r.hi;
+    }
+    let p = expm1_extended(negated(r));
+    -(p.hi + p.lo)
+}
+
+pub fn sf(x: f64, scale: f64) -> f64 {
+    if x != x || !shape(scale) {
+        return NAN;
+    }
+    if x <= 0.0 {
+        return 1.0;
+    }
+    rounded(Tail { log: negated(quotient(x, scale)), factor: exactly(1.0) })
+}
+
+/// `-scale l`, without a negative zero.
+fn scaled(l: Pair, scale: f64) -> f64 {
+    let x = pair_mul(l, exactly(scale));
+    0.0 - (x.hi + x.lo)
+}
+
+pub fn quantile(p: f64, scale: f64) -> f64 {
+    if !(shape(scale) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    if p == 1.0 {
+        return INFINITY;
+    }
+    if p < 1e-150 {
+        return p * scale;
+    }
+    scaled(log1p_extended(exactly(-p)), scale)
+}
+
+pub fn sf_quantile(q: f64, scale: f64) -> f64 {
+    if !(shape(scale) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 { INFINITY } else { scaled(ln_extended(exactly(q)), scale) }
+}

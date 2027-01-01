@@ -1,0 +1,133 @@
+// Nonnegative additive Poisson intensities. Each row is one observed
+// event, including repeats. exposure[j] sums feature j over ALL bins,
+// including the empty bins. Values are finite binary64 encoded as bits.
+pub const LIMIT: usize = 64;
+
+// Bound the dynamic range before doing arithmetic, including on callers'
+// raw bit patterns. The CSV reader has a narrower decimal range.
+fn positive(x: u64) -> bool {
+    x >= (843u64 << 52) && x <= (1203u64 << 52)
+}
+
+// Expected count in one bin. The features have the same units as at fit.
+pub fn rate(features: &[u64], weights: &[u64]) -> u64 {
+    assert features.len() == weights.len();
+    let mut sum = 0u64;
+    for j in 0usize..weights.len() {
+        if features[j] != 0 {
+            sum = real::add(sum, real::mul(features[j], weights[j]));
+        }
+    }
+    sum
+}
+
+// EM for component shares, starting at equal expected counts. A symmetric
+// Dirichlet(3/2) prior adds half an event to each component's allocation,
+// then we rescale to the observed total. The fitted rate is invariant to
+// changing the units of any column together with its exposure.
+// Returns completed passes, or None for invalid input. A return equal to
+// the budget does not guarantee convergence.
+pub fn fit(exposure: &[u64], rows: &[u64], budget: usize, weights: &mut [u64]) -> Option<usize> uses alloc {
+    let k = exposure.len();
+    if k == 0 || k > LIMIT || k != weights.len() || rows.len() == 0 || rows.len() % k != 0 || budget == 0 {
+        return None;
+    }
+    let n = rows.len() / k;
+    let mut fixed = [0usize; 64];
+    let mut mixed: Vec<usize> = vec_new();
+    for j in 0usize..k {
+        if !positive(exposure[j]) { return None; }
+    }
+    // Single-component rows have a known assignment in every pass.
+    for i in 0usize..n {
+        let mut count = 0usize;
+        let mut last = 0usize;
+        for j in 0usize..k {
+            let x = rows[i * k + j];
+            if x != 0 {
+                if !positive(x) || x > exposure[j] { return None; }
+                count += 1;
+                last = j;
+            }
+        }
+        if count == 0 { return None; }
+        if count == 1 { fixed[last] += 1; }
+        else {
+            if !vec_try_reserve(&mut mixed, 1) { return None; }
+            vec_push(&mut mixed, i * k);
+        }
+    }
+    let half = real::frac(1, 2);
+    let total = real::f(n);
+    let scale = real::div(total, real::add(total, real::mul(real::f(k), half)));
+    let tolerance = real::mul(total, real::frac(1, 1000000000000));
+    let mut assigned = [0u64; 64];
+    let mut part = [0u64; 64];
+    for j in 0usize..k { weights[j] = real::div(real::frac(n, k), exposure[j]); }
+    for pass in 0usize..budget {
+        for j in 0usize..k { assigned[j] = real::add(real::f(fixed[j]), half); }
+        for r in 0usize..mixed.len() {
+            let start = mixed[r];
+            let mut sum = 0u64;
+            for j in 0usize..k {
+                let x = rows[start + j];
+                if x != 0 {
+                    part[j] = real::mul(weights[j], x);
+                    sum = real::add(sum, part[j]);
+                }
+            }
+            let inverse = real::div(real::f(1), sum);
+            for j in 0usize..k {
+                if rows[start + j] != 0 {
+                    assigned[j] = real::add(assigned[j], real::mul(part[j], inverse));
+                }
+            }
+        }
+        let mut largest = 0u64;
+        for j in 0usize..k {
+            let mass = real::mul(assigned[j], scale);
+            let previous = real::mul(exposure[j], weights[j]);
+            largest = real::max(largest, real::abs(real::sub(mass, previous)));
+            weights[j] = real::div(mass, exposure[j]);
+        }
+        if largest <= tolerance { return Some(pass + 1); }
+    }
+    Some(budget)
+}
+
+#[test]
+fn empty_bins_and_repeated_events() uses alloc {
+    let one = real::f(1);
+    let mut w = [0u64; 2];
+    let e = [real::f(10), real::f(20)];
+    let x = [one, 0, one, 0, 0, one];
+    match fit(&e, &x, 50, &mut w) { Some(n) => { assert n == 2; }, None => { assert false; }, }
+    assert w[0] == real::frac(3, 16) && w[1] == real::frac(9, 160);
+    assert rate(&e, &w) == real::f(3);
+}
+
+#[test]
+fn ambiguous_rows_and_changed_units() uses alloc {
+    let a = real::f(1);
+    let b = real::f(2);
+    let mut w = [0u64; 2];
+    let e = [real::f(4), real::f(8)];
+    let x = [a, b, a, 0, 0, b];
+    match fit(&e, &x, 8, &mut w) { Some(n) => { assert n == 1; }, None => { assert false; }, }
+    assert w[0] == real::frac(3, 8) && w[1] == real::frac(3, 16);
+    assert rate(&x[0..2], &w) == real::frac(3, 4);
+}
+
+#[test]
+fn refuse_bad_designs() uses alloc {
+    let a = real::f(1);
+    let e = [a, a];
+    let mut w = [0u64; 2];
+    let bad = [0u64, real::neg(a), 0x7ff8000000000000, 0x7ff0000000000000, real::f(2)];
+    for i in 0usize..bad.len() {
+        let row = [bad[i], 0u64];
+        match fit(&e, &row, 10, &mut w) { Some(_) => { assert false; }, None => {}, }
+    }
+    match fit(&e, &e[0..1], 10, &mut w) { Some(_) => { assert false; }, None => {}, }
+    match fit(&e, &e, 0, &mut w) { Some(_) => { assert false; }, None => {}, }
+}

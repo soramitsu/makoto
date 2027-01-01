@@ -1,0 +1,50 @@
+use ml_model_family::{surplus, usual_link, variance};
+
+/// The derivative of the variance function in the mean.
+fn variance_slope(family: Family, p: Point) -> f64 {
+    match family {
+        Family::Gaussian => 0.0,
+        Family::Binomial => p.rest - p.mean,
+        Family::Poisson => 1.0,
+        Family::Gamma => 2.0 * p.mean,
+    }
+}
+
+/// The second derivative of the mean in the linear predictor.
+fn bend(link: Link, u: f64, p: Point) -> f64 {
+    match link {
+        Link::Identity => 0.0,
+        Link::Log => p.slope,
+        Link::Logit => p.slope * (p.rest - p.mean),
+        Link::Probit => -u * p.slope,
+        Link::Cloglog => p.slope * (1.0 - ml_exp::exp(u)),
+        Link::Inverse => 2.0 * p.mean * p.mean * p.mean,
+        Link::Sqrt => 2.0,
+    }
+}
+
+pub fn curvature(family: Family, link: Link, u: f64, y: f64, p: Point) -> Curvature {
+    let v = variance(family, p);
+    if !(v > 0.0) || !(p.slope != 0.0) {
+        return Curvature { expected: 0.0, observed: 0.0, change: 0.0, score: 0.0 };
+    }
+    let expected = p.slope * p.slope / v;
+    let turn = bend(link, u, p) / p.slope;
+    let growth = variance_slope(family, p) * p.slope / v;
+    let score = surplus(y, p) * p.slope / v;
+    let observed = if is_usual(family, link) {
+        expected
+    } else {
+        expected - score * (turn - growth)
+    };
+    Curvature {
+        expected: expected,
+        observed: observed,
+        change: expected * (2.0 * turn - growth),
+        score: score,
+    }
+}
+
+pub fn is_usual(family: Family, link: Link) -> bool {
+    link == usual_link(family)
+}

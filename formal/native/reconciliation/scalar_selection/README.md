@@ -30,7 +30,7 @@ Every mode checks `profile.json` against the digest in the executable.
 * `report PROFILE INPUT` joins the dynamic counts and static call lists
   back to the target names and totals the evidence for publication.
 
-The [shared host](../integrated_proof.py) invokes these modes with
+The [shared host](../integrated_proof.sh) invokes these modes with
 `--run-scalars`. The [scalar replay guide](../concrete_scalar.md)
 lists the authenticated inputs, fresh replay and offline checks.
 

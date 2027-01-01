@@ -1,0 +1,151 @@
+use cmd_host::{request, stopped};
+use cmd_value::{contents, count, field, put_key, put_list, put_map, put_text, unsigned};
+use ml_buffer::Buffer;
+use ml_vec::copied;
+
+const FREEZE: u8 = 9;
+const TRY: u8 = 10;
+
+pub fn freeze() -> Result<Frozen, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 0);
+    let v = request(FREEZE, b)?;
+    match stopped(&v) {
+        Some(class) => Ok(Frozen::Stopped(class)),
+        None => Ok(Frozen::Package(v)),
+    }
+}
+
+/// The node of the only result in an answer.
+fn only(v: &Value) -> Option<usize>
+    ensures match result {
+        Some(k) => k < v.nodes.len(),
+        None => true,
+    }
+{
+    match field(&v, 0, "results") {
+        Some(list) => if count(&v, list) == 1 && list + 1 < v.nodes.len() {
+            Some(list + 1)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+/// The text of the entry `key` at node `k`.
+fn text(v: &Value, k: usize, key: &[u8]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let n = match field(&v, k, &key) {
+        Some(n) => n,
+        None => {
+            return Ok(None);
+        }
+    };
+    let at = match contents(&v, n) {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let done = copied::<u8>(&v.bytes[at.start..at.end]);
+    match done {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+/// The tokens of an accepted body.
+fn tokens(v: &Value, k: usize) -> Option<u64> {
+    match field(&v, k, "tokens") {
+        Some(n) => unsigned(&v, n),
+        None => None,
+    }
+}
+
+/// What the answer in map `k` says about the body.
+fn judged(v: &Value, k: usize) -> Result<Option<Trial>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let reason = text(&v, k, "error")?;
+    match reason {
+        Some(s) => {
+            return Ok(Some(Trial::Rejected(s)));
+        }
+        None => {}
+    }
+    let n = match tokens(&v, k) {
+        Some(n) => n,
+        None => {
+            return Ok(None);
+        }
+    };
+    let sentence = text(&v, k, "description")?;
+    match sentence {
+        Some(s) => Ok(Some(Trial::Proved(n, s))),
+        None => Ok(None),
+    }
+}
+
+/// Ask the host to prove the claim for one body.
+fn asked(body: &[u8]) -> Result<Value, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "bodies");
+    put_list(&mut b, 1);
+    put_text(&mut b, &body);
+    request(TRY, b)
+}
+
+/// The trial in the answer of the host.
+fn answered(v: &Value) -> Result<Trial, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let k = match only(&v) {
+        Some(k) => k,
+        None => {
+            return Err(Error::Io(-5));
+        }
+    };
+    let done = judged(&v, k);
+    match done {
+        Ok(found) => match found {
+            Some(t) => Ok(t),
+            None => Err(Error::Io(-5)),
+        },
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+pub fn attempt(body: &[u8]) -> Result<Trial, Error> {
+    let done = asked(&body);
+    match done {
+        Ok(v) => answered(&v),
+        Err(e) => Err(e),
+    }
+}

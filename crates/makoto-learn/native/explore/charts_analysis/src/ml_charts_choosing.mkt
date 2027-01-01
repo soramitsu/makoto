@@ -1,0 +1,93 @@
+use ml_charts_choices::{Choice, Walk, choice, choice_on, reachability};
+use ml_cluster_optics::at_radius;
+use ml_cluster_scan::best;
+use ml_plot_theme::page;
+use ml_real::max;
+use ml_vec::{copied, push};
+
+/// One of the four scores of an entry.
+fn score(e: &Entry, which: usize) -> f64 {
+    match which {
+        0 => e.silhouette,
+        1 => e.calinski_harabasz,
+        2 => e.davies_bouldin,
+        _ => e.cost,
+    }
+}
+
+fn name_of(which: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    match which {
+        0 => copied::<u8>("Mean silhouette"),
+        1 => copied::<u8>("Calinski–Harabasz score"),
+        2 => copied::<u8>("Davies–Bouldin score (low is good)"),
+        _ => copied::<u8>("Cost"),
+    }
+}
+
+pub fn scan_scores(entries: &[Entry], chosen: usize, o: PartOptions) -> Result<Figure, Error> {
+    let mut t = o.theme;
+    t.width = max(t.width, page().width);
+    t.height = max(t.height, page().height);
+    let mut f = Figure::new(t);
+    f.panels(2, 2);
+    for which in 0..4usize {
+        f.panel(which / 2, which % 2);
+        let mut c = Choice {
+            name: name_of(which)?,
+            counts: vec_new(),
+            scores: vec_new(),
+            errors: vec_new(),
+            chosen: chosen,
+        };
+        for i in 0..entries.len() {
+            push(&mut c.counts, entries[i].clusters.count)?;
+            push(&mut c.scores, score(&entries[i], which))?;
+        }
+        if chosen == 0 && which < 3 {
+            let own = best(&c.scores, which < 2);
+            if let Some(i) = own {
+                if i < c.counts.len() {
+                    c.chosen = c.counts[i];
+                }
+            }
+        }
+        choice_on(&mut f, &c, o)?;
+    }
+    Ok(f)
+}
+
+pub fn gap_scores(g: &Gap, o: PartOptions) -> Result<Figure, Error> {
+    let mut c = Choice {
+        name: copied::<u8>("Gap (bars: 1 SE)")?,
+        counts: vec_new(),
+        scores: copied(&g.gaps)?,
+        errors: copied(&g.errors)?,
+        chosen: g.count,
+    };
+    for i in 0..g.gaps.len() {
+        push(&mut c.counts, i +% 1)?;
+    }
+    choice(&c, o)
+}
+
+pub fn walk(w: &Optics, radius: f64, o: PartOptions) -> Result<Figure, Error> {
+    let mut out = Walk { reachability: vec_new(), labels: vec_new(), count: 0, radius: radius };
+    for i in 0..w.order.len() {
+        let row = w.order[i];
+        push(
+            &mut out.reachability,
+            if row < w.reachability.len() { w.reachability[row] } else { 0.0 / 0.0 },
+        )?;
+    }
+    if radius == radius {
+        let c = at_radius(&w, radius)?;
+        out.count = c.count;
+        for i in 0..w.order.len() {
+            let row = w.order[i];
+            push(&mut out.labels, if row < c.labels.len() { c.labels[row] } else { c.count })?;
+        }
+    }
+    reachability(&out, o)
+}

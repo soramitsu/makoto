@@ -1,0 +1,379 @@
+use arena::get;
+use arena::put;
+use frame::look;
+use frame::bump;
+use frame::accept;
+use frame::expect;
+use frame::ask;
+use frame::again;
+use frame::refuse;
+use frame::open;
+use frame::wrap;
+
+// Blocks, statements, clauses and the expressions that contain blocks.
+
+const CONDITION: usize = 18;
+const WHOLE: usize = 2;
+
+fn word(m: &[usize], wanted: usize) -> bool {
+    return look(&m) == scanner::WORD + wanted;
+}
+
+fn take_word(m: &mut [usize], wanted: usize) -> bool {
+    let found: bool = accept(&mut m, scanner::WORD + wanted);
+    return found;
+}
+
+pub fn if_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 {
+        let node: usize = open(&mut m, f, tree::IF);
+        bump(&mut m);
+        return ask(&mut m, f, 1, frame::EXPR, CONDITION);
+    }
+    if state == 1 { return ask(&mut m, f, 2, frame::BLOCK, 0); }
+    if state == 2 { return otherwise(&mut m, f); }
+    return frame::DONE;
+}
+
+// The part after `else`: a block, or another condition as one more level.
+// The caller continues in state 5 after it, or in state 4 without one.
+fn otherwise(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let more: bool = take_word(&mut m, words::ELSE);
+    if !more { return again(&mut m, f, 4); }
+    if word(&m, words::IF) {
+        if frame::ahead(&m, 1) == scanner::WORD + words::LET { return ask(&mut m, f, 5, frame::IF_LET, 1); }
+        return ask(&mut m, f, 5, frame::IF, 1);
+    }
+    return ask(&mut m, f, 5, frame::BLOCK, 0);
+}
+
+// `if let P = e { a } else { b }` becomes a match with the arms `P => { a }`
+// and `_ => { b }`. KEEP holds the arm that is being filled.
+pub fn if_let_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    let node: usize = get(&m, f, frame::NODE);
+    let kept: usize = get(&m, f, frame::KEEP);
+    if state == 0 {
+        bump(&mut m);
+        bump(&mut m);
+        return ask(&mut m, f, 1, frame::PATTERN, 0);
+    }
+    if state == 1 {
+        put(&mut m, f, frame::KEEP, node);
+        put(&mut m, f, frame::NODE, 0);
+        expect(&mut m, 61);
+        return ask(&mut m, f, 2, frame::EXPR, CONDITION);
+    }
+    if state == 2 {
+        let made: usize = wrap(&mut m, f, tree::MATCH);
+        put(&mut m, made, tree::A, 1);
+        let token: usize = get(&m, kept, tree::AT);
+        let arm: usize = tree::node(&mut m, tree::ARM, token);
+        tree::adopt(&mut m, arm, kept);
+        tree::adopt(&mut m, made, arm);
+        put(&mut m, f, frame::KEEP, made);
+        put(&mut m, f, frame::NODE, arm);
+        return ask(&mut m, f, 3, frame::BLOCK, 0);
+    }
+    if state == 3 {
+        let token: usize = frame::here(&m);
+        let arm: usize = tree::node(&mut m, tree::ARM, token);
+        let any: usize = tree::node(&mut m, tree::ANY, token);
+        tree::adopt(&mut m, arm, any);
+        tree::adopt(&mut m, kept, arm);
+        put(&mut m, f, frame::NODE, arm);
+        return otherwise(&mut m, f);
+    }
+    if state == 4 {
+        let token: usize = frame::here(&m);
+        let empty: usize = tree::node(&mut m, tree::BLOCK, token);
+        tree::adopt(&mut m, node, empty);
+    }
+    put(&mut m, f, frame::NODE, kept);
+    return frame::DONE;
+}
+
+pub fn match_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    let node: usize = get(&m, f, frame::NODE);
+    if state == 0 {
+        let made: usize = open(&mut m, f, tree::MATCH);
+        bump(&mut m);
+        return ask(&mut m, f, 1, frame::EXPR, CONDITION);
+    }
+    if state == 1 { expect(&mut m, 123); }
+    if state == 2 {
+        let value: usize = tree::second(&m, tree::last(&m, node));
+        let block: bool = tree::kind(&m, value) == tree::BLOCK;
+        let comma: bool = accept(&mut m, 44);
+        if !comma && !block && look(&m) != 125 { return refuse(&mut m, faults::SYNTAX); }
+    }
+    let ended: bool = accept(&mut m, 125);
+    if ended { return frame::DONE; }
+    return ask(&mut m, f, 2, frame::ARM, 0);
+}
+
+pub fn arm_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 {
+        let node: usize = open(&mut m, f, tree::ARM);
+        return ask(&mut m, f, 1, frame::PATTERN, 0);
+    }
+    if state == 1 {
+        expect(&mut m, scanner::FAT_ARROW);
+        // A body that begins with a brace is exactly that block.
+        if look(&m) == 123 { return ask(&mut m, f, 2, frame::BLOCK, 0); }
+        return ask(&mut m, f, 2, frame::EXPR, WHOLE);
+    }
+    return frame::DONE;
+}
+
+pub fn block_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let node: usize = get(&m, f, frame::NODE);
+    if get(&m, f, frame::STATE) == 0 {
+        let made: usize = open(&mut m, f, tree::BLOCK);
+        expect(&mut m, 123);
+    }
+    let last: usize = tree::last(&m, node);
+    let ended: bool = accept(&mut m, 125);
+    if ended {
+        if tree::kind(&m, last) == tree::EVALUATE && get(&m, last, tree::A) == 1 {
+            put(&mut m, last, tree::A, 2);
+            put(&mut m, node, tree::A, 1);
+        }
+        return frame::DONE;
+    }
+    return ask(&mut m, f, 1, frame::STATEMENT, 0);
+}
+
+fn let_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == LET {
+        let typed: bool = accept(&mut m, 58);
+        if typed { return ask(&mut m, f, LET + 1, frame::TYPE, 0); }
+        frame::absent(&mut m, f);
+        return again(&mut m, f, LET + 1);
+    }
+    if state == LET + 1 {
+        expect(&mut m, 61);
+        return ask(&mut m, f, LET + 2, frame::EXPR, WHOLE);
+    }
+    if state == LET + 2 && word(&m, words::ELSE) {
+        bump(&mut m);
+        let flags: usize = get(&m, node, tree::A);
+        put(&mut m, node, tree::A, flags | 4);
+        return ask(&mut m, f, LET + 3, frame::BLOCK, 0);
+    }
+    expect(&mut m, 59);
+    return frame::DONE;
+}
+
+const LET: usize = 10;
+const LOOP: usize = 20;
+const FOR: usize = 30;
+const ASSERT: usize = 40;
+const VALUE: usize = 50;
+
+fn assignment(kind: usize) -> bool {
+    return kind == 61 || (kind >= scanner::ADD_EQ && kind <= scanner::SHR_EQ);
+}
+
+fn value_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let kind: usize = look(&m);
+    let inner: usize = get(&m, f, frame::NODE);
+    if state == VALUE && assignment(kind) {
+        let made: usize = wrap(&mut m, f, tree::ASSIGN);
+        put(&mut m, made, tree::A, kind);
+        bump(&mut m);
+        return ask(&mut m, f, VALUE + 1, frame::EXPR, WHOLE);
+    }
+    if state == VALUE + 1 { expect(&mut m, 59); return frame::DONE; }
+    let token: usize = get(&m, inner, tree::AT);
+    let made: usize = wrap(&mut m, f, tree::EVALUATE);
+    put(&mut m, made, tree::AT, token);
+    let ended: bool = accept(&mut m, 59);
+    if ended { return frame::DONE; }
+    put(&mut m, made, tree::A, 1);
+    let shape: usize = tree::kind(&m, inner);
+    let whole: bool = (shape == tree::IF || shape == tree::MATCH || shape == tree::BLOCK) && get(&m, inner, tree::NOTE) == 0;
+    if kind != 125 && !whole { return refuse(&mut m, faults::SYNTAX); }
+    return frame::DONE;
+}
+
+fn loop_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == LOOP { return ask(&mut m, f, LOOP + 1, frame::CLAUSES, 1); }
+    if state == LOOP + 1 { return ask(&mut m, f, LOOP + 2, frame::BLOCK, 0); }
+    return frame::DONE;
+}
+
+fn for_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == FOR {
+        let bound: usize = tree::kind(&m, tree::first(&m, node));
+        if bound != tree::BINDING && bound != tree::ANY && bound != tree::TUPLE_PATTERN { return refuse(&mut m, faults::SYNTAX); }
+        expect(&mut m, scanner::WORD + words::IN);
+        if look(&m) == 38 {
+            bump(&mut m);
+            let unique: bool = take_word(&mut m, words::MUT);
+            put(&mut m, node, tree::A, if unique { 6 } else { 2 });
+            return ask(&mut m, f, LOOP, frame::EXPR, CONDITION);
+        }
+        return ask(&mut m, f, FOR + 1, frame::EXPR, CONDITION);
+    }
+    let closed: bool = accept(&mut m, scanner::DOTS_EQ);
+    if closed { put(&mut m, node, tree::A, 1); }
+    else {
+        let ranged: bool = accept(&mut m, scanner::DOTS);
+        if !ranged { return refuse(&mut m, faults::UNSUPPORTED); }
+    }
+    return ask(&mut m, f, LOOP, frame::EXPR, CONDITION);
+}
+
+// `assert e;`, `assert e by { ... };` or `assert e by hint;`. The names of a
+// hint `unfold(a, b)` stay in the tree so that they can be resolved.
+fn assert_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == ASSERT && word(&m, words::BY) {
+        bump(&mut m);
+        if look(&m) == 123 {
+            put(&mut m, node, tree::A, 1);
+            return ask(&mut m, f, ASSERT + 1, frame::BLOCK, 0);
+        }
+        put(&mut m, node, tree::A, 2);
+        let hint: usize = frame::name(&mut m);
+        put(&mut m, node, tree::B, hint);
+        let listed: bool = accept(&mut m, 40);
+        if listed { return ask(&mut m, f, ASSERT + 2, frame::EXPR, 14); }
+    }
+    if state == ASSERT + 2 {
+        let more: bool = accept(&mut m, 44);
+        if more { return ask(&mut m, f, ASSERT + 2, frame::EXPR, 14); }
+        expect(&mut m, 41);
+    }
+    expect(&mut m, 59);
+    return frame::DONE;
+}
+
+fn jump(m: &mut Vec<usize>, f: usize, kind: usize) -> usize uses alloc {
+    let node: usize = open(&mut m, f, kind);
+    bump(&mut m);
+    if look(&m) == scanner::LABEL { return refuse(&mut m, faults::UNSUPPORTED); }
+    if kind == tree::RETURN && look(&m) != 59 { return ask(&mut m, f, VALUE + 1, frame::EXPR, WHOLE); }
+    expect(&mut m, 59);
+    return frame::DONE;
+}
+
+fn begin(m: &mut Vec<usize>, f: usize, kind: usize, state: usize, rule: usize, arg: usize) -> usize uses alloc {
+    let node: usize = open(&mut m, f, kind);
+    bump(&mut m);
+    return ask(&mut m, f, state, rule, arg);
+}
+
+fn begin_let(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let node: usize = open(&mut m, f, tree::LET);
+    let hidden: bool = take_word(&mut m, words::GHOST);
+    if hidden { put(&mut m, node, tree::A, 2); }
+    expect(&mut m, scanner::WORD + words::LET);
+    return ask(&mut m, f, LET, frame::PATTERN, 0);
+}
+
+// `#[unroll]` in front of a loop is advice for the optimizer.
+fn advised(m: &mut [usize]) -> bool {
+    let known: bool = frame::ahead(&m, 1) == 91 && frame::ahead(&m, 3) == 93 && frame::ahead(&m, 4) == scanner::WORD + words::WHILE;
+    bump(&mut m);
+    bump(&mut m);
+    let word: usize = frame::code(&m);
+    bump(&mut m);
+    bump(&mut m);
+    return known && word == words::UNROLL;
+}
+
+fn statement_start(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    if look(&m) == 35 {
+        let known: bool = advised(&mut m);
+        if !known { return refuse(&mut m, faults::ATTRIBUTE); }
+    }
+    if look(&m) == scanner::LABEL { return refuse(&mut m, faults::UNSUPPORTED); }
+    if word(&m, words::LET) || word(&m, words::GHOST) { return begin_let(&mut m, f); }
+    if word(&m, words::RETURN) { return jump(&mut m, f, tree::RETURN); }
+    if word(&m, words::BREAK) { return jump(&mut m, f, tree::BREAK); }
+    if word(&m, words::CONTINUE) { return jump(&mut m, f, tree::CONTINUE); }
+    if word(&m, words::WHILE) {
+        if frame::ahead(&m, 1) == scanner::WORD + words::LET { return refuse(&mut m, faults::UNSUPPORTED); }
+        return begin(&mut m, f, tree::WHILE, LOOP, frame::EXPR, CONDITION);
+    }
+    if word(&m, words::LOOP) { return begin(&mut m, f, tree::LOOP, LOOP + 1, frame::CLAUSES, 1); }
+    if word(&m, words::FOR) { return begin(&mut m, f, tree::FOR, FOR, frame::PATTERN, 0); }
+    if word(&m, words::PROOF) { return begin(&mut m, f, tree::PROOF, LOOP + 2, frame::BLOCK, 0); }
+    if word(&m, words::ASSERT) { return begin(&mut m, f, tree::ASSERT, ASSERT, frame::EXPR, WHOLE); }
+    if word(&m, words::ASSUME) { return begin(&mut m, f, tree::ASSUME, VALUE + 1, frame::EXPR, WHOLE); }
+    return ask(&mut m, f, VALUE, frame::EXPR, WHOLE);
+}
+
+pub fn step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 { return statement_start(&mut m, f); }
+    if state < LOOP { return let_step(&mut m, f, state); }
+    if state < FOR { return loop_step(&mut m, f, state); }
+    if state < ASSERT { return for_step(&mut m, f, state); }
+    if state < VALUE { return assert_step(&mut m, f, state); }
+    return value_step(&mut m, f, state);
+}
+
+fn clause_kind(kind: usize) -> usize {
+    if kind == scanner::WORD + words::REQUIRES { return tree::REQUIRES; }
+    if kind == scanner::WORD + words::ENSURES { return tree::ENSURES; }
+    if kind == scanner::WORD + words::INVARIANT { return tree::INVARIANT; }
+    if kind == scanner::WORD + words::DECREASES { return tree::DECREASES; }
+    if kind == scanner::WORD + words::USES { return tree::USES; }
+    return 0;
+}
+
+// The clauses of a function (argument 0) or of a loop (argument 1).
+pub fn clauses_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) == 0 { let made: usize = open(&mut m, f, tree::CLAUSES); }
+    let node: usize = get(&m, f, frame::NODE);
+    let kind: usize = clause_kind(look(&m));
+    if kind == 0 { return frame::DONE; }
+    let looping: bool = get(&m, f, frame::ARG) == 1;
+    let shared: bool = kind == tree::DECREASES;
+    if !shared && looping != (kind == tree::INVARIANT) { return refuse(&mut m, faults::SYNTAX); }
+    if (shared || kind == tree::USES) && tree::part(&m, node, kind) != 0 { return refuse(&mut m, faults::CLAUSE_TWICE); }
+    return ask(&mut m, f, 1, frame::CLAUSE, kind);
+}
+
+fn effects(m: &mut Vec<usize>, f: usize) uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    let mut set: usize = 0;
+    let mut more: bool = true;
+    let mut fuel: usize = 9;
+    while more && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let effect: usize = frame::code(&m);
+        if effect < words::IO || effect > words::THREAD { frame::wrong(&mut m, faults::EFFECT); return; }
+        let bit: usize = tree::effect(effect - words::IO);
+        if tree::has(set, bit) { frame::wrong(&mut m, faults::EFFECT); }
+        set = set | bit;
+        bump(&mut m);
+        more = accept(&mut m, 44);
+    }
+    put(&mut m, node, tree::A, set);
+}
+
+pub fn clause_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let kind: usize = get(&m, f, frame::ARG);
+    if get(&m, f, frame::STATE) == 0 {
+        let node: usize = open(&mut m, f, kind);
+        bump(&mut m);
+        if kind == tree::USES { effects(&mut m, f); return frame::DONE; }
+        return ask(&mut m, f, 1, frame::EXPR, CONDITION);
+    }
+    if kind == tree::DECREASES {
+        let more: bool = accept(&mut m, 44);
+        if more { return ask(&mut m, f, 1, frame::EXPR, CONDITION); }
+    }
+    return frame::DONE;
+}

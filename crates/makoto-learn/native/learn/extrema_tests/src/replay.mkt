@@ -1,0 +1,401 @@
+use learn_extrema::{policy, search, search_refined};
+use learn_extrema_calibration::{Calibration, Histogram, calibrate, hit_probability, histogram_of};
+use learn_extrema_cases::{Counts, Numbers, chained, counts, number, numbers};
+use learn_extrema_excursion::{ExcursionSink, excursions};
+use learn_extrema_lines::{
+    direction,
+    hex,
+    is,
+    put_counted,
+    put_failure,
+    put_near,
+    put_outcome,
+    put_real,
+    put_whole,
+    real,
+    target,
+    whole,
+    words,
+};
+use learn_extrema_series::{Found, Goal, Strategy, fit_number, plan};
+use learn_extrema_types::Policy;
+use learn_extrema_uniform::{draw, rank_budget, rank_confidence, times};
+use learn_extrema_window::{WindowSink, windows};
+use learn_failure::put;
+use ml_exp::{exp, expm1};
+use ml_log::{ln, log1p};
+use ml_pow::hypot;
+use ml_text::Span;
+
+fn at(line: &[u8], f: &[Span], i: usize) -> usize {
+    whole(&line, &f, i) as usize
+}
+
+fn hit_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses alloc
+{
+    let n: usize = at(&line, &f, 1);
+    let k: usize = at(&line, &f, 2);
+    let p: f64 = if k <= n { hit_probability(n, k, at(&line, &f, 3)) } else { 2.0 };
+    if n < 64 {
+        put_real(&mut out, p);
+    } else {
+        put_near(&mut out, p);
+    }
+}
+
+fn rank_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses alloc
+{
+    let got = rank_budget(at(&line, &f, 1), real(&line, &f, 2), real(&line, &f, 3));
+    match got {
+        Ok(n) => {
+            put_whole(&mut out, n as u64);
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+}
+
+fn sure_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses alloc
+{
+    let draws: usize = at(&line, &f, 2);
+    let c: f64 = rank_confidence(real(&line, &f, 1), draws);
+    if draws == 1 {
+        put_real(&mut out, c);
+    } else {
+        put_near(&mut out, c);
+    }
+}
+
+fn times_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let mut t = times(at(&line, &f, 1), whole(&line, &f, 2));
+    let mut d: u64 = 0;
+    for _ in 0..at(&line, &f, 3) {
+        let row = draw(&mut t)?;
+        if let Some(x) = row {
+            d = chained(d, x as u64);
+        }
+    }
+    put_whole(&mut out, d);
+    Ok(())
+}
+
+fn put_rule(out: &mut Buffer, rule: &Calibration)
+    uses alloc
+{
+    put_whole(&mut out, rule.threshold as u64);
+    for i in 0..rule.recordings.len() {
+        put_whole(&mut out, rule.recordings[i].length as u64);
+        put_whole(&mut out, rule.recordings[i].qualifying as u64);
+        put_near(&mut out, rule.recordings[i].hit_probability);
+        put_near(&mut out, rule.recordings[i].expected_calls);
+    }
+}
+
+fn training(line: &[u8], f: &[Span]) -> Result<Vec<Histogram>, Failure>
+    uses alloc
+{
+    let mut bins: Vec<Histogram> = vec_new();
+    for i in 0..at(&line, &f, 4) {
+        let from: usize = 5 +% i *% 3;
+        let row = counts(
+            whole(&line, &f, from),
+            whole(&line, &f, from +% 1),
+            at(&line, &f, from +% 2),
+        )?;
+        let h = histogram_of(&row)?;
+        put(&mut bins, h)?;
+    }
+    Ok(bins)
+}
+
+fn calibrate_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let bins = training(&line, &f)?;
+    let got = calibrate(
+        direction(whole(&line, &f, 1)),
+        &bins,
+        at(&line, &f, 2),
+        real(&line, &f, 3),
+    );
+    match got {
+        Ok(rule) => {
+            put_rule(&mut out, &rule);
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+    Ok(())
+}
+
+fn search_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses io, alloc
+{
+    let goal = target(whole(&line, &f, 3), whole(&line, &f, 4), whole(&line, &f, 5));
+    let mut p: Policy = policy(direction(whole(&line, &f, 1)), at(&line, &f, 2), goal);
+    p.seed = Some(whole(&line, &f, 6));
+    let len: usize = at(&line, &f, 8);
+    let mut t = Counts { kind: whole(&line, &f, 9), seed: whole(&line, &f, 10), digest: 0 };
+    if is(&line, &f, 7, "-") {
+        let got = search(p, len, &mut t);
+        put_counted(&mut out, t.digest, &got);
+    } else {
+        let got = search_refined(p, len, at(&line, &f, 7), &mut t);
+        put_counted(&mut out, t.digest, &got);
+    }
+}
+
+/// Digests of what the scans emit. The examples of the two sinks are in the interface.
+fn put_scan(out: &mut Buffer, digest: u64, got: &Result<(), Failure>)
+    uses alloc
+{
+    put_whole(&mut out, digest);
+    if let Err(e) = got {
+        put_failure(&mut out, &e);
+    }
+}
+
+impl WindowSink for Chain {
+    fn window(&mut self, w: WindowExtrema) -> Result<(), Failure>
+        uses io, alloc
+    {
+        let mut d: u64 = chained(self.digest, w.start as u64);
+        d = chained(d, w.min.time as u64);
+        d = chained(d, w.min.count as u64);
+        d = chained(d, w.max.time as u64);
+        self.digest = chained(d, w.max.count as u64);
+        Ok(())
+    }
+}
+
+impl ExcursionSink for Chain {
+    fn excursion(&mut self, e: Excursion) -> Result<(), Failure>
+        uses io, alloc
+    {
+        let mut d: u64 = chained(self.digest, e.start as u64);
+        d = chained(d, e.end as u64);
+        d = chained(d, e.best.time as u64);
+        d = chained(d, e.best.count as u64);
+        self.digest = chained(d, e.excess as% u64);
+        Ok(())
+    }
+}
+
+fn windows_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses io, alloc
+{
+    let mut t = Counts { kind: whole(&line, &f, 3), seed: whole(&line, &f, 4), digest: 0 };
+    let mut c = Chain { digest: 0 };
+    let got = windows(at(&line, &f, 1), at(&line, &f, 2), &mut t, &mut c);
+    put_scan(&mut out, c.digest, &got);
+}
+
+fn runs_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses io, alloc
+{
+    let mut t = Counts { kind: whole(&line, &f, 4), seed: whole(&line, &f, 5), digest: 0 };
+    let mut c = Chain { digest: 0 };
+    let got = excursions(
+        at(&line, &f, 1),
+        direction(whole(&line, &f, 2)),
+        whole(&line, &f, 3) as% u16,
+        &mut t,
+        &mut c,
+    );
+    put_scan(&mut out, c.digest, &got);
+}
+
+fn strategy(kind: u64, share: usize) -> Strategy {
+    if kind == 0 {
+        return Strategy::Uniform;
+    }
+    if kind == 1 {
+        return Strategy::Refined { uniform_budget: share };
+    }
+    if kind == 2 {
+        return Strategy::Stratified;
+    }
+    Strategy::Sequential
+}
+
+fn goal(kind: u64, a: u64, b: u64) -> Goal {
+    if kind == 0 {
+        return Goal::Best;
+    }
+    if kind == 1 {
+        return Goal::Threshold(learn_extrema_key::number(f64_from_bits(a)));
+    }
+    Goal::Rank { fraction: f64_from_bits(a), confidence: f64_from_bits(b) }
+}
+
+fn put_found(out: &mut Buffer, digest: u64, got: &Result<Found, Failure>, kind: u64, seed: u64)
+    uses alloc
+{
+    put_whole(&mut out, digest);
+    match got {
+        Ok(x) => {
+            put_whole(&mut out, x.index as u64);
+            put_real(&mut out, number(kind, seed, x.index));
+            put_outcome(
+                &mut out,
+                x.calls,
+                x.uniform_calls,
+                x.stop,
+                x.threshold_hit,
+                x.claim,
+                x.seed,
+            );
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+}
+
+fn series_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses io, alloc
+{
+    let g = goal(whole(&line, &f, 5), whole(&line, &f, 6), whole(&line, &f, 7));
+    let mut p = plan(direction(whole(&line, &f, 1)), at(&line, &f, 2), g);
+    p.strategy = strategy(whole(&line, &f, 3), at(&line, &f, 4));
+    p.seed = Some(whole(&line, &f, 8));
+    let kind: u64 = whole(&line, &f, 10);
+    let seed: u64 = whole(&line, &f, 11);
+    let mut t = Numbers { kind: kind, seed: seed, digest: 0 };
+    let got = learn_extrema_series::search(p, at(&line, &f, 9), &mut t);
+    put_found(&mut out, t.digest, &got, kind, seed);
+}
+
+fn fit_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let row = numbers(whole(&line, &f, 5), whole(&line, &f, 6), at(&line, &f, 4))?;
+    let got = fit_number(
+        direction(whole(&line, &f, 1)),
+        &row,
+        at(&line, &f, 2),
+        real(&line, &f, 3),
+    );
+    match got {
+        Ok(x) => {
+            put_real(&mut out, x);
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+    Ok(())
+}
+
+fn numeric(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<bool, Failure>
+    uses alloc
+{
+    if is(&line, &f, 0, "hit") {
+        hit_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "rank") {
+        rank_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "sure") {
+        sure_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "times") {
+        times_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "calibrate") {
+        calibrate_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "fit") {
+        fit_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+impl Answers for Chain {
+    fn answer(&mut self, line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+        uses io, alloc
+    {
+        answer(&line, &mut out)
+    }
+}
+
+/// One call of a function of the math library, with an argument from the recorded searches.
+fn math_case(line: &[u8], f: &[Span], out: &mut Buffer) -> bool
+    uses alloc
+{
+    let x: f64 = real(&line, &f, 1);
+    if is(&line, &f, 0, "powi") {
+        // The port writes the only exponent, 2, as a product.
+        put_real(&mut out, x * x);
+        return true;
+    }
+    if is(&line, &f, 0, "hypot") {
+        put_near(&mut out, hypot(x, real(&line, &f, 2)));
+        return true;
+    }
+    if is(&line, &f, 0, "exp") {
+        put_near(&mut out, exp(x));
+        return true;
+    }
+    if is(&line, &f, 0, "exp_m1") {
+        put_near(&mut out, expm1(x));
+        return true;
+    }
+    if is(&line, &f, 0, "ln") {
+        put_near(&mut out, ln(x));
+        return true;
+    }
+    if is(&line, &f, 0, "ln_1p") {
+        put_near(&mut out, log1p(x));
+        return true;
+    }
+    false
+}
+
+fn answer(line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+    uses io, alloc
+    ensures line.len() == 0
+        ==> match result {
+            Ok(known) => !known,
+            Err(_) => true,
+        }
+{
+    if line.len() == 0 {
+        return Ok(false);
+    }
+    let f = words(&line)?;
+    if is(&line, &f, 0, "search") {
+        search_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "series") {
+        series_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "windows") {
+        windows_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "runs") {
+        runs_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    let done = math_case(&line, &f, &mut out);
+    if done {
+        return Ok(true);
+    }
+    numeric(&line, &f, &mut out)
+}

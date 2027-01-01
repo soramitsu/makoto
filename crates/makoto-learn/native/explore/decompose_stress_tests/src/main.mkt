@@ -1,0 +1,275 @@
+// Checks of `ml_decompose_stress`. The program writes its data and results as bits, and
+// `verify.py` checks them against the definitions.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_decompose_print;
+mod ml_decompose_samples;
+mod ml_decompose_scaling;
+mod ml_decompose_stress;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_print::{begin, count, list, number, table};
+use ml_decompose_samples::normals;
+use ml_decompose_scaling::{classical, distances_of};
+use ml_decompose_stress::{Config, Start, defaults, fit};
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 5, 2, 0)?;
+    put_case(&mut b, 2, 4, 1, 2)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 2, 4, 1, 2)?;
+    let points = [5usize, 10, 20, 2, 3, 40];
+    let axes = [2usize, 2, 3, 1, 2, 2];
+    for i in 0..6usize {
+        for kind in 0..6usize {
+            for option in 0..4usize {
+                put_case(&mut b, kind, points[i], axes[i], option)?;
+            }
+        }
+    }
+    let text = b.finish()?;
+    save(&directory, &text)?;
+    edges(&mut r)
+}
+
+/// Write `text` to `results.txt` in the directory.
+fn save(directory: &[u8], text: &[u8]) -> Result<(), Error>
+    uses alloc, fs
+{
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    Ok(())
+}
+
+/// Distances of a kind between `n` points.
+///
+/// - 0: between points of normal numbers with `axes` coordinates
+/// - 1: the same with two coordinates more, so that some stress must stay
+/// - 2: numbers from 1 to 2 that belong to no points
+/// - 3: numbers from 0 to 1, which break the triangle inequality
+/// - 4: the same as 1 times 1e150
+/// - 5: the same as 1 times 1e-150
+fn distances(kind: usize, n: usize, axes: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let more = if kind == 0 { axes } else { axes +% 2 };
+    let x = normals(n, more, &mut g)?;
+    let mut d = distances_of(&x)?;
+    change(&mut d, kind, &mut g);
+    Ok(d)
+}
+
+fn change(d: &mut [f64], kind: usize, g: &mut Rng) {
+    for i in 0..d.len() {
+        let u = uniform(&mut g);
+        if kind == 2 {
+            d[i] = 1.0 + u;
+        }
+        if kind == 3 {
+            d[i] = u;
+        }
+        if kind == 4 {
+            d[i] = d[i] * 1e150;
+        }
+        if kind == 5 {
+            d[i] = d[i] * 1e-150;
+        }
+    }
+}
+
+/// Numbers from 0 to 7, about a quarter of them 0, but none between point 0 and another.
+fn fill_weights(w: &mut [f64], n: usize, g: &mut Rng) {
+    for i in 0..w.len() {
+        let u = uniform(&mut g);
+        let v = 9.0 * u - 2.0;
+        w[i] = if v > 0.0 { v } else { 0.0 };
+        if i +% 1 < n {
+            w[i] = 1.0 + u;
+        }
+    }
+}
+
+/// Option 0 starts from classical scaling, 1 is that and four random starts, 2 has weights, and
+/// 3 is a random start alone.
+fn put_case(b: &mut Buffer, kind: usize, n: usize, axes: usize, option: usize) -> Result<(), Error>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (n as u64) *% 1009 +% axes as u64;
+    let mut g = seeded(seed);
+    let d = distances(kind, n, axes, &mut g)?;
+    let mut w = filled(0, 0.0)?;
+    let mut o = defaults(axes);
+    if option == 1 {
+        o.starts = 5;
+    }
+    if option == 2 {
+        w = filled(d.len(), 1.0)?;
+        fill_weights(&mut w, n, &mut g);
+    }
+    if option == 3 {
+        o.start = Start::Random;
+    }
+    begin(&mut b, "stress", kind as u64, n as u64, axes as u64, option as u64);
+    let f = fit(&d, &w, n, &o, &mut g)?;
+    list(&mut b, "distances", &d);
+    list(&mut b, "weights", &w);
+    table(&mut b, "points", &f.points);
+    list(&mut b, "stress", &f.stress);
+    number(&mut b, "rise", f.rise);
+    number(&mut b, "normalized", f.normalized);
+    number(&mut b, "stress_one", f.stress_one);
+    list(&mut b, "finals", &f.finals);
+    number(&mut b, "slope", f.slope);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+    let c = classical(&d, n, axes)?;
+    table(&mut b, "classical", &c.points);
+    Ok(())
+}
+
+// Inputs that are refused, and special ones
+
+fn failure(d: &[f64], w: &[f64], n: usize, config: &Config) -> u8
+    uses alloc
+{
+    let mut g = seeded(1);
+    let f = fit(&d, &w, n, &config, &mut g);
+    match f {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let two = defaults(2);
+    let none = filled(0, 0.0)?;
+    let six = filled(6, 1.0)?;
+    r.expect("no points are refused", failure(&none, &none, 0, &two) == 6);
+    r.expect("one point is refused", failure(&none, &none, 1, &two) == 6);
+    r.expect("a wrong number of distances is refused", failure(&six, &none, 5, &two) == 5);
+    let five = filled(5, 1.0)?;
+    r.expect("a wrong number of weights is refused", failure(&six, &five, 4, &two) == 5);
+    let mut bad = filled(6, 1.0)?;
+    bad[2] = -1.0;
+    r.expect("a negative distance is refused", failure(&bad, &none, 4, &two) == 6);
+    r.expect("a negative weight is refused", failure(&six, &bad, 4, &two) == 6);
+    bad[2] = NAN;
+    r.expect("a NaN is refused", failure(&bad, &none, 4, &two) == 6);
+    bad[2] = INFINITY;
+    r.expect("an infinity is refused", failure(&bad, &none, 4, &two) == 6);
+    let zero = filled(6, 0.0)?;
+    r.expect("distances of 0 are refused", failure(&zero, &none, 4, &two) == 6);
+    r.expect("weights of 0 are refused", failure(&six, &zero, 4, &two) == 6);
+    // Points 0 and 1 are joined, and so are 2 and 3, but not the pairs.
+    let mut apart = filled(6, 0.0)?;
+    apart[0] = 1.0;
+    apart[5] = 1.0;
+    r.expect("weights that leave two groups are refused", failure(&six, &apart, 4, &two) == 6);
+    apart[3] = 1e-3;
+    r.expect("a light pair joins them", failure(&six, &apart, 4, &two) == 0);
+    let mut still = two;
+    still.starts = 0;
+    r.expect("no starts are refused", failure(&six, &none, 4, &still) == 7);
+    let flat = defaults(0);
+    r.expect("no axes are refused", failure(&six, &none, 4, &flat) == 6);
+    let mut short = two;
+    short.limit = 2;
+    let mut g = seeded(6);
+    let mut uneven = filled(45, 1.0)?;
+    change(&mut uneven, 3, &mut g);
+    let s = fit(&uneven, &none, 10, &short, &mut g)?;
+    r.expect("a search that is cut off is reported", !s.converged && s.iterations == 2);
+    // More axes than the points need.
+    let many = defaults(5);
+    let m = fit(&six, &none, 4, &many, &mut g)?;
+    r.expect(
+        "a simplex of four points in five dimensions",
+        m.points.cols == 5 && m.normalized < 1e-12,
+    );
+    Ok(())
+}

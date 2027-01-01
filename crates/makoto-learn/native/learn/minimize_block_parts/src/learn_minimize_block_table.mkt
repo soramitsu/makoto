@@ -1,0 +1,376 @@
+use learn_minimize_big_shared::word;
+use learn_minimize_block_visited::term;
+
+/// Rust `Projection::SIGNS`, computed there when the crate is compiled.
+const SIGNS: [u16; 32] = [
+    0,
+    65535,
+    43690,
+    21845,
+    52428,
+    13107,
+    26214,
+    39321,
+    61680,
+    3855,
+    23130,
+    42405,
+    15420,
+    50115,
+    38550,
+    26985,
+    65280,
+    255,
+    21930,
+    43605,
+    13260,
+    52275,
+    39270,
+    26265,
+    4080,
+    61455,
+    42330,
+    23205,
+    49980,
+    15555,
+    27030,
+    38505,
+];
+
+pub fn signs_of(column: usize) -> u16 {
+    if column == 0 {
+        return 0;
+    }
+    SIGNS[column % 32]
+}
+
+fn ones(x: usize) -> u64 {
+    let mut n: u64 = 0;
+    let mut rest: usize = x;
+    for _bit in 0..64u32 {
+        if rest == 0 {
+            break;
+        }
+        n = n +% ((rest % 2) as u64);
+        rest = rest / 2;
+    }
+    n
+}
+
+pub fn balance(columns: &mut [u8], axes: &[usize], phase: usize, seed: u64) {
+    let mut state: u64 = seed;
+    for rank in 0..axes.len()
+        invariant columns.len() == old(columns).len()
+        invariant axes.len() == 0 ==> columns@ == old(columns)@
+    {
+        let w: u128 = word(&mut state);
+        let sign: u64 = (ones(phase & (rank / 15)) ^ (w as% u64)) % 2;
+        let column: usize = 2 * (1 + rank % 15) + (sign as usize);
+        let j: usize = axes[rank];
+        if j < columns.len() {
+            columns[j] = column as u8;
+        }
+    }
+}
+
+pub fn scatter(columns: &mut [u8], axes: &[usize], rng: &mut u64) {
+    for i in 0..axes.len()
+        invariant columns.len() == old(columns).len()
+        invariant axes.len() == 0 ==> rng == old(rng)
+    {
+        let w: u128 = word(&mut rng);
+        let column: usize = 2 + (w as% usize) % 30;
+        let j: usize = axes[i];
+        if j < columns.len() {
+            columns[j] = column as u8;
+        }
+    }
+}
+
+pub fn raised(x: u128, step: u128, max: u128) -> u128 {
+    if x >= max {
+        return max;
+    }
+    if max - x <= step { max } else { x + step }
+}
+
+pub fn lowered(x: u128, step: u128) -> u128 {
+    if x < step { 0 } else { x - step }
+}
+
+fn up(x: u64, step: u64, max: u64) -> u64 {
+    if x >= max {
+        return max;
+    }
+    if max - x <= step { max } else { x + step }
+}
+
+fn down(x: u64, step: u64) -> u64 {
+    if x < step { 0 } else { x - step }
+}
+
+/// Use the all-high key as a baseline and accumulate only the loss for each signed column when it
+/// selects the low endpoint. The answer is that baseline.
+///
+/// With at most 2^15 axes a single weighted 48-bit value fits in a word. All losses together are
+/// at most `2 step d^2`, which the caller has compared with a word.
+fn pack(
+    columns: &[u8],
+    origin: &[u128],
+    span: u64,
+    step: u64,
+    upper: &mut [u64],
+    lower: &mut [u64],
+    drops: &mut [u64],
+) -> u128
+    requires drops.len() == 32
+    requires origin.len() == columns.len() && upper.len() == columns.len()
+    requires lower.len() == columns.len()
+    ensures upper.len() == old(upper).len() && lower.len() == old(lower).len()
+    ensures drops.len() == old(drops).len()
+{
+    let mut base: u128 = 0;
+    for j in 0..columns.len()
+        invariant drops.len() == 32
+        invariant upper.len() == columns.len()
+        invariant lower.len() == columns.len()
+    {
+        let column: usize = (columns[j] % 32) as usize;
+        let x: u64 = origin[j] as% u64;
+        let hi: u64 = up(x, step, span);
+        let lo: u64 = down(x, step);
+        upper[j] = (hi <<% 16) | (SIGNS[column] as u64);
+        lower[j] = lo;
+        let weight: u64 = (j as% u64) *% 2 +% 1;
+        base = base +% ((hi *% weight) as u128);
+        drops[column] = drops[column] +% (hi -% lo) *% weight;
+    }
+    base
+}
+
+/// Endpoints in full words, with the signs beside them. `parts[2 c + s]` gets what matrix column
+/// `c` adds to the key of a row where its bit is `s`.
+fn split(
+    columns: &[u8],
+    origin: &[u128],
+    span: u64,
+    step: u64,
+    signs: &mut [u16],
+    upper: &mut [u64],
+    lower: &mut [u64],
+    parts: &mut [u128],
+)
+    requires parts.len() == 32
+    requires origin.len() == columns.len() && upper.len() == columns.len()
+    requires lower.len() == columns.len() && signs.len() == columns.len()
+    ensures upper.len() == old(upper).len() && lower.len() == old(lower).len()
+    ensures signs.len() == old(signs).len() && parts.len() == old(parts).len()
+{
+    for j in 0..columns.len()
+        invariant parts.len() == 32
+        invariant upper.len() == columns.len()
+        invariant lower.len() == columns.len()
+        invariant signs.len() == columns.len()
+    {
+        let column: usize = (columns[j] % 32) as usize;
+        let other: usize = (column ^ 1) % 32;
+        let x: u64 = origin[j] as% u64;
+        let hi: u64 = up(x, step, span);
+        let lo: u64 = down(x, step);
+        signs[j] = SIGNS[column];
+        upper[j] = hi;
+        lower[j] = lo;
+        parts[column] = parts[column] +% term(j, hi as u128);
+        parts[other] = parts[other] +% term(j, lo as u128);
+    }
+}
+
+/// `split` for coordinates of any size and spans that differ. `high` holds the steps on entry.
+fn split_wide(
+    columns: &[u8],
+    origin: &[u128],
+    spans: &[u128],
+    signs: &mut [u16],
+    high: &mut [u128],
+    low: &mut [u128],
+    parts: &mut [u128],
+)
+    requires parts.len() == 32
+    requires origin.len() == columns.len() && spans.len() == columns.len()
+    requires high.len() == columns.len() && low.len() == columns.len()
+    requires signs.len() == columns.len()
+    ensures high.len() == old(high).len() && low.len() == old(low).len()
+    ensures signs.len() == old(signs).len() && parts.len() == old(parts).len()
+    ensures forall |i in 0..low.len()| low[i] <= origin[i]
+{
+    for j in 0..columns.len()
+        invariant forall |i in 0..j| low[i] <= origin[i]
+        invariant parts.len() == 32
+        invariant high.len() == columns.len()
+        invariant low.len() == columns.len()
+        invariant signs.len() == columns.len()
+    {
+        let column: usize = (columns[j] % 32) as usize;
+        let other: usize = (column ^ 1) % 32;
+        let step: u128 = high[j];
+        let hi: u128 = raised(origin[j], step, spans[j]);
+        let lo: u128 = lowered(origin[j], step);
+        signs[j] = SIGNS[column];
+        high[j] = hi;
+        low[j] = lo;
+        parts[column] = parts[column] +% term(j, hi);
+        parts[other] = parts[other] +% term(j, lo);
+    }
+}
+
+/// One stage of `spread` on the halves `a` and `b` of a group.
+fn halve(a: &mut [u128], b: &mut [u128])
+    ensures a.len() == old(a).len()
+    ensures b.len() == old(b).len()
+{
+    if a.len() == 0 || b.len() < a.len() {
+        return;
+    }
+    let mut sum: u128 = a[0];
+    for i in 0..b.len()
+        invariant b.len() == old(b).len()
+    {
+        sum = sum +% b[i];
+    }
+    b[0] = sum;
+    for i in 1..a.len()
+        invariant a.len() == old(a).len()
+        invariant b.len() == old(b).len()
+        invariant b.len() >= a.len()
+    {
+        let x: u128 = a[i];
+        let y: u128 = b[i];
+        a[i] = x +% y;
+        b[i] = x -% y;
+    }
+}
+
+/// Form every row key from its all-positive baseline plus the differences selected by odd
+/// parity. Splitting columns in half, the low rows use the sum of the two halves. The high rows
+/// complement the second half, adding all its differences to the baseline and subtracting them
+/// from the remaining coefficients. This needs only wrapping arithmetic, even for full-width
+/// keys.
+fn spread(k: &mut [u128])
+    ensures k.len() == old(k).len()
+    decreases k.len()
+{
+    let n: usize = k.len();
+    if n < 2 {
+        return;
+    }
+    let h: usize = n / 2;
+    halve(&mut k[0..h], &mut k[h..n]);
+    spread(&mut k[0..h]);
+    spread(&mut k[h..n]);
+}
+
+fn combine(keys: &mut [u128], parts: &[u128], base: u128)
+    requires keys.len() == 16 && parts.len() == 32
+    ensures keys.len() == old(keys).len()
+{
+    let mut sum: u128 = base;
+    for c in 0..16usize
+        invariant keys.len() == 16
+    {
+        sum = sum +% parts[2 * c];
+        keys[c] = parts[2 * c + 1] -% parts[2 * c];
+    }
+    keys[0] = sum;
+    spread(&mut keys);
+}
+
+/// Whether the row bits and endpoints of a uniform box fit together in a word.
+fn fits_packed(d: usize, span: u64, step: u64) -> bool
+    ensures span > 0xffffffffffff ==> !result
+{
+    if span > 0xffffffffffff || d > 32768 {
+        return false;
+    }
+    let n: u128 = d as u128;
+    // At most 2 * 2^48 * 2^30.
+    (step as u128) *% 2 *% n *% n <= u64::MAX as u128
+}
+
+pub fn narrow(
+    columns: &[u8],
+    origin: &[u128],
+    span: u64,
+    step: u64,
+    signs: &mut [u16],
+    upper: &mut [u64],
+    lower: &mut [u64],
+    keys: &mut [u128],
+) -> bool {
+    let mut parts = [0u128; 32];
+    if !fits_packed(columns.len(), span, step) {
+        split(&columns, &origin, span, step, &mut signs, &mut upper, &mut lower, &mut parts);
+        combine(&mut keys, &parts, 0);
+        return false;
+    }
+    let mut drops = [0u64; 32];
+    let base: u128 = pack(&columns, &origin, span, step, &mut upper, &mut lower, &mut drops);
+    for c in 0..16usize {
+        parts[2 * c] = 0u128 -% (drops[2 * c + 1] as u128);
+        parts[2 * c + 1] = 0u128 -% (drops[2 * c] as u128);
+    }
+    combine(&mut keys, &parts, base);
+    true
+}
+
+pub fn widen(
+    columns: &[u8],
+    origin: &[u128],
+    spans: &[u128],
+    signs: &mut [u16],
+    high: &mut [u128],
+    low: &mut [u128],
+    keys: &mut [u128],
+) {
+    let mut parts = [0u128; 32];
+    split_wide(&columns, &origin, &spans, &mut signs, &mut high, &mut low, &mut parts);
+    combine(&mut keys, &parts, 0);
+}
+
+pub fn unpack(upper: &[u64], lower: &[u64], row: usize, out: &mut [u128]) {
+    let mask: u64 = 1 <<% (row as u32);
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+        invariant forall |i in 0..j| out[i] <= 0xffffffffffffffff
+    {
+        let tagged: u64 = upper[j];
+        let x: u64 = if tagged & mask == 0 { tagged >> 16 } else { lower[j] };
+        out[j] = x as u128;
+    }
+}
+
+pub fn select(upper: &[u64], lower: &[u64], signs: &[u16], row: usize, out: &mut [u128]) {
+    let mask: u16 = 1 <<% (row as u32);
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+        invariant forall |i in 0..j| out[i] <= 0xffffffffffffffff
+    {
+        let x: u64 = if signs[j] & mask == 0 { upper[j] } else { lower[j] };
+        out[j] = x as u128;
+    }
+}
+
+fn pick(high: u128, low: u128, lowest: bool) -> u128
+    ensures high == low ==> result == low
+{
+    if lowest { low } else { high }
+}
+
+pub fn select_wide(high: &[u128], low: &[u128], signs: &[u16], row: usize, out: &mut [u128]) {
+    let mask: u16 = 1 <<% (row as u32);
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+        invariant forall |i in 0..j| high[i] == low[i] ==> out[i] == low[i]
+    {
+        out[j] = pick(high[j], low[j], signs[j] & mask != 0);
+    }
+}

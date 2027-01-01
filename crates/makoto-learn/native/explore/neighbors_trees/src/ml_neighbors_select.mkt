@@ -1,0 +1,91 @@
+use ml_neighbors_heap::{arrange, before};
+
+const ROUNDS: usize = 64;
+
+fn swap(keys: &mut [f64], ids: &mut [usize], i: usize, j: usize)
+    requires keys.len() == ids.len() && i < keys.len() && j < keys.len()
+    ensures keys.len() == old(keys).len()
+    ensures ids.len() == old(ids).len()
+{
+    let k = keys[i];
+    let r = ids[i];
+    keys[i] = keys[j];
+    ids[i] = ids[j];
+    keys[j] = k;
+    ids[j] = r;
+}
+
+/// Bring the median of the first, the middle and the last candidate to the end.
+fn choose_pivot(keys: &mut [f64], ids: &mut [usize])
+    requires keys.len() == ids.len() && keys.len() > 0
+    ensures keys.len() == old(keys).len()
+    ensures ids.len() == old(ids).len()
+{
+    let n = keys.len();
+    let middle = n / 2;
+    let last = n - 1;
+    if before(keys[middle], ids[middle], keys[0], ids[0]) {
+        swap(&mut keys, &mut ids, middle, 0);
+    }
+    if before(keys[last], ids[last], keys[0], ids[0]) {
+        swap(&mut keys, &mut ids, last, 0);
+    }
+    if before(keys[middle], ids[middle], keys[last], ids[last]) {
+        swap(&mut keys, &mut ids, middle, last);
+    }
+}
+
+/// Move the candidates that come before the last one to the front, and the last one after them.
+/// The result is its place.
+fn partition(keys: &mut [f64], ids: &mut [usize]) -> usize
+    requires keys.len() == ids.len() && keys.len() > 0
+    ensures keys.len() == old(keys).len()
+    ensures ids.len() == old(ids).len()
+    ensures result < keys.len()
+{
+    let last = keys.len() - 1;
+    let pivot = keys[last];
+    let row = ids[last];
+    let mut m: usize = 0;
+    for i in 0..last
+        invariant m <= i
+        invariant keys.len() == old(keys).len()
+        invariant ids.len() == old(ids).len()
+    {
+        // Without a branch that depends on the data.
+        let k = keys[i];
+        let r = ids[i];
+        keys[i] = keys[m];
+        ids[i] = ids[m];
+        keys[m] = k;
+        ids[m] = r;
+        m = m + (if before(k, r, pivot, row) { 1 } else { 0 });
+    }
+    swap(&mut keys, &mut ids, m, last);
+    m
+}
+
+pub fn select(keys: &mut [f64], ids: &mut [usize], nth: usize) {
+    let n = keys.len();
+    let mut low: usize = 0;
+    let mut high: usize = n;
+    for _round in 0..ROUNDS
+        invariant low <= high && high <= n
+        invariant keys.len() == n
+        invariant ids.len() == n
+    {
+        // The parts are right when the border is not inside `low` to `high`.
+        if nth <= low || nth >= high || high - low < 2 {
+            return;
+        }
+        choose_pivot(&mut keys[low..high], &mut ids[low..high]);
+        let m = partition(&mut keys[low..high], &mut ids[low..high]);
+        let at = low + m;
+        if nth <= at {
+            high = at;
+        } else {
+            low = at + 1;
+        }
+    }
+    arrange(&mut keys[low..high], &mut ids[low..high]);
+}

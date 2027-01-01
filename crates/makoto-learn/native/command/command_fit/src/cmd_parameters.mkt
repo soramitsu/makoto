@@ -1,0 +1,239 @@
+use cmd_value::{put_int, put_key, put_list, put_map, put_null, put_uint};
+use learn_model::Coordinate;
+use learn_sample::Linear;
+use learn_tree::Node;
+
+/// The levels of a tree. A search goes down to 8.
+const LEVELS: usize = 64;
+
+pub fn entries(m: &Model) -> usize {
+    match m {
+        Model::Constant(y) => 1,
+        Model::Affine { linear, divisor } => 2,
+        Model::Relu { linear, hidden, divisor } => 3,
+        Model::Deep { layers, readout, divisor } => 3,
+        Model::Tree(t) => 1,
+        Model::Boosted { bias, trees } => 2,
+        Model::Conic(cut) => 5,
+        Model::Radial(cut) => 4,
+        Model::Geometry { coordinates, tree } => 2,
+    }
+}
+
+pub fn divisor(m: &Model) -> Option<i64> {
+    match m {
+        Model::Affine { linear, divisor } => Some(divisor),
+        Model::Relu { linear, hidden, divisor } => Some(divisor),
+        Model::Deep { layers, readout, divisor } => Some(divisor),
+        _ => None,
+    }
+}
+
+fn put_signed(b: &mut Buffer, key: &[u8], n: i64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, &key);
+    put_int(&mut b, n);
+}
+
+fn put_all(b: &mut Buffer, key: &[u8], v: &[i64])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, &key);
+    put_list(&mut b, v.len());
+    for i in 0..v.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_int(&mut b, v[i]);
+    }
+}
+
+fn put_linear(b: &mut Buffer, f: &Linear)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_map(&mut b, 2);
+    put_signed(&mut b, "bias", f.bias);
+    put_all(&mut b, "weights", &f.weights);
+}
+
+fn put_form(b: &mut Buffer, key: &[u8], f: &Linear)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, &key);
+    put_linear(&mut b, &f);
+}
+
+/// Append the subtree at node `i`.
+fn put_branch(b: &mut Buffer, nodes: &[Node], i: usize, fuel: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    decreases fuel
+{
+    if i >= nodes.len() || fuel == 0 {
+        // The caller refuses the text.
+        b.full = true;
+        return;
+    }
+    let x = nodes[i];
+    if x.right == 0 {
+        put_int(&mut b, x.value);
+        return;
+    }
+    put_map(&mut b, 4);
+    put_key(&mut b, "feature");
+    put_uint(&mut b, x.feature as u64);
+    put_key(&mut b, "left");
+    put_branch(&mut b, &nodes, i +% 1, fuel - 1);
+    put_key(&mut b, "right");
+    put_branch(&mut b, &nodes, i +% x.right, fuel - 1);
+    put_signed(&mut b, "threshold", x.value);
+}
+
+fn put_tree(b: &mut Buffer, nodes: &[Node])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, "tree");
+    put_branch(&mut b, &nodes, 0, LEVELS);
+}
+
+fn put_hidden(b: &mut Buffer, hidden: &[(Linear, i64)])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, "hidden");
+    put_list(&mut b, hidden.len());
+    for i in 0..hidden.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_map(&mut b, 2);
+        put_form(&mut b, "unit", &hidden[i].0);
+        put_signed(&mut b, "weight", hidden[i].1);
+    }
+}
+
+fn put_layers(b: &mut Buffer, layers: &[Vec<Linear>])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, "layers");
+    put_list(&mut b, layers.len());
+    for i in 0..layers.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_list(&mut b, layers[i].len());
+        for k in 0..layers[i].len()
+            invariant i < layers.len() && b.data.len() >= old(b).data.len()
+        {
+            put_linear(&mut b, &layers[i][k]);
+        }
+    }
+}
+
+fn put_optional(b: &mut Buffer, f: &Option<Linear>)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match f {
+        Some(f) => put_linear(&mut b, &f),
+        None => put_null(&mut b),
+    }
+}
+
+fn put_coordinates(b: &mut Buffer, coordinates: &[Coordinate])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, "coordinates");
+    put_list(&mut b, coordinates.len());
+    for i in 0..coordinates.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_map(&mut b, 2);
+        put_form(&mut b, "first", &coordinates[i].first);
+        put_key(&mut b, "second");
+        put_optional(&mut b, &coordinates[i].second);
+    }
+}
+
+fn put_conic(b: &mut Buffer, cut: &learn_conic_cut::Cut, place: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if place == FIRST {
+        put_signed(&mut b, "above", cut.above);
+    } else if place == BEFORE_FAMILY {
+        put_signed(&mut b, "below", cut.below);
+        put_all(&mut b, "center", &cut.center);
+    } else if place == BEFORE_TRAINING {
+        put_signed(&mut b, "threshold", cut.threshold);
+    } else if place == LAST {
+        put_all(&mut b, "weights", &cut.weights);
+    }
+}
+
+fn put_radial(b: &mut Buffer, cut: &learn_radial_cut::Cut, place: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if place == BEFORE_FAMILY {
+        put_all(&mut b, "center", &cut.center);
+        put_key(&mut b, "degree");
+        put_uint(&mut b, cut.degree as u64);
+    } else if place == BEFORE_TRAINING {
+        put_all(&mut b, "thresholds", &cut.thresholds);
+    } else if place == LAST {
+        put_all(&mut b, "values", &cut.values);
+    }
+}
+
+pub fn put_parameters(b: &mut Buffer, m: &Model, place: u8) {
+    match m {
+        Model::Constant(y) => if place == LAST {
+            put_signed(&mut b, "value", y);
+        },
+        Model::Affine { linear, divisor } => if place == BEFORE_FAMILY {
+            put_signed(&mut b, "divisor", divisor);
+        } else if place == AFTER_FAMILY {
+            put_form(&mut b, "linear", &linear);
+        },
+        Model::Relu { linear, hidden, divisor } => if place == BEFORE_FAMILY {
+            put_signed(&mut b, "divisor", divisor);
+        } else if place == AFTER_FAMILY {
+            put_hidden(&mut b, &hidden);
+            put_form(&mut b, "linear", &linear);
+        },
+        Model::Deep { layers, readout, divisor } => if place == BEFORE_FAMILY {
+            put_signed(&mut b, "divisor", divisor);
+        } else if place == AFTER_FAMILY {
+            put_layers(&mut b, &layers);
+        } else if place == BEFORE_ROWS {
+            put_form(&mut b, "readout", &readout);
+        },
+        Model::Boosted { bias, trees } => if place == BEFORE_FAMILY {
+            put_signed(&mut b, "bias", bias);
+        } else if place == BEFORE_TRIALS {
+            put_key(&mut b, "trees");
+            put_list(&mut b, trees.len());
+            for i in 0..trees.len()
+                invariant b.data.len() >= old(b).data.len()
+            {
+                put_branch(&mut b, &trees[i].nodes, 0, LEVELS);
+            }
+        },
+        Model::Tree(t) => if place == BEFORE_TRIALS {
+            put_tree(&mut b, &t.nodes);
+        },
+        Model::Conic(cut) => put_conic(&mut b, &cut, place),
+        Model::Radial(cut) => put_radial(&mut b, &cut, place),
+        Model::Geometry { coordinates, tree } => if place == BEFORE_FAMILY {
+            put_coordinates(&mut b, &coordinates);
+        } else if place == BEFORE_TRIALS {
+            put_tree(&mut b, &tree.nodes);
+        },
+    }
+}

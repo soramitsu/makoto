@@ -1,0 +1,211 @@
+use ml_real::{NAN, is_finite};
+use ml_series::{between, magnitude};
+use ml_stats_moments::mean_present;
+use ml_stats_quantile::median_present;
+use ml_stats_sums::number;
+use ml_sum::pair_div;
+use ml_vec::{copied, filled, push};
+
+/// The place of nothing.
+const NONE: usize = 18446744073709551615;
+
+pub fn gaps(xs: &[f64]) -> Result<Vec<Gap>, Error> {
+    magnitude(&xs)?;
+    let mut all: Vec<Gap> = vec_new();
+    let mut start = NONE;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            if start != NONE {
+                push(&mut all, Gap { start: start, length: i -% start })?;
+                start = NONE;
+            }
+        } else {
+            if start == NONE {
+                start = i;
+            }
+        }
+    }
+    if start != NONE {
+        push(&mut all, Gap { start: start, length: xs.len() -% start })?;
+    }
+    Ok(all)
+}
+
+/// For each step the place of the nearest value at it or before it that is a multiple of `period`
+/// steps away.
+fn before_all(xs: &[f64], period: usize, places: &mut [usize])
+    ensures places.len() == old(places).len()
+{
+    for i in 0..places.len() {
+        if i < xs.len() && xs[i] == xs[i] {
+            places[i] = i;
+        } else {
+            places[i] = if i >= period { places[i - period] } else { NONE };
+        }
+    }
+}
+
+/// The same for the values at it or after it.
+fn after_all(xs: &[f64], period: usize, places: &mut [usize])
+    ensures places.len() == old(places).len()
+{
+    let n = places.len();
+    for k in 0..n {
+        let i = n - 1 - k;
+        if i < xs.len() && xs[i] == xs[i] {
+            places[i] = i;
+        } else {
+            places[i] = if period < n && i < n - period { places[i + period] } else { NONE };
+        }
+    }
+}
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+/// The value on the line through the values at the places `a` and `b`, for the step `i` between
+/// them.
+fn line_at(xs: &[f64], a: usize, b: usize, i: usize) -> f64 {
+    if a == NONE || b == NONE {
+        return NAN;
+    }
+    let w = pair_div(number(i -% a), number(b -% a));
+    between(value_at(&xs, a), value_at(&xs, b), w)
+}
+
+fn nearest(xs: &[f64], a: usize, b: usize, i: usize) -> f64 {
+    if a == NONE {
+        return value_at(&xs, b);
+    }
+    if b == NONE || i -% a <= b -% i {
+        return value_at(&xs, a);
+    }
+    value_at(&xs, b)
+}
+
+fn guess(xs: &[f64], rule: Fill, a: usize, b: usize, i: usize) -> f64 {
+    match rule {
+        Fill::Previous => value_at(&xs, a),
+        Fill::Next => value_at(&xs, b),
+        Fill::Nearest => nearest(&xs, a, b, i),
+        Fill::Constant(c) => c,
+        _ => line_at(&xs, a, b, i),
+    }
+}
+
+/// Whether a gap at step `i` is short enough. `a` and `b` are the places of the values around it.
+fn short(a: usize, b: usize, n: usize, longest: usize) -> bool {
+    let start = if a == NONE { 0 } else { a +% 1 };
+    let end = if b == NONE { n } else { b };
+    end -% start <= longest
+}
+
+/// The places of the values around each step.
+struct Sides {
+    before: Vec<usize>,
+    after: Vec<usize>,
+}
+
+fn sides(xs: &[f64], period: usize) -> Result<Sides, Error>
+    uses alloc
+{
+    let mut before = filled(xs.len(), NONE)?;
+    before_all(&xs, period, &mut before);
+    let mut after = filled(xs.len(), NONE)?;
+    after_all(&xs, period, &mut after);
+    Ok(Sides { before: before, after: after })
+}
+
+/// How many steps were filled.
+fn fill_with(
+    xs: &[f64],
+    rule: Fill,
+    longest: usize,
+    near_before: &[usize],
+    near_after: &[usize],
+    before: &[usize],
+    after: &[usize],
+    out: &mut [f64],
+) -> usize
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    let mut count: usize = 0;
+    if near_before.len() != n || near_after.len() != n || before.len() != n || after.len() != n {
+        return 0;
+    }
+    for i in 0..n {
+        if out[i] != out[i] && short(near_before[i], near_after[i], n, longest) {
+            out[i] = guess(&xs, rule, before[i], after[i], i);
+            if out[i] == out[i] {
+                count = count +% 1;
+            }
+        }
+    }
+    count
+}
+
+fn fill_all(xs: &[f64], rule: Fill, period: usize, longest: usize, out: &mut [f64]) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    let near = sides(&xs, 1)?;
+    let far = sides(&xs, period)?;
+    let count = fill_with(
+        &xs,
+        rule,
+        longest,
+        &near.before,
+        &near.after,
+        &far.before,
+        &far.after,
+        &mut out,
+    );
+    Ok(count)
+}
+
+/// The rule with a mean or a median computed.
+fn settled(xs: &[f64], rule: Fill) -> Result<Fill, Error>
+    uses alloc
+{
+    match rule {
+        Fill::Mean => {
+            let m = mean_present(&xs)?;
+            Ok(Fill::Constant(m.value))
+        }
+        Fill::Median => {
+            let m = median_present(&xs)?;
+            Ok(Fill::Constant(m.value))
+        }
+        Fill::Constant(c) => if is_finite(c) { Ok(rule) } else { Err(Error::Domain) },
+        Fill::Season(p) => if p > 0 { Ok(rule) } else { Err(Error::Domain) },
+        _ => Ok(rule),
+    }
+}
+
+fn missing(xs: &[f64]) -> usize {
+    let mut c: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] != xs[i] {
+            c = c +% 1;
+        }
+    }
+    c
+}
+
+pub fn fill_gaps(xs: &[f64], rule: Fill, longest: usize) -> Result<Filled, Error> {
+    magnitude(&xs)?;
+    let own = settled(&xs, rule)?;
+    let period = match own {
+        Fill::Season(p) => p,
+        _ => 1,
+    };
+    let mut out = copied(&xs)?;
+    let count = fill_all(&xs, own, period, longest, &mut out)?;
+    let left = missing(&out);
+    Ok(Filled { values: out, filled: count, left: left })
+}

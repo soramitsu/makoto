@@ -1,0 +1,88 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Solutions of triangular systems.
+///
+/// `n` is the number of unknowns. The triangle is the leading `n` by `n` part of a table with
+/// `rows` rows and `cols` columns, both at least `n`. The elements on the other side of the
+/// diagonal are not read, so one table can hold two triangles, as after an LU factorization.
+/// With `unit` the diagonal is taken as ones and is not read either.
+///
+/// The kernels divide by the diagonal as it is, and a zero there gives infinities or NaN. The
+/// functions over `Matrix` test it first. Substitution is backward stable: the computed `x`
+/// solves a system whose elements differ from the given ones by a relative error of about
+/// `n 2^-53`.
+
+/// Solve `L x = b` for the lower triangle `L`. `x` holds `b` before and the solution after.
+pub fn lower(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64])
+    requires a.len() == rows * cols && x.len() <= rows && x.len() <= cols
+    ensures x.len() == old(x).len();
+
+/// Solve `U x = b` for the upper triangle `U`.
+pub fn upper(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64])
+    requires a.len() == rows * cols && x.len() <= rows && x.len() <= cols
+    ensures x.len() == old(x).len();
+
+/// Solve `L^T x = b` for the lower triangle `L`.
+pub fn lower_transposed(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64])
+    requires a.len() == rows * cols && x.len() <= rows && x.len() <= cols
+    ensures x.len() == old(x).len();
+
+/// Solve `U^T x = b` for the upper triangle `U`.
+pub fn upper_transposed(a: &[f64], rows: usize, cols: usize, unit: bool, x: &mut [f64])
+    requires a.len() == rows * cols && x.len() <= rows && x.len() <= cols
+    ensures x.len() == old(x).len();
+
+/// Solve `L X = B` for `width` right sides, the columns of an `n` by `width` table.
+pub fn lower_many(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+)
+    requires a.len() == rows * cols && n <= rows && n <= cols && x.len() == n * width
+    ensures x.len() == old(x).len();
+
+/// Solve `U X = B` for `width` right sides, the columns of an `n` by `width` table.
+pub fn upper_many(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+)
+    requires a.len() == rows * cols && n <= rows && n <= cols && x.len() == n * width
+    ensures x.len() == old(x).len();
+
+/// Which system a triangle stands for.
+#[derive(Copy)]
+pub struct Triangle {
+    /// The triangle below the diagonal, or the one above it.
+    pub lower: bool,
+    /// Solve with the transpose of that triangle.
+    pub transposed: bool,
+    /// Take the diagonal as ones.
+    pub unit: bool,
+}
+
+/// Solve a square triangular system. `Error::Shape` when `a` is not square or `b` has another
+/// length, and `Error::Domain` when an element of the diagonal is zero, infinite or NaN.
+pub fn solve(a: &Matrix, kind: Triangle, b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == b.len(),
+        Err(_) => true,
+    };
+
+/// Solve a square triangular system for each column of `b`, with the errors of `solve`.
+pub fn solve_many(a: &Matrix, kind: Triangle, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, b.rows as int, b.cols as int),
+        Err(_) => true,
+    };

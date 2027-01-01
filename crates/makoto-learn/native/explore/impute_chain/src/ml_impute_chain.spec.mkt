@@ -1,0 +1,107 @@
+use ml_error::Error;
+use ml_impute_data::Data;
+use ml_impute_step::Method;
+use ml_matrix::{Matrix, shaped};
+
+/// Multiple imputation by chained equations: several filled tables that differ in what the holes leave open.
+///
+/// Each table begins with random observed values in the holes. Then the columns with holes are taken in turn, the one
+/// with the fewest holes first. Each is modelled from all other columns, with their holes filled by the current values,
+/// in the rows that have it, and its holes get values drawn from that model. One turn through all columns is a round. The
+/// values after the last round are the table.
+///
+/// Analyse every table and combine the results with `ml_impute_pool`, or do both with `ml_impute_models`.
+///
+/// What it rests on: whether a value is missing may depend on the values that are there, and not on the missing value
+/// itself. Nothing in the table can show whether that is so. README.md has the errors that follow when it is not. The
+/// columns that enter the analysis must be among the columns here, the response included, or relations come out too weak.
+
+#[derive(Copy)]
+pub struct ChainOptions {
+    /// The number of filled tables.
+    pub tables: usize,
+    /// The number of rounds for each.
+    pub rounds: usize,
+    /// The methods for columns of numbers and of classes.
+    pub numbers: Method,
+    pub classes: Method,
+    /// The random numbers of table `t` come from `ml_random::seeded` of output `t` of `ml_random::split_mix` with this
+    /// start. So a table does not change when more tables are asked for.
+    pub seed: u64,
+}
+
+/// 20 tables, 10 rounds, `Matching(5)`, `Logistic` and the seed 1.
+pub fn chain_options() -> ChainOptions
+    ensures result.tables == 20 && result.rounds == 10 && result.seed == 1;
+
+example chain_options() == ChainOptions {
+    tables: 20,
+    rounds: 10,
+    numbers: Method::Matching(5),
+    classes: Method::Logistic,
+    seed: 1,
+};
+example chain_options() != ChainOptions {
+    tables: 20,
+    rounds: 5,
+    numbers: Method::Matching(5),
+    classes: Method::Logistic,
+    seed: 1,
+};
+
+pub struct Chain {
+    /// The data with their holes.
+    pub data: Data,
+    pub options: ChainOptions,
+    /// The columns with holes in the order of the turns.
+    pub order: Vec<usize>,
+    /// The holes of column `order[i]` are in the rows `rows[starts[i]..starts[i + 1]]`.
+    pub starts: Vec<usize>,
+    pub rows: Vec<usize>,
+    /// The values for all holes in the first table, in the order of `rows`, then those in the second, and so on.
+    pub values: Vec<f64>,
+    /// The mean of the filled values of column `order[i]` after round `r` of table `t`, at
+    /// `(t * (rounds + 1) + r) * order.len() + i`. Round 0 is the random start. For classes it is the mean of their
+    /// numbers.
+    pub means: Vec<f64>,
+    /// Their standard deviation with the divisor `n - 1`, NaN for a single hole.
+    pub deviations: Vec<f64>,
+}
+
+/// Fill the holes of `d`, each column from all others.
+///
+/// `Error::Domain` for no tables, a column without any value, a method that does not suit its columns, and a column
+/// of numbers with no more values than the regression has independent predictors. In that case use fewer columns
+/// (`chain_with`). The other errors for `d` are those of `ml_impute_data::check`.
+pub fn chain(d: &Data, o: ChainOptions) -> Result<Chain, Error>
+    uses alloc;
+
+/// The same with a choice of the predictors: column `j` is modelled from column `k` when `uses[j * cols + k]` is set.
+/// `Error::Shape` when `uses` has another length than `cols * cols`.
+pub fn chain_with(d: &Data, uses_columns: &[bool], o: ChainOptions) -> Result<Chain, Error>
+    uses alloc;
+
+/// Filled table `t`. `Error::Domain` when there are not so many.
+pub fn filled_table(c: &Chain, t: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, c.data.x.rows as int, c.data.x.cols as int),
+        Err(_) => true,
+    };
+
+/// How far the tables still depend on their random starts, for the columns in `order`.
+///
+/// For the traces of the second half of the rounds, with `n` rounds: `sqrt((n - 1) / n + V / W)` for the variance `V` of the
+/// means of the tables and the mean `W` of the variances in each (Gelman and Rubin 1992). It is near 1 when the tables
+/// have mixed, and above about 1.1 the chain needs more rounds. With few rounds it varies much by chance, so look at the
+/// traces too. NaN when every trace is constant.
+pub struct Reduction {
+    /// For the means of the filled values.
+    pub means: Vec<f64>,
+    /// For their standard deviations.
+    pub deviations: Vec<f64>,
+}
+
+/// `Error::Domain` for fewer than two tables or four rounds.
+pub fn reduction(c: &Chain) -> Result<Reduction, Error>
+    uses alloc;

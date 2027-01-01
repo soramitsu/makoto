@@ -1,0 +1,822 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+const X: usize = 0;
+const W: usize = 64;
+const V: usize = 128;
+const Q: usize = 192;
+const D: usize = 256;
+const S: usize = 320;
+const H: usize = 384;
+const B: usize = 448;
+
+const B16: usize = 2056;
+const B8: usize = 1032;
+const H8: usize = 1040;
+const H4: usize = 528;
+const S4: usize = 544;
+const S2: usize = 288;
+const D2: usize = 320;
+
+fn bits(word: u32, low: u32, count: u32) -> usize
+    ensures result < 65536
+{
+    if low > 31 || count > 16 { return 0; }
+    (((word >> low) & ((1u32 <<% count) -% 1)) as usize) % 65536
+}
+
+fn on(word: u32, at: u32) -> bool { bits(word,at,1) == 1 }
+
+// Copy entry k of a list separated by single spaces.
+fn pick(names: &[u8], k: usize) -> Option<Vec<u8>> uses alloc {
+    let mut skipped = 0usize;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        let b = names[i];
+        if b == 32 { if skipped == k { break; } if skipped < usize::MAX { skipped = skipped+1; } }
+        else if skipped == k {
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,b);
+        }
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn unit(b: bool) -> usize
+    ensures result <= 1
+{ if b { 1 } else { 0 } }
+
+// A new instruction named by entry k of the list.
+fn start(address: u64, word: u32, names: &[u8], k: usize) -> Option<Instruction> uses alloc {
+    let mnemonic = pick(&names,k)?;
+    Some(Instruction { address:address, word:word, mnemonic:mnemonic, condition:0, update_flags:false,
+        writeback:false, post_index:false, count:0, kind:[0,0,0,0], reg:[0,0,0,0], value:[0,0,0,0],
+        shift:[0,0,0,0], amount:[0,0,0,0], extend:[0,0,0,0], lanes:[0,0,0,0], element:[0,0,0,0], index:0 })
+}
+
+fn register(ins: &mut Instruction, reg: usize) {
+    if ins.count < 4 {
+        let k = ins.count;
+        ins.kind[k] = 1;
+        ins.reg[k] = reg;
+        ins.count = k+1;
+    }
+}
+
+fn vector(ins: &mut Instruction, n: usize, lanes: usize) {
+    if ins.count < 4 {
+        let k = ins.count;
+        ins.kind[k] = 1;
+        ins.reg[k] = V+n%32;
+        ins.lanes[k] = lanes;
+        ins.count = k+1;
+    }
+}
+
+fn immediate(ins: &mut Instruction, value: u64) {
+    if ins.count < 4 {
+        let k = ins.count;
+        ins.kind[k] = 2;
+        ins.value[k] = value;
+        ins.count = k+1;
+    }
+}
+
+fn memory(ins: &mut Instruction, base: usize, disp: u64) {
+    if ins.count < 4 {
+        let k = ins.count;
+        ins.kind[k] = 3;
+        ins.reg[k] = base;
+        ins.value[k] = disp;
+        ins.count = k+1;
+    }
+}
+
+// Qualify the operand added last.
+fn shifted(ins: &mut Instruction, shift: usize, amount: usize) {
+    if ins.count > 0 && ins.count <= 4 {
+        ins.shift[ins.count-1] = shift;
+        ins.amount[ins.count-1] = amount;
+    }
+}
+
+fn extended(ins: &mut Instruction, extend: usize) {
+    if ins.count > 0 && ins.count <= 4 { ins.extend[ins.count-1] = extend; }
+}
+
+fn selected(ins: &mut Instruction, element: usize) {
+    if ins.count > 0 && ins.count <= 4 { ins.element[ins.count-1] = element%64+1; }
+}
+
+fn pointer(n: usize) -> usize
+    ensures result <= 32
+{ if n >= 31 { 32 } else { n } }
+
+// A field of up to 26 bits as a signed count, times 2^scale.
+fn signed(field: u32, width: u32, scale: u32) -> u64 {
+    if width == 0 || width > 32 || scale > 12 { return 0; }
+    let low = field as u64;
+    let sign = 1u64 <<% (width-1);
+    let extended = (low ^ sign) -% sign;
+    extended <<% scale
+}
+
+fn ones(count: usize) -> u64 { if count >= 64 { u64::MAX } else { (1u64 <<% (count as u32)) -% 1 } }
+
+// The bit mask of a logical immediate for a 64-bit register.
+fn logical(n: usize, rotate: usize, last: usize) -> Option<u64> {
+    let mut size = 64usize;
+    if n == 0 {
+        if last < 32 { size = 32; }
+        else if last < 48 { size = 16; }
+        else if last < 56 { size = 8; }
+        else if last < 60 { size = 4; }
+        else if last < 62 { size = 2; }
+        else { return None; }
+    }
+    let count = last%size+1;
+    if count >= size { return None; }
+    let turn = rotate%size;
+    let run = ones(count);
+    let mut element = run;
+    if turn > 0 { element = ((run >> (turn as u32)) | (run <<% ((size-turn) as u32))) & ones(size); }
+    let mut mask = element;
+    let mut filled = size;
+    for step in 0usize..6 {
+        if filled < 64 {
+            mask = mask | (mask <<% (filled as u32));
+            filled = filled*2;
+        }
+    }
+    Some(mask)
+}
+
+// Aliases of MOV show a 32-bit value with its sign.
+fn spread(value: u64, wide: bool) -> u64 {
+    if wide { return value; }
+    signed((value & 0xffffffff) as u32,32,0)
+}
+
+fn immediates(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let group = bits(word,23,3);
+    let wide = on(word,31);
+    let bank = if wide { X } else { W };
+    let rd = bits(word,0,5);
+    let rn = bits(word,5,5);
+    if group < 2 {
+        let field = ((bits(word,5,16) as u32) & 0xffff) | ((bits(word,21,3) as u32) << 16);
+        let count = (field <<% 2) | (bits(word,29,2) as u32);
+        let mut ins = start(address,word,b"adr adrp",unit(wide))?;
+        register(&mut ins,X+rd);
+        if wide { immediate(&mut ins,(address & 0xfffffffffffff000) +% signed(count,21,12)); }
+        else { immediate(&mut ins,address +% signed(count,21,0)); }
+        return Some(ins);
+    }
+    if group == 2 {
+        let sub = on(word,30);
+        let set = on(word,29);
+        let high = on(word,22);
+        let value = bits(word,10,12);
+        if !sub && !set && !high && value == 0 && (rd == 31 || rn == 31) {
+            let mut ins = start(address,word,b"mov",0)?;
+            register(&mut ins,bank+pointer(rd));
+            register(&mut ins,bank+pointer(rn));
+            return Some(ins);
+        }
+        let name = if set && rd == 31 { 4+unit(sub) } else { 2*unit(set)+unit(sub) };
+        let mut ins = start(address,word,b"add sub adds subs cmn cmp",name)?;
+        if set { ins.update_flags = true; if rd != 31 { register(&mut ins,bank+rd); } }
+        else { register(&mut ins,bank+pointer(rd)); }
+        register(&mut ins,bank+pointer(rn));
+        immediate(&mut ins,value as u64);
+        if high { shifted(&mut ins,1,12); }
+        return Some(ins);
+    }
+    let kind = bits(word,29,2);
+    let n = bits(word,22,1);
+    let rotate = bits(word,16,6);
+    let last = bits(word,10,6);
+    if group == 4 {
+        if !wide && n == 1 { return None; }
+        let mask = logical(n,rotate,last)?;
+        let value = if wide { mask } else { mask & 0xffffffff };
+        if kind == 1 && rn == 31 {
+            let mut ins = start(address,word,b"mov",0)?;
+            register(&mut ins,bank+pointer(rd));
+            immediate(&mut ins,spread(value,wide));
+            return Some(ins);
+        }
+        let name = if kind == 3 && rd == 31 { 4usize } else { kind };
+        let mut ins = start(address,word,b"and orr eor ands tst",name)?;
+        if kind == 3 { ins.update_flags = true; if rd != 31 { register(&mut ins,bank+rd); } }
+        else { register(&mut ins,bank+pointer(rd)); }
+        register(&mut ins,bank+rn);
+        immediate(&mut ins,value);
+        return Some(ins);
+    }
+    if group == 5 {
+        let half = bits(word,21,2);
+        let value = bits(word,5,16);
+        if kind == 1 || (!wide && half > 1) { return None; }
+        if kind == 3 {
+            let mut ins = start(address,word,b"movk",0)?;
+            register(&mut ins,bank+rd);
+            immediate(&mut ins,value as u64);
+            if half > 0 { shifted(&mut ins,1,16*half); }
+            return Some(ins);
+        }
+        let placed = (value as u64) <<% ((16*(half%4)) as u32);
+        if (value == 0 && half != 0) || (kind == 0 && !wide && value == 65535) {
+            let mut ins = start(address,word,b"movn movz",unit(kind != 0))?;
+            register(&mut ins,bank+rd);
+            immediate(&mut ins,value as u64);
+            if half > 0 { shifted(&mut ins,1,16*half); }
+            return Some(ins);
+        }
+        let mut ins = start(address,word,b"mov",0)?;
+        register(&mut ins,bank+rd);
+        immediate(&mut ins,spread(if kind == 0 { placed ^ u64::MAX } else { placed },wide));
+        return Some(ins);
+    }
+    if group == 6 {
+        let size = if wide { 64usize } else { 32usize };
+        if (n == 1) != wide || (!wide && (rotate > 31 || last > 31)) || kind != 2 { return None; }
+        if last == size-1 {
+            let mut ins = start(address,word,b"lsr",0)?;
+            register(&mut ins,bank+rd);
+            register(&mut ins,bank+rn);
+            immediate(&mut ins,rotate as u64);
+            return Some(ins);
+        }
+        if last+1 == rotate {
+            let mut ins = start(address,word,b"lsl",0)?;
+            register(&mut ins,bank+rd);
+            register(&mut ins,bank+rn);
+            immediate(&mut ins,((size-1) as u64) -% (last as u64));
+            return Some(ins);
+        }
+        if !wide && rotate == 0 && (last == 7 || last == 15) {
+            let mut ins = start(address,word,b"uxtb uxth",unit(last != 7))?;
+            register(&mut ins,bank+rd);
+            register(&mut ins,bank+rn);
+            return Some(ins);
+        }
+        let below = last < rotate;
+        let mut ins = start(address,word,b"ubfx ubfiz",unit(below))?;
+        register(&mut ins,bank+rd);
+        register(&mut ins,bank+rn);
+        if below { immediate(&mut ins,(size-rotate%size) as u64); immediate(&mut ins,(last+1) as u64); }
+        else if rotate <= last { immediate(&mut ins,rotate as u64); immediate(&mut ins,(last+1-rotate) as u64); }
+        return Some(ins);
+    }
+    None
+}
+
+fn branches(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let rn = bits(word,5,5);
+    let near = address +% signed((word >> 5) & 0x7ffff,19,2);
+    if bits(word,26,5) == 5 {
+        let mut ins = start(address,word,b"b bl",bits(word,31,1))?;
+        immediate(&mut ins,address +% signed(word & 0x3ffffff,26,2));
+        return Some(ins);
+    }
+    if bits(word,24,8) == 84 && !on(word,4) {
+        let code = bits(word,0,4);
+        if code >= 14 { return None; }
+        let mut ins = start(address,word,b"b.eq b.ne b.hs b.lo b.mi b.pl b.vs b.vc b.hi b.ls b.ge b.lt b.gt b.le",code)?;
+        ins.condition = code+1;
+        immediate(&mut ins,near);
+        return Some(ins);
+    }
+    let bank = if on(word,31) { X } else { W };
+    let set = on(word,24);
+    if bits(word,25,6) == 26 {
+        let mut ins = start(address,word,b"cbz cbnz",unit(set))?;
+        register(&mut ins,bank+bits(word,0,5));
+        immediate(&mut ins,near);
+        return Some(ins);
+    }
+    if bits(word,25,6) == 27 {
+        let mut ins = start(address,word,b"tbz tbnz",unit(set))?;
+        register(&mut ins,bank+bits(word,0,5));
+        immediate(&mut ins,(32*bits(word,31,1)+bits(word,19,5)) as u64);
+        immediate(&mut ins,address +% signed((word >> 5) & 0x3fff,14,2));
+        return Some(ins);
+    }
+    if word & 0xff9ffc1f == 0xd61f0000 && bits(word,21,2) < 3 {
+        let kind = bits(word,21,2);
+        let mut ins = start(address,word,b"br blr ret",kind)?;
+        if kind != 2 || rn != 30 { register(&mut ins,X+rn); }
+        return Some(ins);
+    }
+    if word == 0xd503201f { return start(address,word,b"nop",0); }
+    None
+}
+
+fn logical_register(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let wide = on(word,31);
+    let bank = if wide { X } else { W };
+    let rd = bits(word,0,5);
+    let rn = bits(word,5,5);
+    let rm = bits(word,16,5);
+    let amount = bits(word,10,6);
+    let shift = bits(word,22,2);
+    let invert = on(word,21);
+    let kind = bits(word,29,2);
+    if !wide && amount > 31 { return None; }
+    let plain = amount == 0 && shift == 0;
+    if kind == 1 && rn == 31 && (invert || plain) {
+        let mut ins = start(address,word,b"mov mvn",unit(invert))?;
+        register(&mut ins,bank+rd);
+        register(&mut ins,bank+rm);
+        if !plain { shifted(&mut ins,if shift == 0 { 1 } else { shift+2 },amount); }
+        return Some(ins);
+    }
+    let name = if kind == 3 && !invert && rd == 31 { 8usize } else { 2*kind+unit(invert) };
+    let mut ins = start(address,word,b"and bic orr orn eor eon ands bics tst",name)?;
+    if kind == 3 { ins.update_flags = true; }
+    if kind != 3 || invert || rd != 31 { register(&mut ins,bank+rd); }
+    register(&mut ins,bank+rn);
+    register(&mut ins,bank+rm);
+    if !plain { shifted(&mut ins,if shift == 0 { 1 } else { shift+2 },amount); }
+    Some(ins)
+}
+
+fn sums(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let wide = on(word,31);
+    let bank = if wide { X } else { W };
+    let rd = bits(word,0,5);
+    let rn = bits(word,5,5);
+    let rm = bits(word,16,5);
+    let sub = on(word,30);
+    let set = on(word,29);
+    let name = if set && rd == 31 { 4+unit(sub) } else { 2*unit(set)+unit(sub) };
+    if !on(word,21) {
+        let amount = bits(word,10,6);
+        let shift = bits(word,22,2);
+        if shift == 3 || (!wide && amount > 31) { return None; }
+        let negate = sub && rn == 31 && !(set && rd == 31);
+        let mut ins = start(address,word,b"add sub adds subs cmn cmp neg negs",if negate { 6+unit(set) } else { name })?;
+        ins.update_flags = set;
+        if !set || rd != 31 { register(&mut ins,bank+rd); }
+        if !negate { register(&mut ins,bank+rn); }
+        register(&mut ins,bank+rm);
+        if amount != 0 || shift != 0 { shifted(&mut ins,if shift == 0 { 1 } else { shift+2 },amount); }
+        return Some(ins);
+    }
+    let kind = bits(word,13,3);
+    let amount = bits(word,10,3);
+    if bits(word,22,2) != 0 || amount > 4 { return None; }
+    let mut ins = start(address,word,b"add sub adds subs cmn cmp",name)?;
+    ins.update_flags = set;
+    if set { if rd != 31 { register(&mut ins,bank+rd); } } else { register(&mut ins,bank+pointer(rd)); }
+    register(&mut ins,bank+pointer(rn));
+    register(&mut ins,(if wide && kind%4 == 3 { X } else { W })+rm);
+    let natural = kind == (if wide { 3usize } else { 2usize }) && (rn == 31 || (!set && rd == 31));
+    if !natural { extended(&mut ins,kind+1); }
+    if amount != 0 { shifted(&mut ins,1,amount); }
+    Some(ins)
+}
+
+fn registers(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    if bits(word,24,5) == 10 { return logical_register(address,word); }
+    if bits(word,24,5) == 11 { return sums(address,word); }
+    let bank = if on(word,31) { X } else { W };
+    let rd = bits(word,0,5);
+    let rn = bits(word,5,5);
+    let rm = bits(word,16,5);
+    let sub = on(word,30);
+    let set = on(word,29);
+    let kind = bits(word,21,8);
+    if kind == 208 && bits(word,10,6) == 0 {
+        let negate = sub && rn == 31;
+        let name = if negate { 4+unit(set) } else { 2*unit(sub)+unit(set) };
+        let mut ins = start(address,word,b"adc adcs sbc sbcs ngc ngcs",name)?;
+        ins.update_flags = set;
+        register(&mut ins,bank+rd);
+        if !negate { register(&mut ins,bank+rn); }
+        register(&mut ins,bank+rm);
+        return Some(ins);
+    }
+    let code = bits(word,12,4);
+    if kind == 210 && set && !on(word,10) && !on(word,4) {
+        let mut ins = start(address,word,b"ccmn ccmp",unit(sub))?;
+        ins.update_flags = true;
+        ins.condition = code+1;
+        register(&mut ins,bank+rn);
+        if on(word,11) { immediate(&mut ins,rm as u64); } else { register(&mut ins,bank+rm); }
+        immediate(&mut ins,bits(word,0,4) as u64);
+        return Some(ins);
+    }
+    if kind == 212 && !set && !on(word,11) {
+        let next = on(word,10);
+        let flipped = code+1-2*(code%2)+1;
+        if code < 14 && rn == rm && (next || sub) {
+            let zero = rn == 31;
+            if zero && next != sub {
+                let mut ins = start(address,word,b"cset csetm",unit(sub))?;
+                ins.condition = flipped;
+                register(&mut ins,bank+rd);
+                return Some(ins);
+            }
+            if !zero || (next && sub) {
+                let mut ins = start(address,word,b"cinv cinc cneg",if next { 1+unit(sub) } else { 0usize })?;
+                ins.condition = flipped;
+                register(&mut ins,bank+rd);
+                register(&mut ins,bank+rn);
+                return Some(ins);
+            }
+        }
+        let mut ins = start(address,word,b"csel csinc csinv csneg",2*unit(sub)+unit(next))?;
+        ins.condition = code+1;
+        register(&mut ins,bank+rd);
+        register(&mut ins,bank+rn);
+        register(&mut ins,bank+rm);
+        return Some(ins);
+    }
+    if kind == 214 && !sub && !set {
+        let op = bits(word,10,6);
+        if (op < 2 || op > 3) && (op < 8 || op > 11) { return None; }
+        let name = if op < 4 { op-2 } else { op-6 };
+        let mut ins = start(address,word,b"udiv sdiv lsl lsr asr ror",name)?;
+        register(&mut ins,bank+rd);
+        register(&mut ins,bank+rn);
+        register(&mut ins,bank+rm);
+        return Some(ins);
+    }
+    if kind == 216 && !sub && !set {
+        let ra = bits(word,10,5);
+        let minus = on(word,15);
+        let mut ins = start(address,word,b"madd msub mul mneg",2*unit(ra == 31)+unit(minus))?;
+        register(&mut ins,bank+rd);
+        register(&mut ins,bank+rn);
+        register(&mut ins,bank+rm);
+        if ra != 31 { register(&mut ins,bank+ra); }
+        return Some(ins);
+    }
+    None
+}
+
+fn pairs(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let kind = bits(word,30,2);
+    let simd = on(word,26);
+    let load = on(word,22);
+    let mode = bits(word,23,2);
+    if kind == 3 || (!simd && kind == 1 && !load) || (!simd && kind == 1 && mode == 0) { return None; }
+    // Refuse register overlaps with an unpredictable result.
+    let first = bits(word,0,5);
+    let second = bits(word,10,5);
+    let below = bits(word,5,5);
+    if load && first == second { return None; }
+    if !simd && mode%2 == 1 && below != 31 && (below == first || below == second) { return None; }
+    let bank = if simd { if kind == 0 { S } else if kind == 1 { D } else { Q } } else if kind == 0 { W } else { X };
+    let scale = if simd { kind+2 } else if kind == 2 { 3usize } else { 2usize };
+    let name = if mode == 0 { 2+unit(load) } else if !simd && kind == 1 { 4usize } else { unit(load) };
+    let disp = signed((word >> 15) & 0x7f,7,scale as u32);
+    let mut ins = start(address,word,b"stp ldp stnp ldnp ldpsw",name)?;
+    register(&mut ins,bank+bits(word,0,5));
+    register(&mut ins,bank+bits(word,10,5));
+    let base = pointer(bits(word,5,5));
+    if mode == 1 {
+        ins.writeback = true;
+        ins.post_index = true;
+        memory(&mut ins,base,0);
+        immediate(&mut ins,disp);
+    } else {
+        if mode == 3 { ins.writeback = true; }
+        memory(&mut ins,base,disp);
+    }
+    Some(ins)
+}
+
+fn transfers(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let rt = bits(word,0,5);
+    let base = pointer(bits(word,5,5));
+    let rm = bits(word,16,5);
+    if word & 0xbffff000 == 0x0d40c000 || word & 0xbfe0f000 == 0x0dc0c000 {
+        let size = bits(word,10,2);
+        let full = on(word,30);
+        if size == 3 && !full { return None; }
+        let lanes = arrangement(size,full);
+        let mut ins = start(address,word,b"ld1r",0)?;
+        vector(&mut ins,rt,lanes);
+        memory(&mut ins,base,0);
+        if on(word,23) {
+            ins.writeback = true;
+            ins.post_index = true;
+            if rm != 31 { register(&mut ins,X+rm); }
+        }
+        return Some(ins);
+    }
+    if bits(word,27,3) == 5 && !on(word,25) { return pairs(address,word); }
+    if bits(word,27,3) != 7 || on(word,25) { return None; }
+    let size = bits(word,30,2);
+    let simd = on(word,26);
+    let opc = bits(word,22,2);
+    let ordered = !on(word,24);
+    let mut scale = size;
+    let mut bank = if size == 3 { X } else { W };
+    let load = opc%2 == 1 || (!simd && opc == 2);
+    if ordered && on(word,21) && bits(word,10,2) == 0 {
+        if simd || size < 2 || bits(word,12,4) != 0 || rt == 31 { return None; }
+        let mut ins = start(address,word,b"ldadd ldaddl ldadda ldaddal",opc)?;
+        register(&mut ins,bank+rm);
+        register(&mut ins,bank+rt);
+        memory(&mut ins,base,0);
+        return Some(ins);
+    }
+    // 0 plain, 1 byte, 2 half word, 3 signed byte, 4 signed half, 5 signed word.
+    let mut kind = 0usize;
+    if simd {
+        if opc >= 2 { if size != 0 { return None; } scale = 4; bank = Q; }
+        else { bank = if size == 0 { B } else if size == 1 { H } else if size == 2 { S } else { D }; }
+    } else if opc < 2 {
+        kind = if size == 0 { 1usize } else if size == 1 { 2usize } else { 0usize };
+    } else {
+        if size == 3 || (size == 2 && opc == 3) { return None; }
+        kind = size+3;
+        bank = if opc == 2 { X } else { W };
+    }
+    let mode = bits(word,10,2);
+    let unscaled = ordered && !on(word,21) && mode == 0;
+    if ordered && !on(word,21) && mode == 2 { return None; }
+    let name = 12*unit(unscaled)+2*kind+unit(load);
+    let mut ins = start(address,word,b"str ldr strb ldrb strh ldrh strsb ldrsb strsh ldrsh strsw ldrsw stur ldur sturb ldurb sturh ldurh stursb ldursb stursh ldursh stursw ldursw",name)?;
+    register(&mut ins,bank+rt);
+    if !ordered {
+        memory(&mut ins,base,(bits(word,10,12) as u64) <<% ((scale%8) as u32));
+        return Some(ins);
+    }
+    if on(word,21) {
+        let option = bits(word,13,3);
+        if mode != 2 || option%4 < 2 { return None; }
+        memory(&mut ins,base,0);
+        ins.index = (if option%2 == 1 { X } else { W })+rm+1;
+        if option != 3 { extended(&mut ins,option+1); }
+        if on(word,12) { shifted(&mut ins,1,scale); }
+        return Some(ins);
+    }
+    if !simd && mode != 0 && rt != 31 && rt == base { return None; }
+    let disp = signed((word >> 12) & 0x1ff,9,0);
+    if mode == 1 {
+        ins.writeback = true;
+        ins.post_index = true;
+        memory(&mut ins,base,0);
+        immediate(&mut ins,disp);
+    } else {
+        if mode == 3 { ins.writeback = true; }
+        memory(&mut ins,base,disp);
+    }
+    Some(ins)
+}
+
+fn arrangement(size: usize, full: bool) -> usize {
+    if size == 0 { if full { B16 } else { B8 } }
+    else if size == 1 { if full { H8 } else { H4 } }
+    else if size == 2 { if full { S4 } else { S2 } }
+    else { D2 }
+}
+
+fn vectors(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let rd = bits(word,0,5);
+    let rn = bits(word,5,5);
+    let rm = bits(word,16,5);
+    let full = on(word,30);
+    let u = on(word,29);
+    let size = bits(word,22,2);
+    let place = bits(word,16,5);
+    // Moves between general and vector registers without conversion.
+    if word & 0x7f36fc00 == 0x1e260000 && !on(word,19) {
+        let wide = on(word,31);
+        let to = on(word,16);
+        if (size == 0) == wide || size > 1 { return None; }
+        let general = if wide { X } else { W };
+        let scalar = if wide { D } else { S };
+        let mut ins = start(address,word,b"fmov",0)?;
+        register(&mut ins,(if to { scalar } else { general })+rd);
+        register(&mut ins,(if to { general } else { scalar })+rn);
+        return Some(ins);
+    }
+    if on(word,31) { return None; }
+    if word & 0xfffffc00 == 0x5ef1b800 {
+        let mut ins = start(address,word,b"addp",0)?;
+        register(&mut ins,D+rd);
+        vector(&mut ins,rn,D2);
+        return Some(ins);
+    }
+    if bits(word,24,5) != 14 && bits(word,24,5) != 15 { return None; }
+    if on(word,24) {
+        if bits(word,19,5) == 0 && bits(word,10,2) == 1 {
+            let mode = bits(word,12,4);
+            let byte = 32*bits(word,16,3)+bits(word,5,5);
+            if mode != 14 { return None; }
+            let mut value = byte as u64;
+            if u {
+                value = 0;
+                for k in 0u32..8 { if (byte as u64) & (1u64 <<% k) != 0 { value = value | (255u64 <<% (8*(k%8))); } }
+            }
+            let mut ins = start(address,word,b"movi",0)?;
+            if u && !full { register(&mut ins,D+rd); } else { vector(&mut ins,rd,if u { D2 } else { arrangement(0,full) }); }
+            immediate(&mut ins,value);
+            return Some(ins);
+        }
+        // USHLL and USHLL2.
+        let field = bits(word,16,7);
+        if !u || on(word,23) || bits(word,10,6) != 41 || field < 8 || field > 63 { return None; }
+        let step = if field < 16 { 0usize } else if field < 32 { 1usize } else { 2usize };
+        let base = if step == 0 { 8usize } else if step == 1 { 16usize } else { 32usize };
+        let mut ins = start(address,word,b"ushll ushll2",unit(full))?;
+        vector(&mut ins,rd,arrangement(step+1,true));
+        vector(&mut ins,rn,arrangement(step,full));
+        if field < base { return None; }
+        immediate(&mut ins,(field-base) as u64);
+        return Some(ins);
+    }
+    if !on(word,21) {
+        if u {
+            let at = bits(word,11,4);
+            if size != 0 || on(word,15) || on(word,10) || (!full && at > 7) { return None; }
+            let mut ins = start(address,word,b"ext",0)?;
+            vector(&mut ins,rd,arrangement(0,full));
+            vector(&mut ins,rn,arrangement(0,full));
+            vector(&mut ins,rm,arrangement(0,full));
+            immediate(&mut ins,at as u64);
+            return Some(ins);
+        }
+        if size != 0 || on(word,15) || !on(word,10) { return None; }
+        let step = if place%2 == 1 { 0usize } else if place%4 == 2 { 1usize } else if place%8 == 4 { 2usize }
+            else if place%16 == 8 { 3usize } else { return None; };
+        let element = if step == 0 { place/2 } else if step == 1 { place/4 } else if step == 2 { place/8 } else { place/16 };
+        let mode = bits(word,11,4);
+        let bank = if step == 3 { X } else { W };
+        if mode == 1 {
+            if step == 3 && !full { return None; }
+            let mut ins = start(address,word,b"dup",0)?;
+            vector(&mut ins,rd,arrangement(step,full));
+            register(&mut ins,bank+rn);
+            return Some(ins);
+        }
+        if mode == 7 {
+            if (step == 3) != full { return None; }
+            let mut ins = start(address,word,b"umov mov",unit(step >= 2))?;
+            register(&mut ins,bank+rd);
+            vector(&mut ins,rn,if step == 0 { 8usize } else if step == 1 { 16usize } else if step == 2 { 32usize } else { 0usize });
+            selected(&mut ins,element);
+            return Some(ins);
+        }
+        return None;
+    }
+    let op = bits(word,11,5);
+    let same = arrangement(size,full);
+    if !on(word,10) {
+        if u && op == 2 && size == 2 {
+            let mut ins = start(address,word,b"uaddw uaddw2",unit(full))?;
+            vector(&mut ins,rd,D2);
+            vector(&mut ins,rn,D2);
+            vector(&mut ins,rm,arrangement(2,full));
+            return Some(ins);
+        }
+        if u && place == 0 && op == 11 && size == 0 {
+            let mut ins = start(address,word,b"mvn",0)?;
+            vector(&mut ins,rd,same);
+            vector(&mut ins,rn,same);
+            return Some(ins);
+        }
+        if u && place == 16 && (op == 21 || op == 7) && size < 3 && (size < 2 || full) {
+            let mut ins = start(address,word,b"uaddlv umaxv",unit(op == 21))?;
+            let step = if op == 21 { size } else { size+1 };
+            register(&mut ins,(if step == 0 { B } else if step == 1 { H } else if step == 2 { S } else { D })+rd);
+            vector(&mut ins,rn,same);
+            return Some(ins);
+        }
+        return None;
+    }
+    if op == 3 {
+        let bytes = arrangement(0,full);
+        let copy = !u && size == 2 && rn == rm;
+        let name = if copy { 8usize } else { 4*unit(u)+size };
+        let mut ins = start(address,word,b"and bic orr orn eor bsl bit bif mov",name)?;
+        vector(&mut ins,rd,bytes);
+        vector(&mut ins,rn,bytes);
+        if !copy { vector(&mut ins,rm,bytes); }
+        return Some(ins);
+    }
+    if size == 3 && !full { return None; }
+    if op != 16 && op != 17 && op != 6 { return None; }
+    let name = (if op == 6 { 4usize } else { 2*(op-16) })+unit(u);
+    let mut ins = start(address,word,b"add sub cmtst cmeq cmgt cmhi",name)?;
+    vector(&mut ins,rd,same);
+    vector(&mut ins,rn,same);
+    vector(&mut ins,rm,same);
+    Some(ins)
+}
+
+fn classified(address: u64, word: u32) -> Option<Instruction> uses alloc {
+    let group = bits(word,25,4);
+    if group == 8 || group == 9 { return immediates(address,word); }
+    if group == 10 || group == 11 { return branches(address,word); }
+    if group%4 != 1 && group%2 == 0 && group >= 4 { return transfers(address,word); }
+    if group%8 == 5 { return registers(address,word); }
+    if group%8 == 7 { return vectors(address,word); }
+    None
+}
+
+pub fn decode(address: u64, word: u32) -> Option<Instruction> {
+    if address%4 != 0 { return None; }
+    let ins = classified(address,word)?;
+    if ins.address != address || ins.word != word || ins.count > 4 { return None; }
+    Some(ins)
+}
+
+pub fn register_name(reg: usize) -> Option<Vec<u8>> {
+    if reg >= 512 { return None; }
+    let bank = reg/64;
+    let n = reg%64;
+    if n > 32 || (n == 32 && bank > 1) { return None; }
+    let mut out = writer();
+    if bank == 0 && n == 29 { put(&mut out,b"fp"); }
+    else if bank == 0 && n == 30 { put(&mut out,b"lr"); }
+    else if bank == 0 && n == 31 { put(&mut out,b"xzr"); }
+    else if bank == 0 && n == 32 { put(&mut out,b"sp"); }
+    else if bank == 1 && n == 31 { put(&mut out,b"wzr"); }
+    else if bank == 1 && n == 32 { put(&mut out,b"wsp"); }
+    else {
+        let letter = pick(b"x w v q d s h b",bank)?;
+        put(&mut out,&letter);
+        number(&mut out,n as u64);
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn field(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,n as u64);
+}
+
+fn quoted(out: &mut Writer, reg: usize) -> Option<()> uses alloc {
+    let text = register_name(reg)?;
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn integer(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out,b",");
+    if value >> 63 == 1 {
+        put(&mut out,b"-");
+        number(&mut out,0u64 -% value);
+    } else { number(&mut out,value); }
+}
+
+pub fn row(ins: &Instruction) -> Option<Vec<u8>> {
+    if ins.count > 4 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&ins.mnemonic);
+    put(&mut out,b"\"");
+    field(&mut out,ins.condition);
+    field(&mut out,if ins.update_flags { 1 } else { 0 });
+    field(&mut out,if ins.writeback { 1 } else { 0 });
+    field(&mut out,if ins.post_index { 1 } else { 0 });
+    put(&mut out,b",[");
+    for k in 0usize..ins.count {
+        if k >= 4 { return None; }
+        if k > 0 { put(&mut out,b","); }
+        if ins.kind[k] == 1 {
+            put(&mut out,b"[\"reg\",");
+            quoted(&mut out,ins.reg[k])?;
+            field(&mut out,ins.shift[k]);
+            field(&mut out,ins.amount[k]);
+            field(&mut out,ins.extend[k]);
+            field(&mut out,ins.lanes[k]);
+            field(&mut out,ins.element[k]);
+        } else if ins.kind[k] == 2 {
+            put(&mut out,b"[\"imm\"");
+            integer(&mut out,ins.value[k]);
+            field(&mut out,ins.shift[k]);
+            field(&mut out,ins.amount[k]);
+        } else {
+            put(&mut out,b"[\"mem\",");
+            quoted(&mut out,ins.reg[k])?;
+            put(&mut out,b",");
+            if ins.index > 0 { quoted(&mut out,ins.index-1)?; } else { put(&mut out,b"\"\""); }
+            integer(&mut out,ins.value[k]);
+            field(&mut out,ins.shift[k]);
+            field(&mut out,ins.amount[k]);
+            field(&mut out,ins.extend[k]);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

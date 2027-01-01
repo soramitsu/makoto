@@ -1,0 +1,1789 @@
+; trained_records
+put graph-all/Kamotsu.toml
+|[package]
+|name = "shortflow"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["flow"]
+|
+|[capabilities]
+|alloc = true
+put graph-all/learn.json
+|{
+|  "as": "flow::amounts",
+|  "attempts": [
+|    {
+|      "accepted": true,
+|      "optimization": null,
+|      "ranks": [
+|        0
+|      ]
+|    }
+|  ],
+|  "equivalence": {
+|    "candidate_digest": "a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0",
+|    "canonical_bytes": 11810,
+|    "domain": "all",
+|    "method": "core-identity-v1",
+|    "scope": "identical executable Core on all well-typed inputs with the same allocation outcomes",
+|    "status": "proved",
+|    "teacher_digest": "a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"
+|  },
+|  "input_sources": "sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b",
+|  "item": "flow::incoming",
+|  "model": {
+|    "activation": "clamp_u8",
+|    "aggregation": "incoming_sum",
+|    "architecture": "gnn",
+|    "edge_channels": 0,
+|    "edge_weights": [
+|      []
+|    ],
+|    "emission": {
+|      "above": 1,
+|      "below": 0,
+|      "feature": 0,
+|      "threshold": 5
+|    },
+|    "encoder": "hidden-graph",
+|    "family": "gnn",
+|    "hidden_width": 1,
+|    "hops": 1,
+|    "layers": [
+|      {
+|        "bias": [
+|          0
+|        ],
+|        "incoming": [
+|          [
+|            1
+|          ]
+|        ],
+|        "own": [
+|          [
+|            0
+|          ]
+|        ]
+|      }
+|    ],
+|    "max_error": 0,
+|    "max_hops": 1,
+|    "node_capacity": null,
+|    "node_channels": 1,
+|    "node_weights": [
+|      [
+|        1
+|      ]
+|    ],
+|    "observations": 16,
+|    "output_channels": 1,
+|    "output_fields": null,
+|    "output_length": "learned",
+|    "output_scope": "nodes",
+|    "readout": {
+|      "bias": [
+|        0
+|      ],
+|      "weights": [
+|        [
+|          1
+|        ]
+|      ]
+|    },
+|    "selected_trial": 0,
+|    "training_rows": 16,
+|    "trials": [
+|      {
+|        "capacity": 1,
+|        "family": "gnn",
+|        "hidden_width": 1,
+|        "hops": 1,
+|        "rank": 0,
+|        "rejection": null,
+|        "score": {
+|          "coordinates": 32,
+|          "exact": 16,
+|          "exact_coordinates": 32,
+|          "max_error": 0,
+|          "total_error": 0
+|        },
+|        "size": 1132
+|      }
+|    ],
+|    "variable_length": true
+|  },
+|  "optimize": "latency",
+|  "output_sources": "sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 64
+|  },
+|  "review_digest": "sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a",
+|  "schema": "makoto.learn.v1",
+|  "selected_attempt": 0,
+|  "selection": "static",
+|  "teacher_model": "sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0",
+|  "validation": {
+|    "candidate_steps": 2501,
+|    "coordinates": 32,
+|    "empty_outputs": 2,
+|    "exact": 16,
+|    "exact_coordinates": 32,
+|    "exact_lengths": 16,
+|    "exhaustive": false,
+|    "inputs": 16,
+|    "inputs_digest": "sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f",
+|    "max_error": 0,
+|    "output_rows": 32,
+|    "sampling": "provided",
+|    "teacher_steps": 2501,
+|    "total_error": 0
+|  }
+|}
+put graph-all/src/flow.mkt
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    // A vertex can contribute to a neighbor even when it emits no row.
+|    let mut totals = [0u8; 4096];
+|    let mut i: usize = 0;
+|    while i < src.len()
+|        invariant i <= src.len()
+|        decreases src.len() - i
+|    {
+|        let u = src[i] as usize;
+|        let v = dst[i] as usize;
+|        if u >= x.len() || v >= x.len() {
+|            return vec_new();
+|        }
+|        let sum = (totals[v] as u16) + (x[u] as u16);
+|        totals[v] = if sum > 255 { 255u8 } else { sum as u8 };
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let mut j: usize = 0;
+|    while j < x.len()
+|        invariant j <= x.len()
+|        decreases x.len() - j
+|    {
+|        if x[j] >= 5 {
+|            let ready = vec_try_reserve(&mut out, 1);
+|            if !ready {
+|                return vec_new();
+|            }
+|            vec_push(&mut out, totals[j]);
+|        }
+|        j = j + 1;
+|    }
+|    out
+|}
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    let mut learnresult0 = [0u8; 4096];
+|    let mut learnedge0: usize = 0;
+|    while learnedge0 < src.len()
+|        invariant learnedge0 <= src.len()
+|        decreases src.len() - learnedge0
+|    {
+|        let learnfrom0 = src[learnedge0] as usize;
+|        let learnto0 = dst[learnedge0] as usize;
+|        if learnfrom0 >= x.len() || learnto0 >= x.len() {
+|            return vec_new();
+|        }
+|        let learnnew0c0 = (learnresult0[learnto0] as u16) + (x[learnfrom0] as u16);
+|        learnresult0[learnto0] = if learnnew0c0 > 255 { 255u8 } else { learnnew0c0 as u8 };
+|        learnedge0 = learnedge0 + 1;
+|    }
+|    let mut learnout: Vec<u8> = vec_new();
+|    let mut learnrow: usize = 0;
+|    while learnrow < x.len()
+|        invariant learnrow <= x.len()
+|        decreases x.len() - learnrow
+|    {
+|        if x[learnrow] >= 5 {
+|            let learnspace0 = vec_try_reserve(&mut learnout, 1);
+|            if !learnspace0 {
+|                return vec_new();
+|            }
+|            vec_push(&mut learnout, learnresult0[learnrow]);
+|        }
+|        learnrow = learnrow + 1;
+|    }
+|    learnout
+|}
+put graph-all/src/flow.spec.mkt
+|/// One incoming total for each vertex whose reading is at least five.
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|example incoming([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example incoming([4], [0], [0]) admits [];
+|example incoming([], [], []) forbids [0];
+|example amounts([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example amounts([4], [0], [0]) admits [];
+|example amounts([], [], []) forbids [0];
+run graph-all
+arg learn
+arg --check-equivalence
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equivalence on all well-typed inputs by executable Core identity.
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":-1,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"changed","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11811,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"changed","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: invalid equivalence domain: invalid type: string "changed", expected internally tagged enum Domain
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"changed","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"changed","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"changed","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: learn.json has no unique equivalence proof
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"changed"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-all/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"candidate_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","canonical_bytes":11810,"domain":"all","method":"core-identity-v1","scope":"identical executable Core on all well-typed inputs with the same allocation outcomes","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1132}],"variable_length":true},"optimize":"latency","output_sources":"sha256:3bcd46ae2e31f966eedd50cf5a9b6e7eb5ebca4e8a30b5931cf3824214b45812","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equivalence on all well-typed inputs by executable Core identity.
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:72d468c9bc6ee31f7f683158c4996084b08b42dcab9c3c8d93cf34553ac718ab)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+none
+run graph-all
+arg learn
+arg --check-equivalence
+arg --equivalence
+arg full-state
+exit 1
+out
+err
+|error[K0603]: recorded equivalence mode or observations differ from the request
+none
+run graph-all
+arg learn
+arg --check-refinement
+exit 1
+out
+err
+|error[K0603]: learn.json has no unique refinement proof
+none
+put graph-all/src/flow.mkt
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    // A vertex can contribute to a neighbor even when it emits no row.
+|    let mut totals = [0u8; 4096];
+|    let mut i: usize = 0;
+|    while i < src.len()
+|        invariant i <= src.len()
+|        decreases src.len() - i
+|    {
+|        let u = src[i] as usize;
+|        let v = dst[i] as usize;
+|        if u >= x.len() || v >= x.len() {
+|            return vec_new();
+|        }
+|        let sum = (totals[v] as u16) + (x[u] as u16);
+|        totals[v] = if sum > 255 { 255u8 } else { sum as u8 };
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let mut j: usize = 0;
+|    while j < x.len()
+|        invariant j <= x.len()
+|        decreases x.len() - j
+|    {
+|        if x[j] >= 6 {
+|            let ready = vec_try_reserve(&mut out, 1);
+|            if !ready {
+|                return vec_new();
+|            }
+|            vec_push(&mut out, totals[j]);
+|        }
+|        j = j + 1;
+|    }
+|    out
+|}
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    let mut learnresult0 = [0u8; 4096];
+|    let mut learnedge0: usize = 0;
+|    while learnedge0 < src.len()
+|        invariant learnedge0 <= src.len()
+|        decreases src.len() - learnedge0
+|    {
+|        let learnfrom0 = src[learnedge0] as usize;
+|        let learnto0 = dst[learnedge0] as usize;
+|        if learnfrom0 >= x.len() || learnto0 >= x.len() {
+|            return vec_new();
+|        }
+|        let learnnew0c0 = (learnresult0[learnto0] as u16) + (x[learnfrom0] as u16);
+|        learnresult0[learnto0] = if learnnew0c0 > 255 { 255u8 } else { learnnew0c0 as u8 };
+|        learnedge0 = learnedge0 + 1;
+|    }
+|    let mut learnout: Vec<u8> = vec_new();
+|    let mut learnrow: usize = 0;
+|    while learnrow < x.len()
+|        invariant learnrow <= x.len()
+|        decreases x.len() - learnrow
+|    {
+|        if x[learnrow] >= 5 {
+|            let learnspace0 = vec_try_reserve(&mut learnout, 1);
+|            if !learnspace0 {
+|                return vec_new();
+|            }
+|            vec_push(&mut learnout, learnresult0[learnrow]);
+|        }
+|        learnrow = learnrow + 1;
+|    }
+|    learnout
+|}
+run graph-all
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:e6bed9f8f0dbfa7291acf48ed0f710205e6a68f0a1392c58f08953906ef8d31a)
+|error[K0603]: equivalence source mismatch: the package has changed
+none
+put tree-all/Kamotsu.toml
+|[package]
+|name = "treemarks"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["tree"]
+|
+|[capabilities]
+|alloc = true
+put tree-all/learn.json
+|{
+|  "as": "tree::both",
+|  "attempts": [
+|    {
+|      "accepted": true,
+|      "optimization": null,
+|      "ranks": [
+|        0
+|      ]
+|    }
+|  ],
+|  "equivalence": {
+|    "candidate_digest": "a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079",
+|    "canonical_bytes": 15996,
+|    "domain": "all",
+|    "method": "core-identity-v1",
+|    "scope": "identical executable Core on all well-typed inputs with the same allocation outcomes",
+|    "status": "proved",
+|    "teacher_digest": "a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079"
+|  },
+|  "input_sources": "sha256:b27b73f5f295610bd7f81cc9bfd1f68b45c0aac16d3137f84f1800c4199b8503",
+|  "item": "tree::labels",
+|  "model": {
+|    "activation": "clamp_u8",
+|    "architecture": "fold",
+|    "bias": [
+|      0,
+|      0
+|    ],
+|    "child_weights": [
+|      [
+|        [
+|          1,
+|          0
+|        ],
+|        [
+|          0,
+|          1
+|        ]
+|      ],
+|      [
+|        [
+|          1,
+|          0
+|        ],
+|        [
+|          0,
+|          1
+|        ]
+|      ]
+|    ],
+|    "emission": {
+|      "above": 2,
+|      "below": 0,
+|      "feature": 0,
+|      "threshold": 5
+|    },
+|    "encoder": "hidden-fold",
+|    "family": "fold",
+|    "features": [
+|      "supply",
+|      "demand"
+|    ],
+|    "hidden_width": 2,
+|    "links": [
+|      "left",
+|      "right"
+|    ],
+|    "max_error": 0,
+|    "observations": 16,
+|    "output_channels": 2,
+|    "output_fields": null,
+|    "output_length": "learned",
+|    "output_order": "postorder",
+|    "output_scope": "nodes",
+|    "payload_weights": [
+|      [
+|        1,
+|        0
+|      ],
+|      [
+|        0,
+|        1
+|      ]
+|    ],
+|    "readout": {
+|      "bias": [
+|        0,
+|        0
+|      ],
+|      "weights": [
+|        [
+|          1,
+|          0
+|        ],
+|        [
+|          0,
+|          1
+|        ]
+|      ]
+|    },
+|    "selected_trial": 0,
+|    "subtree_teacher_steps": 2299,
+|    "training_nodes": 38,
+|    "trials": [
+|      {
+|        "capacity": 2,
+|        "family": "fold",
+|        "hidden_width": 2,
+|        "rank": 0,
+|        "rejection": null,
+|        "score": {
+|          "coordinates": 96,
+|          "exact": 16,
+|          "exact_coordinates": 96,
+|          "max_error": 0,
+|          "total_error": 0
+|        },
+|        "size": 1745
+|      }
+|    ],
+|    "variable_length": true
+|  },
+|  "optimize": "latency",
+|  "output_sources": "sha256:2e5624c0ee2ddcc090ec36038e6999623b0e6ec5c066b5e56b6b0a1a3f0e268c",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 62
+|  },
+|  "review_digest": "sha256:3ed4202a56a3cf4cba18bc033bcb38fc10d95a1bcb45178f52438b944ac73daa",
+|  "schema": "makoto.learn.v1",
+|  "selected_attempt": 0,
+|  "selection": "static",
+|  "teacher_model": "sha256:a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079",
+|  "validation": {
+|    "candidate_steps": 2299,
+|    "coordinates": 96,
+|    "empty_outputs": 3,
+|    "exact": 16,
+|    "exact_coordinates": 96,
+|    "exact_lengths": 16,
+|    "exhaustive": false,
+|    "inputs": 16,
+|    "inputs_digest": "sha256:b9ab24acdcff603dee2d6ad70e715765acdc7bf4d9bc1c2132d442f15ce8fa88",
+|    "max_error": 0,
+|    "output_rows": 48,
+|    "sampling": "provided",
+|    "teacher_steps": 2299,
+|    "total_error": 0
+|  }
+|}
+put tree-all/src/tree.mkt
+|fn visit_labels(n: &Tree, fuel: u64, out: &mut Vec<[u8; 2]>) -> u64
+|    uses alloc
+|    decreases fuel
+|{
+|    if fuel == 0 {
+|        return 0;
+|    }
+|    let left = match n.left {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if left == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let right = match n.right {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if right == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let a = (n.supply as u64) + (left & 255u64) + (right & 255u64);
+|    let b = (n.demand as u64) + ((left >> 8) & 255u64) + ((right >> 8) & 255u64);
+|    let have = if a > 255 { 255u8 } else { a as u8 };
+|    let want = if b > 255 { 255u8 } else { b as u8 };
+|    // Test the local reading. The returned state still includes every child.
+|    if n.supply >= 5 {
+|        let ready = vec_try_reserve(&mut out, 1);
+|        if !ready {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|        let more = vec_try_reserve(&mut out, 1);
+|        if !more {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|    }
+|    (have as u64) + (want as u64) * 256u64
+|}
+|
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]> {
+|    let mut out: Vec<[u8; 2]> = vec_new();
+|    let state = visit_labels(&n, u64::MAX, &mut out);
+|    if state == u64::MAX {
+|        return vec_new();
+|    }
+|    if (match n.left {
+|        Some(_) => false,
+|        None => true,
+|    })
+|        && (match n.right {
+|            Some(_) => false,
+|            None => true,
+|        })
+|        && out.len() > 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]> {
+|    let mut learnoutput: Vec<[u8; 2]> = vec_new();
+|
+|    let learnstate = learnfold(&n, u64::MAX, &mut learnoutput);
+|    if learnstate == u64::MAX {
+|        return vec_new();
+|    }
+|    if (match n.left {
+|        Some(_) => false,
+|        None => true,
+|    })
+|        && (match n.right {
+|            Some(_) => false,
+|            None => true,
+|        })
+|        && learnoutput.len() > 2 {
+|        return vec_new();
+|    }
+|    learnoutput
+|}
+|
+|fn learnfold(node: &Tree, remaining: u64, output: &mut Vec<[u8; 2]>) -> u64
+|    uses alloc
+|    decreases remaining
+|{
+|    if remaining == 0 {
+|        return 0u64;
+|    }
+|    let learnchild0 = match node.left {
+|        Some(learnnext) => learnfold(&(*learnnext), remaining - 1, &mut output),
+|        None => 0u64,
+|    };
+|    if learnchild0 == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let learnchild1 = match node.right {
+|        Some(learnnext) => learnfold(&(*learnnext), remaining - 1, &mut output),
+|        None => 0u64,
+|    };
+|    if learnchild1 == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let learnchannel0 = (node.supply as u64) + (learnchild0 & 255u64) + (learnchild1 & 255u64);
+|    let learnchannel1 = (node.demand as u64)
+|        + ((learnchild0 >> 8) & 255u64)
+|        + ((learnchild1 >> 8) & 255u64);
+|    let learnchannel0byte = if learnchannel0 > 255 { 255u8 } else { learnchannel0 as u8 };
+|    let learnchannel1byte = if learnchannel1 > 255 { 255u8 } else { learnchannel1 as u8 };
+|    if node.supply >= 5 {
+|        let learnspace0 = vec_try_reserve(&mut output, 1);
+|        if !learnspace0 {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut output, [learnchannel0byte, learnchannel1byte]);
+|        let learnspace1 = vec_try_reserve(&mut output, 1);
+|        if !learnspace1 {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut output, [learnchannel0byte, learnchannel1byte]);
+|    }
+|    (learnchannel0byte as u64) + (learnchannel1byte as u64) * 256u64
+|}
+put tree-all/src/tree.spec.mkt
+|pub struct Tree {
+|    pub supply: u8,
+|    pub demand: u8,
+|    pub left: Option<Box<Tree>>,
+|    pub right: Option<Box<Tree>>,
+|}
+|
+|/// Emit each qualifying subtotal twice after visiting both children.
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|example labels(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+|example both(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+run tree-all
+arg learn
+arg --check-equivalence
+exit 0
+out
+|tree::labels → tree::both. Proved equivalence on all well-typed inputs by executable Core identity.
+err
+|     Makotoc  front end checked treemarks 0.1.0 (3 source files; Core sha256:3223a91856af5ca0ab3f0bf033d8d22e1f4e0079569126cdfd32fed28909fe22)
+|     Kamotsu  native witnesses for treemarks: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+none
+put graph-domain/Kamotsu.toml
+|[package]
+|name = "shortflow"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["flow"]
+|
+|[capabilities]
+|alloc = true
+put graph-domain/learn.json
+|{
+|  "as": "flow::amounts",
+|  "attempts": [
+|    {
+|      "accepted": true,
+|      "optimization": null,
+|      "ranks": [
+|        0
+|      ]
+|    }
+|  ],
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6",
+|    "candidate_steps": 67260,
+|    "coordinates": 1044,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 3,
+|      "values": [
+|        0,
+|        4,
+|        5,
+|        9
+|      ]
+|    },
+|    "inputs": 728,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 1044,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0",
+|    "teacher_steps": 67260
+|  },
+|  "input_sources": "sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b",
+|  "item": "flow::incoming",
+|  "model": {
+|    "activation": "clamp_u8",
+|    "aggregation": "incoming_sum",
+|    "architecture": "gnn",
+|    "edge_channels": 0,
+|    "edge_weights": [
+|      []
+|    ],
+|    "emission": {
+|      "above": 1,
+|      "below": 0,
+|      "feature": 0,
+|      "threshold": 5
+|    },
+|    "encoder": "hidden-graph",
+|    "family": "gnn",
+|    "hidden_width": 1,
+|    "hops": 1,
+|    "layers": [
+|      {
+|        "bias": [
+|          0
+|        ],
+|        "incoming": [
+|          [
+|            1
+|          ]
+|        ],
+|        "own": [
+|          [
+|            0
+|          ]
+|        ]
+|      }
+|    ],
+|    "max_error": 0,
+|    "max_hops": 1,
+|    "node_capacity": null,
+|    "node_channels": 1,
+|    "node_weights": [
+|      [
+|        1
+|      ]
+|    ],
+|    "observations": 16,
+|    "output_channels": 1,
+|    "output_fields": null,
+|    "output_length": "learned",
+|    "output_scope": "nodes",
+|    "readout": {
+|      "bias": [
+|        0
+|      ],
+|      "weights": [
+|        [
+|          1
+|        ]
+|      ]
+|    },
+|    "selected_trial": 0,
+|    "training_rows": 16,
+|    "trials": [
+|      {
+|        "capacity": 1,
+|        "family": "gnn",
+|        "hidden_width": 1,
+|        "hops": 1,
+|        "rank": 0,
+|        "rejection": null,
+|        "score": {
+|          "coordinates": 32,
+|          "exact": 16,
+|          "exact_coordinates": 32,
+|          "max_error": 0,
+|          "total_error": 0
+|        },
+|        "size": 1162
+|      }
+|    ],
+|    "variable_length": true
+|  },
+|  "optimize": "latency",
+|  "output_sources": "sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 64
+|  },
+|  "review_digest": "sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a",
+|  "schema": "makoto.learn.v1",
+|  "selected_attempt": 0,
+|  "selection": "static",
+|  "teacher_model": "sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0",
+|  "validation": {
+|    "candidate_steps": 2501,
+|    "coordinates": 32,
+|    "empty_outputs": 2,
+|    "exact": 16,
+|    "exact_coordinates": 32,
+|    "exact_lengths": 16,
+|    "exhaustive": false,
+|    "inputs": 16,
+|    "inputs_digest": "sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f",
+|    "max_error": 0,
+|    "output_rows": 32,
+|    "sampling": "provided",
+|    "teacher_steps": 2501,
+|    "total_error": 0
+|  }
+|}
+put graph-domain/src/flow.mkt
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    // A vertex can contribute to a neighbor even when it emits no row.
+|    let mut totals = [0u8; 4096];
+|    let mut i: usize = 0;
+|    while i < src.len()
+|        invariant i <= src.len()
+|        decreases src.len() - i
+|    {
+|        let u = src[i] as usize;
+|        let v = dst[i] as usize;
+|        if u >= x.len() || v >= x.len() {
+|            return vec_new();
+|        }
+|        let sum = (totals[v] as u16) + (x[u] as u16);
+|        totals[v] = if sum > 255 { 255u8 } else { sum as u8 };
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let mut j: usize = 0;
+|    while j < x.len()
+|        invariant j <= x.len()
+|        decreases x.len() - j
+|    {
+|        if x[j] >= 5 {
+|            let ready = vec_try_reserve(&mut out, 1);
+|            if !ready {
+|                return vec_new();
+|            }
+|            vec_push(&mut out, totals[j]);
+|        }
+|        j = j + 1;
+|    }
+|    out
+|}
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return incoming(&x, &src, &dst);
+|    }
+|    let mut learnresult0 = [0u8; 4096];
+|    let mut learnedge0: usize = 0;
+|    while learnedge0 < src.len()
+|        invariant learnedge0 <= src.len()
+|        decreases src.len() - learnedge0
+|    {
+|        let learnfrom0 = src[learnedge0] as usize;
+|        let learnto0 = dst[learnedge0] as usize;
+|        if learnfrom0 >= x.len() || learnto0 >= x.len() {
+|            return incoming(&x, &src, &dst);
+|        }
+|        let learnnew0c0 = (learnresult0[learnto0] as u16) + (x[learnfrom0] as u16);
+|        learnresult0[learnto0] = if learnnew0c0 > 255 { 255u8 } else { learnnew0c0 as u8 };
+|        learnedge0 = learnedge0 + 1;
+|    }
+|    let mut learnout: Vec<u8> = vec_new();
+|    let mut learnrow: usize = 0;
+|    while learnrow < x.len()
+|        invariant learnrow <= x.len()
+|        decreases x.len() - learnrow
+|    {
+|        if x[learnrow] >= 5 {
+|            let learnspace0 = vec_try_reserve(&mut learnout, 1);
+|            if !learnspace0 {
+|                return vec_new();
+|            }
+|            vec_push(&mut learnout, learnresult0[learnrow]);
+|        }
+|        learnrow = learnrow + 1;
+|    }
+|    learnout
+|}
+put graph-domain/src/flow.spec.mkt
+|/// One incoming total for each vertex whose reading is at least five.
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|example incoming([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example incoming([4], [0], [0]) admits [];
+|example incoming([], [], []) forbids [0];
+|example amounts([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example amounts([4], [0], [0]) admits [];
+|example amounts([], [], []) forbids [0];
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equivalence on all 728 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":-1,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: invalid selection for this equivalence proof
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"changed","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"changed","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67261,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1045,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: invalid equivalence domain: missing field `kind`
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":729,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"changed","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1045,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"changed","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"changed","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: learn.json has no unique equivalence proof
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"changed","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67261},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put graph-domain/learn.json
+>{"as":"flow::amounts","attempts":[{"accepted":true,"optimization":null,"ranks":[0]}],"equivalence":{"allocation":"no injected failures, successful results only, capacity ignored","candidate_digest":"5bbed4a93f2d2f15f438eb0829e4ada7eb2a4e544fa868aacaef165ee08b91c6","candidate_steps":67260,"coordinates":1044,"domain":{"kind":"graph","max_edges":1,"max_nodes":3,"values":[0,4,5,9]},"inputs":728,"method":"exhaustive-interpreter-v1","output_rows":1044,"scope":"returned row count, order and contents on the declared finite domain","status":"proved","teacher_digest":"a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","teacher_steps":67260},"input_sources":"sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b","item":"flow::incoming","model":{"activation":"clamp_u8","aggregation":"incoming_sum","architecture":"gnn","edge_channels":0,"edge_weights":[[]],"emission":{"above":1,"below":0,"feature":0,"threshold":5},"encoder":"hidden-graph","family":"gnn","hidden_width":1,"hops":1,"layers":[{"bias":[0],"incoming":[[1]],"own":[[0]]}],"max_error":0,"max_hops":1,"node_capacity":null,"node_channels":1,"node_weights":[[1]],"observations":16,"output_channels":1,"output_fields":null,"output_length":"learned","output_scope":"nodes","readout":{"bias":[0],"weights":[[1]]},"selected_trial":0,"training_rows":16,"trials":[{"capacity":1,"family":"gnn","hidden_width":1,"hops":1,"rank":0,"rejection":null,"score":{"coordinates":32,"exact":16,"exact_coordinates":32,"max_error":0,"total_error":0},"size":1162}],"variable_length":true},"optimize":"latency","output_sources":"sha256:ef07056c3380e8b52e3b9a65414ba65b3744bedfa486bd0cb2bbce564f3fc85c","proof":{"assumptions":0,"obligations":64},"review_digest":"sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a","schema":"makoto.learn.v1","selected_attempt":0,"selection":"static","teacher_model":"sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0","validation":{"candidate_steps":2501,"coordinates":32,"empty_outputs":2,"exact":16,"exact_coordinates":32,"exact_lengths":16,"exhaustive":false,"inputs":16,"inputs_digest":"sha256:918da89707c0932298bb71c7936a522cbd28168c114c6fc8492406336a47b76f","max_error":0,"output_rows":32,"sampling":"provided","teacher_steps":2501,"total_error":0}}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equivalence on all 728 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:999db856dd106a55d00f179326214b75f9cd1307fa20168af94e64f29a6b6e51)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 64 obligations (makoto-linear/4)
+none
+run graph-domain
+arg learn
+arg --check-equivalence
+arg --equivalence
+arg full-state
+exit 1
+out
+err
+|error[K0603]: recorded equivalence mode or observations differ from the request
+none
+run graph-domain
+arg learn
+arg --check-refinement
+exit 1
+out
+err
+|error[K0603]: learn.json has no unique refinement proof
+none
+put graph-domain/src/flow.mkt
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    // A vertex can contribute to a neighbor even when it emits no row.
+|    let mut totals = [0u8; 4096];
+|    let mut i: usize = 0;
+|    while i < src.len()
+|        invariant i <= src.len()
+|        decreases src.len() - i
+|    {
+|        let u = src[i] as usize;
+|        let v = dst[i] as usize;
+|        if u >= x.len() || v >= x.len() {
+|            return vec_new();
+|        }
+|        let sum = (totals[v] as u16) + (x[u] as u16);
+|        totals[v] = if sum > 255 { 255u8 } else { sum as u8 };
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let mut j: usize = 0;
+|    while j < x.len()
+|        invariant j <= x.len()
+|        decreases x.len() - j
+|    {
+|        if x[j] >= 6 {
+|            let ready = vec_try_reserve(&mut out, 1);
+|            if !ready {
+|                return vec_new();
+|            }
+|            vec_push(&mut out, totals[j]);
+|        }
+|        j = j + 1;
+|    }
+|    out
+|}
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return incoming(&x, &src, &dst);
+|    }
+|    let mut learnresult0 = [0u8; 4096];
+|    let mut learnedge0: usize = 0;
+|    while learnedge0 < src.len()
+|        invariant learnedge0 <= src.len()
+|        decreases src.len() - learnedge0
+|    {
+|        let learnfrom0 = src[learnedge0] as usize;
+|        let learnto0 = dst[learnedge0] as usize;
+|        if learnfrom0 >= x.len() || learnto0 >= x.len() {
+|            return incoming(&x, &src, &dst);
+|        }
+|        let learnnew0c0 = (learnresult0[learnto0] as u16) + (x[learnfrom0] as u16);
+|        learnresult0[learnto0] = if learnnew0c0 > 255 { 255u8 } else { learnnew0c0 as u8 };
+|        learnedge0 = learnedge0 + 1;
+|    }
+|    let mut learnout: Vec<u8> = vec_new();
+|    let mut learnrow: usize = 0;
+|    while learnrow < x.len()
+|        invariant learnrow <= x.len()
+|        decreases x.len() - learnrow
+|    {
+|        if x[learnrow] >= 5 {
+|            let learnspace0 = vec_try_reserve(&mut learnout, 1);
+|            if !learnspace0 {
+|                return vec_new();
+|            }
+|            vec_push(&mut learnout, learnresult0[learnrow]);
+|        }
+|        learnrow = learnrow + 1;
+|    }
+|    learnout
+|}
+run graph-domain
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:7da9e0474c1b5302536109a230f568561606fb42189fbc1765b136a85dcb9c11)
+|error[K0603]: equivalence source mismatch: the package has changed
+none
+put tree-domain/Kamotsu.toml
+|[package]
+|name = "treemarks"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["tree"]
+|
+|[capabilities]
+|alloc = true
+put tree-domain/learn.json
+|{
+|  "as": "tree::both",
+|  "attempts": [
+|    {
+|      "accepted": true,
+|      "optimization": null,
+|      "ranks": [
+|        0
+|      ]
+|    }
+|  ],
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079",
+|    "candidate_steps": 59208,
+|    "coordinates": 2056,
+|    "domain": {
+|      "kind": "tree",
+|      "max_nodes": 3,
+|      "values": [
+|        0,
+|        5
+|      ]
+|    },
+|    "inputs": 356,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 1028,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079",
+|    "teacher_steps": 59208
+|  },
+|  "input_sources": "sha256:b27b73f5f295610bd7f81cc9bfd1f68b45c0aac16d3137f84f1800c4199b8503",
+|  "item": "tree::labels",
+|  "model": {
+|    "activation": "clamp_u8",
+|    "architecture": "fold",
+|    "bias": [
+|      0,
+|      0
+|    ],
+|    "child_weights": [
+|      [
+|        [
+|          1,
+|          0
+|        ],
+|        [
+|          0,
+|          1
+|        ]
+|      ],
+|      [
+|        [
+|          1,
+|          0
+|        ],
+|        [
+|          0,
+|          1
+|        ]
+|      ]
+|    ],
+|    "emission": {
+|      "above": 2,
+|      "below": 0,
+|      "feature": 0,
+|      "threshold": 5
+|    },
+|    "encoder": "hidden-fold",
+|    "family": "fold",
+|    "features": [
+|      "supply",
+|      "demand"
+|    ],
+|    "hidden_width": 2,
+|    "links": [
+|      "left",
+|      "right"
+|    ],
+|    "max_error": 0,
+|    "observations": 16,
+|    "output_channels": 2,
+|    "output_fields": null,
+|    "output_length": "learned",
+|    "output_order": "postorder",
+|    "output_scope": "nodes",
+|    "payload_weights": [
+|      [
+|        1,
+|        0
+|      ],
+|      [
+|        0,
+|        1
+|      ]
+|    ],
+|    "readout": {
+|      "bias": [
+|        0,
+|        0
+|      ],
+|      "weights": [
+|        [
+|          1,
+|          0
+|        ],
+|        [
+|          0,
+|          1
+|        ]
+|      ]
+|    },
+|    "selected_trial": 0,
+|    "subtree_teacher_steps": 2299,
+|    "training_nodes": 38,
+|    "trials": [
+|      {
+|        "capacity": 2,
+|        "family": "fold",
+|        "hidden_width": 2,
+|        "rank": 0,
+|        "rejection": null,
+|        "score": {
+|          "coordinates": 96,
+|          "exact": 16,
+|          "exact_coordinates": 96,
+|          "max_error": 0,
+|          "total_error": 0
+|        },
+|        "size": 1745
+|      }
+|    ],
+|    "variable_length": true
+|  },
+|  "optimize": "latency",
+|  "output_sources": "sha256:2e5624c0ee2ddcc090ec36038e6999623b0e6ec5c066b5e56b6b0a1a3f0e268c",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 62
+|  },
+|  "review_digest": "sha256:3ed4202a56a3cf4cba18bc033bcb38fc10d95a1bcb45178f52438b944ac73daa",
+|  "schema": "makoto.learn.v1",
+|  "selected_attempt": 0,
+|  "selection": "static",
+|  "teacher_model": "sha256:a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079",
+|  "validation": {
+|    "candidate_steps": 2299,
+|    "coordinates": 96,
+|    "empty_outputs": 3,
+|    "exact": 16,
+|    "exact_coordinates": 96,
+|    "exact_lengths": 16,
+|    "exhaustive": false,
+|    "inputs": 16,
+|    "inputs_digest": "sha256:b9ab24acdcff603dee2d6ad70e715765acdc7bf4d9bc1c2132d442f15ce8fa88",
+|    "max_error": 0,
+|    "output_rows": 48,
+|    "sampling": "provided",
+|    "teacher_steps": 2299,
+|    "total_error": 0
+|  }
+|}
+put tree-domain/src/tree.mkt
+|fn visit_labels(n: &Tree, fuel: u64, out: &mut Vec<[u8; 2]>) -> u64
+|    uses alloc
+|    decreases fuel
+|{
+|    if fuel == 0 {
+|        return 0;
+|    }
+|    let left = match n.left {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if left == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let right = match n.right {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if right == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let a = (n.supply as u64) + (left & 255u64) + (right & 255u64);
+|    let b = (n.demand as u64) + ((left >> 8) & 255u64) + ((right >> 8) & 255u64);
+|    let have = if a > 255 { 255u8 } else { a as u8 };
+|    let want = if b > 255 { 255u8 } else { b as u8 };
+|    // Test the local reading. The returned state still includes every child.
+|    if n.supply >= 5 {
+|        let ready = vec_try_reserve(&mut out, 1);
+|        if !ready {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|        let more = vec_try_reserve(&mut out, 1);
+|        if !more {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|    }
+|    (have as u64) + (want as u64) * 256u64
+|}
+|
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]> {
+|    let mut out: Vec<[u8; 2]> = vec_new();
+|    let state = visit_labels(&n, u64::MAX, &mut out);
+|    if state == u64::MAX {
+|        return vec_new();
+|    }
+|    if (match n.left {
+|        Some(_) => false,
+|        None => true,
+|    })
+|        && (match n.right {
+|            Some(_) => false,
+|            None => true,
+|        })
+|        && out.len() > 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]> {
+|    let mut learnoutput: Vec<[u8; 2]> = vec_new();
+|
+|    let learnstate = learnfold(&n, u64::MAX, &mut learnoutput);
+|    if learnstate == u64::MAX {
+|        return vec_new();
+|    }
+|    if (match n.left {
+|        Some(_) => false,
+|        None => true,
+|    })
+|        && (match n.right {
+|            Some(_) => false,
+|            None => true,
+|        })
+|        && learnoutput.len() > 2 {
+|        return vec_new();
+|    }
+|    learnoutput
+|}
+|
+|fn learnfold(node: &Tree, remaining: u64, output: &mut Vec<[u8; 2]>) -> u64
+|    uses alloc
+|    decreases remaining
+|{
+|    if remaining == 0 {
+|        return 0u64;
+|    }
+|    let learnchild0 = match node.left {
+|        Some(learnnext) => learnfold(&(*learnnext), remaining - 1, &mut output),
+|        None => 0u64,
+|    };
+|    if learnchild0 == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let learnchild1 = match node.right {
+|        Some(learnnext) => learnfold(&(*learnnext), remaining - 1, &mut output),
+|        None => 0u64,
+|    };
+|    if learnchild1 == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let learnchannel0 = (node.supply as u64) + (learnchild0 & 255u64) + (learnchild1 & 255u64);
+|    let learnchannel1 = (node.demand as u64)
+|        + ((learnchild0 >> 8) & 255u64)
+|        + ((learnchild1 >> 8) & 255u64);
+|    let learnchannel0byte = if learnchannel0 > 255 { 255u8 } else { learnchannel0 as u8 };
+|    let learnchannel1byte = if learnchannel1 > 255 { 255u8 } else { learnchannel1 as u8 };
+|    if node.supply >= 5 {
+|        let learnspace0 = vec_try_reserve(&mut output, 1);
+|        if !learnspace0 {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut output, [learnchannel0byte, learnchannel1byte]);
+|        let learnspace1 = vec_try_reserve(&mut output, 1);
+|        if !learnspace1 {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut output, [learnchannel0byte, learnchannel1byte]);
+|    }
+|    (learnchannel0byte as u64) + (learnchannel1byte as u64) * 256u64
+|}
+put tree-domain/src/tree.spec.mkt
+|pub struct Tree {
+|    pub supply: u8,
+|    pub demand: u8,
+|    pub left: Option<Box<Tree>>,
+|    pub right: Option<Box<Tree>>,
+|}
+|
+|/// Emit each qualifying subtotal twice after visiting both children.
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|example labels(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+|example both(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+run tree-domain
+arg learn
+arg --check-equivalence
+exit 0
+out
+|tree::labels → tree::both. Proved equivalence on all 356 inputs in the declared finite tree domain.
+err
+|     Makotoc  front end checked treemarks 0.1.0 (3 source files; Core sha256:3223a91856af5ca0ab3f0bf033d8d22e1f4e0079569126cdfd32fed28909fe22)
+|     Kamotsu  native witnesses for treemarks: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+none

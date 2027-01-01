@@ -1,0 +1,298 @@
+use ml_buffer::Buffer;
+use ml_category::Category;
+use ml_date_moment::count;
+use ml_date_steps::{begins, periods};
+use ml_date_write::put_period;
+use ml_table::{fitted, Values, add_integers, category, empty, sealed};
+use ml_table_aggregate::{Aggregate, aggregate};
+use ml_table_columns::copy;
+use ml_table_group::{Groups, group, grouped};
+use ml_table_rows::{chosen, copied_mask, positions, take, take_or_missing};
+use ml_texts::{Texts, append, none};
+use ml_vec::{copied, filled, push};
+
+/// The numbers of the periods of column `time`.
+fn numbers(t: &Table, time: usize, u: Unit, step: Step) -> Result<Vec<i64>, Error>
+    uses alloc
+    ensures time >= t.columns.len() ==> is_err(result)
+{
+    if time >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    match t.columns[time].values {
+        Values::Integer(x) => periods(&x, &t.columns[time].valid, u, step),
+        _ => Err(Error::Domain),
+    }
+}
+
+/// The groups of equal numbers, in order. Groups and first rows are those of `ml_table_group`.
+fn groups_of(n: &[i64]) -> Result<Groups, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => grouped(g),
+        Err(_) => true,
+    }
+{
+    let mut one = empty();
+    add_integers(&mut one, "", copied(&n)?)?;
+    let only: [usize; 1] = [0];
+    group(&one, &only)
+}
+
+/// For each period from the first to the last its place among those with rows, or the number of
+/// these when it has none.
+fn places(numbers: &[i64], gaps: bool, most: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..numbers.len() {
+        if gaps && i > 0 {
+            let empty_ones: i64 = numbers[i] -% numbers[i - 1] -% 1;
+            if empty_ones < 0 || empty_ones as% usize > most {
+                return Err(Error::Limit);
+            }
+            for _k in 0..empty_ones as% usize {
+                push(&mut out, numbers.len())?;
+            }
+        }
+        if out.len() >= most {
+            return Err(Error::Limit);
+        }
+        push(&mut out, i)?;
+    }
+    Ok(out)
+}
+
+/// The beginnings of the periods that `at` lists.
+fn beginnings(numbers: &[i64], at: &[usize], u: Unit, step: Step) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    let mut n: i64 = if numbers.len() > 0 { numbers[0] } else { 0 };
+    for i in 0..at.len() {
+        if at[i] < numbers.len() {
+            n = numbers[at[i]];
+        }
+        match count(begins(n, step)?, u) {
+            Some(x) => push(&mut out, x)?,
+            None => {
+                return Err(Error::Domain);
+            }
+        }
+        n = n +% 1;
+    }
+    Ok(out)
+}
+
+/// Whether a statistic of nothing is 0.
+fn counts(a: Aggregate) -> bool {
+    match a {
+        Aggregate::Count => true,
+        Aggregate::Missing => true,
+        Aggregate::Distinct => true,
+        Aggregate::Sum => true,
+        _ => false,
+    }
+}
+
+/// Set the entries of the periods without rows.
+fn cleared<T: Copy>(x: &[T], at: &[usize], groups: usize, zero: T) -> Result<Vec<T>, Error>
+    uses alloc
+{
+    let mut y = copied(&x)?;
+    for i in 0..at.len() {
+        if at[i] >= groups && i < y.len() {
+            y[i] = zero;
+        }
+    }
+    Ok(y)
+}
+
+/// A mask in which the periods without rows are present.
+fn present_in(valid: &[bool], at: &[usize], groups: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut v = copied_mask(&valid)?;
+    for i in 0..at.len() {
+        if at[i] >= groups && i < v.len() {
+            v[i] = true;
+        }
+    }
+    Ok(v)
+}
+
+/// A column with 0 in the empty periods.
+fn settled(c: &Column, at: &[usize], groups: usize) -> Result<Column, Error>
+    uses alloc
+{
+    let valid = present_in(&c.valid, &at, groups)?;
+    let name = copied(&c.name)?;
+    match c.values {
+        Values::Integer(x) => {
+            let y = cleared(&x, &at, groups, 0i64)?;
+            Ok(Column { name: name, values: Values::Integer(y), valid: valid })
+        }
+        Values::Real(x) => {
+            let y = cleared(&x, &at, groups, 0.0)?;
+            Ok(Column { name: name, values: Values::Real(y), valid: valid })
+        }
+        _ => copy(&c),
+    }
+}
+
+/// The statistics of the periods with rows, and the numbers of these periods.
+struct Statistics {
+    table: Table,
+    numbers: Vec<i64>,
+}
+
+fn statistics(t: &Table, numbers: &[i64], wanted: &[Wanted]) -> Result<Statistics, Error>
+    uses alloc
+{
+    let g = groups_of(&numbers)?;
+    let found = aggregate(&t, &g, &wanted)?;
+    Ok(Statistics { table: found, numbers: chosen(&numbers, &g.firsts, 0i64)? })
+}
+
+pub fn resample(
+    t: &Table,
+    time: usize,
+    u: Unit,
+    step: Step,
+    wanted: &[Wanted],
+    gaps: bool,
+    most: usize,
+) -> Result<Table, Error> {
+    if time >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let out = resampled(&t, time, u, step, &wanted, gaps, most)?;
+    sealed(out)
+}
+
+fn resampled(
+    t: &Table,
+    time: usize,
+    u: Unit,
+    step: Step,
+    wanted: &[Wanted],
+    gaps: bool,
+    most: usize,
+) -> Result<Table, Error>
+    uses alloc
+{
+    let every = numbers(&t, time, u, step)?;
+    if time >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let rows = positions(&t.columns[time].valid)?;
+    let some = chosen(&every, &rows, 0i64)?;
+    let name = copied(&t.columns[time].name)?;
+    if rows.len() == t.columns[time].valid.len() {
+        let all = statistics(&t, &some, &wanted)?;
+        return spread(&all, name, u, step, &wanted, gaps, most);
+    }
+    let kept = take(&t, &rows)?;
+    let all = statistics(&kept, &some, &wanted)?;
+    spread(&all, name, u, step, &wanted, gaps, most)
+}
+
+/// A row for each period, the beginnings first.
+fn spread(
+    x: &Statistics,
+    name: Vec<u8>,
+    u: Unit,
+    step: Step,
+    wanted: &[Wanted],
+    gaps: bool,
+    most: usize,
+) -> Result<Table, Error>
+    uses alloc
+{
+    let at = places(&x.numbers, gaps, most)?;
+    let starts = beginnings(&x.numbers, &at, u, step)?;
+    let table = take_or_missing(&x.table, &at)?;
+    let known = filled(starts.len(), true)?;
+    let mut all: Vec<Column> = vec_new();
+    push(&mut all, Column { name: name, values: Values::Integer(starts), valid: known })?;
+    for i in 0..wanted.len() {
+        if i < table.columns.len() {
+            let c = if counts(wanted[i].what) {
+                settled(&table.columns[i], &at, x.numbers.len())?
+            } else {
+                copy(&table.columns[i])?
+            };
+            push(&mut all, c)?;
+        }
+    }
+    Ok(Table { rows: at.len(), columns: all })
+}
+
+/// The names of the periods that hold the first rows of the groups.
+fn names_of(g: &Groups, some: &[i64], step: Step) -> Result<Texts, Error>
+    uses alloc
+{
+    let mut labels = none();
+    for i in 0..g.firsts.len() {
+        let mut b = Buffer::new();
+        let k: usize = if i < g.firsts.len() { g.firsts[i] } else { some.len() };
+        if k < some.len() {
+            put_period(&mut b, some[k], step)?;
+        }
+        let s = b.finish()?;
+        append(&mut labels, &s)?;
+    }
+    Ok(labels)
+}
+
+/// The group of each row, and 0 for a row without a time.
+fn codes_of(g: &Groups, rows: &[usize], all: usize) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut codes = filled(all, 0u32)?;
+    for i in 0..rows.len() {
+        if rows[i] < codes.len() && i < g.codes.len() {
+            codes[rows[i]] = g.codes[i] as% u32;
+        }
+    }
+    Ok(codes)
+}
+
+fn named(t: &Table, time: usize, u: Unit, step: Step, name: &[u8], most: usize) -> Result<
+    Column,
+    Error,
+>
+    uses alloc
+{
+    let every = numbers(&t, time, u, step)?;
+    if time >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let rows = positions(&t.columns[time].valid)?;
+    let some = chosen(&every, &rows, 0i64)?;
+    let g = groups_of(&some)?;
+    if g.firsts.len() > most || g.firsts.len() > 4294967295 {
+        return Err(Error::Limit);
+    }
+    let labels = names_of(&g, &some, step)?;
+    let codes = codes_of(&g, &rows, t.columns[time].valid.len())?;
+    let own = copied(&name)?;
+    let mask = copied_mask(&t.columns[time].valid)?;
+    category(own, Category { codes: codes, labels: labels }, mask)
+}
+
+pub fn period_names(
+    t: &Table,
+    time: usize,
+    u: Unit,
+    step: Step,
+    name: &[u8],
+    most: usize,
+) -> Result<Column, Error> {
+    if time >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let c = named(&t, time, u, step, &name, most)?;
+    let rows: usize = c.valid.len();
+    fitted(c, rows)
+}

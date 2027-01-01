@@ -1,0 +1,73 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+use listing::Listing;
+
+/// How often each name was counted, in the order of first use.
+pub struct Counts {
+    pub names: Pool,
+    pub values: Vec<usize>,
+}
+
+/// Count one more use of a name.
+pub fn tally(rows: &mut Counts, name: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => rows.values.len() > 0, None => true, };
+example tally(Counts { names:empty_pool(), values:[2] } => Counts { names:empty_pool(), values:[3] },b"") admits Some(());
+example tally(Counts { names:empty_pool(), values:[] } => Counts { names:empty_pool(), values:[] },b"") forbids Some(());
+
+/// The definitions of all listings. A name that occurs in several has the
+/// body from the last one and is marked. Spans hold the listing and the
+/// range of the body.
+pub struct Bodies {
+    pub names: Pool,
+    pub spans: Vec<[usize;3]>,
+    pub twice: Vec<bool>,
+}
+
+pub fn combined(lists: &[Listing]) -> Option<Bodies>
+    uses alloc
+    ensures match result { Some(b) => b.twice.len() == b.spans.len(), None => true, };
+example combined([]) admits Some(Bodies { names:empty_pool(), spans:[], twice:[] });
+example combined([]) forbids Some(Bodies { names:empty_pool(), spans:[], twice:[true] });
+
+/// The scratch cells that hold a wide bit vector, by number.
+pub fn vectors(text: &[u8], model: &Listing) -> Option<Pool>
+    uses alloc
+    ensures match result { Some(_) => model.bodies.len() <= text.len(), None => true, };
+example vectors([],Listing { names:empty_pool(), bodies:[] }) admits Some(empty_pool());
+example vectors([],Listing { names:empty_pool(), bodies:[[0,0]] }) forbids Some(empty_pool());
+
+/// The cell in a load of a complete descriptor. The range holds its
+/// digits. The first pair is the range of the result.
+pub fn descriptor(line: &[u8]) -> Option<[usize;4]>
+    ensures match result {
+        Some(r) => r[0] < r[1] && r[1] < r[2] && r[2] < r[3] && r[3] <= line.len(),
+        None => true,
+    };
+example descriptor(b"  %7 = load [2 x i64], ptr @zghz31, align 8") == Some([2,4,27,34]);
+example descriptor(b"  %7 = load i64, ptr %2, align 8") == None;
+example descriptor(b"  %7 = load [2 x i64], ptr %2, align 8") != Some([0,0,0,0]);
+
+/// The functions that receive the address of a cell as their result, with
+/// the number of calls, and the number of loads. Any other use of a cell
+/// is refused.
+pub struct First { pub calls: Counts, pub loads: usize }
+pub fn receivers(text: &[u8], model: &Listing, cells: &Pool) -> Option<First>
+    uses alloc,io
+    ensures match result { Some(_) => model.bodies.len() <= text.len(), None => true, };
+example receivers([],Listing { names:empty_pool(), bodies:[] },empty_pool())
+    admits Some(First { calls:Counts { names:empty_pool(), values:[] }, loads:0 });
+example receivers([],Listing { names:empty_pool(), bodies:[[0,0]] },empty_pool())
+    forbids Some(First { calls:Counts { names:empty_pool(), values:[] }, loads:0 });
+
+/// Where the address of a result descriptor goes below its receivers.
+/// Closure lists the functions by their number in the pool. A function may
+/// use the length and read the payload, but never rebind it.
+pub struct Reach { pub closure: Vec<usize>, pub calls: Counts, pub fields: [usize;2] }
+pub fn forwarded(texts: &[Vec<u8>], all: &Bodies, first: &Pool) -> Option<Reach>
+    uses alloc,io
+    ensures match result { Some(r) => r.closure.len() <= all.spans.len(), None => true, };
+example forwarded([],Bodies { names:empty_pool(), spans:[], twice:[] },empty_pool())
+    admits Some(Reach { closure:[], calls:Counts { names:empty_pool(), values:[] }, fields:[0,0] });
+example forwarded([],Bodies { names:empty_pool(), spans:[], twice:[] },empty_pool())
+    forbids Some(Reach { closure:[0], calls:Counts { names:empty_pool(), values:[] }, fields:[0,0] });

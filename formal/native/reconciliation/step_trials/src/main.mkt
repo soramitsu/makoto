@@ -1,0 +1,469 @@
+// usage: requests CASES >TRIALS | verdicts CASES OBSERVATIONS
+// CASES is a list of [LABEL, OFFSET, WORD, TESTED]. The adapter step.c
+// executes TESTED once for each of 16 seeded register states. The verdict
+// compares it with the effects of WORD. Offsets start at the image base.
+use instruction_operands::decode;
+use instruction_effects::Effect;
+use instruction_effects::effects;
+use instruction_effects::input;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use solver_terms::Terms;
+use solver_terms::terms;
+use solver_terms::width;
+use solver_terms::evaluate;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+
+const BASE: u64 = 4294967296;
+const DATA: u64 = 9395240960;
+const SEED: u32 = 8923061;
+const PAGE: usize = 4096;
+// The effects order their registers x0 to x30, SP, Q0 to Q31, NZCV, PC.
+const SP: usize = 31;
+const NZCV: usize = 64;
+const PC: usize = 65;
+
+fn push(list: &mut Vec<u64>, value: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+// The item at i. Every caller has checked the length.
+fn item(list: &[u64], i: usize) -> u64 { if i < list.len() { list[i] } else { 0 } }
+
+// The low and high words of all 66 registers for the 16 trials. The first
+// eight trials have the same boundary value in every register. SP points
+// to the data page, and the trials vary all four flags.
+fn states(pages: &mut Vec<u64>) -> Option<Vec<u64>> uses alloc {
+    let mut state = [0u32;624];
+    let mut cursor = [0usize;1];
+    std::mt19937::seed(&mut state,SEED);
+    let fixed = [0u64,1,18446744073709551615,4294967296,9223372036854775808,9223372036854775807,2147483648,2147483647];
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..16 {
+        for key in 0usize..66 {
+            let wide = key >= 31 && key < 63;
+            let mut low = 0u64;
+            let mut high = 0u64;
+            if i < 8 {
+                low = fixed[i];
+                if wide { high = fixed[i]; }
+            } else {
+                let next = std::mt19937::next64(&mut state,&mut cursor)?;
+                low = next;
+                if wide {
+                    let more = std::mt19937::next64(&mut state,&mut cursor)?;
+                    high = more;
+                }
+            }
+            push(&mut out,low)?;
+            push(&mut out,high)?;
+        }
+        for j in 0usize..512 {
+            let next = std::mt19937::next64(&mut state,&mut cursor)?;
+            push(&mut pages,next)?;
+        }
+    }
+    Some(out)
+}
+
+// Position of a register in the drawn order x0 to x30, Q0 to Q31, SP,
+// NZCV, PC, which is also the order of the comparison.
+fn drawn(key: usize) -> usize {
+    if key < 31 { return key; }
+    if key == SP { return 63; }
+    if key < 64 { return key-1; }
+    key
+}
+
+fn key_at(place: usize) -> usize {
+    if place < 31 { return place; }
+    if place < 63 { return place+1; }
+    if place == 63 { return SP; }
+    place
+}
+
+struct Case { label: Vec<u8>, pc: usize, word: u32, tested: u32 }
+
+fn small(doc: &[u8], at: usize, limit: u64) -> Option<u64> {
+    let n = unsigned(&doc,at)?;
+    if n > limit { return None; }
+    Some(n)
+}
+
+fn case_at(doc: &[u8], at: usize) -> Option<Case> uses alloc {
+    let row = array_offsets(&doc,at)?;
+    if row.len() != 4 { return None; }
+    let label = string(&doc,row[0])?;
+    let pc = small(&doc,row[1],327676)?;
+    let word = small(&doc,row[2],4294967295)?;
+    let tested = small(&doc,row[3],4294967295)?;
+    if pc%4 != 0 { return None; }
+    Some(Case { label:label, pc:pc as usize, word:word as% u32, tested:tested as% u32 })
+}
+
+fn decodable(address: u64, word: u32) -> bool uses alloc {
+    match decode(address,word) { Some(_) => true, None => false, }
+}
+
+// Registers of one trial: the drawn state with an address in the page for
+// the base register, a small index and a return address in the image.
+fn before(e: &Effect, all: &[u64], trial: usize) -> Option<Vec<u64>> uses alloc {
+    if trial >= 16 || all.len() != 2112 { return None; }
+    let mut out: Vec<u64> = vec_new();
+    for key in 0usize..66 {
+        let at = 132*trial + 2*(drawn(key)%66);
+        if at >= all.len() || all.len()-at < 2 { return None; }
+        let mut low = all[at];
+        let mut high = all[at+1];
+        if key == SP { low = DATA + 1536; }
+        if key == NZCV { low = (trial*5%16) as u64; }
+        if key == PC { low = e.address; }
+        if key == 30 && e.word & 4294966303 == 3596550144 { low = BASE + 8192 + 4*(trial as u64); }
+        if e.base == key+1 { low = DATA + 1536; }
+        if e.base != 0 && e.index == key+1 { low = (trial*17%256) as u64; }
+        if (e.base == key+1 || e.base != 0 && e.index == key+1) && key >= 32 && key < 64 { high = 0; }
+        push(&mut out,low)?;
+        push(&mut out,high)?;
+    }
+    Some(out)
+}
+
+// The records of one case, if it has effects. Any other case is refused
+// later.
+fn asked(c: &Case, all: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut words: Vec<u64> = vec_new();
+    let address = BASE +% (c.pc as u64);
+    if decodable(address,c.word) {
+        let mut t = terms();
+        let ins = decode(address,c.word)?;
+        let e = effects(&mut t,&ins,false)?;
+        if e.problem.len() == 0 {
+            for trial in 0usize..16 {
+                let state = before(&e,&all,trial)?;
+                push(&mut words,address)?;
+                push(&mut words,c.tested as u64)?;
+                push(&mut words,if e.writes.len() > 0 { trial as u64 } else { 18446744073709551615 })?;
+                if state.len() != 132 { return None; }
+                for key in 0usize..32 { push(&mut words,item(&state,2*key))?; }
+                push(&mut words,item(&state,128) *% 268435456)?;
+                push(&mut words,item(&state,130))?;
+                for k in 64usize..128 { push(&mut words,item(&state,k))?; }
+            }
+        }
+    }
+    encoded(&words)
+}
+
+fn encoded(words: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let done = std::little_endian::append_words64(&mut out,&words);
+    if !done { return None; }
+    Some(out)
+}
+
+// The data pages and then the records of every case.
+fn requests(cases: &[u8]) -> Option<()> uses alloc,io {
+    let doc = std::json_text::compact(&cases)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut words: Vec<u64> = vec_new();
+    let all = states(&mut words)?;
+    let pages = encoded(&words)?;
+    print_bytes(&pages);
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let c = case_at(&doc,rows[i])?;
+        let raw = asked(&c,&all)?;
+        print_bytes(&raw);
+    }
+    Some(())
+}
+
+// One reply of the adapter: the state after the step, the accesses and
+// the data page.
+struct Reply { at: usize, count: usize, events: usize, page: usize, end: usize }
+
+fn reply(raw: &[u8], at: usize, paged: bool) -> Option<Reply> {
+    if at > raw.len() || raw.len()-at < 800 { return None; }
+    let count = load64(&raw,at+792);
+    if count > 64 { return None; }
+    let page = at +% 800 +% 16 *% (count as usize);
+    let end = page +% (if paged { PAGE } else { 0 });
+    if end > raw.len() { return None; }
+    Some(Reply { at:at, count:count as usize, events:at+800, page:page, end:end })
+}
+
+fn after(raw: &[u8], r: &Reply, key: usize) -> [u64;2] {
+    let mut place = 0usize;
+    if key < 32 { place = key; } else if key == NZCV { place = 32; } else if key == PC { place = 33; }
+    else { place = 34 + 2*(key%32); }
+    let at = r.at +% 8 +% 8 *% place;
+    if at >= raw.len() || raw.len()-at < 16 { return [0,0]; }
+    let low = load64(&raw,at);
+    if key == NZCV { return [low >> 28,0]; }
+    if key < 32 || key == PC { return [low,0]; }
+    let both = [low,load64(&raw,at+8)];
+    both
+}
+
+fn say(text: &[u8], what: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&text);
+    put(&mut out,&what);
+    finish(out)
+}
+
+// "LABEL trial N: WHAT mismatch"
+fn mismatch(label: &[u8], trial: usize, what: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"Difference: ");
+    put(&mut out,&label);
+    put(&mut out,b" trial ");
+    number(&mut out,trial as u64);
+    put(&mut out,b": ");
+    put(&mut out,&what);
+    put(&mut out,b" mismatch");
+    finish(out)
+}
+
+fn mask(value: u128, bits: usize) -> u128 {
+    if bits >= 128 { return value; }
+    if bits == 0 { return 0; }
+    value & ((1u128 <<% (bits as u32)) -% 1)
+}
+
+// The page as the effects leave it, from the drawn page.
+fn drawn_page(words: &[u64], trial: usize) -> Option<Vec<u8>> uses alloc {
+    if trial >= 16 || words.len() != 8192 { return None; }
+    let start = 512*trial;
+    if start > words.len()-512 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let done = std::little_endian::append_words64(&mut out,&words[start..start+512]);
+    if !done { return None; }
+    Some(out)
+}
+
+// Whether the page is the drawn page after the stores. A store has its
+// offset, its size and the two words of its value. The last one wins.
+fn kept(page: &[u8], fresh: &[u8], stores: &[u64]) -> bool {
+    if page.len() != fresh.len() || stores.len()%4 != 0 { return false; }
+    for p in 0usize..page.len() {
+        if p >= fresh.len() { return false; }
+        let mut wanted = fresh[p];
+        for k in 0usize..stores.len()/4 {
+            let at = 4 *% k;
+            if at >= stores.len() || stores.len()-at < 4 { return false; }
+            let place = p as u64;
+            if place >= stores[at] && place - stores[at] < stores[at+1] {
+                let j = place - stores[at];
+                let part = if j < 8 { stores[at+2] } else { stores[at+3] };
+                wanted = (part >> ((j%8*8) as u32)) as% u8;
+            }
+        }
+        if page[p] != wanted { return false; }
+    }
+    true
+}
+
+// A list of byte accesses, twice the address offset plus one for a write.
+fn spread(list: &mut Vec<u64>, write: bool, address: u64, size: usize) -> Option<()> uses alloc {
+    if size > 64 { return None; }
+    for j in 0usize..size {
+        push(&mut list,(address +% (j as u64)) *% 2 +% (if write { 1 } else { 0 }))?;
+    }
+    Some(())
+}
+
+fn same_words(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if i < b.len() && a[i] != b[i] { return false; } }
+    true
+}
+
+struct Outcome { text: Vec<u8>, pc: u64, end: usize }
+
+fn step(t: &mut Terms, e: &Effect, label: &[u8], all: &[u64], pages: &[u64], raw: &[u8], at: usize, trial: usize) -> Option<Outcome> uses alloc {
+    let paged = e.writes.len() > 0;
+    let r = reply(&raw,at,paged)?;
+    let state = before(&e,&all,trial)?;
+    if state.len() != 132 { return None; }
+    let status = load64(&raw,r.at);
+    if status != 0 {
+        let mut out = writer();
+        put(&mut out,&label);
+        put(&mut out,b" trial ");
+        number(&mut out,trial as u64);
+        put(&mut out,b": emulator error ");
+        number(&mut out,status);
+        let text = finish(out)?;
+        return Some(Outcome { text:text, pc:0, end:r.end });
+    }
+    let mut variables: Vec<usize> = vec_new();
+    let mut values: Vec<u128> = vec_new();
+    for i in 0usize..e.inputs.len() {
+        if i >= e.inputs.len() { return None; }
+        let key = e.inputs[i];
+        if key >= 66 { return None; }
+        let name = input(&e,key)?;
+        let bits = width(&t,name)?;
+        let full = ((item(&state,2*key+1) as u128) <<% 64) | (item(&state,2*key) as u128);
+        let ready = vec_try_reserve(&mut variables,1);
+        let room = vec_try_reserve(&mut values,1);
+        if !ready || !room { return None; }
+        vec_push(&mut variables,name);
+        vec_push(&mut values,mask(full,bits));
+    }
+    let mut events: Vec<u64> = vec_new();
+    let mut stores: Vec<u64> = vec_new();
+    let fresh = drawn_page(&pages,trial)?;
+    for i in 0usize..e.writes.len() {
+        if i >= e.writes.len() || i >= e.addresses.len() || i >= e.values.len() { return None; }
+        let place = evaluate(&mut t,e.addresses[i],&variables,&values)?;
+        let bits = width(&t,e.values[i])?;
+        let size = bits/8;
+        let address = place[0];
+        if address < DATA || address - DATA > 4096 -% (size as u64) || size == 0 || size > 16 {
+            let text = say(&label,b": invalid memory instance")?;
+            return Some(Outcome { text:text, pc:0, end:r.end });
+        }
+        let offset = (address - DATA) as usize;
+        spread(&mut events,e.writes[i] != 0,address,size)?;
+        if e.writes[i] != 0 {
+            let value = evaluate(&mut t,e.values[i],&variables,&values)?;
+            push(&mut stores,offset as u64)?;
+            push(&mut stores,size as u64)?;
+            push(&mut stores,value[0])?;
+            push(&mut stores,value[1])?;
+        } else {
+            let value = std::little_endian::load_uint(&fresh,offset,size)?;
+            let ready = vec_try_reserve(&mut variables,1);
+            let room = vec_try_reserve(&mut values,1);
+            if !ready || !room { return None; }
+            vec_push(&mut variables,e.values[i]);
+            vec_push(&mut values,value);
+        }
+    }
+    let mut seen: Vec<u64> = vec_new();
+    for i in 0usize..r.count {
+        let place = r.events +% 16 *% i;
+        if place >= raw.len() || raw.len()-place < 16 { return None; }
+        let info = load64(&raw,place+8);
+        spread(&mut seen,info >> 32 != 0,load64(&raw,place),(info & 4294967295) as usize)?;
+    }
+    if !same_words(&seen,&events) { let text = mismatch(&label,trial,b"access trace")?; return Some(Outcome { text:text, pc:0, end:r.end }); }
+    if events.len() > 0 {
+        if r.page > raw.len() || r.end > raw.len() || r.page > r.end { return None; }
+        if !kept(&raw[r.page..r.end],&fresh,&stores) { let text = mismatch(&label,trial,b"data memory")?; return Some(Outcome { text:text, pc:0, end:r.end }); }
+    }
+    let mut pc = 0u64;
+    for place in 0usize..66 {
+        let key = key_at(place);
+        if key >= 66 { return None; }
+        let mut wanted = [item(&state,2*key),item(&state,2*key+1)];
+        let term = match change(&e,key) { Some(n) => n, None => usize::MAX, };
+        if term != usize::MAX {
+            let value = evaluate(&mut t,term,&variables,&values)?;
+            wanted = value;
+        }
+        if key < 32 || key >= 64 { wanted = [wanted[0],0]; }
+        let got = after(&raw,&r,key);
+        if key == PC { pc = got[0]; }
+        if got != wanted {
+            let name = key_name(key)?;
+            let text = mismatch(&label,trial,&name)?;
+            return Some(Outcome { text:text, pc:0, end:r.end });
+        }
+    }
+    Some(Outcome { text:vec_new(), pc:pc, end:r.end })
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+}
+
+fn row(out: &mut Writer, text: &[u8], conditional: bool, memory: bool) uses alloc {
+    put(&mut out,b"[");
+    if text.len() == 0 { put(&mut out,b"null"); } else { quoted(&mut out,&text); }
+    if conditional { put(&mut out,b",true"); } else { put(&mut out,b",false"); }
+    if memory { put(&mut out,b",true]"); } else { put(&mut out,b",false]"); }
+}
+
+// [REFUSAL or null, CONDITIONAL, MEMORY] for each case.
+fn verdicts(cases: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&cases)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut pages: Vec<u64> = vec_new();
+    let all = states(&mut pages)?;
+    let mut at = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        let c = case_at(&doc,rows[i])?;
+        let address = BASE +% (c.pc as u64);
+        if !decodable(address,c.word) { row(&mut out,b"partial disassembly",false,false); continue; }
+        let mut t = terms();
+        let ins = decode(address,c.word)?;
+        let e = effects(&mut t,&ins,false)?;
+        if e.problem.len() > 0 { row(&mut out,&e.problem,false,false); continue; }
+        let mut said = writer();
+        let mut bad = false;
+        let mut first = 0u64;
+        let mut edges = false;
+        for trial in 0usize..16 {
+            let o = step(&mut t,&e,&c.label,&all,&pages,&raw,at,trial)?;
+            at = o.end;
+            if trial == 0 { first = o.pc; }
+            if !bad {
+                if o.pc != first { edges = true; }
+                if o.text.len() > 0 { bad = true; }
+                put(&mut said,&o.text);
+            }
+        }
+        if !bad && e.conditional && !edges {
+            put(&mut said,&c.label);
+            put(&mut said,b": untested conditional edge");
+        }
+        let text = finish(said)?;
+        row(&mut out,&text,e.conditional,e.writes.len() > 0);
+    }
+    if at != raw.len() { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let cases = read_argument(2,16777216)?;
+    if equal(&mode,b"requests") {
+        return requests(&cases);
+    }
+    if !equal(&mode,b"verdicts") { return None; }
+    let raw = read_argument(3,536870912)?;
+    let text = verdicts(&cases,&raw)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"usage: requests CASES | verdicts CASES OBSERVATIONS\n"); 1 }
+    }
+}

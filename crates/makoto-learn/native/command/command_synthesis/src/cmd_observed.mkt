@@ -1,0 +1,373 @@
+use cmd_expression::{arity, changes, erased, kind};
+use cmd_value::{after, contents, count, field, tag, unsigned};
+use ml_buffer::Buffer;
+use ml_text::equal;
+use ml_vec::{copied, push};
+
+/// The tags of a text and of a list.
+const TEXT: u8 = 6;
+const LIST: u8 = 7;
+/// Records inside each other. A type that nests more deeply has no columns.
+const DEPTH: u32 = 256;
+
+pub fn bits(word: &[u8]) -> u32 {
+    if equal(&word, "bool") {
+        return 1;
+    }
+    if equal(&word, "u8") || equal(&word, "i8") {
+        return 8;
+    }
+    if equal(&word, "u16") || equal(&word, "i16") {
+        return 16;
+    }
+    if equal(&word, "u32") || equal(&word, "i32") {
+        return 32;
+    }
+    if equal(&word, "u64") || equal(&word, "i64") || equal(&word, "usize") {
+        return 64;
+    }
+    0
+}
+
+pub fn negative(word: &[u8]) -> bool {
+    word.len() > 0 && word[0] == 105
+}
+
+/// A value whose columns are still to be found.
+struct Part {
+    path: Vec<u8>,
+    /// The node of its type.
+    ty: usize,
+}
+
+/// Entry `i` of the list at node `k`.
+fn element(v: &Value, k: usize, i: usize) -> Option<usize> {
+    if tag(&v, k) != LIST || i >= count(&v, k) || k == usize::MAX {
+        return None;
+    }
+    let mut at = k + 1;
+    for _ in 0..i {
+        at = after(&v, at);
+    }
+    Some(at)
+}
+
+/// A copy of the text at node `k`, which is empty for any other node.
+fn text(v: &Value, k: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if tag(&v, k) == TEXT {
+        match contents(&v, k) {
+            Some(x) => {
+                return copied(&v.bytes[x.start..x.end]);
+            }
+            None => {}
+        }
+    }
+    Ok(vec_new())
+}
+
+/// Whether entry `i` of the list at node `k` is the text `s`.
+fn starts(v: &Value, k: usize, s: &[u8]) -> bool {
+    match element(&v, k, 0) {
+        Some(n) => if tag(&v, n) == TEXT {
+            match contents(&v, n) {
+                Some(x) => equal(&v.bytes[x.start..x.end], &s),
+                None => false,
+            }
+        } else {
+            false
+        },
+        None => false,
+    }
+}
+
+/// The node of the definition that a type names by its number.
+fn definition(s: &Signature, ty: usize) -> Option<usize> {
+    let number = match element(&s.answer, ty, 1) {
+        Some(n) => unsigned(&s.answer, n),
+        None => None,
+    };
+    let i = match number {
+        Some(i) => i,
+        None => {
+            return None;
+        }
+    };
+    if i >= 65536 {
+        return None;
+    }
+    match field(&s.answer, s.at, "types") {
+        Some(list) => element(&s.answer, list, i as usize),
+        None => None,
+    }
+}
+
+/// Whether the record at node `d` was declared by the user and can be copied.
+fn plain(v: &Value, d: usize) -> bool {
+    let declared = match field(&v, d, "origin") {
+        Some(n) => match contents(&v, n) {
+            Some(x) => equal(&v.bytes[x.start..x.end], "declared"),
+            None => false,
+        },
+        None => false,
+    };
+    match field(&v, d, "copy") {
+        Some(n) => declared && tag(&v, n) == 2,
+        None => false,
+    }
+}
+
+/// The number of values directly inside an array or a record, and 0 for any other type and for
+/// more of them than a search has columns.
+fn inside(s: &Signature, ty: usize) -> usize
+    ensures result <= COLUMNS
+{
+    let mut n: usize = 0;
+    if starts(&s.answer, ty, "array") {
+        match element(&s.answer, ty, 2) {
+            Some(k) => match unsigned(&s.answer, k) {
+                Some(x) => if x <= 16 {
+                    n = x as usize;
+                },
+                None => {}
+            },
+            None => {}
+        }
+    } else if starts(&s.answer, ty, "struct") {
+        match fields(&s, ty) {
+            Some(list) => {
+                n = count(&s.answer, list);
+            }
+            None => {}
+        }
+    }
+    if n > COLUMNS { 0 } else { n }
+}
+
+/// The list of the fields of a record that the user declared and that can be copied.
+fn fields(s: &Signature, ty: usize) -> Option<usize> {
+    match definition(&s, ty) {
+        Some(d) => if plain(&s.answer, d) { field(&s.answer, d, "fields") } else { None },
+        None => None,
+    }
+}
+
+/// Value `i` inside an array or a record.
+fn member(s: &Signature, path: &[u8], ty: usize, i: usize) -> Result<Option<Part>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&path);
+    let mut inner: Option<usize> = None;
+    if starts(&s.answer, ty, "array") {
+        b.byte(91);
+        b.uint(i as u64);
+        b.byte(93);
+        inner = element(&s.answer, ty, 1);
+    } else {
+        let entry = match fields(&s, ty) {
+            Some(list) => element(&s.answer, list, i),
+            None => None,
+        };
+        match entry {
+            Some(k) => {
+                match element(&s.answer, k, 0) {
+                    Some(n) => {
+                        let named = text(&s.answer, n)?;
+                        b.byte(46);
+                        b.text(&named);
+                    }
+                    None => {}
+                }
+                inner = element(&s.answer, k, 1);
+            }
+            None => {}
+        }
+    }
+    let full = b.finish()?;
+    match inner {
+        Some(k) => Ok(Some(Part { path: full, ty: k })),
+        None => Ok(None),
+    }
+}
+
+/// Append the columns of one value. False when its type has none. Records nest at most `depth`
+/// times.
+fn flatten(s: &Signature, part: &Part, depth: u32, out: &mut Vec<Column>) -> Result<bool, Error>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 || out.len() >= COLUMNS {
+        return Ok(false);
+    }
+    let word = text(&s.answer, part.ty)?;
+    let width = bits(&word);
+    if width > 0 {
+        let path: Vec<u8> = copied(&part.path)?;
+        let c = Column { path: path, word: word, bits: width, before: vec_new(), after: vec_new() };
+        push(&mut out, c)?;
+        return Ok(true);
+    }
+    let n = inside(&s, part.ty);
+    for i in 0..n {
+        let one = member(&s, &part.path, part.ty, i)?;
+        match one {
+            Some(p) => {
+                let found = flatten(&s, &p, depth - 1, &mut out)?;
+                if !found {
+                    return Ok(false);
+                }
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(n > 0)
+}
+
+/// The bytes that a value of `bits` bits takes in a row.
+fn size(bits: u32) -> usize
+    ensures result <= 8
+{
+    if bits > 64 {
+        return 0;
+    }
+    if bits == 1 {
+        return 1;
+    }
+    (bits / 8) as usize
+}
+
+/// The value of `bits` bits at byte `at`, or `None` past the end.
+fn read(rows: &[u8], at: usize, bits: u32) -> Option<u64> {
+    let n = size(bits);
+    if at > rows.len() || rows.len() - at < n {
+        return None;
+    }
+    let mut x: u64 = 0;
+    for i in 0..n {
+        x = x *% 256 | (rows[at + (n - 1 - i)] as u64);
+    }
+    Some(x)
+}
+
+/// Read one row at `at` into the columns. False when it is too short.
+fn row(rows: &[u8], at: &mut usize, moves: &[bool], out: &mut Vec<Column>) -> Result<bool, Error>
+    uses alloc
+{
+    for pass in 0..2 {
+        for i in 0..out.len() {
+            if i < out.len() && i < moves.len() && (pass == 0 || moves[i]) {
+                let x = match read(&rows, at, out[i].bits) {
+                    Some(x) => x,
+                    None => {
+                        return Ok(false);
+                    }
+                };
+                let step = size(out[i].bits);
+                if at > usize::MAX - step {
+                    return Ok(false);
+                }
+                at = at + step;
+                if pass == 0 {
+                    push(&mut out[i].before, x)?;
+                } else {
+                    push(&mut out[i].after, x)?;
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The columns of all parameters, and whether the function can change each of them.
+fn outline(
+    s: &Signature,
+    names: &[Vec<u8>],
+    moves: &mut Vec<bool>,
+    out: &mut Vec<Column>,
+) -> Result<bool, Error>
+    uses alloc
+{
+    if names.len() != arity(&s) {
+        return Ok(false);
+    }
+    let mut mutable = false;
+    for i in 0..names.len() {
+        if erased(&s, i) {
+            return Ok(false);
+        }
+        let path: Vec<u8> = copied(&names[i])?;
+        let part = Part { path: path, ty: kind(&s, i) };
+        let found = flatten(&s, &part, DEPTH, &mut out)?;
+        if !found {
+            return Ok(false);
+        }
+        let moving = changes(&s, i);
+        mutable = mutable || moving;
+        let n = out.len();
+        while moves.len() < n
+            decreases n - moves.len()
+        {
+            push(&mut moves, moving)?;
+        }
+    }
+    Ok(mutable)
+}
+
+pub fn observe(s: &Signature, names: &[Vec<u8>], rows: &[u8], total: usize) -> Result<
+    Option<Observed>,
+    Error,
+> {
+    if total == 0 {
+        return Ok(None);
+    }
+    let mut out: Vec<Column> = vec_new();
+    let mut moves: Vec<bool> = vec_new();
+    let found = outline(&s, &names, &mut moves, &mut out)?;
+    let word = text(&s.answer, kind(&s, usize::MAX))?;
+    let width = bits(&word);
+    if !found || (width == 0 && !equal(&word, "unit")) {
+        return Ok(None);
+    }
+    let mut results: Vec<u64> = vec_new();
+    let mut at: usize = 0;
+    for _ in 0..total {
+        let whole = row(&rows, &mut at, &moves, &mut out)?;
+        if !whole {
+            return Ok(None);
+        }
+        if width > 0 {
+            match read(&rows, at, width) {
+                Some(x) => {
+                    push(&mut results, x)?;
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+            let step = size(width);
+            if at > usize::MAX - step {
+                return Ok(None);
+            }
+            at = at + step;
+        }
+    }
+    if at != rows.len() {
+        return Ok(None);
+    }
+    let mut answer: Option<Column> = None;
+    if width > 0 {
+        let c = Column {
+            path: vec_new(),
+            word: word,
+            bits: width,
+            before: results,
+            after: vec_new(),
+        };
+        answer = Some(c);
+    }
+    Ok(Some(Observed { columns: out, answer: answer }))
+}

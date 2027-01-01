@@ -1,0 +1,53 @@
+use ml_cox_stage::Study;
+use ml_error::Error;
+use ml_infer::Test;
+use ml_survival_cox::Cox;
+
+/// Whether the hazard ratios stay the same over time.
+///
+/// For each predictor the model gets a second one, the predictor times a function `g` of the time.
+/// Its coefficient is the slope of the first coefficient in `g`, and 0 when hazards are
+/// proportional. The tests are the score tests that these slopes are 0. They take only the fit
+/// without them, and allow for the coefficients having been estimated.
+///
+/// A small probability says that a ratio changes, not how. The plot of
+/// `ml_survival_residuals::Schoenfeld::scaled` over time shows that. With many events a change that
+/// does not matter is also found.
+
+/// The function of the time.
+#[derive(Copy)]
+pub enum Clock {
+    /// The time itself. A few late events can decide the test.
+    Time,
+    /// Its logarithm.
+    Log,
+    /// The place of the time among the distinct event times of all strata, from 1 on.
+    Rank,
+    /// 1 less the survival just before the time, by Kaplan and Meier for all rows together with
+    /// their entries and weights. Far times do not weigh more than others.
+    Curve,
+}
+
+pub struct Proportional {
+    /// The columns, `f.basis.kept`.
+    pub columns: Vec<usize>,
+    /// The test of the slope of each column by itself, with one degree of freedom.
+    pub each: Vec<Test>,
+    /// The first step of Newton's method for that slope: about how much the coefficient grows when
+    /// `g` grows by 1. NaN when the coefficients leave at most 10^-10 of the information about it.
+    pub slopes: Vec<f64>,
+    /// The test that all slopes are 0.
+    pub together: Test,
+}
+
+/// `Error::Shape` when `f` is not a fit of `s`. `Error::Domain` for a fit with an infinite
+/// coefficient or without a column, for `Clock::Log` with an event at the time 0, and when the slopes
+/// cannot be told from the coefficients or from each other, as for a single event time: when the others
+/// leave at most 10^-10 of the information about one of them.
+pub fn proportional(s: &Study, f: &Cox, clock: Clock) -> Result<Proportional, Error>
+    uses alloc;
+
+/// The value of the clock at each moment of the layout of the fit, less their mean over the events.
+/// This is what the tests use.
+pub fn clock_values(s: &Study, f: &Cox, clock: Clock) -> Result<Vec<f64>, Error>
+    uses alloc;

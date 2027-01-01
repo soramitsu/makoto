@@ -1,0 +1,346 @@
+use learn_failure::{cloned, hushed, made, plain, put};
+use learn_regression_basis::Fit;
+use learn_regression_knot::knot;
+use learn_regression_readout::errors;
+use learn_regression_weights::readout;
+use learn_sample::Linear;
+
+#[derive(Copy)]
+enum Knots {
+    Free,
+    Zero,
+    FirstAt(i64),
+}
+
+/// The best model of one depth and its errors.
+struct Winner {
+    worst: u64,
+    total: u64,
+    model: Option<Model>,
+}
+
+pub fn path(rows: &[Sample], inputs: &[Bounds], output: Bounds) -> Result<Vec<Depth>, Failure> {
+    let done = built(&rows, &inputs, output);
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn built(rows: &[Sample], inputs: &[Bounds], output: Bounds) -> Result<Vec<Depth>, Failure>
+    uses alloc
+{
+    let mut best: Vec<Winner> = vec_new();
+    for k in 0..MAX_DEPTH - 1 {
+        put(&mut best, Winner { worst: 0, total: 0, model: None })?;
+    }
+    fit_chain(&rows, output, Knots::Zero, &mut best)?;
+    fit_chain(&rows, output, Knots::Free, &mut best)?;
+    if inputs.len() == 1 {
+        // A symmetric function can have little residual correlation with
+        // its first fold. Also try a central fold before fitting later knots.
+        let b = inputs[0];
+        let mid: i64 = b.min +% (b.max -% b.min +% 1) / 2;
+        fit_chain(&rows, output, Knots::FirstAt(mid), &mut best)?;
+    }
+    let mut out: Vec<Depth> = vec_new();
+    for k in 0..best.len() {
+        if k < best.len() {
+            let model = mem_replace(&mut best[k].model, None);
+            put(&mut out, Depth { model: model })?;
+        }
+    }
+    Ok(out)
+}
+
+/// The activation of a new unit on every row. `last` holds the activations of the unit before.
+///
+/// The largest projection uses two inputs plus twice the previous activation. Including the
+/// fitted threshold, the absolute bound grows by at most 4 * (2^32 + previous) at each of four
+/// layers.
+fn activations(rows: &[Sample], unit: &Linear, last: &[i64], deeper: bool) -> Result<
+    Vec<i64>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..rows.len() {
+        let mut value: i64 = unit.bias;
+        for j in 0..unit.weights.len() {
+            if j < rows[i].x.len() {
+                value = value +% unit.weights[j] *% rows[i].x[j];
+            }
+        }
+        if deeper && unit.weights.len() > 0 && i < last.len() {
+            value = value +% unit.weights[unit.weights.len() - 1] *% last[i];
+        }
+        put(&mut out, if value > 0 { value } else { 0 })?;
+    }
+    Ok(out)
+}
+
+/// The raw values of the last column.
+fn last_raw(fit: &Fit) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let n: usize = fit.basis.len();
+    if n == 0 {
+        return Ok(vec_new());
+    }
+    cloned::<i64>(&fit.basis[n - 1].raw)
+}
+
+fn fit_chain(rows: &[Sample], output: Bounds, knots: Knots, best: &mut Vec<Winner>) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let mut full = match Fit::new(&rows, output)? {
+        Some(f) => f,
+        None => {
+            return Ok(());
+        }
+    };
+    let dim: usize = full.dim;
+    if dim == 0 {
+        // Rust divides by the number of features here.
+        return Err(plain(Error::Domain));
+    }
+    // Bound the quadratic-in-feature-count direction search. Rows have
+    // already been shuffled. Refit the weights on all training rows.
+    let few: usize = 8192 / dim;
+    let probe_count: usize = if rows.len() < few { rows.len() } else { few };
+    let mut probe = match Fit::new(&rows[0..probe_count], output)? {
+        Some(f) => f,
+        None => {
+            return Ok(());
+        }
+    };
+    let mut layers: Vec<Linear> = vec_new();
+    for depth in 1..MAX_DEPTH + 1 {
+        let unit = match choose(&probe, &rows[0..probe_count], depth - 1, knots)? {
+            Some(u) => u,
+            None => {
+                break;
+            }
+        };
+        let last = last_raw(&full)?;
+        let data = activations(&rows, &unit, &last, depth > 1)?;
+        let slot: usize = dim +% (depth - 1);
+        if probe_count > data.len() {
+            return Err(plain(Error::Shape));
+        }
+        let part = cloned::<i64>(&data[0..probe_count])?;
+        let independent = probe.add_column(part, slot)?;
+        if !independent {
+            break;
+        }
+        let added = full.add_column(data, slot)?;
+        if !added {
+            break;
+        }
+        put(&mut layers, unit)?;
+        if depth < 2 {
+            continue;
+        }
+        let found = network(&full, &rows, output, slot, &layers)?;
+        match found {
+            Some(model) => {
+                let exact = challenge(&rows, output, model, depth - 2, &mut best)?;
+                if exact {
+                    break;
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// The network of all layers so far. `None` when the last layer gets no weight.
+fn network(full: &Fit, rows: &[Sample], output: Bounds, slot: usize, layers: &[Linear]) -> Result<
+    Option<Model>,
+    Failure,
+>
+    uses alloc
+{
+    let done = match readout(&full, &rows, output, slot +% 1)? {
+        Some(r) => r,
+        None => {
+            return Ok(None);
+        }
+    };
+    // A zero final weight would sever the only path through this layer.
+    if slot >= done.weights.len() {
+        return Err(plain(Error::Shape));
+    }
+    if done.weights[slot] == 0 {
+        return Ok(None);
+    }
+    let mut all: Vec<Vec<Linear>> = vec_new();
+    for k in 0..layers.len() {
+        let mut layer: Vec<Linear> = vec_new();
+        put(&mut layer, layers[k].copied()?)?;
+        put(&mut all, layer)?;
+    }
+    let mut own = done;
+    let weights = mem_replace(&mut own.weights, vec_new());
+    let last = Linear { weights: weights, bias: own.bias };
+    Ok(Some(Model::Deep { layers: all, readout: last, divisor: own.divisor }))
+}
+
+/// Keep a model that misses less than the best one of its depth. True when it misses nothing.
+fn challenge(
+    rows: &[Sample],
+    output: Bounds,
+    model: Model,
+    place: usize,
+    best: &mut Vec<Winner>,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let (worst, total) = match errors(&model, &rows, output)? {
+        Some(e) => e,
+        None => {
+            return Ok(false);
+        }
+    };
+    if place >= best.len() {
+        return Err(plain(Error::Shape));
+    }
+    let wins = match best[place].model {
+        Some(_) => worst < best[place].worst
+            || (worst == best[place].worst && total < best[place].total),
+        None => true,
+    };
+    if wins {
+        best[place] = Winner { worst: worst, total: total, model: Some(model) };
+    }
+    Ok(worst == 0)
+}
+
+/// A direction: `a` times feature `i`, `b` times feature `j` and `h` times the activation.
+#[derive(Copy)]
+struct Direction {
+    i: usize,
+    a: i64,
+    j: usize,
+    b: i64,
+    h: i64,
+}
+
+/// A direction with its best threshold.
+#[derive(Copy)]
+struct Choice {
+    d: Direction,
+    threshold: i64,
+}
+
+/// The directions in the order of the Rust loops.
+fn directions(dim: usize, first: bool) -> Result<Vec<Direction>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Direction> = vec_new();
+    for i in 0..dim {
+        if first {
+            put(&mut out, Direction { i: i, a: 1, j: i, b: 0, h: 0 })?;
+            for j in i + 1..dim {
+                put(&mut out, Direction { i: i, a: 1, j: j, b: -1, h: 0 })?;
+                put(&mut out, Direction { i: i, a: 1, j: j, b: 1, h: 0 })?;
+            }
+        } else {
+            for k in 0..2u32 {
+                let a: i64 = if k == 0 { -1 } else { 1 };
+                put(&mut out, Direction { i: i, a: a, j: i, b: 0, h: 1 })?;
+                put(&mut out, Direction { i: i, a: a, j: i, b: 0, h: 2 })?;
+                for j in i + 1..dim {
+                    put(&mut out, Direction { i: i, a: a, j: j, b: -1, h: 1 })?;
+                    put(&mut out, Direction { i: i, a: a, j: j, b: 1, h: 1 })?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The projections of all rows on one direction.
+fn projected(rows: &[Sample], d: Direction, last: &[i64]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for k in 0..rows.len() {
+        if d.i < rows[k].x.len() && d.j < rows[k].x.len() {
+            let p: i64 = if k < last.len() { last[k] } else { 0 };
+            put(&mut out, d.a *% rows[k].x[d.i] +% d.b *% rows[k].x[d.j] +% d.h *% p)?;
+        }
+    }
+    Ok(out)
+}
+
+fn choose(fit: &Fit, rows: &[Sample], depth: usize, knots: Knots) -> Result<Option<Linear>, Failure>
+    uses alloc
+{
+    let loss: f64 = fit.loss();
+    if loss < 1e-10 * (rows.len() as% f64) {
+        return Ok(None);
+    }
+    let mut through_zero = false;
+    match knots {
+        Knots::FirstAt(mid) => {
+            if depth == 0 {
+                return Ok(Some(Linear { weights: made(1, 1i64)?, bias: 0i64 -% mid }));
+            }
+        }
+        Knots::Zero => {
+            through_zero = true;
+        }
+        Knots::Free => {}
+    }
+    if depth > 0 && fit.basis.len() == 0 {
+        return Ok(None);
+    }
+    let last = if depth == 0 { vec_new() } else { last_raw(&fit)? };
+    let mut highest: f64 = loss * 1e-12;
+    let mut best: Option<Choice> = None;
+    // For every direction, sweep all distinct knots (including interior
+    // optima) or evaluate just the fixed threshold. Opposite directions
+    // are redundant since every earlier activation enters the readout.
+    let all = directions(fit.dim, depth == 0)?;
+    for k in 0..all.len() {
+        if k < all.len() {
+            let values = projected(&rows, all[k], &last)?;
+            match knot(&fit, &values, highest, through_zero)? {
+                Some(found) => {
+                    highest = found.gain;
+                    best = Some(Choice { d: all[k], threshold: found.threshold });
+                }
+                None => {}
+            }
+        }
+    }
+    unit(best, fit.dim, depth)
+}
+
+fn unit(best: Option<Choice>, dim: usize, depth: usize) -> Result<Option<Linear>, Failure>
+    uses alloc
+{
+    match best {
+        Some(c) => {
+            let d = c.d;
+            let mut weights = made(dim +% depth, 0i64)?;
+            if d.i < weights.len() {
+                weights[d.i] = d.a;
+            }
+            if d.j < weights.len() {
+                weights[d.j] = weights[d.j] +% d.b;
+            }
+            if depth > 0 && weights.len() > 0 {
+                weights[weights.len() - 1] = d.h;
+            }
+            Ok(Some(Linear { weights: weights, bias: 0i64 -% c.threshold }))
+        }
+        None => Ok(None),
+    }
+}

@@ -1,0 +1,99 @@
+use cmd_form::{fill, joined, made, name, number, set, words};
+use learn_failure::{cloned, closed, plain};
+use ml_buffer::Buffer;
+
+pub fn name_rows(w: &mut Words, r: Rows) {
+    set(&mut w, "out", "{p}out");
+    number(&mut w, "width", r.width as% i64);
+    if r.array {
+        set(&mut w, "ty", "Vec<[u8; {width}]>");
+    } else {
+        name(&mut w, "ty", "Vec<u8>");
+    }
+    if r.fallible {
+        name(&mut w, "fail", "Err(AllocError)");
+        name(&mut w, "failure", "Err(AllocError)");
+        name(&mut w, "empty", "Ok(vec_new())");
+        set(&mut w, "success", "Ok({out})");
+    } else {
+        name(&mut w, "fail", "vec_new()");
+        name(&mut w, "failure", "vec_new()");
+        name(&mut w, "empty", "vec_new()");
+        set(&mut w, "success", "{out}");
+    }
+}
+
+pub fn row(r: Rows, items: &[Vec<u8>]) -> Result<Vec<u8>, Failure> {
+    if items.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if !r.array {
+        return cloned::<u8>(&items[0]);
+    }
+    let inner = joined(&items)?;
+    let mut b = Buffer::new();
+    b.byte(91);
+    b.text(&inner);
+    b.byte(93);
+    closed(b)
+}
+
+/// The code for so many copies.
+fn pushes(w: &mut Words, count: u8, reserved: bool) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..count {
+        if reserved {
+            fill(&mut b, "if {output}.len() >= {n} {{return {failure};}}\n", &w);
+        } else {
+            number(&mut w, "i", i as i64);
+            fill(
+                &mut b,
+                "let {prefix}space{i} = vec_try_reserve(&mut {output},1);
+                    if !{prefix}space{i} {{return {failure};}}
+",
+                &w,
+            );
+        }
+        fill(&mut b, "vec_push(&mut {output},{row});\n", &w);
+    }
+    closed(b)
+}
+
+pub fn append(
+    gate: Gate,
+    feature: &[u8],
+    item: &[u8],
+    output: &[u8],
+    failed: &[u8],
+    prefix: &[u8],
+    reserved: &[u8],
+) -> Result<Vec<u8>, Failure> {
+    if gate.below == 0 && gate.above == 0 {
+        return Ok(vec_new());
+    }
+    let mut w = words();
+    name(&mut w, "feature", &feature);
+    name(&mut w, "row", &item);
+    name(&mut w, "output", &output);
+    name(&mut w, "failure", &failed);
+    name(&mut w, "prefix", &prefix);
+    name(&mut w, "n", &reserved);
+    number(&mut w, "cut", gate.threshold);
+    let room = reserved.len() > 0;
+    let below = pushes(&mut w, gate.below, room)?;
+    if gate.below == gate.above {
+        return Ok(below);
+    }
+    let above = pushes(&mut w, gate.above, room)?;
+    name(&mut w, "below", &below);
+    name(&mut w, "above", &above);
+    if gate.below == 0 {
+        return made("if {feature} >= {cut} {{ {above} }}", &w);
+    }
+    if gate.above == 0 {
+        return made("if {feature} < {cut} {{ {below} }}", &w);
+    }
+    made("if {feature} < {cut} {{ {below} }} else {{ {above} }}", &w)
+}

@@ -1,0 +1,187 @@
+use ml_geometry::Rect;
+use ml_paint::Rgba;
+use ml_plot_model::{Kind, mark};
+use ml_plot_lanes::lane;
+use ml_plot_scale::{Mapping, Scale, place};
+use ml_plot_theme::{Pattern, hue, shape, trace};
+use ml_real::min;
+use ml_shapes::Marker;
+use ml_vec::push;
+
+pub fn color_of_series(f: &Figure, series: usize) -> Rgba {
+    if series >= f.series.len() {
+        return f.theme.ink;
+    }
+    match f.series[series].color {
+        Some(c) => c,
+        None => hue(&f.theme, f.series[series].slot),
+    }
+}
+
+fn is_rule(kind: Kind) -> bool {
+    match kind {
+        Kind::Level => true,
+        Kind::Upright => true,
+        Kind::Slope => true,
+        Kind::LevelSpan => true,
+        Kind::UprightSpan => true,
+        _ => false,
+    }
+}
+
+/// The stage of mark `i` on given axes, without a lane.
+fn dressed(f: &Figure, need: &Need, i: usize, plot: Rect, x: Mapping, y: Mapping) -> Stage {
+    let mut on = Stage {
+        plot: plot,
+        x: x,
+        y: y,
+        turned: false,
+        color: f.theme.ink,
+        marker: Marker::Circle,
+        pattern: Pattern::Solid,
+        shift: 0.0,
+        room: plot.right - plot.left,
+        peak: need.peak,
+        low: need.values.low,
+        high: need.values.high,
+    };
+    if i >= f.marks.len() {
+        return on;
+    }
+    let series = f.marks[i].series;
+    if series >= f.series.len() {
+        if is_rule(f.marks[i].kind) {
+            on.color = f.theme.quiet;
+            on.pattern = Pattern::Dashed;
+        }
+        return on;
+    }
+    let slot = f.series[series].slot;
+    on.color = color_of_series(&f, series);
+    on.marker = match f.series[series].marker {
+        Some(m) => m,
+        None => shape(slot),
+    };
+    on.pattern = match f.series[series].pattern {
+        Some(p) => p,
+        None => trace(&f.theme, slot),
+    };
+    on
+}
+
+pub fn stage_of(f: &Figure, c: &Cell, need: &Need, i: usize) -> Stage {
+    let mut on = dressed(&f, &need, i, c.plot, c.x.map, c.y.map);
+    on.turned = c.x.upright;
+    let long = if on.turned { c.plot.top - c.plot.bottom } else { c.plot.right - c.plot.left };
+    // The step between positions, measured from the middle of the axis.
+    let middle = (c.x.map.from + c.x.map.to) / 2.0;
+    let step = f64_abs(place(&c.x.map, middle + need.step) - place(&c.x.map, middle)) * long;
+    let lanes: usize = if need.lanes == 0 { 1 } else { need.lanes };
+    on.room = 0.8 * step / lanes as% f64;
+    if lanes > 1 {
+        let k = lane(&f.marks, i);
+        if k < lanes {
+            let off = (k as% f64 - (lanes as% f64 - 1.0) / 2.0) * on.room;
+            // The first lane is on the left, or on top.
+            on.shift = if on.turned { 0.0 - off } else { off };
+        }
+    }
+    on
+}
+
+pub fn sample_stage(f: &Figure, need: &Need, q: Sample, i: usize) -> Stage {
+    let unit = Mapping {
+        scale: Scale::Linear,
+        from: 0.0,
+        to: 1.0,
+        start: 0.0,
+        length: 1.0,
+        shrink: 1.0,
+    };
+    dressed(&f, &need, i, q.at, unit, unit)
+}
+
+pub fn small_mark(m: &Mark, small: f64, crowded: bool) -> Result<Mark, Error> {
+    let mut out = mark(m.kind, m.panel, m.series);
+    out.look = m.look;
+    match m.kind {
+        Kind::Area => {
+            pair(&mut out.x, 0.0, 1.0)?;
+            pair(&mut out.y, 1.0, 1.0)?;
+        }
+        Kind::Band => {
+            pair(&mut out.x, 0.0, 1.0)?;
+            pair(&mut out.y, 0.0, 0.0)?;
+            pair(&mut out.u, 1.0, 1.0)?;
+        }
+        Kind::Errors => error_bar(&mut out)?,
+        Kind::ErrorsAcross => error_bar(&mut out)?,
+        Kind::Scatter => dot(&mut out, small)?,
+        Kind::Stems => dot(&mut out, small)?,
+        Kind::Strip => dot(&mut out, small)?,
+        Kind::Swarm => dot(&mut out, small)?,
+        Kind::Bars => bar(&mut out, 1.0)?,
+        Kind::Histogram => bar(&mut out, if crowded { 0.5 } else { 1.0 })?,
+        Kind::LevelSpan => bar(&mut out, 0.15)?,
+        Kind::UprightSpan => bar(&mut out, 0.15)?,
+        Kind::Boxes => outline(&mut out)?,
+        Kind::Violin => outline(&mut out)?,
+        Kind::Polygon => outline(&mut out)?,
+        _ => {
+            out.kind = Kind::Line;
+            pair(&mut out.x, 0.0, 1.0)?;
+            pair(&mut out.y, 0.5, 0.5)?;
+        }
+    }
+    Ok(out)
+}
+
+fn pair(v: &mut Vec<f64>, a: f64, b: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut v, a)?;
+    push(&mut v, b)
+}
+
+fn dot(m: &mut Mark, small: f64) -> Result<(), Error>
+    uses alloc
+{
+    m.kind = Kind::Scatter;
+    if let Some(s) = m.look.size {
+        m.look.size = Some(min(s, small));
+    }
+    push(&mut m.x, 0.5)?;
+    push(&mut m.y, 0.5)
+}
+
+fn error_bar(m: &mut Mark) -> Result<(), Error>
+    uses alloc
+{
+    m.kind = Kind::Errors;
+    push(&mut m.x, 0.5)?;
+    push(&mut m.u, 0.0)?;
+    push(&mut m.v, 1.0)
+}
+
+fn bar(m: &mut Mark, weight: f64) -> Result<(), Error>
+    uses alloc
+{
+    m.kind = Kind::Bars;
+    let own = match m.look.weight {
+        Some(w) => w,
+        None => weight,
+    };
+    m.look.weight = Some(own);
+    push(&mut m.x, 0.5)?;
+    push(&mut m.y, 1.0)
+}
+
+fn outline(m: &mut Mark) -> Result<(), Error>
+    uses alloc
+{
+    m.kind = Kind::Polygon;
+    pair(&mut m.x, 0.0, 1.0)?;
+    pair(&mut m.x, 1.0, 0.0)?;
+    pair(&mut m.y, 0.0, 0.0)?;
+    pair(&mut m.y, 1.0, 1.0)
+}

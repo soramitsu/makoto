@@ -1,13 +1,13 @@
 """Build, verify and execute native 0.2 services releases on Windows."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -15,8 +15,6 @@ from echo_clients import exercise
 from service_releases import audit_delivery
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from formal.native.windows.receipt import digest
 
 GATE = ROOT / "crates/kamotsu/tests/fixtures/services_gate"
 TARGETS = {"aarch64": ("cc-windows-arm64/2", 0xAA64), "x86_64": ("cc-windows-x86_64/2", 0x8664)}
@@ -24,6 +22,11 @@ PARTIAL = {"gate": ["main::draw", "main::main"], "files": [], "echo": ["main::ma
 RUNTIME = {"gate": (0, 128), "files": (1, 128), "echo": (2, 65536), "host_additions": (0, 65536)}
 # Only these three services participate in the detached review collection.
 FIXTURES = {"gate": 8, "files": 16, "echo": 233}
+
+
+def digest(kind, data):
+    """Frame the bytes independently of the compiler that reported their identity."""
+    return "sha256:" + hashlib.sha256(b"makoto." + kind.encode() + b".v1\0" + data).hexdigest()
 
 
 def pe_machine(image):

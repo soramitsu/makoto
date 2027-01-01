@@ -1,0 +1,473 @@
+use ml_real::{INFINITY, max, min};
+use ml_sort::argsort;
+use ml_vec::{fill, filled, push};
+
+/// The number of places that a cell may hold without being divided.
+const LEAF: usize = 8;
+
+/// Put a zero before each bit.
+fn stretched(v: u64) -> u64 {
+    let mut x = v & 0xffffffff;
+    x = (x | (x <<% 16)) & 0x0000ffff0000ffff;
+    x = (x | (x <<% 8)) & 0x00ff00ff00ff00ff;
+    x = (x | (x <<% 4)) & 0x0f0f0f0f0f0f0f0f;
+    x = (x | (x <<% 2)) & 0x3333333333333333;
+    (x | (x <<% 1)) & 0x5555555555555555
+}
+
+/// The number of a place in the square with the corner `(ox, oy)`.
+fn cell(x: f64, y: f64, ox: f64, oy: f64, scale: f64) -> u64 {
+    let a = stretched(at_most_u32((x - ox) * scale));
+    let b = stretched(at_most_u32((y - oy) * scale));
+    a | (b <<% 1)
+}
+
+fn at_most_u32(v: f64) -> u64 {
+    let whole = v as% u64;
+    if whole > 0xffffffff { 0xffffffff } else { whole }
+}
+
+/// The least and largest elements.
+fn range(v: &[f64]) -> (f64, f64) {
+    let mut lo = INFINITY;
+    let mut hi = -INFINITY;
+    for i in 0..v.len() {
+        lo = min(lo, v[i]);
+        hi = max(hi, v[i]);
+    }
+    (lo, hi)
+}
+
+fn number_all(xs: &[f64], ys: &[f64], keys: &mut [u64])
+    ensures keys.len() == old(keys).len()
+{
+    let n = keys.len();
+    if xs.len() != n || ys.len() != n {
+        return;
+    }
+    let (ox, hx) = range(&xs);
+    let (oy, hy) = range(&ys);
+    let side = max(hx - ox, hy - oy);
+    let scale = if side > 0.0 { 4294967296.0 / side } else { 0.0 };
+    for i in 0..n
+        invariant keys.len() == n && xs.len() == n && ys.len() == n
+    {
+        keys[i] = cell(xs[i], ys[i], ox, oy, scale);
+    }
+}
+
+fn gather_reals(v: &[f64], rows: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for t in 0..rows.len() {
+        push(&mut out, if rows[t] < v.len() { v[rows[t]] } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+fn gather_keys(v: &[u64], rows: &[usize]) -> Result<Vec<u64>, Error>
+    uses alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    for t in 0..rows.len() {
+        push(&mut out, if rows[t] < v.len() { v[rows[t]] } else { 0 })?;
+    }
+    Ok(out)
+}
+
+/// The first position in `lo..hi` whose number has a quarter above `quarter` at the digit
+/// `shift`. The numbers in `lo..hi` have the same digits above it and are in order.
+fn boundary(keys: &[u64], lo: usize, hi: usize, shift: u32, quarter: u64) -> usize
+    requires lo <= hi && hi <= keys.len() && shift < 64
+    ensures lo <= result && result <= hi
+{
+    let mut from: usize = lo;
+    let mut to: usize = hi;
+    while from < to
+        invariant lo <= from && from <= to && to <= hi && hi <= keys.len() && shift < 64
+        decreases to - from
+    {
+        let mid = from + (to - from) / 2;
+        if (keys[mid] >> shift) & 3 > quarter {
+            to = mid;
+        } else {
+            from = mid + 1;
+        }
+    }
+    from
+}
+
+/// The place of the highest digit, of two bits, in which `a` and `b` differ. They are not equal.
+fn highest(a: u64, b: u64) -> u32
+    ensures result < 64
+{
+    let v = a ^ b;
+    let mut shift: u32 = 62;
+    for _step in 0..32usize
+        invariant shift < 64
+    {
+        if (v >> shift) & 3 != 0 || shift < 2 {
+            break;
+        }
+        shift = shift - 2;
+    }
+    shift
+}
+
+/// The sorted places from `lo` up to `hi`.
+#[derive(Copy)]
+struct Run {
+    lo: usize,
+    hi: usize,
+}
+
+/// Runs that wait to become cells, the next one last. At most three wait for each of the 32
+/// digits, and one more.
+struct Waiting {
+    lo: Vec<usize>,
+    hi: Vec<usize>,
+    count: usize,
+}
+
+const DEPTH: usize = 100;
+
+fn put(v: &mut [usize], i: usize, x: usize)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn wait(w: &mut Waiting, lo: usize, hi: usize) {
+    if lo < hi && w.count < DEPTH {
+        put(&mut w.lo, w.count, lo);
+        put(&mut w.hi, w.count, hi);
+        w.count = w.count + 1;
+    }
+}
+
+/// Take the last run, an empty one when none waits.
+fn next(w: &mut Waiting) -> Run {
+    if w.count == 0 {
+        return Run { lo: 0, hi: 0 };
+    }
+    w.count = w.count - 1;
+    let at = w.count;
+    if at >= w.lo.len() || at >= w.hi.len() {
+        return Run { lo: 0, hi: 0 };
+    }
+    Run { lo: w.lo[at], hi: w.hi[at] }
+}
+
+/// Let the quarters of a run wait, the first one on top.
+fn divide(w: &mut Waiting, keys: &[u64], lo: usize, hi: usize) {
+    if lo >= hi || hi > keys.len() {
+        return;
+    }
+    let shift = highest(keys[lo], keys[hi - 1]);
+    let a = boundary(&keys, lo, hi, shift, 0);
+    let b = boundary(&keys, a, hi, shift, 1);
+    let c = boundary(&keys, b, hi, shift, 2);
+    wait(&mut w, c, hi);
+    wait(&mut w, b, c);
+    wait(&mut w, a, b);
+    wait(&mut w, lo, a);
+}
+
+/// Whether a run is divided.
+fn divided(keys: &[u64], lo: usize, hi: usize) -> bool {
+    lo < hi && hi <= keys.len() && hi - lo > LEAF && keys[lo] != keys[hi - 1]
+}
+
+fn cells(t: &mut Tree, keys: &[u64]) -> Result<(), Error>
+    uses alloc
+{
+    let n = keys.len();
+    let mut w = Waiting { lo: filled(DEPTH, 0usize)?, hi: filled(DEPTH, 0usize)?, count: 0 };
+    wait(&mut w, 0, n);
+    // Every cell has two quarters or none, so there are fewer than 2 n.
+    for _c in 0..2 *% n {
+        let run = next(&mut w);
+        if run.lo >= run.hi {
+            break;
+        }
+        push(&mut t.first, run.lo)?;
+        push(&mut t.end, run.hi)?;
+        if divided(&keys, run.lo, run.hi) {
+            divide(&mut w, &keys, run.lo, run.hi);
+        }
+    }
+    Ok(())
+}
+
+/// What a cell holds.
+#[derive(Copy)]
+struct Body {
+    x: f64,
+    y: f64,
+    lo_x: f64,
+    hi_x: f64,
+    lo_y: f64,
+    hi_y: f64,
+}
+
+fn empty() -> Body {
+    Body { x: 0.0, y: 0.0, lo_x: INFINITY, hi_x: -INFINITY, lo_y: INFINITY, hi_y: -INFINITY }
+}
+
+/// The body of a run of places, which holds their mean.
+fn body_of(xs: &[f64], ys: &[f64]) -> Body {
+    let mut b = empty();
+    let n = xs.len();
+    if ys.len() != n || n == 0 {
+        return b;
+    }
+    // Relative to the first place, so that equal places have themselves as their mean.
+    let ox = xs[0];
+    let oy = ys[0];
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    for t in 0..n {
+        sx = sx + (xs[t] - ox);
+        sy = sy + (ys[t] - oy);
+        b.lo_x = min(b.lo_x, xs[t]);
+        b.hi_x = max(b.hi_x, xs[t]);
+        b.lo_y = min(b.lo_y, ys[t]);
+        b.hi_y = max(b.hi_y, ys[t]);
+    }
+    b.x = ox + sx / (n as% f64);
+    b.y = oy + sy / (n as% f64);
+    b
+}
+
+fn joined(a: Body, b: Body) -> Body {
+    Body {
+        x: a.x,
+        y: a.y,
+        lo_x: min(a.lo_x, b.lo_x),
+        hi_x: max(a.hi_x, b.hi_x),
+        lo_y: min(a.lo_y, b.lo_y),
+        hi_y: max(a.hi_y, b.hi_y),
+    }
+}
+
+/// The body of cell `c` from the bodies of its quarters, which are done. The second result is
+/// the next cell that is not inside.
+fn body_from(first: &[usize], end: &[usize], skip: &[usize], bodies: &[Body], c: usize) -> (
+    Body,
+    usize,
+) {
+    let mut b = empty();
+    let cells = first.len();
+    let mut at = c +% 1;
+    if end.len() != cells || skip.len() != cells || bodies.len() != cells || c >= cells {
+        return (b, at);
+    }
+    let whole = (end[c] -% first[c]) as% f64;
+    for _q in 0..4usize {
+        if at >= cells || first[at] >= end[c] {
+            break;
+        }
+        let share = (end[at] -% first[at]) as% f64;
+        b = joined(b, bodies[at]);
+        b.x = b.x + share * bodies[at].x;
+        b.y = b.y + share * bodies[at].y;
+        at = skip[at];
+    }
+    b.x = b.x / whole;
+    b.y = b.y / whole;
+    (b, at)
+}
+
+/// Fill in the bodies and the next cells from the last cell to the first.
+fn weigh(
+    xs: &[f64],
+    ys: &[f64],
+    first: &[usize],
+    end: &[usize],
+    skip: &mut [usize],
+    bodies: &mut [Body],
+)
+    ensures skip.len() == old(skip).len()
+    ensures bodies.len() == old(bodies).len()
+{
+    let cells = first.len();
+    if end.len() != cells || skip.len() != cells || bodies.len() != cells || ys.len() != xs.len() {
+        return;
+    }
+    for back in 0..cells
+        invariant skip.len() == cells && bodies.len() == cells
+        invariant first.len() == cells && end.len() == cells && ys.len() == xs.len()
+    {
+        let c = cells - 1 - back;
+        let lo = first[c];
+        let hi = end[c];
+        let leaf = c + 1 >= cells || first[c + 1] >= hi;
+        if leaf {
+            skip[c] = c + 1;
+            if lo <= hi && hi <= xs.len() {
+                bodies[c] = body_of(&xs[lo..hi], &ys[lo..hi]);
+            }
+        } else {
+            let (b, after) = body_from(&first, &end, &skip, &bodies, c);
+            bodies[c] = b;
+            skip[c] = after;
+        }
+    }
+}
+
+fn keep_bodies(t: &mut Tree, bodies: &[Body]) -> Result<(), Error>
+    uses alloc
+{
+    for c in 0..bodies.len() {
+        let b = bodies[c];
+        let side = max(b.hi_x - b.lo_x, b.hi_y - b.lo_y);
+        push(&mut t.mean_x, b.x)?;
+        push(&mut t.mean_y, b.y)?;
+        push(&mut t.width, side * side)?;
+    }
+    Ok(())
+}
+
+pub fn plant(xs: &[f64], ys: &[f64]) -> Result<Tree, Error> {
+    let n = xs.len();
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    let mut keys = filled(n, 0u64)?;
+    number_all(&xs, &ys, &mut keys);
+    let rows = argsort(&keys)?;
+    let sorted = gather_keys(&keys, &rows)?;
+    let mut t = Tree {
+        x: gather_reals(&xs, &rows)?,
+        y: gather_reals(&ys, &rows)?,
+        rows: rows,
+        first: vec_new(),
+        end: vec_new(),
+        skip: vec_new(),
+        mean_x: vec_new(),
+        mean_y: vec_new(),
+        width: vec_new(),
+    };
+    cells(&mut t, &sorted)?;
+    let mut skip = filled(t.first.len(), 0usize)?;
+    let mut bodies = filled(t.first.len(), empty())?;
+    weigh(&t.x, &t.y, &t.first, &t.end, &mut skip, &mut bodies);
+    t.skip = skip;
+    keep_bodies(&mut t, &bodies)?;
+    Ok(t)
+}
+
+/// A force and the sum of `q`.
+#[derive(Copy)]
+struct Force {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// Add the places of a run one by one. The place itself, when it is among them, adds 1 to `z`
+/// and nothing to the force.
+fn one_by_one(f: Force, xs: &[f64], ys: &[f64], x: f64, y: f64) -> Force {
+    let mut s = f;
+    if ys.len() != xs.len() {
+        return s;
+    }
+    for t in 0..xs.len() {
+        let dx = x - xs[t];
+        let dy = y - ys[t];
+        let q = 1.0 / (1.0 + (dx * dx + dy * dy));
+        let v = q * q;
+        s.z = s.z + q;
+        s.x = s.x + v * dx;
+        s.y = s.y + v * dy;
+    }
+    s
+}
+
+/// The columns of the tree that a walk reads, each with an element for every cell.
+fn regular(t: &Tree) -> bool
+    ensures result ==> t.end.len() == t.first.len() && t.skip.len() == t.first.len()
+    ensures result ==> t.mean_x.len() == t.first.len() && t.mean_y.len() == t.first.len()
+    ensures result ==> t.width.len() == t.first.len()
+    ensures result ==> t.y.len() == t.x.len() && t.rows.len() == t.x.len()
+{
+    let cells = t.first.len();
+    t.end.len() == cells
+        && t.skip.len() == cells
+        && t.mean_x.len() == cells
+        && t.mean_y.len() == cells
+        && t.width.len() == cells
+        && t.y.len() == t.x.len()
+        && t.rows.len() == t.x.len()
+}
+
+/// The walk for the sorted place `i`.
+fn walk(t: &Tree, i: usize, square: f64) -> Force {
+    // The place itself is taken off before it is added.
+    let mut f = Force { x: 0.0, y: 0.0, z: -1.0 };
+    let cells = t.first.len();
+    if !regular(&t) || i >= t.x.len() {
+        return Force { x: 0.0, y: 0.0, z: 0.0 };
+    }
+    let x = t.x[i];
+    let y = t.y[i];
+    let mut c: usize = 0;
+    for _step in 0..cells {
+        if c >= cells {
+            break;
+        }
+        let lo = t.first[c];
+        let hi = t.end[c];
+        let own = lo <= i && i < hi;
+        let dx = x - t.mean_x[c];
+        let dy = y - t.mean_y[c];
+        let far = dx * dx + dy * dy;
+        if !own && t.width[c] < square * far {
+            let q = 1.0 / (1.0 + far);
+            let count = (hi -% lo) as% f64;
+            let v = count * q * q;
+            f.z = f.z + count * q;
+            f.x = f.x + v * dx;
+            f.y = f.y + v * dy;
+            c = t.skip[c];
+        } else if t.skip[c] == c + 1 {
+            if own && t.width[c] == 0.0 {
+                f.z = f.z + ((hi -% lo) as% f64);
+            } else if lo <= hi && hi <= t.x.len() {
+                f = one_by_one(f, &t.x[lo..hi], &t.y[lo..hi], x, y);
+            }
+            c = c + 1;
+        } else {
+            c = c + 1;
+        }
+    }
+    f
+}
+
+pub fn repulsion(t: &Tree, angle: f64, fx: &mut [f64], fy: &mut [f64]) -> f64 {
+    let mut z = 0.0;
+    fill(&mut fx, 0.0);
+    fill(&mut fy, 0.0);
+    if !regular(&t) {
+        return z;
+    }
+    for i in 0..t.x.len()
+        invariant fx.len() == old(fx).len() && fy.len() == old(fy).len()
+        invariant t.rows.len() == t.x.len()
+    {
+        let f = walk(&t, i, angle * angle);
+        let row = t.rows[i];
+        if row < fx.len() && row < fy.len() {
+            fx[row] = f.x;
+            fy[row] = f.y;
+        }
+        z = z + f.z;
+    }
+    z
+}

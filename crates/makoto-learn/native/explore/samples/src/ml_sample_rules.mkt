@@ -1,0 +1,193 @@
+use ml_font_face::Face;
+use ml_geometry::{Point, compose, level, point, rect, scaled, shifted, turn, turned};
+use ml_label::{Anchor, Baseline, plain};
+use ml_paint::{Cap, Join, dashed, grey, hex, line, outlined, pen, stroke};
+use ml_path::Path;
+use ml_random::{Rng, next, seeded};
+use ml_sample_forms::{cap, join, paper};
+use ml_shapes::{circle, rounded};
+use ml_swatches::okabe_ito;
+use ml_vec::push;
+
+pub fn polylines() -> Result<Scene, Error> {
+    let mut s = paper(360.0, 200.0);
+    let ink = okabe_ito();
+    let inks: [usize; 3] = [5, 6, 3];
+    for i in 0..3usize {
+        let base = 160.0 - 47.0 * i as% f64;
+        let walk = drift(20000, 11 + i as u64, base)?;
+        let mut p = Path::new();
+        p.polyline(&walk);
+        let mut t = pen(ink[inks[i]], 0.4);
+        t.join = join(i);
+        s.draw(&p, line(t));
+    }
+    // A closed area under a curve, with 5,000 corners.
+    let edge = drift(5000, 5, 30.0)?;
+    let mut a = Path::new();
+    a.move_to(10.0, 5.0);
+    for i in 0..edge.len() {
+        a.line_to(edge[i].x, edge[i].y - 5.0);
+    }
+    a.line_to(350.0, 5.0);
+    a.close();
+    s.draw(&a, outlined(hex(0x999999), pen(grey(0.0), 0.2)));
+    Ok(s)
+}
+
+/// A random walk of `n` points across the page that is drawn back to the height `base`.
+fn drift(n: usize, seed: u64, base: f64) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<Point> = vec_new();
+    let mut y = base;
+    for i in 0..n {
+        let r = next(&mut g);
+        y += 0.8 * ((r >> 32) as% f64 / 2147483648.0 - 1.0);
+        y += 0.004 * (base - y);
+        push(&mut out, point(10.0 + 340.0 * i as% f64 / n as% f64, y))?;
+    }
+    Ok(out)
+}
+
+pub fn hairlines() -> Result<Scene, Error> {
+    let mut s = paper(240.0, 180.0);
+    let widths: [f64; 8] = [0.01, 0.05, 0.1, 0.2, 0.25, 0.35, 0.5, 1.0];
+    for i in 0..8usize {
+        let y = 165.0 - 9.0 * i as% f64;
+        let mut p = Path::new();
+        p.move_to(12.0, y);
+        p.line_to(100.0, y);
+        p.move_to(110.0, y - 4.0);
+        p.line_to(150.0, y + 4.0);
+        s.draw(&p, stroke(grey(0.0), widths[i]));
+    }
+    // A grid of the usual width, and a fan.
+    let mut grid = Path::new();
+    for i in 0..15usize {
+        let d = 5.0 * i as% f64;
+        grid.move_to(160.0 + d, 95.0);
+        grid.line_to(160.0 + d, 165.0);
+        grid.move_to(160.0, 95.0 + d);
+        grid.line_to(230.0, 95.0 + d);
+    }
+    s.draw(&grid, stroke(grey(0.6), 0.25));
+    for i in 0..13usize {
+        let t = turn(15.0 * i as% f64);
+        let mut p = Path::new();
+        p.move_to(120.0 + 15.0 * t.cos, 10.0 + 15.0 * t.sin);
+        p.line_to(120.0 + 75.0 * t.cos, 10.0 + 75.0 * t.sin);
+        s.draw(&p, stroke(hex(0x0072B2), 0.1));
+    }
+    // An area thinner than a pixel, painted and not outlined.
+    let mut thin = Path::new();
+    thin.rect(rect(12.0, 20.0, 80.0, 20.05));
+    thin.rect(rect(12.0, 30.0, 80.0, 30.25));
+    s.draw(&thin, ml_paint::fill(grey(0.0)));
+    Ok(s)
+}
+
+pub fn patterns() -> Scene {
+    let mut s = paper(300.0, 200.0);
+    let long = [12.0, 5.0];
+    // The pattern moves to the left as its phase grows.
+    for i in 0..8usize {
+        let y = 188.0 - 9.0 * i as% f64;
+        let mut p = Path::new();
+        p.move_to(10.0, y);
+        p.line_to(140.0, y);
+        let mut t = pen(hex(0x0072B2), 3.0);
+        t.dash = dashed(&long, 3.0 * i as% f64 - 6.0);
+        s.draw(&p, line(t));
+    }
+    let three = [9.0, 3.0, 3.0];
+    let five = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let six = [10.0, 3.0, 2.0, 3.0, 2.0, 3.0];
+    let dots = [0.0, 6.0];
+    for i in 0..3usize {
+        let y = 188.0 - 27.0 * i as% f64;
+        for k in 0..4usize {
+            let mut p = Path::new();
+            p.move_to(155.0, y - 6.5 * k as% f64);
+            p.line_to(290.0, y - 6.5 * k as% f64);
+            let mut t = pen(grey(0.0), 2.5);
+            t.cap = cap(i);
+            t.dash = match k {
+                0 => dashed(&three, 2.0),
+                1 => dashed(&five, 0.0),
+                2 => dashed(&six, 4.0),
+                _ => dashed(&dots, 1.5),
+            };
+            s.draw(&p, line(t));
+        }
+    }
+    // Around corners and curves, where the pattern runs on.
+    let mut c = Path::new();
+    rounded(&mut c, rect(15.0, 20.0, 95.0, 90.0), 15.0);
+    circle(&mut c, 55.0, 55.0, 18.0);
+    let mut t = pen(hex(0xD55E00), 2.0);
+    t.dash = dashed(&long, 4.0);
+    s.draw(&c, line(t));
+    let mut z = Path::new();
+    z.move_to(110.0, 25.0);
+    z.line_to(130.0, 85.0);
+    z.line_to(150.0, 25.0);
+    z.line_to(170.0, 85.0);
+    z.line_to(190.0, 25.0);
+    t.width = 5.0;
+    t.join = Join::Round;
+    t.cap = Cap::Round;
+    let gaps = [8.0, 9.0];
+    t.dash = dashed(&gaps, 0.0);
+    s.draw(&z, line(t));
+    // Under a transform the pattern grows with the line.
+    s.begin(compose(scaled(2.0, 1.0), compose(turned(turn(20.0)), shifted(205.0, 30.0))), 1.0);
+    let mut w = Path::new();
+    w.move_to(0.0, 0.0);
+    w.line_to(40.0, 0.0);
+    w.line_to(40.0, 30.0);
+    let mut u = pen(hex(0x009E73), 3.0);
+    let short = [4.0, 2.0];
+    u.dash = dashed(&short, 1.0);
+    s.draw(&w, line(u));
+    s.end();
+    s
+}
+
+pub fn miters() -> Result<Scene, Error> {
+    let mut s = paper(330.0, 220.0);
+    let limits: [f64; 5] = [1.0, 2.0, 4.0, 10.0, 50.0];
+    let angles: [f64; 7] = [5.0, 12.0, 20.0, 30.0, 60.0, 90.0, 150.0];
+    for i in 0..5usize {
+        let y = 185.0 - 40.0 * i as% f64;
+        for k in 0..7usize {
+            // The corner points to the left, and the angle between its sides is `angles[k]`.
+            let x = 70.0 + 38.0 * k as% f64;
+            let t = turn(0.5 * angles[k]);
+            let mut p = Path::new();
+            p.move_to(x + 22.0 * t.cos, y + 22.0 * t.sin);
+            p.line_to(x, y);
+            p.line_to(x + 22.0 * t.cos, y - 22.0 * t.sin);
+            let mut u = pen(hex(0x56B4E9), 2.0);
+            u.miter = limits[i];
+            s.draw(&p, line(u));
+            s.draw(&p, stroke(grey(0.0), 0.2));
+        }
+        let l = named(i)?;
+        s.label(&l, point(10.0, y), Anchor::Left, Baseline::Middle, level(), grey(0.0));
+    }
+    Ok(s)
+}
+
+fn named(i: usize) -> Result<Label, Error>
+    uses alloc
+{
+    match i {
+        0 => plain(Face::Helvetica, 8.0, "1", true),
+        1 => plain(Face::Helvetica, 8.0, "2", true),
+        2 => plain(Face::Helvetica, 8.0, "4", true),
+        3 => plain(Face::Helvetica, 8.0, "10", true),
+        _ => plain(Face::Helvetica, 8.0, "50", true),
+    }
+}

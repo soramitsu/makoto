@@ -1,0 +1,59 @@
+use ml_error::Error;
+
+/// Bandwidths for the density estimates of one variable.
+///
+/// Below, `n` is the number of values, `s` their standard deviation with the divisor `n - 1` and
+/// `q` their interquartile range with quartiles of type 7. When `q` is 0, `s` stands in the
+/// place of the smaller of the two.
+
+#[derive(Copy)]
+pub enum Bandwidth {
+    /// This one, which must be positive and finite.
+    Width(f64),
+    /// `1.06 min(s, q / 1.34) n^(-1/5)`, close to the best for normal data (Scott, 1992). The
+    /// factor of programs that call `s n^(-1/5)` Scott's rule is 1 and they do not use `q`.
+    Scott,
+    /// `0.9 min(s, q / 1.34) n^(-1/5)` (Silverman, 1986), which smooths two peaks less.
+    Silverman,
+    /// The solution of the equation of Sheather and Jones (1991), as said at `sheather_jones`.
+    SheatherJones,
+}
+
+#[derive(Copy)]
+pub struct Chosen {
+    pub width: f64,
+    /// False only for `SheatherJones` when no solution was found. `width` is then the end of
+    /// the last bracket that came nearest.
+    pub converged: bool,
+    /// How often the bracket of the solution was halved.
+    pub steps: u32,
+}
+
+/// The bandwidth of a rule for finite numbers. `Error::Domain` when they are constant, but not
+/// for `Width`, or fewer than two.
+pub fn bandwidth(xs: &[f64], rule: Bandwidth) -> Result<Chosen, Error>
+    uses alloc;
+
+/// The bandwidth `h` that solves `h = (1 / (2 sqrt(pi) n S(g(h))))^(1/5)`, the "solve the
+/// equation" plug-in of Sheather and Jones (1991) for the Gaussian kernel. With `f4` and `f6` for
+/// the fourth and sixth derivative of the normal density, and sums over all `n^2` ordered pairs,
+/// each value with itself included,
+///
+/// - `S(a) = sum f4((x_i - x_j) / a) / (n (n - 1) a^5)`,
+/// - `T(b) = -sum f6((x_i - x_j) / b) / (n (n - 1) b^7)`,
+/// - `g(h) = (6 sqrt(2) S(a) / T(b))^(1/7) h^(5/7)`,
+/// - `a = (16 sqrt(2) / 5)^(1/7) m n^(-1/7)` and `b = (480 sqrt(2) / 105)^(1/9) m n^(-1/9)` with
+///   `m = min(s, q / 1.349)`.
+///
+/// The bracket begins as `w / 10` to `w` with `w = (243 / (70 sqrt(pi) n))^(1/5) m`, the widest
+/// bandwidth that suits any density when `m` is its standard deviation. While the right side is
+/// below the left at the lower end, the bracket moves to a quarter of that end, and while it is
+/// above at the upper end, to twice that one, at most 40 times in all. Bisection then halves
+/// the bracket until it is narrower than `2^-40` of its place. When there are several solutions,
+/// this finds one of them.
+///
+/// Up to 512 values the sums are those over all pairs. For more they come from counts of the
+/// distances on a mesh of at least 128 nodes in each `a`, `b` and `g(h)`, so the solution differs a
+/// little from that of the equation. README.md gives the difference that the tests found.
+pub fn sheather_jones(xs: &[f64]) -> Result<Chosen, Error>
+    uses alloc;

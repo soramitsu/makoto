@@ -1,0 +1,97 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The singular value decompositions behind the principal components, `A = U D V^T`, with the
+/// singular values that rounding has left meaningless cut off.
+///
+/// `accurate` keeps the digits of small singular values when the columns of `A` have different
+/// sizes. Every singular value has a relative error of a small multiple of `2^-53` times the
+/// condition number of `A` after its columns are scaled to equal norms, however small the value
+/// is beside the largest one. `fast` calls `ml_svd`, whose errors are relative to the largest
+/// value. For columns of similar size the two are equally good.
+///
+/// Both give the columns of `V` the sign that `ml_linalg::points_down` asks for: the leading
+/// element is positive, where the leading element is the first one whose magnitude is at least
+/// `1 - 2^-20` times the largest. The column of `U` changes its sign with it. The values fall.
+/// Equal ones stand in the order in which the iteration left them.
+
+pub struct Factors {
+    /// A row for each row of the matrix and a column for each value. The columns are
+    /// orthonormal.
+    pub u: Matrix,
+    /// The singular values that count, the largest first. All are positive.
+    pub values: Vec<f64>,
+    /// A row for each column of the matrix and a column for each value, orthonormal.
+    pub v: Matrix,
+    /// The sweeps of the iteration.
+    pub iterations: usize,
+    pub converged: bool,
+    /// How far the iteration is from its end: the largest cosine between two columns that
+    /// should be orthogonal for `accurate`, and the field of the same name in `ml_svd` for
+    /// `fast`.
+    pub off_diagonal: f64,
+}
+
+pub spec fn factors_for(f: Factors, m: int, n: int) -> bool {
+    shaped(f.u, m, f.values.len()) && shaped(f.v, n, f.values.len())
+}
+
+/// The accurate decomposition, for a matrix whose smaller side is up to a few hundred.
+///
+/// 1. A matrix with more rows than columns is replaced by the triangle of its QR factorization.
+/// 2. Each column is divided by the power of two just above its norm, and `ml_qr` factors the
+///    result with column pivoting. The number of diagonal elements above `tolerance` times the
+///    first is the rank. The rows of the triangle below it are dropped. This changes a column by
+///    at most about `tolerance` times its norm, and does not depend on the units of the columns.
+/// 3. The rest, with its columns at their own size again, is factored with pivoting, and the
+///    transpose of that triangle once more without. The columns of the last triangle, `T`, are
+///    nearly orthogonal.
+/// 4. Jacobi's method in its one-sided form makes them orthogonal. A sweep takes the columns `p`
+///    in turn. It exchanges column `p` with the longest from `p` on, and then turns each pair
+///    `p < q` whose cosine exceeds `2^-53 sqrt(rank)`, so that the pair becomes orthogonal. The
+///    method ends after a sweep without a rotation and stops after 60 sweeps.
+/// 5. The singular values are the norms of the columns.
+/// 6. Elements of `V` that are small because a column of `A` is much smaller or much larger than
+///    a singular value are computed from `R^T U D^-1` or `R^-1 U D` and not as products of
+///    rotations. So `v[j][k]` has an error of a small multiple of `2^-53` times the condition
+///    number and times the smaller of `d_k / |a_j|` and `|a_j| / d_k`. The second needs
+///    independent columns, and fewer of them than rows.
+///
+/// Columns that are smaller than `2^-500` times the largest are not told apart accurately.
+/// `Error::Domain` for an infinity or a NaN in the matrix, and for a tolerance that is negative
+/// or a NaN.
+pub fn accurate(a: &Matrix, tolerance: f64) -> Result<Factors, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => factors_for(f, a.rows as int, a.cols as int),
+        Err(_) => true,
+    };
+
+/// The decomposition by `ml_svd::decompose`, with the values that are at most `tolerance` times
+/// the largest cut off. It fails for the same input as `accurate`.
+pub fn fast(a: &Matrix, tolerance: f64) -> Result<Factors, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => factors_for(f, a.rows as int, a.cols as int),
+        Err(_) => true,
+    };
+
+/// The smaller side up to which `automatic` is `accurate`.
+pub const SMALL: usize = 256;
+
+/// `accurate` for a matrix whose smaller side is at most `SMALL`, and `fast` for larger ones.
+pub fn automatic(a: &Matrix, tolerance: f64) -> Result<Factors, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => factors_for(f, a.rows as int, a.cols as int),
+        Err(_) => true,
+    };
+
+/// The first `kept` numbers.
+pub fn head(x: &[f64], kept: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires kept <= x.len()
+    ensures match result {
+        Ok(v) => v.len() == kept,
+        Err(_) => true,
+    };

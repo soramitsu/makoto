@@ -1,0 +1,288 @@
+use arena::get;
+use arena::global;
+
+// Operators and conversions as C text. The operands are on the stack.
+
+fn big(tag: usize) -> bool { return tag == types::BIGINT || tag == types::BIGUINT; }
+
+fn tag_at(m: &[usize], back: usize) -> usize {
+    return get(&m, get(&m, hold::record(&m, back), hold::TYPE), types::TAG);
+}
+
+fn put_operand(m: &mut Vec<usize>, t: &mut Vec<u8>, back: usize) uses alloc {
+    let operand: usize = hold::record(&m, back);
+    hold::copy(&mut m, &mut t, operand);
+}
+
+// `x, y)` for the two operands on top of the stack.
+fn both(m: &mut Vec<usize>, t: &mut Vec<u8>, turned: bool) uses alloc {
+    put_operand(&mut m, &mut t, if turned { 0 } else { 1 });
+    hold::text(&mut m, &mut t, b", ");
+    put_operand(&mut m, &mut t, if turned { 1 } else { 0 });
+    hold::text(&mut m, &mut t, b")");
+}
+
+fn word(m: &mut Vec<usize>, t: &mut Vec<u8>, kind: usize) uses alloc {
+    if kind == 43 { hold::text(&mut m, &mut t, b"add_"); }
+    if kind == 45 { hold::text(&mut m, &mut t, b"sub_"); }
+    if kind == 42 { hold::text(&mut m, &mut t, b"mul_"); }
+    if kind == 47 { hold::text(&mut m, &mut t, b"div_"); }
+    if kind == 37 { hold::text(&mut m, &mut t, b"rem_"); }
+    if kind == scanner::SHIFT_LEFT { hold::text(&mut m, &mut t, b"shl_"); }
+    if kind == scanner::SHIFT_RIGHT { hold::text(&mut m, &mut t, b"shr_"); }
+    if kind == scanner::WRAP_ADD { hold::text(&mut m, &mut t, b"wadd_"); }
+    if kind == scanner::WRAP_SUB { hold::text(&mut m, &mut t, b"wsub_"); }
+    if kind == scanner::WRAP_MUL { hold::text(&mut m, &mut t, b"wmul_"); }
+    if kind == scanner::WRAP_SHIFT { hold::text(&mut m, &mut t, b"wshl_"); }
+}
+
+fn big_word(m: &mut Vec<usize>, t: &mut Vec<u8>, kind: usize) uses alloc {
+    if kind == 43 { hold::text(&mut m, &mut t, b"r_big_add("); }
+    if kind == 45 { hold::text(&mut m, &mut t, b"r_big_sub("); }
+    if kind == 42 { hold::text(&mut m, &mut t, b"r_big_mul("); }
+    if kind == 47 { hold::text(&mut m, &mut t, b"r_big_div("); }
+    if kind == 37 { hold::text(&mut m, &mut t, b"r_big_rem("); }
+    if kind == 38 { hold::text(&mut m, &mut t, b"r_big_and("); }
+    if kind == 124 { hold::text(&mut m, &mut t, b"r_big_or("); }
+    if kind == 94 { hold::text(&mut m, &mut t, b"r_big_xor("); }
+    if kind == scanner::SHIFT_LEFT { hold::text(&mut m, &mut t, b"r_big_shl("); }
+    if kind == scanner::SHIFT_RIGHT { hold::text(&mut m, &mut t, b"r_big_shr("); }
+}
+
+fn suffix(m: &mut Vec<usize>, t: &mut Vec<u8>, tag: usize) uses alloc {
+    if types::signed(tag) { hold::text(&mut m, &mut t, b"i"); } else { hold::text(&mut m, &mut t, b"u"); }
+    hold::digits(&mut m, &mut t, types::width(tag));
+}
+
+fn sign(m: &mut Vec<usize>, t: &mut Vec<u8>, kind: usize) uses alloc {
+    if kind == scanner::EQ_EQ { hold::text(&mut m, &mut t, b" == "); }
+    if kind == scanner::NOT_EQ { hold::text(&mut m, &mut t, b" != "); }
+    if kind == 60 { hold::text(&mut m, &mut t, b" < "); }
+    if kind == 62 { hold::text(&mut m, &mut t, b" > "); }
+    if kind == scanner::LESS_EQ { hold::text(&mut m, &mut t, b" <= "); }
+    if kind == scanner::MORE_EQ { hold::text(&mut m, &mut t, b" >= "); }
+    if kind == scanner::AND_AND { hold::text(&mut m, &mut t, b" && "); }
+    if kind == scanner::OR_OR { hold::text(&mut m, &mut t, b" || "); }
+    if kind == 38 { hold::text(&mut m, &mut t, b" & "); }
+    if kind == 124 { hold::text(&mut m, &mut t, b" | "); }
+    if kind == 94 { hold::text(&mut m, &mut t, b" ^ "); }
+}
+
+fn infix(m: &mut Vec<usize>, t: &mut Vec<u8>, kind: usize) uses alloc {
+    hold::text(&mut m, &mut t, b"(");
+    put_operand(&mut m, &mut t, 1);
+    sign(&mut m, &mut t, kind);
+    put_operand(&mut m, &mut t, 0);
+    hold::text(&mut m, &mut t, b")");
+}
+
+fn compare_floats(m: &mut Vec<usize>, t: &mut Vec<u8>, kind: usize) uses alloc {
+    let turned: bool = kind == 62 || kind == scanner::MORE_EQ;
+    layout::need(&mut m, runtime::FLOATS);
+    if kind == scanner::NOT_EQ { hold::text(&mut m, &mut t, b"!"); }
+    if kind == scanner::EQ_EQ || kind == scanner::NOT_EQ { hold::text(&mut m, &mut t, b"m_f64_eq("); }
+    else if kind == 60 || kind == 62 { hold::text(&mut m, &mut t, b"m_f64_lt("); }
+    else { hold::text(&mut m, &mut t, b"m_f64_le("); }
+    both(&mut m, &mut t, turned);
+}
+
+fn compare(m: &mut Vec<usize>, t: &mut Vec<u8>, kind: usize, of: usize) uses alloc {
+    let tag: usize = get(&m, of, types::TAG);
+    if tag == types::F64 { compare_floats(&mut m, &mut t, kind); return; }
+    if big(tag) {
+        hold::text(&mut m, &mut t, b"(r_big_cmp(");
+        both(&mut m, &mut t, false);
+        sign(&mut m, &mut t, kind);
+        hold::text(&mut m, &mut t, b"0)");
+        return;
+    }
+    if tag < types::CONS { infix(&mut m, &mut t, kind); return; }
+    if kind == scanner::NOT_EQ { hold::text(&mut m, &mut t, b"!"); }
+    let mut name: Vec<u8> = vec_new();
+    let begun: bool = output::start(&mut name, b" ");
+    glue::same(&mut m, &mut name, of);
+    if begun { hold::rest(&mut m, &mut t, &name); }
+    hold::text(&mut m, &mut t, b"(");
+    both(&mut m, &mut t, false);
+}
+
+// The text of an operator between the two operands on top of the stack.
+// `of` is the type of the left one. The result is the kind of the operand.
+pub fn operation(m: &mut Vec<usize>, t: &mut Vec<u8>, kind: usize, of: usize) -> usize {
+    let tag: usize = get(&m, of, types::TAG);
+    if expression::comparison(kind) { compare(&mut m, &mut t, kind, of); return hold::PURE; }
+    if kind == scanner::AND_AND || kind == scanner::OR_OR { infix(&mut m, &mut t, kind); return hold::PURE; }
+    if big(tag) {
+        layout::need(&mut m, runtime::BIG);
+        if tag == types::BIGUINT && kind == 45 { hold::text(&mut m, &mut t, b"r_big_natural("); }
+        big_word(&mut m, &mut t, kind);
+        both(&mut m, &mut t, false);
+        if tag == types::BIGUINT && kind == 45 { hold::text(&mut m, &mut t, b")"); }
+        return hold::FRESH;
+    }
+    if tag == types::F64 {
+        layout::need(&mut m, runtime::FLOATS);
+        if kind == 43 { hold::text(&mut m, &mut t, b"m_f64_add("); }
+        if kind == 45 { hold::text(&mut m, &mut t, b"m_f64_sub("); }
+        if kind == 42 { hold::text(&mut m, &mut t, b"m_f64_mul("); }
+        if kind == 47 { hold::text(&mut m, &mut t, b"m_f64_quot("); }
+        both(&mut m, &mut t, false);
+        return hold::PURE;
+    }
+    if kind == 38 || kind == 124 || kind == 94 {
+        hold::text(&mut m, &mut t, b"((");
+        hold::type_name(&mut m, &mut t, of);
+        hold::text(&mut m, &mut t, b")");
+        infix(&mut m, &mut t, kind);
+        hold::text(&mut m, &mut t, b")");
+        return hold::PURE;
+    }
+    hold::text(&mut m, &mut t, b"r_");
+    word(&mut m, &mut t, kind);
+    suffix(&mut m, &mut t, tag);
+    hold::text(&mut m, &mut t, b"(");
+    both(&mut m, &mut t, false);
+    return hold::PURE;
+}
+
+pub fn binary(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let of: usize = get(&m, hold::record(&m, 1), hold::TYPE);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let result_type: usize = layout::here(&mut m, part1);
+    let from: usize = hold::mark(&m);
+    let part2: usize = get(&m, n, tree::A);
+    let kind: usize = operation(&mut m, &mut t, part2, of);
+    hold::spend(&mut m, 2, true);
+    let part3: bool = get(&m, n, tree::QUIET) == 0;
+    hold::conclude(&mut m, &mut o, &mut t, 2, from, kind, result_type, part3);
+}
+
+pub fn unary(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    if operator::negative(&m, n) { return; }
+    let of: usize = get(&m, hold::record(&m, 0), hold::TYPE);
+    let tag: usize = get(&m, of, types::TAG);
+    let minus: bool = get(&m, n, tree::A) == 45;
+    let from: usize = hold::mark(&m);
+    let mut kind: usize = hold::PURE;
+    if tag == types::BOOL { hold::text(&mut m, &mut t, b"(!"); }
+    else if tag == types::F64 { hold::text(&mut m, &mut t, b"m_f64_neg("); }
+    else if big(tag) {
+        if minus { hold::text(&mut m, &mut t, b"r_big_neg("); } else { hold::text(&mut m, &mut t, b"r_big_not("); }
+        kind = hold::FRESH;
+    } else if minus {
+        hold::text(&mut m, &mut t, b"r_neg_");
+        suffix(&mut m, &mut t, tag);
+        hold::text(&mut m, &mut t, b"(");
+    } else {
+        hold::text(&mut m, &mut t, b"((");
+        hold::type_name(&mut m, &mut t, of);
+        hold::text(&mut m, &mut t, b")~");
+    }
+    put_operand(&mut m, &mut t, 0);
+    hold::text(&mut m, &mut t, b")");
+    hold::spend(&mut m, 1, true);
+    let part1: bool = get(&m, n, tree::QUIET) == 0;
+    hold::conclude(&mut m, &mut o, &mut t, 1, from, kind, of, part1);
+}
+
+// `(T)x`, which C defines for a value that fits.
+fn plain_cast(m: &mut Vec<usize>, t: &mut Vec<u8>, of: usize) uses alloc {
+    hold::text(&mut m, &mut t, b"((");
+    hold::type_name(&mut m, &mut t, of);
+    hold::text(&mut m, &mut t, b")");
+    put_operand(&mut m, &mut t, 0);
+    hold::text(&mut m, &mut t, b")");
+}
+
+// Whether every value of one machine type is a value of another.
+fn widens(from: usize, to: usize) -> bool {
+    let a: usize = types::width(from);
+    let b: usize = types::width(to);
+    if types::signed(from) == types::signed(to) { return a <= b; }
+    return !types::signed(from) && a < b;
+}
+
+fn between(m: &mut Vec<usize>, t: &mut Vec<u8>, source: usize, of: usize, wraps: bool) uses alloc {
+    let tag: usize = get(&m, of, types::TAG);
+    if widens(source, tag) { plain_cast(&mut m, &mut t, of); return; }
+    if wraps { hold::text(&mut m, &mut t, b"r_wrap_"); }
+    else if types::signed(source) { hold::text(&mut m, &mut t, b"r_fits_"); }
+    else { hold::text(&mut m, &mut t, b"r_fitu_"); }
+    suffix(&mut m, &mut t, tag);
+    if wraps { hold::text(&mut m, &mut t, b"((m_u128)"); } else { hold::text(&mut m, &mut t, b"("); }
+    put_operand(&mut m, &mut t, 0);
+    hold::text(&mut m, &mut t, b")");
+}
+
+// The nearest value of a machine type to a float, by truncation.
+fn from_float(m: &mut Vec<usize>, t: &mut Vec<u8>, of: usize) uses alloc {
+    let tag: usize = get(&m, of, types::TAG);
+    let most: u128 = types::limit(tag);
+    let wide: bool = types::width(tag) == 128;
+    hold::text(&mut m, &mut t, b"((");
+    hold::type_name(&mut m, &mut t, of);
+    if wide && types::signed(tag) { hold::text(&mut m, &mut t, b")m_f64_i128("); }
+    else if wide { hold::text(&mut m, &mut t, b")m_f64_u128("); }
+    else if types::signed(tag) { hold::text(&mut m, &mut t, b")m_f64_signed("); }
+    else { hold::text(&mut m, &mut t, b")m_f64_unsigned("); }
+    put_operand(&mut m, &mut t, 0);
+    if !wide && types::signed(tag) {
+        hold::text(&mut m, &mut t, b", ");
+        quote::integer(&mut m, &mut t, most +% 1, true, types::I64);
+    }
+    if !wide {
+        hold::text(&mut m, &mut t, b", ");
+        quote::integer(&mut m, &mut t, most, false, if types::signed(tag) { types::I64 } else { types::U64 });
+    }
+    hold::text(&mut m, &mut t, b"))");
+}
+
+fn to_float(m: &mut Vec<usize>, t: &mut Vec<u8>, source: usize, wraps: bool) uses alloc {
+    layout::need(&mut m, runtime::FLOATS);
+    if wraps { hold::text(&mut m, &mut t, b"m_f64_near_"); } else { hold::text(&mut m, &mut t, b"m_f64_exact_"); }
+    if types::signed(source) { hold::text(&mut m, &mut t, b"i128("); } else { hold::text(&mut m, &mut t, b"u128("); }
+    put_operand(&mut m, &mut t, 0);
+    hold::text(&mut m, &mut t, b")");
+}
+
+fn to_big(m: &mut Vec<usize>, t: &mut Vec<u8>, source: usize, tag: usize) uses alloc {
+    layout::need(&mut m, runtime::BIG);
+    let checked: bool = tag == types::BIGUINT && types::signed(source);
+    if checked { hold::text(&mut m, &mut t, b"r_big_natural("); }
+    if big(source) { hold::text(&mut m, &mut t, b"r_big_add((m_big){0}, "); }
+    else if types::signed(source) { hold::text(&mut m, &mut t, b"r_big_from_i128("); }
+    else { hold::text(&mut m, &mut t, b"r_big_from_u128("); }
+    put_operand(&mut m, &mut t, 0);
+    hold::text(&mut m, &mut t, b")");
+    if checked { hold::text(&mut m, &mut t, b")"); }
+}
+
+fn from_big(m: &mut Vec<usize>, t: &mut Vec<u8>, tag: usize) uses alloc {
+    if tag == types::U128 { hold::text(&mut m, &mut t, b"r_big_to_u128("); }
+    else if tag == types::I128 { hold::text(&mut m, &mut t, b"r_big_to_i128("); }
+    else {
+        hold::text(&mut m, &mut t, b"r_fits_");
+        suffix(&mut m, &mut t, tag);
+        hold::text(&mut m, &mut t, b"(r_big_to_i128(");
+    }
+    put_operand(&mut m, &mut t, 0);
+    if types::width(tag) == 128 { hold::text(&mut m, &mut t, b")"); } else { hold::text(&mut m, &mut t, b"))"); }
+}
+
+pub fn cast(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let source: usize = tag_at(&m, 0);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let tag: usize = get(&m, of, types::TAG);
+    let wraps: bool = get(&m, n, tree::A) == 1;
+    let from: usize = hold::mark(&m);
+    let mut kind: usize = hold::PURE;
+    if source == types::F64 { from_float(&mut m, &mut t, of); }
+    else if tag == types::F64 { to_float(&mut m, &mut t, source, wraps); }
+    else if big(tag) { to_big(&mut m, &mut t, source, tag); kind = hold::FRESH; }
+    else if big(source) { from_big(&mut m, &mut t, tag); }
+    else { between(&mut m, &mut t, source, of, wraps); }
+    hold::spend(&mut m, 1, true);
+    let part2: bool = get(&m, n, tree::QUIET) == 0;
+    hold::conclude(&mut m, &mut o, &mut t, 1, from, kind, of, part2);
+}

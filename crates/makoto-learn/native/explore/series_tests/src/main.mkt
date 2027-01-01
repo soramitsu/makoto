@@ -1,0 +1,504 @@
+// Checks of `ml_series`. With an argument the program runs its own checks: refusals, known results
+// and long series. Without one it answers the requests of `verify.py`, which compares the answers
+// with the definitions in exact arithmetic.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_random;
+mod ml_real;
+mod ml_series;
+mod ml_series_blocks;
+mod ml_series_decay;
+mod ml_series_gaps;
+mod ml_series_parts;
+mod ml_series_ranks;
+mod ml_series_shift;
+mod ml_series_testing;
+mod ml_series_windows;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_random::seeded;
+use ml_real::{INFINITY, NAN};
+use ml_series::Measure;
+use ml_series_blocks::{Blocks, aggregate, blocks, by_place};
+use ml_series_decay::{Beginning, alpha_of_half_life, alpha_of_width, exponential_means};
+use ml_series_gaps::{ANY_LENGTH, Fill, fill_gaps, gaps};
+use ml_series_shift::{accumulated, differences, lagged, relative_changes};
+use ml_series_testing::{
+    Request,
+    at_end,
+    count_of,
+    number_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_number,
+    show_numbers,
+    show_result,
+    take_request,
+};
+use ml_series_windows::{Side, Window, cumulative, expanding, rolling, window};
+use ml_stats::Estimate;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        answer(&mut b, &q);
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+// Requests
+
+fn measure(code: usize, p: f64) -> Measure {
+    if code == 0 {
+        return Measure::Count;
+    }
+    if code == 1 {
+        return Measure::Sum;
+    }
+    if code == 2 {
+        return Measure::Mean;
+    }
+    if code == 3 {
+        return Measure::Variance(Estimate::Sample);
+    }
+    if code == 4 {
+        return Measure::Variance(Estimate::Population);
+    }
+    if code == 5 {
+        return Measure::StandardDeviation(Estimate::Sample);
+    }
+    if code == 6 {
+        return Measure::Minimum;
+    }
+    if code == 7 {
+        return Measure::Maximum;
+    }
+    if code == 8 {
+        return Measure::Median;
+    }
+    Measure::Quantile(p)
+}
+
+fn side(code: usize) -> Side {
+    if code == 0 {
+        return Side::Back;
+    }
+    if code == 1 {
+        return Side::Middle;
+    }
+    Side::Ahead
+}
+
+fn rule(code: usize, period: usize, c: f64) -> Fill {
+    if code == 0 {
+        return Fill::Previous;
+    }
+    if code == 1 {
+        return Fill::Next;
+    }
+    if code == 2 {
+        return Fill::Nearest;
+    }
+    if code == 3 {
+        return Fill::Linear;
+    }
+    if code == 4 {
+        return Fill::Season(period);
+    }
+    if code == 5 {
+        return Fill::Constant(c);
+    }
+    if code == 6 {
+        return Fill::Mean;
+    }
+    Fill::Median
+}
+
+fn show_gaps(b: &mut Buffer, xs: &[f64])
+    uses alloc
+{
+    match gaps(&xs) {
+        Ok(all) => {
+            for i in 0..all.len() {
+                let pair = [all[i].start, all[i].length];
+                show_counts(&mut b, &pair);
+            }
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn show_filled(b: &mut Buffer, xs: &[f64], how: Fill, longest: usize)
+    uses alloc
+{
+    match fill_gaps(&xs, how, longest) {
+        Ok(f) => {
+            show_numbers(&mut b, &f.values);
+            let pair = [f.filled, f.left];
+            show_counts(&mut b, &pair);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn answer(b: &mut Buffer, q: &Request)
+    uses alloc
+{
+    let c0 = count_of(&q, 0);
+    let c1 = count_of(&q, 1);
+    let c2 = count_of(&q, 2);
+    let c3 = count_of(&q, 3);
+    let x0 = number_of(&q, 0);
+    let which = q.which;
+    if which == 1 {
+        let w = Window { width: c1, side: side(c2), least: c3 };
+        let v = rolling(&q.first, w, measure(c0, x0));
+        show_result(&mut b, &v);
+    }
+    if which == 2 {
+        let v = expanding(&q.first, c1, measure(c0, x0));
+        show_result(&mut b, &v);
+    }
+    if which == 3 {
+        let v = cumulative(&q.first);
+        show_result(&mut b, &v);
+    }
+    if which == 4 {
+        let v = lagged(&q.first, c0 as% i64);
+        show_result(&mut b, &v);
+    }
+    if which == 5 {
+        let v = differences(&q.first, c0, c1 as% u32);
+        show_result(&mut b, &v);
+    }
+    if which == 6 {
+        let v = relative_changes(&q.first, c0);
+        show_result(&mut b, &v);
+    }
+    if which == 7 {
+        let v = accumulated(&q.first, &q.second);
+        show_result(&mut b, &v);
+    }
+    if which == 8 {
+        let how = if c0 == 0 { Beginning::Even } else { Beginning::Settled };
+        let v = exponential_means(&q.first, x0, how);
+        show_result(&mut b, &v);
+    }
+    if which == 9 {
+        show_gaps(&mut b, &q.first);
+    }
+    if which == 10 {
+        show_filled(&mut b, &q.first, rule(c0, c1, x0), c2);
+    }
+    if which == 11 {
+        let v = aggregate(&q.first, Blocks { size: c1, offset: c2, least: c3 }, measure(c0, x0));
+        show_result(&mut b, &v);
+    }
+    if which == 12 {
+        let v = by_place(&q.first, c1, c2, measure(c0, x0));
+        show_result(&mut b, &v);
+    }
+    if which == 13 {
+        show_number(&mut b, alpha_of_half_life(x0));
+        show_number(&mut b, alpha_of_width(x0));
+    }
+}
+
+// Checks of its own
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report)
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0];
+    let gap = [1.0, NAN, 4.0, 3.0];
+    let infinite = [1.0, 2.0, INFINITY, 3.0];
+    let none: [f64; 0] = [];
+    let missing = [NAN, NAN];
+    let mut free = window(2);
+    free.width = 0;
+    r.expect("a window without steps", code(rolling(&good, free, Measure::Sum)) == 1);
+    free.width = 3;
+    r.expect("a probability above 1", code(rolling(&good, free, Measure::Quantile(1.5))) == 1);
+    r.expect("a NaN for a probability", code(rolling(&good, free, Measure::Quantile(NAN))) == 1);
+    let all = [
+        Measure::Count,
+        Measure::Sum,
+        Measure::Mean,
+        Measure::Variance(Estimate::Sample),
+        Measure::StandardDeviation(Estimate::Population),
+        Measure::Minimum,
+        Measure::Maximum,
+        Measure::Median,
+        Measure::Quantile(0.3),
+    ];
+    for k in 0..9usize {
+        let m = all[k];
+        r.expect("an infinity in a window", code(rolling(&infinite, free, m)) == 1);
+        r.expect("a gap in a window", code(rolling(&gap, free, m)) == 0);
+        r.expect("no steps", code(rolling(&none, free, m)) == 0);
+        r.expect("only gaps", code(rolling(&missing, free, m)) == 0);
+        r.expect("an infinity in all before", code(expanding(&infinite, 1, m)) == 1);
+        r.expect("an infinity in a block", code(aggregate(&infinite, blocks(2), m)) == 1);
+        r.expect("no steps for blocks", code(aggregate(&none, blocks(2), m)) == 0);
+        r.expect("an infinity at a place", code(by_place(&infinite, 2, 1, m)) == 1);
+    }
+    r.expect("a block without steps", code(aggregate(&good, blocks(0), Measure::Sum)) == 1);
+    let shifted = Blocks { size: 2, offset: 2, least: 1 };
+    r.expect("an offset beyond a block", code(aggregate(&good, shifted, Measure::Sum)) == 1);
+    let wrong = Measure::Quantile(-0.1);
+    r.expect("a negative probability", code(aggregate(&good, blocks(2), wrong)) == 1);
+    r.expect("a period of 0", code(by_place(&good, 0, 1, Measure::Sum)) == 1);
+    r.expect("a period beyond the series", code(by_place(&good, 5, 1, Measure::Sum)) == 1);
+    r.expect("an infinity behind", code(lagged(&infinite, 1)) == 1);
+    r.expect("a lag of 0", code(differences(&good, 0, 1)) == 1);
+    r.expect("too many differences", code(differences(&good, 1, 33)) == 1);
+    r.expect("an infinity in a difference", code(differences(&infinite, 1, 1)) == 1);
+    r.expect("a change at the lag 0", code(relative_changes(&good, 0)) == 1);
+    r.expect("an infinity in a change", code(relative_changes(&infinite, 1)) == 1);
+    r.expect("no beginning", code(accumulated(&good, &none)) == 1);
+    r.expect("an infinite beginning", code(accumulated(&good, &infinite)) == 1);
+    let even = Beginning::Even;
+    r.expect("alpha 0", code(exponential_means(&good, 0.0, even)) == 1);
+    r.expect("alpha above 1", code(exponential_means(&good, 1.25, even)) == 1);
+    r.expect("alpha NaN", code(exponential_means(&good, NAN, even)) == 1);
+    r.expect("an infinity in a mean", code(exponential_means(&infinite, 0.5, even)) == 1);
+    r.expect("an infinity beside gaps", code(gaps(&infinite)) == 1);
+    r.expect("a period of 0", code(fill_gaps(&gap, Fill::Season(0), 1)) == 1);
+    r.expect("an infinite constant", code(fill_gaps(&gap, Fill::Constant(INFINITY), 1)) == 1);
+    r.expect("the mean of no values", code(fill_gaps(&missing, Fill::Mean, 1)) == 1);
+    r.expect("the median of no values", code(fill_gaps(&missing, Fill::Median, 1)) == 1);
+    r.expect("a line without values", code(fill_gaps(&missing, Fill::Linear, ANY_LENGTH)) == 0);
+}
+
+/// The units in the last place of `exact` between two numbers.
+fn units(x: f64, exact: f64) -> f64 {
+    if x == exact || (x != x && exact != exact) {
+        return 0.0;
+    }
+    let a = f64_abs(exact);
+    let place = ml_real::next_up(a) - a;
+    let d = f64_abs(x - exact) / place;
+    if d == d { d } else { INFINITY }
+}
+
+fn larger(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Print a name and a number with three decimals.
+fn tell(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    if x < 9e15 {
+        b.fixed((x * 1000.0 + 0.5) as% i64, 3);
+    } else {
+        b.text("beyond 9e15");
+    }
+    print_line(b)
+}
+
+/// A walk of large steps in its first tenth, and small values after it. What a plain running sum
+/// loses in the beginning stays in it to the end.
+fn long_series(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g = seeded(20);
+    let mut xs: Vec<f64> = vec_new();
+    let mut walk = 0.0;
+    for i in 0..n {
+        let z = normal(&mut g);
+        walk = walk + z;
+        push(&mut xs, if i < n / 10 { 1e9 * walk } else { z })?;
+    }
+    Ok(xs)
+}
+
+/// The last of the sums of windows that a plain running sum gives, adding the new value and
+/// subtracting the old one.
+fn plain_running(xs: &[f64], width: usize) -> f64 {
+    let mut s = 0.0;
+    for i in 0..xs.len() {
+        s = s + xs[i];
+        if i >= width {
+            s = s - xs[i - width];
+        }
+    }
+    s
+}
+
+/// The largest differences between moving results and results from the values of one window.
+#[derive(Copy)]
+struct Worst {
+    sum: f64,
+    mean: f64,
+    variance: f64,
+    low: f64,
+    median: f64,
+}
+
+fn compare_window(own: &[f64], at: usize, all: &[Vec<f64>], w: Worst) -> Result<Worst, Error>
+    uses alloc
+{
+    let e = Estimate::Sample;
+    Ok(
+        Worst {
+            sum: larger(w.sum, units(at_place(&all, 0, at), ml_sum::sum(&own))),
+            mean: larger(w.mean, units(at_place(&all, 1, at), ml_stats_moments::mean(&own)?)),
+            variance: larger(
+                w.variance,
+                units(at_place(&all, 2, at), ml_stats_moments::variance(&own, e)?),
+            ),
+            low: larger(w.low, units(at_place(&all, 3, at), ml_stats::minimum(&own)?)),
+            median: larger(
+                w.median,
+                units(at_place(&all, 4, at), ml_stats_quantile::median(&own)?),
+            ),
+        },
+    )
+}
+
+fn at_place(all: &[Vec<f64>], k: usize, i: usize) -> f64 {
+    if k < all.len() && i < all[k].len() { all[k][i] } else { NAN }
+}
+
+fn long_windows(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = 1000000;
+    let width: usize = 1000;
+    let xs = long_series(n)?;
+    let w = window(width);
+    let mut all: Vec<Vec<f64>> = vec_new();
+    let own = [
+        Measure::Sum,
+        Measure::Mean,
+        Measure::Variance(Estimate::Sample),
+        Measure::Minimum,
+        Measure::Median,
+    ];
+    for k in 0..5usize {
+        let v = rolling(&xs, w, own[k])?;
+        push(&mut all, v)?;
+    }
+    let mut worst = Worst { sum: 0.0, mean: 0.0, variance: 0.0, low: 0.0, median: 0.0 };
+    let mut compared: u64 = 0;
+    for k in 0..2000usize {
+        let end = if k == 0 { n } else { n -% 499 *% k };
+        if end <= xs.len() && end >= width {
+            worst = compare_window(&xs[end - width..end], end -% 1, &all, worst)?;
+            compared = compared +% 1;
+        }
+    }
+    r.expect("2000 windows were compared", compared == 2000);
+    print_str("windows of 1000 in 1,000,000 values, largest difference from one window alone");
+    println();
+    tell("  sum, units:        ", worst.sum)?;
+    tell("  mean, units:       ", worst.mean)?;
+    tell("  variance, units:   ", worst.variance)?;
+    tell("  minimum, units:    ", worst.low)?;
+    tell("  median, units:     ", worst.median)?;
+    let last = at_place(&all, 0, n -% 1);
+    tell("  plain running sum, times 1000: ", 1000.0 * f64_abs(plain_running(&xs, width) - last))?;
+    r.expect("no drift of the sum", worst.sum <= 1.0);
+    r.expect("no drift of the mean", worst.mean <= 1.0);
+    r.expect("no drift of the variance", worst.variance <= 1.0);
+    r.expect("the minimum is exact", worst.low == 0.0);
+    r.expect("the median is exact", worst.median == 0.0);
+    let total = cumulative(&xs)?;
+    if total.len() == n && n > 0 {
+        r.expect("the last cumulative sum", units(total[n - 1], ml_sum::sum(&xs)) <= 1.0);
+    }
+    Ok(())
+}
+
+/// Differences and their accumulation bring a long series back.
+fn round_trip(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = 200000;
+    let xs = long_series(n)?;
+    let lags = [1usize, 12, 365];
+    for k in 0..3usize {
+        let ds = differences(&xs, lags[k], 1)?;
+        if lags[k] <= xs.len() {
+            let ys = accumulated(&ds, &xs[0..lags[k]])?;
+            let mut worst = 0.0;
+            for i in 0..n {
+                if i < xs.len() && i < ys.len() {
+                    worst = larger(worst, f64_abs(xs[i] - ys[i]));
+                }
+            }
+            tell("accumulated differences, largest error times 1000: ", 1000.0 * worst)?;
+            r.expect("the series comes back", ys.len() == n && worst < 1e-3);
+        }
+    }
+    Ok(())
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r);
+    long_windows(&mut r)?;
+    round_trip(&mut r)
+}

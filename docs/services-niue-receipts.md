@@ -1,6 +1,6 @@
 # Typed Niue receipt serialization
 
-The [receipt check](../scripts/check-services-json-receipt.py) compares the
+The [receipt check](../scripts/check-services-json-receipt.sh) compares the
 JSON object format used in Niue Payments' historical browser fee receipt.
 On Apple ARM64 the two readers and writers agreed on all 150 cases.
 
@@ -22,20 +22,21 @@ incorrect object, and allocation or scratch-space failures fail the test.
 
 ## Reproduction
 
-Use Python 3.12, a C11 compiler and a [self-hosted seed](../toolchain/README.md#start-without-rust).
+Use a C11 compiler and a [self-hosted seed](../toolchain/README.md#start-without-rust).
 Both comparisons accept `--seed PATH` and write reports only to new files.
 The typed comparison reads a single historical JSON fixture from a local
 Niue Payments repository. Use `--fixture FILE` instead for a standalone copy.
 Both routes check the same fixture and corpus digests.
+The [test script](../scripts/services-json/test.sh) needs no repository. It
+runs the same 150 changes on a made-up receipt and requires that missing,
+extra and changed replies, cut inputs and wrong options are refused.
 
 ```sh
 work=$(mktemp -d)
-sh scripts/services-json/build.sh "$PWD/target/toolchain/makoto-seed" "$work" tests
-python3.12 -IB scripts/services-json/test_receipt.py
-python3.12 -IB scripts/services-json/test_reference.py
-python3.12 -IB scripts/check-services-json-receipt.py \
+sh scripts/services-json/test.sh
+sh scripts/check-services-json-receipt.sh \
   --niue-payments ../niue-payments --report "$work/typed.json"
-python3.12 -IB scripts/check-services-json.py --report "$work/generic.json"
+sh scripts/check-services-json.sh --report "$work/generic.json"
 ```
 
 The last command checks the exact [generic writer differences](native-proof-tasks.md#services-frameworks-and-linux-on-2026-12-20).
@@ -77,7 +78,8 @@ string and `u64` readers. The adapter rejects a leading minus, including
 18,446,744,073,709,551,616, one above `u64::MAX`. The writer receives the
 original payload span and enforces the maximum exact integer of
 9,007,199,254,740,991. Accepted bytes must match the independent reference
-and a Python encoding. Checks cover idempotence, output validity, length,
+and the payload that the [case generator](../scripts/services-json/receipt_cases.mkt)
+writes from the receipt's own text, without a JSON library. Checks cover idempotence, output validity, length,
 vector output and the input's canonical spelling.
 
 ## Historical checked build

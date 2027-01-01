@@ -1,0 +1,193 @@
+use ml_geometry::Point;
+use ml_graph::{components, hops, piece};
+use ml_graph_survey::surveyed;
+use ml_order_links::{nth, part_of, real, set};
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+pub fn reach_of(g: &Graph, order: &[usize]) -> Result<f64, Error> {
+    if order.len() != g.count {
+        return Err(Error::Shape);
+    }
+    let places = places_of(&order)?;
+    let mut seen = filled(g.count, 0usize)?;
+    for k in 0..order.len() {
+        if order[k] >= g.count || nth(&seen, order[k]) > 0 {
+            return Err(Error::Shape);
+        }
+        set(&mut seen, order[k], 1);
+    }
+    Ok(reach(&g, &places))
+}
+
+/// The place of each thing in an order.
+fn places_of(order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(order.len(), 0usize)?;
+    for k in 0..order.len() {
+        set(&mut out, order[k], k);
+    }
+    Ok(out)
+}
+
+fn gap(a: usize, b: usize) -> f64 {
+    if a > b { (a - b) as% f64 } else { (b - a) as% f64 }
+}
+
+fn reach(g: &Graph, places: &[usize]) -> f64 {
+    let mut sum: f64 = 0.0;
+    for k in 0..g.from.len() {
+        sum += real(&g.weights, k) * gap(nth(&places, g.from[k]), nth(&places, nth(&g.to, k)));
+    }
+    sum
+}
+
+pub fn arranged(g: &Graph, rounds: usize) -> Result<Vec<usize>, Error> {
+    let c = components(&g)?;
+    let mut out: Vec<usize> = vec_new();
+    for part in 0..c.sizes.len() {
+        let p = piece(&g, &c, part)?;
+        let own = connected(&p.graph, rounds)?;
+        for k in 0..own.len() {
+            push(&mut out, nth(&p.members, nth(&own, k)))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The first coordinate of a point.
+fn x_of(at: &[Point], i: usize) -> f64 {
+    if i < at.len() { at[i].x } else { 0.0 }
+}
+
+fn connected(g: &Graph, rounds: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    if g.count < 3 {
+        return ml_vec::identity(g.count);
+    }
+    let at = surveyed(&g, 50)?;
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..at.len() {
+        push(&mut keys, order_key(x_of(&at, i)))?;
+    }
+    let along = argsort(&keys)?;
+    let far = hops(&g, nth(&along, 0))?;
+    let walk = argsort(&far)?;
+    let a = improved(&g, along, rounds)?;
+    let b = improved(&g, walk, rounds)?;
+    let one = reach_of(&g, &a)?;
+    let two = reach_of(&g, &b)?;
+    Ok(if two < one { b } else { a })
+}
+
+/// Move single things as long as that helps.
+fn improved(g: &Graph, order: Vec<usize>, rounds: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut row = order;
+    let mut places = places_of(&row)?;
+    for round in 0..rounds {
+        let mut any = false;
+        for i in 0..g.count {
+            let moved = move_thing(&g, &mut row, &mut places, i);
+            if moved {
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    Ok(row)
+}
+
+/// What the reach gains when two neighbours change their places, `a` at place `p` and `b` behind it.
+fn change(g: &Graph, places: &[usize], a: usize, b: usize) -> f64 {
+    let p = nth(&places, a);
+    let q = nth(&places, b);
+    let mut sum: f64 = 0.0;
+    let x = part_of(&g.near, a);
+    for k in x.first..x.end {
+        let j = nth(&g.near.others, k);
+        if j != b {
+            let w = real(&g.weights, nth(&g.near.through, k));
+            sum += if nth(&places, j) > p { 0.0 - w } else { w };
+        }
+    }
+    let y = part_of(&g.near, b);
+    for k in y.first..y.end {
+        let j = nth(&g.near.others, k);
+        if j != a {
+            let w = real(&g.weights, nth(&g.near.through, k));
+            sum += if nth(&places, j) < q { 0.0 - w } else { w };
+        }
+    }
+    sum
+}
+
+fn swap(row: &mut [usize], places: &mut [usize], p: usize) {
+    let a = nth(&row, p);
+    let b = nth(&row, p +% 1);
+    set(&mut row, p, b);
+    set(&mut row, p +% 1, a);
+    set(&mut places, a, p +% 1);
+    set(&mut places, b, p);
+}
+
+/// Take a thing to the best place near its own, by exchanges with its neighbours. True if it has moved.
+fn move_thing(g: &Graph, row: &mut [usize], places: &mut [usize], i: usize) -> bool {
+    let start = nth(&places, i);
+    let n = row.len();
+    let mut sum: f64 = 0.0;
+    let mut best: f64 = -1e-9;
+    let mut target = start;
+    // To the end, back to its place, and to the beginning.
+    let mut up: usize = 0;
+    for k in 0..FARTHEST {
+        let p = start +% k;
+        if p +% 1 >= n {
+            break;
+        }
+        sum += change(&g, &places, i, nth(&row, p +% 1));
+        swap(&mut row, &mut places, p);
+        up = k +% 1;
+        if sum < best {
+            best = sum;
+            target = p +% 1;
+        }
+    }
+    for k in 0..up {
+        swap(&mut row, &mut places, start +% up -% 1 -% k);
+    }
+    sum = 0.0;
+    let mut down: usize = 0;
+    for k in 0..FARTHEST {
+        if start < k +% 1 {
+            break;
+        }
+        let p = start -% k -% 1;
+        sum += change(&g, &places, nth(&row, p), i);
+        swap(&mut row, &mut places, p);
+        down = k +% 1;
+        if sum < best {
+            best = sum;
+            target = p;
+        }
+    }
+    for k in 0..down {
+        swap(&mut row, &mut places, start -% down +% k);
+    }
+    if target > start {
+        for k in 0..target - start {
+            swap(&mut row, &mut places, start +% k);
+        }
+    } else {
+        for k in 0..start - target {
+            swap(&mut row, &mut places, start -% 1 -% k);
+        }
+    }
+    target != start
+}

@@ -1,0 +1,190 @@
+use ml_charts_data::{Levels, Numbers, numbers};
+use ml_charts_groups::{Style, group_options, grouped};
+use ml_charts_mosaic::{mosaic, mosaic_options};
+use ml_charts_pairs::{pair_options, pairs, pairs_by};
+use ml_charts_record::{record_codes, record_numbers};
+use ml_charts_samples::{holed, listed, random_levels, shape};
+use ml_charts_timeline::{timeline, timeline_options};
+use ml_draw::normal;
+use ml_random::{Rng, seeded};
+use ml_vec::push;
+use planted::{Shape, planted};
+
+/// A variable whose values also go into the record of inputs.
+fn given(name: &[u8], xs: &[f64], as_what: &[u8], b: &mut Buffer) -> Result<Numbers, Error>
+    uses alloc
+{
+    record_numbers(&mut b, &as_what, &xs);
+    numbers(&name, &xs)
+}
+
+/// `a + b x + c z` with normal `z`, plus `step` for each level of `codes`.
+fn follows(xs: &[f64], a: f64, b: f64, c: f64, codes: &[usize], step: f64, seed: u64) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let z = normal(&mut g);
+        let k = if i < codes.len() { codes[i] } else { 0 };
+        push(&mut out, a + b * xs[i] + c * z + step * k as% f64)?;
+    }
+    Ok(out)
+}
+
+/// The exponential of each number.
+fn raised(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, ml_exp::exp(xs[i]))?;
+    }
+    Ok(out)
+}
+
+fn cloud(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let rows: usize = match n {
+        0 => 300,
+        1 => 20000,
+        2 => 900,
+        3 => 50000,
+        _ => 0,
+    };
+    let none: Vec<usize> = vec_new();
+    let full = shape(0, rows, 21 +% n as u64)?;
+    let mut o = pair_options();
+    if n == 2 || n == 3 {
+        let logs = follows(&full, -40.0, 0.25, 0.4, &none, 0.0, 3)?;
+        let more = follows(&logs, 1.0, 0.7, 0.9, &none, 0.0, 4)?;
+        let u = raised(&logs)?;
+        let v = raised(&more)?;
+        let x = given("Body mass (kg)", &u, "x", &mut b)?;
+        let y = given("Metabolic rate (W)", &v, "y", &mut b)?;
+        return pairs(&x, &y, o);
+    }
+    let ys = follows(&full, -90.0, 0.95, 8.0, &none, 0.0, 5)?;
+    let gaps = holed(&ys, 25, 6)?;
+    let x = given("Height (cm)", &full, "x", &mut b)?;
+    let y = given("Mass (kg)", &gaps, "y", &mut b)?;
+    pairs(&x, &y, o)
+}
+
+fn by_level(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let l: Levels = if n == 5 {
+        listed("Species", "Adelie|Chinstrap|Gentoo", 340, 60, 31)?
+    } else {
+        random_levels("District", 9000, 11, 0, 32)?
+    };
+    record_codes(&mut b, "codes", &l.codes);
+    let xs = shape(0, l.codes.len(), 33)?;
+    let ys = follows(&xs, -20.0, 0.3, 2.5, &l.codes, 9.0, 34)?;
+    let x = given("Flipper length (mm)", &xs, "x", &mut b)?;
+    let y = given("Bill length (mm)", &ys, "y", &mut b)?;
+    pairs_by(&x, &y, &l, pair_options())
+}
+
+fn groups(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = group_options();
+    let l: Levels = match n {
+        7 => listed("Treatment", "Placebo|10 mg|20 mg|40 mg|80 mg", 2000, 90, 41)?,
+        8 => listed("Season", "Winter|Spring|Summer|Autumn", 1200, 0, 42)?,
+        9 => listed("Genotype", "wild type|heterozygous|mutant", 90, 0, 43)?,
+        10 => random_levels("Country of residence", 6000, 34, 50, 44)?,
+        _ => listed("Site", "North|South|East", 1500, 0, 45)?,
+    };
+    record_codes(&mut b, "codes", &l.codes);
+    if n == 8 {
+        o.style = Style::Violins;
+    }
+    if n == 10 {
+        o.ordered = true;
+    }
+    let base = shape(if n == 11 { 3 } else { 0 }, l.codes.len(), 46 +% n as u64)?;
+    let ys = if n == 11 { base } else { follows(&base, 0.0, 1.0, 0.0, &l.codes, 2.5, 47)? };
+    let y = given("Systolic blood pressure (mm Hg)", &ys, "y", &mut b)?;
+    grouped(&y, &l, o)
+}
+
+fn tiles(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let first: Levels = if n == 12 {
+        listed("Class", "Third|First|Second", 891, 0, 51)?
+    } else {
+        random_levels("Occupation", 5000, 14, 40, 52)?
+    };
+    let second: Levels = if n == 12 {
+        listed("Outcome", "died|survived", 891, 30, 53)?
+    } else {
+        random_levels("Highest qualification", 5000, 9, 0, 54)?
+    };
+    record_codes(&mut b, "a", &first.codes);
+    record_codes(&mut b, "b", &second.codes);
+    mosaic(&first, &second, mosaic_options())
+}
+
+/// A trend with a season of twelve and a memory, from `start` on, every `step` days.
+fn series(n: usize, start: f64, step: f64, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(61);
+    let mut ts: Vec<f64> = vec_new();
+    let mut ys: Vec<f64> = vec_new();
+    let mut last: f64 = 0.0;
+    for i in 0..n {
+        let z = normal(&mut g);
+        last = 0.6 * last + 9.0 * z;
+        let t = i as% f64;
+        push(&mut ts, start + step * t)?;
+        push(&mut ys, 120.0 + 1.1 * t + 30.0 * ml_trig::sin(t * 0.5235987755982988) + last)?;
+    }
+    let gaps = holed(&ys, 60, 62)?;
+    let mut x = given("Month", &ts, "x", &mut b)?;
+    x.dates = true;
+    let y = given("Passengers (thousands)", &gaps, "y", &mut b)?;
+    timeline(&x, &y, timeline_options())
+}
+
+pub fn figure(n: usize, b: &mut Buffer) -> Result<Figure, Error> {
+    if n < 5 {
+        return cloud(n, &mut b);
+    }
+    if n < 7 {
+        return by_level(n, &mut b);
+    }
+    if n < 12 {
+        return groups(n, &mut b);
+    }
+    if n < 14 {
+        return tiles(n, &mut b);
+    }
+    match n {
+        14 => series(180, 3652.0, 30.4375, &mut b),
+        15 => series(40, 18000.0, 1.0, &mut b),
+        16 => series(4000, 7000.0, 1.0, &mut b),
+        17 => series(1, 7000.0, 1.0, &mut b),
+        18 => about(Shape::Bowl, "Temperature (°C)", "Insects in a trap", &mut b),
+        19 => about(Shape::Wave, "Position (mm)", "Deflection (µm)", &mut b),
+        _ => Err(Error::Domain),
+    }
+}
+
+/// Points about a known curve, which the smooth one should follow.
+fn about(what: Shape, across: &[u8], up: &[u8], b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let p = planted(what, 240, 71)?;
+    let x = given(&across, &p.x, "x", &mut b)?;
+    let y = given(&up, &p.y, "y", &mut b)?;
+    pairs(&x, &y, pair_options())
+}

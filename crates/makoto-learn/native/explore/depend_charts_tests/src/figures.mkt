@@ -1,0 +1,372 @@
+use ml_charts_data::{Numbers, numbers};
+use ml_charts_record::{record_codes, record_numbers};
+use ml_depend_chart_graph::{graph_list, graph_map, partial_list, partial_map};
+use ml_depend_chart_measures::{measures_panel, strengths};
+use ml_depend_chart_parts::{DependOptions, depend_options};
+use ml_depend_chart_path::path_chart;
+use ml_depend_graph::{Graph, edges, limits_default, sparse_inverse};
+use ml_depend_covariance::Shrinkage;
+use ml_depend_weight::{Rule, Target};
+use ml_depend_partials::{Partials, Source, basis_default, partials};
+use ml_depend_path::{Choice, Chosen, chosen, graph};
+use ml_depend_samples::{model, normal_rows};
+use ml_draw::{normal, uniform_between};
+use ml_matrix::{Matrix, identity};
+use ml_matrix_cells::{read_column};
+use ml_plot_theme::{column, greyscale, talk};
+use ml_random::{Rng, below, seeded};
+use ml_real::NAN;
+use ml_vec::{filled, push};
+
+// ---- Names ----
+
+fn one_name(j: usize, long: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match j % 8 {
+        0 => b.text("Rain"),
+        1 => b.text("Wind"),
+        2 => b.text("Soil moisture"),
+        3 => b.text("Yield"),
+        4 => b.text("Light"),
+        5 => b.text("Nitrogen"),
+        6 => b.text("pH"),
+        _ => b.text("Leaf area"),
+    }
+    if j >= 8 {
+        b.text(" ");
+        b.uint((j / 8 + 1) as u64);
+    }
+    if long {
+        b.text(" as it was measured at the second station");
+    }
+    b.finish()
+}
+
+fn names(n: usize, long: bool) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for j in 0..n {
+        push(&mut out, one_name(j, long)?)?;
+    }
+    Ok(out)
+}
+
+// ---- Tables ----
+
+fn some(g: &mut Rng, from: usize, to: usize) -> usize {
+    let width = to -% from +% 1;
+    if width == 0 {
+        return from;
+    }
+    let n = below(&mut g, width as u64);
+    from +% (n as% usize)
+}
+
+fn table(kind: usize, rows: usize, cols: usize, seed: u64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let s = model(kind, cols)?;
+    let l = ml_cholesky::factor(&s)?;
+    normal_rows(&l, rows, &mut g)
+}
+
+fn flag(b: bool) -> usize {
+    if b { 1 } else { 0 }
+}
+
+// ---- Partial correlations ----
+
+fn record_partials(b: &mut Buffer, p: &Partials)
+    uses alloc
+{
+    let shrunk = match p.source {
+        Source::Shrunk => true,
+        _ => false,
+    };
+    let sizes = [p.values.cols, p.used, flag(shrunk)];
+    record_codes(&mut b, "sizes", &sizes);
+    record_numbers(&mut b, "partials", &p.values.data);
+    let weight = [p.shrinkage];
+    record_numbers(&mut b, "weight", &weight);
+}
+
+fn of_partials(m: Matrix, o: DependOptions, list: bool, long: bool, b: &mut Buffer) -> Result<
+    Figure,
+    Error,
+>
+    uses alloc
+{
+    let p = partials(&m, basis_default())?;
+    record_partials(&mut b, &p);
+    let own = names(m.cols, long)?;
+    if list { partial_list(&p, &own, o) } else { partial_map(&p, &own, o) }
+}
+
+// ---- Graphs ----
+
+fn record_graph(b: &mut Buffer, g: &Graph)
+    uses alloc
+{
+    let sizes = [g.precision.cols, g.edges];
+    record_codes(&mut b, "sizes", &sizes);
+    record_numbers(&mut b, "precision", &g.precision.data);
+    let own = [g.penalty];
+    record_numbers(&mut b, "penalty", &own);
+}
+
+fn of_graph(g: Graph, o: DependOptions, list: bool, long: bool, b: &mut Buffer) -> Result<
+    Figure,
+    Error,
+>
+    uses alloc
+{
+    record_graph(&mut b, &g);
+    let own = names(g.precision.cols, long)?;
+    if list { graph_list(&g, &own, o) } else { graph_map(&g, &own, o) }
+}
+
+/// The graph of a table for one penalty.
+fn sparse(m: Matrix, penalty: f64) -> Result<Graph, Error>
+    uses alloc
+{
+    let one = [penalty];
+    let c = chosen(&m, &one, Choice::Extended(0.5), limits_default())?;
+    let mut own = c;
+    let p = own.graph.penalty;
+    let s = ml_depend_covariance::correlation(
+        &m,
+        Shrinkage { target: Target::Identity, rule: Rule::Fixed(0.0), standardized: true },
+    )?;
+    sparse_inverse(&s.values, p, limits_default())
+}
+
+fn record_path(b: &mut Buffer, c: &Chosen) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = [c.graph.precision.cols, c.used, c.place, c.graph.edges];
+    record_codes(&mut b, "sizes", &sizes);
+    record_numbers(&mut b, "penalties", &c.path.penalties);
+    record_numbers(&mut b, "scores", &c.scores);
+    record_codes(&mut b, "starts", &c.path.starts);
+    let mut ends: Vec<usize> = vec_new();
+    let mut values: Vec<f64> = vec_new();
+    for k in 0..c.path.edges.len() {
+        if k < c.path.edges.len() {
+            let e = c.path.edges[k];
+            push(&mut ends, e.first)?;
+            push(&mut ends, e.second)?;
+            push(&mut values, e.coefficient)?;
+        }
+    }
+    record_codes(&mut b, "ends", &ends);
+    record_numbers(&mut b, "coefficients", &values);
+    Ok(())
+}
+
+fn of_path(m: Matrix, folds: bool, o: DependOptions, long: bool, b: &mut Buffer) -> Result<
+    Figure,
+    Error,
+>
+    uses alloc
+{
+    let c = graph(&m, if folds { Choice::Folds(5, 1) } else { Choice::Extended(0.5) })?;
+    record_path(&mut b, &c)?;
+    let own = names(m.cols, long)?;
+    if folds {
+        return path_chart(&c, &own, "Loss of new rows", o);
+    }
+    path_chart(&c, &own, "Extended criterion", o)
+}
+
+// ---- Pairs ----
+
+/// Pairs with a shape: 0 a line, 1 a parabola, 2 a circle, 3 a sine, 4 nothing, 5 two clumps. A twentieth has gaps.
+fn shape(which: usize, n: usize, noise: f64, gaps: bool, seed: u64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut data: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let w = uniform_between(&mut g, -1.0, 1.0);
+        let (e, d) = (0.0, 0.0);
+        let u = normal(&mut g);
+        let v = normal(&mut g);
+        let hole = uniform_between(&mut g, 0.0, 1.0);
+        let half = 3.141592653589793 * w;
+        let (mut x, mut y) = (w, v);
+        if which == 0 {
+            y = w + noise * v;
+        }
+        if which == 1 {
+            y = 2.0 * w * w - 1.0 + noise * v;
+        }
+        if which == 2 {
+            x = ml_trig::cos(half) + noise * u;
+            y = ml_trig::sin(half) + noise * v;
+        }
+        if which == 3 {
+            y = ml_trig::sin(2.0 * half) + noise * v;
+        }
+        if which == 5 {
+            let side = if w < 0.0 { -1.0 } else { 1.0 };
+            x = side + noise * u;
+            y = side + noise * v;
+        }
+        push(&mut data, if gaps && hole < 0.05 { NAN } else { x + e })?;
+        push(&mut data, if gaps && hole > 0.95 { NAN } else { y + d })?;
+    }
+    ml_matrix::from_vec(data, n, 2)
+}
+
+fn of_pair(m: Matrix, o: DependOptions, long: bool, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut x = filled(m.rows, 0.0)?;
+    let mut y = filled(m.rows, 0.0)?;
+    if m.cols != 2 || !ml_matrix::is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    read_column(&m.data, m.rows, m.cols, 0, &mut x);
+    read_column(&m.data, m.rows, m.cols, 1, &mut y);
+    record_numbers(&mut b, "x", &x);
+    record_numbers(&mut b, "y", &y);
+    let first = one_name(0, long)?;
+    let second = one_name(3, long)?;
+    let u: Numbers = numbers(&first, &x)?;
+    let v: Numbers = numbers(&second, &y)?;
+    let s = strengths(&u, &v, o)?;
+    record_numbers(&mut b, "values", &s.values);
+    record_numbers(&mut b, "limits", &s.limits);
+    let sizes = [s.used, s.all];
+    record_codes(&mut b, "sizes", &sizes);
+    measures_panel(&u, &v, o)
+}
+
+// ---- The figures ----
+
+fn some_partials(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = depend_options();
+    match n {
+        0 => of_partials(table(1, 300, 8, 1)?, o, false, false, &mut b),
+        1 => of_partials(table(5, 400, 35, 2)?, o, false, false, &mut b),
+        2 => {
+            o.theme = greyscale(column());
+            of_partials(table(2, 10, 12, 3)?, o, false, false, &mut b)
+        }
+        3 => of_partials(table(1, 300, 8, 1)?, o, true, false, &mut b),
+        4 => {
+            o.theme = column();
+            of_partials(table(2, 10, 5, 3)?, o, true, true, &mut b)
+        }
+        _ => of_partials(table(0, 30, 1, 4)?, o, false, false, &mut b),
+    }
+}
+
+fn some_graphs(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = depend_options();
+    match n {
+        6 => of_graph(sparse(table(1, 200, 12, 5)?, 0.2)?, o, false, false, &mut b),
+        7 => of_graph(sparse(table(1, 200, 12, 5)?, 0.2)?, o, true, false, &mut b),
+        8 => {
+            o.theme = column();
+            of_graph(sparse(table(0, 200, 5, 6)?, 0.9)?, o, false, true, &mut b)
+        }
+        9 => of_graph(sparse(table(0, 200, 5, 6)?, 0.9)?, o, true, false, &mut b),
+        10 => of_path(table(1, 200, 10, 7)?, false, o, false, &mut b),
+        11 => {
+            o.theme = talk();
+            of_path(table(5, 60, 20, 8)?, true, o, false, &mut b)
+        }
+        _ => {
+            o.theme = greyscale(column());
+            of_path(table(1, 25, 4, 9)?, false, o, true, &mut b)
+        }
+    }
+}
+
+fn some_pairs(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = depend_options();
+    match n {
+        13 => of_pair(shape(1, 300, 0.2, false, 10)?, o, false, &mut b),
+        14 => of_pair(shape(2, 300, 0.1, true, 11)?, o, true, &mut b),
+        15 => {
+            o.theme = greyscale(o.theme);
+            of_pair(shape(0, 1500, 0.5, false, 12)?, o, false, &mut b)
+        }
+        16 => {
+            o.theme = talk();
+            of_pair(shape(4, 60, 0.0, false, 13)?, o, false, &mut b)
+        }
+        17 => of_pair(shape(0, 4, 0.5, false, 14)?, o, false, &mut b),
+        _ => Err(Error::Domain),
+    }
+}
+
+pub fn figure(n: usize, b: &mut Buffer) -> Result<Figure, Error> {
+    if n < 6 {
+        some_partials(n, &mut b)
+    } else {
+        if n < 13 { some_graphs(n, &mut b) } else { some_pairs(n, &mut b) }
+    }
+}
+
+// ---- Random figures ----
+
+fn look(k: usize, large: bool) -> DependOptions {
+    let mut o = depend_options();
+    if k % 5 == 1 {
+        o.theme = column();
+    }
+    if k % 5 == 2 {
+        o.theme = talk();
+    }
+    if k % 5 == 3 {
+        o.theme = greyscale(o.theme);
+    }
+    o.stated = k % 4 != 1;
+    o.orders = 19;
+    if large {
+        o.theme.width = 2.0 * o.theme.width;
+        o.theme.height = 2.0 * o.theme.height;
+    }
+    o
+}
+
+pub fn trial(k: usize, large: bool) -> Result<Figure, Error> {
+    let mut g: Rng = seeded(1000 +% k as u64);
+    let mut b = Buffer::new();
+    let o = look(k, large);
+    let long = k % 7 == 3;
+    let kind = some(&mut g, 0, 5);
+    let cols = some(&mut g, 2, 25);
+    let rows = some(&mut g, 4, 200);
+    let least = some(&mut g, 0, 3);
+    if k % 6 < 2 {
+        return of_partials(table(kind, rows, cols, k as u64)?, o, k % 6 == 1, long, &mut b);
+    }
+    if k % 6 < 4 {
+        let penalty = 0.1 + 0.1 * (least as% f64);
+        return of_graph(
+            sparse(table(kind, rows, cols, k as u64)?, penalty)?,
+            o,
+            k % 6 == 3,
+            long,
+            &mut b,
+        );
+    }
+    if k % 6 == 4 {
+        let few = 2 +% cols % 9;
+        return of_path(table(kind, rows +% 5, few, k as u64)?, k % 12 == 4, o, long, &mut b);
+    }
+    of_pair(shape(kind, rows, 0.3, k % 12 == 5, k as u64)?, o, long, &mut b)
+}

@@ -1,0 +1,160 @@
+use ml_log::{ln_pair, log1p_pair};
+use ml_matrix::is_valid;
+use ml_real::INFINITY;
+use ml_select_exact::{quotient, whole, zero};
+use ml_sum::{Pair, pair_add, pair_mul, sum, two_sum};
+use ml_vec::row_fits;
+
+/// How far the sum of a row of probabilities may be from 1.
+const SLACK: f64 = 1e-6;
+
+fn is_probability(p: f64) -> bool {
+    p >= 0.0 && p <= 1.0
+}
+
+fn all_probabilities(p: &[f64]) -> bool {
+    for i in 0..p.len() {
+        if !is_probability(p[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `s / n`, or NaN for `n = 0`.
+fn mean_of(s: Pair, n: usize) -> f64 {
+    quotient(s, whole(n as u64))
+}
+
+fn negated(p: Pair) -> Pair {
+    Pair { hi: -p.hi, lo: -p.lo }
+}
+
+/// The logarithm of the probability given to what happened, for one that is not 0.
+fn log_of(happened: bool, p: f64) -> Pair {
+    if happened {
+        return ln_pair(p);
+    }
+    log1p_pair(Pair { hi: -p, lo: 0.0 })
+}
+
+pub fn log_loss(truth: &[bool], p: &[f64]) -> Result<f64, Error> {
+    if truth.len() != p.len() {
+        return Err(Error::Shape);
+    }
+    if !all_probabilities(&p) {
+        return Err(Error::Domain);
+    }
+    let mut s = zero();
+    for i in 0..p.len() {
+        let impossible = if truth[i] { 0.0 } else { 1.0 };
+        if p[i] == impossible {
+            return Ok(INFINITY);
+        }
+        s = pair_add(s, log_of(truth[i], p[i]));
+    }
+    Ok(mean_of(negated(s), p.len()))
+}
+
+/// `(p - y)^2` for `y` 0 or 1. The difference is held exactly.
+fn square_of(p: f64, y: bool) -> Pair {
+    let d = two_sum(p, if y { -1.0 } else { 0.0 });
+    pair_mul(d, d)
+}
+
+pub fn brier(truth: &[bool], p: &[f64]) -> Result<f64, Error> {
+    if truth.len() != p.len() {
+        return Err(Error::Shape);
+    }
+    if !all_probabilities(&p) {
+        return Err(Error::Domain);
+    }
+    let mut s = zero();
+    for i in 0..p.len() {
+        s = pair_add(s, square_of(p[i], truth[i]));
+    }
+    Ok(mean_of(s, p.len()))
+}
+
+/// Whether `row` holds a probability for each class, with the sum 1, and one of them is `k`.
+fn is_distribution(row: &[f64], k: usize) -> bool {
+    if k >= row.len() || !all_probabilities(&row) {
+        return false;
+    }
+    f64_abs(sum(&row) - 1.0) <= SLACK
+}
+
+/// `Error::Shape` or `Error::Domain` for what the two functions below cannot use.
+fn checked(truth: &[usize], p: &[f64], cols: usize) -> Result<(), Error>
+    requires p.len() == truth.len() * cols
+{
+    for i in 0..truth.len() {
+        proof {
+            row_fits(i as int, truth.len(), cols as int);
+        }
+        if !is_distribution(&p[i * cols..i * cols + cols], truth[i]) {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(())
+}
+
+/// The sum of the logarithms, infinite when one of the probabilities is 0.
+fn log_sum(truth: &[usize], p: &[f64], cols: usize) -> Pair
+    requires p.len() == truth.len() * cols
+{
+    let mut s = zero();
+    for i in 0..truth.len() {
+        let k = truth[i];
+        if k < cols {
+            let q = p[i * cols + k];
+            if q == 0.0 {
+                return Pair { hi: -INFINITY, lo: 0.0 };
+            }
+            s = pair_add(s, ln_pair(q));
+        }
+    }
+    s
+}
+
+/// The sum of the squares in one row of class `k`.
+fn row_squares(row: &[f64], k: usize) -> Pair {
+    let mut s = zero();
+    for j in 0..row.len() {
+        s = pair_add(s, square_of(row[j], j == k));
+    }
+    s
+}
+
+fn square_sum(truth: &[usize], p: &[f64], cols: usize) -> Pair
+    requires p.len() == truth.len() * cols
+{
+    let mut s = zero();
+    for i in 0..truth.len() {
+        proof {
+            row_fits(i as int, truth.len(), cols as int);
+        }
+        s = pair_add(s, row_squares(&p[i * cols..i * cols + cols], truth[i]));
+    }
+    s
+}
+
+pub fn log_loss_classes(truth: &[usize], p: &Matrix) -> Result<f64, Error> {
+    if !is_valid(&p) || p.rows != truth.len() {
+        return Err(Error::Shape);
+    }
+    checked(&truth, &p.data, p.cols)?;
+    let s = log_sum(&truth, &p.data, p.cols);
+    if s.hi == -INFINITY {
+        return Ok(INFINITY);
+    }
+    Ok(mean_of(negated(s), truth.len()))
+}
+
+pub fn brier_classes(truth: &[usize], p: &Matrix) -> Result<f64, Error> {
+    if !is_valid(&p) || p.rows != truth.len() {
+        return Err(Error::Shape);
+    }
+    checked(&truth, &p.data, p.cols)?;
+    Ok(mean_of(square_sum(&truth, &p.data, p.cols), truth.len()))
+}

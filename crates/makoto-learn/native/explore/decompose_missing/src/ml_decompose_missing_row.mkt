@@ -1,0 +1,164 @@
+use ml_cholesky::{factor, inverse, log_determinant};
+use ml_log::ln;
+use ml_matrix::{is_valid, zeros};
+use ml_vec::{filled, product, row_fits};
+use ml_vector::{add_scaled, dot};
+
+/// The natural logarithm of `2 pi`.
+const LOG_TWO_PI: f64 = 1.8378770664093453;
+
+/// Add `w_j w_j^T` to the square table `g`.
+fn add_square(w: &[f64], g: &mut [f64])
+    ensures g.len() == old(g).len()
+{
+    let q = w.len();
+    match product(q, q) {
+        Some(size) => {
+            if g.len() == size {
+                add_products(&w, &mut g, q);
+            }
+        }
+        None => {}
+    }
+}
+
+fn add_products(w: &[f64], g: &mut [f64], q: usize)
+    requires w.len() == q && g.len() == q * q
+    ensures g.len() == old(g).len()
+{
+    for i in 0..q {
+        proof {
+            row_fits(i as int, q as int, q as int);
+        }
+        add_scaled(w[i], &w, &mut g[i * q..i * q + q]);
+    }
+}
+
+fn add_to_diagonal(g: &mut [f64], q: usize, value: f64)
+    requires g.len() == q * q
+    ensures g.len() == old(g).len()
+{
+    for i in 0..q {
+        proof {
+            row_fits(i as int, q as int, q as int);
+        }
+        g[i * q + i] = g[i * q + i] + value;
+    }
+}
+
+/// Add the squares of the rows of `w` whose number in `row` is there.
+fn add_seen(row: &[f64], w: &[f64], q: usize, g: &mut [f64])
+    requires w.len() == row.len() * q
+    ensures g.len() == old(g).len()
+{
+    let m = row.len();
+    for j in 0..m {
+        if row[j] == row[j] {
+            proof {
+                row_fits(j as int, m as int, q as int);
+            }
+            add_square(&w[j * q..j * q + q], &mut g);
+        }
+    }
+}
+
+pub fn shape_of(row: &[f64], w: &Matrix, noise: f64) -> Result<Shape, Error> {
+    let q = w.cols;
+    let mut g = zeros(q, q)?;
+    if !is_valid(&w) || w.rows != row.len() || !is_valid(&g) || g.rows != q || g.cols != q {
+        return Err(Error::Shape);
+    }
+    add_to_diagonal(&mut g.data, q, noise);
+    add_seen(&row, &w.data, q, &mut g.data);
+    let l = factor(&g)?;
+    let v = inverse(&l)?;
+    let d = log_determinant(&l)?;
+    Ok(Shape { inverse: v, log_det: d })
+}
+
+pub fn residuals(row: &[f64], mean: &[f64], e: &mut [f64]) -> usize {
+    let m = row.len();
+    let mut seen = 0usize;
+    if mean.len() != m || e.len() != m {
+        return 0;
+    }
+    for j in 0..m {
+        e[j] = row[j] - mean[j];
+        if row[j] == row[j] {
+            seen = seen +% 1;
+        }
+    }
+    seen
+}
+
+/// `t = W_o^T e`.
+fn project(e: &[f64], w: &[f64], q: usize, t: &mut [f64])
+    requires w.len() == e.len() * q && t.len() == q
+    ensures t.len() == old(t).len()
+{
+    let m = e.len();
+    for j in 0..m {
+        if e[j] == e[j] {
+            proof {
+                row_fits(j as int, m as int, q as int);
+            }
+            add_scaled(e[j], &w[j * q..j * q + q], &mut t);
+        }
+    }
+}
+
+pub fn times(v: &[f64], q: usize, t: &[f64], z: &mut [f64]) {
+    for i in 0..q {
+        proof {
+            row_fits(i as int, q as int, q as int);
+        }
+        z[i] = dot(&v[i * q..i * q + q], &t);
+    }
+}
+
+/// `e = e - W z`, and the sum of its squares.
+fn explain(e: &mut [f64], w: &[f64], q: usize, z: &[f64]) -> f64
+    requires w.len() == e.len() * q && z.len() == q
+    ensures e.len() == old(e).len()
+{
+    let m = e.len();
+    let mut s = 0.0;
+    for j in 0..m
+        invariant e.len() == m
+    {
+        if e[j] == e[j] {
+            proof {
+                row_fits(j as int, m as int, q as int);
+            }
+            let r = e[j] - dot(&w[j * q..j * q + q], &z);
+            e[j] = r;
+            s = s + r * r;
+        }
+    }
+    s
+}
+
+pub fn settle(
+    e: &mut [f64],
+    w: &Matrix,
+    s: &Shape,
+    noise: f64,
+    seen: usize,
+    z: &mut [f64],
+) -> Result<f64, Error> {
+    let q = w.cols;
+    if !is_valid(&w) || w.rows != e.len() || z.len() != q {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&s.inverse) || s.inverse.rows != q || s.inverse.cols != q {
+        return Err(Error::Shape);
+    }
+    let mut t = filled(q, 0.0)?;
+    project(&e, &w.data, q, &mut t);
+    times(&s.inverse.data, q, &t, &mut z);
+    let squares = explain(&mut e, &w.data, q, &z);
+    let n = seen as% f64;
+    let size = squares / noise + dot(&z, &z);
+    let logs = n * LOG_TWO_PI + (n - q as% f64) * ln(noise) + s.log_det;
+    Ok(-0.5 * (logs + size))
+}

@@ -1,0 +1,269 @@
+// A decoder for the strict CBOR subset, written from RFC 8949 and from the
+// accept rules of `decode_item` in the operator gateway (webauthn.rs). It
+// shares no code with ../../../src.
+//
+// The value of an item is held as its shortest encoding. Two items have the
+// same value exactly when these bytes are equal, whatever heads they used.
+
+pub const OK: u8 = 0;
+pub const TRUNCATED: u8 = 1;
+pub const RESERVED: u8 = 2;
+pub const INDEFINITE: u8 = 3;
+pub const UNSUPPORTED: u8 = 4;
+pub const NON_CANONICAL: u8 = 5;
+pub const DEPTH: u8 = 6;
+pub const ITEMS: u8 = 7;
+pub const UTF8: u8 = 8;
+pub const DUPLICATE: u8 = 9;
+pub const TRAILING: u8 = 10;
+
+/// A single item has depth 0.
+pub struct Limits {
+    pub depth: usize,
+    pub items: u64,
+    pub canonical: bool,
+}
+
+pub struct Head {
+    pub status: u8,
+    pub major: u8,
+    pub info: u8,
+    pub value: u64,
+    pub next: usize,
+}
+
+pub struct Item {
+    pub status: u8,
+    pub end: usize,
+}
+
+fn no_head(status: u8) -> Head {
+    Head { status: status, major: 0, info: 0, value: 0, next: 0 }
+}
+
+fn no_item(status: u8) -> Item {
+    Item { status: status, end: 0 }
+}
+
+/// The head at `at` with its argument.
+pub fn head(data: &[u8], at: usize, canonical: bool) -> Head {
+    if at >= data.len() { return no_head(TRUNCATED); }
+    let major = data[at] / 32;
+    let info = data[at] % 32;
+    if info < 24 { return Head { status: OK, major: major, info: info, value: info as u64, next: at + 1 }; }
+    if info == 31 { return no_head(INDEFINITE); }
+    if info > 27 { return no_head(RESERVED); }
+    let width: usize = if info == 24 { 1 } else if info == 25 { 2 } else if info == 26 { 4 } else { 8 };
+    if data.len() - at - 1 < width { return no_head(TRUNCATED); }
+    let mut value: u64 = 0;
+    for i in 0usize..width { value = (value <<% 8) | (data[at + 1 + i] as u64); }
+    let least: u64 = if width == 1 { 24 } else if width == 2 { 256 } else if width == 4 { 65536 } else { 4294967296 };
+    if canonical && value < least { return no_head(NON_CANONICAL); }
+    Head { status: OK, major: major, info: info, value: value, next: at + 1 + width }
+}
+
+// UTF-8 by decoding each scalar: no longer form than needed, no surrogate,
+// nothing above U+10FFFF.
+fn utf8(data: &[u8], start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        let lead = data[i] as u32;
+        i += 1;
+        if lead >= 128 {
+            let more: usize = if lead / 32 == 6 { 1 } else if lead / 16 == 14 { 2 } else if lead / 8 == 30 { 3 } else { 0 };
+            if more == 0 || end - i < more { return false; }
+            let mut scalar = if more == 1 { lead % 32 } else if more == 2 { lead % 16 } else { lead % 8 };
+            for k in 0usize..more {
+                let next = data[i + k] as u32;
+                if next / 64 != 2 { return false; }
+                scalar = scalar * 64 + next % 64;
+            }
+            i += more;
+            let least: u32 = if more == 1 { 128 } else if more == 2 { 2048 } else { 65536 };
+            if scalar < least || scalar > 1114111 || scalar / 2048 == 27 { return false; }
+        }
+    }
+    true
+}
+
+/// Check the form of the item at `at`, which may have `levels` levels, and
+/// find its end.
+pub fn scan(data: &[u8], at: usize, levels: usize, limits: &Limits) -> Item
+    decreases levels
+{
+    if levels == 0 { return no_item(DEPTH); }
+    let h = head(&data, at, limits.canonical);
+    if h.status != OK { return no_item(h.status); }
+    if h.major < 2 { return Item { status: OK, end: h.next }; }
+    if h.major < 4 {
+        if h.value > (data.len() - h.next) as u64 { return no_item(TRUNCATED); }
+        let end = h.next + h.value as usize;
+        if h.major == 3 && !utf8(&data, h.next, end) { return no_item(UTF8); }
+        return Item { status: OK, end: end };
+    }
+    if h.major < 6 {
+        if h.value > limits.items { return no_item(ITEMS); }
+        let count = if h.major == 5 { 2 * h.value } else { h.value };
+        let mut next = h.next;
+        for _i in 0u64..count {
+            let inner = scan(&data, next, levels - 1, &limits);
+            if inner.status != OK { return inner; }
+            next = inner.end;
+        }
+        return Item { status: OK, end: next };
+    }
+    if h.major == 7 && h.info >= 20 && h.info <= 22 { return Item { status: OK, end: h.next }; }
+    no_item(UNSUPPORTED)
+}
+
+pub fn put_byte(out: &mut Vec<u8>, byte: u8) uses alloc {
+    let fits = vec_try_reserve(&mut out, 1);
+    if fits { vec_push(&mut out, byte); }
+}
+
+/// A head whose argument has 0, 1, 2, 4 or 8 bytes of its own.
+pub fn put_wide(out: &mut Vec<u8>, major: u8, value: u64, width: usize) uses alloc {
+    if width == 0 {
+        put_byte(&mut out, major * 32 + (value % 24) as u8);
+        return;
+    }
+    let info: u8 = if width == 1 { 24 } else if width == 2 { 25 } else if width == 4 { 26 } else { 27 };
+    put_byte(&mut out, major * 32 + info);
+    let mut i = width;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        put_byte(&mut out, ((value >> ((8 * i) as u32)) % 256) as u8);
+    }
+}
+
+/// The shortest head.
+pub fn put_head(out: &mut Vec<u8>, major: u8, value: u64) uses alloc {
+    let width: usize = if value < 24 { 0 } else if value < 256 { 1 } else if value < 65536 { 2 } else if value < 4294967296 { 4 } else { 8 };
+    put_wide(&mut out, major, value, width);
+}
+
+/// Append the shortest encoding of well-formed items.
+pub fn put_shortest(out: &mut Vec<u8>, data: &[u8], start: usize, end: usize) uses alloc {
+    let mut at = start;
+    while at < end
+        decreases end - at
+    {
+        let h = head(&data, at, false);
+        if h.status != OK { return; }
+        put_head(&mut out, h.major, h.value);
+        at = h.next;
+        if h.major == 2 || h.major == 3 {
+            for _i in 0u64..h.value {
+                put_byte(&mut out, data[at]);
+                at += 1;
+            }
+        }
+    }
+}
+
+fn same(data: &[u8], a: usize, a_end: usize, b: usize, b_end: usize) -> bool {
+    if a_end - a != b_end - b { return false; }
+    for i in 0usize..a_end - a {
+        if data[a + i] != data[b + i] { return false; }
+    }
+    true
+}
+
+// The end of a well-formed item in its shortest encoding.
+fn skip(value: &[u8], at: usize) -> usize {
+    let mut open: u64 = 1;
+    let mut next = at;
+    while open > 0 && next < value.len()
+        decreases value.len() - next
+    {
+        let h = head(&value, next, false);
+        if h.status != OK { return value.len(); }
+        next = h.next;
+        open -= 1;
+        if h.major == 2 || h.major == 3 { next += h.value as usize; }
+        if h.major == 4 { open += h.value; }
+        if h.major == 5 { open += 2 * h.value; }
+    }
+    next
+}
+
+// Does the map with its first key at `first` hold this key before `key`?
+fn seen(value: &[u8], first: usize, key: usize, key_end: usize) -> bool {
+    let mut at = first;
+    while at < key
+        decreases key - at
+    {
+        let end = skip(&value, at);
+        if same(&value, at, end, key, key_end) { return true; }
+        let next = skip(&value, end);
+        if next <= at { return false; }
+        at = next;
+    }
+    false
+}
+
+/// Does some map in this shortest encoding have two keys of equal value?
+pub fn duplicate(value: &[u8]) -> bool {
+    let mut at: usize = 0;
+    while at < value.len()
+        decreases value.len() - at
+    {
+        let h = head(&value, at, false);
+        if h.status != OK { return false; }
+        if h.major == 5 {
+            let mut key = h.next;
+            for _i in 0u64..h.value {
+                let key_end = skip(&value, key);
+                if seen(&value, h.next, key, key_end) { return true; }
+                key = skip(&value, key_end);
+            }
+        }
+        at = h.next;
+        if h.major == 2 || h.major == 3 { at += h.value as usize; }
+    }
+    false
+}
+
+/// Decode one item. Its shortest encoding goes to `value`. The form of the
+/// whole item is checked first, then its keys, then what follows it.
+pub fn decode(data: &[u8], limits: &Limits, exact: bool, value: &mut Vec<u8>) -> Item uses alloc
+    requires limits.depth <= 64
+{
+    let item = scan(&data, 0, limits.depth + 1, &limits);
+    if item.status != OK { return item; }
+    put_shortest(&mut value, &data, 0, item.end);
+    if duplicate(&value) { return no_item(DUPLICATE); }
+    if exact && item.end != data.len() { return no_item(TRAILING); }
+    item
+}
+
+/// The value of `key` in the map at the start of a shortest encoding: where
+/// it starts and ends, or [0, 0].
+pub fn member(value: &[u8], key: &[u8]) -> [usize; 2] {
+    let mut found = [0usize; 2];
+    let h = head(&value, 0, false);
+    if h.status != OK || h.major != 5 { return found; }
+    let mut at = h.next;
+    for _i in 0u64..h.value {
+        let start = skip(&value, at);
+        let end = skip(&value, start);
+        if start - at == key.len() && starts(&value, at, &key) {
+            found[0] = start;
+            found[1] = end;
+            return found;
+        }
+        at = end;
+    }
+    return found;
+}
+
+fn starts(value: &[u8], at: usize, key: &[u8]) -> bool {
+    for i in 0usize..key.len() {
+        if value[at + i] != key[i] { return false; }
+    }
+    true
+}

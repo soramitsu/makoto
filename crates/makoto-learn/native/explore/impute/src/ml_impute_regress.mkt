@@ -1,0 +1,164 @@
+use ml_draw::normal;
+use ml_impute::{Source, begin, finished, put};
+use ml_impute_normal_step::{Conditional, conditional, expect};
+use ml_impute_patterns::{Patterns, holes, is_arranged, patterns};
+use ml_matrix::is_valid;
+use ml_matrix_triangular::{Triangle, solve};
+use ml_random::seeded;
+use ml_vec::{filled, push, row_fits};
+
+/// The transposed lower triangle of the covariance's inverse.
+const BACK: Triangle = Triangle { lower: true, transposed: true, unit: false };
+
+/// The distances from the mean in the units of the fit, 0 for a missing number.
+fn units(row: &[f64], f: &Normal, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < row.len() && j < f.centre.len() && j < f.scale.len() && j < f.unit_mean.len() {
+            let v = row[j];
+            out[j] = if v == v { (v - f.centre[j]) / f.scale[j] - f.unit_mean[j] } else { 0.0 };
+        }
+    }
+}
+
+/// Errors with the covariance `(L L^T)^-1`.
+fn errors(c: &Conditional, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut z: Vec<f64> = vec_new();
+    for _i in 0..c.holes.len() {
+        let v = normal(&mut g);
+        push(&mut z, v)?;
+    }
+    solve(&c.lower, BACK, &z)
+}
+
+struct Task {
+    /// Whether the errors are drawn.
+    random: bool,
+    distances: Vec<f64>,
+}
+
+/// Fill the holes of row `i`.
+fn fill_row(
+    f: &Normal,
+    c: &Conditional,
+    row: &[f64],
+    i: usize,
+    t: &mut Task,
+    g: &mut Rng,
+    r: &mut Filled,
+) -> Result<(), Error>
+    uses alloc
+    ensures r.values.rows == old(r).values.rows && r.values.cols == old(r).values.cols
+    ensures r.values.data.len() == old(r).values.data.len()
+{
+    let none: [usize; 0] = [];
+    let m = c.holes.len();
+    units(&row, &f, &mut t.distances);
+    expect(&c, &mut t.distances);
+    let e = if t.random { errors(&c, &mut g)? } else { filled(m, 0.0)? };
+    let how = if t.random {
+        Source::Drawn
+    } else {
+        if m == row.len() { Source::Column } else { Source::Expected }
+    };
+    for l in 0..m
+        invariant r.values.rows == old(r).values.rows && r.values.cols == old(r).values.cols
+        invariant r.values.data.len() == old(r).values.data.len()
+    {
+        let j = c.holes[l];
+        if j < t.distances.len() && j < f.mean.len() && j < f.scale.len() && l < e.len() {
+            let v = f.mean[j] + f.scale[j] * (t.distances[j] + e[l]);
+            put(&mut r, i, j, v, how, &none)?;
+        }
+    }
+    Ok(())
+}
+
+/// The distributions for all patterns.
+fn conditionals(f: &Normal, p: &Patterns) -> Result<Vec<Conditional>, Error>
+    uses alloc
+{
+    let mut out: Vec<Conditional> = vec_new();
+    if !is_arranged(&p) {
+        return Err(Error::Shape);
+    }
+    for g in 0..p.count {
+        let c = conditional_of(&f, &p.missing, p.count, p.cols, g)?;
+        push(&mut out, c)?;
+    }
+    Ok(out)
+}
+
+fn conditional_of(f: &Normal, missing: &[bool], count: usize, p: usize, g: usize) -> Result<
+    Conditional,
+    Error,
+>
+    uses alloc
+    requires missing.len() == count * p && g < count
+{
+    proof {
+        row_fits(g as int, count as int, p as int);
+    }
+    conditional(&f.unit_inverse, &missing[g * p..g * p + p])
+}
+
+fn fill_all(f: &Normal, x: &Matrix, random: bool, g: &mut Rng) -> Result<Filled, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r.values, x.rows as int, x.cols as int),
+        Err(_) => true,
+    }
+{
+    let r = fill_rows(&f, &x, random, &mut g)?;
+    finished(r, x.rows, x.cols)
+}
+
+fn fill_rows(f: &Normal, x: &Matrix, random: bool, g: &mut Rng) -> Result<Filled, Error>
+    uses alloc
+{
+    if !is_valid(&x) || f.mean.len() != x.cols {
+        return Err(Error::Shape);
+    }
+    let h = holes(&x)?;
+    let p = patterns(&h)?;
+    let all = conditionals(&f, &p)?;
+    let mut t = Task { random: random, distances: filled(x.cols, 0.0)? };
+    let mut r = begin(&x)?;
+    for i in 0..x.rows {
+        if i < p.of.len() && p.of[i] < all.len() && all[p.of[i]].holes.len() > 0 {
+            proof {
+                row_fits(i as int, x.rows as int, x.cols as int);
+            }
+            let from = i * x.cols;
+            fill_row(&f, &all[p.of[i]], &x.data[from..from + x.cols], i, &mut t, &mut g, &mut r)?;
+        }
+    }
+    Ok(r)
+}
+
+fn no_infinity(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if ml_real::is_infinite(x[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn expected(f: &Normal, x: &Matrix) -> Result<Filled, Error> {
+    if !no_infinity(&x.data) {
+        return Err(Error::Domain);
+    }
+    let mut g = seeded(0);
+    fill_all(&f, &x, false, &mut g)
+}
+
+pub fn drawn(f: &Normal, x: &Matrix, g: &mut Rng) -> Result<Filled, Error> {
+    if !no_infinity(&x.data) {
+        return Err(Error::Domain);
+    }
+    fill_all(&f, &x, true, &mut g)
+}

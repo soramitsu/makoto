@@ -1,0 +1,862 @@
+// Symbolic entry, rejection and publication for grouped record_batch.
+//
+// Assume ordinary accessible memory, no alias between the private frame,
+// the stacked argument, the descriptor records and the ledger, and no
+// interference. The caller supplies a 16-byte aligned SP, eight readable
+// 16-byte descriptors and a writable 96-byte ledger. Both object types are
+// 8-byte aligned. The Q transfers may use normal unaligned access.
+//
+// The two continuations start at words 72 and 381. The publication proof
+// starts at 412 after the scalar call or at 414 on a complete vector
+// result. It requires the intervening code to maintain SP, x18, the saved
+// slots and the output pointer and to provide the final private ledger and
+// progress bounds. No assumption about a column's contents or capacity is
+// needed at entry.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::append_decimal;
+use std::bytes::ends_with;
+use std::little_endian::load32;
+use forms::Form;
+use forms::form;
+use cuts::layout;
+use script::symbol;
+use script::define;
+use script::gather;
+use script::prove;
+use script::possible;
+use script::reachable;
+use script::demand;
+use script::refuse;
+use script::refuse_at;
+
+// A 64-bit value, split into a symbolic origin and a constant distance.
+// The distances decide which object an address belongs to.
+#[derive(Copy)]
+struct Val { id: usize, base: usize, off: u64 }
+
+#[derive(Copy)]
+struct Machine {
+    // Number 31 is SP.
+    x: [Val;32],
+    // The low and high halves of register r are at 2r and 2r+1.
+    q: [Val;64],
+    slots: [Val;56],
+    zero: usize,
+    carry: usize,
+    facts: [usize;12],
+    count: usize,
+    written: usize,
+    pc: usize,
+}
+
+struct Names {
+    stack: Val,
+    frame: Val,
+    output: Val,
+    descriptors: [Val;8],
+    lengths: [Val;8],
+    totals: [Val;12],
+    published: [Val;12],
+    saved: [Val;32],
+    saved_q: [Val;64],
+    valid: usize,
+    base: u64,
+    code: Vec<Form>,
+    seen: Vec<bool>,
+    watch: usize,
+}
+
+const SAVE_ORDER: [usize;20] = [115,114,113,112,111,110,109,108,28,27,26,25,24,23,22,21,20,19,29,30];
+const GUARDS: [usize;8] = [15,18,21,24,27,30,33,37];
+const LENGTH_READS: [usize;8] = [13,16,19,22,25,28,31,35];
+
+fn absent() -> Val { Val { id: 0, base: 0, off: 0 } }
+
+fn opaque(id: usize) -> Val { Val { id: id, base: id, off: 0 } }
+
+fn total(i: usize) -> [u8;2] {
+    let names = [[109u8,0],[115,104],[115,108],[99,104],[99,108],[119,104],
+                 [119,108],[112,0],[113,104],[113,108],[112,104],[112,108]];
+    if i < 12 { names[i] } else { [63,63] }
+}
+
+fn named(s: &mut Script, prefix: &[u8], suffix: &[u8]) -> Option<Val> uses alloc {
+    let id = symbol(&mut s,&prefix,&suffix,64)?;
+    Some(opaque(id))
+}
+
+fn numbered(s: &mut Script, prefix: &[u8], n: usize, width: u32) -> Option<usize> uses alloc {
+    let mut digits: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut digits,n as u64);
+    if !ok { return None; }
+    let id = symbol(&mut s,&prefix,&digits,width)?;
+    Some(id)
+}
+
+fn number(s: &mut Script, value: u64) -> Option<Val> uses alloc {
+    let none: [usize;0] = [];
+    let numbers = [value];
+    let id = define(&mut s,64,b"(_ bv# 64)",&none,&numbers)?;
+    Some(Val { id: id, base: 0, off: value })
+}
+
+fn shift(s: &mut Script, a: Val, distance: u64) -> Option<Val> uses alloc {
+    if distance == 0 { return Some(a); }
+    let values = [a.id];
+    let numbers = [distance];
+    let id = define(&mut s,64,b"(bvadd % (_ bv# 64))",&values,&numbers)?;
+    Some(Val { id: id, base: a.base, off: a.off +% distance })
+}
+
+fn pair(s: &mut Script, width: u32, pattern: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let values = [a,b];
+    let none: [u64;0] = [];
+    let id = define(&mut s,width,&pattern,&values,&none)?;
+    Some(id)
+}
+
+fn unary(s: &mut Script, width: u32, pattern: &[u8], a: usize) -> Option<usize> uses alloc {
+    let values = [a];
+    let none: [u64;0] = [];
+    let id = define(&mut s,width,&pattern,&values,&none)?;
+    Some(id)
+}
+
+fn note(items: &mut Vec<usize>, id: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,id);
+    Some(())
+}
+
+fn same(s: &mut Script, items: &mut Vec<usize>, a: Val, b: Val) -> Option<()> uses alloc {
+    let id = pair(&mut s,0,b"(= % %)",a.id,b.id)?;
+    note(&mut items,id)?;
+    Some(())
+}
+
+fn blank() -> Machine {
+    let none = absent();
+    Machine { x: [none;32], q: [none;64], slots: [none;56], zero: 0, carry: 0,
+              facts: [0usize;12], count: 0, written: 0, pc: 0 }
+}
+
+fn at_word(reason: &[u8], pc: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = concat(&reason,b" at word ")?;
+    let ok = append_decimal(&mut out,pc as u64);
+    if ok { Some(out) } else { None }
+}
+
+fn stop_at(s: &mut Script, reason: &[u8], pc: usize) -> Option<()> uses alloc {
+    let text = at_word(&reason,pc)?;
+    refuse(&mut s,&text);
+    Some(())
+}
+
+fn ask(s: &mut Script, m: &Machine, t: &mut Trace, claim: usize, reason: &[u8]) -> Option<()> uses alloc {
+    if m.count > 12 { return None; }
+    let label = at_word(&reason,m.pc)?;
+    prove(&mut s,&m.facts[0..m.count],claim,&label)?;
+    if t.questions > 1000000 { return None; }
+    t.questions += 1;
+    Some(())
+}
+
+fn learn(m: &mut Machine, fact: usize) -> Option<()> {
+    if m.count >= 12 { return None; }
+    m.facts[m.count] = fact;
+    m.count += 1;
+    Some(())
+}
+
+fn context(s: &mut Script, code: Vec<Form>, base: u64, watch: usize) -> Option<Names> uses alloc {
+    let none = absent();
+    let empty: [u8;0] = [];
+    let stack = named(&mut s,b"entry_sp",&empty)?;
+    let frame = shift(&mut s,stack,18446744073709551168)?;
+    let output = named(&mut s,b"entry_output",&empty)?;
+    let mut n = Names { stack: stack, frame: frame, output: output, descriptors: [none;8], lengths: [none;8],
+        totals: [none;12], published: [none;12], saved: [none;32], saved_q: [none;64], valid: 0, base: base,
+        code: code, seen: vec_new(), watch: watch };
+    n.descriptors[0] = named(&mut s,b"entry_kind",&empty)?;
+    n.descriptors[1] = named(&mut s,b"entry_scheduled",&empty)?;
+    n.descriptors[2] = named(&mut s,b"entry_collected",&empty)?;
+    n.descriptors[3] = named(&mut s,b"entry_waived",&empty)?;
+    n.descriptors[4] = named(&mut s,b"entry_count",&empty)?;
+    n.descriptors[5] = named(&mut s,b"entry_assessedCount",&empty)?;
+    n.descriptors[6] = named(&mut s,b"entry_assessedFee",&empty)?;
+    n.descriptors[7] = named(&mut s,b"entry_flags",&empty)?;
+    for i in 0usize..8 {
+        let id = numbered(&mut s,b"length_",i,64)?;
+        n.lengths[i] = opaque(id);
+    }
+    for i in 0usize..12 {
+        let name = total(i);
+        let k = if name[1] == 0 { 1usize } else { 2usize };
+        n.totals[i] = named(&mut s,b"initial_",&name[0..k])?;
+        n.published[i] = named(&mut s,b"result_",&name[0..k])?;
+    }
+    for i in 18usize..31 {
+        let id = numbered(&mut s,b"saved_x",i,64)?;
+        n.saved[i] = opaque(id);
+    }
+    for i in 8usize..16 {
+        let id = numbered(&mut s,b"saved_q",i,128)?;
+        let low = unary(&mut s,64,b"((_ extract 63 0) %)",id)?;
+        let high = unary(&mut s,64,b"((_ extract 127 64) %)",id)?;
+        n.saved_q[2*i] = opaque(low);
+        n.saved_q[2*i+1] = opaque(high);
+    }
+    let mut shape: Vec<usize> = vec_new();
+    let small = unary(&mut s,0,b"(bvule % (_ bv65535 64))",n.lengths[0].id)?;
+    note(&mut shape,small)?;
+    for i in 1usize..8 {
+        let first = n.lengths[0];
+        let next = n.lengths[i];
+        same(&mut s,&mut shape,next,first)?;
+    }
+    n.valid = gather(&mut s,0,b"and",&shape)?;
+    for i in 0usize..422 {
+        let room = vec_try_reserve(&mut n.seen,1);
+        if !room { return None; }
+        vec_push(&mut n.seen,false);
+    }
+    Some(n)
+}
+
+// The word numbers follow the two linked ranges.
+fn place(pc: usize) -> Option<usize> {
+    if pc < 72 { return Some(pc); }
+    if pc >= 412 && pc < 422 { return Some(pc-340); }
+    None
+}
+
+fn decode(s: &mut Script, code: &[u8], base: u64) -> Option<Vec<Form>> uses alloc {
+    if code.len() != 1688 { refuse(&mut s,b"wrong batch length"); return None; }
+    let mut out: Vec<Form> = vec_new();
+    for pc in 0usize..422 {
+        if pc < 72 || pc >= 412 {
+            match form(load32(&code,4*pc),base +% 4*(pc as u64)) {
+                Some(f) => {
+                    let room = vec_try_reserve(&mut out,1);
+                    if !room { return None; }
+                    vec_push(&mut out,f);
+                },
+                None => { refuse(&mut s,b"incomplete disassembly"); return None; },
+            }
+        }
+    }
+    Some(out)
+}
+
+fn is(f: &Form, op: &[u8], shape: &[u8]) -> bool {
+    equal(&f.op,&op) && equal(&f.shape,&shape)
+}
+
+fn starts(text: &[u8], c: u8) -> bool { text.len() > 0 && text[0] == c }
+
+fn live(m: &Machine, r: u64) -> bool { r < 32 && m.x[r as usize].id != 0 }
+
+fn get(m: &Machine, r: u64) -> Option<Val> {
+    if r >= 32 { return None; }
+    let v = m.x[r as usize];
+    if v.id == 0 { None } else { Some(v) }
+}
+
+fn memory(f: &Form) -> bool { ends_with(&f.shape,b"mem") }
+
+// Every register and flag that the instruction reads must be live.
+fn defined(m: &Machine, f: &Form) -> bool {
+    let a = f.args;
+    if memory(&f) {
+        let base = live(&m,f.base as u64) && match f.index { Some(i) => live(&m,i as u64), None => true, };
+        if !starts(&f.op,115) { return base; }
+        let c = if f.shape.len() > 0 { f.shape[0] } else { 0u8 };
+        let two = equal(&f.op,b"stp");
+        if a[0] >= 32 || a[1] >= 32 { return false; }
+        if c == 120 { return base && live(&m,a[0]) && (!two || live(&m,a[1])); }
+        return base && m.q[2*(a[0] as usize)].id != 0 && (!two || m.q[2*(a[1] as usize)].id != 0);
+    }
+    if equal(&f.op,b"ret") { return live(&m,30); }
+    if starts(&f.op,98) && f.op.len() > 2 { return m.zero != 0 && m.carry != 0; }
+    if is(&f,b"cmp",b"x x") { return live(&m,a[0]) && live(&m,a[1]); }
+    if is(&f,b"cmp",b"x imm") || is(&f,b"cbnz",b"x imm") || is(&f,b"cbz",b"x imm") { return live(&m,a[0]); }
+    if is(&f,b"mov",b"x x") || is(&f,b"lsr",b"x x imm") || is(&f,b"lsl",b"x x imm") { return live(&m,a[1]); }
+    if is(&f,b"add",b"x x x") || is(&f,b"sub",b"x x x") { return live(&m,a[1]) && live(&m,a[2]); }
+    if equal(&f.op,b"add") || equal(&f.op,b"sub") { return live(&m,a[1]); }
+    true
+}
+
+fn put(m: &mut Machine, r: u64, v: Val) -> Option<()> {
+    if r >= 32 { return None; }
+    m.x[r as usize] = v;
+    Some(())
+}
+
+fn compare(s: &mut Script, m: &mut Machine, a: usize, b: usize) -> Option<()> uses alloc {
+    m.zero = pair(&mut s,0,b"(= (bvsub % %) (_ bv0 64))",a,b)?;
+    m.carry = pair(&mut s,0,b"(bvuge % %)",a,b)?;
+    Some(())
+}
+
+// A register result, or None with a refusal for any other instruction.
+fn compute(s: &mut Script, m: &mut Machine, f: &Form) -> Option<()> uses alloc {
+    let a = f.args;
+    if is(&f,b"cmp",b"x x") {
+        let x = get(&m,a[0])?;
+        let y = get(&m,a[1])?;
+        compare(&mut s,&mut m,x.id,y.id)?; return Some(());
+    }
+    if is(&f,b"cmp",b"x imm") {
+        let x = get(&m,a[0])?;
+        let y = number(&mut s,a[1])?;
+        compare(&mut s,&mut m,x.id,y.id)?; return Some(());
+    }
+    if equal(&f.op,b"mov") && (equal(&f.shape,b"x imm") || equal(&f.shape,b"w imm")) {
+        let v = number(&mut s,a[1])?;
+        put(&mut m,a[0],v)?; return Some(());
+    }
+    if is(&f,b"mov",b"x x") {
+        let v = get(&m,a[1])?;
+        put(&mut m,a[0],v)?; return Some(());
+    }
+    let left = equal(&f.op,b"lsl");
+    if (left || equal(&f.op,b"lsr")) && equal(&f.shape,b"x x imm") {
+        let v = get(&m,a[1])?;
+        let values = [v.id];
+        let numbers = [a[2]];
+        let id = if left { define(&mut s,64,b"(bvshl % (_ bv# 64))",&values,&numbers)? }
+                 else { define(&mut s,64,b"(bvlshr % (_ bv# 64))",&values,&numbers)? };
+        put(&mut m,a[0],opaque(id))?; return Some(());
+    }
+    let minus = equal(&f.op,b"sub");
+    if minus || equal(&f.op,b"add") {
+        if equal(&f.shape,b"x x x") {
+            let x = get(&m,a[1])?;
+            let y = get(&m,a[2])?;
+            let id = if minus { pair(&mut s,64,b"(bvsub % %)",x.id,y.id)? } else { pair(&mut s,64,b"(bvadd % %)",x.id,y.id)? };
+            put(&mut m,a[0],opaque(id))?; return Some(());
+        }
+        if equal(&f.shape,b"sp sp imm") || equal(&f.shape,b"x sp imm") || equal(&f.shape,b"x x imm") || equal(&f.shape,b"sp x imm") {
+            let x = get(&m,a[1])?;
+            let v = shift(&mut s,x,if minus { 0u64 -% a[2] } else { a[2] })?;
+            put(&mut m,a[0],v)?; return Some(());
+        }
+    }
+    stop_at(&mut s,b"unsupported instruction",m.pc)?;
+    None
+}
+
+// The two 64-bit halves of one transferred register.
+fn stored(m: &Machine, f: &Form, k: usize) -> Option<[Val;2]> {
+    if k >= 2 || f.args[k] >= 32 || f.shape.len() == 0 { return None; }
+    let r = f.args[k] as usize;
+    if f.shape[0] == 120 { return Some([m.x[r],absent()]); }
+    if f.shape[0] == 100 { return Some([m.q[2*r],absent()]); }
+    Some([m.q[2*r],m.q[2*r+1]])
+}
+
+fn loaded(s: &mut Script, m: &mut Machine, f: &Form, k: usize, low: Val, high: Val) -> Option<()> uses alloc {
+    if k >= 2 || f.args[k] >= 32 || f.shape.len() == 0 { return None; }
+    let r = f.args[k] as usize;
+    if f.shape[0] == 120 { m.x[r] = low; return Some(()); }
+    if f.shape[0] == 100 {
+        let clear = number(&mut s,0)?;
+        m.q[2*r] = low;
+        m.q[2*r+1] = clear;
+        return Some(());
+    }
+    m.q[2*r] = low;
+    m.q[2*r+1] = high;
+    Some(())
+}
+
+fn uninitialized(s: &mut Script, at: usize) uses alloc {
+    refuse_at(&mut s,b"uninitialized byte at",at as u64);
+}
+
+fn transfer(s: &mut Script, m: &mut Machine, n: &Names, f: &Form, t: &mut Trace) -> Option<()> uses alloc {
+    let pc = m.pc;
+    let write = starts(&f.op,115);
+    let two = equal(&f.op,b"stp") || equal(&f.op,b"ldp");
+    let items = if two { 2usize } else { 1usize };
+    let wide = starts(&f.shape,113);
+    let size = if wide { 16u64 } else { 8u64 };
+    let head = get(&m,f.base as u64)?;
+    let index = match f.index { Some(_) => true, None => false, };
+    // Only distances from a named object are followed.
+    let base = if index { 0usize } else { head.base };
+    let off = head.off +% (f.disp as% u64);
+
+    let mut which = 8usize;
+    for j in 0usize..8 { if LENGTH_READS[j] == pc { which = j; } }
+    if which < 8 || pc == 34 {
+        if items != 1 { refuse(&mut s,b"missing descriptor access"); return None; }
+        let ok = if pc == 34 { base == n.stack.base && off == 0 }
+                 else { which < 8 && base == n.descriptors[which].base && off == 8 };
+        if write || size != 8 || !ok { stop_at(&mut s,b"descriptor address",pc)?; return None; }
+        let v = if pc == 34 { n.descriptors[7] } else if which < 8 { n.lengths[which] } else { absent() };
+        loaded(&mut s,&mut m,&f,0,v,absent())?;
+        return Some(());
+    }
+    let copy = pc == 38 || pc == 40 || pc == 42 || pc == 416 || pc == 418 || pc == 420;
+    if copy {
+        if items != 2 { refuse(&mut s,b"missing ledger pair"); return None; }
+        let first = if pc == 38 || pc == 416 { 32u64 } else if pc == 40 || pc == 418 { 64u64 } else { 0u64 };
+        for k in 0usize..2 {
+            let at = first+16*(k as u64);
+            if write != (pc >= 416) || size != 16 || base != n.output.base || off +% 16*(k as u64) != at {
+                stop_at(&mut s,b"ledger address",pc)?;
+                return None;
+            }
+            let i = (at/8) as usize;
+            if i+1 >= 12 { return None; }
+            if write {
+                let v = stored(&m,&f,k)?;
+                let ids = [v[1].id,v[0].id,n.published[i+1].id,n.published[i].id];
+                let none: [u64;0] = [];
+                let claim = define(&mut s,0,b"(= (concat % %) (concat % %))",&ids,&none)?;
+                ask(&mut s,&m,&mut t,claim,b"wrong published ledger")?;
+                if m.written > 1000 { return None; }
+                m.written += 16;
+            } else { loaded(&mut s,&mut m,&f,k,n.totals[i],n.totals[i+1])?; }
+        }
+        return Some(());
+    }
+    // Everything else stays inside the private frame. Read both items
+    // before the destinations change.
+    let inside = base == n.frame.base && m.x[31].base == n.frame.base && m.x[31].off == n.frame.off;
+    let mut values = [absent();4];
+    for k in 0usize..items {
+        let at = (off -% n.frame.off) +% size*(k as u64);
+        if !inside || at > 448-size || at % size != 0 { stop_at(&mut s,b"private access",pc)?; return None; }
+        let i = (at/8) as usize;
+        if i+1 >= 56+1 || i >= 56 || k >= 2 { return None; }
+        if write {
+            let v = stored(&m,&f,k)?;
+            m.slots[i] = v[0];
+            if wide { if i+1 >= 56 { return None; } m.slots[i+1] = v[1]; }
+        } else {
+            values[2*k] = m.slots[i];
+            if wide { if i+1 >= 56 { return None; } values[2*k+1] = m.slots[i+1]; }
+            if m.slots[i].id == 0 || wide && (i+1 >= 56 || m.slots[i+1].id == 0) { uninitialized(&mut s,8*i); return None; }
+        }
+    }
+    if !write { for k in 0usize..items { if k >= 2 { return None; } loaded(&mut s,&mut m,&f,k,values[2*k],values[2*k+1])?; } }
+    Some(())
+}
+
+// The next word address, before it is compared with the expected edge.
+fn following(s: &mut Script, m: &Machine, n: &Names, f: &Form) -> Option<usize> uses alloc {
+    let next = number(&mut s,n.base +% 4*%(m.pc as u64) +% 4)?;
+    if equal(&f.op,b"ret") { let v = get(&m,30)?; return Some(v.id); }
+    if equal(&f.op,b"b") { let v = number(&mut s,f.args[0])?; return Some(v.id); }
+    if starts(&f.op,98) && f.op.len() > 2 && f.op[1] == 46 {
+        let target = number(&mut s,f.args[0])?;
+        let none: [u64;0] = [];
+        if equal(&f.op,b"b.eq") { let ids = [m.zero,target.id,next.id]; let id = define(&mut s,64,b"(ite % % %)",&ids,&none)?; return Some(id); }
+        if equal(&f.op,b"b.ne") { let ids = [m.zero,next.id,target.id]; let id = define(&mut s,64,b"(ite % % %)",&ids,&none)?; return Some(id); }
+        if equal(&f.op,b"b.hs") { let ids = [m.carry,target.id,next.id]; let id = define(&mut s,64,b"(ite % % %)",&ids,&none)?; return Some(id); }
+        if equal(&f.op,b"b.lo") { let ids = [m.carry,next.id,target.id]; let id = define(&mut s,64,b"(ite % % %)",&ids,&none)?; return Some(id); }
+        if equal(&f.op,b"b.hi") {
+            let ids = [m.carry,m.zero,target.id,next.id];
+            let id = define(&mut s,64,b"(ite (and % (not %)) % %)",&ids,&none)?;
+            return Some(id);
+        }
+        stop_at(&mut s,b"unsupported instruction",m.pc)?;
+        return None;
+    }
+    if equal(&f.op,b"cbnz") || equal(&f.op,b"cbz") {
+        let x = get(&m,f.args[0])?;
+        let target = number(&mut s,f.args[1])?;
+        let clear = unary(&mut s,0,b"(= % (_ bv0 64))",x.id)?;
+        let none: [u64;0] = [];
+        if equal(&f.op,b"cbz") { let ids = [clear,target.id,next.id]; let id = define(&mut s,64,b"(ite % % %)",&ids,&none)?; return Some(id); }
+        let ids = [clear,next.id,target.id];
+        let id = define(&mut s,64,b"(ite % % %)",&ids,&none)?;
+        return Some(id);
+    }
+    Some(next.id)
+}
+
+fn jumps(f: &Form) -> bool {
+    equal(&f.op,b"ret") || equal(&f.op,b"b") || equal(&f.op,b"nop") ||
+    starts(&f.op,98) && f.op.len() > 2 && f.op[1] == 46 || is(&f,b"cbnz",b"x imm") || is(&f,b"cbz",b"x imm")
+}
+
+// Execute one word. `target` is a value number, or zero for the next word.
+fn step(s: &mut Script, m: &mut Machine, n: &mut Names, pc: usize, target: usize, t: &mut Trace) -> Option<()> uses alloc {
+    m.pc = pc;
+    if pc >= n.seen.len() { return None; }
+    n.seen[pc] = true;
+    if pc == n.watch { t.reached = true; }
+    let i = place(pc)?;
+    if i >= n.code.len() { return None; }
+    let op = concat(&n.code[i].op,b"")?;
+    let shape = concat(&n.code[i].shape,b"")?;
+    if i >= n.code.len() { return None; }
+    let f = Form { op: op, shape: shape, args: n.code[i].args, base: n.code[i].base, disp: n.code[i].disp,
+                   index: n.code[i].index, lane: n.code[i].lane, flags: n.code[i].flags };
+    if !defined(&m,&f) { stop_at(&mut s,b"undefined input",pc)?; return None; }
+    let next = following(&mut s,&m,&n,&f)?;
+    if memory(&f) { transfer(&mut s,&mut m,&n,&f,&mut t)?; }
+    else {
+        let mut reader = pc == 34;
+        for j in 0usize..8 { if LENGTH_READS[j] == pc { reader = true; } }
+        if reader { refuse(&mut s,b"missing descriptor access"); return None; }
+        if pc == 38 || pc == 40 || pc == 42 || pc == 416 || pc == 418 || pc == 420 { refuse(&mut s,b"missing ledger pair"); return None; }
+        if !jumps(&f) { compute(&mut s,&mut m,&f)?; }
+    }
+    let expected = if pc == 61 || pc == 62 { n.stack.id } else { n.frame.id };
+    let sp = get(&m,31)?;
+    let held = pair(&mut s,0,b"(= % %)",sp.id,expected)?;
+    ask(&mut s,&m,&mut t,held,b"wrong frame")?;
+    let edge = if target == 0 { let v = number(&mut s,n.base +% 4*%(pc as u64) +% 4)?; v.id } else { target };
+    let taken = pair(&mut s,0,b"(= % %)",next,edge)?;
+    ask(&mut s,&m,&mut t,taken,b"wrong edge")?;
+    Some(())
+}
+
+// Only these preserved values may be needed to reject and return.
+fn return_frame(n: &Names) -> Machine {
+    let mut m = blank();
+    m.x[31] = n.frame;
+    m.x[18] = n.saved[18];
+    for i in 0usize..20 {
+        let r = SAVE_ORDER[i];
+        if r >= 100 { if r-100 < 32 { m.slots[36+i] = n.saved_q[2*(r-100)]; } }
+        else if r < 32 { m.slots[36+i] = n.saved[r]; }
+    }
+    m
+}
+
+fn slot(s: &mut Script, m: &Machine, at: usize) -> Option<Val> uses alloc {
+    if at >= 448 || at/8 >= 56 { return None; }
+    let v = m.slots[at/8];
+    if v.id == 0 { uninitialized(&mut s,at); return None; }
+    Some(v)
+}
+
+// A register that the claim names. The reason is its quoted name.
+fn wanted(s: &mut Script, m: &Machine, r: u64) -> Option<Val> uses alloc {
+    if live(&m,r) { return get(&m,r); }
+    if r == 31 { refuse(&mut s,b"'sp'"); return None; }
+    let mut name = concat(b"'x",b"")?;
+    if r < 31 {
+        let ok = append_decimal(&mut name,r);
+        if !ok { return None; }
+    }
+    let quoted = concat(&name,b"'")?;
+    refuse(&mut s,&quoted);
+    None
+}
+
+fn saved(s: &mut Script, m: &Machine, n: &Names, t: &mut Trace) -> Option<()> uses alloc {
+    let mut parts: Vec<usize> = vec_new();
+    let clean = return_frame(&n);
+    let sp = wanted(&mut s,&m,31)?;
+    same(&mut s,&mut parts,sp,n.frame)?;
+    let platform = wanted(&mut s,&m,18)?;
+    same(&mut s,&mut parts,platform,n.saved[18])?;
+    for i in 36usize..56 {
+        let v = slot(&mut s,&m,8*i)?;
+        same(&mut s,&mut parts,v,clean.slots[i])?;
+    }
+    let claim = gather(&mut s,0,b"and",&parts)?;
+    ask(&mut s,&m,&mut t,claim,b"corrupt frame")?;
+    Some(())
+}
+
+fn finish(s: &mut Script, m: &mut Machine, n: &mut Names, count: Val, error: Val, t: &mut Trace) -> Option<()> uses alloc {
+    for pc in 51usize..62 { step(&mut s,&mut m,&mut n,pc,0,&mut t)?; }
+    let back = n.saved[30].id;
+    step(&mut s,&mut m,&mut n,62,back,&mut t)?;
+    for r in 18usize..31 {
+        let v = wanted(&mut s,&m,r as u64)?;
+        let claim = pair(&mut s,0,b"(= % %)",v.id,n.saved[r].id)?;
+        let mut name = concat(b"restore x",b"")?;
+        let ok = append_decimal(&mut name,r as u64);
+        if !ok { return None; }
+        ask(&mut s,&m,&mut t,claim,&name)?;
+    }
+    for r in 8usize..16 {
+        if m.q[2*r].id == 0 {
+            let mut lost = concat(b"'q",b"")?;
+            let named = append_decimal(&mut lost,r as u64);
+            if !named { return None; }
+            let quoted = concat(&lost,b"'")?;
+            refuse(&mut s,&quoted);
+            return None;
+        }
+        let claim = pair(&mut s,0,b"(= % %)",m.q[2*r].id,n.saved_q[2*r].id)?;
+        let mut name = concat(b"restore q",b"")?;
+        let ok = append_decimal(&mut name,r as u64);
+        if !ok { return None; }
+        ask(&mut s,&m,&mut t,claim,&name)?;
+    }
+    let mut parts: Vec<usize> = vec_new();
+    let x0 = wanted(&mut s,&m,0)?;
+    same(&mut s,&mut parts,x0,count)?;
+    let x1 = wanted(&mut s,&m,1)?;
+    same(&mut s,&mut parts,x1,error)?;
+    let claim = gather(&mut s,0,b"and",&parts)?;
+    ask(&mut s,&m,&mut t,claim,b"wrong result")?;
+    Some(())
+}
+
+// Each rejection edge establishes return_frame. Starting with only that
+// frame leaves every scratch register and slot unreadable.
+fn reject(s: &mut Script, n: &mut Names, t: &mut Trace) -> Option<()> uses alloc {
+    let mut m = return_frame(&n);
+    step(&mut s,&mut m,&mut n,49,0,&mut t)?;
+    step(&mut s,&mut m,&mut n,50,0,&mut t)?;
+    let zero = number(&mut s,0)?;
+    let seven = number(&mut s,7)?;
+    finish(&mut s,&mut m,&mut n,zero,seven,&mut t)?;
+    if m.written != 0 { refuse(&mut s,b"published on rejection"); return None; }
+    Some(())
+}
+
+fn feasible(s: &mut Script, m: &Machine, label: &[u8]) -> Option<()> uses alloc {
+    if m.count > 12 { return None; }
+    reachable(&mut s,&m.facts[0..m.count],&label)?;
+    Some(())
+}
+
+fn handoff(s: &mut Script, m: &Machine, n: &Names, vector: bool, t: &mut Trace) -> Option<()> uses alloc {
+    saved(&mut s,&m,&n,&mut t)?;
+    let mut parts: Vec<usize> = vec_new();
+    let zero = number(&mut s,0)?;
+    let x0 = wanted(&mut s,&m,0)?;
+    same(&mut s,&mut parts,x0,n.lengths[0])?;
+    let x16 = wanted(&mut s,&m,16)?;
+    same(&mut s,&mut parts,x16,n.descriptors[7])?;
+    for i in 0usize..7 {
+        let v = wanted(&mut s,&m,(i+1) as u64)?;
+        same(&mut s,&mut parts,v,n.descriptors[i])?;
+    }
+    let x19 = wanted(&mut s,&m,19)?;
+    same(&mut s,&mut parts,x19,n.output)?;
+    let x22 = wanted(&mut s,&m,22)?;
+    same(&mut s,&mut parts,x22,zero)?;
+    let x28 = wanted(&mut s,&m,28)?;
+    same(&mut s,&mut parts,x28,n.totals[0])?;
+    for i in 0usize..12 {
+        let v = slot(&mut s,&m,176+8*i)?;
+        same(&mut s,&mut parts,v,n.totals[i])?;
+    }
+    let claim = gather(&mut s,0,b"and",&parts)?;
+    ask(&mut s,&m,&mut t,claim,b"wrong initial batch state")?;
+    if vector {
+        // The predicate of the independent vector loop check.
+        let mut table = [zero;26];
+        for i in 0usize..8 { table[i] = n.descriptors[i]; }
+        for i in 0usize..12 { table[8+i] = n.totals[i]; }
+        table[20] = n.lengths[0];
+        table[21] = n.output;
+        let mut cells: Vec<usize> = vec_new();
+        for k in 0usize..32 {
+            match layout(true,k) {
+                Some(p) => {
+                    if p.value >= 26 { return None; }
+                    let v = if p.stack { slot(&mut s,&m,p.at)? } else { wanted(&mut s,&m,p.at as u64)? };
+                    same(&mut s,&mut cells,v,table[p.value])?;
+                },
+                None => (),
+            }
+        }
+        let cut = gather(&mut s,0,b"and",&cells)?;
+        ask(&mut s,&m,&mut t,cut,b"vector handoff")?;
+    }
+    if m.written != 0 { refuse(&mut s,b"unreachable or published handoff"); return None; }
+    feasible(&mut s,&m,b"unreachable or published handoff")?;
+    Some(())
+}
+
+fn branch_to(s: &mut Script, n: &Names, test: usize, yes: usize, no: usize) -> Option<usize> uses alloc {
+    if yes > 421 || no > 421 { return None; }
+    let ids = [test];
+    let numbers = [n.base +% 4*(yes as u64),n.base +% 4*(no as u64)];
+    let id = define(&mut s,64,b"(ite % (_ bv# 64) (_ bv# 64))",&ids,&numbers)?;
+    Some(id)
+}
+
+fn facts(m: &Machine) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if m.count > 12 { return None; }
+    for i in 0usize..m.count { if i >= 12 { return None; } note(&mut out,m.facts[i])?; }
+    Some(out)
+}
+
+fn enter(s: &mut Script, n: &mut Names, t: &mut Trace) -> Option<()> uses alloc {
+    let mut m = blank();
+    m.x[31] = n.stack;
+    m.x[0] = n.output;
+    for i in 0usize..7 { m.x[i+1] = n.descriptors[i]; }
+    for i in 18usize..31 { m.x[i] = n.saved[i]; }
+    for i in 16usize..32 { m.q[i] = n.saved_q[i]; }
+    for pc in 0usize..38 {
+        let mut g = 8usize;
+        for j in 0usize..8 { if GUARDS[j] == pc { g = j; } }
+        if g >= 8 { step(&mut s,&mut m,&mut n,pc,0,&mut t)?; }
+        else {
+            let failure = if g == 0 { unary(&mut s,0,b"(bvugt % (_ bv65535 64))",n.lengths[0].id)? }
+                else { pair(&mut s,0,b"(not (= % %))",n.lengths[g].id,n.lengths[0].id)? };
+            let edge = branch_to(&mut s,&n,failure,49,pc+1)?;
+            step(&mut s,&mut m,&mut n,pc,edge,&mut t)?;
+            let mut rejected = m;
+            learn(&mut rejected,failure)?;
+            saved(&mut s,&rejected,&n,&mut t)?;
+            let invalid = unary(&mut s,0,b"(not %)",n.valid)?;
+            ask(&mut s,&rejected,&mut t,invalid,b"rejected valid input")?;
+            let label = at_word(b"unreachable rejection",pc)?;
+            feasible(&mut s,&rejected,&label)?;
+            let passed = unary(&mut s,0,b"(not %)",failure)?;
+            learn(&mut m,passed)?;
+        }
+    }
+    let valid = n.valid;
+    ask(&mut s,&m,&mut t,valid,b"missed invalid shape")?;
+    for pc in 38usize..46 { step(&mut s,&mut m,&mut n,pc,0,&mut t)?; }
+    let large = unary(&mut s,0,b"(bvuge % (_ bv256 64))",n.lengths[0].id)?;
+    let edge = branch_to(&mut s,&n,large,63,47)?;
+    step(&mut s,&mut m,&mut n,46,edge,&mut t)?;
+    let few = unary(&mut s,0,b"(not %)",large)?;
+    let mut short = m;
+    learn(&mut short,few)?;
+    step(&mut s,&mut short,&mut n,47,0,&mut t)?;
+    let tail = number(&mut s,n.base +% 1524)?;
+    step(&mut s,&mut short,&mut n,48,tail.id,&mut t)?;
+    handoff(&mut s,&short,&n,false,&mut t)?;
+    t.short = facts(&short)?;
+    let mut vector = m;
+    learn(&mut vector,large)?;
+    for pc in 63usize..72 { step(&mut s,&mut vector,&mut n,pc,0,&mut t)?; }
+    handoff(&mut s,&vector,&n,true,&mut t)?;
+    t.vector = facts(&vector)?;
+    Some(())
+}
+
+// Scalar x0 counts only accepted rows after the vector prefix. Preserve
+// its status verbatim. Direct completion already has x0 = length.
+fn publish(s: &mut Script, n: &mut Names, scalar: bool, t: &mut Trace) -> Option<()> uses alloc {
+    let mut m = return_frame(&n);
+    m.x[19] = n.output;
+    for i in 0usize..12 { m.slots[22+i] = n.published[i]; }
+    let mut count = n.lengths[0];
+    let valid = n.valid;
+    learn(&mut m,valid)?;
+    let none: [u64;0] = [];
+    let mut error = number(&mut s,0)?;
+    if scalar {
+        let empty: [u8;0] = [];
+        let done = named(&mut s,b"done",&empty)?;
+        let accepted = named(&mut s,b"accepted",&empty)?;
+        error = named(&mut s,b"status",&empty)?;
+        m.x[0] = accepted;
+        m.x[1] = error;
+        m.x[22] = done;
+        let started = pair(&mut s,0,b"(bvult % %)",done.id,count.id)?;
+        learn(&mut m,started)?;
+        let ids = [accepted.id,count.id,done.id];
+        let within = define(&mut s,0,b"(bvule % (bvsub % %))",&ids,&none)?;
+        learn(&mut m,within)?;
+        step(&mut s,&mut m,&mut n,412,0,&mut t)?;
+        let tail = number(&mut s,n.base +% 1660)?;
+        step(&mut s,&mut m,&mut n,413,tail.id,&mut t)?;
+        let sum = pair(&mut s,64,b"(bvadd % %)",done.id,accepted.id)?;
+        let parts = [sum,count.id,sum,done.id,accepted.id];
+        let claim = define(&mut s,0,b"(and (bvule % %) (= ((_ zero_extend 1) %) (bvadd ((_ zero_extend 1) %) ((_ zero_extend 1) %))))",&parts,&none)?;
+        ask(&mut s,&m,&mut t,claim,b"count overflow")?;
+        count = opaque(sum);
+    } else {
+        m.x[0] = count;
+        step(&mut s,&mut m,&mut n,414,0,&mut t)?;
+    }
+    feasible(&mut s,&m,b"unreachable publication")?;
+    for pc in 415usize..421 { step(&mut s,&mut m,&mut n,pc,0,&mut t)?; }
+    let exit = number(&mut s,n.base +% 204)?;
+    step(&mut s,&mut m,&mut n,421,exit.id,&mut t)?;
+    finish(&mut s,&mut m,&mut n,count,error,&mut t)?;
+    if m.written != 96 { refuse(&mut s,b"incomplete ledger"); return None; }
+    Some(())
+}
+
+pub fn trace() -> Trace {
+    Trace { short: vec_new(), vector: vec_new(), lengths: vec_new(), questions: 0, reached: false }
+}
+
+fn parts(s: &mut Script, n: &mut Names, part: u8, t: &mut Trace) -> Option<()> uses alloc {
+    if part == 0 || part == 1 { enter(&mut s,&mut n,&mut t)?; }
+    if part == 0 || part == 2 { reject(&mut s,&mut n,&mut t)?; }
+    if part == 0 || part == 3 { publish(&mut s,&mut n,false,&mut t)?; }
+    if part == 0 || part == 4 { publish(&mut s,&mut n,true,&mut t)?; }
+    if part == 0 {
+        for pc in 0usize..n.seen.len() {
+            let linked = match place(pc) { Some(_) => true, None => false, };
+            if n.seen[pc] != linked { refuse(&mut s,b"incomplete entry or return coverage"); return None; }
+        }
+    }
+    Some(())
+}
+
+pub fn replay(s: &mut Script, code: &[u8], base: u64, part: u8, watch: usize, t: &mut Trace) -> Option<()> {
+    if code.len() != 1688 { refuse(&mut s,b"wrong batch length"); return None; }
+    let forms = decode(&mut s,&code,base)?;
+    let mut n = context(&mut s,forms,base,watch)?;
+    for i in 0usize..8 { note(&mut t.lengths,n.lengths[i].id)?; }
+    parts(&mut s,&mut n,part,&mut t)?;
+    Some(())
+}
+
+pub fn frame(s: &mut Script, code: &[u8], base: u64, damage: bool, at: usize, pc: usize, value: u64) -> Option<()> {
+    if code.len() != 1688 || at >= 448 { return None; }
+    let forms = decode(&mut s,&code,base)?;
+    let mut n = context(&mut s,forms,base,422)?;
+    let mut t = trace();
+    let mut m = return_frame(&n);
+    let i = at/8;
+    if i >= 56 { return None; }
+    if damage {
+        // Replace one byte of a live slot.
+        let v = m.slots[i];
+        let low = (at%8) as u64;
+        if v.id == 0 || value > 255 { return None; }
+        let ids = [v.id];
+        let numbers = [18446744073709551615 ^ (255u64 <<% (8*(low as% u32) % 64)),value <<% (8*(low as% u32) % 64)];
+        let id = define(&mut s,64,b"(bvor (bvand % (_ bv# 64)) (_ bv# 64))",&ids,&numbers)?;
+        m.slots[i] = opaque(id);
+        m.pc = pc;
+        saved(&mut s,&m,&n,&mut t)?;
+        return Some(());
+    }
+    m.slots[i] = absent();
+    step(&mut s,&mut m,&mut n,pc,0,&mut t)?;
+    Some(())
+}
+
+pub fn spans(s: &mut Script) -> Option<()> {
+    let empty: [u8;0] = [];
+    let base = symbol(&mut s,b"entry_base",&empty,64)?;
+    let i = symbol(&mut s,b"entry_byte",&empty,64)?;
+    for k in 0usize..3 {
+        // Object size, alignment mask and the part below the base address.
+        let row = if k == 0 { [456u64,15,448] } else if k == 1 { [16,7,0] } else { [96,7,0] };
+        let ids = [base,base,base,i];
+        let numbers = [row[2],row[0],row[2],row[1],row[0]];
+        let fact = define(&mut s,0,b"(and (bvuge % (_ bv# 64)) (bvule (bvsub (bvadd ((_ zero_extend 1) %) (_ bv# 65)) (_ bv# 65)) (_ bv18446744073709551616 65)) (= (bvand % (_ bv# 64)) (_ bv0 64)) (bvult % (_ bv# 64)))",&ids,&numbers)?;
+        let facts = [fact];
+        if k == 0 { possible(&mut s,&facts,b"inconsistent stack span")?; }
+        else if k == 1 { possible(&mut s,&facts,b"inconsistent descriptor span")?; }
+        else { possible(&mut s,&facts,b"inconsistent ledger span")?; }
+        let more = [base,i,base,i,base];
+        let bounds = [row[2],row[2],row[2],row[1]];
+        let claim = define(&mut s,0,b"(and (= ((_ zero_extend 1) (bvadd (bvsub % (_ bv# 64)) %)) (bvadd (bvsub ((_ zero_extend 1) %) (_ bv# 65)) ((_ zero_extend 1) %))) (= (bvand (bvsub % (_ bv# 64)) (_ bv# 64)) (_ bv0 64)))",&more,&bounds)?;
+        if k == 0 { demand(&mut s,&facts,claim,b"wrapping or misaligned stack")?; }
+        else if k == 1 { demand(&mut s,&facts,claim,b"wrapping or misaligned descriptor")?; }
+        else { demand(&mut s,&facts,claim,b"wrapping or misaligned ledger")?; }
+    }
+    if s.next <= 1 { return None; }
+    Some(())
+}

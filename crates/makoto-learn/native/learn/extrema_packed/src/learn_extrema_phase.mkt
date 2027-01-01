@@ -1,0 +1,177 @@
+use learn_extrema_types::lost;
+use learn_extrema_uniform::{draw, times};
+use learn_failure::{cloned, made, plain, put};
+use ml_random::split_mix;
+use ml_real::order_key;
+use ml_sort::argsort;
+
+pub fn population(len: usize, phase: usize, period: usize) -> usize {
+    if phase >= len || period == 0 {
+        return 0;
+    }
+    (len - phase - 1) / period +% 1
+}
+
+/// Tail readings of a row by phase of the cycle. The result is their number.
+fn tally(hits: &mut [usize], row: &[u16]) -> usize {
+    let mut total: usize = 0;
+    for t in 0..row.len() {
+        if row[t] >= 128 && hits.len() > 0 {
+            let i: usize = t % hits.len();
+            hits[i] = hits[i] +% 1;
+            total = total +% 1;
+        }
+    }
+    total
+}
+
+/// Add the share of the tail in each phase minus the share of the times.
+fn add_excess(scores: &mut [f64], hits: &[usize], total: usize, len: usize) {
+    for i in 0..scores.len() {
+        let size: usize = population(len, i, PERIOD);
+        let here: usize = if i < hits.len() { hits[i] } else { 0 };
+        scores[i] = scores[i] + ((here as% f64) / (total as% f64) - (size as% f64) / (len as% f64));
+    }
+}
+
+pub fn fit(rows: &[Vec<u16>]) -> Result<Option<Phases>, Failure> {
+    let mut scores = made(PERIOD, 0.0f64)?;
+    for i in 0..rows.len() {
+        let mut hits = made(PERIOD, 0usize)?;
+        let total: usize = tally(&mut hits, &rows[i]);
+        if total == 0 || total == rows[i].len() {
+            return Ok(None);
+        }
+        add_excess(&mut scores, &hits, total, rows[i].len());
+    }
+    let order = rank(&scores)?;
+    if order.len() < KEEP {
+        return Ok(None);
+    }
+    let p = phases(PERIOD, &order[0..KEEP], PARTS / 2, 0.0)?;
+    Ok(Some(p))
+}
+
+/// The keys at these indices.
+fn picked(v: &[usize], order: &[usize]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        if order[i] < v.len() {
+            put(&mut out, v[order[i]])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn phases(period: usize, positions: &[usize], share: usize, score: f64) -> Result<
+    Phases,
+    Failure,
+> {
+    let order = match argsort(&positions) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let preferred = picked(&positions, &order)?;
+    Ok(
+        Phases {
+            period: period,
+            preferred: preferred,
+            share: share,
+            score: score,
+            weights: vec_new(),
+        },
+    )
+}
+
+pub fn copied(p: &Phases) -> Result<Phases, Failure> {
+    let preferred = cloned(&p.preferred)?;
+    let mut weights: Vec<Weight> = vec_new();
+    for i in 0..p.weights.len() {
+        put(&mut weights, p.weights[i])?;
+    }
+    Ok(
+        Phases {
+            period: p.period,
+            preferred: preferred,
+            share: p.share,
+            score: p.score,
+            weights: weights,
+        },
+    )
+}
+
+/// Keys whose increasing order is the decreasing order of the positive scores, followed by the
+/// others. The result is the number of positive scores.
+fn falling(scores: &[f64], keys: &mut [i64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..keys.len() {
+        if i < scores.len() && scores[i] > 0.0 {
+            keys[i] = order_key(scores[i]) ^ -1;
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn rank(scores: &[f64]) -> Result<Vec<usize>, Failure> {
+    let mut keys = made(scores.len(), 0i64)?;
+    let n: usize = falling(&scores, &mut keys);
+    let order = match argsort(&keys) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        if i < order.len() {
+            put(&mut out, order[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn uniform_calls(pilot: usize, share: usize) -> usize {
+    let taken: u128 = (pilot as u128) * (share as u128) / 16;
+    if taken >= pilot as u128 { 0 } else { pilot - (taken as usize) }
+}
+
+/// The preferred phases below `limit`.
+fn below(preferred: &[usize], limit: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..preferred.len() {
+        if preferred[i] < limit {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn starts(p: &Phases, len: usize, seed: u64) -> Starts {
+    // The final, partial cycle contains only a prefix of these sorted phases. A second permutation
+    // covers the row if the pool runs dry.
+    let period: usize = if p.period == 0 { 1 } else { p.period };
+    let size: usize = len / period *% p.preferred.len() +% below(&p.preferred, len % period);
+    let mut state: u64 = seed;
+    let first: u64 = split_mix(&mut state);
+    let second: u64 = split_mix(&mut state);
+    Starts { first: times(size, first), rest: times(len, second) }
+}
+
+pub fn draw_start(s: &mut Starts, p: &Phases) -> Result<Option<usize>, Failure> {
+    let r = draw(&mut s.first)?;
+    match r {
+        None => draw(&mut s.rest),
+        Some(at) => {
+            let keep: usize = p.preferred.len();
+            if keep == 0 {
+                return Err(lost());
+            }
+            Ok(Some(at / keep *% p.period +% p.preferred[at % keep]))
+        }
+    }
+}

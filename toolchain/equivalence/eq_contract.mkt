@@ -1,0 +1,573 @@
+// Checked contracts of helpers in place of a synchronized call. The caller
+// has discharged all obligations of the program, purity and termination
+// included. The body of a helper is never read. A contract that does not
+// determine every output leaves the call to ordinary synchronization.
+//
+// An equation may use old values and outputs that are already known. No
+// value is guessed to break a cycle or to fill a missing equation.
+use wire::Layout;
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ZERO;
+use eq_bdd::ONE;
+use eq_word::Shape;
+use eq_word::Word;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::charge;
+use eq_value::ABSENT;
+use eq_value::PARTS;
+use eq_value::MAYBE;
+use eq_value::VARIANT;
+use eq_frame::Frames;
+use core_types::append;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::CLAUSE_PROP;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::INTTY_I128;
+use core_ids::LOCALDECL_TY;
+use core_ids::MACHINEOP_ADDWRAP;
+use core_ids::MACHINEOP_BITAND;
+use core_ids::MACHINEOP_BITNOT;
+use core_ids::MACHINEOP_BITOR;
+use core_ids::MACHINEOP_BITXOR;
+use core_ids::MACHINEOP_CAST;
+use core_ids::MACHINEOP_CASTWRAP;
+use core_ids::MACHINEOP_MULWRAP;
+use core_ids::MACHINEOP_SHL;
+use core_ids::MACHINEOP_SHLWRAP;
+use core_ids::MACHINEOP_SHR;
+use core_ids::MACHINEOP_SUBWRAP;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECBINOP_ADD;
+use core_ids::SPECBINOP_AND;
+use core_ids::SPECBINOP_EQ;
+use core_ids::SPECBINOP_GE;
+use core_ids::SPECBINOP_GT;
+use core_ids::SPECBINOP_IFF;
+use core_ids::SPECBINOP_IMPLIES;
+use core_ids::SPECBINOP_LE;
+use core_ids::SPECBINOP_LT;
+use core_ids::SPECBINOP_MUL;
+use core_ids::SPECBINOP_NE;
+use core_ids::SPECBINOP_OR;
+use core_ids::SPECBINOP_SUB;
+use core_ids::SPECFIELD_0;
+use core_ids::SPECFIELD_1;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_IF;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_NEG;
+use core_ids::SPECKIND_NONE;
+use core_ids::SPECKIND_NOT;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPECKIND_RESULT;
+use core_ids::SPECKIND_SOME;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_UNIT;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECMACHINE_0;
+use core_ids::SPECMACHINE_1;
+use core_ids::SPECMACHINE_2;
+use core_ids::SPECSTRUCT_1;
+use core_ids::SPECTRIPLE_0;
+use core_ids::SPECTRIPLE_1;
+use core_ids::SPECTRIPLE_2;
+use core_ids::SPECVARIANT_1;
+use core_ids::SPECVARIANT_2;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTKIND_CALL;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_UNIT;
+use core_ids::UNOP_NEG;
+use core_ids::UNOP_NOT;
+
+struct Eval {
+    params: u64,
+    // The list of the argument values before the call.
+    before: u64,
+    // Three cells for each parameter. Only mutable ones get a value.
+    after: Vec<u64>,
+    answer: Value,
+    missing: usize,
+    // The right side that `right_side` found last.
+    found: Value,
+}
+
+// The most levels of a clause and of an expression.
+const DEPTH: usize = 49;
+
+fn after_at(e: &Eval, i: usize) -> Value { Value { kind: e.after[3*i], a: e.after[3*i+1], b: e.after[3*i+2] } }
+
+fn mode_of(p: &Image, params: u64, i: usize) -> u64 { get(&p,item(&p,params,i),PARAM_MODE) }
+
+// The parameter of a local, or None when the local is no parameter.
+fn parameter(p: &Image, e: &Eval, local: u64) -> Option<usize> {
+    if local >= len(&p,e.params) as u64 { None } else { Some(local as usize) }
+}
+
+fn solve(e: &mut Eval, cx: &mut Checker, fs: &Frames, p: &Image, frame: u64, live: usize, func: u64, args: u64) -> Option<()> uses alloc {
+    let n = len(&p,args);
+    let ensures_list = get(&p,func,FUNC_ENSURES);
+    if get(&p,func,FUNC_PARTIAL) == 1 || get(&p,func,FUNC_INTRINSIC) != 0 || get(&p,func,FUNC_EFFECTS) != 0
+        || len(&p,ensures_list) == 0 || n != len(&p,e.params) { return None; }
+    charge(&mut cx,n)?;
+    if tag(&p,get(&p,func,FUNC_RET)) == TY_UNIT { e.answer = eq_value::unit(); } else { e.missing = 1; }
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        if get(&p,item(&p,e.params,i),PARAM_LOCAL) != i as u64 { return None; }
+        let mode = mode_of(&p,e.params,i);
+        let arg = item(&p,args,i);
+        let given = tag(&p,arg);
+        if !((mode == PARAMMODE_VALUE && given == ARG_VALUE) || (mode == PARAMMODE_REF && given == ARG_SHARED)
+            || (mode == PARAMMODE_REFMUT && given == ARG_MUT)) { return None; }
+        if mode == PARAMMODE_REFMUT { e.missing += 1; }
+        let v = eq_frame::argument(&mut cx,&fs,&p,frame,arg)?;
+        eq_value::put(&mut items,v);
+        eq_value::put(&mut e.after,eq_value::absent());
+    }
+    let before = eq_value::list(&mut cx,&items)?;
+    e.before = before;
+    // The guard is never narrowed to make a precondition true.
+    let needs = get(&p,func,FUNC_REQUIRES);
+    for i in 0usize..len(&p,needs) {
+        let v = expression(&e,&mut cx,&p,live,get(&p,item(&p,needs,i),CLAUSE_PROP),true,DEPTH)?;
+        let ok = eq_value::boolean(&mut cx,&p,v)?;
+        let held = eq_bdd::and(&mut cx.bdd,live,ok)?;
+        if held != live { return None; }
+    }
+    while e.missing > 0
+        decreases e.missing
+    {
+        let previous = e.missing;
+        for i in 0usize..len(&p,ensures_list) {
+            learn(&mut e,&mut cx,&p,live,get(&p,item(&p,ensures_list,i),CLAUSE_PROP),DEPTH)?;
+        }
+        if e.missing == previous { return None; }
+    }
+    Some(())
+}
+
+fn right_side(e: &mut Eval, cx: &mut Checker, p: &Image, live: usize, s: u64) -> Option<()> uses alloc {
+    let v = expression(&e,&mut cx,&p,live,s,false,DEPTH)?;
+    e.found = v;
+    Some(())
+}
+
+// Only conjuncts without a condition give an equation: a conditional
+// guarantee says nothing where its condition fails.
+fn learn(e: &mut Eval, cx: &mut Checker, p: &Image, live: usize, s: u64, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    charge(&mut cx,1)?;
+    if fuel == 0 { return None; }
+    let kind = get(&p,s,SPEC_KIND);
+    if tag(&p,kind) != SPECKIND_BINARY { return Some(()); }
+    let body = payload(&p,kind);
+    let op = get(&p,body,SPECBINARY_0);
+    let x = get(&p,body,SPECBINARY_1);
+    let y = get(&p,body,SPECBINARY_2);
+    if op == SPECBINOP_AND {
+        learn(&mut e,&mut cx,&p,live,x,fuel-1)?;
+        return learn(&mut e,&mut cx,&p,live,y,fuel-1);
+    }
+    if op != SPECBINOP_EQ && op != SPECBINOP_IFF { return Some(()); }
+    equation(&mut e,&mut cx,&p,live,x,y)?;
+    equation(&mut e,&mut cx,&p,live,y,x)
+}
+
+// Take `left` as the output that `right` determines, when it is one that is
+// still missing and `right` has a value.
+fn equation(e: &mut Eval, cx: &mut Checker, p: &Image, live: usize, left: u64, right: u64) -> Option<()> uses alloc {
+    let lifted = tag(&p,get(&p,left,SPEC_KIND)) == SPECKIND_LIFT;
+    let target = if lifted { payload(&p,get(&p,left,SPEC_KIND)) } else { left };
+    let kind = get(&p,target,SPEC_KIND);
+    let mut slot = 0usize;
+    if tag(&p,kind) == SPECKIND_LOCAL {
+        let i = parameter(&p,&e,payload(&p,kind))?;
+        if mode_of(&p,e.params,i) != PARAMMODE_REFMUT || e.after[3*i] != ABSENT { return Some(()); }
+        slot = i+1;
+    } else {
+        if tag(&p,kind) != SPECKIND_RESULT || e.answer.kind != ABSENT { return Some(()); }
+    }
+    let found = right_side(&mut e,&mut cx,&p,live,right);
+    match found { Some(_) => {}, None => { return Some(()); }, }
+    let mut v = e.found;
+    if lifted {
+        let w = eq_value::word(&mut cx,&p,v)?;
+        let s = eq_word::shape(&p,get(&p,target,SPEC_TY))?;
+        let exact = eq_word::cast_to(&mut cx.bdd,&w,s,false)?;
+        let checked = eq_frame::checked(&mut cx,live,&exact)?;
+        v = checked;
+    }
+    if slot == 0 { e.answer = v; } else {
+        e.after[3*slot-3] = v.kind;
+        e.after[3*slot-2] = v.a;
+        e.after[3*slot-1] = v.b;
+    }
+    e.missing -= 1;
+    Some(())
+}
+
+fn integer(cx: &mut Checker, x: u128, k: u64) -> Option<Value> uses alloc {
+    let w = eq_word::from_number(x,Shape { width: core_types::int_bits(k) as usize, signed: core_types::int_signed(k) })?;
+    eq_value::bits(&mut cx,&w)
+}
+
+// The operator of the machine that computes a specification operator, or
+// None. Division has none here.
+fn binary_operator(op: u64) -> Option<u64> {
+    if op == SPECBINOP_ADD { return Some(BINOP_ADD); }
+    if op == SPECBINOP_SUB { return Some(BINOP_SUB); }
+    if op == SPECBINOP_MUL { return Some(BINOP_MUL); }
+    if op == SPECBINOP_EQ || op == SPECBINOP_IFF { return Some(BINOP_EQ); }
+    if op == SPECBINOP_NE { return Some(BINOP_NE); }
+    if op == SPECBINOP_LT { return Some(BINOP_LT); }
+    if op == SPECBINOP_LE { return Some(BINOP_LE); }
+    if op == SPECBINOP_GT { return Some(BINOP_GT); }
+    if op == SPECBINOP_GE { return Some(BINOP_GE); }
+    if op == SPECBINOP_AND { return Some(BINOP_BITAND); }
+    if op == SPECBINOP_OR || op == SPECBINOP_IMPLIES { return Some(BINOP_BITOR); }
+    None
+}
+
+fn machine_operator(op: u64) -> Option<u64> {
+    if op == MACHINEOP_BITAND { return Some(BINOP_BITAND); }
+    if op == MACHINEOP_BITOR { return Some(BINOP_BITOR); }
+    if op == MACHINEOP_BITXOR { return Some(BINOP_BITXOR); }
+    if op == MACHINEOP_SHL { return Some(BINOP_SHL); }
+    if op == MACHINEOP_SHLWRAP { return Some(BINOP_SHLWRAP); }
+    if op == MACHINEOP_SHR { return Some(BINOP_SHR); }
+    if op == MACHINEOP_ADDWRAP { return Some(BINOP_ADDWRAP); }
+    if op == MACHINEOP_SUBWRAP { return Some(BINOP_SUBWRAP); }
+    if op == MACHINEOP_MULWRAP { return Some(BINOP_MULWRAP); }
+    None
+}
+
+// The value of a specification expression, with old values throughout when
+// `before` is set. A mathematical integer is an i128, and every step has to
+// be exact there on this guard. Nothing is reduced silently.
+//
+// `fuel` is the number of levels that are left.
+fn expression(e: &Eval, cx: &mut Checker, p: &Image, live: usize, s: u64, before: bool, fuel: usize) -> Option<Value> uses alloc
+    decreases fuel
+{
+    charge(&mut cx,1)?;
+    if fuel == 0 { return None; }
+    let below = fuel-1;
+    let kind = get(&p,s,SPEC_KIND);
+    let k = tag(&p,kind);
+    let body = payload(&p,kind);
+    if k == SPECKIND_LOCAL {
+        if !before {
+            let i = parameter(&p,&e,body)?;
+            if mode_of(&p,e.params,i) == PARAMMODE_REFMUT {
+                if e.after[3*i] == ABSENT { return None; }
+                return Some(after_at(&e,i));
+            }
+        }
+        if body >= eq_value::count(&cx,e.before) as u64 { return None; }
+        return Some(eq_value::at(&cx,e.before,body as usize));
+    }
+    if k == SPECKIND_RESULT {
+        if before || e.answer.kind == ABSENT { return None; }
+        return Some(e.answer);
+    }
+    if k == SPECKIND_OLD { return expression(&e,&mut cx,&p,live,body,true,below); }
+    if k == SPECKIND_UNIT { return Some(eq_value::unit()); }
+    if k == SPECKIND_BOOL {
+        let w = eq_word::boolean(body as usize)?;
+        return eq_value::bits(&mut cx,&w);
+    }
+    if k == SPECKIND_INT {
+        let ty = get(&p,s,SPEC_TY);
+        let math = tag(&p,ty) == TY_MATHINT || tag(&p,ty) == TY_MATHNAT;
+        if !math && tag(&p,ty) != TY_INT { return None; }
+        let width = if math { INTTY_I128 } else { payload(&p,ty) };
+        let x = eq_word::literal(&p,body,core_types::int_signed(width))?;
+        return integer(&mut cx,x,width);
+    }
+    if k == SPECKIND_INTMIN {
+        let least = core_types::int_min(body);
+        return integer(&mut cx,0u128 -% ((0i128 -% least) as% u128),body);
+    }
+    if k == SPECKIND_INTMAX { return integer(&mut cx,core_types::int_max(body),body); }
+    if k == SPECKIND_LIFT {
+        let v = expression(&e,&mut cx,&p,live,body,before,below)?;
+        let x = eq_value::word(&mut cx,&p,v)?;
+        let w = eq_word::cast(&mut cx.bdd,&x,INTTY_I128,false)?;
+        return eq_frame::checked(&mut cx,live,&w);
+    }
+    if k == SPECKIND_NEG || k == SPECKIND_NOT {
+        let v = expression(&e,&mut cx,&p,live,body,before,below)?;
+        let x = eq_value::word(&mut cx,&p,v)?;
+        let w = eq_word::unary(&mut cx.bdd,if k == SPECKIND_NEG { UNOP_NEG } else { UNOP_NOT },&x)?;
+        return eq_frame::checked(&mut cx,live,&w);
+    }
+    if k == SPECKIND_MACHINE {
+        let op = get(&p,body,SPECMACHINE_0);
+        let args = get(&p,body,SPECMACHINE_2);
+        if len(&p,args) == 0 { return None; }
+        let v = expression(&e,&mut cx,&p,live,item(&p,args,0),before,below)?;
+        let x = eq_value::word(&mut cx,&p,v)?;
+        if op == MACHINEOP_CAST || op == MACHINEOP_CASTWRAP {
+            let w = eq_word::cast(&mut cx.bdd,&x,get(&p,body,SPECMACHINE_1),op == MACHINEOP_CASTWRAP)?;
+            return eq_frame::checked(&mut cx,live,&w);
+        }
+        if op == MACHINEOP_BITNOT {
+            let w = eq_word::unary(&mut cx.bdd,UNOP_NOT,&x)?;
+            return eq_frame::checked(&mut cx,live,&w);
+        }
+        if len(&p,args) < 2 { return None; }
+        let u = expression(&e,&mut cx,&p,live,item(&p,args,1),before,below)?;
+        let y = eq_value::word(&mut cx,&p,u)?;
+        let with = machine_operator(op)?;
+        let w = eq_word::binary(&mut cx.bdd,with,&x,&y)?;
+        return eq_frame::checked(&mut cx,live,&w);
+    }
+    if k == SPECKIND_BINARY {
+        let op = get(&p,body,SPECBINARY_0);
+        let v = expression(&e,&mut cx,&p,live,get(&p,body,SPECBINARY_1),before,below)?;
+        let x = eq_value::word(&mut cx,&p,v)?;
+        let u = expression(&e,&mut cx,&p,live,get(&p,body,SPECBINARY_2),before,below)?;
+        let y = eq_value::word(&mut cx,&p,u)?;
+        if op == SPECBINOP_IMPLIES {
+            let no = eq_word::unary(&mut cx.bdd,UNOP_NOT,&x)?;
+            let w = eq_word::binary(&mut cx.bdd,BINOP_BITOR,&no,&y)?;
+            return eq_frame::checked(&mut cx,live,&w);
+        }
+        let with = binary_operator(op)?;
+        let w = eq_word::binary(&mut cx.bdd,with,&x,&y)?;
+        return eq_frame::checked(&mut cx,live,&w);
+    }
+    if k == SPECKIND_IF {
+        let v = expression(&e,&mut cx,&p,live,get(&p,body,SPECTRIPLE_0),before,below)?;
+        let test = eq_value::boolean(&mut cx,&p,v)?;
+        // Each branch has to be exact only where it is chosen.
+        let chosen = eq_bdd::and(&mut cx.bdd,live,test)?;
+        if chosen == ZERO { return expression(&e,&mut cx,&p,live,get(&p,body,SPECTRIPLE_2),before,below); }
+        if chosen == live { return expression(&e,&mut cx,&p,live,get(&p,body,SPECTRIPLE_1),before,below); }
+        let skip = eq_bdd::xor(&mut cx.bdd,live,chosen)?;
+        let yes = expression(&e,&mut cx,&p,chosen,get(&p,body,SPECTRIPLE_1),before,below)?;
+        let x = eq_value::word(&mut cx,&p,yes)?;
+        let no = expression(&e,&mut cx,&p,skip,get(&p,body,SPECTRIPLE_2),before,below)?;
+        let y = eq_value::word(&mut cx,&p,no)?;
+        return joined(&mut cx,chosen,&x,skip,&y);
+    }
+    if k == SPECKIND_SOME {
+        let v = expression(&e,&mut cx,&p,live,body,before,below)?;
+        let inner = eq_value::one(&mut cx,v)?;
+        return Some(Value { kind: MAYBE, a: ONE as u64, b: inner });
+    }
+    if k == SPECKIND_NONE { return Some(Value { kind: MAYBE, a: ZERO as u64, b: 0 }); }
+    if k == SPECKIND_VARIANT || k == SPECKIND_STRUCT || k == SPECKIND_ARRAY {
+        let mut items = body;
+        if k == SPECKIND_VARIANT { items = get(&p,body,SPECVARIANT_2); }
+        if k == SPECKIND_STRUCT { items = get(&p,body,SPECSTRUCT_1); }
+        charge(&mut cx,len(&p,items))?;
+        let mut cells: Vec<u64> = vec_new();
+        for i in 0usize..len(&p,items) {
+            let v = expression(&e,&mut cx,&p,live,item(&p,items,i),before,below)?;
+            eq_value::put(&mut cells,v);
+        }
+        let fields = eq_value::list(&mut cx,&cells)?;
+        if k == SPECKIND_VARIANT { return Some(Value { kind: VARIANT, a: get(&p,body,SPECVARIANT_1), b: fields }); }
+        return Some(Value { kind: PARTS, a: fields, b: 0 });
+    }
+    if k != SPECKIND_FIELD { return None; }
+    let v = expression(&e,&mut cx,&p,live,get(&p,body,SPECFIELD_0),before,below)?;
+    if v.kind != PARTS || get(&p,body,SPECFIELD_1) >= eq_value::count(&cx,v.a) as u64 { return None; }
+    Some(eq_value::at(&cx,v.a,get(&p,body,SPECFIELD_1) as usize))
+}
+
+// The value of `yes` on `chosen` and that of `no` on `skip`.
+fn joined(cx: &mut Checker, chosen: usize, yes: &Word, skip: usize, no: &Word) -> Option<Value> uses alloc {
+    if yes.bits.len() != no.bits.len() { return None; }
+    let mut out = eq_word::copied(&yes)?;
+    for i in 0usize..yes.bits.len() {
+        let one = eq_bdd::and(&mut cx.bdd,chosen,yes.bits[i])?;
+        let other = eq_bdd::and(&mut cx.bdd,skip,no.bits[i])?;
+        let bit = eq_bdd::or(&mut cx.bdd,one,other)?;
+        out.bits[i] = bit;
+    }
+    eq_value::bits(&mut cx,&out)
+}
+
+// Execute the call `stmt` by its contract. False leaves the call as it is.
+pub fn apply(cx: &mut Checker, fs: &mut Frames, p: &Image, frame: u64, live: usize, stmt: u64) -> Option<bool> uses alloc {
+    if tag(&p,stmt) != STMTKIND_CALL { return Some(false); }
+    let body = payload(&p,stmt);
+    let id = payload(&p,get(&p,body,STMTCALL_CALLEE));
+    let func = eq_predicate::function(&p,id);
+    if func == 0 { return None; }
+    if len(&p,get(&p,body,STMTCALL_GHOST_ARGS)) != 0 { return Some(false); }
+    let args = get(&p,body,STMTCALL_ARGS);
+    let after: Vec<u64> = vec_new();
+    let mut e = Eval { params: get(&p,func,FUNC_PARAMS), before: 0, after: after, answer: eq_value::absent(), missing: 0, found: eq_value::absent() };
+    let solved = solve(&mut e,&mut cx,&fs,&p,frame,live,func,args);
+    match solved { Some(_) => {}, None => { return Some(false); }, }
+    // All old values were read before the first result is written. Checked
+    // Core guarantees that mutable loans do not overlap.
+    for i in 0usize..len(&p,args) {
+        let arg = item(&p,args,i);
+        if tag(&p,arg) != ARG_MUT { continue; }
+        let v = after_at(&e,i);
+        if v.kind == ABSENT { return None; }
+        eq_frame::store(&mut cx,&mut fs,&p,frame,payload(&p,arg),v)?;
+    }
+    let dst = get(&p,body,STMTCALL_DST);
+    if dst != 0 {
+        if e.answer.kind == ABSENT { return None; }
+        eq_frame::set(&mut fs,frame,dst-1,e.answer)?;
+    }
+    eq_frame::consume(&mut fs,&p,frame)?;
+    eq_value::use_contract(&mut cx,id);
+    Some(true)
+}
+
+// ---- Digest ----------------------------------------------------------------
+
+fn string_end(text: &[u8], start: usize) -> usize {
+    let mut at = start+1;
+    while at < text.len() && text[at] != 34
+        decreases text.len()-at
+    {
+        at += if text[at] == 92 && at+1 < text.len() { 2usize } else { 1usize };
+    }
+    at+1
+}
+
+// The end of the JSON value that starts at `start`.
+fn value_end(text: &[u8], start: usize) -> usize {
+    let mut at = start;
+    let mut depth = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let c = text[at];
+        if c == 34 { at = string_end(&text,at); if depth == 0 { return at; } continue; }
+        if depth == 0 && at > start && (c == 44 || c == 125 || c == 93) { return at; }
+        if c == 123 || c == 91 { depth += 1; }
+        at += 1;
+        if c == 125 || c == 93 {
+            depth -= 1;
+            if depth == 0 { return at; }
+        }
+    }
+    at
+}
+
+// Append canonical JSON without its members named `span`.
+fn put_without_spans(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        if text[at] != 34 { core_types::append_byte(&mut out,text[at]); at += 1; continue; }
+        let end = string_end(&text,at);
+        if end < text.len() && text[end] == 58 && end-at == 6 && std::byte_index::compare(&text[at..end],b"\"span\"") == 0 {
+            at = value_end(&text,end+1);
+            let last = out.len()-1;
+            if out[last] == 44 { let _comma = vec_remove(&mut out,last); }
+            else { if at < text.len() && text[at] == 44 { at += 1; } }
+            continue;
+        }
+        core_types::put(&mut out,&text[at..end]);
+        at = end;
+    }
+}
+
+fn put_value(out: &mut Vec<u8>, s: &Layout, p: &Image, name: &[u8], v: u64) -> Option<()> uses alloc {
+    let ty = wire::named(&s,&name)?;
+    let text = image::encode(&s,ty,&p,v)?;
+    put_without_spans(&mut out,&text);
+    Some(())
+}
+
+fn put_values(out: &mut Vec<u8>, s: &Layout, p: &Image, name: &[u8], items: u64) -> Option<()> uses alloc {
+    core_types::put(&mut out,b",[");
+    for i in 0usize..len(&p,items) {
+        if i > 0 { core_types::put(&mut out,b","); }
+        put_value(&mut out,&s,&p,&name,item(&p,items,i))?;
+    }
+    core_types::put(&mut out,b"]");
+    Some(())
+}
+
+// The digest of the checked interface of a function, with the types of its
+// parameters and without its private locals or any position in a source.
+pub fn digest(s: &Layout, p: &Image, func: u64) -> Option<[u8; 64]> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put(&mut out,b"[\"makoto.opaque-helper-contract.v1\",");
+    put_value(&mut out,&s,&p,b"QName",get(&p,func,FUNC_NAME))?;
+    let params = get(&p,func,FUNC_PARAMS);
+    let locals = get(&p,func,FUNC_LOCALS);
+    put_values(&mut out,&s,&p,b"Param",params)?;
+    core_types::put(&mut out,b",[");
+    for i in 0usize..len(&p,params) {
+        if i > 0 { core_types::put(&mut out,b","); }
+        let local = get(&p,item(&p,params,i),PARAM_LOCAL) as usize;
+        if local >= len(&p,locals) { return None; }
+        put_value(&mut out,&s,&p,b"Ty",get(&p,item(&p,locals,local),LOCALDECL_TY))?;
+    }
+    core_types::put(&mut out,b"],");
+    put_value(&mut out,&s,&p,b"Ty",get(&p,func,FUNC_RET))?;
+    put_values(&mut out,&s,&p,b"Clause",get(&p,func,FUNC_REQUIRES))?;
+    put_values(&mut out,&s,&p,b"Clause",get(&p,func,FUNC_ENSURES))?;
+    core_types::put(&mut out,b"]");
+    image::core_digest(&out)
+}

@@ -1,0 +1,58 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+use ml_random::Rng;
+
+/// The distances of an embedding against those of the data, pair by pair, for a Shepard diagram,
+/// and the stress that sums them up.
+///
+/// `d` is the distance of a pair in the data and `e` its Euclidean distance in the embedding.
+/// Sums run over the pairs in the record.
+
+/// The pairs in the order of their distances in the data. Pairs at equal distances follow each
+/// other by their distances in the embedding and then by their rows.
+pub struct Shepard {
+    /// The two rows of each pair, the lower one in `first`.
+    pub first: Vec<usize>,
+    pub second: Vec<usize>,
+    /// `d` for each pair, going up.
+    pub original: Vec<f64>,
+    /// `e` for each pair.
+    pub embedded: Vec<f64>,
+    /// The numbers closest to `embedded` by least squares among those that never go down, which
+    /// is the stepped line of the diagram. Pairs at equal `d` may have different ones (the first
+    /// way of Kruskal to treat ties).
+    pub fitted: Vec<f64>,
+    /// How many pairs there are in all. More than in the record when they were sampled.
+    pub pairs: usize,
+    /// `sqrt(sum (e - d)^2 / sum d^2)`, the stress of the embedding in the units of the data. It
+    /// is meant for methods that keep the units, such as Isomap.
+    pub stress: f64,
+    /// The factor `c = sum d e / sum e^2` that brings the embedding closest to the data.
+    pub scale: f64,
+    /// `sqrt(sum (c e - d)^2 / sum d^2)`, the least stress over all scales, from 0 to 1.
+    pub scaled_stress: f64,
+    /// `sqrt(sum (e - f)^2 / sum e^2)` with `f` from `fitted`: Kruskal's stress 1. It is 0 when
+    /// the embedding keeps the order of the distances, whatever it does to their sizes.
+    pub order_stress: f64,
+    /// Spearman's correlation of `d` and `e`, with mean ranks for equal numbers. NaN when all
+    /// distances in one of the spaces are equal.
+    pub rank_correlation: f64,
+}
+
+/// Compare the embedding `y` with the rows of `x` over at most `most` pairs.
+///
+/// When there are more, the pairs are numbered as in `ml_neighbors_pairs`, their numbers are cut
+/// into `most` runs whose lengths differ by at most 1, run `t` of `N` pairs beginning at
+/// `floor(t N / most)`, and one pair is drawn from each with `ml_random::below`, in order. No
+/// pair is then drawn twice, and every row is met about equally often. Without sampling nothing
+/// is drawn from `r`.
+///
+/// A quotient whose divisor is 0 counts as 0 when its dividend is 0 too. `Error::Shape` when the
+/// numbers of rows differ, `Error::Domain` when the metric refuses a row, an embedded place is
+/// not finite or `most` is 0, and `Error::Limit` for more than 2^32 rows.
+pub fn shepard(x: &Matrix, metric: &Metric, y: &Matrix, most: usize, r: &mut Rng) -> Result<
+    Shepard,
+    Error,
+>
+    uses alloc;

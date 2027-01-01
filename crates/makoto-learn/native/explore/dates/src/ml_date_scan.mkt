@@ -1,0 +1,426 @@
+use ml_date::{Date, WeekDate, number, of_week_date, of_year_day};
+use ml_date_clock::{at, digits, past_spaces};
+use ml_date_words::month_named;
+use ml_text::{is_digit, is_letter};
+
+fn lost(next: usize) -> Named
+    ensures !result.found && result.orders == 0
+{
+    Named {
+        found: false,
+        orders: 0,
+        year_first: 0,
+        day_first: 0,
+        month_first: 0,
+        detail: Detail::Nothing,
+        short: false,
+        next: next,
+    }
+}
+
+/// A date without a day that the calendar has.
+fn unreal(detail: Detail, short: bool, next: usize) -> Named
+    ensures result.orders == 0
+{
+    Named {
+        found: true,
+        orders: 0,
+        year_first: 0,
+        day_first: 0,
+        month_first: 0,
+        detail: detail,
+        short: short,
+        next: next,
+    }
+}
+
+/// A date that only one order names, or that names the same day in each of `orders`.
+fn plain(day: Option<i64>, orders: u8, detail: Detail, next: usize) -> Named
+    requires orders <= 7
+    ensures result.orders <= 7
+{
+    match day {
+        Some(n) => Named {
+            found: true,
+            orders: orders,
+            year_first: if orders & 1 == 1 { n } else { 0 },
+            day_first: if orders & 2 == 2 { n } else { 0 },
+            month_first: if orders & 4 == 4 { n } else { 0 },
+            detail: detail,
+            short: false,
+            next: next,
+        },
+        None => unreal(detail, false, next),
+    }
+}
+
+fn ok(r: Result<i64, ml_error::Error>) -> Option<i64> {
+    match r {
+        Ok(n) => Some(n),
+        Err(_) => None,
+    }
+}
+
+/// The number of a day, if the calendar has it.
+fn placed(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < -2147483648 || year > 2147483647 {
+        return None;
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return None;
+    }
+    ok(number(Date { year: year as i32, month: month as u8, day: day as u8 }))
+}
+
+pub fn year_of(d: Digits, century: i32) -> Option<i32> {
+    if d.count == 4 {
+        return if d.value >= 0 && d.value <= 9999 { Some(d.value as i32) } else { None };
+    }
+    if d.count != 2 || d.value < 0 || d.value > 99 || century < -9999 || century > 9999 {
+        return None;
+    }
+    let up: i64 = century as i64 + 10000;
+    let step: i64 = (d.value + 100 - up % 100) % 100;
+    let year: i64 = century as i64 + step;
+    if year < -9999 || year > 10099 { None } else { Some(year as i32) }
+}
+
+/// The day of three numbers with the year in `y`.
+fn day_of(y: Digits, m: Digits, d: Digits, century: i32) -> Option<i64> {
+    if m.count == 0 || m.count > 2 || d.count == 0 || d.count > 2 {
+        return None;
+    }
+    match year_of(y, century) {
+        Some(year) => placed(year as i64, m.value, d.value),
+        None => None,
+    }
+}
+
+fn or_zero(n: Option<i64>) -> i64 {
+    match n {
+        Some(x) => x,
+        None => 0,
+    }
+}
+
+fn bit(n: Option<i64>, value: u8) -> u8
+    ensures result == 0 || result == value
+{
+    match n {
+        Some(_) => value,
+        None => 0,
+    }
+}
+
+/// Three numbers between equal separators.
+fn numbers(a: Digits, b: Digits, c: Digits, century: i32) -> Named
+    ensures result.orders <= 7
+{
+    // A year has two or four digits, and the other parts one or two.
+    let year_leads = a.count == 4 && c.count <= 2;
+    let year_ends = c.count == 4 && a.count <= 2;
+    let short = a.count <= 2 && c.count == 2;
+    if b.count > 2 || !(year_leads || year_ends || short) {
+        if a.count > 4 || a.count == 3 {
+            return lost(a.next);
+        }
+        return lost(if b.count > 2 { b.next } else { c.next });
+    }
+    let first = if year_ends { None } else { day_of(a, b, c, century) };
+    let second = if year_leads { None } else { day_of(c, b, a, century) };
+    let third = if year_leads { None } else { day_of(c, a, b, century) };
+    let i: u8 = bit(first, 1);
+    let j: u8 = bit(second, 2);
+    let k: u8 = bit(third, 4);
+    Named {
+        found: true,
+        orders: i + j + k,
+        year_first: or_zero(first),
+        day_first: or_zero(second),
+        month_first: or_zero(third),
+        detail: Detail::Day,
+        short: short,
+        next: c.next,
+    }
+}
+
+/// The end of the letters from `from` on.
+fn past_letters(s: &[u8], from: usize) -> usize
+    requires from <= s.len()
+    ensures from <= result && result <= s.len()
+{
+    for i in from..s.len() {
+        if !is_letter(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// The month whose name starts at `from`, and the position after the name and a point.
+#[derive(Copy)]
+struct Month {
+    month: u8,
+    next: usize,
+}
+
+fn month_at(s: &[u8], from: usize) -> Month {
+    if from >= s.len() {
+        return Month { month: 0, next: from };
+    }
+    let end: usize = past_letters(&s, from);
+    let m: u8 = month_named(&s[from..end]);
+    Month { month: m, next: if m > 0 && at(&s, end) == 46 { end +% 1 } else { end } }
+}
+
+/// The position after what may stand between a name and a number: one of `-`, `/` or `.`, or
+/// spaces, or a comma and spaces.
+fn past_gap(s: &[u8], from: usize) -> usize {
+    let b: u8 = at(&s, from);
+    if b == 45 || b == 47 || b == 46 {
+        return from +% 1;
+    }
+    past_spaces(&s, if b == 44 { from +% 1 } else { from })
+}
+
+/// A quarter `q` of the year in `y`.
+fn quarter(y: Digits, q: Digits, orders: u8, next: usize) -> Named
+    requires orders <= 7
+    ensures result.orders <= 7
+{
+    if y.count != 4 || q.count != 1 {
+        return lost(next);
+    }
+    if q.value < 1 || q.value > 4 {
+        return unreal(Detail::Quarter, false, next);
+    }
+    plain(placed(y.value, q.value * 3 - 2, 1), orders, Detail::Quarter, next)
+}
+
+/// A date that starts with a letter: `Mar 31, 2024`, `March 2024`, `Q1 2024`.
+fn word_first(s: &[u8], from: usize, century: i32) -> Named
+    ensures result.orders <= 7
+{
+    let b: u8 = at(&s, from);
+    if (b == 81 || b == 113) && is_digit(at(&s, from +% 1)) {
+        let q = digits(&s, from +% 1);
+        let y = digits(&s, past_gap(&s, q.next));
+        return quarter(y, q, 6, y.next);
+    }
+    let m = month_at(&s, from);
+    if m.month == 0 {
+        return lost(from);
+    }
+    let a = digits(&s, past_gap(&s, m.next));
+    if a.count == 4 {
+        return plain(placed(a.value, m.month as i64, 1), 6, Detail::Month, a.next);
+    }
+    if a.count == 0 || a.count > 2 {
+        return lost(a.next);
+    }
+    let c = digits(&s, past_gap(&s, a.next));
+    if c.count != 4 && c.count != 2 || c.next == a.next {
+        return lost(c.next);
+    }
+    with_month(c, m.month, a, 4, century, c.next)
+}
+
+/// A date with the name of the month.
+fn with_month(y: Digits, month: u8, d: Digits, order: u8, century: i32, next: usize) -> Named
+    requires order <= 7
+    ensures result.orders <= 7
+{
+    let m = Digits { value: month as i64, count: 2, next: 0 };
+    let mut r = plain(day_of(y, m, d, century), order, Detail::Day, next);
+    r.short = y.count == 2;
+    r
+}
+
+/// The rest of a date with the name of a month at `from` behind the number `a`.
+fn word_second(s: &[u8], a: Digits, from: usize, century: i32) -> Named
+    ensures result.orders <= 7
+{
+    let m = month_at(&s, from);
+    if m.month == 0 || (a.count > 2 && a.count != 4) {
+        return lost(from);
+    }
+    let c = digits(&s, past_gap(&s, m.next));
+    if a.count == 4 {
+        if c.count == 0 {
+            return plain(placed(a.value, m.month as i64, 1), 1, Detail::Month, m.next);
+        }
+        if c.count > 2 {
+            return lost(c.next);
+        }
+        return with_month(a, m.month, c, 1, century, c.next);
+    }
+    if c.count != 4 && c.count != 2 {
+        return lost(c.next);
+    }
+    with_month(c, m.month, a, 2, century, c.next)
+}
+
+/// A week `W13` or `W13-7`, whose digits start at `from`.
+fn week(s: &[u8], year: i64, from: usize) -> Named
+    ensures result.orders <= 7
+{
+    let w = digits(&s, from);
+    if w.count == 3 && w.value >= 0 {
+        return in_week(year, w.value / 10, w.value % 10, Detail::Day, w.next);
+    }
+    if w.count != 2 {
+        return lost(w.next);
+    }
+    if at(&s, w.next) == 45 {
+        let d = digits(&s, w.next +% 1);
+        if d.count != 1 {
+            return lost(d.next);
+        }
+        return in_week(year, w.value, d.value, Detail::Day, d.next);
+    }
+    in_week(year, w.value, 1, Detail::Week, w.next)
+}
+
+fn in_week(year: i64, week: i64, day: i64, detail: Detail, next: usize) -> Named
+    ensures result.orders <= 7
+{
+    if week < 1 || week > 53 || day < 1 || day > 7 {
+        return unreal(detail, false, next);
+    }
+    let w = WeekDate { year: year, week: week as u8, weekday: day as u8 };
+    plain(ok(of_week_date(w)), 1, detail, next)
+}
+
+/// Two numbers: `2024-03`, `2024/03`, `2024-091`, `03/2024` or `3-2024`.
+fn two(a: Digits, year: i64, b: Digits, separator: u8) -> Named
+    ensures result.orders <= 7
+{
+    if separator == 46 {
+        return lost(b.next);
+    }
+    if a.count <= 2 {
+        if b.count != 4 {
+            return lost(b.next);
+        }
+        return plain(placed(b.value, a.value, 1), 6, Detail::Month, b.next);
+    }
+    if b.count == 2 {
+        return plain(placed(year, b.value, 1), 1, Detail::Month, b.next);
+    }
+    if b.count != 3 || separator != 45 || b.value < 0 || b.value > 999 {
+        return lost(b.next);
+    }
+    if year < -2147483648 || year > 2147483647 {
+        return unreal(Detail::Day, false, b.next);
+    }
+    plain(ok(of_year_day(year as i32, b.value as u16)), 1, Detail::Day, b.next)
+}
+
+/// Eight digits, as in `20240331`.
+fn compact(a: Digits) -> Named
+    ensures result.orders <= 7
+{
+    let v: i64 = a.value;
+    plain(placed(v / 10000, v / 100 % 100, v % 100), 1, Detail::Day, a.next)
+}
+
+/// A date after a year with a sign, or with a year of four digits, whose digits are in `a`.
+fn after_year(s: &[u8], a: Digits, year: i64, signed: bool, century: i32) -> Named
+    ensures result.orders <= 7
+{
+    let gap: u8 = at(&s, a.next);
+    let skip: usize = if gap == 45 { a.next +% 1 } else { past_spaces(&s, a.next) };
+    let letter: u8 = at(&s, skip);
+    if (letter == 87 || letter == 119) && gap != 32 {
+        return week(&s, year, skip +% 1);
+    }
+    if (letter == 81 || letter == 113) && !signed {
+        let q = digits(&s, skip +% 1);
+        return quarter(a, q, 1, q.next);
+    }
+    if signed && gap != 45 {
+        return lost(a.next);
+    }
+    if signed {
+        return signed_date(&s, a, year);
+    }
+    unsigned_date(&s, a, century)
+}
+
+/// `-0044-03-15`, whose year ends at `a.next`.
+fn signed_date(s: &[u8], a: Digits, year: i64) -> Named
+    ensures result.orders <= 7
+{
+    let b = digits(&s, a.next +% 1);
+    if at(&s, b.next) != 45 {
+        return two(a, year, b, 45);
+    }
+    let c = digits(&s, b.next +% 1);
+    if b.count != 2 || c.count != 2 {
+        return lost(if b.count != 2 { b.next } else { c.next });
+    }
+    plain(placed(year, b.value, c.value), 1, Detail::Day, c.next)
+}
+
+/// A date that starts with the number `a`.
+fn unsigned_date(s: &[u8], a: Digits, century: i32) -> Named
+    ensures result.orders <= 7
+{
+    let gap: u8 = at(&s, a.next);
+    if is_letter(gap) {
+        return word_second(&s, a, a.next, century);
+    }
+    if gap != 45 && gap != 47 && gap != 46 && gap != 32 {
+        return lost(a.next);
+    }
+    let p: usize = past_spaces(&s, a.next +% 1);
+    if is_letter(at(&s, p)) {
+        return word_second(&s, a, p, century);
+    }
+    if gap == 32 {
+        return lost(a.next);
+    }
+    let b = digits(&s, a.next +% 1);
+    if b.count == 0 {
+        return lost(b.next);
+    }
+    if at(&s, b.next) != gap {
+        return two(a, a.value, b, gap);
+    }
+    let c = digits(&s, b.next +% 1);
+    if c.count == 0 {
+        return lost(c.next);
+    }
+    numbers(a, b, c, century)
+}
+
+pub fn date_at(s: &[u8], from: usize, century: i32) -> Named {
+    if from >= s.len() {
+        return lost(from);
+    }
+    let first: u8 = s[from];
+    if is_letter(first) {
+        return word_first(&s, from, century);
+    }
+    let signed = first == 45 || first == 43;
+    let a = digits(&s, if signed { from +% 1 } else { from });
+    if a.count == 0 || a.count > 10 {
+        return lost(a.next);
+    }
+    if signed {
+        if a.count < 4 {
+            return lost(a.next);
+        }
+        return after_year(&s, a, if first == 45 { 0 - a.value } else { a.value }, true, century);
+    }
+    if a.count == 8 {
+        return compact(a);
+    }
+    if a.count == 4 {
+        return after_year(&s, a, a.value, false, century);
+    }
+    if a.count > 2 {
+        return lost(a.next);
+    }
+    unsigned_date(&s, a, century)
+}

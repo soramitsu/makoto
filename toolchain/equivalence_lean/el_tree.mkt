@@ -1,0 +1,105 @@
+// Texts that share their parts.
+//
+// The Lean term of a branch contains the text of everything after it, once
+// for each arm. A text here is a node that names its parts, so the same rest
+// can stand in many places without a copy. The length is known at once.
+// Text 0 is empty. Nodes are never changed.
+use core_types::append;
+
+pub struct Tree {
+    // The length of a text and its two parts. A text without a second part
+    // is `length` bytes from the first one on.
+    cells: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+const NODE: usize = 3;
+
+pub fn open() -> Tree uses alloc {
+    let mut cells: Vec<u64> = vec_new();
+    let bytes: Vec<u8> = vec_new();
+    for i in 0usize..NODE { append(&mut cells,0); }
+    Tree { cells: cells, bytes: bytes }
+}
+
+pub fn length(t: &Tree, text: u64) -> usize { t.cells[text as usize] as usize }
+
+fn node(t: &mut Tree, count: usize, first: u64, second: u64) -> u64 uses alloc {
+    let at = t.cells.len() as u64;
+    append(&mut t.cells,count as u64);
+    append(&mut t.cells,first);
+    append(&mut t.cells,second);
+    at
+}
+
+pub fn leaf(t: &mut Tree, text: &[u8]) -> u64 uses alloc {
+    if text.len() == 0 { return 0; }
+    let start = t.bytes.len() as u64;
+    core_types::put(&mut t.bytes,&text);
+    let out = node(&mut t,text.len(),start,0);
+    out
+}
+
+pub fn join(t: &mut Tree, a: u64, b: u64) -> u64 uses alloc {
+    if a == 0 { return b; }
+    if b == 0 { return a; }
+    let count = length(&t,a)+length(&t,b);
+    let out = node(&mut t,count,a,b);
+    out
+}
+
+// Write a text to `out`.
+pub fn put_tree(t: &Tree, text: u64, out: &mut Vec<u8>) uses alloc {
+    let mut open: Vec<u64> = vec_new();
+    append(&mut open,text);
+    // Every visited node but the empty one adds a byte of the text below it.
+    let mut steps = 2*length(&t,text)+2;
+    while open.len() > 0 && steps > 0
+        decreases steps
+    {
+        steps -= 1;
+        let node_at = pop(&mut open);
+        let one = node_at as usize;
+        let first = t.cells[one+1];
+        let second = t.cells[one+2];
+        if second != 0 {
+            append(&mut open,second);
+            append(&mut open,first);
+            continue;
+        }
+        let start = first as usize;
+        core_types::put(&mut out,&t.bytes[start..start+t.cells[one] as usize]);
+    }
+    assert open.len() == 0;
+}
+
+// ---- Stacks and sets of numbers --------------------------------------------
+
+// Take the last element of a stack that is not empty.
+pub fn pop(items: &mut Vec<u64>) -> u64
+    requires items.len() > 0
+{
+    let last = items.len()-1;
+    let value = vec_remove(&mut items,last);
+    value
+}
+
+// Add a number to an ascending list, unless it is there.
+pub fn insert(items: &mut Vec<u64>, value: u64) uses alloc {
+    let mut at = items.len();
+    while at > 0 && items[at-1] >= value
+        decreases at
+    {
+        if items[at-1] == value { return; }
+        at -= 1;
+    }
+    append(&mut items,value);
+    let mut i = items.len()-1;
+    while i > at
+        decreases i
+    {
+        items[i] = items[i-1];
+        i -= 1;
+    }
+    items[at] = value;
+}

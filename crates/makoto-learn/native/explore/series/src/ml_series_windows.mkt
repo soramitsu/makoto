@@ -1,0 +1,54 @@
+use ml_real::NAN;
+use ml_series::magnitude;
+use ml_series_parts::{Reach, slide, task};
+use ml_series_ranks::slide_quantile;
+use ml_vec::filled;
+
+pub fn window(width: usize) -> Window {
+    Window { width: width, side: Side::Back, least: width }
+}
+
+fn reach_of(w: Window) -> Reach
+    requires w.width > 0
+{
+    let rest = w.width - 1;
+    match w.side {
+        Side::Back => Reach { before: rest, after: 0 },
+        Side::Middle => Reach { before: rest - rest / 2, after: rest / 2 },
+        Side::Ahead => Reach { before: 0, after: rest },
+    }
+}
+
+fn compute(xs: &[f64], r: Reach, least: usize, m: Measure, out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    match m {
+        Measure::Median => slide_quantile(&xs, r, least, 0.5, &mut out),
+        Measure::Quantile(p) => slide_quantile(&xs, r, least, p, &mut out),
+        _ => {
+            let largest = magnitude(&xs)?;
+            slide(&xs, r, task(m, least, largest), &mut out)
+        }
+    }
+}
+
+pub fn rolling(xs: &[f64], w: Window, m: Measure) -> Result<Vec<f64>, Error> {
+    if w.width == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(xs.len(), NAN)?;
+    let done = compute(&xs, reach_of(w), w.least, m, &mut out);
+    match done {
+        Ok(_) => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn expanding(xs: &[f64], least: usize, m: Measure) -> Result<Vec<f64>, Error> {
+    rolling(&xs, Window { width: usize::MAX, side: Side::Back, least: least }, m)
+}
+
+pub fn cumulative(xs: &[f64]) -> Result<Vec<f64>, Error> {
+    expanding(&xs, 0, Measure::Sum)
+}

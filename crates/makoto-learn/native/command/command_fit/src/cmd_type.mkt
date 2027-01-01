@@ -1,0 +1,225 @@
+use cmd_value::{after, contents, count, field, tag, unsigned};
+use learn_failure::refuse;
+use ml_text::{equal, find};
+
+pub fn malformed() -> Failure {
+    refuse(Error::Shape, "the host described the function wrongly")
+}
+
+pub fn need(v: &Value, k: usize, key: &[u8]) -> Result<usize, Failure> {
+    if k >= v.nodes.len() {
+        let e = malformed();
+        return Err(e);
+    }
+    match field(&v, k, &key) {
+        Some(i) => Ok(i),
+        None => {
+            let e = malformed();
+            Err(e)
+        }
+    }
+}
+
+pub fn after_head(k: usize) -> usize {
+    if k < usize::MAX { k + 1 } else { k }
+}
+
+pub fn says(v: &Value, k: usize, text: &[u8]) -> bool {
+    if k >= v.nodes.len() {
+        return false;
+    }
+    match contents(&v, k) {
+        Some(x) => equal(&v.bytes[x.start..x.end], &text),
+        None => false,
+    }
+}
+
+pub fn holds(v: &Value, d: usize, key: &[u8], wanted: bool) -> bool {
+    match field(&v, d, &key) {
+        Some(k) => tag(&v, k) == (if wanted { 2u8 } else { 1u8 }),
+        None => false,
+    }
+}
+
+pub fn put_contents(v: &Value, k: usize, b: &mut Buffer) {
+    match contents(&v, k) {
+        Some(x) => b.text(&v.bytes[x.start..x.end]),
+        None => {}
+    }
+}
+
+pub fn mode(v: &Value, param: usize, name: &[u8]) -> bool {
+    match field(&v, param, "mode") {
+        Some(k) => says(&v, k, &name),
+        None => false,
+    }
+}
+
+pub fn definition(v: &Value, types: usize, k: usize) -> Option<usize> {
+    let wanted: u64 = match unsigned(&v, after(&v, k)) {
+        Some(n) => n,
+        None => {
+            return None;
+        }
+    };
+    if wanted >= count(&v, types) as u64 || types == usize::MAX {
+        return None;
+    }
+    let mut at: usize = types + 1;
+    for i in 0..wanted {
+        at = after(&v, at);
+    }
+    Some(at)
+}
+
+pub fn prefix(s: &[u8]) -> usize {
+    find(&s, 58, 0)
+}
+
+pub fn home(v: &Value, f: usize) -> Span {
+    match field(&v, f, "name") {
+        Some(k) => match contents(&v, k) {
+            Some(x) => {
+                let split = prefix(&v.bytes[x.start..x.end]);
+                Span { start: x.start, end: x.start +% split }
+            }
+            None => Span { start: 0, end: 0 },
+        },
+        None => Span { start: 0, end: 0 },
+    }
+}
+
+pub fn put_type_name(v: &Value, d: usize, module: Span, b: &mut Buffer) {
+    match field(&v, d, "name") {
+        Some(k) => match contents(&v, k) {
+            Some(x) => {
+                let split = prefix(&v.bytes[x.start..x.end]);
+                let own = module.start <= module.end
+                    && module.end <= v.bytes.len()
+                    && split <= x.end - x.start
+                    && x.end - x.start - split >= 2
+                    && equal(
+                        &v.bytes[module.start..module.end],
+                        &v.bytes[x.start..x.start + split],
+                    );
+                if own {
+                    b.text(&v.bytes[x.start + split + 2..x.end]);
+                } else {
+                    b.text(&v.bytes[x.start..x.end]);
+                }
+            }
+            None => {}
+        },
+        None => {}
+    }
+}
+
+/// Append a word with a capital.
+fn put_capital(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match contents(&v, k) {
+        Some(x) => {
+            if x.start < x.end {
+                let first: u8 = v.bytes[x.start];
+                b.byte(if first >= 97 && first <= 122 { first - 32 } else { first });
+                b.text(&v.bytes[x.start + 1..x.end]);
+            }
+        }
+        None => {}
+    }
+}
+
+fn put_name(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if says(&v, k, "bigint") {
+        b.text("BigInt");
+    } else if says(&v, k, "biguint") {
+        b.text("BigUint");
+    } else if says(&v, k, "unit") || says(&v, k, "bool") {
+        put_capital(&v, k, &mut b);
+    } else {
+        b.text("Int(");
+        put_capital(&v, k, &mut b);
+        b.byte(41);
+    }
+}
+
+pub fn put_unknown(v: &Value, types: usize, k: usize, fuel: usize, b: &mut Buffer) {
+    if fuel == 0 || k == usize::MAX {
+        return;
+    }
+    if tag(&v, k) != 7 {
+        put_name(&v, k, &mut b);
+        return;
+    }
+    let kind: usize = k + 1;
+    if says(&v, kind, "other") {
+        put_contents(&v, after(&v, kind), &mut b);
+        return;
+    }
+    put_capital(&v, kind, &mut b);
+    b.byte(40);
+    if says(&v, kind, "struct") || says(&v, kind, "enum") || says(&v, kind, "refined") {
+        b.text("TypeId(");
+        match definition(&v, types, kind) {
+            Some(d) => match field(&v, d, "id") {
+                Some(i) => match unsigned(&v, i) {
+                    Some(n) => b.uint(n),
+                    None => {}
+                },
+                None => {}
+            },
+            None => {}
+        }
+        b.byte(41);
+    } else {
+        let inner = after(&v, kind);
+        put_unknown(&v, types, inner, fuel - 1, &mut b);
+        if says(&v, kind, "array") {
+            b.text(", ");
+            match unsigned(&v, after(&v, inner)) {
+                Some(n) => b.uint(n),
+                None => {}
+            }
+        }
+    }
+    b.byte(41);
+}
+
+pub fn eligible(v: &Value, f: usize, params: usize) -> Result<(), Failure> {
+    let guards = match field(&v, f, "requires") {
+        Some(k) => unsigned(&v, k) != Some(0),
+        None => true,
+    };
+    if guards {
+        let e = refuse(Error::Domain, "general learning needs functions without preconditions");
+        return Err(e);
+    }
+    let n = count(&v, params);
+    if n == 0 {
+        let e = refuse(Error::Domain, "learning needs at least one input");
+        return Err(e);
+    }
+    let mut at = after_head(params);
+    let mut mutable = false;
+    for i in 0..n {
+        if mode(&v, at, "ghost") {
+            let e = refuse(Error::Domain, "learning requires executable parameters");
+            return Err(e);
+        }
+        mutable = mutable || mode(&v, at, "ref-mut");
+        at = after(&v, at);
+    }
+    if mutable {
+        let e = refuse(
+            Error::Domain,
+            "learning accepts only values and shared references in this mode. For mutable transitions use learn --synthesize with --equivalence full-state or --equivalence lean-full-state",
+        );
+        return Err(e);
+    }
+    Ok(())
+}

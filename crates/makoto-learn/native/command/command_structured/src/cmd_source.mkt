@@ -1,0 +1,57 @@
+use cmd_host::{Contents, broken, read};
+use cmd_steps::{fail, say};
+use ml_buffer::Buffer;
+
+/// The most bytes of a file.
+const LIMIT: u64 = 16777216;
+
+fn opened(args: &[Vec<u8>], at: usize) -> Result<Option<Vec<u8>>, Error>
+    uses io, alloc
+{
+    if at >= args.len() {
+        return Err(Error::Io(-5));
+    }
+    let file = read(&args[at], LIMIT)?;
+    match file {
+        Contents::Bytes(text) => {
+            return Ok(Some(text));
+        }
+        Contents::Failed(e) => {
+            let mut b = Buffer::new();
+            b.text("cannot read ");
+            b.text(&args[at]);
+            b.text(": ");
+            b.text(&e);
+            say(b)?;
+        }
+        Contents::Over => {
+            fail("--inputs exceeds 16 MiB")?;
+        }
+    }
+    Ok(None)
+}
+
+pub fn text(args: &[Vec<u8>], at: usize) -> Result<Option<Vec<u8>>, Error> {
+    let done = opened(&args, at);
+    match done {
+        Ok(x) => Ok(x),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+pub fn source(args: &[Vec<u8>], o: &Options) -> Result<Option<Source>, Error> {
+    if o.inputs == 0 {
+        return match o.samples {
+            Some(n) => Ok(Some(Source::Drawn(n))),
+            None => Ok(Some(Source::Neither)),
+        };
+    }
+    let done = opened(&args, o.inputs);
+    match done {
+        Ok(x) => match x {
+            Some(s) => Ok(Some(Source::Text(s))),
+            None => Ok(None),
+        },
+        Err(e) => Err(broken(e)),
+    }
+}

@@ -1,0 +1,709 @@
+use cmd_parameters::{
+    AFTER_FAMILY,
+    BEFORE_FAMILY,
+    BEFORE_ROWS,
+    BEFORE_TRAINING,
+    BEFORE_TRIALS,
+    FIRST,
+    LAST,
+    divisor,
+    entries,
+    put_parameters,
+};
+use cmd_shape::{Column, ranges};
+use cmd_table::{Type, put_type};
+use cmd_value::{put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_body::preview_body;
+use learn_config::Score;
+use learn_emit::emit;
+use learn_failure::{closed, described, plain, put, refuse};
+use learn_general::{Candidate, Trial, search_with_projections};
+use learn_sample::Sample;
+
+const OUTPUTS: usize = 8;
+const ATTEMPTS: usize = 16;
+
+/// The rows of a table with the labels of output `i`.
+fn samples(rows: &[i64], labels: &[i64], inputs: usize, outputs: usize, i: usize) -> Result<
+    Vec<Sample>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<Sample> = vec_new();
+    let mut cell: usize = 0;
+    let mut label: usize = i;
+    while label < labels.len()
+        decreases labels.len() - label
+    {
+        let mut x: Vec<i64> = vec_new();
+        for k in 0..inputs {
+            if cell >= rows.len() {
+                return Err(plain(Error::Shape));
+            }
+            put(&mut x, rows[cell])?;
+            cell += 1;
+        }
+        put(&mut out, Sample { x: x, y: labels[label] })?;
+        if outputs == 0 || outputs >= labels.len() - label {
+            break;
+        }
+        label += outputs;
+    }
+    Ok(out)
+}
+
+/// The least error of all proposals.
+fn closest(found: &Search) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for i in 0..found.trials.len() {
+        match found.trials[i].score {
+            Some(s) => {
+                let less = match best {
+                    Some(b) => s.max_error < b,
+                    None => true,
+                };
+                if less {
+                    best = Some(s.max_error);
+                }
+            }
+            None => {}
+        }
+    }
+    best
+}
+
+fn unfit(found: &Search, config: Config, i: usize, rows: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("no ");
+    config.architecture.name(&mut b);
+    b.text(" model for output ");
+    b.uint(i as u64);
+    b.text(" fits --max-error ");
+    b.uint(config.max_error as u64);
+    b.text(" on ");
+    b.uint(rows as u64);
+    b.text(" inputs");
+    match closest(&found) {
+        Some(e) => {
+            b.text(" (best measured error ");
+            b.uint(e);
+            b.byte(41);
+        }
+        None => {}
+    }
+    described(Error::Domain, b)
+}
+
+pub fn fit(
+    rows: &[i64],
+    labels: &[i64],
+    inputs: &[Bounds],
+    outputs: &[Bounds],
+    config: Config,
+    ordered_features: bool,
+) -> Result<Vec<Search>, Failure> {
+    if labels.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let found = searched(&rows, &labels, &inputs, &outputs, config, ordered_features)?;
+    if found.len() != outputs.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(found)
+}
+
+fn searched(
+    rows: &[i64],
+    labels: &[i64],
+    inputs: &[Bounds],
+    outputs: &[Bounds],
+    config: Config,
+    ordered_features: bool,
+) -> Result<Vec<Search>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Search> = vec_new();
+    for i in 0..outputs.len() {
+        let output = outputs[i];
+        let rows = samples(&rows, &labels, inputs.len(), outputs.len(), i)?;
+        let settings = Config {
+            architecture: config.architecture,
+            objective: config.objective,
+            // A wrong boolean is never close.
+            max_error: if output.min == 0 && output.max == 1 { 0 } else { config.max_error },
+        };
+        let found = search_with_projections(&rows, &inputs, output, settings, ordered_features)?;
+        if found.ranked.len() == 0 {
+            let e = unfit(&found, settings, i, rows.len());
+            return Err(e);
+        }
+        put(&mut out, found)?;
+    }
+    Ok(out)
+}
+
+/// A combination that waits for its turn.
+#[derive(Copy)]
+struct Waiting {
+    sum: usize,
+    ranks: [usize; 8],
+}
+
+/// The position of the model for output `i`. Without an entry it is the best one.
+fn at(ranks: &[usize], i: usize) -> usize {
+    if i < ranks.len() { ranks[i] } else { 0 }
+}
+
+/// Whether `a` comes before `b`.
+fn earlier(a: Waiting, b: Waiting) -> bool {
+    if a.sum != b.sum {
+        return a.sum < b.sum;
+    }
+    for i in 0..OUTPUTS {
+        if a.ranks[i] != b.ranks[i] {
+            return a.ranks[i] < b.ranks[i];
+        }
+    }
+    false
+}
+
+/// The position of the first combination. One that was taken has its flag set.
+fn first(pending: &[Waiting], taken: &[bool]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < pending.len() && i < taken.len(),
+        None => true,
+    }
+{
+    let mut best: Option<usize> = None;
+    for i in 0..pending.len()
+        invariant match best {
+            Some(k) => k < pending.len() && k < taken.len(),
+            None => true,
+        }
+    {
+        if i < taken.len() && !taken[i] {
+            let better = match best {
+                Some(k) => k < pending.len() && earlier(pending[i], pending[k]),
+                None => true,
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+    }
+    best
+}
+
+fn waits(pending: &[Waiting], x: Waiting) -> bool {
+    for i in 0..pending.len() {
+        if !earlier(pending[i], x) && !earlier(x, pending[i]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Add the combinations that take the next model for one output.
+fn widen(
+    searches: &[Search],
+    from: Waiting,
+    pending: &mut Vec<Waiting>,
+    taken: &mut Vec<bool>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..searches.len() {
+        if i < OUTPUTS {
+            let rank = from.ranks[i];
+            if rank < searches[i].ranked.len() && searches[i].ranked.len() - rank > 1 {
+                let mut x = from;
+                x.ranks[i] = rank + 1;
+                x.sum = from.sum +% 1;
+                if !waits(&pending, x) {
+                    put(&mut pending, x)?;
+                    put(&mut taken, false)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn choices(searches: &[Search]) -> Result<Vec<Vec<usize>>, Failure> {
+    let ranked = ordered(&searches)?;
+    let n = ranked.len();
+    if n == 0 || n > ATTEMPTS {
+        return Err(plain(Error::Limit));
+    }
+    Ok(ranked)
+}
+
+/// Append the positions for the outputs that there are.
+fn choose(x: Waiting, outputs: usize, out: &mut Vec<Vec<usize>>) -> Result<(), Failure>
+    uses alloc
+{
+    let mut ranks: Vec<usize> = vec_new();
+    for i in 0..OUTPUTS {
+        if i < outputs {
+            put(&mut ranks, x.ranks[i])?;
+        }
+    }
+    put(&mut out, ranks)
+}
+
+fn ordered(searches: &[Search]) -> Result<Vec<Vec<usize>>, Failure>
+    uses alloc
+{
+    let start = Waiting { sum: 0, ranks: [0; 8] };
+    let mut out: Vec<Vec<usize>> = vec_new();
+    choose(start, searches.len(), &mut out)?;
+    let mut pending: Vec<Waiting> = vec_new();
+    let mut taken: Vec<bool> = vec_new();
+    widen(&searches, start, &mut pending, &mut taken)?;
+    for turn in 1..ATTEMPTS {
+        match first(&pending, &taken) {
+            Some(k) => {
+                let next = pending[k];
+                taken[k] = true;
+                choose(next, searches.len(), &mut out)?;
+                widen(&searches, next, &mut pending, &mut taken)?;
+            }
+            None => {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Append an input as an `i64`.
+fn put_feature(c: &Column, b: &mut Buffer)
+    uses alloc
+{
+    if c.kind == Type::Bool {
+        b.text("(if ");
+        b.text(&c.path);
+        b.text(" { 1i64 } else { 0i64 })");
+    } else {
+        b.byte(40);
+        b.text(&c.path);
+        b.text(" as i64)");
+    }
+}
+
+/// Append an output of its type.
+fn put_leaf(kind: Type, value: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    b.byte(40);
+    b.text(&value);
+    if kind == Type::Bool {
+        b.text(") != 0");
+    } else {
+        b.text(") as ");
+        put_type(kind, &mut b);
+    }
+}
+
+fn begins(s: &[u8], start: &[u8]) -> bool {
+    if s.len() < start.len() {
+        return false;
+    }
+    for i in 0..start.len()
+        invariant start.len() <= s.len()
+    {
+        if s[i] != start[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn put_prefix(names: &[Vec<u8>], b: &mut Buffer) {
+    let mut longest: usize = 0;
+    for i in 0..names.len() {
+        if names[i].len() > longest {
+            longest = names[i].len();
+        }
+    }
+    let mut own = Buffer::new();
+    own.text("learn");
+    // A start that is longer than every name is free.
+    for turn in 0..longest {
+        let mut taken = false;
+        for i in 0..names.len() {
+            taken = taken || begins(&names[i], &own.data);
+        }
+        if taken {
+            own.byte(95);
+        }
+    }
+    b.text(&own.data);
+    if own.full {
+        b.full = true;
+    }
+}
+
+fn scaled(s: &Shape, searches: &[Search], ranks: &[usize]) -> Option<u16> {
+    let rank = at(&ranks, 0);
+    if !s.channel || searches.len() != 1 || rank >= searches[0].ranked.len() {
+        return None;
+    }
+    let trial = searches[0].ranked[rank].trial;
+    if trial >= searches[0].trials.len()
+        || searches[0].trials[trial].architecture != Architecture::Scale {
+        return None;
+    }
+    match divisor(&searches[0].ranked[rank].model) {
+        Some(d) => if d >= 0 && d <= 65535 { Some(d as u16) } else { None },
+        None => None,
+    }
+}
+
+pub fn source(
+    s: &Shape,
+    searches: &[Search],
+    ranks: &[usize],
+    lead: &Option<Lead>,
+    why: &mut Buffer,
+) -> Option<Source> {
+    if s.names.len() == 0 {
+        return None;
+    }
+    let made = match lead {
+        Some(x) => composed(&s, &searches, &ranks, &x),
+        None => written(&s, &searches, &ranks),
+    };
+    match made {
+        Ok(x) => Some(x),
+        Err(f) => {
+            why.text(&f.text);
+            if f.kind == Error::Memory {
+                why.full = true;
+            }
+            None
+        }
+    }
+}
+
+fn written(s: &Shape, searches: &[Search], ranks: &[usize]) -> Result<Source, Failure>
+    uses alloc
+{
+    if searches.len() != s.outputs.len() || s.pieces.len() < s.outputs.len() || s.names.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    match scaled(&s, &searches, &ranks) {
+        Some(d) => {
+            let text = preview_body(&s.names[0], d)?;
+            return Ok(Source { text: text, done: true });
+        }
+        None => {}
+    }
+    let mut features: Vec<Vec<u8>> = vec_new();
+    for i in 0..s.inputs.len() {
+        let mut b = Buffer::new();
+        put_feature(&s.inputs[i], &mut b);
+        let b = closed(b)?;
+        put(&mut features, b)?;
+    }
+    let inputs = ranges(&s.inputs)?;
+    let lead = Lead { statements: vec_new(), columns: features, inputs: inputs };
+    composed(&s, &searches, &ranks, &lead)
+}
+
+/// The function whose body computes the features and then the models.
+fn composed(s: &Shape, searches: &[Search], ranks: &[usize], lead: &Lead) -> Result<Source, Failure>
+    uses alloc
+{
+    if searches.len() != s.outputs.len() || s.pieces.len() < s.outputs.len() {
+        return Err(plain(Error::Shape));
+    }
+    let outputs = ranges(&s.outputs)?;
+    let mut statements = Buffer::new();
+    statements.text(&lead.statements);
+    let mut answer = Buffer::new();
+    for i in 0..s.outputs.len()
+        invariant outputs.len() == s.outputs.len()
+        invariant searches.len() == s.outputs.len() && s.pieces.len() >= s.outputs.len()
+    {
+        let rank = at(&ranks, i);
+        if rank >= searches[i].ranked.len() {
+            return Err(plain(Error::Shape));
+        }
+        let mut prefix = Buffer::new();
+        put_prefix(&s.names, &mut prefix);
+        prefix.uint(i as u64);
+        let prefix = closed(prefix)?;
+        let code = emit(
+            &searches[i].ranked[rank].model,
+            &lead.columns,
+            &lead.inputs,
+            outputs[i],
+            &prefix,
+        )?;
+        match code {
+            Some(e) => {
+                statements.text(&e.statements);
+                answer.text(&s.pieces[i]);
+                put_leaf(s.outputs[i].kind, &e.value, &mut answer);
+            }
+            None => {
+                let e = refuse(Error::Domain, "cannot safely emit this model");
+                return Err(e);
+            }
+        }
+    }
+    if s.pieces.len() > s.outputs.len() {
+        answer.text(&s.pieces[s.outputs.len()]);
+    }
+    let answer = closed(answer)?;
+    let mut b = Buffer::new();
+    b.text("fn candidate() {\n");
+    let statements = closed(statements)?;
+    b.text(&statements);
+    b.text(&answer);
+    b.text("\n}");
+    let text = closed(b)?;
+    Ok(Source { text: text, done: false })
+}
+
+pub fn predict(
+    searches: &[Search],
+    ranks: &[usize],
+    i: usize,
+    row: &[i64],
+    range: Bounds,
+) -> Result<Option<i64>, Failure> {
+    let rank = at(&ranks, i);
+    if i >= searches.len() || rank >= searches[i].ranked.len() {
+        return Ok(None);
+    }
+    searches[i].ranked[rank].model.predict(&row, range)
+}
+
+fn put_count(b: &mut Buffer, key: &[u8], n: u64)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    put_uint(&mut b, n);
+}
+
+fn put_maybe(b: &mut Buffer, key: &[u8], n: Option<usize>)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    match n {
+        Some(x) => put_uint(&mut b, x as u64),
+        None => put_null(&mut b),
+    }
+}
+
+fn put_score(b: &mut Buffer, key: &[u8], score: Option<Score>)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    match score {
+        Some(s) => {
+            put_map(&mut b, 3);
+            put_count(&mut b, "exact", s.exact as u64);
+            put_count(&mut b, "max_error", s.max_error);
+            put_count(&mut b, "total_error", s.total_error);
+        }
+        None => put_null(&mut b),
+    }
+}
+
+/// Append the name of a family as a text.
+fn put_architecture(b: &mut Buffer, a: Architecture, scale: bool)
+    uses alloc
+{
+    if scale && a == Architecture::Scale {
+        put_text(&mut b, "unsigned-scale");
+    } else {
+        let mut name = Buffer::new();
+        a.name(&mut name);
+        put_text(&mut b, &name.data);
+        if name.full {
+            b.full = true;
+        }
+    }
+}
+
+/// The position of the model of trial `i` in the ranking.
+fn rank_of(ranked: &[Candidate], i: usize) -> Option<usize> {
+    for k in 0..ranked.len() {
+        if ranked[k].trial == i {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn put_trial(b: &mut Buffer, t: Trial, rank: Option<usize>)
+    uses alloc
+{
+    put_map(&mut b, if t.depth_limit == None { 9 } else { 10 });
+    put_count(&mut b, "capacity", t.capacity as u64);
+    put_maybe(&mut b, "cost", t.cost);
+    match t.depth_limit {
+        Some(depth) => put_count(&mut b, "depth_limit", depth as u64),
+        None => {}
+    }
+    put_key(&mut b, "family");
+    put_architecture(&mut b, t.architecture, false);
+    put_maybe(&mut b, "rank", rank);
+    put_count(&mut b, "refit_rows", t.refit_rows as u64);
+    put_key(&mut b, "rejection");
+    match t.rejection {
+        Some(r) => {
+            let mut name = Buffer::new();
+            r.name(&mut name);
+            put_text(&mut b, &name.data);
+            if name.full {
+                b.full = true;
+            }
+        }
+        None => put_null(&mut b),
+    }
+    put_score(&mut b, "score", t.score);
+    put_maybe(&mut b, "size", t.size);
+    put_score(&mut b, "validation_before_refit", t.validation);
+}
+
+/// What the entries of a single model have besides those of a head.
+#[derive(Copy)]
+struct Whole {
+    explicit_fold: bool,
+    config: Config,
+    rows: usize,
+}
+
+fn put_requested(b: &mut Buffer, w: Whole)
+    uses alloc
+{
+    if w.explicit_fold {
+        put_text(&mut b, "fold");
+    } else {
+        put_architecture(&mut b, w.config.architecture, false);
+    }
+}
+
+fn put_whole(b: &mut Buffer, w: Whole)
+    uses alloc
+{
+    put_count(&mut b, "max_error", w.config.max_error as u64);
+    put_count(&mut b, "observations", w.rows as u64);
+}
+
+fn put_head(b: &mut Buffer, s: &Search, rank: usize, whole: Option<Whole>)
+    uses alloc
+{
+    if rank >= s.ranked.len() || s.ranked[rank].trial >= s.trials.len() {
+        b.full = true;
+        return;
+    }
+    let trial = s.ranked[rank].trial;
+    let family = s.trials[trial].architecture;
+    let own = entries(&s.ranked[rank].model);
+    match whole {
+        Some(w) => {
+            put_map(&mut b, own + 9);
+            put_parameters(&mut b, &s.ranked[rank].model, FIRST);
+            put_key(&mut b, "architecture");
+            put_requested(&mut b, w);
+        }
+        None => {
+            put_map(&mut b, own + 6);
+            put_parameters(&mut b, &s.ranked[rank].model, FIRST);
+        }
+    }
+    put_parameters(&mut b, &s.ranked[rank].model, BEFORE_FAMILY);
+    put_key(&mut b, "family");
+    put_architecture(&mut b, family, true);
+    put_parameters(&mut b, &s.ranked[rank].model, AFTER_FAMILY);
+    match whole {
+        Some(w) => put_whole(&mut b, w),
+        None => {}
+    }
+    put_parameters(&mut b, &s.ranked[rank].model, BEFORE_ROWS);
+    put_count(&mut b, "refit_rows", s.trials[trial].refit_rows as u64);
+    put_count(&mut b, "selected_trial", trial as u64);
+    put_parameters(&mut b, &s.ranked[rank].model, BEFORE_TRAINING);
+    put_count(&mut b, "training_rows", s.training_rows as u64);
+    put_parameters(&mut b, &s.ranked[rank].model, BEFORE_TRIALS);
+    put_key(&mut b, "trials");
+    put_list(&mut b, s.trials.len());
+    for i in 0..s.trials.len() {
+        put_trial(&mut b, s.trials[i], rank_of(&s.ranked, i));
+    }
+    put_count(&mut b, "validation_rows", s.validation_rows as u64);
+    put_parameters(&mut b, &s.ranked[rank].model, LAST);
+}
+
+fn put_heads(b: &mut Buffer, searches: &[Search], ranks: &[usize], w: Whole)
+    uses alloc
+{
+    if searches.len() == 1 {
+        put_head(&mut b, &searches[0], at(&ranks, 0), Some(w));
+        return;
+    }
+    put_map(&mut b, 5);
+    put_key(&mut b, "architecture");
+    put_requested(&mut b, w);
+    put_key(&mut b, "family");
+    put_text(&mut b, "product");
+    put_whole(&mut b, w);
+    put_key(&mut b, "outputs");
+    put_list(&mut b, searches.len());
+    for i in 0..searches.len() {
+        put_head(&mut b, &searches[i], at(&ranks, i), None);
+    }
+}
+
+pub fn put_model(
+    searches: &[Search],
+    ranks: &[usize],
+    config: Config,
+    rows: usize,
+    explicit_fold: bool,
+    b: &mut Buffer,
+) {
+    let mut own = Buffer::new();
+    put_heads(
+        &mut own,
+        &searches,
+        &ranks,
+        Whole { explicit_fold: explicit_fold, config: config, rows: rows },
+    );
+    b.text(&own.data);
+    if own.full {
+        b.full = true;
+    }
+}
+
+pub fn put_family(searches: &[Search], ranks: &[usize], b: &mut Buffer) {
+    let rank = at(&ranks, 0);
+    if searches.len() != 1
+        || rank >= searches[0].ranked.len()
+        || searches[0].ranked[rank].trial >= searches[0].trials.len() {
+        b.text("product");
+        return;
+    }
+    let trial = searches[0].ranked[rank].trial;
+    let family = searches[0].trials[trial].architecture;
+    if family == Architecture::Scale {
+        b.text("unsigned-scale");
+    } else {
+        family.name(&mut b);
+    }
+    match divisor(&searches[0].ranked[rank].model) {
+        Some(d) => if d >= 0 {
+            b.text(" with divisor ");
+            b.sint(d);
+        },
+        None => {}
+    }
+}

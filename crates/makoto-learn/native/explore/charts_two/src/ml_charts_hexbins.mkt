@@ -1,0 +1,103 @@
+use ml_real::max;
+use ml_vec::{filled, push};
+
+/// The cell of a honeycomb.
+#[derive(Copy)]
+struct Place {
+    row: f64,
+    col: f64,
+}
+
+/// The nearest centre in row `row` for a point in units of `wide` and `1.5 high`, and its distance.
+fn column_in(row: f64, u: f64) -> f64 {
+    let shift: f64 = if row - 2.0 * f64_floor(row / 2.0) == 1.0 { 1.0 } else { 0.0 };
+    f64_floor((u - shift) / 2.0 + 0.5)
+}
+
+fn distance(row: f64, u: f64, v: f64) -> f64 {
+    let shift: f64 = if row - 2.0 * f64_floor(row / 2.0) == 1.0 { 1.0 } else { 0.0 };
+    let dx = u - shift - 2.0 * column_in(row, u);
+    let dy = 1.5 * (v - row);
+    dx * dx + dy * dy * (4.0 / 3.0)
+}
+
+fn nearest(u: f64, v: f64) -> Place {
+    let low = f64_floor(v);
+    let row = if distance(low, u, v) <= distance(low + 1.0, u, v) { low } else { low + 1.0 };
+    Place { row: row, col: max(column_in(row, u), 0.0) }
+}
+
+/// The largest of `(x - from) / unit` over the numbers of a list.
+fn farthest(xs: &[f64], from: f64, unit: f64) -> f64 {
+    let mut far: f64 = 0.0;
+    for i in 0..xs.len() {
+        let u = (xs[i] - from) / unit;
+        if u > far {
+            far = u;
+        }
+    }
+    far
+}
+
+fn tally(cells: &mut [u32], places: &[usize]) {
+    for i in 0..places.len() {
+        let k = places[i];
+        if k < cells.len() {
+            cells[k] = cells[k] +% 1;
+        }
+    }
+}
+
+pub fn hexbins(xs: &[f64], ys: &[f64], x0: f64, y0: f64, wide: f64, high: f64) -> Result<
+    Hexbins,
+    Error,
+> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    if !(wide > 0.0) || !(high > 0.0) {
+        return Err(Error::Domain);
+    }
+    let across = f64_floor(farthest(&xs, x0, 2.0 * wide)) + 2.0;
+    let up = f64_floor(farthest(&ys, y0, 1.5 * high)) + 2.0;
+    if !(across * up <= 1e6) {
+        return Err(Error::Limit);
+    }
+    let cols = across as% usize;
+    let rows = up as% usize;
+    let mut places: Vec<usize> = vec_new();
+    for i in 0..xs.len() {
+        let u = (xs[i] - x0) / wide;
+        let v = (ys[i] - y0) / (1.5 * high);
+        if u >= 0.0 && v >= 0.0 {
+            let p = nearest(u, v);
+            push(&mut places, (p.row as% usize) *% cols +% p.col as% usize)?;
+        }
+    }
+    let mut cells = filled(rows *% cols, 0u32)?;
+    tally(&mut cells, &places);
+    gather(&cells, cols, x0, y0, wide, high)
+}
+
+fn gather(cells: &[u32], cols: usize, x0: f64, y0: f64, wide: f64, high: f64) -> Result<
+    Hexbins,
+    Error,
+>
+    uses alloc
+{
+    let mut h = Hexbins { x: vec_new(), y: vec_new(), counts: vec_new(), wide: wide, high: high };
+    if cols == 0 {
+        return Ok(h);
+    }
+    for k in 0..cells.len() {
+        if cells[k] > 0 {
+            let row = k / cols;
+            let col = k % cols;
+            let shift: f64 = if row % 2 == 1 { 1.0 } else { 0.0 };
+            push(&mut h.x, x0 + (2.0 * col as% f64 + shift) * wide)?;
+            push(&mut h.y, y0 + 1.5 * row as% f64 * high)?;
+            push(&mut h.counts, cells[k] as% f64)?;
+        }
+    }
+    Ok(h)
+}

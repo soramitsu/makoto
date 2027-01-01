@@ -1,0 +1,163 @@
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::bytes::find;
+use std::bytes::starts_with;
+use links::Links;
+use links::reachable;
+use listing::call_count;
+use listing::called;
+use listing::index;
+use note::marks;
+use note::push;
+use note::push_mark;
+use note::push_pair;
+use note::refuse;
+
+fn has(text: &[u8], part: &[u8]) -> bool {
+    find(&text,&part,0) < text.len()
+}
+
+// The symbol of the C library function fputs has a quoted name.
+fn plain(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let quoted = b"@\"\\01_fputs\"";
+    let mut out: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        if text[p] == 64 && starts_with(&text[p..text.len()],&quoted) && text.len()-p >= quoted.len() {
+            let room = vec_try_reserve(&mut out,7);
+            if !room { return None; }
+            vec_extend_from_slice(&mut out,b"@_fputs");
+            p += quoted.len();
+        } else {
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,text[p]);
+            p += 1;
+        }
+    }
+    Some(out)
+}
+
+struct Group {
+    names: Pool,
+    // One pair of caller and callee per call.
+    pairs: Vec<[usize;2]>,
+    // The bodies with a call that names no function.
+    indirect: Vec<usize>,
+    defined: Vec<bool>,
+}
+
+fn node(g: &mut Group, name: &[u8]) -> Option<usize> uses alloc {
+    let id = intern(&mut g.names,&name)?;
+    if id == g.defined.len() { push_mark(&mut g.defined,false)?; }
+    if id >= g.defined.len() { return None; }
+    Some(id)
+}
+
+fn add(g: &mut Group, name: &[u8], body: &[u8]) -> Option<()> uses alloc {
+    let from = node(&mut g,&name)?;
+    if from >= g.defined.len() { return None; }
+    g.defined[from] = true;
+    let mut found = 0usize;
+    let mut p = 0usize;
+    while p < body.len()
+        invariant found <= p
+        decreases body.len()-p
+    {
+        match called(&body,p) {
+            Some(key) => {
+                if key.start > key.end || key.end > body.len() || key.next <= p { return None; }
+                let to = node(&mut g,&body[key.start..key.end])?;
+                push_pair(&mut g.pairs,[from,to])?;
+                found += 1;
+                p = key.next;
+            },
+            None => { break; },
+        }
+    }
+    if found != call_count(&body) { push(&mut g.indirect,from)?; }
+    Some(())
+}
+
+fn links(g: &Group) -> Option<Links> uses alloc {
+    let n = g.defined.len();
+    let mut out = Links { first: vec_new(), calls: vec_new() };
+    // Pairs of one caller can come from several files.
+    for i in 0usize..n {
+        let start = out.calls.len();
+        for k in 0usize..g.pairs.len() {
+            if k >= g.pairs.len() { return None; }
+            if g.pairs[k][0] == i { push(&mut out.calls,g.pairs[k][1])?; }
+        }
+        push_pair(&mut out.first,[start,out.calls.len()])?;
+    }
+    Some(out)
+}
+
+fn push_name(rows: &mut Vec<Vec<u8>>, name: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,name);
+    Some(())
+}
+
+pub fn reach(texts: &[Vec<u8>], entries: &Pool) -> Option<Reach> {
+    if texts.len() > 16 { return None; }
+    let mut g = Group { names: pool(), pairs: vec_new(), indirect: vec_new(), defined: vec_new() };
+    for t in 0usize..texts.len() {
+        if has(&texts[t],b"@zghz3") || has(&texts[t],b"@have_exception") {
+            refuse(b"direct runtime access",b"");
+            return None;
+        }
+        let l = index(&texts[t])?;
+        for f in 0usize..l.bodies.len() {
+            if f >= l.bodies.len() { return None; }
+            let span = l.bodies[f];
+            if span[0] > span[1] || span[1] > texts[t].len() { return None; }
+            let name = entry(&l.names,f)?;
+            let body = plain(&texts[t][span[0]..span[1]])?;
+            add(&mut g,&name,&body)?;
+        }
+    }
+    for i in 0usize..size(&entries) {
+        let name = entry(&entries,i)?;
+        node(&mut g,&name)?;
+    }
+    let mut seeds = marks(g.defined.len())?;
+    for i in 0usize..size(&entries) {
+        let name = entry(&entries,i)?;
+        let id = node(&mut g,&name)?;
+        if id >= seeds.len() { return None; }
+        seeds[id] = true;
+    }
+    let l = links(&g)?;
+    if l.first.len() != seeds.len() { return None; }
+    let live = reachable(&l,&seeds)?;
+    let order = ordered(&g.names)?;
+    let mut out = Reach { count: 0, leaves: vec_new(), indirect: vec_new() };
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= live.len() || id >= g.defined.len() { return None; }
+        if !live[id] { continue; }
+        if !g.defined[id] {
+            let name = entry(&g.names,id)?;
+            push_name(&mut out.leaves,name)?;
+            continue;
+        }
+        if out.count > 1099511627776 { return None; }
+        out.count = out.count+1;
+        for k in 0usize..g.indirect.len() {
+            if k < g.indirect.len() && g.indirect[k] == id {
+                let name = entry(&g.names,id)?;
+                push_name(&mut out.indirect,name)?;
+            }
+        }
+    }
+    Some(out)
+}

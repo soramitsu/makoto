@@ -50,8 +50,9 @@ case $family in
             cp "$here/entries.json" profile
             cp "$here/equivalent.lean.inc" template
             "$entries" plan "$family" >./plan
-            MACHO_IMAGE=$reader "${PYTHON:-python3}" -IB "$here/../core_verify.py" \
-                --observe-terms image core plan >terms
+            MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(build_reader core_observer)}
+            export MAKOTO_CORE_OBSERVER
+            MAKOTO_IMAGE_READER=$reader sh "$here/../core_observe.sh" terms image core plan >terms
         fi
         "$entries" "$family" >observations
         "$emitter" observations >source ;;

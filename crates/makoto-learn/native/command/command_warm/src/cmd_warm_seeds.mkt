@@ -1,0 +1,505 @@
+use cmd_emit::emit;
+use cmd_fields::columns;
+use cmd_integer::put_decimal;
+use cmd_kind::{put_kind, range, size};
+use learn_exact::search;
+use learn_exact_model::{Config, Cut, Formula, Model, Range, score};
+use learn_exact_order::ends;
+use learn_failure::{cloned, closed, made, plain, put, refuse};
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+fn base() -> BigInt {
+    340282366920938463463374607431768211456BigInt
+}
+
+fn bounds(t: Coordinate) -> Range {
+    if t.pair { Range { min: Some(0), max: Some(base() * base() - 1) } } else { range(t.kind) }
+}
+
+fn direct(t: Coordinate, out: Coordinate, name: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if t.pair == out.pair && t.kind == out.kind {
+        return cloned::<u8>(&name);
+    }
+    let a = size(t.kind);
+    let b = size(out.kind);
+    if t.pair
+        || out.pair
+        || a == 0
+        || a > b
+        || range(t.kind).min != Some(0)
+        || range(out.kind).min != Some(0) {
+        return Ok(vec_new());
+    }
+    let mut text = Buffer::new();
+    text.byte(40);
+    text.text(&name);
+    text.text(" as ");
+    put_kind(out.kind, &mut text);
+    text.byte(41);
+    closed(text)
+}
+
+fn component(f: &mut Formula, n: usize, i: usize, coefficient: BigInt) -> Result<(), Failure>
+    uses alloc
+{
+    let mut powers = made::<u8>(n, 0)?;
+    if i >= powers.len() {
+        return Err(plain(Error::Shape));
+    }
+    powers[i] = 1;
+    put(&mut f.terms, (powers, coefficient))
+}
+
+fn projection(n: usize, i: usize) -> Result<Model, Failure>
+    uses alloc
+{
+    let mut f = Formula::constant(0);
+    component(&mut f, n, i, 1)?;
+    Model::whole(f)
+}
+
+fn add(
+    out: &mut Vec<Seed>,
+    seen: &mut Vec<Model>,
+    rows: &[Vec<BigInt>],
+    labels: &[BigInt],
+    r: Range,
+    limit: Option<BigInt>,
+    family: Family,
+    model: Model,
+    body: Vec<u8>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..seen.len() {
+        if seen[i].same(&model) {
+            return Ok(());
+        }
+    }
+    let error = score(&model, &r, &rows, &labels);
+    match limit {
+        Some(high) => {
+            if error.max_error > high {
+                return Ok(());
+            }
+        }
+        None => {}
+    }
+    put(&mut seen, model)?;
+    put(&mut out, Seed { family: family, body: body, score: error })
+}
+
+fn constant(output: Coordinate, signature: &Signature, x: BigInt) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("{ ");
+    if output.pair {
+        b.text(&signature.returned);
+        b.text(" { hi: ");
+        put_decimal(x / 340282366920938463463374607431768211456BigInt, &mut b);
+        b.text(", lo: ");
+        put_decimal(x % 340282366920938463463374607431768211456BigInt, &mut b);
+        b.text(" }");
+    } else {
+        put_decimal(x, &mut b);
+    }
+    b.text(" }");
+    closed(b)
+}
+
+fn distance(rows: &[Vec<BigInt>]) -> Option<(BigInt, BigInt)> {
+    let mut low: Option<BigInt> = None;
+    let mut high: Option<BigInt> = None;
+    for i in 0..rows.len() {
+        if rows[i].len() != 2 {
+            return None;
+        }
+        let d = rows[i][0] - rows[i][1];
+        if d < 0 {
+            let update = match low {
+                Some(x) => x < d,
+                None => true,
+            };
+            if update {
+                low = Some(d);
+            }
+        } else {
+            let update = match high {
+                Some(x) => x > d,
+                None => true,
+            };
+            if update {
+                high = Some(d);
+            }
+        }
+    }
+    match low {
+        Some(a) => match high {
+            Some(b) => Some((a, b)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn difference(a: &[u8], b: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut text = Buffer::new();
+    text.text("{ if ");
+    text.text(&a);
+    text.text(" > ");
+    text.text(&b);
+    text.text(" { ");
+    text.text(&a);
+    text.text(" - ");
+    text.text(&b);
+    text.text(" } else { 0 } }");
+    closed(text)
+}
+
+fn endpoint(a: &[u8], b: &[u8], pair: bool, first: bool) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut text = Buffer::new();
+    text.text("{ if ");
+    text.text(&a);
+    if pair {
+        text.text(".hi < ");
+        text.text(&b);
+        text.text(".hi || (");
+        text.text(&a);
+        text.text(".hi == ");
+        text.text(&b);
+        text.text(".hi && ");
+        text.text(&a);
+        text.text(".lo < ");
+        text.text(&b);
+        text.text(".lo)");
+    } else {
+        text.text(" < ");
+        text.text(&b);
+    }
+    text.text(" { ");
+    if first {
+        text.text(&a);
+    } else {
+        text.text(&b);
+    }
+    text.text(" } else { ");
+    if first {
+        text.text(&b);
+    } else {
+        text.text(&a);
+    }
+    text.text(" } }");
+    closed(text)
+}
+
+fn pair_body(signature: &Signature, inner: &[u8], b: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let mut name = Buffer::new();
+    name.text("predicted");
+    for i in 0..signature.names.len() {
+        let mut taken = false;
+        for j in 0..signature.names.len() {
+            if equal(&name.data, &signature.names[j]) {
+                taken = true;
+            }
+        }
+        if !taken {
+            break;
+        }
+        name.byte(95);
+    }
+    let name = closed(name)?;
+    b.text("{\n    let ");
+    b.text(&name);
+    b.text(" = ");
+    for i in 0..inner.len() {
+        b.byte(inner[i]);
+        if inner[i] == 10 {
+            b.text("    ");
+        }
+    }
+    b.text(";\n    if ");
+    b.text(&name);
+    b.text(" > ");
+    put_decimal(base() * base() - 1, &mut b);
+    b.text(" {\n        ");
+    b.text(&signature.returned);
+    b.text(" { hi: u128::MAX, lo: u128::MAX }\n    } else {\n        ");
+    b.text(&signature.returned);
+    b.text(" { hi: (");
+    b.text(&name);
+    b.text(" / ");
+    put_decimal(base(), &mut b);
+    b.text(") as u128, lo: (");
+    b.text(&name);
+    b.text(" % ");
+    put_decimal(base(), &mut b);
+    b.text(") as u128 }\n    }\n}");
+    Ok(())
+}
+
+fn expression(
+    inputs: &[Coordinate],
+    output: Coordinate,
+    signature: &Signature,
+    taken: &[Vec<u8>],
+    helper: &[u8],
+    m: &Model,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut kinds: Vec<Kind> = vec_new();
+    let mut paths: Vec<Vec<u8>> = vec_new();
+    for i in 0..inputs.len() {
+        if i >= signature.names.len() {
+            return Err(plain(Error::Shape));
+        }
+        let t = inputs[i];
+        put(&mut kinds, t.kind)?;
+        let mut b = Buffer::new();
+        if t.pair {
+            b.text("((");
+            b.text(&signature.names[i]);
+            b.text(".hi as BigUint) * ");
+            put_decimal(base(), &mut b);
+            b.text("BigUint + (");
+            b.text(&signature.names[i]);
+            b.text(".lo as BigUint))");
+        } else {
+            b.text(&signature.names[i]);
+        }
+        let path = closed(b)?;
+        put(&mut paths, path)?;
+    }
+    let mut l = columns(&kinds, output.kind, 1)?;
+    l.inputs.paths = paths;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0..taken.len() {
+        let name = cloned::<u8>(&taken[i])?;
+        put(&mut names, name)?;
+    }
+    let mut models: Vec<Model> = vec_new();
+    let model = m.copied()?;
+    put(&mut models, model)?;
+    let emitted = emit(&l, &signature, &helper, &mut names, &models)?;
+    let mut b = Buffer::new();
+    if output.pair {
+        pair_body(&signature, &emitted.body, &mut b)?;
+    } else {
+        b.text(&emitted.body);
+    }
+    b.text(&emitted.helpers);
+    closed(b)
+}
+
+fn simple(
+    out: &mut Vec<Seed>,
+    seen: &mut Vec<Model>,
+    inputs: &[Coordinate],
+    output: Coordinate,
+    signature: &Signature,
+    rows: &[Vec<BigInt>],
+    labels: &[BigInt],
+    family: Family,
+    limit: Option<BigInt>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let r = bounds(output);
+    let n = inputs.len();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        if i >= signature.names.len() {
+            return Err(plain(Error::Shape));
+        }
+        let name = direct(inputs[i], output, &signature.names[i])?;
+        if name.len() > 0 {
+            let mut b = Buffer::new();
+            b.text("{ ");
+            b.text(&name);
+            b.text(" }");
+            let code = closed(b)?;
+            let m = projection(n, i)?;
+            add(&mut out, &mut seen, &rows, &labels, r, limit, Family::Affine, m, code)?;
+        }
+        put(&mut names, name)?;
+    }
+    if names.len() != 2 || names[0].len() == 0 || names[1].len() == 0 {
+        return Ok(());
+    }
+    if r.min == Some(0) && !output.pair {
+        for i in 0..2usize {
+            let mut f = Formula::constant(0);
+            component(&mut f, 2, i, 1)?;
+            component(&mut f, 2, 1 - i, -1)?;
+            let model = Model::whole(f)?;
+            if names.len() != 2 {
+                return Err(plain(Error::Shape));
+            }
+            let code = difference(&names[i], &names[1 - i])?;
+            add(&mut out, &mut seen, &rows, &labels, r, limit, Family::Affine, model, code)?;
+        }
+    }
+    if family != Family::Auto {
+        return Ok(());
+    }
+    let gap = match distance(&rows) {
+        Some(g) => g,
+        None => {
+            return Ok(());
+        }
+    };
+    for i in 0..2usize {
+        let mut weights: Vec<BigInt> = vec_new();
+        put(&mut weights, 1)?;
+        put(&mut weights, -1)?;
+        let cut = Cut { weights: weights, limit: 0, gap: gap };
+        let below = projection(2, i)?;
+        let above = projection(2, 1 - i)?;
+        let model = Model::split(cut, below, above)?;
+        if names.len() != 2 {
+            return Err(plain(Error::Shape));
+        }
+        let code = endpoint(&names[0], &names[1], output.pair, i == 0)?;
+        add(&mut out, &mut seen, &rows, &labels, r, limit, Family::Piecewise, model, code)?;
+    }
+    Ok(())
+}
+
+fn before(a: &Seed, b: &Seed) -> bool {
+    if a.score.total_error != b.score.total_error {
+        return a.score.total_error < b.score.total_error;
+    }
+    if a.score.max_error != b.score.max_error {
+        return a.score.max_error < b.score.max_error;
+    }
+    a.body.len() < b.body.len()
+}
+
+fn rank(items: &[Seed]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    for i in 0..items.len() {
+        let mut at = order.len();
+        put(&mut order, i)?;
+        for j in 0..order.len() {
+            if at == 0 || at >= order.len() {
+                break;
+            }
+            let other = order[at - 1];
+            if other >= items.len() || !before(&items[i], &items[other]) {
+                break;
+            }
+            order[at] = other;
+            at -= 1;
+            if at >= order.len() {
+                return Err(plain(Error::Shape));
+            }
+            order[at] = i;
+        }
+    }
+    Ok(order)
+}
+
+pub fn seeds(
+    inputs: &[Coordinate],
+    output: Coordinate,
+    signature: &Signature,
+    taken: &[Vec<u8>],
+    helper: &[u8],
+    modern: bool,
+    rows: &[Vec<BigInt>],
+    labels: &[BigInt],
+    family: Family,
+    limit: Option<BigInt>,
+) -> Result<Seeds, Failure> {
+    if rows.len() == 0
+        || rows.len() != labels.len()
+        || inputs.len() == 0
+        || inputs.len() > 16
+        || inputs.len() != signature.names.len() {
+        return Err(plain(Error::Shape));
+    }
+    if family != Family::Auto && family != Family::Constant && family != Family::Affine {
+        return Err(plain(Error::Domain));
+    }
+    let r = bounds(output);
+    if output.pair && output.kind != Kind::BigUint {
+        return Err(plain(Error::Shape));
+    }
+    for i in 0..inputs.len() {
+        if inputs[i].pair && inputs[i].kind != Kind::BigUint {
+            return Err(plain(Error::Shape));
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].len() != inputs.len() || !r.contains(labels[i]) {
+            return Err(plain(Error::Shape));
+        }
+    }
+    // Only accepted models participate in duplicate detection. The caller
+    // needs their ordered helper bodies and scores, not the fitting graphs.
+    let mut seen: Vec<Model> = vec_new();
+    let mut out: Vec<Seed> = vec_new();
+    if family != Family::Affine {
+        let span = ends(&labels);
+        let middle = span.0 + (span.1 - span.0) / 2;
+        let model = Model::whole(Formula::constant(middle))?;
+        let code = constant(output, &signature, middle)?;
+        add(&mut out, &mut seen, &rows, &labels, r, limit, Family::Constant, model, code)?;
+    }
+    if family != Family::Constant {
+        simple(&mut out, &mut seen, &inputs, output, &signature, &rows, &labels, family, limit)?;
+        if modern {
+            let max = match limit {
+                Some(m) => m,
+                None => 0,
+            };
+            let config = Config {
+                max_error: max,
+                family: Family::Affine,
+                accurate: true,
+                range: r,
+            };
+            let fitted = search(&rows, &labels, &config)?;
+            for i in 0..fitted.candidates.len() {
+                if i >= fitted.candidates.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let model = fitted.candidates[i].model.copied()?;
+                let code = expression(&inputs, output, &signature, &taken, &helper, &model)?;
+                add(
+                    &mut out,
+                    &mut seen,
+                    &rows,
+                    &labels,
+                    r,
+                    limit,
+                    fitted.candidates[i].family,
+                    model,
+                    code,
+                )?;
+            }
+        }
+    }
+    if out.len() == 0 {
+        return Err(
+            refuse(
+                Error::Domain,
+                "no wide seed met the training error budget for this architecture and language profile",
+            ),
+        );
+    }
+    let ranks = rank(&out)?;
+    Ok(Seeds { fitted: out, ranks: ranks })
+}

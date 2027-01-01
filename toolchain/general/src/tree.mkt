@@ -1,0 +1,241 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::chain;
+
+// The syntax tree. Every node has the same words. Children are linked in
+// evaluation order, so a pass can visit them without knowing the kind. The
+// words A to D belong to the kind and are listed beside it.
+
+pub const KIND: usize = 0;
+pub const AT: usize = 1;
+pub const FIRST: usize = 2;
+pub const NEXT: usize = 3;
+pub const LAST: usize = 4;
+pub const TYPE: usize = 5;
+pub const A: usize = 6;
+pub const B: usize = 7;
+pub const C: usize = 8;
+pub const D: usize = 9;
+// One for an expression in parentheses, plus two when something below the node
+// writes to a place.
+pub const NOTE: usize = 10;
+// The parent, the context in which the node stands, and two words for what the
+// checker finds out about it.
+pub const UP: usize = 11;
+pub const MODE: usize = 12;
+pub const INFO: usize = 13;
+pub const SORT: usize = 14;
+// The type that the surroundings expect, or zero.
+pub const WANT: usize = 15;
+// The depth of an expression that is computed without a statement of its own
+// in C, and zero for any other. A word that the back end uses for the node.
+pub const QUIET: usize = 16;
+pub const HELD: usize = 17;
+pub const NODE_SIZE: usize = 18;
+
+pub const NOTHING: usize = 1;               // an absent optional part
+// Types.
+pub const TYPE_NAME: usize = 2;             // A, B, C path, children are type arguments
+pub const TYPE_REF: usize = 3;              // A 1 for mut, child
+pub const TYPE_SLICE: usize = 4;            // child
+pub const TYPE_ARRAY: usize = 5;            // element, length expression
+pub const TYPE_TUPLE: usize = 6;            // elements, none for the unit type
+// Patterns.
+pub const ANY: usize = 7;                   // the wildcard
+pub const BINDING: usize = 8;               // A name, B 1 for mut, D binding record
+pub const NUMBER_PATTERN: usize = 9;        // A number token, B 1 when negative
+pub const BOOL_PATTERN: usize = 10;         // A value
+pub const RANGE_PATTERN: usize = 11;        // two numbers
+pub const VARIANT_PATTERN: usize = 12;      // A, B, C path, D 1 with named fields, 3 also with `..`; children
+pub const FIELD_PATTERN: usize = 13;        // A name, child
+pub const TUPLE_PATTERN: usize = 14;        // children
+pub const EITHER: usize = 15;               // alternatives
+// Expressions.
+pub const NUMBER: usize = 16;               // A token, B 1 when a minus sign belongs to it
+pub const FLOAT: usize = 17;                // A token, B 1 when a minus sign belongs to it
+pub const STRING: usize = 18;               // A token
+pub const BYTES: usize = 19;                // A token
+pub const BOOL: usize = 20;                 // A value
+pub const UNIT: usize = 21;
+pub const NAME: usize = 22;                 // A, B, C path, D meaning, children are type arguments
+pub const CALL: usize = 23;                 // callee, arguments
+pub const METHOD: usize = 24;               // A name, B type argument count, receiver, type arguments, arguments
+pub const FIELD: usize = 25;                // A name, base
+pub const ELEMENT: usize = 26;              // A position token of a tuple field, base
+pub const INDEX: usize = 27;                // base, position
+pub const SLICE: usize = 28;                // base, start or NOTHING, end or NOTHING
+pub const BORROW: usize = 29;               // A 1 for mut, place
+pub const UNARY: usize = 30;                // A operator token kind, operand
+pub const BINARY: usize = 31;               // A operator token kind, two operands
+pub const CHAIN: usize = 32;                // first operand, then LINK children
+pub const LINK: usize = 33;                 // A comparison, operand
+pub const CAST: usize = 34;                 // A 1 when wrapping, operand, type
+pub const TUPLE: usize = 35;                // elements
+pub const ARRAY: usize = 36;                // elements
+pub const REPEAT: usize = 37;               // element, length
+pub const RECORD: usize = 38;               // NAME, then FIELD_VALUE children
+pub const FIELD_VALUE: usize = 39;          // A name, value
+pub const IF: usize = 40;                   // condition, block, optional alternative
+pub const MATCH: usize = 41;                // A 1 for if let, scrutinee, ARM children
+pub const ARM: usize = 42;                  // pattern, value
+pub const BLOCK: usize = 43;                // A 1 with a tail, statements
+pub const UNREACHABLE: usize = 44;
+pub const TRY: usize = 45;                  // operand
+pub const OLD: usize = 46;                  // operand
+pub const RESULT: usize = 47;
+pub const VIEW: usize = 48;                 // operand
+pub const DEREF: usize = 49;                // operand
+pub const FORALL: usize = 50;               // BINDER children, body
+pub const EXISTS: usize = 51;               // BINDER children, body
+pub const BINDER: usize = 52;               // A name, B 1 for a range, D binding record, type or two ends
+// Statements.
+pub const LET: usize = 53;                  // A 2 ghost, 4 with else; pattern, type or NOTHING, value, else block
+pub const ASSIGN: usize = 54;               // A operator token kind, place, value
+pub const EVALUATE: usize = 55;             // A 1 without a semicolon, 2 as the tail; expression
+pub const RETURN: usize = 56;               // optional value
+pub const BREAK: usize = 57;
+pub const CONTINUE: usize = 58;
+pub const WHILE: usize = 59;                // condition, CLAUSES, body
+pub const LOOP: usize = 60;                 // CLAUSES, body
+pub const FOR: usize = 61;                  // A 1 inclusive, 2 over a borrowed place, 4 mutable; pattern, ends or place, CLAUSES, body
+pub const PROOF: usize = 62;                // block
+pub const ASSERT: usize = 63;               // A 1 with a proof block, 2 with a named hint; condition, block or names
+pub const ASSUME: usize = 64;               // condition
+// Clauses.
+pub const CLAUSES: usize = 65;              // children in source order
+pub const REQUIRES: usize = 66;             // expression
+pub const ENSURES: usize = 67;              // expression
+pub const INVARIANT: usize = 68;            // expression
+pub const DECREASES: usize = 69;            // expressions
+pub const USES: usize = 70;                 // A set of effects
+// Items. A flags, B name, C item record.
+pub const FN: usize = 71;                   // GENERICS, PARAMS, RETURNS, CLAUSES, optional BLOCK
+pub const SPEC_FN: usize = 72;              // as FN
+pub const LEMMA: usize = 73;                // as FN
+pub const AXIOM: usize = 74;                // as FN
+pub const GENERICS: usize = 75;             // PARAMETER children
+pub const PARAMETER: usize = 76;            // A 1 for const, B name, bounds as TYPE_NAME
+pub const PARAMS: usize = 77;               // PARAM children
+pub const PARAM: usize = 78;                // A 1 ghost, 2 self; B name; type
+pub const RETURNS: usize = 79;              // optional type
+pub const STRUCT: usize = 80;               // GENERICS, MEMBER children
+pub const MEMBER: usize = 81;               // A 1 public, B name or position, type
+pub const ENUM: usize = 82;                 // GENERICS, VARIANT children
+pub const VARIANT: usize = 83;              // A 1 positional, 2 named; B name; MEMBER children
+pub const ALIAS: usize = 84;                // GENERICS, type, optional predicate
+pub const CONST: usize = 85;                // type, value
+pub const USE: usize = 86;                  // A module, NAME children with the imported items in A
+pub const MOD: usize = 87;                  // A module
+pub const TRAIT: usize = 88;                // GENERICS, PARAMETER with the supertraits, members
+pub const IMPL: usize = 89;                 // A 1 with a trait, optional trait TYPE_NAME, type, members
+pub const EXAMPLE: usize = 90;              // A 1 admits, 2 forbids, 3 ==, 4 !=; NAME, EXAMPLE_ARGUMENT children, outcome
+pub const EXAMPLE_ARGUMENT: usize = 91;     // value, optional value after the call
+pub const PROGRAM: usize = 98;              // SECTION children
+pub const SECTION: usize = 99;              // A name, B 1 implementation, 2 companion, 3 proof; items
+
+// Flags of an item.
+pub const PUBLIC: usize = 1;
+pub const COPY: usize = 2;
+pub const TESTING: usize = 4;
+pub const CONTRACT_ONLY: usize = 8;
+pub const INLINED: usize = 16;
+
+pub fn node(m: &mut Vec<usize>, kind: usize, at: usize) -> usize {
+    let made: usize = take(&mut m, NODE_SIZE);
+    put(&mut m, made, KIND, kind);
+    put(&mut m, made, AT, at);
+    return made;
+}
+
+pub fn adopt(m: &mut [usize], parent: usize, child: usize) {
+    if child != 0 {
+        chain(&mut m, parent, FIRST, LAST, NEXT, child);
+        put(&mut m, child, UP, parent);
+    }
+}
+
+pub fn up(m: &[usize], n: usize) -> usize { return get(&m, n, UP); }
+
+// Record a fault at the token of a node.
+pub fn blame(m: &mut [usize], reason: usize, n: usize) {
+    let token: usize = get(&m, n, AT);
+    arena::fail(&mut m, reason, token);
+}
+
+pub fn kind(m: &[usize], n: usize) -> usize { return get(&m, n, KIND); }
+
+pub fn first(m: &[usize], n: usize) -> usize { return get(&m, n, FIRST); }
+
+pub fn next(m: &[usize], n: usize) -> usize { return get(&m, n, NEXT); }
+
+pub fn second(m: &[usize], n: usize) -> usize { return get(&m, get(&m, n, FIRST), NEXT); }
+
+pub fn third(m: &[usize], n: usize) -> usize { return get(&m, second(&m, n), NEXT); }
+
+pub fn last(m: &[usize], n: usize) -> usize { return get(&m, n, LAST); }
+
+// The bit of an effect in a set, by its position in the list of effects.
+pub fn effect(position: usize) -> usize {
+    if position == 0 { return 1; }
+    if position == 1 { return 2; }
+    if position == 2 { return 4; }
+    if position == 3 { return 8; }
+    if position == 4 { return 16; }
+    if position == 5 { return 32; }
+    if position == 6 { return 64; }
+    return 128;
+}
+
+// Whether a flag bit is set. Every flag is a power of two.
+pub fn has(set: usize, flag: usize) -> bool { return (set & flag) != 0; }
+
+// The child of a function node with a given kind, or zero.
+pub fn part(m: &[usize], n: usize, wanted: usize) -> usize {
+    let mut child: usize = first(&m, n);
+    let mut fuel: usize = m.len();
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if kind(&m, child) == wanted { return child; }
+        child = next(&m, child);
+    }
+    return 0;
+}
+
+// The node after `n` and everything below it, among those below `root`.
+pub fn beside(m: &[usize], n: usize, root: usize) -> usize {
+    let mut at: usize = n;
+    let mut fuel: usize = m.len();
+    while at != root && next(&m, at) == 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        at = up(&m, at);
+    }
+    if at == root { return 0; }
+    return next(&m, at);
+}
+
+// The node that a walk over `root` visits after `n`, parents first.
+pub fn following(m: &[usize], n: usize, root: usize) -> usize {
+    let child: usize = first(&m, n);
+    if child != 0 { return child; }
+    return beside(&m, n, root);
+}
+
+pub fn child_count(m: &[usize], n: usize) -> usize {
+    let mut child: usize = first(&m, n);
+    let mut fuel: usize = m.len();
+    let mut count: usize = 0;
+    while child != 0 && fuel > 0
+        invariant count + fuel <= m.len()
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        count = count + 1;
+        child = next(&m, child);
+    }
+    return count;
+}

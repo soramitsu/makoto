@@ -1,0 +1,98 @@
+use cmd_dynamic::Source;
+use cmd_outcome::Layout;
+use cmd_structured::Inputs;
+use cmd_value::Value;
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Graphs whose vertices and edges have features. A row of a file has its graph vertex by vertex,
+// and the function takes one slice for each feature.
+
+/// What a function of a graph takes and returns.
+pub struct Form {
+    /// The features of a vertex, from 1 to 8, and those of an edge.
+    pub nodes: usize,
+    pub edges: usize,
+    /// Whether the last parameter is a vertex.
+    pub rooted: bool,
+    /// Whether the last parameter is a number of steps.
+    pub steps: bool,
+    /// `None` for a byte at the root.
+    pub layout: Option<Layout>,
+}
+
+/// The form of the function that the host described, or `None` when it reads no graph.
+pub fn form(v: &Value) -> Result<Option<Form>, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> result == Ok(None);
+
+example form(Value { bytes: [], nodes: [] }) == Ok(None);
+example form(Value { bytes: [], nodes: [] }) != Err(Failure { kind: Error::Shape, text: [] });
+
+/// Whether the vertices have one feature, the edges none, and the result is a byte. Then the whole
+/// learner for such graphs applies.
+pub fn plain_byte(f: &Form) -> bool
+    ensures f.edges > 0 ==> !result;
+
+example plain_byte(Form { nodes: 1, edges: 1, rooted: true, steps: false, layout: None }) == false;
+example plain_byte(Form { nodes: 1, edges: 1, rooted: true, steps: false, layout: None }) != true;
+
+/// Whether the last parameter of the described function is a number of steps, for a function with
+/// a vector of rows.
+pub fn stepped(v: &Value) -> bool
+    ensures v.nodes.len() == 0 ==> !result;
+
+example stepped(Value { bytes: [], nodes: [] }) == false;
+example stepped(Value { bytes: [], nodes: [] }) != true;
+
+/// The number of steps in the row at node `k` of a file, which is row `i`.
+pub fn number_of_steps(v: &Value, k: usize, i: usize) -> Result<u64, Failure>
+    uses alloc
+    ensures k >= v.nodes.len() ==> is_err(result);
+
+example number_of_steps(Value { bytes: [], nodes: [] }, 0, 3) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example number_of_steps(Value { bytes: [], nodes: [] }, 0, 3) forbids Ok(0);
+
+/// The rows as the learners read them, and as the host does.
+pub struct Graphs {
+    pub graphs: Vec<Graph>,
+    pub inputs: Option<Inputs>,
+}
+
+/// The rows of a list. A graph with one feature of its vertices may list the bytes themselves.
+/// `generated` says that no file has them.
+pub fn decoded(f: &Form, v: &Value, generated: bool) -> Result<Graphs, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0
+        ==> match result {
+            Ok(g) => g.graphs.len() == 0,
+            Err(_) => true,
+        };
+
+example decoded(
+    Form { nodes: 1, edges: 0, rooted: true, steps: false, layout: None },
+    Value { bytes: [], nodes: [] },
+    false,
+) admits Ok(Graphs { graphs: [], inputs: None });
+example decoded(
+    Form { nodes: 1, edges: 0, rooted: true, steps: false, layout: None },
+    Value { bytes: [], nodes: [] },
+    false,
+) forbids Ok(
+    Graphs { graphs: [Graph { nodes: [], edges: [], edge_features: [], root: 0 }], inputs: None },
+);
+
+/// Read or generate the rows. No form is an error.
+pub fn load(f: &Option<Form>, from: Source) -> Result<Graphs, Failure>
+    uses alloc
+    ensures match f {
+        Some(_) => true,
+        None => is_err(result),
+    };
+
+example load(None, Source::Neither) admits Err(Failure { kind: Error::Shape, text: [] });
+example load(None, Source::Neither) forbids Ok(Graphs { graphs: [], inputs: None });

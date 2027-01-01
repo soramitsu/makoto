@@ -1,0 +1,337 @@
+use ml_depend_centred::{centred, complete};
+use ml_depend_graph::{continued, edges, limits_default, sparse_inverse};
+use ml_log::ln;
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_cells::{cell_fits, read_column, write_column};
+use ml_matrix_gram::fill_gram;
+use ml_matrix_parts::take_rows;
+use ml_random::seeded;
+use ml_real::{INFINITY, NAN};
+use ml_select::Plan;
+use ml_select_folds::{Folds, k_fold};
+use ml_vec::{extend, filled, push};
+use ml_vector::{all_finite, norm, scale};
+
+fn largest_beside(s: &Matrix) -> f64 {
+    let mut most = 0.0;
+    if !is_valid(&s) || s.rows != s.cols {
+        return NAN;
+    }
+    let n = s.rows;
+    for i in 0..n {
+        for j in 0..i {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let v = f64_abs(s.data[i * n + j]);
+            if v > most {
+                most = v;
+            }
+        }
+    }
+    most
+}
+
+pub fn penalties(s: &Matrix, count: usize, least: f64) -> Result<Vec<f64>, Error> {
+    let most = largest_beside(&s);
+    if !(most > 0.0 && most < INFINITY) || !(least > 0.0 && least < 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut out: Vec<f64> = vec_new();
+    let steps = if count > 1 { count as% f64 - 1.0 } else { 1.0 };
+    for k in 0..count {
+        let share = ml_exp::exp(ln(least) * (k as% f64 / steps));
+        push(&mut out, most * share)?;
+    }
+    Ok(out)
+}
+
+fn falls(penalties: &[f64]) -> bool {
+    for k in 0..penalties.len() {
+        if k > 0 && !(penalties[k] < penalties[k - 1]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn begun() -> Result<Path, Error>
+    uses alloc
+{
+    let mut starts: Vec<usize> = vec_new();
+    push(&mut starts, 0)?;
+    Ok(
+        Path {
+            penalties: vec_new(),
+            edges: vec_new(),
+            starts: starts,
+            likelihoods: vec_new(),
+            violation: 0.0,
+            converged: true,
+        },
+    )
+}
+
+fn add(p: &mut Path, g: &Graph) -> Result<(), Error>
+    uses alloc
+{
+    let own = edges(&g)?;
+    for k in 0..own.len() {
+        if k < own.len() {
+            push(&mut p.edges, own[k])?;
+        }
+    }
+    let end = p.edges.len();
+    push(&mut p.starts, end)?;
+    push(&mut p.penalties, g.penalty)?;
+    push(&mut p.likelihoods, g.log_determinant - g.trace)?;
+    if g.violation > p.violation || g.violation != g.violation {
+        p.violation = g.violation;
+    }
+    p.converged = p.converged && g.converged;
+    Ok(())
+}
+
+pub fn path(s: &Matrix, penalties: &[f64], o: Limits) -> Result<Path, Error> {
+    if !falls(&penalties) {
+        return Err(Error::Domain);
+    }
+    let mut p = begun()?;
+    if penalties.len() == 0 {
+        return Ok(p);
+    }
+    let mut g = sparse_inverse(&s, penalties[0], o)?;
+    add(&mut p, &g)?;
+    for k in 1..penalties.len() {
+        g = continued(&s, penalties[k], &g, o)?;
+        add(&mut p, &g)?;
+    }
+    Ok(p)
+}
+
+/// The place of the least score. A NaN is never chosen.
+fn least(scores: &[f64]) -> usize {
+    let mut place: usize = 0;
+    let mut best = INFINITY;
+    for k in 0..scores.len() {
+        if scores[k] < best {
+            best = scores[k];
+            place = k;
+        }
+    }
+    place
+}
+
+/// The means and the lengths of the columns of a centred table.
+struct Units {
+    means: Vec<f64>,
+    deviations: Vec<f64>,
+}
+
+/// The correlations of the columns, with the means and the standard deviations by the divisor `n`.
+fn correlations(x: &Matrix, u: &mut Units) -> Result<Matrix, Error>
+    uses alloc
+{
+    let c = centred(&x)?;
+    let (n, p) = (x.rows, x.cols);
+    let mut z = copied(&c.z)?;
+    let mut w = filled(n, 0.0)?;
+    if !is_valid(&z) || z.rows != n || z.cols != p || c.exponents.len() != p || c.means.len() != p {
+        return Err(Error::Shape);
+    }
+    let mut flat = false;
+    for j in 0..p
+        invariant z.data.len() == n * p
+        invariant w.len() == n
+    {
+        read_column(&z.data, n, p, j, &mut w);
+        let size = norm(&w);
+        flat = flat || !(size > 0.0);
+        scale(1.0 / size, &mut w);
+        write_column(&mut z.data, n, p, j, &w);
+        if j < c.means.len() && j < c.exponents.len() {
+            push(&mut u.means, c.means[j])?;
+            push(&mut u.deviations, ml_real::ldexp(size / f64_sqrt(n as% f64), c.exponents[j]))?;
+        }
+    }
+    if flat {
+        return Err(Error::Domain);
+    }
+    let mut s = zeros(p, p)?;
+    fill_gram(&z.data, n, p, &mut s.data);
+    Ok(s)
+}
+
+fn put_standard(w: &mut [f64], mean: f64, divisor: f64)
+    ensures w.len() == old(w).len()
+{
+    for i in 0..w.len()
+        invariant w.len() == old(w).len()
+    {
+        let v = (w[i] - mean) / divisor;
+        w[i] = v;
+    }
+}
+
+/// The mean of the products of the columns of `x` after the means and deviations in `u` are taken out.
+fn against(x: &Matrix, u: &Units) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut z = copied(&x)?;
+    let (n, p) = (x.rows, x.cols);
+    let mut w = filled(n, 0.0)?;
+    if !is_valid(&z)
+        || z.rows != n
+        || z.cols != p
+        || u.means.len() != p
+        || u.deviations.len() != p {
+        return Err(Error::Shape);
+    }
+    let size = f64_sqrt(n as% f64);
+    for j in 0..p
+        invariant z.data.len() == n * p
+        invariant w.len() == n
+    {
+        read_column(&z.data, n, p, j, &mut w);
+        put_standard(&mut w, u.means[j], u.deviations[j] * size);
+        write_column(&mut z.data, n, p, j, &w);
+    }
+    let mut s = zeros(p, p)?;
+    fill_gram(&z.data, n, p, &mut s.data);
+    Ok(s)
+}
+
+fn sum_products(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() == b.len() { ml_vector::dot(&a, &b) } else { NAN }
+}
+
+/// Add the criterion for the rows of one fold to `scores`, multiplied by `share`.
+fn add_fold(
+    x: &Matrix,
+    train: &[usize],
+    test: &[usize],
+    penalties: &[f64],
+    o: Limits,
+    scores: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires scores.len() == penalties.len()
+    ensures scores.len() == old(scores).len()
+{
+    let a = take_rows(&x, &train)?;
+    let b = take_rows(&x, &test)?;
+    let mut u = Units { means: vec_new(), deviations: vec_new() };
+    let s = correlations(&a, &mut u)?;
+    let t = against(&b, &u)?;
+    if penalties.len() == 0 {
+        return Ok(());
+    }
+    let share = test.len() as% f64 / (x.rows as% f64);
+    let mut g = sparse_inverse(&s, penalties[0], o)?;
+    for k in 0..penalties.len()
+        invariant scores.len() == penalties.len()
+    {
+        if k > 0 {
+            g = continued(&s, penalties[k], &g, o)?;
+        }
+        let loss = sum_products(&t.data, &g.precision.data) - g.log_determinant;
+        scores[k] = scores[k] + share * loss;
+    }
+    Ok(())
+}
+
+fn by_folds(x: &Matrix, penalties: &[f64], folds: usize, seed: u64, o: Limits) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    let f = k_fold(x.rows, folds, &mut r)?;
+    let mut scores = filled(penalties.len(), 0.0)?;
+    for i in 0..folds
+        invariant scores.len() == penalties.len()
+    {
+        let part = f.split(i)?;
+        add_fold(&x, &part.train, &part.test, &penalties, o, &mut scores)?;
+    }
+    Ok(scores)
+}
+
+fn extended(p: &Path, rows: usize, cols: usize, gamma: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let n = rows as% f64;
+    let price = ln(n) + 4.0 * gamma * ln(cols as% f64);
+    for k in 0..p.likelihoods.len() {
+        if k + 1 < p.starts.len() {
+            let e = (p.starts[k + 1] -% p.starts[k]) as% f64;
+            push(&mut out, e * price - n * p.likelihoods[k])?;
+        }
+    }
+    Ok(out)
+}
+
+fn scored(x: &Matrix, p: &Path, penalties: &[f64], how: Choice, o: Limits) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    match how {
+        Choice::Extended(g) => {
+            if !(g >= 0.0 && g <= 1.0) {
+                return Err(Error::Domain);
+            }
+            extended(&p, x.rows, x.cols, g)
+        }
+        Choice::Folds(k, seed) => by_folds(&x, &penalties, k, seed, o),
+    }
+}
+
+fn chosen_from(x: &Matrix, s: &Matrix, penalties: &[f64], how: Choice, o: Limits) -> Result<
+    Chosen,
+    Error,
+>
+    uses alloc
+{
+    let p = path(&s, &penalties, o)?;
+    let scores = scored(&x, &p, &penalties, how, o)?;
+    let place = least(&scores);
+    if place >= penalties.len() {
+        return Err(Error::Domain);
+    }
+    let g = sparse_inverse(&s, penalties[place], o)?;
+    Ok(Chosen { graph: g, path: p, scores: scores, place: place, used: x.rows, missing: 0 })
+}
+
+/// The complete rows, at least three.
+fn usable(x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let kept = complete(&x)?;
+    if kept.len() < 3 {
+        return Err(Error::Domain);
+    }
+    take_rows(&x, &kept)
+}
+
+pub fn chosen(x: &Matrix, penalties: &[f64], how: Choice, o: Limits) -> Result<Chosen, Error> {
+    let own = usable(&x)?;
+    let mut u = Units { means: vec_new(), deviations: vec_new() };
+    let s = correlations(&own, &mut u)?;
+    let mut c = chosen_from(&own, &s, &penalties, how, o)?;
+    c.missing = x.rows -% own.rows;
+    Ok(c)
+}
+
+pub fn graph(x: &Matrix, how: Choice) -> Result<Chosen, Error> {
+    let own = usable(&x)?;
+    let mut u = Units { means: vec_new(), deviations: vec_new() };
+    let s = correlations(&own, &mut u)?;
+    let l = penalties(&s, 30, 0.05)?;
+    let mut c = chosen_from(&own, &s, &l, how, limits_default())?;
+    c.missing = x.rows -% own.rows;
+    Ok(c)
+}

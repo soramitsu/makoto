@@ -1,0 +1,114 @@
+use ml_matrix::is_valid;
+use ml_model_frame::is_shaped;
+use ml_real::{NAN, from_order_key, order_key};
+use ml_vec::{filled, product, push, row_fits};
+
+fn keys_of(v: &[f64]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..v.len() {
+        push(&mut out, order_key(v[i]))?;
+    }
+    Ok(out)
+}
+
+pub fn sort_numbers(v: &mut [f64]) -> Result<(), Error> {
+    let mut keys = keys_of(&v)?;
+    ml_sort::sort(&mut keys)?;
+    for i in 0..v.len() {
+        if i < keys.len() {
+            v[i] = from_order_key(keys[i]);
+        }
+    }
+    Ok(())
+}
+
+pub fn order_of(v: &[f64]) -> Result<Vec<usize>, Error> {
+    let keys = keys_of(&v)?;
+    ml_sort::argsort(&keys)
+}
+
+pub fn middle_of(v: &[f64]) -> f64 {
+    let n = v.len();
+    if n == 0 {
+        return NAN;
+    }
+    let (a, b) = (v[(n - 1) / 2], v[n / 2]);
+    if a == b { a } else { 0.5 * a + 0.5 * b }
+}
+
+fn fill_means(
+    x: &[f64],
+    n: usize,
+    p: usize,
+    coefficients: &[f64],
+    kept: &[usize],
+    aliased: &[usize],
+    aliases: &[f64],
+    root: &[f64],
+    picked: &mut [f64],
+    spare: &mut [f64],
+    out: &mut [f64],
+)
+    requires x.len() == n * p && out.len() == n
+    requires aliases.len() == aliased.len() * kept.len()
+    requires root.len() == kept.len() * kept.len()
+    requires picked.len() == kept.len() && spare.len() == kept.len()
+{
+    for i in 0..n
+        invariant out.len() == n && picked.len() == kept.len() && spare.len() == kept.len()
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let v = ml_model_row::evaluate(
+            &x[i * p..i * p + p],
+            &kept,
+            &aliased,
+            &aliases,
+            &coefficients,
+            &root,
+            &mut picked,
+            &mut spare,
+        );
+        out[i] = if v.determined { v.mean } else { NAN };
+    }
+}
+
+pub fn means(
+    x: &Matrix,
+    coefficients: &[f64],
+    kept: &[usize],
+    aliased: &[usize],
+    aliases: &Matrix,
+) -> Result<Vec<f64>, Error> {
+    let k = kept.len();
+    if !is_valid(&x) || !is_shaped(&aliases, aliased.len(), k) || coefficients.len() != x.cols {
+        return Err(Error::Shape);
+    }
+    let size = match product(k, k) {
+        Some(v) => v,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let root = filled(size, 0.0)?;
+    let mut picked = filled(k, 0.0)?;
+    let mut spare = filled(k, 0.0)?;
+    let mut out = filled(x.rows, 0.0)?;
+    fill_means(
+        &x.data,
+        x.rows,
+        x.cols,
+        &coefficients,
+        &kept,
+        &aliased,
+        &aliases.data,
+        &root,
+        &mut picked,
+        &mut spare,
+        &mut out,
+    );
+    Ok(out)
+}

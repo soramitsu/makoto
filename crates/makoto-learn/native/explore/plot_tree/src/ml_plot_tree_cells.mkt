@@ -1,0 +1,255 @@
+use ml_diagram::{Role, level_spot};
+use ml_diagram_block::{Room, fitted, write_fitted};
+use ml_diagram_curve::boxed;
+use ml_diagram_ink::{on_color, tinted};
+use ml_diagram_text::{is_empty, small_type, trimmed};
+use ml_geometry::{Rect, level, point};
+use ml_label::{Anchor, Baseline};
+use ml_paint::{Rgba, outlined, pen, stroke};
+use ml_plot_tree::{Plan, Sorting, index, plan};
+use ml_plot_tree_look::{
+    Seat,
+    Stage,
+    Strips,
+    Way,
+    cell_name,
+    explained,
+    has_kids,
+    node_color,
+    size_of,
+    stage,
+    unit_of,
+};
+use ml_plot_tree_rings::{Interval, intervals, ring};
+use ml_plot_tree_tiles::{Tiling, below_head, tiles};
+use ml_real::min;
+use ml_vec::push;
+
+/// The width of the line around a cell: `most`, or less for a small cell.
+fn separator(r: Rect, most: f64) -> f64 {
+    min(most, 0.12 * min(r.right - r.left, r.top - r.bottom))
+}
+
+fn cell_at(all: &[Rect], i: usize) -> Rect {
+    if i < all.len() {
+        return all[i];
+    }
+    Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 }
+}
+
+pub fn treemap(fonts: &[Loaded], t: &Tree, title: &[u8], what: &[u8], o: &TreeOptions) -> Result<
+    Sheet,
+    Error,
+> {
+    let sorting = match o.tiling {
+        Tiling::Squarified => Sorting::Largest,
+        _ => Sorting::Given,
+    };
+    let p = plan(&t, sorting)?;
+    let keyed = match o.strips {
+        Strips::Always => false,
+        _ => true,
+    };
+    let mut s = Sheet::new(&o.theme);
+    let st = stage(&mut s, &fonts, &t, &p, &title, &what, &o, keyed)?;
+    let strips = match o.strips {
+        Strips::Always => true,
+        Strips::Never => false,
+        Strips::Auto => p.deepest >= 2 && !explained(&st.paint, &p, &o.theme),
+    };
+    let head = if strips { 1.55 * o.theme.small } else { 0.0 };
+    let all = tiles(&p, st.area, o.tiling, head)?;
+    fill_cells(&mut s, &st, &fonts, &t, &p, &all, &o, head)?;
+    part_cells(&mut s, &p, &all, &o);
+    s.sound()?;
+    Ok(s)
+}
+
+/// Paint the parts without parts, and the strips of the others, and write their names.
+fn fill_cells(
+    s: &mut Sheet,
+    st: &Stage,
+    fonts: &[Loaded],
+    t: &Tree,
+    p: &Plan,
+    all: &[Rect],
+    o: &TreeOptions,
+    head: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let theme = o.theme;
+    let ty = small_type(&fonts, &theme, o.markup);
+    let unit = unit_of(&t, &p);
+    for i in 0..all.len() {
+        let r = all[i];
+        if r.right > r.left && r.top > r.bottom {
+            let mut color = node_color(&st.paint, &t, &p, &theme, i);
+            if !has_kids(&p, i) {
+                let outline = boxed(r);
+                s.scene.draw(&outline, outlined(color, pen(theme.paper, separator(r, 0.6))));
+                let size = if o.numbers { size_of(&t, &p, unit, i) } else { 0.0 / 0.0 };
+                if i < t.names.len() {
+                    cell_name(
+                        &mut s,
+                        &fonts,
+                        ty,
+                        &t.names[i],
+                        i,
+                        size,
+                        r,
+                        color,
+                        Seat::Corner,
+                        &o,
+                    )?;
+                }
+            } else {
+                let rest = below_head(r, index(&p.depths, i), head);
+                if rest.top < r.top {
+                    if t.values.len() > 0 {
+                        color = tinted(&theme, theme.quiet, 0.35);
+                    }
+                    let strip = Rect { left: r.left, bottom: rest.top, right: r.right, top: r.top };
+                    let outline = boxed(strip);
+                    s.scene.draw(&outline, outlined(color, pen(theme.paper, 0.6)));
+                    strip_name(&mut s, &fonts, &t, i, strip, color, &o)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the name of a part into its strip on one line: smaller if it has no room, and cut if it has none at any size.
+fn strip_name(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    t: &Tree,
+    i: usize,
+    strip: Rect,
+    under: Rgba,
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    if i >= t.names.len() || t.names[i].len() == 0 {
+        return Ok(());
+    }
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    // The strip is only a little higher than its name, so the distance is kept at its ends only.
+    let pad = 0.35 * ty.size;
+    let wide = strip.right - strip.left - 2.0 * pad;
+    let rooms = [Room::Cell(wide, strip.top - strip.bottom)];
+    let ink = on_color(&o.theme, under);
+    let y = 0.5 * (strip.bottom + strip.top);
+    let none = 0.0 / 0.0;
+    let b = fitted(&fonts, ty, &t.names[i], none, 0, &rooms, 0.0, 1, o.least)?;
+    if b.lines.len() == 0 {
+        let l = trimmed(&fonts, ty, &t.names[i], wide)?;
+        if is_empty(&l.label) {
+            return push(&mut s.unnamed, i);
+        }
+        push(&mut s.cut, i)?;
+        let spot = level_spot(strip.left + pad, y, Anchor::Left, Baseline::Middle);
+        return s.write(Role::Name, i, &l.label, spot, ink);
+    }
+    let at = point(strip.left + pad, y + 0.5 * b.tall);
+    write_fitted(&mut s, &b, i, at, level(), Anchor::Left, ink, ty.size, &t.names[i], none)
+}
+
+/// Separate the parts with parts, from the deepest to those of the whole.
+fn part_cells(s: &mut Sheet, p: &Plan, all: &[Rect], o: &TreeOptions)
+    uses alloc
+{
+    if p.deepest < 2 {
+        return;
+    }
+    for up in 1..p.deepest {
+        let depth = p.deepest - up;
+        let width = if depth == 1 { 1.8 } else { if depth == 2 { 1.1 } else { 0.8 } };
+        for i in 0..all.len() {
+            if index(&p.depths, i) == depth && has_kids(&p, i) {
+                let r = cell_at(&all, i);
+                if r.right > r.left && r.top > r.bottom {
+                    let outline = boxed(r);
+                    s.scene.draw(&outline, stroke(o.theme.paper, separator(r, width)));
+                }
+            }
+        }
+    }
+}
+
+pub fn icicle(fonts: &[Loaded], t: &Tree, title: &[u8], what: &[u8], o: &TreeOptions) -> Result<
+    Sheet,
+    Error,
+> {
+    let p = plan(&t, Sorting::Given)?;
+    let mut s = Sheet::new(&o.theme);
+    let st = stage(&mut s, &fonts, &t, &p, &title, &what, &o, false)?;
+    let all = intervals(&p)?;
+    let down = match o.way {
+        Way::Down => true,
+        _ => false,
+    };
+    paint_bars(&mut s, &st, &fonts, &t, &p, &all, &o, down)?;
+    s.sound()?;
+    Ok(s)
+}
+
+/// The bar of an interval between two depths, which are measured from the edge where the whole lies.
+fn bar(area: Rect, i: Interval, from: f64, to: f64, down: bool) -> Rect {
+    let wide = area.right - area.left;
+    let high = area.top - area.bottom;
+    if down {
+        return Rect {
+            left: area.left + i.from * wide,
+            bottom: area.top - to,
+            right: area.left + i.to * wide,
+            top: area.top - from,
+        };
+    }
+    Rect {
+        left: area.left + from,
+        bottom: area.top - i.to * high,
+        right: area.left + to,
+        top: area.top - i.from * high,
+    }
+}
+
+fn paint_bars(
+    s: &mut Sheet,
+    st: &Stage,
+    fonts: &[Loaded],
+    t: &Tree,
+    p: &Plan,
+    all: &[Interval],
+    o: &TreeOptions,
+    down: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    let theme = o.theme;
+    let ty = small_type(&fonts, &theme, o.markup);
+    let unit = unit_of(&t, &p);
+    let area = st.area;
+    let long = if down { area.top - area.bottom } else { area.right - area.left };
+    let even = long / (p.deepest as% f64 + 1.0);
+    let core = if down { min(even, 1.9 * ty.size) } else { even };
+    for i in 0..all.len() {
+        let d = index(&p.depths, i);
+        let from = if d == 0 { 0.0 } else { ring(d -% 1, p.deepest, core, long, false) };
+        // Without parts the whole takes all of the room.
+        let to = if p.deepest == 0 { long } else { ring(d, p.deepest, core, long, false) };
+        let r = bar(area, all[i], from, to, down);
+        if r.right > r.left && r.top > r.bottom {
+            let color = node_color(&st.paint, &t, &p, &theme, i);
+            let outline = boxed(r);
+            s.scene.draw(&outline, outlined(color, pen(theme.paper, separator(r, 0.8))));
+            let size = if o.numbers { size_of(&t, &p, unit, i) } else { 0.0 / 0.0 };
+            if i < t.names.len() {
+                cell_name(&mut s, &fonts, ty, &t.names[i], i, size, r, color, Seat::Side, &o)?;
+            }
+        }
+    }
+    Ok(())
+}

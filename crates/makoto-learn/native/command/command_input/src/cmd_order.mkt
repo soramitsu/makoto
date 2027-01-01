@@ -1,0 +1,127 @@
+use ml_text::{before, equal};
+use ml_vec::{filled, identity};
+
+fn earlier(bytes: &[u8], a: Span, b: Span) -> bool {
+    let n: usize = bytes.len();
+    if b.start > b.end || b.end > n {
+        return false;
+    }
+    if a.start > a.end || a.end > n {
+        return b.start < b.end;
+    }
+    before(&bytes[a.start..a.end], &bytes[b.start..b.end])
+}
+
+pub fn same(bytes: &[u8], a: Span, b: Span) -> bool {
+    if a.start == b.start && a.end == b.end {
+        return true;
+    }
+    let n: usize = bytes.len();
+    if a.start > a.end || a.end > n || b.start > b.end || b.end > n {
+        return false;
+    }
+    equal(&bytes[a.start..a.end], &bytes[b.start..b.end])
+}
+
+/// Whether the text number `a` has to come after the text number `b`.
+fn after(bytes: &[u8], spans: &[Span], a: usize, b: usize) -> bool {
+    a < spans.len() && b < spans.len() && earlier(&bytes, spans[b], spans[a])
+}
+
+fn ascending(bytes: &[u8], spans: &[Span]) -> bool {
+    for i in 0..spans.len() {
+        if i > 0 && after(&bytes, &spans, i - 1, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn sorted(bytes: &[u8], spans: &[Span]) -> Result<Vec<usize>, Error> {
+    let n: usize = spans.len();
+    let mut order = identity(n)?;
+    if n < 2 || ascending(&bytes, &spans) {
+        return Ok(order);
+    }
+    let mut spare = filled::<usize>(n, 0)?;
+    let mut width: usize = 1;
+    while width < n
+        invariant 1 <= width
+        invariant order.len() == n
+        invariant spare.len() == n
+        invariant n == spans.len()
+        decreases n - width
+    {
+        pass(&bytes, &spans, &order, &mut spare, width);
+        restore(&mut order, &spare);
+        width = if width > n / 2 { n } else { width * 2 };
+    }
+    Ok(order)
+}
+
+fn restore(a: &mut [usize], b: &[usize])
+    requires a.len() == b.len()
+    ensures a.len() == old(a).len()
+{
+    for i in 0..b.len()
+        invariant a.len() == b.len()
+        invariant a.len() == old(a).len()
+    {
+        a[i] = b[i];
+    }
+}
+
+/// Merge the neighbouring runs of `width` entries of `from` into `to`.
+fn pass(bytes: &[u8], spans: &[Span], from: &[usize], to: &mut [usize], width: usize)
+    requires from.len() == to.len()
+    requires width >= 1
+    ensures to.len() == old(to).len()
+{
+    let n: usize = from.len();
+    let mut lo: usize = 0;
+    while lo < n
+        invariant lo <= n
+        invariant from.len() == n
+        invariant to.len() == n
+        invariant to.len() == old(to).len()
+        decreases n - lo
+    {
+        let mid: usize = if n - lo > width { lo + width } else { n };
+        let hi: usize = if n - mid > width { mid + width } else { n };
+        merge(&bytes, &spans, &from, &mut to, lo, mid, hi);
+        lo = hi;
+    }
+}
+
+fn merge(
+    bytes: &[u8],
+    spans: &[Span],
+    from: &[usize],
+    to: &mut [usize],
+    lo: usize,
+    mid: usize,
+    hi: usize,
+)
+    requires from.len() == to.len()
+    requires lo <= mid && mid <= hi && hi <= from.len()
+    ensures to.len() == old(to).len()
+{
+    let mut a: usize = lo;
+    let mut b: usize = mid;
+    for k in lo..hi
+        invariant to.len() == old(to).len()
+        invariant to.len() == from.len()
+        invariant lo <= a && a <= mid
+        invariant mid <= b && b <= hi
+        invariant hi <= from.len()
+        invariant (a - lo) + (b - mid) == k - lo
+    {
+        if a < mid && (b == hi || !after(&bytes, &spans, from[a], from[b])) {
+            to[k] = from[a];
+            a = a + 1;
+        } else {
+            to[k] = from[b];
+            b = b + 1;
+        }
+    }
+}

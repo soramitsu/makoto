@@ -1,0 +1,77 @@
+/// Plane rotations, which the iterations for eigenvalues and singular values are made of, and
+/// lists of them.
+///
+/// An iteration on a band matrix makes a rotation in a few operations, but applying it to the
+/// vectors costs as many as they have elements. So the rotations are collected in three slices
+/// of equal length and applied together, a few columns of the vectors at a time. No element
+/// is combined with one from another column, so the order between columns does not change a
+/// bit.
+
+/// `c f + s g = r` and `c g - s f = 0`, up to rounding.
+#[derive(Copy)]
+pub struct Rotation {
+    pub c: f64,
+    pub s: f64,
+    /// The square root of `f^2 + g^2`, never negative.
+    pub r: f64,
+}
+
+/// The rotation that takes `(f, g)` to `(r, 0)`: `r = hypot(f, g)`, `c = f / r` and
+/// `s = g / r`. For two zeros `c` is 1 and `s` is 0.
+pub fn rotation(f: f64, g: f64) -> Rotation;
+
+/// Where a sweep runs over the positions `lo` to `hi`: step `i` stands at `lo + i`, or at
+/// `hi - i` when the sweep runs from the other end.
+pub fn place(lo: usize, hi: usize, i: usize, forward: bool) -> usize
+    requires lo + i <= hi
+    ensures lo <= result
+    ensures result <= hi
+    ensures forward ==> result == lo + i
+    ensures !forward ==> result == hi - i;
+
+example place(2, 9, 3, true) == 5;
+example place(2, 9, 3, false) == 6;
+example place(2, 9, 3, false) != 5;
+
+/// The position of the element between the places of steps `i` and `i + 1`: the smaller of the
+/// two.
+pub fn between(lo: usize, hi: usize, i: usize, forward: bool) -> usize
+    requires lo + i < hi
+    ensures lo <= result
+    ensures result < hi
+    ensures forward ==> result == lo + i
+    ensures !forward ==> result == hi - i - 1;
+
+example between(2, 9, 3, true) == 5;
+example between(2, 9, 3, false) == 5;
+example between(2, 9, 3, false) != 6;
+
+/// Write rotation `at` of a list: rows `row` and `row + 1` of the vectors become
+/// `c x + s y` and `c y - s x`. Nothing happens beyond the end of the list, so a list without
+/// elements collects nothing.
+pub fn record(
+    at: usize,
+    row: usize,
+    c: f64,
+    s: f64,
+    rows: &mut [usize],
+    cosines: &mut [f64],
+    sines: &mut [f64],
+)
+    ensures rows.len() == old(rows).len()
+    ensures cosines.len() == old(cosines).len()
+    ensures sines.len() == old(sines).len();
+
+/// Apply the first `count` rotations of a list to the rows of the `m` by `n` table `z`, in
+/// their order.
+pub fn turn_rows(
+    z: &mut [f64],
+    m: usize,
+    n: usize,
+    rows: &[usize],
+    cosines: &[f64],
+    sines: &[f64],
+    count: usize,
+)
+    requires z.len() == m * n
+    ensures z.len() == old(z).len();

@@ -1,0 +1,164 @@
+use ml_extended::Tail;
+use ml_infer::{Alternative, Caution, Effect, Kind, Method, Reference, blank, options};
+use ml_infer_correlation::pearson_test;
+use ml_infer_counts::wide;
+use ml_infer_orders::product_sums;
+use ml_infer_tail::put;
+use ml_real::NAN;
+use ml_stats::present_pairs;
+use ml_stats_pearson::{centred_ranks, spearman};
+use ml_stats_sums::ZERO;
+use ml_sum::pair_div;
+use ml_vec::filled;
+
+/// The largest number of observations for the exact distribution.
+const LARGEST: usize = 12;
+
+/// Mean ranks as whole numbers, and how many values are tied.
+struct Ranks {
+    values: Vec<usize>,
+    tied: usize,
+    sum: usize,
+}
+
+/// Twice the mean ranks, or the ranks themselves without ties. `centred` holds twice their
+/// difference from the mean rank.
+fn whole_ranks(centred: &[f64]) -> Result<Ranks, Error>
+    uses alloc
+{
+    let n = centred.len();
+    let mut v = filled(n, 0usize)?;
+    let mut tied: usize = 0;
+    for i in 0..n {
+        let mut same = false;
+        for k in 0..n {
+            same = same || (k != i && centred[k] == centred[i]);
+        }
+        if same {
+            tied = tied +% 1;
+        }
+    }
+    let mut sum: usize = 0;
+    for i in 0..n {
+        let twice = (centred[i] + (n +% 1) as% f64) as% usize;
+        let rank = if tied == 0 { twice / 2 } else { twice };
+        if i < v.len() {
+            v[i] = rank;
+        }
+        sum = sum +% rank;
+    }
+    Ok(Ranks { values: v, tied: tied, sum: sum })
+}
+
+/// The number of values that occur more than once.
+fn ties(centred: &[f64]) -> Result<usize, Error>
+    uses alloc
+{
+    let v = ml_stats_order::sorted(&centred)?;
+    let mut n: usize = 0;
+    for i in 0..v.len() {
+        let before = i > 0 && v[i - 1] == v[i];
+        let after = i + 1 < v.len() && v[i + 1] == v[i];
+        if before || after {
+            n = n +% 1;
+        }
+    }
+    Ok(n)
+}
+
+fn sum_of_products(a: &[usize], b: &[usize]) -> usize {
+    let mut s: usize = 0;
+    for i in 0..a.len() {
+        if i < b.len() {
+            s = s +% a[i] *% b[i];
+        }
+    }
+    s
+}
+
+/// How far `n` times a sum of products lies from the product of the sums, its mean.
+fn distance(n: usize, s: usize, mean: usize) -> usize {
+    let a = n *% s;
+    if a > mean { a -% mean } else { mean -% a }
+}
+
+fn exact_tail_of(a: &Ranks, b: &Ranks, side: Alternative) -> Result<Tail, Error>
+    uses alloc
+{
+    let n = a.values.len();
+    // No sum exceeds the square of the greatest rank times `n`.
+    let top = (if a.tied > 0 { 2 } else { 1 }) *% (if b.tied > 0 { 2 } else { 1 }) *% n *% n *% n;
+    let mut counts = filled(top +% 1, 0u64)?;
+    product_sums(&mut counts, &a.values, &b.values)?;
+    let seen = sum_of_products(&a.values, &b.values);
+    let mean = a.sum *% b.sum;
+    let far = distance(n, seen, mean);
+    let mut all: u128 = 0;
+    let mut part: u128 = 0;
+    for s in 0..counts.len() {
+        let c = counts[s] as u128;
+        all = all +% c;
+        let extreme = match side {
+            Alternative::Less => s <= seen,
+            Alternative::Greater => s >= seen,
+            Alternative::TwoSided => distance(n, s, mean) >= far,
+        };
+        if extreme {
+            part = part +% c;
+        }
+    }
+    Ok(Tail { log: ZERO, factor: pair_div(wide(part), wide(all)) })
+}
+
+pub fn spearman_test(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let r = spearman(&xs, &ys)?;
+    let n = xs.len();
+    if n < 3 {
+        return Err(Error::Domain);
+    }
+    let is_exact = match o.method {
+        Method::Asymptotic => false,
+        _ => n <= LARGEST,
+    };
+    let refused = match o.method {
+        Method::Exact => !is_exact,
+        _ => false,
+    };
+    if refused {
+        return Err(Error::Limit);
+    }
+    let a = centred_ranks(&xs)?;
+    let b = centred_ranks(&ys)?;
+    let mut plain_options = options();
+    plain_options.alternative = o.alternative;
+    let mut t = blank(Kind::Spearman, plain_options);
+    if is_exact {
+        let first = whole_ranks(&a)?;
+        let second = whole_ranks(&b)?;
+        t.reference = Reference::Exact;
+        t.first = n;
+        put(&mut t, exact_tail_of(&first, &second, o.alternative)?);
+    } else {
+        t = pearson_test(&a, &b, plain_options)?;
+        t.kind = Kind::Spearman;
+        if n <= LARGEST {
+            t.caution = Caution::SmallSample;
+        }
+    }
+    t.statistic = r;
+    t.effect = r;
+    t.estimate = r;
+    t.effect_kind = Effect::Correlation;
+    t.low = NAN;
+    t.high = NAN;
+    t.level = NAN;
+    t.tied = ties(&a)? +% ties(&b)?;
+    Ok(t)
+}
+
+pub fn spearman_test_present(xs: &[f64], ys: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut r = spearman_test(&p.first, &p.second, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}

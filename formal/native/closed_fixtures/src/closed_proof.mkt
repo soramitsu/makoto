@@ -1,0 +1,111 @@
+use word_terms::name;
+use word_terms::variables;
+use word_terms::widths;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn starts(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+fn continues(c: u8) -> bool { starts(c) || (c >= 48 && c <= 57) }
+
+// Collect the identifiers of an expression.
+fn collect(needed: &mut Pool, text: &[u8]) -> Option<()> uses alloc {
+    let mut at = 0usize;
+    while at < text.len() decreases text.len()-at {
+        if !continues(text[at]) {
+            at = at+1;
+        } else {
+            let mut end = at+1;
+            while end < text.len() && continues(text[end])
+                invariant end > at && end <= text.len()
+                decreases text.len()-end
+            { end = end+1; }
+            // Digits before a letter belong to one word without a boundary.
+            if starts(text[at]) { intern(&mut needed,&text[at..end])?; }
+            at = end;
+        }
+    }
+    Some(())
+}
+
+fn contains(needed: &Pool, key: &[u8]) -> bool {
+    match locate(&needed,&key) { Some(_) => true, None => false, }
+}
+
+pub fn theorem(t: &Terms, key: &[u8], claim: Word) -> Option<Vec<u8>> {
+    if claim.width != 0 || key.len() == 0 { return None; }
+    let goal = name(&t,claim)?;
+    let table = widths(&t)?;
+    let rows = array_offsets(&table,0)?;
+    let mut needed = pool();
+    collect(&mut needed,&goal)?;
+    let mut live: Vec<bool> = vec_new();
+    for i in 0usize..rows.len() {
+        let room = vec_try_reserve(&mut live,1);
+        if !room { return None; }
+        vec_push(&mut live,false);
+    }
+    let mut left = rows.len();
+    while left > 0 decreases left {
+        left = left-1;
+        if left >= rows.len() || left >= live.len() { return None; }
+        let bound = string(&table,item(&table,rows[left],0))?;
+        if contains(&needed,&bound) {
+            live[left] = true;
+            let text = string(&table,item(&table,rows[left],2))?;
+            collect(&mut needed,&text)?;
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"theorem ");
+    put(&mut out,&key);
+    put(&mut out,b" ");
+    let known = variables(&t)?;
+    let inputs = array_offsets(&known,0)?;
+    let mut any = false;
+    for i in 0usize..inputs.len() {
+        if i >= inputs.len() { return None; }
+        let bound = string(&known,item(&known,inputs[i],0))?;
+        if contains(&needed,&bound) {
+            if any { put(&mut out,b" "); }
+            any = true;
+            put(&mut out,b"(");
+            put(&mut out,&bound);
+            put(&mut out,b" : BitVec ");
+            number(&mut out,unsigned(&known,item(&known,inputs[i],1))?);
+            put(&mut out,b")");
+        }
+    }
+    put(&mut out,b" :\n  ");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= live.len() { return None; }
+        if live[i] {
+            let bound = string(&table,item(&table,rows[i],0))?;
+            let text = string(&table,item(&table,rows[i],2))?;
+            let bits = unsigned(&table,item(&table,rows[i],1))?;
+            put(&mut out,b"let ");
+            put(&mut out,&bound);
+            if bits == 0 {
+                put(&mut out,b" : Bool := ");
+            } else {
+                put(&mut out,b" : BitVec ");
+                number(&mut out,bits);
+                put(&mut out,b" := ");
+            }
+            put(&mut out,&text);
+            put(&mut out,b"\n  ");
+        }
+    }
+    put(&mut out,&goal);
+    put(&mut out,b" = true := by\n  first | rfl | (simp +zetaDelta <;> grind)\n");
+    finish(out)
+}

@@ -39,9 +39,16 @@ cp "$date/aw_date.mkt" "$date/aw_date.spec.mkt" "$kit/$date/"
 mkdir -p "$kit/toolchain" "$kit/$kernel" "$kit/$library" "$kit/$unicode" "$kit/$flate"
 cp "$flate/flate_crc.mkt" "$flate/flate_crc.spec.mkt" "$kit/$flate/"
 cp "$unicode/ue_tables.mkt" "$unicode/ue_tables.spec.mkt" "$kit/$unicode/"
-mkdir -p "$kit/toolchain/maintainer/arithmetic" "$kit/std/collections/tests"
+mkdir -p "$kit/toolchain/maintainer/arithmetic" "$kit/toolchain/learn" "$kit/std/collections/tests"
+cp toolchain/learn/real.mkt "$kit/toolchain/learn/"
+cp -R toolchain/word-cases "$kit/toolchain/"
+cp toolchain/maintainer/message_arms.mkt toolchain/maintainer/signed_copy_error.mkt \
+    toolchain/maintainer/signed_reserved.mkt "$kit/toolchain/maintainer/"
+cp -R toolchain/maintainer/imported_teacher toolchain/maintainer/nominal_teachers \
+    toolchain/maintainer/signed_filled toolchain/maintainer/signed_generic \
+    toolchain/maintainer/record_key toolchain/maintainer/indexed_key "$kit/toolchain/maintainer/"
 cp std/collections/tests/owned.mkt "$kit/std/collections/tests/"
-for module in leb128 symbolic_bytes big_endian binary_io byte_ranges bytes cartesian \
+for module in leb128 symbolic_bytes big_endian binary_io binary64 byte_ranges bytes cartesian \
     cmp json shell_words xorshift64 arm64_flags partial_bits utf8 little_endian file_buffer \
     integer_vector integer integer_literal fixed_width big_bits word_search; do
     cp "std/$module.mkt" "std/$module.spec.mkt" "$kit/std/"
@@ -58,7 +65,7 @@ cp -R toolchain/maintainer/byte-reads toolchain/maintainer/word-product \
     toolchain/maintainer/ordering toolchain/maintainer/record-progress "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/u32-vectors toolchain/maintainer/record-forward \
     toolchain/maintainer/boolean-arms toolchain/maintainer/little-endian "$kit/toolchain/maintainer/"
-cp -R toolchain/maintainer/complete-replay "$kit/toolchain/maintainer/"
+cp -R toolchain/maintainer/complete-replay toolchain/maintainer/byte-library "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/http-field "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/word-array "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/segment-array "$kit/toolchain/maintainer/"

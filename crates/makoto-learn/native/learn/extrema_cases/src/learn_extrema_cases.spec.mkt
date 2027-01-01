@@ -1,0 +1,104 @@
+use learn_extrema_key::Key;
+use learn_extrema_series::Rows;
+use learn_extrema_types::Reader;
+use learn_failure::Failure;
+use ml_error::Error;
+
+// The recordings that the test programs of the `extrema` packages and the Rust harness both
+// compute, and readers over them that keep a digest of their reads.
+
+/// The output function of SplitMix64.
+pub fn mix(z: u64) -> u64
+    ensures z == 0x61c8864680b583eb ==> result == 0;
+
+example mix(0x61c8864680b583eb) == 0;
+example mix(0x61c8864680b583eb) != 1;
+
+/// A pseudorandom word for time `t`.
+pub fn noise(seed: u64, t: usize) -> u64
+    ensures seed == 0 && t == 0x61c8864680b583eb ==> result == 0;
+
+example noise(0, 0x61c8864680b583eb) == 0;
+example noise(0, 0x61c8864680b583eb) != 1;
+
+/// The digest `chain` with one more word. Equal digests mean equal sequences.
+pub fn chained(chain: u64, x: u64) -> u64
+    ensures chain ^ x == 0x61c8864680b583eb ==> result == 0;
+
+example chained(0x61c8864680b583eb, 0) == 0;
+example chained(0x61c8864680b583eb, 0) != 1;
+
+/// The count at time `t` of the recording with this kind and seed.
+pub fn count(kind: u64, seed: u64, t: usize) -> u16
+    ensures result <= 256 && (kind == 6 ==> result == 128);
+
+example count(6, 1, 5) == 128;
+example count(6, 1, 5) != 5;
+
+/// The number at row `t` of the recording with this kind and seed.
+pub fn number(kind: u64, seed: u64, t: usize) -> f64;
+
+/// A recording of counts that logs its reads.
+#[derive(Copy)]
+pub struct Counts {
+    pub kind: u64,
+    pub seed: u64,
+    pub digest: u64,
+}
+
+example Counts::read(
+    Counts { kind: 6, seed: 1, digest: 0x61c8864680b583eb } => Counts {
+        kind: 6,
+        seed: 1,
+        digest: 0,
+    },
+    0,
+) == Ok(128);
+example Counts::read(
+    Counts { kind: 6, seed: 1, digest: 0x61c8864680b583eb } => Counts {
+        kind: 6,
+        seed: 1,
+        digest: 0,
+    },
+    0,
+) forbids Err(Failure { kind: Error::Memory, text: [65] });
+
+/// A recording of numbers that logs its reads.
+#[derive(Copy)]
+pub struct Numbers {
+    pub kind: u64,
+    pub seed: u64,
+    pub digest: u64,
+}
+
+example Numbers::read(
+    Numbers { kind: 4, seed: 1, digest: 0x61c8864680b583eb } => Numbers {
+        kind: 4,
+        seed: 1,
+        digest: 0,
+    },
+    0,
+) == Ok(Some(Key { high: 0, low: 170141183460469231736296737934497808384 }));
+example Numbers::read(
+    Numbers { kind: 4, seed: 1, digest: 0x61c8864680b583eb } => Numbers {
+        kind: 4,
+        seed: 1,
+        digest: 0,
+    },
+    0,
+) forbids Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The first `len` counts of a recording.
+pub fn counts(kind: u64, seed: u64, len: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == len,
+        Err(_) => true,
+    };
+
+example counts(6, 1, 2) == Ok([128, 128]);
+example counts(6, 1, 2) != Ok([128]);
+
+/// The first `len` numbers of a recording.
+pub fn numbers(kind: u64, seed: u64, len: usize) -> Result<Vec<f64>, Failure>
+    uses alloc;

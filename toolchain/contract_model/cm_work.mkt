@@ -1,0 +1,249 @@
+// The work space of the contract models. Every model of one comparison is
+// built in the same image `q`, so parts of two functions can be compared by
+// string identity. The program image is only read. It may share cells, as the
+// front end's image does. Cells of `q` belong to exactly one place, except
+// `mark`, so a pass may change them.
+//
+// A function answers None for "no model" and never for "different". The
+// reason is in `refusal`. It is MEMORY from `begin` on, until a rule refuses
+// the program or a budget is used up.
+//
+// `role` and `visit` describe the parts of Core that a model may hold. They
+// have one entry for each slot of the schema. What the table below does not
+// name is refused, so a new form of Core has no model until somebody reads
+// it here.
+use image::Image;
+use wire::Layout;
+use wire::Type;
+use wire::record;
+use wire::choice;
+use std::byte_index::compare;
+
+pub const UNSUPPORTED: u64 = 1;
+pub const BUDGET: u64 = 2;
+pub const MEMORY: u64 = 3;
+
+// What happens to the value in a slot of the schema.
+pub const REFUSE: u8 = 0;
+pub const COPY: u8 = 1;
+// Proof text and source positions are not part of a model.
+pub const ZERO: u8 = 2;
+pub const MARK: u8 = 3;
+// The number of a local, a function, a constant or a type.
+pub const LOCAL: u8 = 4;
+pub const FN: u8 = 5;
+pub const CONST: u8 = 6;
+pub const TYPE: u8 = 7;
+
+// Fields of the records declared in `extend`, in schema order.
+pub const MODEL_CONSTS: usize = 0;
+pub const MODEL_FNS: usize = 1;
+pub const MODEL_FORMAT: usize = 2;
+pub const MODEL_TYPES: usize = 3;
+pub const FUNCTION_BODY: usize = 0;
+pub const FUNCTION_EFFECTS: usize = 1;
+pub const FUNCTION_INTRINSIC: usize = 2;
+pub const FUNCTION_LOCALS: usize = 3;
+pub const FUNCTION_PARAMS: usize = 4;
+pub const FUNCTION_RET: usize = 5;
+
+// A function of a model that is split into regions, and the regions.
+pub const LOCALS: usize = 0;
+pub const REGIONS: usize = 1;
+pub const PRIVATE: usize = 0;
+pub const CODE: usize = 1;
+pub const STEP_DST: usize = 0;
+pub const STEP_TY: usize = 1;
+pub const STEP_RV: usize = 2;
+
+pub struct Work {
+    pub q: Image,
+    pub s: Layout,
+    // 1 for a choice without payloads, by rule.
+    pub plain: Vec<u8>,
+    pub role: Vec<u8>,
+    // The slots of each rule in the order of the visit.
+    pub visit: Vec<usize>,
+    // The span of everything in a model.
+    pub mark: u64,
+    pub refusal: u64,
+    pub ty: Type,
+    pub stmt: Type,
+    pub rvalue: Type,
+    pub operand: Type,
+    pub model: Type,
+}
+
+// The text for a refusal. It is empty when there is no memory for it.
+pub fn reason(refusal: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let ready = vec_try_reserve(&mut out,64);
+    if !ready { return out; }
+    if refusal == UNSUPPORTED { vec_extend_from_slice(&mut out,b"a form without an executable model"); }
+    else if refusal == BUDGET { vec_extend_from_slice(&mut out,b"the budget of the model is used up"); }
+    else { vec_extend_from_slice(&mut out,b"not enough memory for the model"); }
+    out
+}
+
+pub fn begin(w: &mut Work) { w.refusal = MEMORY; }
+
+// The top level of a model. The keys are in canonical order, so `encode`
+// writes canonical text.
+fn extend(s: &mut wire::Schema) uses alloc {
+    record(&mut s,b"CmModel",b"consts:*CmConstant fns:*CmFunction format:str types:*CmLayout");
+    record(&mut s,b"CmFunction",b"body:*Stmt effects:~*Effect intrinsic:~?Intrinsic locals:*Ty params:*Param ret:Ty");
+    record(&mut s,b"CmConstant",b"ty:Ty value:Spec");
+    choice(&mut s,b"CmLayout",b"Struct:CmStruct Enum:CmEnum Refined:Ty");
+    record(&mut s,b"CmStruct",b"copy:bool fields:*FieldDef linear:bool");
+    record(&mut s,b"CmEnum",b"payloads:**Ty variants:*str");
+}
+
+pub fn rule(s: &Layout, id: usize) -> wire::Rule { s.rules[id] }
+pub fn slot(s: &Layout, id: usize) -> wire::Slot { s.slots[id] }
+
+fn word_end(text: &[u8], from: usize) -> usize {
+    for i in from..text.len() { if text[i] == 32 { return i; } }
+    text.len()
+}
+
+fn role_named(text: &[u8]) -> u8 {
+    if compare(&text,b"copy") == 0 { return COPY; }
+    if compare(&text,b"zero") == 0 { return ZERO; }
+    if compare(&text,b"mark") == 0 { return MARK; }
+    if compare(&text,b"local") == 0 { return LOCAL; }
+    if compare(&text,b"fn") == 0 { return FN; }
+    if compare(&text,b"const") == 0 { return CONST; }
+    if compare(&text,b"type") == 0 { return TYPE; }
+    REFUSE
+}
+
+// Name the parts of one rule in the order of the visit, each with its role.
+// COPY needs no role. A record or tuple names all its parts, a choice only
+// the variants that a model may hold. "*" allows every variant.
+fn part(w: &mut Work, name: &[u8], parts: &[u8]) -> Option<()> {
+    let ty = wire::named(&w.s,&name)?;
+    let r = rule(&w.s,ty.id);
+    if parts.len() == 1 && parts[0] == 42 {
+        if r.form != wire::CHOICE { return None; }
+        for j in r.first..r.end { w.role[j] = COPY; }
+        return Some(());
+    }
+    let mut at = 0usize;
+    for position in r.first..r.end {
+        if at >= parts.len() {
+            if r.form == wire::CHOICE { return Some(()); }
+            return None;
+        }
+        let end = word_end(&parts,at);
+        let mut stop = at;
+        while stop < end && parts[stop] != 58 decreases end-stop { stop += 1; }
+        let mut role = COPY;
+        let mut found = position;
+        if r.form == wire::TUPLE { role = role_named(&parts[at..end]); }
+        else {
+            if stop < end { role = role_named(&parts[stop+1..end]); }
+            found = r.end;
+            for j in r.first..r.end {
+                let one = slot(&w.s,j);
+                if compare(&w.s.text[one.start..one.end],&parts[at..stop]) == 0 { found = j; }
+            }
+        }
+        if found == r.end || role == REFUSE || w.role[found] != REFUSE { return None; }
+        w.role[found] = role;
+        w.visit[position] = found;
+        at = if end < parts.len() { end+1 } else { end };
+    }
+    if at < parts.len() { return None; }
+    Some(())
+}
+
+// The order inside a statement is the order in which the tables of
+// functions, constants and types meet their numbers.
+fn parts(w: &mut Work) -> Option<()> {
+    part(&mut w,b"Ty",b"Unit Bool Int Array Slice Option Struct:type Enum:type Refined:type Box Vec Shared BigInt BigUint")?;
+    part(&mut w,b"ArrayTy",b"copy copy")?;
+    part(&mut w,b"IntTy",b"*")?;
+    part(&mut w,b"Param",b"local:local mode")?;
+    part(&mut w,b"ParamMode",b"Value Ref RefMut")?;
+    part(&mut w,b"Effect",b"Alloc")?;
+    part(&mut w,b"Intrinsic",b"Heap")?;
+    part(&mut w,b"HeapOp",b"VecNew VecTryReserve VecPush VecExtendFromSlice VecCapacity VecTruncate VecReverse VecPop")?;
+    part(&mut w,b"FieldDef",b"name ty")?;
+
+    part(&mut w,b"Stmt",b"kind site:zero span:mark")?;
+    part(&mut w,b"StmtKind",b"Let BoundsCheck Assign Call If Switch While Return Unreachable Break Continue VariantCheck RangeCheck Drop")?;
+    part(&mut w,b"StmtLet",b"dst:local rv")?;
+    part(&mut w,b"StmtBoundsCheck",b"dst:local index place")?;
+    part(&mut w,b"StmtAssign",b"place src")?;
+    part(&mut w,b"StmtCall",b"dst:local callee args ghost_args:zero")?;
+    part(&mut w,b"StmtIf",b"cond then_block else_block")?;
+    part(&mut w,b"StmtSwitch",b"scrutinee arms")?;
+    part(&mut w,b"StmtWhile",b"head cond body invariants:zero decreases:zero unroll:zero")?;
+    part(&mut w,b"StmtReturn",b"value")?;
+    part(&mut w,b"LoopJump",b"depth")?;
+    part(&mut w,b"StmtVariantCheck",b"place variant")?;
+    part(&mut w,b"StmtRangeCheck",b"place lo hi lo_dst:local hi_dst:local")?;
+    part(&mut w,b"StmtDrop",b"place")?;
+    part(&mut w,b"SwitchArm",b"pattern body")?;
+    part(&mut w,b"Pattern",b"Some:local None Variant Int Bool Wildcard Bind")?;
+    part(&mut w,b"PatternBind",b"binds:local variant")?;
+    part(&mut w,b"Callee",b"Fn:fn")?;
+    part(&mut w,b"Arg",b"Value Shared Mut Const:const")?;
+
+    part(&mut w,b"Rvalue",b"*")?;
+    part(&mut w,b"RvUnary",b"arg op")?;
+    part(&mut w,b"RvBinary",b"lhs rhs op")?;
+    part(&mut w,b"RvCast",b"arg to wrapping")?;
+    part(&mut w,b"RvStruct",b"ty:type fields")?;
+    part(&mut w,b"RvRepeat",b"elem len")?;
+    part(&mut w,b"RvVariant",b"ty:type fields index")?;
+    part(&mut w,b"UnOp",b"*")?;
+    part(&mut w,b"BinOp",b"*")?;
+    part(&mut w,b"Operand",b"Copy:local Move:local Const")?;
+    part(&mut w,b"ConstVal",b"*")?;
+    part(&mut w,b"ConstInt",b"ty value")?;
+    part(&mut w,b"ConstBigInt",b"unsigned value")?;
+    part(&mut w,b"Place",b"local:local proj")?;
+    part(&mut w,b"Proj",b"Field Index:local Deref Variant Range")?;
+    part(&mut w,b"ProjRange",b"local local")?;
+
+    // The value of a constant. In particular there is no reference to a
+    // specification function or to a binder.
+    part(&mut w,b"Spec",b"ty kind span:mark")?;
+    part(&mut w,b"SpecKind",b"Int Bool Unit None Some Coerce Repeat Array Struct Variant")?;
+    part(&mut w,b"SpecRepeat",b"copy copy")?;
+    part(&mut w,b"SpecStruct",b"type copy")?;
+    part(&mut w,b"SpecVariant",b"type copy copy")
+}
+
+pub fn open() -> Option<Work> uses alloc {
+    let mut text = wire::schema();
+    declarations::define(&mut text,true);
+    specs::define(&mut text,true);
+    execution::define(&mut text,true);
+    extend(&mut text);
+    let s = wire::link(&text)?;
+    let plain = image::plain_choices(&s)?;
+    let mut role: Vec<u8> = vec_new();
+    let mut visit: Vec<usize> = vec_new();
+    let roles_ready = vec_try_reserve(&mut role,s.slots.len());
+    let visit_ready = vec_try_reserve(&mut visit,s.slots.len());
+    if !roles_ready || !visit_ready { return None; }
+    for i in 0usize..s.slots.len() {
+        vec_push(&mut role,REFUSE);
+        vec_push(&mut visit,i);
+    }
+    let ty = wire::named(&s,b"Ty")?;
+    let stmt = wire::named(&s,b"Stmt")?;
+    let rvalue = wire::named(&s,b"Rvalue")?;
+    let operand = wire::named(&s,b"Operand")?;
+    let model = wire::named(&s,b"CmModel")?;
+    let mut q = image::empty()?;
+    // Rust's dummy span: the last file number, from 0 to 0.
+    let span = [4294967295u64,0u64,0u64];
+    let mark = image::node(&mut q,&span)?;
+    let mut w = Work { q: q, s: s, plain: plain, role: role, visit: visit, mark: mark, refusal: MEMORY,
+        ty: ty, stmt: stmt, rvalue: rvalue, operand: operand, model: model };
+    parts(&mut w)?;
+    Some(w)
+}

@@ -10,17 +10,25 @@
 #   refusals   what is refused before a program runs, and how a program may end
 #   tables     the C text of chosen values
 #   rows       the values and final states that a file of rows leads to
-#   native     programs that Clang builds and this machine runs
+#   series     programs that Clang builds and this machine runs: every series has
+#              all of its pairs, every time is positive, each side has its own
+#              expected results, and the clock may stop or jump
+#   wide       the same with wide words and big integers, one series for each row
+#   changes    the same with arguments that a call changes, in one program and
+#              with separate libraries
+#   native     the same with vectors
+# The last four also change a report, a clock or the C text of a program, and
+# the same check must then fail.
 # recorded/reports.tar.gz and recorded/refusals.txt have the answers of kamotsu
 # at revision 48cecfbf to `learn --compare` with `--selection native` for the
 # package tests/tune, with the same given times. tests/label and tests/warm are
 # packages that `learn --out` of that revision wrote, and the recorded reports
 # are those of the candidate that it selected. The texts of the refinements are
-# those of `learn --compare --prove-refinement`. The revision had another text of runner.c,
-# so the digest of the caller is masked in the reports, and only the part of a
-# C text before the runner is compared. The names of the architecture and the
-# system are masked too. The member `output_sources` belongs to the command
-# around the report.
+# those of `learn --compare --prove-refinement`. The revision had another text
+# of runner.c, so the digest of the caller is masked in the reports, and only
+# the part of a C text before the runner is compared. The names of the
+# architecture and the system are masked too. The member `output_sources`
+# belongs to the command around the report.
 set -eu
 if [ "$#" -lt 3 ]; then echo "usage: check.sh TOOLS MAKOTOC STANDARD [GROUP ...]" >&2; exit 2; fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -28,12 +36,13 @@ tools=$(CDPATH='' cd "$1" && pwd -P)
 makotoc=$2
 standard=$3
 shift 3
-if [ "$#" = 0 ]; then set -- units runner reports refusals tables rows native; fi
+if [ "$#" = 0 ]; then set -- units runner reports refusals tables rows series wide changes native; fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-benchmark.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C TMPDIR="$tmp"
 passed=0
+tool=main
 fail() { echo "check.sh: $1" >&2; if [ -s "$tmp/out" ]; then tail -n 5 "$tmp/out" | cut -c 1-600 >&2; fi; exit 1; }
 good() { passed=$((passed+1)); }
 
@@ -49,6 +58,7 @@ core() { # NAME [PACKAGE]
 print_times() {
     echo '#!/bin/sh'
     case $1 in
+        once) echo 'echo "1 21 0 0"; i=0; while [ $i -lt 16 ]; do echo "$((1000+i*7)) $((900+i*3))"; i=$((i+1)); done' ;;
         plain) echo 'echo "64 21 0 0"; i=0; while [ $i -lt 16 ]; do echo "$((1000+i*7)) $((900+i*3))"; i=$((i+1)); done' ;;
         tie) echo 'echo "32 21 0 0"
 n=$(cksum < "$2"); n=${n%% *}; a=$((n % 7)); b=$(($(cksum < "$1" | cut -d" " -f1) % 5))
@@ -84,7 +94,7 @@ measure() { # TIMES WORDS ...
     shift
     code=0
     env LEARN_CAPTURE="$tmp/capture" LEARN_TIMES="$tmp/times" PATH="$tmp/bin:/usr/bin:/bin" \
-        "$tools/main" "$@" > "$tmp/out" 2>&1 || code=$?
+        "$tools/$tool" "$@" > "$tmp/out" 2>&1 || code=$?
 }
 
 tune() { # TIMES INPUTS [TIES]
@@ -291,6 +301,103 @@ END
 
 # ---- Programs of this machine -----------------------------------------------
 
+# Members of the report in $tmp/out. Every member and every element has a line
+# of its own.
+member() { sed -n "s/^  \"$1\": //p" "$tmp/out" | sed 's/,$//'; }
+is() { [ "$(member "$1")" = "$2" ]; } # MEMBER VALUE
+more() { [ "$(member "$1")" -gt "$2" ] 2> /dev/null; } # MEMBER NUMBER
+
+# These members are finite numbers above zero.
+positive() { # MEMBER ...
+    for name in "$@"; do
+        member "$name" | grep -qxE '[0-9]+(\.[0-9]+)?(e-?[0-9]{1,2})?' || return 1
+        [ "$(member "$name" | awk '{ print ($1 > 0) }')" = 1 ] || return 1
+    done
+}
+
+# The array has this many elements.
+listed() { # MEMBER COUNT
+    [ "$(awk -v start="  \"$1\": [" '
+        $0 == start { inside = 1; found++; next }
+        /^  \]/ { inside = 0 }
+        inside && /^    [^ \]}]/ { n++ }
+        END { print (found == 1 ? n+0 : "none") }' "$tmp/out")" = "$2" ]
+}
+
+# Each series of the report, also those of its runs, has 16 pairs of whole
+# numbers above zero.
+timed() { # NUMBER_OF_SERIES
+    [ "$(awk '
+        /^ *"paired_batch_ns": \[$/ { match($0,/^ */); edge = RLENGTH; inside = 1; text = ""; next }
+        inside {
+            match($0,/^ */)
+            line = substr($0,RLENGTH+1)
+            if (RLENGTH > edge) { text = text line; next }
+            inside = 0
+            n = gsub(/\[[1-9][0-9]*,[1-9][0-9]*\]/,"P",text)
+            if (n != 16 || text !~ /^P(,P)*$/) bad = 1
+            series++
+        }
+        END { print (bad || inside ? "bad" : series+0) }' "$tmp/out")" = "$1" ]
+}
+
+# A report with one series for each row has no pairs, but these times and the
+# repetitions of every row. All of them are above zero.
+rows_timed() { # ROWS
+    [ "$(awk '
+        /^      "(candidate_ns|repeats|speedup|teacher_ns)": [0-9.]+(e-?[0-9]+)?,?$/ { sub(/,$/,""); if ($2 > 0) n++; next }
+        /^      "/ { n = -1000000 }
+        END { print n+0 }' "$tmp/out")" = $(($1*4)) ]
+}
+
+must() { "$@" || fail "the report fails: $*"; good; }
+# The same check has to fail when this sed program has changed the report.
+unless() { # SED_PROGRAM CHECK ...
+    cp "$tmp/out" "$tmp/whole"
+    sed "$1" "$tmp/whole" > "$tmp/out"
+    if cmp -s "$tmp/whole" "$tmp/out"; then fail "nothing to change with $1"; fi
+    shift
+    if "$@"; then fail "a changed report passes: $*"; fi
+    mv "$tmp/whole" "$tmp/out"
+    good
+}
+
+# The series of a report and what makes the same check fail: a pair less, and
+# a time of zero.
+paired() { # NUMBER_OF_SERIES
+    must timed "$1"
+    unless '/"paired_batch_ns": \[$/{n;N;N;N;d;}' timed "$1"
+    unless '/"paired_batch_ns": \[$/{n;n;s/[0-9][0-9]*/0/;}' timed "$1"
+}
+
+durations() {
+    must positive teacher_ns candidate_ns speedup
+    for name in teacher_ns candidate_ns speedup; do
+        for value in 0.0 -1.0 null; do unless "s/^  \"$name\": [^,]*/  \"$name\": $value/" positive teacher_ns candidate_ns speedup; done
+    done
+}
+
+# Chosen values, but a sed program changes the C text of the measured program.
+altered() { # SED_PROGRAM WORDS KIND PACKAGE ...
+    LEARN_ALTER=$1
+    words=$2
+    shift 2
+    LEARN_ALTERED=$tmp/altered
+    LEARN_CLANG=$(command -v clang) || fail "no clang"
+    export LEARN_ALTER LEARN_ALTERED LEARN_CLANG
+    mkdir -p "$tmp/alter"
+    cp "$here/tests/alter" "$tmp/alter/clang"
+    chmod +x "$tmp/alter/clang"
+    rm -f "$tmp/altered"
+    kept=$PATH
+    PATH=$tmp/alter:$PATH
+    chosen "$@"
+    PATH=$kept
+    [ -s "$tmp/altered" ] || fail "no C text was changed with $LEARN_ALTER"
+    [ "$code" = 1 ] && grep -qF -- "$words" "$tmp/out" || fail "expected of a changed program: $words"
+    good
+}
+
 # The first pair takes a millisecond, then the clock is fast. A zero comes
 # partway through the measurement with two repetitions.
 clock() { # EXPRESSION
@@ -358,40 +465,140 @@ END
     echo '#define free track_free'
 }
 
-native() {
-    clock 'fake_clock(t)' > "$tmp/clock.c"
+# The report of a program with its own clock.
+ticks() { # [SED_PROGRAM]
+    clock 'fake_clock(t)' > "$tmp/whole.c"
+    sed "${1:-}" "$tmp/whole.c" > "$tmp/clock.c"
+    if [ $# != 0 ] && cmp -s "$tmp/whole.c" "$tmp/clock.c"; then fail "no clock to change with $1"; fi
     code=0
     "$tools/cases" clock "$tmp/clock.c" > "$tmp/out" 2>&1 || code=$?
+}
+
+series() {
+    # A jump during the calibration and a zero partway through the measurement
+    # with two repetitions lead to four.
+    ticks
     [ "$code" = 0 ] || fail "the clock is refused"
-    has '"repeats": 4,'
-    clock '((t)->tv_sec = (t)->tv_nsec = 0)' > "$tmp/clock.c"
-    code=0
-    "$tools/cases" clock "$tmp/clock.c" > "$tmp/out" 2>&1 || code=$?
+    must is repeats 4
+    must listed paired_batch_ns 16
+    unless '/"paired_batch_ns": \[$/{n;N;N;N;d;}' listed paired_batch_ns 16
+    paired 1
+    durations
+    # Without the jump, or without the zero, two repetitions are enough.
+    for change in 's/pair == 1 ? 1 : 1000000/1000000/' 's/if (pair != 4 + LEARN_WARMUPS + 2) now/now/'; do
+        ticks "$change"
+        [ "$code" = 0 ] || fail "a plain clock is refused"
+        if is repeats 4; then fail "four repetitions without a reason"; fi
+        must is repeats 2
+    done
+    # A series of 15 pairs, and one that keeps the zero.
+    ticks 's/^#define LEARN_PAIRS 16/#define LEARN_PAIRS 15/'
+    [ "$code" = 1 ] || fail "15 pairs are accepted"
+    has 'invalid native benchmark result'
+    ticks 's/^ *if (!ns\[count\]\[0\] .*break;$//'
+    [ "$code" = 1 ] || fail "a time of zero is accepted"
+    has 'native timer did not advance'
+    ticks 's/^#define clock_gettime(id,t) .*/#define clock_gettime(id,t) ((t)->tv_sec = (t)->tv_nsec = 0)/'
     [ "$code" = 1 ] || fail "a clock that stands still is accepted"
     has 'native timer did not advance at the batch limit'
 
     # Each side has its own expected results.
     accepts time values - $m::first $m::fast 2 $m::lists $m::signed $m::zero -
-    has '"speedup": '
+    must listed paired_batch_ns 16
+    paired 1
+    durations
     refuses 'candidate disagrees with interpreter at benchmark row 1' time values - $m::first $m::fast 2 $m::lists $m::signed $m::signed -
+    refuses 'teacher disagrees with interpreter at benchmark row 1' time values - $m::first $m::fast 2 $m::lists $m::zero $m::zero -
+    altered 's/(unsigned long long)ns\[i\]\[1\]/0ull/' 'native timer did not advance' \
+        time values - $m::first $m::fast 2 $m::lists $m::signed $m::zero -
+}
 
-    # Wide words and big integers, one series for each row.
-    wide="$m::most $m::all $m::least $m::half"
-    accepts each values - $m::words $m::words 1 "$wide" $m::sum $m::sum -
-    has '"measurement": "mean-of-input-medians",'
+wide() {
+    given="$m::most $m::all $m::least $m::half"
+    accepts each values - $m::words $m::words 1 "$given" $m::sum $m::sum -
+    must is measurement '"mean-of-input-medians"'
+    must listed per_input 1
+    must rows_timed 1
+    durations
     for wrong in low_differs high_differs; do
-        refuses 'candidate disagrees with interpreter at benchmark row 0' each values - $m::words $m::words 1 "$wide" $m::sum $m::$wrong -
+        refuses 'candidate disagrees with interpreter at benchmark row 0' each values - $m::words $m::words 1 "$given" $m::sum $m::$wrong -
     done
-    tracking calloc > "$tmp/calloc.c"
-    accepts each values - $m::less $m::less 2 $m::small_edge $m::below_edge $m::below_edge - "$tmp/calloc.c"
-    [ "$(grep -c '"repeats": ' "$tmp/out")" = 2 ] || fail "not one series for each row"
-    good
-    refuses 'candidate disagrees with interpreter at benchmark row 1' each values - $m::less $m::less 2 $m::small_edge $m::below_edge $m::below_wrong - "$tmp/calloc.c"
-    has 'exit status: 3'
-    accepts each values - $m::more $m::more 2 $m::large_edge $m::above_edge $m::above_edge - "$tmp/calloc.c"
-    refuses 'candidate disagrees with interpreter at benchmark row 1' each values - $m::more $m::more 2 $m::large_edge $m::above_edge $m::above_wrong - "$tmp/calloc.c"
-    has 'exit status: 3'
+    refuses 'out of range' table values - $m::words $m::words 1 "$m::most $m::too_large $m::least $m::half" $m::sum $m::sum - retype1
 
+    # Exactly one live result at a time, and none at the end.
+    tracking calloc > "$tmp/calloc.c"
+    for side in 'less small_edge below_edge below_wrong' 'more large_edge above_edge above_wrong'; do
+        # shellcheck disable=SC2086
+        set -- $side
+        accepts each values - $m::$1 $m::$1 2 $m::$2 $m::$3 $m::$3 - "$tmp/calloc.c"
+        must listed per_input 2
+        must rows_timed 2
+        unless '/^  "per_input": \[$/{n;N;N;N;N;N;d;}' listed per_input 2
+        unless '/^  "per_input": \[$/{n;n;s/: .*,/: 0.0,/;}' rows_timed 2
+        durations
+        refuses 'candidate disagrees with interpreter at benchmark row 1' each values - $m::$1 $m::$1 2 $m::$2 $m::$3 $m::$4 - "$tmp/calloc.c"
+        has 'exit status: 3'
+        # A program that forgets its results is stopped by the count, in the
+        # measurement and after a wrong result.
+        altered 's/^#define free track_free$/#define free(p) ((void)(p))/' 'signal: 6' \
+            each values - $m::$1 $m::$1 2 $m::$2 $m::$3 $m::$3 - "$tmp/calloc.c"
+        altered '/row %zu/,/exit(3)/s/LEARN_RELEASE();//' 'signal: 6' \
+            each values - $m::$1 $m::$1 2 $m::$2 $m::$3 $m::$4 - "$tmp/calloc.c"
+    done
+    altered 's/learn_index < LEARN_ROWS; /learn_index < 1; /' 'invalid native' \
+        each values - $m::more $m::more 2 $m::large_edge $m::above_edge $m::above_edge -
+    refuses 'does not match native benchmark type' table values - $m::more $m::more 1 $m::negative $m::above_edge $m::above_edge - retype0
+}
+
+changes() {
+    inputs='step::empty step::goes step::slots'
+    apply() { # CHECK KIND RESULT FINAL_STATES, where CHECK has the words of a refusal
+        words=$1
+        kind=$2
+        result=$3
+        shift 3
+        if [ -z "$words" ]; then accepts "$kind" step step step::apply step::apply 2 "$inputs" "step::$result" - "$1"
+        else refuses "$words" "$kind" step step step::apply step::apply 2 "$inputs" "step::$result" - "$1"; fi
+    }
+    after='step::saved - step::moved'
+    differs='disagrees with interpreter at benchmark row 1'
+    apply '' state event "$after"
+    must is rows 2
+    paired 1
+    durations
+    apply '' abi event "$after"
+    must is measurement '"external-abi"'
+    must is rows 2
+    must listed runs 3
+    must more calls_per_batch 2
+    unless 's/^  "calls_per_batch": [0-9]*/  "calls_per_batch": 2/' more calls_per_batch 2
+    unless '/^  "runs": \[$/,/^    },$/{/^  "runs"/!d;}' listed runs 3
+    # The series of the middle run is repeated at the top.
+    paired 4
+    durations
+    for kind in state abi; do
+        apply "$differs" $kind wrong_event "$after"
+        apply "$differs" $kind event 'step::wrong_saved - step::moved'
+        apply "$differs" $kind event 'step::saved - step::slots'
+    done
+    apply 'post-state for argument 2' state event 'step::saved - -'
+    # A second call that starts from the state after the first one.
+    altered 's/^#define LEARN_RESET() \(.*\)$/#define LEARN_RESET() do { static int once; if (!once++) \1; } while (0)/' "$differs" \
+        state step step step::apply step::apply 2 "$inputs" step::event - "$after"
+    altered 's/memcpy(learn_inputs + r .*;$/{ static size_t filled; if (r >= filled) { & filled = r+1; } }/' "$differs" \
+        abi step step step::apply step::apply 2 "$inputs" step::event - "$after"
+    # One repetition is accepted, but it is not a batch of several.
+    core step
+    tool=cases
+    measure once abi "$tmp/step.json" step step::apply step::apply 2 "$inputs" step::event - "$after"
+    tool=main
+    [ "$code" = 0 ] || fail "the given times are refused"
+    must is calls_per_batch 2
+    if more calls_per_batch 2; then fail "one repetition passes"; fi
+    good
+}
+
+native() {
     # Vector results are compared by their live bytes and released.
     accepts time values - $m::bytes $m::bytes 2 $m::seven $m::made $m::made -
     refuses 'teacher disagrees with interpreter at benchmark row 1' time values - $m::bytes $m::bytes 2 $m::seven $m::unmade $m::made -
@@ -401,24 +608,11 @@ native() {
     has 'exit status: 3'
     refuses 'teacher disagrees with interpreter at benchmark row 1' time values - $m::rows $m::rows 2 $m::failing $m::no_rows $m::no_rows - "$tmp/realloc.c"
     has 'exit status: 3'
-
-    # A change of state starts from fresh inputs, in one program and with
-    # separate libraries, and every result and every state is compared.
-    inputs='step::empty step::goes step::slots'
-    for kind in state abi; do
-        accepts $kind step step step::apply step::apply 2 "$inputs" step::event - 'step::saved - step::moved'
-        if [ $kind = abi ]; then has '"measurement": "external-abi",'; has '"rows": 2,'; [ "$(grep -c '"candidate_loaded_first": ' "$tmp/out")" = 4 ] || fail "not three runs"; good; fi
-        words='disagrees with interpreter at benchmark row 1'
-        refuses "$words" $kind step step step::apply step::apply 2 "$inputs" step::wrong_event - 'step::saved - step::moved'
-        refuses "$words" $kind step step step::apply step::apply 2 "$inputs" step::event - 'step::wrong_saved - step::moved'
-        refuses "$words" $kind step step step::apply step::apply 2 "$inputs" step::event - 'step::saved - step::slots'
-    done
-    refuses 'post-state for argument 2' state step step step::apply step::apply 2 "$inputs" step::event - 'step::saved - -'
 }
 
 for group in "$@"; do
     case $group in
-        units|runner|reports|refusals|tables|rows|native) "$group" ;;
+        units|runner|reports|refusals|tables|rows|series|wide|changes|native) "$group" ;;
         *) echo "check.sh: no group $group" >&2; exit 2 ;;
     esac
     echo "$group passed"

@@ -1,0 +1,101 @@
+use ml_base64::base64;
+use ml_buffer::Buffer;
+use ml_vec::{extend, push};
+
+pub fn columns() -> Columns {
+    Columns { data: vec_new(), ends: vec_new(), marks: vec_new() }
+}
+
+/// Numbers in one piece of base 64, whose bytes are a multiple of three.
+const PIECE: usize = 3072;
+
+impl Columns {
+    pub fn add(&mut self, xs: &[f64]) -> Result<usize, Error> {
+        let mark = marked(&xs);
+        let n = self.ends.len();
+        for i in 0..n {
+            if i < self.marks.len() && self.marks[i] == mark && self.equals(i, &xs) {
+                return Ok(i);
+            }
+        }
+        extend(&mut self.data, &xs)?;
+        let end = self.data.len();
+        push(&mut self.ends, end)?;
+        push(&mut self.marks, mark)?;
+        Ok(n)
+    }
+
+    fn start(&self, i: usize) -> usize {
+        if i == 0 || i > self.ends.len() { 0 } else { self.ends[i - 1] }
+    }
+
+    fn end(&self, i: usize) -> usize {
+        if i < self.ends.len() { self.ends[i] } else { 0 }
+    }
+
+    fn equals(&self, i: usize, xs: &[f64]) -> bool {
+        let from = self.start(i);
+        let to = self.end(i);
+        if from > to || to > self.data.len() || to - from != xs.len() {
+            return false;
+        }
+        alike(&self.data[from..to], &xs)
+    }
+
+    pub fn put(&self, j: &mut Json) {
+        j.open(91);
+        for i in 0..self.ends.len() {
+            let from = self.start(i);
+            let to = self.end(i);
+            // The quotes of a string without anything to escape.
+            j.open(34);
+            if from <= to && to <= self.data.len() {
+                put_numbers(&mut j.out, &self.data[from..to]);
+            }
+            j.close(34);
+        }
+        j.close(93);
+    }
+}
+
+fn put_numbers(b: &mut Buffer, xs: &[f64])
+    uses alloc
+{
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0..xs.len() {
+        let bits = f64_to_bits(xs[i]);
+        for k in 0..8u32 {
+            let done = push(&mut bytes, (bits >> (8 * k)) as% u8);
+            if let Err(_) = done {
+                b.full = true;
+            }
+        }
+        if i % PIECE == PIECE - 1 {
+            base64(&mut b, &bytes);
+            bytes = vec_new();
+        }
+    }
+    base64(&mut b, &bytes);
+}
+
+fn alike(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A number that two equal columns share, and different ones hardly ever.
+fn marked(xs: &[f64]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (xs.len() as u64);
+    for i in 0..xs.len() {
+        h = (h ^ f64_to_bits(xs[i])) *% 0x100000001b3;
+        h = h ^ (h >> 29);
+    }
+    h
+}

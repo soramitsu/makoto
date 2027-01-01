@@ -1,0 +1,90 @@
+use ml_exp::exp_pair;
+use ml_log::ln_pair;
+use ml_real::{frexp, ldexp, pair_ldexp, power_of_two};
+use ml_stats::{extent, noted, present};
+use ml_stats_sums::{ZERO, collect, number, plain, settled};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+
+/// The natural logarithm of 2 to 107 bits.
+const LN_2: Pair = Pair { hi: 0.6931471805599453, lo: 2.3190468138462996e-17 };
+
+/// `2^900`, beyond which a reciprocal does not matter beside one that is at least 2^-51.
+const HUGE: f64 = 8.452712498170644e270;
+
+/// `part * 2^exponent` with `0.5 <= part < 1`.
+struct Product {
+    part: Pair,
+    exponent: i64,
+}
+
+fn product(xs: &[f64]) -> Product {
+    let mut p = plain(0.5);
+    let mut e: i64 = 1;
+    for i in 0..xs.len() {
+        let s = frexp(xs[i]);
+        p = pair_mul(p, plain(s.fraction));
+        e = e +% (s.exponent as i64);
+        if p.hi < 0.5 {
+            p = Pair { hi: 2.0 * p.hi, lo: 2.0 * p.lo };
+            e = e -% 1;
+        }
+    }
+    Product { part: p, exponent: e }
+}
+
+pub fn geometric_mean(xs: &[f64]) -> Result<f64, Error> {
+    let e = extent(&xs)?;
+    if e.low < 0.0 {
+        return Err(Error::Domain);
+    }
+    // The root of a power of one value is that value, without a rounding error.
+    if e.low == 0.0 || e.low == e.high {
+        return Ok(e.low);
+    }
+    let p = product(&xs);
+    let n = xs.len() as% f64;
+    // Whole multiples of `n` leave the root as an exponent. The rest is below `n`.
+    let whole = f64_floor(p.exponent as% f64 / n);
+    let rest = p.exponent as% f64 - whole * n;
+    let l = ln_pair(p.part.hi);
+    let logarithm = pair_add(l, plain(p.part.lo / p.part.hi));
+    let all = pair_add(logarithm, pair_mul(LN_2, plain(rest)));
+    let root = pair_div(all, plain(n));
+    Ok(ldexp(exp_pair(root), whole as% i32))
+}
+
+pub fn geometric_mean_present(xs: &[f64]) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = geometric_mean(&p.values)?;
+    Ok(noted(v, &p))
+}
+
+pub fn harmonic_mean(xs: &[f64]) -> Result<f64, Error> {
+    let e = extent(&xs)?;
+    if e.low < 0.0 {
+        return Err(Error::Domain);
+    }
+    if e.low == 0.0 || e.low == e.high {
+        return Ok(e.low);
+    }
+    // In units of the smallest value the largest reciprocal is about 1.
+    let k: i32 = frexp(e.low).exponent;
+    let shift: i32 = if k < -1023 { -1023 } else { k };
+    let factor = power_of_two(0 -% shift);
+    let mut s = ZERO;
+    for i in 0..xs.len() {
+        let y = xs[i] * factor;
+        if y < HUGE {
+            let r = pair_div(plain(1.0), plain(y));
+            collect(&mut s, r);
+        }
+    }
+    let n = number(xs.len());
+    Ok(pair_ldexp(pair_div(n, settled(s)), shift))
+}
+
+pub fn harmonic_mean_present(xs: &[f64]) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = harmonic_mean(&p.values)?;
+    Ok(noted(v, &p))
+}

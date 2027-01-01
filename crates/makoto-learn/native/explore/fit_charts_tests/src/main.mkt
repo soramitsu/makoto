@@ -1,0 +1,202 @@
+mod figures;
+mod ml_buffer;
+mod ml_charts_data;
+mod ml_charts_record;
+mod ml_charts_rules;
+mod ml_charts_samples;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_fit;
+mod ml_fit_charts;
+mod ml_fit_charts_rank;
+mod ml_fit_family;
+mod ml_fit_law;
+mod ml_fit_rank;
+mod ml_fit_result;
+mod ml_fit_sample;
+mod ml_font_face;
+mod ml_plot;
+mod ml_plot_compose;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_text;
+mod ml_vec;
+mod trials;
+
+use figures::{COUNT, figure};
+use ml_buffer::Buffer;
+use ml_charts_record::{record_layout, save_figure, save_text};
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_charts_rules::{faults, total};
+use ml_files::argument;
+use ml_plot::Figure;
+use ml_plot_compose::Drawn;
+use trials::trial;
+
+/// How many random figures there are.
+const TRIALS: usize = 200;
+
+/// Draw every figure into the folder that argument 1 names, or only the one whose number is argument 2.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let mut only: [u8; 1024] = [0; 1024];
+    let chosen: i64 = os_arg(2, &mut only);
+    let one: usize = number(&only);
+    let mut layout = Buffer::new();
+    let mut data = Buffer::new();
+    let mut inputs = Buffer::new();
+    for i in 0..COUNT {
+        if chosen <= 0 || one == i {
+            let done = draw(&folder, i, &mut layout, &mut data, &mut inputs);
+            match done {
+                Ok(bad) => r.expect("the layout keeps its rules", bad == 0),
+                Err(e) => {
+                    print_str("figure ");
+                    print_uint(i as u64);
+                    print_str(": ");
+                    stop(e);
+                    r.expect("a figure is drawn", false);
+                }
+            }
+        }
+    }
+    if chosen <= 0 {
+        print_str("all figures and ");
+        print_uint(TRIALS as u64);
+        print_str(" random ones");
+        println();
+        for k in 0..TRIALS {
+            let done = attempt(k, &mut layout);
+            match done {
+                Ok(bad) => r.expect("a random layout keeps its rules", bad == 0),
+                Err(e) => {
+                    print_str("random figure ");
+                    print_uint(k as u64);
+                    print_str(": ");
+                    stop(e);
+                    r.expect("a random figure is drawn", false);
+                }
+            }
+        }
+    } else {
+        print_str("figure ");
+        print_uint(one as u64);
+        print_str(" alone");
+        println();
+    }
+    let first = keep(&folder, "layout.txt", layout);
+    if let Err(e) = first {
+        return stop(e);
+    }
+    let second = keep(&folder, "data.txt", data);
+    if let Err(e) = second {
+        return stop(e);
+    }
+    let third = keep(&folder, "inputs.txt", inputs);
+    if let Err(e) = third {
+        return stop(e);
+    }
+    r.finish()
+}
+
+fn keep(folder: &[u8], name: &[u8], b: Buffer) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let text = b.finish()?;
+    save_text(&folder, &name, &text)
+}
+
+/// A figure and its layout.
+struct Laid {
+    f: Figure,
+    d: Drawn,
+}
+
+fn laid_out(k: usize, large: bool) -> Result<Laid, Error>
+    uses alloc
+{
+    let f = trial(k, large)?;
+    let d = f.drawn()?;
+    Ok(Laid { f: f, d: d })
+}
+
+/// Lay out random figure `k`, and record it with a number from 1000 on. Those that break a rule are named.
+fn attempt(k: usize, layout: &mut Buffer) -> Result<usize, Error>
+    uses io, alloc
+{
+    let first = laid_out(k, false);
+    let l = match first {
+        Ok(l) => l,
+        Err(e) => {
+            if e != Error::Limit {
+                return Err(e);
+            }
+            // The page has no room for the texts and the panels. A larger one must do.
+            print_str("random figure ");
+            print_uint(k as u64);
+            print_str(" gets a larger page");
+            println();
+            laid_out(k, true)?
+        }
+    };
+    let found = faults(&l.d, l.f.theme.width, l.f.theme.height)?;
+    let bad = total(found);
+    if bad > 0 {
+        print_str("random figure ");
+        print_uint(k as u64);
+        print_str(" breaks ");
+        print_uint(bad as u64);
+        print_str(" rules");
+        println();
+    }
+    record_layout(&mut layout, &l.d, 1000 +% k, &l.f)?;
+    Ok(bad)
+}
+
+fn draw(
+    folder: &[u8],
+    n: usize,
+    layout: &mut Buffer,
+    data: &mut Buffer,
+    inputs: &mut Buffer,
+) -> Result<usize, Error>
+    uses io, fs, alloc
+{
+    inputs.text("figure ");
+    inputs.uint(n as u64);
+    inputs.byte(10);
+    let f = figure(n, &mut inputs)?;
+    save_figure(&folder, n, &f, &mut layout, &mut data)
+}
+
+fn number(digits: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..digits.len() {
+        let d = digits[i];
+        if d >= 48 && d <= 57 {
+            n = n *% 10 +% (d - 48) as usize;
+        }
+    }
+    n
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}

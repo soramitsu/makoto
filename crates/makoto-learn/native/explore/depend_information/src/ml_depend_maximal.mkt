@@ -1,0 +1,100 @@
+use ml_matrix::{Matrix, zeros};
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_stats_category::{contingency, is_table, quantile_codes};
+use ml_vec::filled;
+
+fn deviations(
+    counts: &[usize],
+    row_totals: &[usize],
+    col_totals: &[usize],
+    rows: usize,
+    cols: usize,
+    n: f64,
+    q: &mut [f64],
+)
+    requires counts.len() == rows * cols && q.len() == rows * cols
+    requires row_totals.len() == rows && col_totals.len() == cols
+    ensures q.len() == old(q).len()
+{
+    for i in 0..rows
+        invariant q.len() == rows * cols
+    {
+        for j in 0..cols
+            invariant q.len() == rows * cols
+        {
+            proof {
+                cell_fits(i as int, j as int, rows as int, cols as int);
+            }
+            let e = row_totals[i] as% f64 * (col_totals[j] as% f64) / n;
+            let d = counts[i * cols + j] as% f64 - e;
+            let v = if e > 0.0 { d / f64_sqrt(e * n) } else { 0.0 };
+            q[i * cols + j] = v;
+        }
+    }
+}
+
+/// `u_i / sqrt(p_i)`.
+fn divide(u: &mut [f64], totals: &[usize], n: f64)
+    requires u.len() == totals.len()
+    ensures u.len() == old(u).len()
+{
+    for i in 0..totals.len()
+        invariant u.len() == totals.len()
+    {
+        let v = if totals[i] > 0 { u[i] / f64_sqrt(totals[i] as% f64 / n) } else { 0.0 };
+        u[i] = v;
+    }
+}
+
+fn numbers(u: &Matrix, totals: &[usize], n: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let size = totals.len();
+    let mut out = filled(size, 0.0)?;
+    if u.rows != totals.len() || u.cols == 0 || !ml_matrix::is_valid(&u) {
+        return Err(Error::Shape);
+    }
+    read_column(&u.data, u.rows, u.cols, 0, &mut out);
+    if out.len() != totals.len() {
+        return Err(Error::Shape);
+    }
+    divide(&mut out, &totals, n);
+    Ok(out)
+}
+
+pub fn maximal(t: &Contingency) -> Result<Maximal, Error> {
+    if !is_table(&t) {
+        return Err(Error::Shape);
+    }
+    if t.used == 0 || t.rows == 0 || t.cols == 0 {
+        return Err(Error::Domain);
+    }
+    let mut q = zeros(t.rows, t.cols)?;
+    let n = t.used as% f64;
+    deviations(&t.counts, &t.row_totals, &t.col_totals, t.rows, t.cols, n, &mut q.data);
+    let s = ml_svd::decompose(&q)?;
+    if s.values.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let first = numbers(&s.u, &t.row_totals, n)?;
+    let second = numbers(&s.v, &t.col_totals, n)?;
+    Ok(
+        Maximal {
+            value: ml_real::min(s.values[0], 1.0),
+            first: first,
+            second: second,
+            used: t.used,
+            missing: t.missing,
+        },
+    )
+}
+
+pub fn maximal_binned(xs: &[f64], ys: &[f64], bins: usize) -> Result<Maximal, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let a = quantile_codes(&xs, bins)?;
+    let b = quantile_codes(&ys, bins)?;
+    let t = contingency(&a, bins, &b, bins)?;
+    maximal(&t)
+}

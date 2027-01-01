@@ -7,7 +7,7 @@ with the local observer body.
     sh formal/native/reconciliation/predicate_trials/test.sh
 
 The [program](src/main.mkt) reads a compact or whitespace-separated JSON
-document from a file. The [predicate host](../effect_vector.py) passes
+document from a file. The [predicate host](../effect_vector.sh) passes
 the declarations and finite domains from the two independent readers.
 For `--run-search` the [PNEXT reader](../effect_programs/src/pnext.mkt)
 checks five call sites and supplies the finite search domain. The host

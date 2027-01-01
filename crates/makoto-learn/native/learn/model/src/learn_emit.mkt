@@ -1,0 +1,424 @@
+use learn_emit_cut::{conic, radial};
+use learn_emit_net::{deep, relu};
+use learn_emit_sum::{fitting, linear, named, paste, unsafe_model, Sum};
+use learn_failure::{closed, hushed, plain, put};
+use learn_model::Coordinate;
+use learn_model_int::{checked_add, max, min};
+use learn_tree::Tree;
+use ml_buffer::Buffer;
+
+/// Append the tests below node `i`, and return the range of its leaves and the cost.
+fn tree_code(out: &mut Buffer, tree: &Tree, i: usize, features: &[Vec<u8>]) -> Result<
+    (Bounds, usize),
+    Failure,
+>
+    uses alloc
+    decreases tree.nodes.len() - i
+{
+    if i >= tree.nodes.len() {
+        return Err(unsafe_model());
+    }
+    let node = tree.nodes[i];
+    if node.right == 0 {
+        out.sint(node.value);
+        out.text("i64");
+        return Ok((Bounds { min: node.value, max: node.value }, 0));
+    }
+    if node.feature >= features.len() {
+        return Err(unsafe_model());
+    }
+    let (left, right) = children(&tree, i)?;
+    if left <= i || right <= i {
+        return Err(unsafe_model());
+    }
+    out.text("if ");
+    out.text(&features[node.feature]);
+    out.text(" <= ");
+    out.sint(node.value);
+    out.text("i64 { ");
+    let first = tree_code(&mut out, &tree, left, &features)?;
+    out.text(" } else { ");
+    let second = tree_code(&mut out, &tree, right, &features)?;
+    out.text(" }");
+    Ok(joined(first, second))
+}
+
+/// Range and cost of a test over two branches.
+fn joined(a: (Bounds, usize), b: (Bounds, usize)) -> (Bounds, usize) {
+    let range = Bounds { min: min(a.0.min, b.0.min), max: max(a.0.max, b.0.max) };
+    let cost: usize = if a.1 > b.1 { a.1 } else { b.1 };
+    (range, cost +% 3)
+}
+
+fn children(tree: &Tree, i: usize) -> Result<(usize, usize), Failure> {
+    let left = match tree.child(i, true) {
+        Some(k) => k,
+        None => {
+            return Err(unsafe_model());
+        }
+    };
+    match tree.child(i, false) {
+        Some(k) => Ok((left, k)),
+        None => Err(unsafe_model()),
+    }
+}
+
+fn boosted_sum(bias: i64, trees: &[Tree], features: &[Vec<u8>]) -> Result<Sum, Failure>
+    uses alloc
+{
+    // Append each tree directly, keeping the bounds of every prediction prefix.
+    let mut text = Buffer::new();
+    let mut range = Bounds { min: bias, max: bias };
+    let mut cost = 0usize;
+    if bias != 0 || trees.len() == 0 {
+        text.sint(bias);
+        text.text("i64");
+    }
+    for i in 0..trees.len() {
+        if text.data.len() != 0 {
+            text.text(" + ");
+            cost = cost +% 1;
+        }
+        text.text("(");
+        let part = tree_code(&mut text, &trees[i], 0, &features)?;
+        text.text(")");
+        if text.full {
+            return Err(plain(Error::Memory));
+        }
+        let (bounds, branch_cost) = part;
+        range.min = fitting(checked_add(range.min, bounds.min))?;
+        range.max = fitting(checked_add(range.max, bounds.max))?;
+        cost = cost +% branch_cost;
+    }
+    Ok(Sum { text: text, range: range, cost: cost })
+}
+
+fn tree_sum(tree: &Tree, features: &[Vec<u8>]) -> Result<Sum, Failure>
+    uses alloc
+{
+    let mut text = Buffer::new();
+    let whole = tree_code(&mut text, &tree, 0, &features)?;
+    Ok(Sum { text: text, range: whole.0, cost: whole.1 })
+}
+
+/// `let {name}{suffix} = {value};`
+fn bind(out: &mut Buffer, name: &[u8], suffix: &[u8], value: &Buffer)
+    uses alloc
+{
+    out.text("let ");
+    out.text(&name);
+    out.text(&suffix);
+    out.text(" = ");
+    paste(&mut out, &value);
+    out.text(";\n");
+}
+
+/// Bind one derived coordinate, and return its cost.
+fn coordinate_code(
+    out: &mut Buffer,
+    coordinate: &Coordinate,
+    name: &[u8],
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+) -> Result<usize, Failure>
+    uses alloc
+{
+    let a = linear(&coordinate.first, &features, &inputs)?;
+    match coordinate.second {
+        Some(second) => {
+            let b = linear(&second, &features, &inputs)?;
+            bind(&mut out, &name, "a", &a.text);
+            bind(&mut out, &name, "b", &b.text);
+            greater(&mut out, &name);
+            Ok(a.cost +% b.cost +% 3)
+        }
+        None => {
+            bind(&mut out, &name, "", &a.text);
+            Ok(a.cost)
+        }
+    }
+}
+
+/// `let {name} = if {name}a >= {name}b { {name}a } else { {name}b };`
+fn greater(out: &mut Buffer, name: &[u8])
+    uses alloc
+{
+    out.text("let ");
+    out.text(&name);
+    out.text(" = if ");
+    out.text(&name);
+    out.text("a >= ");
+    out.text(&name);
+    out.text("b { ");
+    out.text(&name);
+    out.text("a } else { ");
+    out.text(&name);
+    out.text("b };\n");
+}
+
+fn geometry(
+    coordinates: &[Coordinate],
+    tree: &Tree,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    statements: &mut Buffer,
+) -> Result<Sum, Failure>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut cost: usize = 0;
+    for i in 0..coordinates.len() {
+        let name = named(&prefix, "p", i)?;
+        let own = coordinate_code(&mut statements, &coordinates[i], &name, &features, &inputs)?;
+        cost = cost +% own;
+        put(&mut names, name)?;
+    }
+    let mut value = tree_sum(&tree, &names)?;
+    value.cost = value.cost +% cost;
+    Ok(value)
+}
+
+/// `((({text}) as u64) / {divisor}u64) as i64`
+fn quotient(out: &mut Buffer, text: &Buffer, divisor: i64)
+    uses alloc
+{
+    out.text("(((");
+    paste(&mut out, &text);
+    out.text(") as u64) / ");
+    out.sint(divisor);
+    out.text("u64) as i64");
+}
+
+/// The negated quotient of the magnitude of `name`, a negative value.
+fn negative(out: &mut Buffer, name: &[u8], divisor: i64)
+    uses alloc
+{
+    let mut magnitude = Buffer::new();
+    magnitude.text("0i64 - ");
+    magnitude.text(&name);
+    out.text("0i64 - (");
+    quotient(&mut out, &magnitude, divisor);
+    out.text(")");
+}
+
+/// The text of a truncating division. Express truncation in terms of division on magnitudes.
+/// The native linear prover knows the unsigned quotient inequalities. A signed intermediate can
+/// cross zero.
+fn division(sum: &mut Sum, divisor: i64, prefix: &[u8], statements: &mut Buffer) -> Buffer
+    uses alloc
+{
+    let mut text = Buffer::new();
+    if sum.range.min >= 0 {
+        quotient(&mut text, &sum.text, divisor);
+        return text;
+    }
+    if sum.range.min == i64::MIN {
+        // MIN has no positive i64 magnitude.
+        text.text("(");
+        paste(&mut text, &sum.text);
+        text.text(") / ");
+        text.sint(divisor);
+        text.text("i64");
+        return text;
+    }
+    let mut name = Buffer::new();
+    name.text(&prefix);
+    name.text("num");
+    bind(&mut statements, &name.data, "", &sum.text);
+    sum.cost = sum.cost +% 2;
+    if sum.range.max <= 0 {
+        negative(&mut text, &name.data, divisor);
+    } else {
+        sum.cost = sum.cost +% 2;
+        text.text("(if ");
+        text.text(&name.data);
+        text.text(" < 0 { ");
+        negative(&mut text, &name.data, divisor);
+        text.text(" } else { ");
+        quotient(&mut text, &name, divisor);
+        text.text(" })");
+    }
+    if name.full {
+        text.full = true;
+    }
+    text
+}
+
+/// Whether a positive number is a power of two.
+fn power_of_two(n: i64) -> bool
+    requires n > 0
+{
+    let mut k: i64 = n;
+    while k % 2 == 0
+        invariant k > 0
+        decreases k
+    {
+        k = k / 2;
+    }
+    k == 1
+}
+
+fn divided(sum: &mut Sum, divisor: i64, prefix: &[u8], statements: &mut Buffer) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    if divisor <= 0 {
+        return Err(unsafe_model());
+    }
+    if divisor == 1 {
+        return Ok(());
+    }
+    let text = division(&mut sum, divisor, &prefix, &mut statements);
+    sum.text = text;
+    sum.cost = sum.cost +% (if power_of_two(divisor) { 1 } else { 4 });
+    let range = sum.range;
+    sum.range = Bounds { min: range.min / divisor, max: range.max / divisor };
+    Ok(())
+}
+
+/// The model without its final saturation.
+fn body(
+    model: &Model,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    statements: &mut Buffer,
+) -> Result<Sum, Failure>
+    uses alloc
+{
+    match model {
+        Model::Constant(c) => {
+            let mut text = Buffer::new();
+            text.sint(c);
+            text.text("i64");
+            Ok(Sum { text: text, range: Bounds { min: c, max: c }, cost: 0 })
+        }
+        Model::Tree(tree) => tree_sum(&tree, &features),
+        Model::Boosted { bias, trees } => boosted_sum(bias, &trees, &features),
+        Model::Conic(cut) => conic(&cut, &features, &inputs, &prefix, &mut statements),
+        Model::Radial(cut) => radial(&cut, &features, &inputs, &prefix, &mut statements),
+        Model::Geometry { coordinates, tree } => {
+            geometry(&coordinates, &tree, &features, &inputs, &prefix, &mut statements)
+        }
+        Model::Affine { linear: form, divisor } => {
+            let mut sum = linear(&form, &features, &inputs)?;
+            divided(&mut sum, divisor, &prefix, &mut statements)?;
+            Ok(sum)
+        }
+        Model::Relu { linear: form, hidden, divisor } => {
+            let mut sum = relu(&form, &hidden, &features, &inputs, &prefix, &mut statements)?;
+            divided(&mut sum, divisor, &prefix, &mut statements)?;
+            Ok(sum)
+        }
+        Model::Deep { layers, readout, divisor } => {
+            let mut sum = deep(&layers, &readout, &features, &inputs, &prefix, &mut statements)?;
+            divided(&mut sum, divisor, &prefix, &mut statements)?;
+            Ok(sum)
+        }
+    }
+}
+
+/// `if {prefix}raw {op} {limit}i64 { {limit}i64 } else `
+fn limited(out: &mut Buffer, prefix: &[u8], op: &[u8], limit: i64)
+    uses alloc
+{
+    out.text("if ");
+    out.text(&prefix);
+    out.text("raw ");
+    out.text(&op);
+    out.text(" ");
+    out.sint(limit);
+    out.text("i64 { ");
+    out.sint(limit);
+    out.text("i64 } else ");
+}
+
+/// Saturate to the output range where the value may leave it.
+fn saturated(sum: &mut Sum, output: Bounds, prefix: &[u8], statements: &mut Buffer)
+    uses alloc
+{
+    let low = sum.range.min < output.min;
+    let high = sum.range.max > output.max;
+    if !low && !high {
+        return;
+    }
+    bind(&mut statements, &prefix, "raw", &sum.text);
+    let mut text = Buffer::new();
+    text.text("(");
+    if low {
+        limited(&mut text, &prefix, "<", output.min);
+        sum.cost = sum.cost +% 2;
+    }
+    if high {
+        limited(&mut text, &prefix, ">", output.max);
+        sum.cost = sum.cost +% 2;
+    }
+    text.text("{ ");
+    text.text(&prefix);
+    text.text("raw })");
+    sum.text = text;
+}
+
+fn ordered(inputs: &[Bounds]) -> bool {
+    for i in 0..inputs.len() {
+        if inputs[i].min > inputs[i].max {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn emit(
+    model: &Model,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    output: Bounds,
+    prefix: &[u8],
+) -> Result<Option<Expression>, Failure> {
+    settled(lowered(&model, &features, &inputs, output, &prefix))
+}
+
+/// `r`, with `None` for a model that has no safe lowering.
+fn settled(r: Result<Expression, Failure>) -> Result<Option<Expression>, Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match r {
+        Ok(e) => Ok(Some(e)),
+        Err(e) => {
+            if e.kind == Error::Domain {
+                return Ok(None);
+            }
+            Err(hushed(e))
+        }
+    }
+}
+
+fn lowered(
+    model: &Model,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    output: Bounds,
+    prefix: &[u8],
+) -> Result<Expression, Failure>
+    uses alloc
+{
+    if inputs.len() != features.len() || output.min > output.max {
+        return Err(unsafe_model());
+    }
+    if !ordered(&inputs) {
+        return Err(unsafe_model());
+    }
+    let mut statements = Buffer::new();
+    let mut sum = body(&model, &features, &inputs, &prefix, &mut statements)?;
+    saturated(&mut sum, output, &prefix, &mut statements);
+    let code = closed(statements)?;
+    let text = mem_replace(&mut sum.text, Buffer::new());
+    let value = closed(text)?;
+    Ok(Expression { statements: code, value: value, cost: sum.cost })
+}

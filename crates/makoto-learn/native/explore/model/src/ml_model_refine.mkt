@@ -1,0 +1,273 @@
+use ml_matrix::{Matrix, shaped, zeros};
+use ml_matrix_triangular::{upper, upper_transposed};
+use ml_sum::{Pair, accumulate_product, total, two_product, two_sum};
+use ml_vec::{fill, filled, row_fits};
+use ml_vector::{largest_abs, norm};
+
+/// 2^-52.
+const ROUNDING: f64 = 2.220446049250313e-16;
+
+/// The most steps of the refinement. The first is the plain solution.
+const STEPS: usize = 10;
+
+/// `b - row z - e`, summed as if with twice the precision.
+fn gap(row: &[f64], z: &[f64], b: f64, e: f64) -> f64
+    requires row.len() == z.len()
+{
+    let mut s = two_sum(b, -e);
+    for j in 0..z.len() {
+        accumulate_product(&mut s, -row[j], z[j]);
+    }
+    total(s)
+}
+
+/// What is left of the equations `D (e + A z) = D b`.
+fn gaps(
+    a: &[f64],
+    m: usize,
+    k: usize,
+    roots: &[f64],
+    b: &[f64],
+    z: &[f64],
+    e: &[f64],
+    out: &mut [f64],
+)
+    requires a.len() == m * k && roots.len() == m && b.len() == m && e.len() == m
+    requires z.len() == k && out.len() == m
+{
+    for i in 0..m {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        out[i] = roots[i] * gap(&a[i * k..i * k + k], &z, b[i], e[i]);
+    }
+}
+
+/// Subtract `g row` from running sums with the parts `hi` and `lo`.
+fn subtract_row(hi: &mut [f64], lo: &mut [f64], row: &[f64], g: f64)
+    requires hi.len() == row.len() && lo.len() == row.len()
+{
+    let n = row.len();
+    if hi.len() != n || lo.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let p = two_product(row[j], -g);
+        let t = two_sum(hi[j], p.hi);
+        hi[j] = t.hi;
+        lo[j] = lo[j] + (t.lo + p.lo);
+    }
+}
+
+/// What is left of the equations `A^T W e = 0`: `-A^T W e`, with the products and the sums as if
+/// with twice the precision. The weights themselves enter, and not the squares of their rounded
+/// roots, so the solution belongs to the weights that were given.
+fn slopes(
+    a: &[f64],
+    m: usize,
+    k: usize,
+    weights: &[f64],
+    e: &[f64],
+    out: &mut [f64],
+    spare: &mut [f64],
+)
+    requires a.len() == m * k && weights.len() == m && e.len() == m
+    requires out.len() == k && spare.len() == k
+{
+    fill(&mut out, 0.0);
+    fill(&mut spare, 0.0);
+    for i in 0..m {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        let g = two_product(weights[i], e[i]);
+        subtract_row(&mut out, &mut spare, &a[i * k..i * k + k], g.hi);
+        if g.lo != 0.0 {
+            subtract_row(&mut out, &mut spare, &a[i * k..i * k + k], g.lo);
+        }
+    }
+    for j in 0..k {
+        out[j] = total(Pair { hi: out[j], lo: spare[j] });
+    }
+}
+
+fn magnitude(row: &[f64], z: &[f64]) -> f64
+    requires row.len() == z.len()
+{
+    let mut s = 0.0;
+    for j in 0..z.len() {
+        s = s + f64_abs(row[j] * z[j]);
+    }
+    s
+}
+
+/// The norm of the vector of `root (|b| + |row| |z|)`. Rounding the data can change the
+/// residuals by this times `2^-53`.
+fn reach(a: &[f64], m: usize, k: usize, roots: &[f64], b: &[f64], z: &[f64], out: &mut [f64]) -> f64
+    requires a.len() == m * k && roots.len() == m && b.len() == m && z.len() == k
+    requires out.len() == m
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        out[i] = roots[i] * (f64_abs(b[i]) + magnitude(&a[i * k..i * k + k], &z));
+    }
+    norm(&out)
+}
+
+fn add_each(x: &[f64], y: &mut [f64])
+    requires x.len() == y.len()
+    ensures y.len() == old(y).len()
+{
+    for i in 0..x.len() {
+        y[i] = y[i] + x[i];
+    }
+}
+
+/// From `c = Q^T f` and `p`: `dz = c - p` in the first `k` elements, where `c` becomes `p`.
+fn exchange(c: &mut [f64], p: &[f64], dz: &mut [f64])
+    requires p.len() == dz.len() && p.len() <= c.len()
+{
+    for j in 0..p.len() {
+        dz[j] = c[j] - p[j];
+        c[j] = p[j];
+    }
+}
+
+/// Solve for the correction. `f` holds what is left of the first equations and `p` of the
+/// second. Returns `dr` and leaves `dz`.
+fn correction(q: &Qr, m: usize, k: usize, f: &Matrix, p: &mut [f64], dz: &mut [f64]) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    requires factors_of(q, m as int, k as int) && k <= m && shaped(f, m as int, 1)
+    requires p.len() == k && dz.len() == k
+    ensures match result {
+        Ok(c) => shaped(c, m as int, 1),
+        Err(_) => true,
+    }
+    ensures p.len() == old(p).len()
+    ensures dz.len() == old(dz).len()
+{
+    let mut c = ml_qr::multiply_transposed(&q, &f)?;
+    upper_transposed(&q.factors.data, m, k, false, &mut p);
+    exchange(&mut c.data, &p, &mut dz);
+    upper(&q.factors.data, m, k, false, &mut dz);
+    proof {
+        assert shaped(c, m as int, 1);
+    }
+    ml_qr::multiply(&q, &c)
+}
+
+/// The larger of two numbers, or the NaN.
+fn larger(x: f64, y: f64) -> f64 {
+    if x > y || x != x { x } else { y }
+}
+
+/// The left sides of the equations for the correction.
+fn leftovers(
+    a: &[f64],
+    m: usize,
+    k: usize,
+    weights: &[f64],
+    roots: &[f64],
+    b: &[f64],
+    z: &[f64],
+    e: &[f64],
+    p: &mut [f64],
+    spare: &mut [f64],
+) -> Result<Matrix, Error>
+    uses alloc
+    requires a.len() == m * k && roots.len() == m && b.len() == m && e.len() == m
+    requires weights.len() == m
+    requires z.len() == k && p.len() == k && spare.len() == k
+    ensures match result {
+        Ok(f) => shaped(f, m as int, 1),
+        Err(_) => true,
+    }
+    ensures p.len() == old(p).len()
+    ensures spare.len() == old(spare).len()
+{
+    let mut f = zeros(m, 1)?;
+    gaps(&a, m, k, &roots, &b, &z, &e, &mut f.data);
+    slopes(&a, m, k, &weights, &e, &mut p, &mut spare);
+    proof {
+        assert shaped(f, m as int, 1);
+    }
+    Ok(f)
+}
+
+/// `e[i] = e[i] + dr[i] / roots[i]`.
+fn add_unweighted(dr: &[f64], roots: &[f64], e: &mut [f64])
+    requires dr.len() == e.len() && roots.len() == e.len()
+    ensures e.len() == old(e).len()
+{
+    for i in 0..e.len() {
+        e[i] = e[i] + dr[i] / roots[i];
+    }
+}
+
+/// `out[i] = roots[i] e[i]`.
+fn weigh(e: &[f64], roots: &[f64], out: &mut [f64])
+    requires out.len() == e.len() && roots.len() == e.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..e.len() {
+        out[i] = roots[i] * e[i];
+    }
+}
+
+pub fn refine(
+    q: &Qr,
+    a: &[f64],
+    m: usize,
+    k: usize,
+    weights: &[f64],
+    roots: &[f64],
+    b: &[f64],
+    z: &mut [f64],
+    r: &mut [f64],
+) -> Result<Progress, Error> {
+    let mut last = 1.0 / 0.0;
+    let mut p = filled(k, 0.0)?;
+    let mut spare = filled(k, 0.0)?;
+    let mut dz = filled(k, 0.0)?;
+    let mut e = filled(m, 0.0)?;
+    let mut done = Progress { steps: 0, settled: false, perfect: false };
+    let mut left = 0.0;
+    for step in 0..STEPS
+        invariant p.len() == k && spare.len() == k && dz.len() == k && e.len() == m
+        invariant z.len() == k && r.len() == m
+    {
+        let f = leftovers(&a, m, k, &weights, &roots, &b, &z, &e, &mut p, &mut spare)?;
+        let dr = correction(&q, m, k, &f, &mut p, &mut dz)?;
+        let change = largest_abs(&dz);
+        let floor = 2.0 * ROUNDING * larger(largest_abs(&z), ROUNDING * left);
+        // A step that does not fall by half is at the limit of the precision.
+        if !(change < last || change == 0.0) {
+            done.settled = change <= floor;
+            break;
+        }
+        last = change / 2.0;
+        add_each(&dz, &mut z);
+        add_unweighted(&dr.data, &roots, &mut e);
+        // `r` serves for the sizes of the terms before it takes the residuals.
+        let size = reach(&a, m, k, &roots, &b, &z, &mut r);
+        weigh(&e, &roots, &mut r);
+        left = norm(&r);
+        done.steps = step + 1;
+        done.perfect = left <= 4.0 * ROUNDING * size;
+        let near = change <= ROUNDING * larger(largest_abs(&z), ROUNDING * left);
+        if near && (done.perfect || norm(&dr.data) <= 2.0 * ROUNDING * left) {
+            done.settled = true;
+            break;
+        }
+    }
+    if done.perfect {
+        fill(&mut r, 0.0);
+    }
+    Ok(done)
+}

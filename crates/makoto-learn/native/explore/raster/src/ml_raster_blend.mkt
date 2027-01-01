@@ -1,0 +1,310 @@
+use ml_vec::{filled, product};
+
+/// Two of the four numbers of a pixel, each with room for a product.
+const HALF: u64 = 0x0000ffff0000ffff;
+const ROUND: u64 = 0x0000800000008000;
+const OPAQUE: u64 = 0xffff000000000000;
+const FULL: u64 = 65535;
+
+/// `x / 65535` to the nearest, for both halves of `x`, each at most `65535^2`.
+fn shrunk(x: u64) -> u64 {
+    let t = x +% ROUND;
+    ((t +% ((t >> 16) & HALF)) >> 16) & HALF
+}
+
+/// `above * w + below * (1 - w)`, with a weight from 0 to 65535.
+fn over(below: u64, above: u64, w: u64) -> u64 {
+    let rest = FULL -% w;
+    let low = shrunk((above & HALF) *% w +% (below & HALF) *% rest);
+    let high = shrunk(((above >> 16) & HALF) *% w +% ((below >> 16) & HALF) *% rest);
+    low | (high <<% 16)
+}
+
+/// `above + below * (1 - a)`, with colours that are multiplied by the opacity `a` of `above`.
+fn upon(below: u64, above: u64) -> u64 {
+    let rest = FULL -% (above >> 48);
+    let low = shrunk((below & HALF) *% rest);
+    let high = shrunk(((below >> 16) & HALF) *% rest);
+    above +% (low | (high <<% 16))
+}
+
+/// All four numbers times `w / 65535`.
+fn times(x: u64, w: u64) -> u64 {
+    let low = shrunk((x & HALF) *% w);
+    let high = shrunk(((x >> 16) & HALF) *% w);
+    low | (high <<% 16)
+}
+
+/// A number from 0 to 1 in units of 1/65535.
+fn level(x: f64) -> u64 {
+    let k = (x * 65535.0 + 0.5) as% u64;
+    if k < FULL { k } else { FULL }
+}
+
+pub fn ink(color: Rgba) -> Ink {
+    Ink {
+        color: level(color.r) | (level(color.g) <<% 16) | (level(color.b) <<% 32) | OPAQUE,
+        opacity: color.a,
+    }
+}
+
+pub fn clear(block: Block) -> Result<Layer, Error> {
+    let Some(n) = product(block.cols, block.rows) else {
+        return Err(Error::Limit);
+    };
+    let pixels = filled(n, 0u64)?;
+    Ok(Layer { block: block, pixels: pixels })
+}
+
+impl Layer {
+    pub fn paint(&mut self, row: usize, stretches: &[Stretch], many: usize, ink: Ink) {
+        if row < self.block.rows {
+            let at: usize = row *% self.block.cols;
+            for i in 0..many {
+                if i < stretches.len() {
+                    let s = stretches[i];
+                    run(
+                        &mut self.pixels,
+                        at +% s.from,
+                        at +% s.to,
+                        ink.color,
+                        level(s.cover * ink.opacity),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn stamp(
+        &mut self,
+        cover: &[u16],
+        at: usize,
+        cols: usize,
+        rows: usize,
+        col: i64,
+        row: i64,
+        ink: Ink,
+    ) {
+        let b = self.block;
+        let x = shared(col, cols, b.col, b.cols);
+        let y = shared(row, rows, b.row, b.rows);
+        let w = level(ink.opacity);
+        for r in 0..y.count {
+            let from = at +% (y.skip +% r) *% cols +% x.skip;
+            let to = (y.first +% r) *% b.cols +% x.first;
+            press(&mut self.pixels, to, &cover, from, x.count, ink.color, w);
+        }
+    }
+
+    pub fn dot(&mut self, col: usize, row: usize, r: f64, g: f64, b: f64, a: f64) {
+        // Rounding must not make a colour larger than the opacity.
+        let r = if r < a { r } else { a };
+        let g = if g < a { g } else { a };
+        let b = if b < a { b } else { a };
+        let above = level(r) | (level(g) <<% 16) | (level(b) <<% 32) | (level(a) <<% 48);
+        put(&mut self.pixels, row *% self.block.cols +% col, above);
+    }
+
+    pub fn join(&mut self, above: &Layer, mask: &[u16], opacity: f64) {
+        let b = self.block;
+        let a = above.block;
+        if a.col < b.col || a.row < b.row {
+            return;
+        }
+        let dx: usize = a.col - b.col;
+        let dy: usize = a.row - b.row;
+        if dx > b.cols || a.cols > b.cols - dx {
+            return;
+        }
+        let w = level(opacity);
+        for r in 0..a.rows {
+            if dy +% r < b.rows {
+                let from = r *% a.cols;
+                let to = (dy +% r) *% b.cols +% dx;
+                lay(&mut self.pixels, to, &above.pixels, from, &mask, a.cols, w);
+            }
+        }
+    }
+}
+
+/// The part that a mask and a block share along one axis.
+#[derive(Copy)]
+struct Shared {
+    /// The first pixel in the mask, the first in the block, and how many.
+    skip: usize,
+    first: usize,
+    count: usize,
+}
+
+/// `n` pixels from `at`, and `len` from `begin`.
+fn shared(at: i64, n: usize, begin: usize, len: usize) -> Shared {
+    let none = Shared { skip: 0, first: 0, count: 0 };
+    let from = (at as i128) - (begin as i128);
+    let to = from + (n as i128);
+    let low: i128 = if from < 0 { 0 } else { from };
+    let high: i128 = if to > len as i128 { len as i128 } else { to };
+    if low >= high {
+        return none;
+    }
+    Shared { skip: (low - from) as usize, first: low as usize, count: (high - low) as usize }
+}
+
+/// Paint `pixels[from..to]` in one colour by one weight.
+fn run(pixels: &mut [u64], from: usize, to: usize, color: u64, w: u64) {
+    if from > to || to > pixels.len() || w == 0 {
+        return;
+    }
+    if w == FULL {
+        for i in from..to {
+            pixels[i] = color;
+        }
+        return;
+    }
+    let rest = FULL -% w;
+    let low = (color & HALF) *% w;
+    let high = ((color >> 16) & HALF) *% w;
+    for i in from..to {
+        let d = pixels[i];
+        let l = shrunk(low +% (d & HALF) *% rest);
+        let h = shrunk(high +% ((d >> 16) & HALF) *% rest);
+        pixels[i] = l | (h <<% 16);
+    }
+}
+
+/// Paint `n` pixels in one colour through a mask.
+fn press(
+    pixels: &mut [u64],
+    to: usize,
+    cover: &[u16],
+    from: usize,
+    n: usize,
+    color: u64,
+    opacity: u64,
+) {
+    if to > pixels.len() || from > cover.len() || n > pixels.len() - to || n > cover.len() - from {
+        return;
+    }
+    for i in 0..n {
+        let c = cover[from + i] as u64;
+        if c != 0 {
+            let w = if opacity == FULL { c } else { (c *% opacity +% 32767) / 65535 };
+            pixels[to + i] = over(pixels[to + i], color, w);
+        }
+    }
+}
+
+fn put(pixels: &mut [u64], i: usize, above: u64) {
+    if i < pixels.len() {
+        pixels[i] = upon(pixels[i], above);
+    }
+}
+
+/// Lay `n` pixels on others, by a weight and, if there is one, a mask with the same places as
+/// `above`.
+fn lay(
+    pixels: &mut [u64],
+    to: usize,
+    above: &[u64],
+    from: usize,
+    mask: &[u16],
+    n: usize,
+    opacity: u64,
+) {
+    if to > pixels.len() || from > above.len() || n > pixels.len() - to || n > above.len() - from {
+        return;
+    }
+    let masked = mask.len() == above.len();
+    for i in 0..n {
+        let s = above[from + i];
+        if s != 0 {
+            let mut w = opacity;
+            if masked && from + i < mask.len() {
+                w = (opacity *% (mask[from + i] as u64) +% 32767) / 65535;
+            }
+            let part = if w == FULL { s } else { times(s, w) };
+            pixels[to + i] = upon(pixels[to + i], part);
+        }
+    }
+}
+
+pub fn fill_mask(cover: &mut [u16], at: usize, cols: usize, stretches: &[Stretch], many: usize) {
+    if at > cover.len() || cols > cover.len() - at {
+        return;
+    }
+    for i in 0..many {
+        if i < stretches.len() {
+            let s = stretches[i];
+            let c = level(s.cover) as% u16;
+            if s.from <= s.to && s.to <= cols {
+                for k in s.from..s.to
+                    invariant at <= cover.len() && cols <= cover.len() - at
+                {
+                    cover[at + k] = c;
+                }
+            }
+        }
+    }
+}
+
+/// One colour of a pixel, no longer multiplied by the opacity `a`, in `0..=most`.
+fn plain(x: u64, a: u64, most: u64) -> u64 {
+    if a == 0 {
+        return 0;
+    }
+    (x *% most +% a / 2) / a
+}
+
+pub fn put_bytes(pixels: &[u64], channels: usize, out: &mut [u8]) -> bool {
+    let n = pixels.len();
+    if channels == 3 {
+        if out.len() / 3 != n {
+            return false;
+        }
+        for i in 0..n {
+            if 3 * i + 2 < out.len() {
+                let p = pixels[i];
+                out[3 * i] = byte(p & 0xffff);
+                out[3 * i + 1] = byte((p >> 16) & 0xffff);
+                out[3 * i + 2] = byte((p >> 32) & 0xffff);
+            }
+        }
+        return true;
+    }
+    if channels != 4 || out.len() / 4 != n {
+        return false;
+    }
+    for i in 0..n {
+        if 4 * i + 3 < out.len() {
+            let p = pixels[i];
+            let a = p >> 48;
+            out[4 * i] = plain(p & 0xffff, a, 255) as% u8;
+            out[4 * i + 1] = plain((p >> 16) & 0xffff, a, 255) as% u8;
+            out[4 * i + 2] = plain((p >> 32) & 0xffff, a, 255) as% u8;
+            out[4 * i + 3] = byte(a);
+        }
+    }
+    true
+}
+
+/// `x / 257` to the nearest.
+fn byte(x: u64) -> u8 {
+    ((x *% 255 +% 32895) >> 16) as% u8
+}
+
+pub fn put_words(pixels: &[u64], out: &mut [u16]) -> bool {
+    let n = pixels.len();
+    if out.len() / 4 != n {
+        return false;
+    }
+    for i in 0..n {
+        if 4 * i + 3 < out.len() {
+            let p = pixels[i];
+            let a = p >> 48;
+            out[4 * i] = plain(p & 0xffff, a, FULL) as% u16;
+            out[4 * i + 1] = plain((p >> 16) & 0xffff, a, FULL) as% u16;
+            out[4 * i + 2] = plain((p >> 32) & 0xffff, a, FULL) as% u16;
+            out[4 * i + 3] = a as% u16;
+        }
+    }
+    true
+}

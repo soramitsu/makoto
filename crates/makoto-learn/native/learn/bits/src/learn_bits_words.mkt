@@ -1,0 +1,168 @@
+use learn_failure::{made, put};
+
+// Sums of pairs, of fours and of bytes. The C compiler recognizes this form and emits the
+// population count of the machine.
+pub fn ones(x: u64) -> u32 {
+    let a: u64 = x -% ((x >> 1) & 0x5555555555555555);
+    let b: u64 = (a & 0x3333333333333333) +% ((a >> 2) & 0x3333333333333333);
+    let c: u64 = (b +% (b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    ((c *% 0x0101010101010101) >> 56) as u32
+}
+
+// The bits below the lowest set bit are the set bits of `!x & (x - 1)`.
+pub fn lowest(x: u64) -> u32 {
+    ones(!x & (x -% 1))
+}
+
+pub fn copy<T: Copy>(s: &[T]) -> Result<Vec<T>, Failure> {
+    let mut v: Vec<T> = vec_new();
+    for i in 0..s.len()
+        invariant v.len() == i && i <= s.len()
+    {
+        put(&mut v, s[i])?;
+    }
+    Ok(v)
+}
+
+pub fn fits(v: u64, w: u32) -> bool {
+    if w >= 64 {
+        return true;
+    }
+    v >> w == 0
+}
+
+pub fn count(mask: &[u64]) -> u64 {
+    // Rows number at most 2^32, so no count here comes near the end of its type.
+    let mut n: u64 = 0;
+    for i in 0..mask.len()
+        invariant mask.len() == 0 ==> n == 0
+    {
+        n = n +% (ones(mask[i]) as u64);
+    }
+    n
+}
+
+pub fn tally(feature: &[u64], all: &[u64], yes: &[u64]) -> (u64, u64) {
+    let mut high: u64 = 0;
+    let mut hits: u64 = 0;
+    for i in 0..feature.len()
+        invariant feature.len() == 0 ==> high == 0 && hits == 0
+    {
+        high = high +% (ones(feature[i] & all[i]) as u64);
+        hits = hits +% (ones(feature[i] & yes[i]) as u64);
+    }
+    (high, hits)
+}
+
+pub fn words(n: usize) -> usize {
+    (n + 63) / 64
+}
+
+pub fn total(widths: &[u32]) -> Option<usize> {
+    if widths.len() == 0 || widths.len() > 131072 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for i in 0..widths.len()
+        invariant n <= 64 * i
+    {
+        let w: u32 = widths[i];
+        if w == 0 || w > 64 {
+            return None;
+        }
+        n = n + (w as usize);
+    }
+    Some(n)
+}
+
+/// Set `bit` in word `w` of the bitmap of input position `j`.
+fn mark(columns: &mut [u64], size: usize, words: usize, j: usize, w: usize, bit: u64)
+    requires columns.len() == size * words && j < size && w < words
+    ensures columns.len() == old(columns).len()
+{
+    columns[j * words + w] = columns[j * words + w] | bit;
+}
+
+/// Mark every set bit of one record.
+fn spread(
+    columns: &mut [u64],
+    size: usize,
+    words: usize,
+    row: &[u64],
+    widths: &[u32],
+    w: usize,
+    bit: u64,
+) -> bool
+    requires columns.len() == size * words && w < words && size <= 0xffffffff
+    ensures columns.len() == old(columns).len()
+{
+    if row.len() != widths.len() {
+        return false;
+    }
+    let mut base: usize = 0;
+    for c in 0..row.len()
+        invariant columns.len() == size * words && columns.len() == old(columns).len()
+        invariant base <= size
+    {
+        let width: usize = widths[c] as usize;
+        if width > size - base || !fits(row[c], widths[c]) {
+            return false;
+        }
+        let mut value: u64 = row[c];
+        for _ in 0..64u32
+            invariant columns.len() == size * words && columns.len() == old(columns).len()
+            invariant base <= size
+        {
+            if value == 0 {
+                break;
+            }
+            let j: usize = base + (lowest(value) as usize);
+            if j >= size {
+                return false;
+            }
+            mark(&mut columns, size, words, j, w, bit);
+            value = value & (value -% 1);
+        }
+        base = base + width;
+    }
+    true
+}
+
+pub fn pack(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    indices: &[usize],
+    size: usize,
+    words: usize,
+) -> Result<Option<Vec<u64>>, Failure> {
+    let mut columns = made(size * words, 0u64)?;
+    let ok = fill(&mut columns, &rows, &widths, &indices, size, words);
+    if ok { Ok(Some(columns)) } else { Ok(None) }
+}
+
+fn fill(
+    columns: &mut [u64],
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    indices: &[usize],
+    size: usize,
+    words: usize,
+) -> bool
+    requires columns.len() == size * words && size <= 0xffffffff && indices.len() <= words * 64
+    ensures columns.len() == old(columns).len()
+{
+    for i in 0..indices.len()
+        invariant columns.len() == size * words && columns.len() == old(columns).len()
+    {
+        let r: usize = indices[i];
+        if r >= rows.len() {
+            return false;
+        }
+        let bit: u64 = 1 <<% ((i % 64) as u32);
+        let ok = spread(&mut columns, size, words, &rows[r], &widths, i / 64, bit);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}

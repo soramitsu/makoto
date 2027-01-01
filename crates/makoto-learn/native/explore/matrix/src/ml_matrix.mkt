@@ -1,0 +1,138 @@
+use ml_matrix_cells::{read_column, read_diagonal, read_row, transpose, write_diagonal};
+use ml_vec::{filled, product};
+
+pub fn is_valid(m: &Matrix) -> bool {
+    m.data.len() as u128 == (m.rows as u128) * (m.cols as u128)
+}
+
+pub fn assemble(data: Vec<f64>, rows: usize, cols: usize) -> Matrix {
+    Matrix { rows: rows, cols: cols, data: data }
+}
+
+pub fn take(m: &mut Matrix) -> Vec<f64> {
+    let data = mem_replace(&mut m.data, vec_new());
+    m.rows = 0;
+    m.cols = 0;
+    data
+}
+
+pub fn from_vec(data: Vec<f64>, rows: usize, cols: usize) -> Result<Matrix, Error> {
+    match product(rows, cols) {
+        Some(n) => {
+            if data.len() != n {
+                return Err(Error::Shape);
+            }
+            Ok(assemble(data, rows, cols))
+        }
+        None => Err(Error::Shape),
+    }
+}
+
+pub fn constant(rows: usize, cols: usize, x: f64) -> Result<Matrix, Error> {
+    match product(rows, cols) {
+        Some(n) => {
+            let data = filled(n, x)?;
+            Ok(assemble(data, rows, cols))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn zeros(rows: usize, cols: usize) -> Result<Matrix, Error> {
+    constant(rows, cols, 0.0)
+}
+
+pub fn diagonal(d: &[f64]) -> Result<Matrix, Error> {
+    let n = d.len();
+    match product(n, n) {
+        Some(size) => {
+            let mut data = filled(size, 0.0)?;
+            write_diagonal(&mut data, n, n, &d);
+            Ok(assemble(data, n, n))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn identity(n: usize) -> Result<Matrix, Error> {
+    let ones = filled(n, 1.0)?;
+    diagonal(&ones)
+}
+
+pub fn copied(m: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let data = ml_vec::copied(&m.data)?;
+    Ok(assemble(data, m.rows, m.cols))
+}
+
+pub fn at(m: &Matrix, i: usize, j: usize) -> f64 {
+    m.data[i * m.cols + j]
+}
+
+pub fn get(m: &Matrix, i: usize, j: usize) -> Option<f64> {
+    if i >= m.rows || j >= m.cols || !is_valid(&m) {
+        return None;
+    }
+    Some(at(&m, i, j))
+}
+
+fn store(data: &mut [f64], k: usize, x: f64)
+    requires k < data.len()
+{
+    data[k] = x;
+}
+
+pub fn put(m: &mut Matrix, i: usize, j: usize, x: f64) {
+    store(&mut m.data, i * m.cols + j, x);
+}
+
+pub fn row(m: &Matrix, i: usize) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if i >= m.rows {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(m.cols, 0.0)?;
+    read_row(&m.data, m.rows, m.cols, i, &mut out);
+    Ok(out)
+}
+
+pub fn column(m: &Matrix, j: usize) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if j >= m.cols {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(m.rows, 0.0)?;
+    read_column(&m.data, m.rows, m.cols, j, &mut out);
+    Ok(out)
+}
+
+/// The smaller of two sizes.
+fn lesser(a: usize, b: usize) -> usize
+    ensures result == smaller(a as int, b as int)
+{
+    if a < b { a } else { b }
+}
+
+pub fn diagonal_of(m: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(lesser(m.rows, m.cols), 0.0)?;
+    read_diagonal(&m.data, m.rows, m.cols, &mut out);
+    Ok(out)
+}
+
+pub fn transposed(m: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(m.data.len(), 0.0)?;
+    transpose(&m.data, m.rows, m.cols, &mut out);
+    Ok(assemble(out, m.cols, m.rows))
+}

@@ -1,0 +1,209 @@
+use ml_cluster_lanes::{nearest, packed, squared};
+use ml_cluster_lloyd::{Walk, begin, step};
+use ml_cluster_seeds::{seeds, usual_trials};
+use ml_matrix::{from_vec, is_valid};
+use ml_matrix_parts::take_rows;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push, row_fits};
+
+/// Whether every number is finite and at most 1e150 in size.
+fn usable(xs: &[f64]) -> bool {
+    let mut good: bool = true;
+    for i in 0..xs.len() {
+        good = good && f64_abs(xs[i]) <= 1e150;
+    }
+    good
+}
+
+fn refusal(points: &Matrix, count: usize, steps: usize) -> Option<Error> {
+    if !is_valid(&points) {
+        return Some(Error::Shape);
+    }
+    if count == 0 || count > points.rows || steps == 0 || !usable(&points.data) {
+        return Some(Error::Domain);
+    }
+    None
+}
+
+#[derive(Copy)]
+struct Progress {
+    iterations: usize,
+    converged: bool,
+}
+
+/// Step until nothing changes or the steps run out.
+fn iterate(data: &[f64], w: &mut Walk, steps: usize) -> Result<Progress, Error> {
+    for t in 0..steps {
+        let changed = step(&data, &mut w)?;
+        if changed == 0 {
+            return Ok(Progress { iterations: t +% 1, converged: true });
+        }
+    }
+    Ok(Progress { iterations: steps, converged: false })
+}
+
+/// The sum of the squared distances of the rows to their centres.
+fn inertia(points: &Matrix, centres: &Matrix, labels: &[usize]) -> Result<f64, Error> {
+    if !is_valid(&points) || !is_valid(&centres) {
+        return Err(Error::Shape);
+    }
+    if labels.len() != points.rows || centres.cols != points.cols {
+        return Err(Error::Shape);
+    }
+    let cols = points.cols;
+    Ok(inertia_of(&points.data, points.rows, cols, &centres.data, centres.rows, &labels))
+}
+
+fn inertia_of(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    centres: &[f64],
+    count: usize,
+    labels: &[usize],
+) -> f64
+    requires data.len() == rows * cols && centres.len() == count * cols && labels.len() == rows
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..rows {
+        let j = labels[i];
+        if j < count {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(j as int, count as int, cols as int);
+            }
+            let q = squared(&centres[j * cols..j * cols + cols], &data[i * cols..i * cols + cols]);
+            accumulate(&mut s, q);
+        }
+    }
+    total(s)
+}
+
+/// The result of a walk that has ended.
+fn ended(points: &Matrix, w: Walk, p: Progress) -> Result<Means, Error>
+    uses alloc
+{
+    let mut own = w;
+    let labels = mem_replace(&mut own.labels, vec_new());
+    let sizes = mem_replace(&mut own.sizes, vec_new());
+    let table = mem_replace(&mut own.centres, vec_new());
+    let centres = from_vec(table, own.count, own.cols)?;
+    let reached = inertia(&points, &centres, &labels)?;
+    Ok(
+        Means {
+            clusters: Clusters { labels: labels, count: own.count },
+            centres: centres,
+            sizes: sizes,
+            inertia: reached,
+            iterations: p.iterations,
+            converged: p.converged,
+            evaluations: own.evaluations,
+            run: 0,
+            inertias: vec_new(),
+        },
+    )
+}
+
+/// One run for points that `refusal` accepts.
+fn run_from(points: &Matrix, centres: &Matrix, steps: usize, accelerated: bool) -> Result<
+    Means,
+    Error,
+>
+    uses alloc
+{
+    let mut w = begin(points.rows, &centres, accelerated)?;
+    let p = iterate(&points.data, &mut w, steps)?;
+    ended(&points, w, p)
+}
+
+pub fn fit_from(points: &Matrix, centres: &Matrix, steps: usize, accelerated: bool) -> Result<
+    Means,
+    Error,
+> {
+    match refusal(&points, centres.rows, steps) {
+        Some(e) => {
+            return Err(e);
+        }
+        None => {}
+    }
+    if !is_valid(&centres) {
+        return Err(Error::Shape);
+    }
+    if !usable(&centres.data) {
+        return Err(Error::Domain);
+    }
+    let mut m = run_from(&points, &centres, steps, accelerated)?;
+    push(&mut m.inertias, m.inertia)?;
+    Ok(m)
+}
+
+fn one_run(points: &Matrix, plan: Plan, r: &mut Rng) -> Result<Means, Error>
+    uses alloc
+{
+    let first = seeds(&points, plan.count, plan.trials, &mut r)?;
+    let centres = take_rows(&points, &first)?;
+    run_from(&points, &centres, plan.steps, plan.accelerated)
+}
+
+pub fn fit(points: &Matrix, plan: Plan, r: &mut Rng) -> Result<Means, Error> {
+    match refusal(&points, plan.count, plan.steps) {
+        Some(e) => {
+            return Err(e);
+        }
+        None => {}
+    }
+    if plan.runs == 0 || plan.trials == 0 {
+        return Err(Error::Domain);
+    }
+    let mut best = one_run(&points, plan, &mut r)?;
+    let mut all: Vec<f64> = vec_new();
+    push(&mut all, best.inertia)?;
+    for t in 1..plan.runs {
+        let next = one_run(&points, plan, &mut r)?;
+        push(&mut all, next.inertia)?;
+        if next.inertia < best.inertia {
+            best = next;
+            best.run = t;
+        }
+    }
+    best.inertias = all;
+    Ok(best)
+}
+
+pub fn fit_usual(points: &Matrix, count: usize, r: &mut Rng) -> Result<Means, Error> {
+    let trials = usual_trials(count);
+    let plan = Plan { count: count, runs: 10, steps: 300, trials: trials, accelerated: true };
+    let done = fit(&points, plan, &mut r);
+    done
+}
+
+fn label_rows(data: &[f64], rows: usize, cols: usize, panels: &[f64], out: &mut [usize])
+    requires data.len() == rows * cols && out.len() == rows
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows
+        invariant out.len() == rows
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let n = nearest(&panels, &data[i * cols..i * cols + cols]);
+        out[i] = n.at;
+    }
+}
+
+pub fn predict(centres: &Matrix, points: &Matrix) -> Result<Vec<usize>, Error> {
+    if !is_valid(&points) || !is_valid(&centres) {
+        return Err(Error::Shape);
+    }
+    if centres.cols != points.cols {
+        return Err(Error::Shape);
+    }
+    if centres.rows == 0 || !usable(&points.data) || !usable(&centres.data) {
+        return Err(Error::Domain);
+    }
+    let panels = packed(&centres.data, centres.rows, centres.cols)?;
+    let mut out = filled(points.rows, 0usize)?;
+    label_rows(&points.data, points.rows, points.cols, &panels, &mut out);
+    Ok(out)
+}

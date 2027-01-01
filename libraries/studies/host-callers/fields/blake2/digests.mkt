@@ -1,0 +1,106 @@
+// BLAKE2 from RFC 7693 for the comparison, independent of the library. The
+// BLAKE2b compression comes from ../../diagnostics/reference.mkt.
+use reference::blake2b_block;
+use reference::blake2b_start;
+use reference::blake2b_words;
+
+/// The first WIDTH bytes hold the unkeyed BLAKE2b digest with this personalization.
+pub fn blake2b(data: &[u8], width: usize, person: &[u8; 16]) -> [u8; 64] {
+    // The start already has the parameters of a 32-byte digest.
+    let mut h = blake2b_start();
+    h[0] = h[0] ^ 32 ^ (width as u64);
+    let field = blake2b_words(&person, 0);
+    h[6] = h[6] ^ field[0];
+    h[7] = h[7] ^ field[1];
+    let mut base: usize = 0;
+    while data.len() > base + 128
+        decreases data.len() - base
+    {
+        let m = blake2b_words(&data, base);
+        base += 128;
+        blake2b_block(&mut h, &m, base, false);
+    }
+    let last = blake2b_words(&data, base);
+    blake2b_block(&mut h, &last, data.len(), true);
+    let mut out = [0u8; 64];
+    for i in 0usize..64 { out[i] = ((h[i / 8] >> ((8 * (i % 8)) as u32)) % 256) as u8; }
+    return out;
+}
+
+const IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+// The message word of each half of a mixing step in ten rounds
+const SIGMA: [u8; 160] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+];
+
+fn turn(x: u32, n: u32) -> u32
+    requires n > 0 && n < 32
+{
+    (x >> n) | (x <<% (32 - n))
+}
+
+fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    v[a] = v[a] +% v[b] +% x;
+    v[d] = turn(v[d] ^ v[a], 16);
+    v[c] = v[c] +% v[d];
+    v[b] = turn(v[b] ^ v[c], 12);
+    v[a] = v[a] +% v[b] +% y;
+    v[d] = turn(v[d] ^ v[a], 8);
+    v[c] = v[c] +% v[d];
+    v[b] = turn(v[b] ^ v[c], 7);
+}
+
+// Mix the 64 bytes at BASE, with zeros past the end of the data.
+fn block(h: &mut [u32; 8], data: &[u8], base: usize, seen: usize, last: bool) {
+    let mut m = [0u32; 16];
+    for i in 0usize..64 {
+        if base + i < data.len() { m[i / 4] = m[i / 4] | ((data[base + i] as u32) <<% ((8 * (i % 4)) as u32)); }
+    }
+    let mut v = [0u32; 16];
+    for i in 0usize..8 {
+        v[i] = h[i];
+        v[i + 8] = IV[i];
+    }
+    v[12] = v[12] ^ ((seen % 4294967296) as u32);
+    v[13] = v[13] ^ ((seen / 4294967296) as u32);
+    if last { v[14] = v[14] ^ 4294967295; }
+    for round in 0usize..10 {
+        for i in 0usize..8 {
+            let x = m[SIGMA[16 * round + 2 * i] as usize];
+            let y = m[SIGMA[16 * round + 2 * i + 1] as usize];
+            // Four columns, then four diagonals
+            let turned = i / 4;
+            mix(&mut v, i % 4, 4 + (i + turned) % 4, 8 + (i + 2 * turned) % 4, 12 + (i + 3 * turned) % 4, x, y);
+        }
+    }
+    for i in 0usize..8 { h[i] = h[i] ^ v[i] ^ v[i + 8]; }
+}
+
+/// The unkeyed BLAKE2s digest of 32 bytes.
+pub fn blake2s(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = IV;
+    h[0] = h[0] ^ 0x01010020;
+    let mut base: usize = 0;
+    while data.len() > base + 64
+        decreases data.len() - base
+    {
+        block(&mut h, &data, base, base + 64, false);
+        base += 64;
+    }
+    block(&mut h, &data, base, data.len(), true);
+    let mut out = [0u8; 32];
+    for i in 0usize..32 { out[i] = ((h[i / 4] >> ((8 * (i % 4)) as u32)) % 256) as u8; }
+    return out;
+}

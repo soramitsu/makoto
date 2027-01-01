@@ -1,0 +1,309 @@
+use ml_extended::{exactly, ln_extended, times, value, whole};
+use ml_gamma::digamma;
+use ml_ibeta::{Share, beta_density, beta_tail};
+use ml_igamma::{gamma_density, gamma_tail};
+use ml_log::{ln, log1p};
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+
+/// How far below the largest term, as a logarithm, the last ones are.
+const DEPTH: f64 = 54.0;
+
+/// Sums whose largest term is below `e^-800` are 0.
+const LOWEST: f64 = 800.0;
+
+/// `2^-20`, the relative step for a derivative by the first parameter.
+const STEP: f64 = 9.5367431640625e-7;
+
+/// No sum has more terms. For `mu = 10^8` there are about 220,000.
+const MOST: usize = 4000000;
+
+fn positive(x: f64) -> f64 {
+    if x > 0.0 { x } else { 0.0 }
+}
+
+/// The deviance of the weight at `s = j + c`.
+fn weight_fall(s: f64, mu: f64) -> f64 {
+    if s <= 0.0 { mu } else { positive(s * ln(s / mu) + (mu - s)) }
+}
+
+/// The deviance of the tail for the first parameter `a`, which is 0 on the other side of the
+/// mean.
+fn tail_fall(l: &Law, a: f64, upper: bool) -> f64 {
+    let x = l.x.hi;
+    if l.beta {
+        let d = l.b * x - a * l.y.hi;
+        if (d > 0.0) != upper {
+            return 0.0;
+        }
+        let n = a + l.b;
+        return positive(a * ln(a / (n * x)) + l.b * log1p(d / (n * l.y.hi)));
+    }
+    if (x > a) != upper {
+        return 0.0;
+    }
+    positive(a * ln(a / x) + (x - a))
+}
+
+/// The deviance of the term `j`. The density has the deviance of both tails.
+fn fall(w: Weights, l: &Law, j: f64, upper: bool, both: bool) -> f64 {
+    let a = l.a + j;
+    let f = weight_fall(j + w.c, w.mu.hi) + tail_fall(&l, a, upper);
+    if both { f + tail_fall(&l, a, !upper) } else { f }
+}
+
+/// The place `s = j + c` of the least deviance: `mu` when the tail is on the near side of its
+/// mean there, and otherwise where the derivatives of the two parts cancel.
+fn middle(w: Weights, l: &Law, upper: bool, both: bool) -> f64 {
+    let mu = w.mu.hi;
+    let rest = l.a - w.c;
+    let x = l.x.hi;
+    let a = mu + rest;
+    let beyond: bool = if l.beta { l.b * x > a * l.y.hi } else { x > a };
+    if !both && beyond != upper {
+        return mu;
+    }
+    if l.beta {
+        // s (s + rest) = mu x (s + rest + b)
+        let p = rest - mu * x;
+        let q = mu * x * (rest + l.b);
+        let root = f64_sqrt(p * p + 4.0 * q);
+        return if p > 0.0 { 2.0 * q / (p + root) } else { 0.5 * (root - p) };
+    }
+    // s (s + rest) = mu x
+    let q = mu * x;
+    2.0 * q / (rest + f64_sqrt(rest * rest + 4.0 * q))
+}
+
+/// The terms of a sum, from `first` to `last`, and the least deviance.
+struct Terms {
+    first: f64,
+    last: f64,
+    least: f64,
+}
+
+fn terms(w: Weights, l: &Law, upper: bool, both: bool) -> Terms {
+    let s = positive(middle(w, &l, upper, both) - w.c);
+    let peak = f64_floor(s);
+    let least = fall(w, &l, s, upper, both);
+    let limit = least + DEPTH;
+    let mut first = 0.0;
+    if fall(w, &l, 0.0, upper, both) > limit {
+        // Above the limit at `out` and not at `within`.
+        let mut out = 0.0;
+        let mut within = peak;
+        for _k in 0..64u32 {
+            if within - out <= 1.0 {
+                break;
+            }
+            let m = f64_floor(0.5 * (out + within));
+            if fall(w, &l, m, upper, both) > limit {
+                out = m;
+            } else {
+                within = m;
+            }
+        }
+        first = within;
+    }
+    let mut within = peak;
+    let mut step = 1.0;
+    for _k in 0..64u32 {
+        if !(fall(w, &l, within + step, upper, both) <= limit) {
+            break;
+        }
+        within = within + step;
+        step = 2.0 * step;
+    }
+    let mut out = within + step;
+    for _k in 0..64u32 {
+        if out - within <= 1.0 {
+            break;
+        }
+        let m = f64_floor(0.5 * (out + within));
+        if fall(w, &l, m, upper, both) > limit {
+            out = m;
+        } else {
+            within = m;
+        }
+    }
+    Terms { first: first, last: within, least: least }
+}
+
+/// How many terms there are.
+fn number_of(t: &Terms) -> usize {
+    let n = (t.last - t.first + 1.0) as% usize;
+    if n < MOST { n } else { MOST }
+}
+
+/// The weight `j`.
+fn weight(w: Weights, j: f64) -> Tail {
+    let t = gamma_density(j + w.c + 1.0, w.mu);
+    Tail { log: t.log, factor: pair_div(t.factor, w.mu) }
+}
+
+fn density_at(l: &Law, a: f64) -> Tail {
+    if l.beta { beta_density(a, l.b, Share { x: l.x, y: l.y }) } else { gamma_density(a, l.x) }
+}
+
+fn tail_at(l: &Law, a: f64, upper: bool) -> Tail {
+    if l.beta {
+        beta_tail(a, l.b, Share { x: l.x, y: l.y }, upper)
+    } else {
+        gamma_tail(a, l.x, upper)
+    }
+}
+
+/// `t` with the relative change `d`.
+fn changed(t: Tail, d: f64) -> Tail {
+    Tail { log: t.log, factor: pair_add(t.factor, times(t.factor, d)) }
+}
+
+/// The density for the first parameter `a`, whose second part changes it to first order.
+fn density_near(l: &Law, a: Pair) -> Tail {
+    let t = density_at(&l, a.hi);
+    if a.lo == 0.0 {
+        return t;
+    }
+    let more = if l.beta { digamma(a.hi + l.b) } else { 0.0 };
+    changed(t, a.lo * (ln(l.x.hi) + more - digamma(a.hi)))
+}
+
+/// The same for the tail.
+fn tail_near(l: &Law, a: Pair, upper: bool) -> Tail {
+    let t = tail_at(&l, a.hi, upper);
+    if a.lo == 0.0 || !(t.factor.hi > 0.0) {
+        return t;
+    }
+    let next = a.hi + a.hi * STEP;
+    let s = tail_at(&l, next, upper);
+    if !(s.factor.hi > 0.0) {
+        return t;
+    }
+    let logs = (s.log.hi - t.log.hi) + (s.log.lo - t.log.lo);
+    let change = logs + ln_extended(pair_div(s.factor, t.factor)).hi;
+    changed(t, change / (next - a.hi) * a.lo)
+}
+
+/// `t` in units of `e^log`.
+fn relative(t: Tail, log: Pair) -> Pair {
+    let d = pair_add(t.log, Pair { hi: -log.hi, lo: -log.lo });
+    value(Tail { log: d, factor: t.factor })
+}
+
+fn nothing() -> Mixed {
+    Mixed { sum: whole(false), slope: whole(false) }
+}
+
+/// The central distribution, for `mu = 0`.
+fn central(w: Weights, l: &Law, upper: bool) -> Mixed {
+    if w.c > 0.0 {
+        return nothing();
+    }
+    let d = density_at(&l, l.a);
+    let g = Tail { log: d.log, factor: pair_div(d.factor, exactly(l.a)) };
+    Mixed { sum: tail_at(&l, l.a, upper), slope: g }
+}
+
+pub fn mixed(w: Weights, l: Law, upper: bool) -> Mixed {
+    if !(w.mu.hi > 0.0) {
+        return central(w, &l, upper);
+    }
+    let t = terms(w, &l, upper, false);
+    if !(t.least < LOWEST) {
+        return nothing();
+    }
+    let start = if upper { t.first } else { t.last };
+    let a = two_sum(l.a, start);
+    let v = weight(w, start);
+    let u = tail_near(&l, a, upper);
+    let d = density_near(&l, a);
+    let g = pair_div(relative(d, u.log), a);
+    let log = pair_add(v.log, u.log);
+    if upper {
+        upward(w, &l, start, number_of(&t), v.factor, u.factor, g, log)
+    } else {
+        downward(w, &l, start, number_of(&t), v.factor, u.factor, g, log)
+    }
+}
+
+fn upward(
+    w: Weights,
+    l: &Law,
+    start: f64,
+    n: usize,
+    first: Pair,
+    tail: Pair,
+    growth: Pair,
+    log: Pair,
+) -> Mixed {
+    let mut j = start;
+    let mut v = first;
+    let mut u = tail;
+    let mut g = growth;
+    let mut sum = exactly(0.0);
+    let mut slope = 0.0;
+    for _k in 0..n {
+        sum = pair_add(sum, pair_mul(v, u));
+        slope = slope + v.hi * g.hi;
+        u = pair_add(u, g);
+        let a = two_sum(l.a, j);
+        let up = if l.beta { pair_mul(l.x, pair_add(a, exactly(l.b))) } else { l.x };
+        g = pair_div(pair_mul(g, up), pair_add(a, exactly(1.0)));
+        j = j + 1.0;
+        v = pair_div(pair_mul(v, w.mu), exactly(j + w.c));
+    }
+    Mixed { sum: Tail { log: log, factor: sum }, slope: Tail { log: log, factor: exactly(slope) } }
+}
+
+fn downward(
+    w: Weights,
+    l: &Law,
+    start: f64,
+    n: usize,
+    first: Pair,
+    tail: Pair,
+    growth: Pair,
+    log: Pair,
+) -> Mixed {
+    let mut j = start;
+    let mut v = first;
+    let mut u = tail;
+    let mut g = growth;
+    let mut sum = exactly(0.0);
+    let mut slope = 0.0;
+    for _k in 0..n {
+        sum = pair_add(sum, pair_mul(v, u));
+        slope = slope + v.hi * g.hi;
+        v = pair_div(pair_mul(v, exactly(j + w.c)), w.mu);
+        let a = two_sum(l.a, j);
+        j = j - 1.0;
+        let less = two_sum(l.a, j);
+        let down = if l.beta { pair_mul(l.x, pair_add(less, exactly(l.b))) } else { l.x };
+        g = pair_div(pair_mul(g, a), down);
+        u = pair_add(u, g);
+    }
+    Mixed { sum: Tail { log: log, factor: sum }, slope: Tail { log: log, factor: exactly(slope) } }
+}
+
+pub fn mixed_density(w: Weights, l: Law) -> Tail {
+    if !(w.mu.hi > 0.0) {
+        return if w.c > 0.0 { whole(false) } else { density_at(&l, l.a) };
+    }
+    let t = terms(w, &l, true, true);
+    if !(t.least < LOWEST) {
+        return whole(false);
+    }
+    let start = t.first;
+    let v = weight(w, start);
+    let d = density_near(&l, two_sum(l.a, start));
+    let mut j = start;
+    let mut p = pair_mul(v.factor, d.factor);
+    let mut sum = exactly(0.0);
+    for _k in 0..number_of(&t) {
+        sum = pair_add(sum, p);
+        let a = two_sum(l.a, j);
+        let up = if l.beta { pair_mul(l.x, pair_add(a, exactly(l.b))) } else { l.x };
+        j = j + 1.0;
+        p = pair_mul(pair_div(p, a), pair_div(pair_mul(up, w.mu), exactly(j + w.c)));
+    }
+    Tail { log: pair_add(v.log, d.log), factor: sum }
+}

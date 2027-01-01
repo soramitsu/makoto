@@ -1,0 +1,321 @@
+use learn_failure::put;
+use learn_geometry_blend::Geometry;
+use learn_geometry_views::{Trace, probe};
+use learn_model_int::max;
+use learn_oblique_queries::Stop;
+use ml_text::equal;
+use teachers::{Growing, Silent, answers};
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    queries_only_the_prefix_it_reports(&mut r)?;
+    one_path_serves_every_output_and_reweights_irrelevant_axes(&mut r)?;
+    observations_identify_an_oblique_direction(&mut r)?;
+    coincident_features_still_have_distinct_positions(&mut r)?;
+    rejects_bad_inputs(&mut r)?;
+    stops_on_oracle_failure(&mut r)?;
+    interpolation_keeps_the_prefix_without_querying_twice(&mut r)?;
+    Ok(())
+}
+
+fn same(a: &[usize], b: &[usize]) -> bool {
+    a.len() == b.len() && starts(&a, &b, a.len())
+}
+
+/// Whether two lists agree on their first `n` numbers.
+fn starts(a: &[usize], b: &[usize], n: usize) -> bool {
+    if a.len() < n || b.len() < n {
+        return false;
+    }
+    for i in 0..n {
+        if i < a.len() && i < b.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn row(a: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    put(&mut out, a)?;
+    Ok(out)
+}
+
+fn pair(a: i64, b: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    put(&mut out, a)?;
+    put(&mut out, b)?;
+    Ok(out)
+}
+
+/// The rows `[0]`, `[1]` and so on.
+fn line(n: i64) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i64>> = vec_new();
+    for x in 0..max(n, 0) {
+        put(&mut out, row(x)?)?;
+    }
+    Ok(out)
+}
+
+fn cut_line(r: &mut Report, cut: i64, spike: i64, budget: usize) -> Result<Vec<usize>, Failure>
+    uses io, alloc
+{
+    let pool = line(256)?;
+    let mut labels: Vec<Vec<i64>> = vec_new();
+    for x in 0..256i64 {
+        put(&mut labels, row(if x >= cut || x == spike { 1 } else { 0 })?)?;
+    }
+    let mut teacher = answers(&labels)?;
+    let mut trace = probe(&pool, budget, &mut teacher)?;
+    r.expect(
+        "views: the calls are the recorded queries",
+        same(&teacher.calls, &trace.samples.indices),
+    );
+    let found = mem_replace(&mut trace.samples.indices, vec_new());
+    Ok(found)
+}
+
+fn queries_only_the_prefix_it_reports(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let left = cut_line(&mut r, 60, -1, 16)?;
+    let right = cut_line(&mut r, 200, -1, 16)?;
+    r.expect("views: the first three queries do not depend on the cut", starts(&left, &right, 3));
+    let turned = left.len() == 16 && right.len() == 16 && left[3] < left[2] && right[3] > right[2];
+    r.expect("views: the fourth query goes to the side of the cut", turned);
+    let short = cut_line(&mut r, 60, -1, 7)?;
+    r.expect("views: a smaller budget asks a prefix", short.len() == 7 && starts(&short, &left, 7));
+    let again = cut_line(&mut r, 60, -1, 16)?;
+    r.expect("views: a search repeats itself", same(&again, &left));
+    // No prefix can find every isolated exception. An unseen spike has
+    // exactly the same transcript as a constant teacher.
+    let constant = cut_line(&mut r, 256, -1, 16)?;
+    let mut spike: i64 = 0;
+    for step in 0..256u32 {
+        let mut seen = false;
+        for k in 0..constant.len() {
+            if constant[k] as% i64 == spike {
+                seen = true;
+            }
+        }
+        if !seen {
+            break;
+        }
+        spike = spike +% 1;
+    }
+    let blind = cut_line(&mut r, 256, spike, 16)?;
+    r.expect("views: an unseen exception changes nothing", same(&blind, &constant));
+    Ok(())
+}
+
+fn weight(t: &Trace, axis: usize) -> f64 {
+    for k in 0..t.views.len() {
+        let here = match t.views[k].0 {
+            Geometry::Axis(j) => j == axis,
+            _ => false,
+        };
+        if here {
+            return t.views[k].1;
+        }
+    }
+    -1.0
+}
+
+fn one_path_serves_every_output_and_reweights_irrelevant_axes(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut grid: Vec<Vec<i64>> = vec_new();
+    let mut labels: Vec<Vec<i64>> = vec_new();
+    for x in 0..256i64 {
+        let mut cells = pair(x / 16, x % 16)?;
+        put(&mut cells, 3)?;
+        put(&mut grid, cells)?;
+        put(&mut labels, pair(-7, x % 16)?)?;
+    }
+    let mut teacher = answers(&labels)?;
+    let trace = probe(&grid, 32, &mut teacher)?;
+    r.expect("views: a constant feature has no view", trace.views.len() == 4);
+    r.expect("views: the relevant axis wins", weight(&trace, 1) > weight(&trace, 0));
+    let mut sum: f64 = -0.0;
+    for k in 0..trace.views.len() {
+        sum = sum + trace.views[k].1;
+    }
+    r.expect("views: the weights add up to 1", f64_abs(sum - 1.0) < 1e-12);
+    let mut kept = trace.samples.indices.len() == 32 && trace.samples.labels.len() == 32;
+    for k in 0..trace.samples.indices.len() {
+        if k < trace.samples.labels.len() && k < trace.samples.indices.len() {
+            let x: i64 = trace.samples.indices[k] as% i64;
+            let wanted = pair(-7, x % 16)?;
+            if !learn_sample::equal(&trace.samples.labels[k], &wanted) {
+                kept = false;
+            }
+        }
+    }
+    r.expect("views: every output is recorded", kept);
+    Ok(())
+}
+
+fn observations_identify_an_oblique_direction(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut grid: Vec<Vec<i64>> = vec_new();
+    let mut labels: Vec<Vec<i64>> = vec_new();
+    for x in 0..4i64 {
+        put(&mut grid, pair(x / 2, x % 2)?)?;
+        put(&mut labels, row(x / 2 -% x % 2)?)?;
+    }
+    let mut teacher = answers(&labels)?;
+    let trace = probe(&grid, 4, &mut teacher)?;
+    let mut found = false;
+    for k in 0..trace.views.len() {
+        match trace.views[k].0 {
+            Geometry::Projection(w) => {
+                if w.len() == 2 {
+                    found = w[0] > 0.0 && w[0] == -w[1];
+                }
+            }
+            _ => {}
+        }
+    }
+    r.expect("views: the direction of a difference is found", found);
+    Ok(())
+}
+
+fn coincident_features_still_have_distinct_positions(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut pool: Vec<Vec<i64>> = vec_new();
+    for x in 0..8i64 {
+        put(&mut pool, pair(3, 3)?)?;
+    }
+    let labels = line(8)?;
+    let mut teacher = answers(&labels)?;
+    let trace = probe(&pool, 8, &mut teacher)?;
+    let order: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    r.expect("views: equal rows are asked in order", same(&trace.samples.indices, &order));
+    let mut only = false;
+    if trace.views.len() == 1 {
+        let joint = match trace.views[0].0 {
+            Geometry::Joint => true,
+            _ => false,
+        };
+        only = joint && trace.views[0].1 == 1.0;
+    }
+    r.expect("views: equal rows leave the joint view with weight 1", only);
+    Ok(())
+}
+
+/// Whether a search is refused before the first query.
+fn refused(pool: &[Vec<i64>], budget: usize) -> bool
+    uses io, alloc
+{
+    let mut teacher = Growing { calls: 0 };
+    let done = probe(&pool, budget, &mut teacher);
+    match done {
+        Ok(_) => false,
+        Err(_) => teacher.calls == 0,
+    }
+}
+
+fn rejects_bad_inputs(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let nothing: Vec<Vec<i64>> = vec_new();
+    r.expect("views: an empty pool is refused", refused(&nothing, 2));
+    let mut bare: Vec<Vec<i64>> = vec_new();
+    put(&mut bare, vec_new())?;
+    put(&mut bare, vec_new())?;
+    r.expect("views: rows without features are refused", refused(&bare, 2));
+    let mut ragged: Vec<Vec<i64>> = vec_new();
+    put(&mut ragged, row(0)?)?;
+    put(&mut ragged, pair(0, 1)?)?;
+    r.expect("views: uneven rows are refused", refused(&ragged, 2));
+    let pool = line(3)?;
+    let budgets: [usize; 4] = [0, 1, 4, 257];
+    for k in 0..4usize {
+        r.expect("views: a budget outside the pool is refused", refused(&pool, budgets[k]));
+    }
+    Ok(())
+}
+
+fn stops_on_oracle_failure(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let pool = line(3)?;
+    let mut growing = Growing { calls: 0 };
+    let uneven = probe(&pool, 3, &mut growing);
+    let wide = match uneven {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("views: a longer label ends the search", wide && growing.calls == 2);
+    let mut silent = Silent { calls: 0 };
+    let stopped = probe(&pool, 3, &mut silent);
+    let told = match stopped {
+        Ok(_) => false,
+        Err(e) => equal(&e.text, "stop"),
+    };
+    r.expect("views: the text of a failing teacher comes back", told && silent.calls == 1);
+    Ok(())
+}
+
+fn distinct(v: &[usize]) -> bool {
+    for i in 0..v.len() {
+        for k in 0..i {
+            if k < v.len() {
+                if v[k] == v[i] {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn interpolation_keeps_the_prefix_without_querying_twice(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<i64>> = vec_new();
+    let mut labels: Vec<Vec<i64>> = vec_new();
+    for x in 0..32i64 {
+        put(&mut rows, pair(x, x)?)?;
+        put(&mut labels, pair(x, 0)?)?;
+    }
+    let mut teacher = answers(&labels)?;
+    let trace = learn_oblique_views::probe(&rows, 16, &mut teacher)?;
+    let fell = match trace.cuts.stop {
+        Stop::Interpolation => true,
+        _ => false,
+    };
+    r.expect("cuts: a third label leads to interpolation", fell);
+    r.expect("cuts: no row is asked twice", teacher.calls.len() == 16 && distinct(&teacher.calls));
+    let mut kept = trace.cuts.samples.indices.len() == 16 && trace.cuts.samples.labels.len() == 16;
+    for k in 0..trace.cuts.samples.indices.len() {
+        if k < trace.cuts.samples.labels.len() && k < trace.cuts.samples.indices.len() {
+            let wanted = pair(trace.cuts.samples.indices[k] as% i64, 0)?;
+            if !learn_sample::equal(&trace.cuts.samples.labels[k], &wanted) {
+                kept = false;
+            }
+        }
+    }
+    r.expect("cuts: the labels stay with their rows", kept);
+    let mut repeated: Vec<Vec<i64>> = vec_new();
+    for x in 0..8u32 {
+        put(&mut repeated, row(0)?)?;
+    }
+    let labels = line(8)?;
+    let mut other = answers(&labels)?;
+    let equal_rows = learn_oblique_views::probe(&repeated, 8, &mut other)?;
+    r.expect("cuts: equal rows use the whole budget", equal_rows.cuts.samples.indices.len() == 8);
+    Ok(())
+}

@@ -1,0 +1,140 @@
+use ml_model_robust::Kind;
+
+fn print_table(name: &[u8], v: &[f64], rows: usize, cols: usize)
+    uses io
+{
+    print_str("table ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(rows as u64);
+    print_str(" ");
+    print_uint(cols as u64);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(v[i]));
+    }
+    println();
+}
+
+fn print_vector(name: &[u8], v: &[f64])
+    uses io
+{
+    print_table(&name, &v, v.len(), 1);
+}
+
+fn print_indices(name: &[u8], v: &[usize])
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(v[i] as u64);
+    }
+    println();
+}
+
+fn print_flags(name: &[u8], v: &[bool])
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(if v[i] { 1 } else { 0 });
+    }
+    println();
+}
+
+fn print_case(name: &[u8], parameter: u64)
+    uses io
+{
+    print_str("case ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(parameter);
+    println();
+}
+
+fn print_matrix(name: &[u8], m: &Matrix)
+    uses io
+{
+    print_table(&name, &m.data, m.rows, m.cols);
+}
+
+pub fn show_robust(name: &[u8], parameter: u64, x: &Matrix, y: &[f64], o: Options) -> Result<
+    (),
+    Error,
+> {
+    print_case(&name, parameter);
+    print_matrix("x", &x);
+    print_vector("y", &y);
+    let bisquare = match o.kind {
+        Kind::Huber => false,
+        Kind::Bisquare => true,
+    };
+    let kind = [bisquare];
+    print_flags("bisquare", &kind);
+    // 0 stands for the usual constant.
+    let c = match o.constant {
+        Some(v) => v,
+        None => 0.0,
+    };
+    let settings = [c, o.tolerance];
+    print_vector("settings", &settings);
+    let f = ml_model_robust::fit(&x, &y, &o)?;
+    print_vector("coefficients", &f.coefficients);
+    print_vector("errors", &f.errors);
+    print_vector("t", &f.t);
+    print_indices("kept", &f.kept);
+    print_indices("aliased", &f.aliased);
+    print_matrix("aliases", &f.aliases);
+    print_matrix("covariance", &f.covariance);
+    print_vector("fitted", &f.fitted);
+    print_vector("residuals", &f.residuals);
+    print_vector("weights", &f.weights);
+    let numbers = [f.scale, f.residual_df];
+    print_vector("numbers", &numbers);
+    let flags = [f.converged, f.exact];
+    print_flags("flags", &flags);
+    let counts = [f.iterations];
+    print_indices("iterations", &counts);
+    let means = ml_model_robust::predict(&f, &x)?;
+    print_vector("predicted", &means);
+    Ok(())
+}
+
+pub fn show_line(name: &[u8], parameter: u64, x: &[f64], y: &[f64]) -> Result<(), Error> {
+    print_case(&name, parameter);
+    print_vector("x", &x);
+    print_vector("y", &y);
+    let f = ml_model_theil::fit(&x, &y)?;
+    let line = [f.slope, f.intercept];
+    print_vector("line", &line);
+    let pairs = [f.pairs];
+    print_indices("pairs", &pairs);
+    Ok(())
+}
+
+pub fn show_quantiles(name: &[u8], parameter: u64, x: &Matrix, y: &[f64], tau: &[f64]) -> Result<
+    (),
+    Error,
+> {
+    print_case(&name, parameter);
+    print_matrix("x", &x);
+    print_vector("y", &y);
+    let o = ml_model_quantile::defaults();
+    let f = ml_model_quantile::fit(&x, &y, &tau, &o)?;
+    print_vector("tau", &f.probabilities);
+    print_matrix("coefficients", &f.coefficients);
+    print_vector("objectives", &f.objectives);
+    print_flags("unique", &f.unique);
+    print_flags("converged", &f.converged);
+    print_indices("iterations", &f.iterations);
+    print_indices("through", &f.through);
+    print_indices("kept", &f.kept);
+    print_indices("aliased", &f.aliased);
+    let means = ml_model_quantile::predict(&f, &x)?;
+    print_matrix("predicted", &means);
+    Ok(())
+}

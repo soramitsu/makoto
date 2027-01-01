@@ -1,0 +1,339 @@
+// Choice of a switch arm, and evaluation of a checked predicate under one
+// guard. Helpers of a predicate run on read-only arguments in frames of
+// their own. They make no new inputs and cannot change what is compared.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ZERO;
+use eq_bdd::ONE;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::charge;
+use eq_value::MAYBE;
+use eq_value::VARIANT;
+use eq_value::CHOICE;
+use eq_frame::Frames;
+use core_types::append;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERNBIND_VARIANT;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_BOOL;
+use core_ids::PATTERN_INT;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_VARIANT;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::PROGRAM_FNS;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+
+// The function record of an identity, or 0 when there is none.
+pub fn function(p: &Image, id: u64) -> u64 {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    if id >= len(&p,fns) as u64 { 0 } else { item(&p,fns,id as usize) }
+}
+
+// The part of the inputs on which a pattern matches. The variant of a value
+// that a function made is known on each path. That of an option can depend
+// on the inputs, also when no payload exists.
+pub fn matches(cx: &mut Checker, p: &Image, pattern: u64, v: Value) -> Option<usize> uses alloc {
+    let k = tag(&p,pattern);
+    if k == PATTERN_WILDCARD { return Some(ONE); }
+    if k == PATTERN_BOOL {
+        let bit = eq_value::boolean(&mut cx,&p,v)?;
+        if payload(&p,pattern) == 1 { return Some(bit); }
+        return eq_bdd::not(&mut cx.bdd,bit);
+    }
+    if k == PATTERN_INT { return literal(&mut cx,&p,payload(&p,pattern),v); }
+    let bound = if k == PATTERN_BIND { get(&p,payload(&p,pattern),PATTERNBIND_VARIANT) } else { 0u64 };
+    if v.kind == MAYBE {
+        if k == PATTERN_SOME || (k == PATTERN_BIND && bound == 1) { return Some(v.a as usize); }
+        if k == PATTERN_NONE || (k == PATTERN_BIND && bound == 0) { return eq_bdd::not(&mut cx.bdd,v.a as usize); }
+        return None;
+    }
+    if k != PATTERN_VARIANT && k != PATTERN_BIND { return None; }
+    let i = if k == PATTERN_BIND { bound } else { payload(&p,pattern) };
+    if v.kind == VARIANT { return Some(if i == v.a { ONE } else { ZERO }); }
+    if v.kind != CHOICE || i >= eq_value::count(&cx,v.a) as u64 { return None; }
+    Some(eq_value::guard_at(&cx,v.a,i as usize))
+}
+
+// The literal fits the type of the value in checked Core, so its low bits
+// at that width decide.
+fn literal(cx: &mut Checker, p: &Image, text: u64, v: Value) -> Option<usize> uses alloc {
+    let mut number = 0u128;
+    match eq_word::literal(&p,text,false) {
+        Some(x) => { number = x; },
+        None => { number = eq_word::literal(&p,text,true)?; },
+    }
+    let w = eq_value::word(&mut cx,&p,v)?;
+    let mut equal = ONE;
+    for i in 0usize..w.bits.len() {
+        let mut same = w.bits[i];
+        if (number & 1) == 0 { same = eq_bdd::not(&mut cx.bdd,w.bits[i])?; }
+        equal = eq_bdd::and(&mut cx.bdd,equal,same)?;
+        number = number >> 1;
+    }
+    Some(equal)
+}
+
+// Bind the fields of an arm that is known to be reachable and continue with
+// its body. An arm that is not taken needs no value for its fields.
+pub fn take(cx: &mut Checker, fs: &mut Frames, p: &Image, frame: u64, arm: u64, v: Value) -> Option<()> uses alloc {
+    let pattern = get(&p,arm,SWITCHARM_PATTERN);
+    let k = tag(&p,pattern);
+    if k == PATTERN_SOME && payload(&p,pattern) != 0 {
+        if v.kind != MAYBE || v.b == 0 { return None; }
+        let inner = eq_value::at(&cx,v.b,0);
+        eq_frame::set(&mut fs,frame,payload(&p,pattern)-1,inner)?;
+    }
+    if k == PATTERN_BIND {
+        let body = payload(&p,pattern);
+        let variant = get(&p,body,PATTERNBIND_VARIANT);
+        let binds = get(&p,body,PATTERNBIND_BINDS);
+        let mut fields = 0u64;
+        if v.kind == VARIANT { fields = v.b; } else {
+            if v.kind == CHOICE {
+                if variant >= eq_value::count(&cx,v.a) as u64 { return None; }
+                fields = eq_value::fields_at(&cx,v.a,variant as usize);
+            } else {
+                if v.kind != MAYBE || (variant != 0 && v.b == 0) { return None; }
+                fields = if variant == 0 { 0u64 } else { v.b };
+            }
+        }
+        let n = len(&p,binds);
+        if n != eq_value::count(&cx,fields) { return None; }
+        charge(&mut cx,n)?;
+        for i in 0usize..n {
+            let local = item(&p,binds,i);
+            if local != 0 {
+                let field = eq_value::at(&cx,fields,i);
+                eq_frame::set(&mut fs,frame,local-1,field)?;
+            }
+        }
+    }
+    eq_frame::enter(&mut fs,frame,get(&p,arm,SWITCHARM_BODY))
+}
+
+// ---- Predicates ------------------------------------------------------------
+
+// One path: the guard, the frame, and the callers as a chain of links.
+#[derive(Copy)]
+struct Path { live: usize, frame: u64, callers: usize }
+
+// Links of four cells: the frame, the local for the result plus one or 0,
+// the next caller, and the number of links up to here. Link 0 ends a chain.
+const LINK: usize = 4;
+
+struct Work { links: Vec<u64>, pending: Vec<u64> }
+
+fn link(w: &mut Work, frame: u64, dst: u64, next: usize) -> usize uses alloc {
+    let id = w.links.len()/LINK;
+    let height = w.links[next*LINK+3]+1;
+    append(&mut w.links,frame);
+    append(&mut w.links,dst);
+    append(&mut w.links,next as u64);
+    append(&mut w.links,height);
+    id
+}
+
+fn postpone(w: &mut Work, path: Path) uses alloc {
+    append(&mut w.pending,path.live as u64);
+    append(&mut w.pending,path.frame);
+    append(&mut w.pending,path.callers as u64);
+}
+
+// A frame for a call with the values in the list `args`.
+fn call_frame(cx: &mut Checker, fs: &mut Frames, p: &Image, func: u64, args: u64) -> Option<u64> uses alloc {
+    if func == 0 { return None; }
+    let params = get(&p,func,FUNC_PARAMS);
+    let n = len(&p,params);
+    if n != eq_value::count(&cx,args) || get(&p,func,FUNC_PARTIAL) == 1 || get(&p,func,FUNC_EFFECTS) != 0
+        || get(&p,func,FUNC_INTRINSIC) != 0 { return None; }
+    let frame = eq_frame::create(&mut cx,&mut fs,&p,func)?;
+    for i in 0usize..n {
+        let param = item(&p,params,i);
+        let mode = get(&p,param,PARAM_MODE);
+        if mode != PARAMMODE_VALUE && mode != PARAMMODE_REF { return None; }
+        let v = eq_value::at(&cx,args,i);
+        eq_frame::set(&mut fs,frame,get(&p,param,PARAM_LOCAL),v)?;
+    }
+    Some(frame)
+}
+
+// A copy of a path with frames of its own.
+fn fork(cx: &mut Checker, fs: &mut Frames, w: &mut Work, path: Path, live: usize) -> Option<Path> uses alloc {
+    charge(&mut cx,eq_frame::size(&fs,path.frame))?;
+    let mut frames: Vec<u64> = vec_new();
+    let mut at = path.callers;
+    while at != 0
+        decreases at
+    {
+        charge(&mut cx,eq_frame::size(&fs,w.links[at*LINK]))?;
+        append(&mut frames,at as u64);
+        at = w.links[at*LINK+2] as usize;
+    }
+    let mut callers = 0usize;
+    let mut i = frames.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let one = frames[i] as usize;
+        let copied = eq_frame::fork(&mut fs,w.links[one*LINK])?;
+        let dst = w.links[one*LINK+1];
+        callers = link(&mut w,copied,dst,callers);
+    }
+    let frame = eq_frame::fork(&mut fs,path.frame)?;
+    Some(Path { live: live, frame: frame, callers: callers })
+}
+
+// Continue with the arm that matches and postpone the others. A guard on
+// which no arm matches is a refusal.
+fn switch(cx: &mut Checker, fs: &mut Frames, w: &mut Work, p: &Image, path: Path, v: Value, arms: u64) -> Option<Path> uses alloc {
+    let mut live = path.live;
+    for i in 0usize..len(&p,arms) {
+        charge(&mut cx,1)?;
+        let arm = item(&p,arms,i);
+        let test = matches(&mut cx,&p,get(&p,arm,SWITCHARM_PATTERN),v)?;
+        let hit = eq_bdd::and(&mut cx.bdd,live,test)?;
+        if hit == ZERO { continue; }
+        if hit == live {
+            take(&mut cx,&mut fs,&p,path.frame,arm,v)?;
+            return Some(Path { live: live, frame: path.frame, callers: path.callers });
+        }
+        let branch = fork(&mut cx,&mut fs,&mut w,path,hit)?;
+        take(&mut cx,&mut fs,&p,branch.frame,arm,v)?;
+        postpone(&mut w,branch);
+        live = eq_bdd::xor(&mut cx.bdd,live,hit)?;
+    }
+    None
+}
+
+fn call(cx: &mut Checker, fs: &mut Frames, w: &mut Work, p: &Image, path: Path, body: u64) -> Option<Path> uses alloc {
+    if w.links[path.callers*LINK+3] >= 32 { return None; }
+    let args = get(&p,body,STMTCALL_ARGS);
+    let func = function(&p,payload(&p,get(&p,body,STMTCALL_CALLEE)));
+    if func == 0 { return None; }
+    charge(&mut cx,len(&p,args))?;
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,args) {
+        let arg = item(&p,args,i);
+        if tag(&p,arg) != ARG_VALUE && tag(&p,arg) != ARG_SHARED { return None; }
+        let v = eq_frame::argument(&mut cx,&fs,&p,path.frame,arg)?;
+        eq_value::put(&mut items,v);
+    }
+    let values = eq_value::list(&mut cx,&items)?;
+    let frame = call_frame(&mut cx,&mut fs,&p,func,values)?;
+    let callers = link(&mut w,path.frame,get(&p,body,STMTCALL_DST),path.callers);
+    Some(Path { live: path.live, frame: frame, callers: callers })
+}
+
+// The part of `live` on which the predicate returns true for the values in
+// the list `args`. A fault, a missing return or an operation that is not
+// supported anywhere in `live` ends the whole comparison.
+pub fn evaluate(cx: &mut Checker, fs: &mut Frames, p: &Image, id: u64, live: usize, args: u64) -> Option<usize> uses alloc {
+    if live == ZERO { return Some(ZERO); }
+    let mut links: Vec<u64> = vec_new();
+    for _i in 0usize..LINK { append(&mut links,0); }
+    let pending: Vec<u64> = vec_new();
+    let mut w = Work { links: links, pending: pending };
+    let first = call_frame(&mut cx,&mut fs,&p,function(&p,id),args)?;
+    let mut path = Path { live: live, frame: first, callers: 0 };
+    let mut covered = ZERO;
+    let mut yes = ZERO;
+    // Every statement costs one unit of the budget.
+    while cx.remaining > 0
+        decreases cx.remaining
+    {
+        charge(&mut cx,1)?;
+        let stmt = eq_frame::next(&mut fs,&p,path.frame);
+        if stmt == 0 { return None; }
+        eq_frame::consume(&mut fs,&p,path.frame)?;
+        let k = tag(&p,stmt);
+        let body = payload(&p,stmt);
+        if k == STMTKIND_IF {
+            let v = eq_frame::read(&mut cx,&fs,&p,path.frame,get(&p,body,STMTIF_COND))?;
+            let test = eq_value::boolean(&mut cx,&p,v)?;
+            let chosen = eq_bdd::and(&mut cx.bdd,path.live,test)?;
+            if chosen == ZERO {
+                eq_frame::enter(&mut fs,path.frame,get(&p,body,STMTIF_ELSE_BLOCK))?;
+                continue;
+            }
+            if chosen != path.live {
+                let skip = eq_bdd::xor(&mut cx.bdd,path.live,chosen)?;
+                let branch = fork(&mut cx,&mut fs,&mut w,path,skip)?;
+                eq_frame::enter(&mut fs,branch.frame,get(&p,body,STMTIF_ELSE_BLOCK))?;
+                postpone(&mut w,branch);
+            }
+            path = Path { live: chosen, frame: path.frame, callers: path.callers };
+            eq_frame::enter(&mut fs,path.frame,get(&p,body,STMTIF_THEN_BLOCK))?;
+            continue;
+        }
+        if k == STMTKIND_SWITCH {
+            let v = eq_frame::read(&mut cx,&fs,&p,path.frame,get(&p,body,STMTSWITCH_SCRUTINEE))?;
+            let after = switch(&mut cx,&mut fs,&mut w,&p,path,v,get(&p,body,STMTSWITCH_ARMS))?;
+            path = after;
+            continue;
+        }
+        if k == STMTKIND_CALL {
+            let after = call(&mut cx,&mut fs,&mut w,&p,path,body)?;
+            path = after;
+            continue;
+        }
+        if k != STMTKIND_RETURN {
+            eq_frame::step(&mut cx,&mut fs,&p,path.frame,path.live,stmt)?;
+            continue;
+        }
+        let value = get(&p,body,STMTRETURN_VALUE);
+        if path.callers != 0 {
+            let caller = w.links[path.callers*LINK];
+            let dst = w.links[path.callers*LINK+1];
+            if (dst == 0) != (value == 0) { return None; }
+            if dst != 0 {
+                let v = eq_frame::read(&mut cx,&fs,&p,path.frame,value-1)?;
+                eq_frame::set(&mut fs,caller,dst-1,v)?;
+            }
+            path = Path { live: path.live, frame: caller, callers: w.links[path.callers*LINK+2] as usize };
+            continue;
+        }
+        if value == 0 { return None; }
+        let v = eq_frame::read(&mut cx,&fs,&p,path.frame,value-1)?;
+        let answer = eq_value::boolean(&mut cx,&p,v)?;
+        let accepted = eq_bdd::and(&mut cx.bdd,path.live,answer)?;
+        yes = eq_bdd::or(&mut cx.bdd,yes,accepted)?;
+        covered = eq_bdd::or(&mut cx.bdd,covered,path.live)?;
+        if w.pending.len() == 0 { return if covered == live { Some(yes) } else { None }; }
+        let callers = eq_value::pop(&mut w.pending);
+        let frame = eq_value::pop(&mut w.pending);
+        let guard = eq_value::pop(&mut w.pending);
+        path = Path { live: guard as usize, frame: frame, callers: callers as usize };
+    }
+    None
+}

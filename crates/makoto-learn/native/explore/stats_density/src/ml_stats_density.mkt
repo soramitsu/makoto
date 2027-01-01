@@ -1,0 +1,345 @@
+use ml_real::{LARGEST, ldexp, power_of_two};
+use ml_stats::{extent, present};
+use ml_stats_bandwidth::{Chosen, bandwidth};
+use ml_stats_kernel::{kernel_at, product_sum, reach, short_reach, slope, tabulate};
+use ml_stats_order::sorted;
+use ml_stats_sums::{larger, unit};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::filled;
+
+/// The most kernels that `Automatic` computes one by one.
+const MOST_KERNELS: f64 = 2097152.0;
+
+/// The most nodes of a mesh.
+const MOST_NODES: f64 = 8388608.0;
+
+/// The nodes in a bandwidth with `Automatic`.
+const NODES: usize = 256;
+
+/// `2^-52`.
+const UNIT: f64 = 2.220446049250313e-16;
+
+/// The estimate and the bound on its error.
+struct Estimate {
+    values: Vec<f64>,
+    error: f64,
+}
+
+/// The first element of the sorted `z` that is at least `x`.
+fn first_from(z: &[f64], x: f64) -> usize
+    ensures result <= z.len()
+{
+    let mut lo: usize = 0;
+    let mut hi = z.len();
+    while lo < hi
+        invariant lo <= hi && hi <= z.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if z[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The sum of the kernels at `g`, divided by `n h`.
+fn sum_at(z: &[f64], kernel: Kernel, h: f64, g: f64) -> f64 {
+    let far = reach(kernel) * h;
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in first_from(&z, g - far)..z.len() {
+        let d = g - z[i];
+        if d < -far {
+            break;
+        }
+        accumulate(&mut s, kernel_at(kernel, d / h));
+    }
+    total(s) / (z.len() as% f64) / h
+}
+
+fn exact(z: &[f64], kernel: Kernel, h: f64, grid: &[f64]) -> Result<Estimate, Error>
+    uses alloc
+{
+    let mut values: Vec<f64> = vec_new();
+    for i in 0..grid.len() {
+        ml_vec::push(&mut values, sum_at(&z, kernel, h, grid[i]))?;
+    }
+    Ok(Estimate { values: values, error: 0.0 })
+}
+
+/// A mesh with `every` nodes from one point of the grid to the next, and `half` nodes beyond the
+/// grid on both sides, as far as a kernel reaches.
+#[derive(Copy)]
+struct Mesh {
+    step: f64,
+    every: usize,
+    half: usize,
+    size: usize,
+}
+
+/// The mesh for a grid with the distance `gap` of its points, or a size of 0 when it is too
+/// large.
+fn plan(kernel: Kernel, h: f64, gap: f64, points: usize, nodes: usize) -> Mesh {
+    let none = Mesh { step: gap, every: 0, half: 0, size: 0 };
+    let wanted = f64_ceil(gap / h * (nodes as% f64));
+    let every = if wanted > 1.0 { wanted } else { 1.0 };
+    let half = f64_ceil(short_reach(kernel) * h / (gap / every)) + 1.0;
+    let size = (points as% f64 - 1.0) * every + 1.0 + 2.0 * half;
+    if !(size <= MOST_NODES) {
+        return none;
+    }
+    Mesh { step: gap / every, every: every as% usize, half: half as% usize, size: size as% usize }
+}
+
+/// Divide each value between its two nodes.
+fn weigh(xs: &[f64], low: f64, m: Mesh, w: &mut [f64])
+    ensures w.len() == old(w).len()
+{
+    let half = m.half as% f64;
+    let last = w.len() as% f64 - 1.0;
+    for i in 0..xs.len() {
+        let t = (xs[i] - low) / m.step + half;
+        // Values beyond the mesh reach no point of the grid.
+        if t >= 0.0 && t < last {
+            let whole = f64_floor(t);
+            let j = whole as% usize;
+            if j < w.len() && j + 1 < w.len() {
+                w[j] = w[j] + (1.0 - (t - whole));
+                w[j + 1] = w[j + 1] + (t - whole);
+            }
+        }
+    }
+}
+
+/// The sums of kernels at the points, and the largest sum of `bend`.
+fn convolve(w: &[f64], m: Mesh, table: &[f64], bend: &[f64], out: &mut [f64]) -> f64
+    ensures out.len() == old(out).len()
+{
+    let mut worst = 0.0;
+    for i in 0..out.len() {
+        let from = i *% m.every;
+        let end = from +% table.len();
+        if from <= end && end <= w.len() {
+            out[i] = product_sum(&w[from..end], &table);
+            let b = product_sum(&w[from..end], &bend);
+            if b > worst {
+                worst = b;
+            }
+        }
+    }
+    worst
+}
+
+/// `out[i] / (n h)`, and the largest.
+fn divide(out: &mut [f64], n: f64, h: f64) -> f64
+    ensures out.len() == old(out).len()
+{
+    let mut largest = 0.0;
+    for i in 0..out.len() {
+        out[i] = out[i] / n / h;
+        if out[i] > largest {
+            largest = out[i];
+        }
+    }
+    largest
+}
+
+fn binned(xs: &[f64], kernel: Kernel, h: f64, low: f64, points: usize, m: Mesh) -> Result<
+    Estimate,
+    Error,
+>
+    uses alloc
+{
+    let n = xs.len() as% f64;
+    let mut w = filled(m.size, 0.0)?;
+    weigh(&xs, low, m, &mut w);
+    let width = 2 *% m.half +% 1;
+    let mut table = filled(width, 0.0)?;
+    let mut edge = filled(width, 0.0)?;
+    let mut bend = filled(width, 0.0)?;
+    let part = m.step / h;
+    tabulate(kernel, part, &mut table, &mut edge, &mut bend);
+    let mut values = filled(points, 0.0)?;
+    let worst = convolve(&w, m, &table, &bend, &mut values);
+    let largest = divide(&mut values, n, h);
+    // Interpolation, the kernels left out, the sums, and the rounded places of the points.
+    let error = worst / n / h * (0.125 * part * part) + 3e-18 / h + n * UNIT * largest;
+    Ok(Estimate { values: values, error: error })
+}
+
+fn fill_grid(low: f64, gap: f64, high: f64, grid: &mut [f64])
+    ensures grid.len() == old(grid).len()
+{
+    for i in 0..grid.len() {
+        grid[i] = if i +% 1 == grid.len() { high } else { low + gap * (i as% f64) } + 0.0;
+    }
+}
+
+/// The estimate for data of ordinary magnitude.
+fn estimate(
+    xs: &[f64],
+    kernel: Kernel,
+    h: f64,
+    low: f64,
+    gap: f64,
+    grid: &[f64],
+    evaluation: Evaluation,
+) -> Result<Estimate, Error>
+    uses alloc
+{
+    let points = grid.len();
+    let n = xs.len() as% f64;
+    let mut mesh = Mesh { step: gap, every: 0, half: 0, size: 0 };
+    match evaluation {
+        Evaluation::Automatic => {
+            let across = 2.0 * reach(kernel) * h / gap + 1.0;
+            let kernels = n * (if across < points as% f64 { across } else { points as% f64 });
+            if kernels > MOST_KERNELS {
+                mesh = plan(kernel, h, gap, points, NODES);
+            }
+        }
+        Evaluation::Exact => {}
+        Evaluation::Binned(nodes) => {
+            mesh = plan(kernel, h, gap, points, nodes);
+            if mesh.size == 0 {
+                return Err(Error::Limit);
+            }
+        }
+    }
+    if mesh.size == 0 {
+        let z = sorted(&xs)?;
+        return exact(&z, kernel, h, &grid);
+    }
+    let mut e = binned(&xs, kernel, h, low, points, mesh)?;
+    // The points are rounded to numbers and the places on the mesh are computed in four steps,
+    // which moves the kernels by at most this much.
+    let across = gap * (points as% f64);
+    let moved = UNIT * (3.0 * across + larger(low, low + across));
+    e.error = e.error + moved * (slope(kernel) / h / h);
+    Ok(e)
+}
+
+fn scaled(xs: &[f64], k: i32) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = ml_vec::copied(&xs)?;
+    rescale(&mut v, k);
+    Ok(v)
+}
+
+/// Multiply by `2^k`.
+fn rescale(v: &mut [f64], k: i32)
+    ensures v.len() == old(v).len()
+{
+    if k == 0 {
+        return;
+    }
+    for i in 0..v.len() {
+        v[i] = ldexp(v[i], k);
+    }
+}
+
+fn finite(v: &[f64]) -> bool {
+    for i in 0..v.len() {
+        if !(f64_abs(v[i]) <= LARGEST) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The density between limits in the unit `2^k`.
+struct Limits {
+    low: f64,
+    high: f64,
+    exponent: i32,
+}
+
+fn within(
+    xs: &[f64],
+    kernel: Kernel,
+    c: Chosen,
+    limits: Limits,
+    points: usize,
+    evaluation: Evaluation,
+) -> Result<Density, Error>
+    uses alloc
+{
+    let k = limits.exponent;
+    let gap = (limits.high - limits.low) / (points as% f64 - 1.0);
+    if points < 2 || !(gap > 0.0) || gap - gap != 0.0 {
+        return Err(Error::Domain);
+    }
+    let mut grid = filled(points, 0.0)?;
+    fill_grid(limits.low, gap, limits.high, &mut grid);
+    let h = ldexp(c.width, 0 -% k);
+    let mut e = if k == 0 {
+        estimate(&xs, kernel, h, limits.low, gap, &grid, evaluation)?
+    } else {
+        let v = scaled(&xs, 0 -% k)?;
+        estimate(&v, kernel, h, limits.low, gap, &grid, evaluation)?
+    };
+    rescale(&mut grid, k);
+    rescale(&mut e.values, 0 -% k);
+    if !finite(&grid) || !finite(&e.values) {
+        return Err(Error::Domain);
+    }
+    let values = mem_replace(&mut e.values, vec_new());
+    Ok(
+        Density {
+            grid: grid,
+            values: values,
+            bandwidth: c.width,
+            converged: c.converged,
+            binned: e.error > 0.0,
+            error: ldexp(e.error, 0 -% k),
+            used: xs.len(),
+            missing: 0,
+        },
+    )
+}
+
+pub fn density(xs: &[f64], kernel: Kernel, rule: Bandwidth, points: usize) -> Result<
+    Density,
+    Error,
+> {
+    let e = extent(&xs)?;
+    let c = bandwidth(&xs, rule)?;
+    let k = unit(larger(larger(e.low, e.high), c.width));
+    let f = power_of_two(0 -% k);
+    let beyond = 3.0 * (c.width * f);
+    let limits = Limits { low: e.low * f - beyond, high: e.high * f + beyond, exponent: k };
+    within(&xs, kernel, c, limits, points, Evaluation::Automatic)
+}
+
+pub fn density_present(xs: &[f64], kernel: Kernel, rule: Bandwidth, points: usize) -> Result<
+    Density,
+    Error,
+> {
+    let p = present(&xs)?;
+    let mut d = density(&p.values, kernel, rule, points)?;
+    d.missing = p.missing;
+    Ok(d)
+}
+
+pub fn density_within(
+    xs: &[f64],
+    kernel: Kernel,
+    rule: Bandwidth,
+    low: f64,
+    high: f64,
+    points: usize,
+    evaluation: Evaluation,
+) -> Result<Density, Error> {
+    if !(low < high) || low - low != 0.0 || high - high != 0.0 {
+        return Err(Error::Domain);
+    }
+    let e = extent(&xs)?;
+    let c = bandwidth(&xs, rule)?;
+    let k = unit(larger(larger(larger(e.low, e.high), c.width), larger(low, high)));
+    let f = power_of_two(0 -% k);
+    let limits = Limits { low: low * f, high: high * f, exponent: k };
+    within(&xs, kernel, c, limits, points, evaluation)
+}

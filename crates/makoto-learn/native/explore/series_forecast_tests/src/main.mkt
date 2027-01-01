@@ -1,0 +1,416 @@
+// Checks of `ml_series_forecast`. With an argument the program runs its own checks: refusals, whether
+// weights come back from simulated series, and how often intervals hold. Without one it answers the
+// requests of `verify.py`.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_log;
+mod ml_random;
+mod ml_real;
+mod ml_series_forecast;
+mod ml_series_smoothing;
+mod ml_series_testing;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_series_forecast::forecast;
+use ml_series_smoothing::{Parts, Slope, Smoothing, Weights, fit_smoothing, smooth};
+use ml_series_testing::{
+    Request,
+    at_end,
+    count_of,
+    number_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_number,
+    show_numbers,
+    take_request,
+};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        let done = answer(&mut b, &q);
+        match done {
+            Ok(_) => print_line(b)?,
+            Err(e) => {
+                let mut c = Buffer::new();
+                show_error(&mut c, e);
+                print_line(c)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Requests
+
+fn slope_of(k: usize) -> Slope {
+    if k == 0 {
+        return Slope::Level;
+    }
+    if k == 1 { Slope::Steady } else { Slope::Damped }
+}
+
+fn show_smoothing(b: &mut Buffer, s: &Smoothing)
+    uses alloc
+{
+    let v = [
+        s.weights.level,
+        s.weights.slope,
+        s.weights.season,
+        s.weights.damping,
+        s.first_level,
+        s.first_slope,
+        s.level,
+        s.slope,
+        s.squares,
+        s.deviation,
+    ];
+    show_numbers(&mut b, &v);
+    show_numbers(&mut b, &s.first_season);
+    show_numbers(&mut b, &s.season);
+    show_numbers(&mut b, &s.fitted);
+    show_numbers(&mut b, &s.errors);
+    let n = [s.count, s.fitted_numbers];
+    show_counts(&mut b, &n);
+}
+
+fn answer(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let p = Parts {
+        slope: slope_of(count_of(&q, 0)),
+        period: count_of(&q, 1),
+        product: count_of(&q, 2) == 1,
+    };
+    let steps = count_of(&q, 3);
+    let s = if q.which == 1 {
+        let w = Weights {
+            level: number_of(&q, 0),
+            slope: number_of(&q, 1),
+            season: number_of(&q, 2),
+            damping: number_of(&q, 3),
+        };
+        smooth(&q.first, p, w)?
+    } else {
+        fit_smoothing(&q.first, p)?
+    };
+    show_smoothing(&mut b, &s);
+    let f = forecast(&s, steps, number_of(&q, 4))?;
+    show_numbers(&mut b, &f.middle);
+    show_numbers(&mut b, &f.low);
+    show_numbers(&mut b, &f.high);
+    show_numbers(&mut b, &f.deviation);
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 1.5, 3.0, 2.5, 3.5, 2.0, 4.0];
+    let gap = [NAN, 2.0, 1.5, NAN, 2.5, 3.5, 2.0, 4.0];
+    let infinite = [1.0, 2.0, 1.5, INFINITY, 2.5, 3.5, 2.0, 4.0];
+    let zero = [1.0, 2.0, 0.0, 3.0, 2.5, 3.5, 2.0, 4.0];
+    let none: [f64; 0] = [];
+    let one = [1.0];
+    let level = Parts { slope: Slope::Level, period: 0, product: false };
+    let w = Weights { level: 0.3, slope: 0.1, season: 0.1, damping: 0.9 };
+    r.expect("a smoothing", code(smooth(&good, level, w)) == 0);
+    r.expect("a smoothing with gaps", code(smooth(&gap, level, w)) == 0);
+    r.expect("an infinity", code(smooth(&infinite, level, w)) == 1);
+    r.expect("no values", code(smooth(&none, level, w)) == 1);
+    r.expect("one value", code(smooth(&one, level, w)) == 1);
+    let mut p = level;
+    p.product = true;
+    r.expect("a zero in a product", code(smooth(&zero, p, w)) == 1);
+    p = level;
+    p.period = 1;
+    r.expect("a period of 1", code(smooth(&good, p, w)) == 1);
+    r.expect("a period of 1", code(fit_smoothing(&good, p)) == 1);
+    p.period = 8;
+    r.expect("a period as long as the series", code(smooth(&good, p, w)) == 1);
+    p.period = usize::MAX;
+    r.expect("an endless period", code(smooth(&good, p, w)) == 1);
+    let mut v = w;
+    v.level = 1.1;
+    r.expect("a weight above 1", code(smooth(&good, level, v)) == 1);
+    v = w;
+    v.damping = NAN;
+    r.expect("a damping of NaN", code(smooth(&good, level, v)) == 1);
+    r.expect("a fit to one value", code(fit_smoothing(&one, level)) == 1);
+    let s = fit_smoothing(&good, level)?;
+    r.expect("a forecast", code(forecast(&s, 3, 0.9)) == 0);
+    r.expect("a level of 1", code(forecast(&s, 3, 1.0)) == 1);
+    r.expect("no steps", code(forecast(&s, 0, 0.9)) == 0);
+    Ok(())
+}
+
+// Simulated series
+
+/// Print a name and a share or another number with four decimals.
+fn tell(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.byte(32);
+    b.fixed(f64_floor(x * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// The states of the model at the beginning.
+#[derive(Copy)]
+struct Model {
+    parts: Parts,
+    weights: Weights,
+    level: f64,
+    slope: f64,
+    /// The heights of the season with the period 4.
+    high: f64,
+}
+
+fn season_at(m: Model, k: usize) -> f64 {
+    if m.parts.period != 4 {
+        return 0.0;
+    }
+    if k == 0 {
+        return m.high;
+    }
+    if k == 1 { 0.3 * m.high } else { if k == 2 { 0.0 - m.high } else { -0.3 * m.high } }
+}
+
+/// `n` steps of the model of `ml_series_smoothing` with normal errors of the deviation 1.
+fn simulate(m: Model, n: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let mut l = m.level;
+    let mut b = m.slope;
+    let mut s = [0.0; 4];
+    for k in 0..4usize {
+        s[k] = season_at(m, k);
+    }
+    let w = m.weights;
+    for t in 0..n {
+        let e = normal(&mut g);
+        let own = s[t % 4];
+        push(&mut out, l + w.damping * b + own + e)?;
+        l = l + w.damping * b + w.level * e;
+        b = w.damping * b + w.level * w.slope * e;
+        s[t % 4] = own + (1.0 - w.level) * w.season * e;
+    }
+    Ok(out)
+}
+
+fn head(xs: &[f64], n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < n {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+struct Shares {
+    near: f64,
+    far: f64,
+}
+
+/// How often the 0.95 intervals for the first and the 8th step hold, for a fit to `n` steps, or with
+/// the weights of the model if they are `known`.
+fn cover(name: &[u8], m: Model, fitted: Parts, n: usize, rounds: usize, known: bool) -> Result<
+    Shares,
+    Error,
+>
+    uses io, alloc
+{
+    let mut g = seeded(109 +% n as u64);
+    let mut near = 0.0;
+    let mut far = 0.0;
+    let mut level = 0.0;
+    let mut slope = 0.0;
+    let mut season = 0.0;
+    for _k in 0..rounds {
+        let xs = simulate(m, n +% 8, &mut g)?;
+        let own = head(&xs, n)?;
+        let s = if known { smooth(&own, fitted, m.weights)? } else { fit_smoothing(&own, fitted)? };
+        let f = forecast(&s, 8, 0.95)?;
+        near = near + holds(&xs, &f.low, &f.high, n, 0);
+        far = far + holds(&xs, &f.low, &f.high, n, 7);
+        level = level + s.weights.level;
+        slope = slope + s.weights.slope;
+        season = season + s.weights.season;
+    }
+    let c = rounds as% f64;
+    title(&name);
+    tell("    the first step within its interval:", near / c)?;
+    tell("    the 8th step within its interval:", far / c)?;
+    tell("    mean weight of the level:", level / c)?;
+    tell("    mean weight of the slope:", slope / c)?;
+    tell("    mean weight of the season:", season / c)?;
+    Ok(Shares { near: near / c, far: far / c })
+}
+
+fn holds(xs: &[f64], low: &[f64], high: &[f64], n: usize, h: usize) -> f64 {
+    let i = n +% h;
+    if i < xs.len() && h < low.len() && h < high.len() && low[h] <= xs[i] && xs[i] <= high[h] {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn title(text: &[u8])
+    uses io
+{
+    print_bytes(&text);
+    println();
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    let rounds: usize = 1000;
+    let none = Weights { level: 0.3, slope: 0.0, season: 0.0, damping: 1.0 };
+    let flat = Parts { slope: Slope::Level, period: 0, product: false };
+    let line = Parts { slope: Slope::Steady, period: 0, product: false };
+    let bent = Parts { slope: Slope::Damped, period: 0, product: false };
+    let whole = Parts { slope: Slope::Steady, period: 4, product: false };
+    let a = Model { parts: flat, weights: none, level: 20.0, slope: 0.0, high: 0.0 };
+    let b = Model {
+        parts: line,
+        weights: Weights { level: 0.4, slope: 0.2, season: 0.0, damping: 1.0 },
+        level: 20.0,
+        slope: 0.5,
+        high: 0.0,
+    };
+    let c = Model {
+        parts: whole,
+        weights: Weights { level: 0.3, slope: 0.1, season: 0.3, damping: 1.0 },
+        level: 20.0,
+        slope: 0.5,
+        high: 5.0,
+    };
+    let d = Model {
+        parts: bent,
+        weights: Weights { level: 0.5, slope: 0.3, season: 0.0, damping: 0.9 },
+        level: 20.0,
+        slope: 0.5,
+        high: 0.0,
+    };
+    title("0.95 intervals for series from the fitted kind of model, 1,000 series each");
+    let u = cover("  a level with the weight 0.3, n = 40", a, flat, 40, rounds, false)?;
+    let v = cover("  the same, n = 200", a, flat, 200, rounds, false)?;
+    r.expect("intervals around a level", u.near > 0.92 && u.far > 0.88);
+    r.expect("intervals around a level, n = 200", v.near > 0.93 && v.far > 0.92);
+    let u = cover("  a slope with the weights 0.4 and 0.2, n = 40", b, line, 40, rounds, false)?;
+    let v = cover("  the same, n = 200", b, line, 200, rounds, false)?;
+    let w = cover("  the same, n = 40, with the weights given", b, line, 40, rounds, true)?;
+    // Fits to so few steps often have a weight of 0 for the level, and then the intervals for later
+    // steps are far too narrow.
+    r.expect("intervals around a slope", u.near > 0.9 && u.far > 0.7);
+    r.expect("intervals with given weights", w.near > 0.93 && w.far > 0.93);
+    r.expect("intervals around a slope, n = 200", v.near > 0.93 && v.far > 0.91);
+    let u = cover(
+        "  damped, the weights 0.5 and 0.3, damping 0.9, n = 200",
+        d,
+        bent,
+        200,
+        rounds,
+        false,
+    )?;
+    r.expect("intervals around a damped slope", u.near > 0.92 && u.far > 0.9);
+    let u = cover(
+        "  a season of 4 steps, the weights 0.3, 0.1 and 0.3, n = 40",
+        c,
+        whole,
+        40,
+        rounds,
+        false,
+    )?;
+    let v = cover("  the same, n = 200", c, whole, 200, rounds, false)?;
+    let w = cover("  the same, n = 40, with the weights given", c, whole, 40, rounds, true)?;
+    r.expect("intervals around a season", u.near > 0.88 && u.far > 0.7);
+    r.expect("intervals with given weights", w.near > 0.93 && w.far > 0.93);
+    r.expect("intervals around a season, n = 200", v.near > 0.93 && v.far > 0.91);
+    title("the wrong kind of model");
+    let u = cover(
+        "  a level fitted to a series with a slope, n = 200",
+        b,
+        flat,
+        200,
+        rounds,
+        false,
+    )?;
+    r.expect("a wrong model has wrong intervals", u.far < 0.93);
+    let _x = cover(
+        "  a slope fitted to a series with a level, n = 200",
+        a,
+        line,
+        200,
+        rounds,
+        false,
+    )?;
+    Ok(())
+}

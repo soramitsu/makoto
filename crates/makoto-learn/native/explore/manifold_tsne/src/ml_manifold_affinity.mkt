@@ -1,0 +1,384 @@
+use ml_exp::exp;
+use ml_log::ln;
+use ml_manifold::check;
+use ml_manifold_links::{Blend, blended};
+use ml_matrix::from_vec;
+use ml_neighbors::{build, choose, distances, nearest_own};
+use ml_neighbors_graph::graph;
+use ml_real::{INFINITY, max, min};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, product, row_fits};
+
+fn least(ds: &[f64]) -> f64 {
+    let mut m = INFINITY;
+    for j in 0..ds.len() {
+        if ds[j] < m {
+            m = ds[j];
+        }
+    }
+    m
+}
+
+/// `d^2 - m^2`.
+fn beyond(d: f64, m: f64) -> f64 {
+    (d - m) * (d + m)
+}
+
+/// Sums for one value of `b`.
+#[derive(Copy)]
+struct Moments {
+    entropy: f64,
+    /// The variance of the squares under the probabilities.
+    spread: f64,
+}
+
+fn moments(ds: &[f64], m: f64, beta: f64) -> Moments {
+    let mut z = 0.0;
+    let mut first = 0.0;
+    let mut second = 0.0;
+    for j in 0..ds.len() {
+        let v = beyond(ds[j], m);
+        let e = exp(-beta * v);
+        z = z + e;
+        first = first + v * e;
+        second = second + v * v * e;
+    }
+    let mean = first / z;
+    Moments { entropy: ln(z) + beta * mean, spread: second / z - mean * mean }
+}
+
+/// Write the probabilities for `beta`.
+fn write(ds: &[f64], m: f64, beta: f64, out: &mut [f64])
+    requires out.len() == ds.len()
+    ensures out.len() == old(out).len()
+{
+    let mut z = Pair { hi: 0.0, lo: 0.0 };
+    for j in 0..ds.len()
+        invariant out.len() == ds.len()
+    {
+        let e = exp(-beta * beyond(ds[j], m));
+        out[j] = e;
+        accumulate(&mut z, e);
+    }
+    let all = total(z);
+    for j in 0..out.len() {
+        out[j] = out[j] / all;
+    }
+}
+
+/// Share the probability among the `count` points at the distance `m`.
+fn share(ds: &[f64], m: f64, count: usize, out: &mut [f64])
+    requires out.len() == ds.len()
+    ensures out.len() == old(out).len()
+{
+    for j in 0..ds.len()
+        invariant out.len() == ds.len()
+    {
+        out[j] = if ds[j] == m { 1.0 / (count as% f64) } else { 0.0 };
+    }
+}
+
+fn count_at(ds: &[f64], m: f64) -> usize {
+    let mut c: usize = 0;
+    for j in 0..ds.len() {
+        if ds[j] == m {
+            c = c +% 1;
+        }
+    }
+    c
+}
+
+fn mean_beyond(ds: &[f64], m: f64) -> f64 {
+    let mut s = 0.0;
+    for j in 0..ds.len() {
+        s = s + beyond(ds[j], m);
+    }
+    s / (ds.len() as% f64)
+}
+
+/// The largest change of `ln b` in a step.
+const STRIDE: f64 = 2.0;
+
+/// The next value of `b` within `lo` and `hi`.
+fn improved(beta: f64, off: f64, spread: f64, lo: f64, hi: f64) -> f64 {
+    let step = off / (beta * beta * spread);
+    let limited = if step != step {
+        if off > 0.0 { STRIDE } else { -STRIDE }
+    } else {
+        max(-STRIDE, min(STRIDE, step))
+    };
+    let next = beta * exp(limited);
+    if next > lo && next < hi { next } else { f64_sqrt(lo) * f64_sqrt(hi) }
+}
+
+pub fn conditional(ds: &[f64], perplexity: f64, out: &mut [f64]) -> Bandwidth {
+    let n = ds.len();
+    if n == 0 {
+        return Bandwidth { beta: 0.0, perplexity: 0.0, matched: false };
+    }
+    let m = least(&ds);
+    let count = count_at(&ds, m);
+    let goal = ln(perplexity);
+    if count >= n || ln(count as% f64) >= goal - TOLERANCE {
+        share(&ds, m, count, &mut out);
+        let off = f64_abs(ln(count as% f64) - goal);
+        return Bandwidth {
+            beta: if count >= n { 0.0 } else { INFINITY },
+            perplexity: count as% f64,
+            matched: off <= TOLERANCE,
+        };
+    }
+    let mut lo = 0.0;
+    let mut hi = INFINITY;
+    let mut beta = 1.0 / mean_beyond(&ds, m);
+    let mut now = moments(&ds, m, beta);
+    for _step in 0..200usize {
+        let off = now.entropy - goal;
+        if f64_abs(off) <= TOLERANCE {
+            break;
+        }
+        if off > 0.0 {
+            lo = beta;
+        } else {
+            hi = beta;
+        }
+        beta = improved(beta, off, now.spread, lo, hi);
+        now = moments(&ds, m, beta);
+    }
+    write(&ds, m, beta, &mut out);
+    Bandwidth {
+        beta: beta,
+        perplexity: exp(now.entropy),
+        matched: f64_abs(now.entropy - goal) <= TOLERANCE,
+    }
+}
+
+pub fn usable_perplexity(asked: f64, n: usize) -> f64 {
+    max(1.0, min(asked, ((n as% f64) + 1.0) / 3.0))
+}
+
+/// The bandwidths of `n` points, still to be filled in.
+fn blank(n: usize) -> Result<Bandwidths, Error>
+    uses alloc
+{
+    Ok(Bandwidths { betas: filled(n, 0.0)?, perplexities: filled(n, 0.0)?, unmatched: 0 })
+}
+
+fn put(v: &mut [f64], i: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn note(w: &mut Bandwidths, i: usize, b: Bandwidth) {
+    put(&mut w.betas, i, b.beta);
+    put(&mut w.perplexities, i, b.perplexity);
+    if !b.matched {
+        w.unmatched = w.unmatched +% 1;
+    }
+}
+
+/// Copy all of `from` but element `i`.
+fn without(from: &[f64], i: usize, to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for j in 0..from.len()
+        invariant to.len() == old(to).len()
+    {
+        if j < i {
+            put(&mut to, j, from[j]);
+        } else if j > i {
+            put(&mut to, j - 1, from[j]);
+        }
+    }
+}
+
+/// Copy `from` into `to` around element `i`, which becomes 0.
+fn around(from: &[f64], i: usize, to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        to[j] = if j < i && j < from.len() {
+            from[j]
+        } else if j > i && j - 1 < from.len() {
+            from[j - 1]
+        } else {
+            0.0
+        };
+    }
+}
+
+/// The probabilities of row `i` from its distances to all points, in the same place.
+fn row_of(row: &mut [f64], i: usize, perplexity: f64, ds: &mut [f64], ps: &mut [f64]) -> Bandwidth
+    requires ps.len() == ds.len()
+    ensures row.len() == old(row).len()
+    ensures ds.len() == old(ds).len()
+    ensures ps.len() == old(ps).len()
+{
+    without(&row, i, &mut ds);
+    let b = conditional(&ds, perplexity, &mut ps);
+    around(&ps, i, &mut row);
+    b
+}
+
+fn rows_of(
+    d: &mut [f64],
+    n: usize,
+    count: usize,
+    from: usize,
+    perplexity: f64,
+    w: &mut Bandwidths,
+) -> Result<(), Error>
+    uses alloc
+    requires d.len() == count * n
+    ensures d.len() == old(d).len()
+{
+    let others = if n == 0 { 0 } else { n - 1 };
+    let mut ds = filled(others, 0.0)?;
+    let mut ps = filled(others, 0.0)?;
+    if ps.len() != ds.len() {
+        return Err(Error::Shape);
+    }
+    for t in 0..count
+        invariant d.len() == count * n && ps.len() == ds.len()
+    {
+        proof {
+            row_fits(t as int, count as int, n as int);
+        }
+        let i = from +% t;
+        let b = row_of(&mut d[t * n..t * n + n], i, perplexity, &mut ds, &mut ps);
+        note(&mut w, i, b);
+    }
+    Ok(())
+}
+
+/// Whether the squares of all distances are finite.
+fn squares_fit(ds: &[f64]) -> bool {
+    for t in 0..ds.len() {
+        if !(ds[t] * ds[t] <= 1.7976931348623157e308) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `(p + q) / (2 n)` for `p` at `(i, j)` and `q` at `(j, i)`, in both places.
+fn symmetrize(p: &mut [f64], n: usize)
+    requires p.len() == n * n
+    ensures p.len() == old(p).len()
+{
+    let twice = 2.0 * (n as% f64);
+    for i in 0..n
+        invariant p.len() == n * n
+    {
+        for j in 0..i
+            invariant p.len() == n * n
+        {
+            let v = (p[i * n + j] + p[j * n + i]) / twice;
+            p[i * n + j] = v;
+            p[j * n + i] = v;
+        }
+    }
+}
+
+pub fn dense(x: &Matrix, metric: &Metric, perplexity: f64) -> Result<Dense, Error> {
+    check(&x)?;
+    let n = x.rows;
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    let mut d = distances(&x, &x, &metric)?;
+    if !squares_fit(&d.data) || !(perplexity >= 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut data = ml_matrix::take(&mut d);
+    let mut w = blank(n)?;
+    if product(n, n) != Some(data.len()) {
+        return Err(Error::Shape);
+    }
+    table_of(&mut data, n, perplexity, &mut w)?;
+    let p = from_vec(data, n, n)?;
+    Ok(Dense { p: p, widths: w })
+}
+
+fn table_of(data: &mut [f64], n: usize, perplexity: f64, w: &mut Bandwidths) -> Result<(), Error>
+    uses alloc
+    requires data.len() == n * n
+    ensures data.len() == old(data).len()
+{
+    rows_of(&mut data, n, n, 0, perplexity, &mut w)?;
+    symmetrize(&mut data, n);
+    Ok(())
+}
+
+/// The probabilities of all lists of `k`.
+fn lists_of(ds: &[f64], rows: usize, k: usize, perplexity: f64, ps: &mut [f64], w: &mut Bandwidths)
+    requires ds.len() == rows * k && ps.len() == rows * k
+    ensures ps.len() == old(ps).len()
+{
+    for i in 0..rows
+        invariant ps.len() == rows * k
+    {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+        }
+        let b = conditional(&ds[i * k..i * k + k], perplexity, &mut ps[i * k..i * k + k]);
+        note(&mut w, i, b);
+    }
+}
+
+fn divide(ws: &mut [f64], n: f64)
+    ensures ws.len() == old(ws).len()
+{
+    for t in 0..ws.len() {
+        ws[t] = ws[t] / n;
+    }
+}
+
+pub fn sparse_from(near: &Nearest, perplexity: f64) -> Result<Sparse, Error> {
+    let n = near.rows;
+    if product(n, near.k) != Some(near.distances.len())
+        || near.indices.len() != near.distances.len() {
+        return Err(Error::Shape);
+    }
+    if !squares_fit(&near.distances) || !(perplexity >= 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut w = blank(n)?;
+    let mut ps = filled(near.distances.len(), 0.0)?;
+    fill_lists(&near, perplexity, &mut ps, &mut w)?;
+    let indices = ml_vec::copied::<usize>(&near.indices)?;
+    let given = Nearest { rows: n, k: near.k, indices: indices, distances: ps };
+    let g = graph(&given, n)?;
+    let mut both = blended(&g, Blend::Mean)?;
+    divide(&mut both.distances, n as% f64);
+    Ok(Sparse { p: both, widths: w, neighbours: near.k })
+}
+
+fn fill_lists(near: &Nearest, perplexity: f64, ps: &mut [f64], w: &mut Bandwidths) -> Result<
+    (),
+    Error,
+>
+    ensures ps.len() == old(ps).len()
+{
+    if product(near.rows, near.k) != Some(near.distances.len())
+        || ps.len() != near.distances.len() {
+        return Err(Error::Shape);
+    }
+    lists_of(&near.distances, near.rows, near.k, perplexity, &mut ps, &mut w);
+    Ok(())
+}
+
+pub fn sparse(x: &Matrix, metric: &Metric, perplexity: f64) -> Result<Sparse, Error> {
+    check(&x)?;
+    if !(perplexity >= 1.0) {
+        return Err(Error::Domain);
+    }
+    let ix = build(&x, &metric, choose(x.rows, x.cols, &metric))?;
+    let near = nearest_own(&ix, f64_ceil(3.0 * perplexity) as% usize, false)?;
+    sparse_from(&near, perplexity)
+}

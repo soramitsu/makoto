@@ -170,7 +170,9 @@ fixed row, under explicit allocator and separation assumptions.
 constructor call on those heaps, preserving the result and remaining
 budget. [ZvHistory](meta/invert-zv-history.goal) extends this to
 reachable heaps, including counter increments and memo writes. The
-connection through the synthesis tree to a production run remains open.
+guarded call in [ZwFollow](meta/invert-zw-follow.goal) also preserves
+subsequent successful field reads through the returned handle.
+Connecting the synthesis tree to a production run remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
 the arena invariants, it proves typing and membership at the type
@@ -237,7 +239,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 3,813 theorems and 2,623 required conclusions on identical
+each checked 3,869 theorems and 2,679 required conclusions on identical
 inputs. The count includes both forms of [NoReplay](meta/reader-plain.goal),
 one using `NoRun` and one spelling out its operations. Each extension
 replayed all the derivations and goals.
@@ -421,6 +423,10 @@ a common function before reducing the function.
 | Changes to probe paths, size choice, constructor results and membership | — | — | 37 |
 | Allocator observations, logical copy and eight pushes | 3,813 | 2,623 | 36 |
 | Changes to the frame, buffers, stores and final heap | — | — | 13 |
+| Physical constructor execution and histories on two heaps | 3,865 | 2,675 | 70 |
+| Changes to read results, replay, allocation, guards and histories | — | — | 52 |
+| Guarded calls and subsequent reads through the returned handle | 3,869 | 2,679 | 10 |
+| Changes to the descriptor, read result, guard and returned handle | — | — | 4 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -495,7 +501,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 4,129 refusal cases. The table counts each case once.
+The driver has 4,265 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -977,6 +983,29 @@ identical traces. Both also rejected a change to the full input at
 the continuation that must hold on the observed heap. The separate
 build rejected that change and a reversal of membership at
 `ZtSound`, byte 6,674,597.
+
+The constructor history extension preserved the preceding derivations
+and conclusions. Both reader assemblies matched its 6,821,391 bytes.
+Ordinary, sanitizer and separately compiled ordinary checkers accepted
+the book. Instrumented replay used 196,545,417 of 200,000,000 fuel
+units. Ordinary and sanitizer runs agreed on 70 proof and 52 goal
+refusals in eleven dependency groups. The final push control adds a
+unit to the remaining budget. Substituting the input budget for the
+output budget makes an equivalent expression because the push
+preserves it. The full input with the physical heap substituted in
+the logical reachability conclusion failed at `ZvHistory`, byte
+6,821,389. The separate build also refused reversed semantic
+membership at `ZtSound`, byte 6,781,126.
+
+The guarded-call extension preserved those prefixes and both reader
+assemblies reproduced its 6,840,858 bytes. Ordinary, sanitizer and
+separately compiled ordinary checkers accepted the full input.
+Instrumented replay used 196,716,232 units. Ordinary and sanitizer
+runs agreed on ten proof and four goal refusals in three dependency
+groups. Changing the final field read
+to use an input operand in place of the returned handle failed at
+`ZwFollow`, byte 6,840,856. The separate build also refused reversed
+membership at `ZtSound`, byte 6,795,501.
 
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
 200,000,000-unit replay budget at `IcDecoded`. Each collision costs
@@ -3111,6 +3140,27 @@ differ. The proof still needs the corresponding laws for actual memory,
 including locality of the decoder and the schedule for a single run.
 The history result alone does not transport a recursive synthesis
 derivation between these heaps.
+
+### Reading through the returned handle
+
+[ZwRead](meta/invert-zw-read.goal) transports a checked field read
+with two continuations, one on each heap. It computes the addresses
+and lengths from the respective bucket scans. The checked offset
+and bounds select an initialized word, so the same word can be
+passed to both continuations. [ZwResult](meta/invert-zw-result.goal)
+specializes this result to returning the word directly.
+
+[ZwCall](meta/invert-zw-call.goal) transfers a guarded call with an
+arbitrary tag given a related input heap and a transfer of the
+underlying constructor. [ZwFollow](meta/invert-zw-follow.goal)
+takes the history from the guard, obtains a logical input from
+`ZvHistory` and instantiates the transfer with `ZvNode`. It
+establishes logical reachability at both ends. After the call, for
+every offset and word, a successful checked read at that offset from
+the returned handle on the observed heap implies the same result
+on the logical heap, using the remaining budget. The two reads use
+the exit descriptors, so a relocation during the call is allowed.
+The theorem gives no guarantee that an arbitrary offset is readable.
 
 ### Closing a local in the inferred type of a lambda body
 

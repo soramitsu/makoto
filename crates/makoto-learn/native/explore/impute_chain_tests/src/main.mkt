@@ -1,0 +1,860 @@
+// Checks of `ml_impute_chain`. Without an argument the program answers the requests of `verify.py`
+// from the standard input, as `ml_infer_requests` describes them. With the argument `study` it
+// simulates tables with holes and prints the errors of several ways to deal with them
+// (`study.mkt`), or only its part whose number is argument 2. With another argument it runs its own checks.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_hyper;
+mod ml_impute;
+mod ml_impute_chain;
+mod ml_impute_data;
+mod ml_impute_design;
+mod ml_impute_models;
+mod ml_impute_nearest;
+mod ml_impute_pool;
+mod ml_impute_step;
+mod ml_infer;
+mod ml_infer_requests;
+mod ml_matrix;
+mod ml_model_design;
+mod ml_model_family;
+mod ml_model_glm;
+mod ml_model_linear;
+mod ml_normal;
+mod ml_random;
+mod ml_real;
+mod ml_student;
+mod ml_table;
+mod ml_vec;
+mod study;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, normal};
+use ml_error::Error;
+use ml_exp::exp;
+use ml_impute_chain::{
+    Chain,
+    ChainOptions,
+    chain,
+    chain_options,
+    chain_with,
+    filled_table,
+    reduction,
+};
+use ml_impute_data::{Data, mixed, numbers};
+use ml_impute_design::{design, products};
+use ml_impute_models::{PooledFit, correlation, glm, joint_test, linear, linear_of_table, mean};
+use ml_impute_pool::{joint, pool, test};
+use ml_impute_step::{Draws, Method, Split, step};
+use ml_infer::{Test, options};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    show_number,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+    take_options,
+};
+use ml_matrix::{Matrix, from_vec, zeros};
+use ml_model_family::Family;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_table::{Table, add, empty, real_column};
+use ml_vec::{filled, push};
+
+const STUDY: u8 = 115;
+
+/// The simulation has a part for each kind of holes and each share of them.
+const CELLS: usize = 9;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 {
+        serve()
+    } else {
+        if text[0] == STUDY { simulate(cell_of()) } else { own_checks(&mut r) }
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 || text[0] == STUDY {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+/// The digit in argument 2, and a number beyond all parts without one.
+fn cell_of() -> usize
+    uses env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(2, &mut text);
+    if length == 1 && text[0] >= 48 && text[0] <= 57 { (text[0] - 48) as usize } else { CELLS }
+}
+
+/// Part `cell` of the simulation, or all of them for any number beyond.
+fn simulate(cell: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in 0..CELLS {
+        if cell == k || cell >= CELLS {
+            study::run(k / 3, 0.1 + 0.2 * ((k % 3) as% f64))?;
+        }
+    }
+    Ok(())
+}
+
+// Requests
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        match op {
+            1 => of_step(&mut i, &mut b)?,
+            2 => of_chain(&mut i, &mut b)?,
+            3 => of_pool(&mut i, &mut b)?,
+            4 => of_joint(&mut i, &mut b)?,
+            5 => of_model(&mut i, &mut b)?,
+            6 => of_pair(&mut i, &mut b)?,
+            _ => of_work(&mut i, &mut b)?,
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn take_matrix(i: &mut Input) -> Result<Matrix, Error>
+    uses alloc
+{
+    let rows = take_count(&mut i);
+    let cols = take_count(&mut i);
+    let data = take_numbers(&mut i)?;
+    from_vec(data, rows, cols)
+}
+
+fn take_data(i: &mut Input) -> Result<Data, Error>
+    uses alloc
+{
+    let x = take_matrix(&mut i)?;
+    let levels = take_counts(&mut i)?;
+    mixed(x, levels)
+}
+
+fn method_of(code: usize) -> Method {
+    match code {
+        0 => Method::Linear,
+        1 => Method::Logistic,
+        2 => Method::Random,
+        _ => Method::Matching(code -% 2),
+    }
+}
+
+fn numbers_field(b: &mut Buffer, x: &[f64])
+    uses alloc
+{
+    for i in 0..x.len() {
+        show_number(&mut b, x[i]);
+        b.byte(44);
+    }
+    b.byte(124);
+}
+
+fn counts_field(b: &mut Buffer, x: &[usize])
+    uses alloc
+{
+    for i in 0..x.len() {
+        b.uint(x[i] as% u64);
+        b.byte(44);
+    }
+    b.byte(124);
+}
+
+fn split_of(x: &Matrix, j: usize) -> Result<Split, Error>
+    uses alloc
+{
+    let mut s = Split { present: vec_new(), absent: vec_new(), values: vec_new() };
+    for i in 0..x.rows {
+        let at = i *% x.cols +% j;
+        if at < x.data.len() {
+            if x.data[at] == x.data[at] {
+                push(&mut s.present, i)?;
+                push(&mut s.values, x.data[at])?;
+            } else {
+                push(&mut s.absent, i)?;
+            }
+        }
+    }
+    Ok(s)
+}
+
+fn of_step(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let d = take_data(&mut i)?;
+    let now = take_matrix(&mut i)?;
+    let j = take_count(&mut i);
+    let from = take_counts(&mut i)?;
+    let code = take_count(&mut i);
+    let method = method_of(code);
+    let share = take_number(&mut i);
+    let z = take_numbers(&mut i)?;
+    let first = take_numbers(&mut i)?;
+    let second = take_numbers(&mut i)?;
+    let w = Draws { chance: share, normals: z, first: first, second: second };
+    let s = split_of(&d.x, j)?;
+    let own = design(&d, &now)?;
+    let g = products(&own)?;
+    match step(&own, &g, &from, j, &s, method, &w) {
+        Ok(v) => numbers_field(&mut b, &v),
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn take_settings(i: &mut Input) -> ChainOptions {
+    let tables = take_count(&mut i);
+    let rounds = take_count(&mut i);
+    let first = take_count(&mut i);
+    let second = take_count(&mut i);
+    let seed = take_count(&mut i);
+    ChainOptions {
+        tables: tables,
+        rounds: rounds,
+        numbers: method_of(first),
+        classes: method_of(second),
+        seed: seed as% u64,
+    }
+}
+
+fn of_chain(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let d = take_data(&mut i)?;
+    let chosen = take_counts(&mut i)?;
+    let o = take_settings(&mut i);
+    let mut marks: Vec<bool> = vec_new();
+    for l in 0..chosen.len() {
+        push(&mut marks, l < chosen.len() && chosen[l] == 1)?;
+    }
+    let r = if marks.len() == 0 { chain(&d, o) } else { chain_with(&d, &marks, o) };
+    match r {
+        Ok(c) => show_chain(&mut b, &c)?,
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn show_chain(b: &mut Buffer, c: &Chain) -> Result<(), Error>
+    uses alloc
+{
+    counts_field(&mut b, &c.order);
+    counts_field(&mut b, &c.starts);
+    counts_field(&mut b, &c.rows);
+    numbers_field(&mut b, &c.values);
+    numbers_field(&mut b, &c.means);
+    numbers_field(&mut b, &c.deviations);
+    let last = filled_table(&c, c.options.tables -% 1)?;
+    numbers_field(&mut b, &last.data);
+    match reduction(&c) {
+        Ok(r) => {
+            numbers_field(&mut b, &r.means);
+            numbers_field(&mut b, &r.deviations);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn of_pool(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let q = take_numbers(&mut i)?;
+    let v = take_numbers(&mut i)?;
+    let df = take_number(&mut i);
+    let o = take_options(&mut i);
+    match pool(&q, &v, df) {
+        Ok(p) => {
+            let all = [
+                p.estimate,
+                p.error,
+                p.within,
+                p.between,
+                p.total,
+                p.df,
+                p.increase,
+                p.share,
+                p.missing_information,
+                p.tables as% f64,
+            ];
+            numbers_field(&mut b, &all);
+            let t = test(p, o);
+            show_test(&mut b, &t);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn of_joint(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let q = take_matrix(&mut i)?;
+    let v = take_numbers(&mut i)?;
+    let t = joint(&q, &v);
+    show_test(&mut b, &t);
+    Ok(())
+}
+
+fn family_of(code: usize) -> Family {
+    if code == 1 {
+        Family::Binomial
+    } else {
+        if code == 2 { Family::Poisson } else { Family::Gaussian }
+    }
+}
+
+fn of_model(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let d = take_data(&mut i)?;
+    let o = take_settings(&mut i);
+    let response = take_count(&mut i);
+    let predictors = take_counts(&mut i)?;
+    let family = take_count(&mut i);
+    let level = take_number(&mut i);
+    let which = take_counts(&mut i)?;
+    let c = chain(&d, o)?;
+    let r = if family == 0 {
+        let own = ml_model_linear::defaults();
+        linear(&c, response, &predictors, &own, level)
+    } else {
+        let own = ml_model_glm::defaults(family_of(family));
+        glm(&c, response, &predictors, &own, level)
+    };
+    match r {
+        Ok(f) => {
+            numbers_field(&mut b, &c.values);
+            show_fit(&mut b, &f);
+            let t = joint_test(&f, &which);
+            show_test(&mut b, &t);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn show_fit(b: &mut Buffer, f: &PooledFit)
+    uses alloc
+{
+    numbers_field(&mut b, &f.coefficients);
+    numbers_field(&mut b, &f.errors);
+    numbers_field(&mut b, &f.t);
+    numbers_field(&mut b, &f.df);
+    numbers_field(&mut b, &f.p_values);
+    numbers_field(&mut b, &f.lower);
+    numbers_field(&mut b, &f.upper);
+    numbers_field(&mut b, &f.within);
+    numbers_field(&mut b, &f.between);
+    numbers_field(&mut b, &f.missing_information);
+    numbers_field(&mut b, &f.estimates.data);
+    numbers_field(&mut b, &f.covariances);
+    let rest = [f.complete_df, f.failed as% f64, f.terms.len() as% f64];
+    numbers_field(&mut b, &rest);
+}
+
+fn of_pair(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let d = take_data(&mut i)?;
+    let o = take_settings(&mut i);
+    let first = take_count(&mut i);
+    let second = take_count(&mut i);
+    let settings = take_options(&mut i);
+    let c = chain(&d, o)?;
+    numbers_field(&mut b, &c.values);
+    let t = if first == second {
+        mean(&c, first, settings)
+    } else {
+        correlation(&c, first, second, settings)
+    };
+    show_test(&mut b, &t);
+    Ok(())
+}
+
+// Drawn data
+
+fn draw_row(row: &mut [f64], share: f64, g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    let common = normal(&mut g);
+    for j in 0..row.len() {
+        let own = normal(&mut g);
+        let gone = chance(&mut g, share);
+        row[j] = if gone { NAN } else { (common + own) * f64_sqrt(0.5) };
+    }
+}
+
+fn draw_all(out: &mut [f64], cols: usize, share: f64, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = 0;
+    let n = out.len();
+    while cols > 0 && at <= n && cols <= n - at
+        invariant out.len() == n
+        decreases n + 1 - at
+    {
+        draw_row(&mut out[at..at + cols], share, &mut g);
+        at = at + cols;
+    }
+}
+
+/// Columns with a correlation of 1/2 with each other, and a share of holes at random.
+fn data(rows: usize, cols: usize, share: f64, seed: u64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut x = zeros(rows, cols)?;
+    draw_all(&mut x.data, cols, share, &mut g);
+    Ok(x)
+}
+
+/// A chain on drawn data, for its processor time. Without tables only the data are drawn.
+fn of_work(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let rows = take_count(&mut i);
+    let cols = take_count(&mut i);
+    let o = take_settings(&mut i);
+    let x = data(rows, cols, 0.1, 7)?;
+    if o.tables == 0 {
+        return Ok(());
+    }
+    let d = numbers(x)?;
+    let c = chain(&d, o)?;
+    b.uint(c.values.len() as% u64);
+    Ok(())
+}
+
+// Own checks
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    small_tables(&mut r)?;
+    seeds(&mut r)?;
+    classes(&mut r)?;
+    skewed(&mut r)
+}
+
+// A skewed column
+
+/// `z` is normal, and `y = exp(0.7 z + 0.7 e)` is missing in 5 of 10 rows with `z > 0` and in 1 of 10 others.
+fn skewed_rows(x: &mut [f64], g: &mut Rng, all: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    let mut at: usize = 0;
+    while at <= n && 2 <= n - at
+        invariant x.len() == n
+        decreases n + 1 - at
+    {
+        let z = normal(&mut g);
+        let e = normal(&mut g);
+        let y = ml_exp::exp(0.7 * z + 0.7 * e);
+        let lost = chance(&mut g, if z > 0.0 { 0.5 } else { 0.1 });
+        x[at] = z;
+        x[at + 1] = if lost { NAN } else { y };
+        if all.len() > 0 {
+            all[0] = all[0] + y;
+        }
+        at = at + 2;
+    }
+}
+
+/// The mean of `y` over all tables, and the share of the filled values below 0, where no number can be.
+struct Outcome {
+    mean: f64,
+    below: f64,
+}
+
+fn outcome(d: &Data, method: Method) -> Result<Outcome, Error>
+    uses alloc
+{
+    let c = chain(&d, quick(10, 1, method))?;
+    let mut below = 0.0;
+    for i in 0..c.values.len() {
+        if c.values[i] < 0.0 {
+            below = below + 1.0;
+        }
+    }
+    let t = ml_impute_models::mean(&c, 1, options())?;
+    Ok(Outcome { mean: t.estimate, below: below / c.values.len() as% f64 })
+}
+
+fn skewed(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rows: usize = 40000;
+    let mut all = [0.0; 1];
+    let mut x = zeros(rows, 2)?;
+    let mut g = seeded(7);
+    skewed_rows(&mut x.data, &mut g, &mut all);
+    let truth = all[0] / rows as% f64;
+    let d = numbers(x)?;
+    let there = ml_impute::centres(&d)?;
+    let a = outcome(&d, Method::Linear)?;
+    let b = outcome(&d, Method::Matching(5))?;
+    let present = if there.len() > 1 { there[1] } else { NAN };
+    let mut t = Buffer::new();
+    t.text("a skewed column: mean of all rows ");
+    t.fixed((truth * 1000.0 + 0.5) as% i64, 3);
+    t.text(", of the rows that have it ");
+    t.fixed((present * 1000.0 + 0.5) as% i64, 3);
+    t.text(", linear ");
+    t.fixed((a.mean * 1000.0 + 0.5) as% i64, 3);
+    t.text(" with ");
+    t.fixed((a.below * 1000.0 + 0.5) as% i64, 1);
+    t.text("% of the filled values below 0, matching ");
+    t.fixed((b.mean * 1000.0 + 0.5) as% i64, 3);
+    t.text(" with ");
+    t.fixed((b.below * 1000.0 + 0.5) as% i64, 1);
+    t.text("%");
+    print_line(t)?;
+    r.expect("the rows that are left have a smaller mean", present < truth - 0.1);
+    r.expect("matching fills no value where none can be", b.below == 0.0);
+    r.expect("a linear model fills some", a.below > 0.05);
+    r.expect("matching finds the mean of a skewed column", f64_abs(b.mean - truth) < 0.05);
+    Ok(())
+}
+
+fn failed(r: &Result<Chain, Error>, domain: bool) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => domain,
+            Error::Shape => !domain,
+            _ => false,
+        },
+    }
+}
+
+fn matrix_of(x: &[f64], rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let v = ml_vec::copied(&x)?;
+    from_vec(v, rows, cols)
+}
+
+fn quick(tables: usize, rounds: usize, method: Method) -> ChainOptions {
+    let mut o = chain_options();
+    o.tables = tables;
+    o.rounds = rounds;
+    o.numbers = method;
+    o
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let cells = [1.0, 2.0, NAN, 4.0, 5.0, 9.0, 7.0, 6.0];
+    let d = numbers(matrix_of(&cells, 4, 2)?)?;
+    let a = chain(&d, quick(0, 5, Method::Linear));
+    r.expect("no tables", failed(&a, true));
+    let b = chain(&d, quick(2, 5, Method::Logistic));
+    r.expect("a logistic regression for numbers", failed(&b, true));
+    let marks = [true, true, true];
+    let c = chain_with(&d, &marks, quick(2, 5, Method::Linear));
+    r.expect("too few marks", failed(&c, false));
+    let few = [1.0, 2.0, NAN, 4.0, 5.0, 9.0];
+    let e = numbers(matrix_of(&few, 3, 2)?)?;
+    let f = chain(&e, quick(2, 5, Method::Linear));
+    r.expect("as many values as coefficients", failed(&f, true));
+    let blank = [NAN, 2.0, NAN, 4.0, NAN, 9.0, NAN, 6.0];
+    let g = numbers(matrix_of(&blank, 4, 2)?)?;
+    let h = chain(&g, quick(2, 5, Method::Linear));
+    r.expect("a column without a value", failed(&h, true));
+    let k = chain(&d, quick(2, 5, Method::Matching(0)));
+    r.expect("no donors", failed(&k, true));
+    let c = chain(&d, quick(2, 5, Method::Matching(3)))?;
+    let wrong = match reduction(&c) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    r.expect("a reduction from 5 rounds", wrong);
+    let short = chain(&d, quick(2, 3, Method::Matching(3)))?;
+    let refused = match reduction(&short) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("no reduction from 3 rounds", refused);
+    let beyond = match filled_table(&c, 2) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("no third table", beyond);
+    let own = ml_model_linear::defaults();
+    let same = [0usize];
+    let twice = match linear(&c, 0, &same, &own, 0.95) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("a response among its predictors", twice);
+    let one = [1usize];
+    let level = match linear(&c, 0, &one, &own, 1.0) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("a level of 1", level);
+    Ok(())
+}
+
+/// Tables at the edges of what a chain takes.
+fn small_tables(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let cells = [1.0, 2.0, 3.0, 4.0];
+    let d = numbers(matrix_of(&cells, 2, 2)?)?;
+    let c = chain(&d, quick(3, 2, Method::Linear))?;
+    let x = filled_table(&c, 2)?;
+    r.expect("nothing to fill", c.order.len() == 0 && c.values.len() == 0 && x.data.len() == 4);
+    let one = [1.0, NAN, 3.0, 4.0, 9.0];
+    let e = numbers(matrix_of(&one, 5, 1)?)?;
+    let f = chain(&e, quick(3, 2, Method::Linear))?;
+    r.expect("a single column", f.values.len() == 3);
+    let same = [5.0, 1.0, NAN, 2.0, 5.0, 3.0, 5.0, 4.0, 5.0, NAN];
+    let g = numbers(matrix_of(&same, 5, 2)?)?;
+    let h = chain(&g, quick(2, 3, Method::Linear))?;
+    let fine = h.values.len() == 4 && h.rows.len() == 2;
+    let mut all = fine;
+    for t in 0..2usize {
+        let y = filled_table(&h, t)?;
+        all = all && y.data.len() == 10 && y.data[2] == 5.0;
+    }
+    r.expect("a column of equal values", all);
+    let mut t = empty();
+    put_columns(&mut t)?;
+    let columns = [1usize, 0];
+    let own = ml_model_linear::defaults();
+    let from = [1usize];
+    let p = linear_of_table(&t, &columns, quick(5, 5, Method::Matching(3)), 0, &from, &own, 0.95)?;
+    let good = p.coefficients.len() == 2 && p.failed == 0;
+    r.expect("a line from a table", good && f64_abs(p.coefficients[1] - 2.0) < 0.5);
+    Ok(())
+}
+
+fn letter(name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    ml_vec::copied(&name)
+}
+
+fn flags(x: &[bool]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut v: Vec<bool> = vec_new();
+    for i in 0..x.len() {
+        push(&mut v, x[i])?;
+    }
+    Ok(v)
+}
+
+fn put_reals(t: &mut Table, name: &[u8], x: &[f64], there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let own = ml_vec::copied(&x)?;
+    let valid = flags(&there)?;
+    let label = letter(&name)?;
+    if own.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    add(&mut t, real_column(label, own, valid))
+}
+
+/// `y = 2 x + 1` with a small wave.
+fn put_columns(t: &mut Table) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let mut xs = filled(30, 0.0)?;
+    let mut ys = filled(30, 0.0)?;
+    let mut first = filled(30, true)?;
+    let mut second = filled(30, true)?;
+    for i in 0..30usize
+        invariant xs.len() == 30 && ys.len() == 30 && first.len() == 30 && second.len() == 30
+    {
+        let v = i as% f64;
+        xs[i] = v;
+        ys[i] = 2.0 * v + 1.0 + (if i % 2 == 0 { 0.5 } else { -0.5 });
+        first[i] = i % 7 != 3;
+        second[i] = i % 5 != 2;
+    }
+    put_reals(&mut t, "x", &xs, &first)?;
+    put_reals(&mut t, "y", &ys, &second)
+}
+
+/// A table does not change when more tables are asked for, and it changes with the seed.
+fn seeds(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let d = numbers(data(60, 3, 0.3, 5)?)?;
+    let few = chain(&d, quick(2, 4, Method::Matching(5)))?;
+    let many = chain(&d, quick(5, 4, Method::Matching(5)))?;
+    let mut o = quick(2, 4, Method::Matching(5));
+    o.seed = 2;
+    let other = chain(&d, o)?;
+    let mut same = few.values.len() < many.values.len();
+    let mut differ = false;
+    for i in 0..few.values.len() {
+        if i < many.values.len() && i < other.values.len() {
+            same = same && few.values[i] == many.values[i];
+            differ = differ || few.values[i] != other.values[i];
+        }
+    }
+    r.expect("the first tables stay the same", same);
+    r.expect("another seed gives others", differ);
+    Ok(())
+}
+
+/// Rows of `x`, a class of 3 that depends on `x`, and a class of 2 that depends on both. The first class is
+/// missing where `x` is large, the second where the first is 2.
+fn class_rows(out: &mut [f64], g: &mut Rng, truth: &mut [f64])
+    ensures out.len() == old(out).len() && truth.len() == old(truth).len()
+{
+    let n = out.len() / 3;
+    for i in 0..n {
+        let x = normal(&mut g);
+        let a = exp(x);
+        let b = exp(0.5 - x);
+        let part = ml_draw::uniform(&mut g);
+        let u = part * (1.0 + a + b);
+        let k: usize = if u < 1.0 { 0 } else { if u < 1.0 + a { 1 } else { 2 } };
+        let odds = exp(x + (if k == 2 { 1.0 } else { 0.0 }));
+        let two = chance(&mut g, odds / (1.0 + odds));
+        let lost = chance(&mut g, ml_normal::cdf(2.0 * x));
+        let gone = chance(&mut g, if x > 0.0 { 0.6 } else { 0.1 });
+        let at = 3 *% i;
+        if at < out.len() && at +% 1 < out.len() && at +% 2 < out.len() {
+            out[at] = x;
+            out[at +% 1] = if lost { NAN } else { k as% f64 };
+            out[at +% 2] = if gone { NAN } else { if two { 1.0 } else { 0.0 } };
+        }
+        if k < truth.len() {
+            truth[k] = truth[k] + 1.0;
+        }
+        if two && truth.len() > 3 {
+            truth[3] = truth[3] + 1.0;
+        }
+    }
+}
+
+/// The share of class `k` in column `j` over all tables.
+fn share(c: &Chain, j: usize, k: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let mut n = 0.0;
+    let mut hits = 0.0;
+    for t in 0..c.options.tables {
+        let x = filled_table(&c, t)?;
+        for i in 0..x.rows {
+            let at = i *% x.cols +% j;
+            if at < x.data.len() {
+                n = n + 1.0;
+                if x.data[at] == k {
+                    hits = hits + 1.0;
+                }
+            }
+        }
+    }
+    Ok(hits / n)
+}
+
+/// The share of class `k` among the values that are there.
+fn share_present(x: &Matrix, j: usize, k: f64) -> f64 {
+    let mut n = 0.0;
+    let mut hits = 0.0;
+    for i in 0..x.rows {
+        let at = i *% x.cols +% j;
+        if at < x.data.len() && x.data[at] == x.data[at] {
+            n = n + 1.0;
+            if x.data[at] == k {
+                hits = hits + 1.0;
+            }
+        }
+    }
+    hits / n
+}
+
+fn say(name: &[u8], true_: f64, there: f64, got: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(": share of all rows ");
+    b.fixed((true_ * 10000.0 + 0.5) as% i64, 4);
+    b.text(", of the rows that have it ");
+    b.fixed((there * 10000.0 + 0.5) as% i64, 4);
+    b.text(", of the filled tables ");
+    b.fixed((got * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// Shares of classes whose holes depend on another column. The bound is above 4 standard errors, for 20000
+/// rows of which half lack the column.
+fn classes(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n = 20000.0;
+    let mut truth = [0.0; 4];
+    let mut x = zeros(20000, 3)?;
+    let mut g = seeded(99);
+    class_rows(&mut x.data, &mut g, &mut truth);
+    let first = share_present(&x, 1, 1.0);
+    let second = share_present(&x, 1, 2.0);
+    let third = share_present(&x, 2, 1.0);
+    let mut levels = filled(3, 0usize)?;
+    if levels.len() == 3 {
+        levels[1] = 3;
+        levels[2] = 2;
+    }
+    let d = mixed(x, levels)?;
+    let c = chain(&d, quick(5, 5, Method::Linear))?;
+    let a = share(&c, 1, 1.0)?;
+    let b = share(&c, 1, 2.0)?;
+    let e = share(&c, 2, 1.0)?;
+    say("class 1 of 3", truth[1] / n, first, a)?;
+    say("class 2 of 3", truth[2] / n, second, b)?;
+    say("class 1 of 2", truth[3] / n, third, e)?;
+    r.expect("the rows that are left are not like all", f64_abs(first - truth[1] / n) > 0.05);
+    r.expect("the first share", f64_abs(a - truth[1] / n) < 0.02);
+    r.expect("the second share", f64_abs(b - truth[2] / n) < 0.02);
+    r.expect("the share of the other column", f64_abs(e - truth[3] / n) < 0.02);
+    Ok(())
+}

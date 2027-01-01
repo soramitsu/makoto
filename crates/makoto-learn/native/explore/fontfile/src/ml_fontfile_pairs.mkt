@@ -1,0 +1,439 @@
+use ml_fontfile_bytes::{holds, i16_at, search16, search32, u16_at, u32_at};
+use ml_sort::sort;
+use ml_vec::push;
+
+const KERN_TAG: u32 = 0x6B65726E;
+const LATIN: u32 = 0x6C61746E;
+const DEFAULT: u32 = 0x44464C54;
+
+/// The most entries in the lists of lookups of all features for kerning.
+const MOST_NAMED: usize = 65536;
+/// The most glyphs on the left of all subtables of the form `SETS`.
+const MOST_SETS: usize = 1000000;
+
+fn put(out: &mut Vec<Pairs>, p: Pairs) -> Result<(), Error>
+    uses alloc
+{
+    if out.len() >= MOST_SUBTABLES {
+        return Err(Error::Limit);
+    }
+    push(&mut out, p)
+}
+
+pub fn add_lists(t: &[u8], out: &mut Vec<Pairs>) -> Result<(), Error> {
+    if t.len() < 4 {
+        return Err(Error::Format(0));
+    }
+    if u16_at(&t, 0) != 0 {
+        return Ok(());
+    }
+    let mut at: usize = 4;
+    for i in 0..(u16_at(&t, 2) as u32)
+        invariant at <= 4 + i * 65535
+    {
+        if !holds(&t, at, 6) {
+            return Err(Error::Format(at));
+        }
+        let size = u16_at(&t, at + 2) as usize;
+        let coverage = u16_at(&t, at + 4);
+        // Format 0, horizontal, and neither a minimum nor across the line.
+        if coverage & 0xFF07 == 1 {
+            let n = u16_at(&t, at + 6) as usize;
+            // The length has 16 bits, which a long list exceeds, so the count decides.
+            if !holds(&t, at, 14 + 6 * n) {
+                return Err(Error::Format(at));
+            }
+            put(
+                &mut out,
+                Pairs {
+                    form: LIST,
+                    lookup: i,
+                    at: at as u32,
+                    coverage: 0,
+                    left: 0,
+                    right: 0,
+                    count: n as u32,
+                    width: 0,
+                    step: 6,
+                    skip: 4,
+                    replaces: coverage & 8 != 0,
+                },
+            )?;
+        }
+        at = at + size;
+    }
+    Ok(())
+}
+
+pub fn add_positions(t: &[u8], out: &mut Vec<Pairs>) -> Result<bool, Error> {
+    if t.len() < 10 || u16_at(&t, 0) != 1 {
+        return Err(Error::Format(0));
+    }
+    let language = default_language(&t)?;
+    if language == 0 {
+        return Ok(false);
+    }
+    let mut lookups: Vec<u64> = vec_new();
+    let some = add_named(&t, language, &mut lookups)?;
+    sort(&mut lookups)?;
+    add_lookups(&t, &lookups, &mut out)?;
+    Ok(some)
+}
+
+/// Note the subtables of each lookup in a sorted list once.
+fn add_lookups(t: &[u8], lookups: &[u64], out: &mut Vec<Pairs>) -> Result<(), Error>
+    uses alloc
+{
+    let mut sets: usize = 0;
+    for i in 0..lookups.len() {
+        if i == 0 || lookups[i - 1] != lookups[i] {
+            add_lookup(&t, lookups[i], &mut out, &mut sets)?;
+        }
+    }
+    Ok(())
+}
+
+/// The position of the default language of the script, or 0 when there is none.
+fn default_language(t: &[u8]) -> Result<usize, Error>
+    ensures match result {
+        Ok(at) => at <= 0x3ffff,
+        Err(_) => true,
+    }
+{
+    let scripts = u16_at(&t, 4) as usize;
+    let n = u16_at(&t, scripts) as usize;
+    if !holds(&t, scripts, 2 + 6 * n) {
+        return Err(Error::Format(4));
+    }
+    let mut best: u32 = 9;
+    let mut script: usize = 0;
+    for i in 0..n
+        invariant script <= 0x1ffff
+    {
+        let entry: usize = scripts + 2 + 6 * i;
+        let tag = u32_at(&t, entry);
+        let rank: u32 = if tag == LATIN { 0 } else { if tag == DEFAULT { 1 } else { 2 } };
+        if rank < best {
+            best = rank;
+            script = scripts + (u16_at(&t, entry + 4) as usize);
+        }
+    }
+    if best == 9 {
+        return Ok(0);
+    }
+    if !holds(&t, script, 4) {
+        return Err(Error::Format(scripts));
+    }
+    let offset = u16_at(&t, script) as usize;
+    if offset == 0 {
+        return Ok(0);
+    }
+    Ok(script + offset)
+}
+
+/// Collect the numbers of the lookups of every feature `kern` that the language at `at` has.
+fn add_named(t: &[u8], at: usize, lookups: &mut Vec<u64>) -> Result<bool, Error>
+    uses alloc
+    requires at <= 0x3ffff
+{
+    let n = u16_at(&t, at + 4) as usize;
+    if !holds(&t, at, 6 + 2 * n) {
+        return Err(Error::Format(at));
+    }
+    // A required feature comes on top of the others.
+    let mut some = add_feature(&t, u16_at(&t, at + 2) as usize, &mut lookups)?;
+    for i in 0..n {
+        let more = add_feature(&t, u16_at(&t, at + 6 + 2 * i) as usize, &mut lookups)?;
+        some = some || more;
+    }
+    Ok(some)
+}
+
+fn add_feature(t: &[u8], index: usize, lookups: &mut Vec<u64>) -> Result<bool, Error>
+    uses alloc
+    requires index <= 0xffff
+{
+    let features = u16_at(&t, 6) as usize;
+    let entry: usize = features + 2 + 6 * index;
+    if index >= (u16_at(&t, features) as usize) || u32_at(&t, entry) != KERN_TAG {
+        return Ok(false);
+    }
+    let feature: usize = features + (u16_at(&t, entry + 4) as usize);
+    let n = u16_at(&t, feature + 2) as usize;
+    if !holds(&t, feature, 4 + 2 * n) {
+        return Err(Error::Format(entry));
+    }
+    if n > MOST_NAMED || lookups.len() > MOST_NAMED - n {
+        return Err(Error::Limit);
+    }
+    for i in 0..n {
+        push(&mut lookups, u16_at(&t, feature + 4 + 2 * i) as u64)?;
+    }
+    Ok(true)
+}
+
+/// Note the subtables of one lookup. `sets` counts the lists that all subtables have.
+fn add_lookup(t: &[u8], index: u64, out: &mut Vec<Pairs>, sets: &mut usize) -> Result<(), Error>
+    uses alloc
+{
+    let list = u16_at(&t, 8) as usize;
+    if index >= (u16_at(&t, list) as u64) {
+        return Err(Error::Format(list));
+    }
+    let entry: usize = list + 2 + 2 * (index as usize);
+    let lookup: usize = list + (u16_at(&t, entry) as usize);
+    let n = u16_at(&t, lookup + 4) as usize;
+    if !holds(&t, entry, 2) || !holds(&t, lookup, 6 + 2 * n) {
+        return Err(Error::Format(entry));
+    }
+    let kind = u16_at(&t, lookup);
+    if kind != 2 && kind != 9 {
+        return Ok(());
+    }
+    for i in 0..n {
+        let mut at: usize = lookup + (u16_at(&t, lookup + 6 + 2 * i) as usize);
+        let mut inner = kind;
+        // An extension only says where the subtable is, in 32 bits.
+        if kind == 9 {
+            inner = u16_at(&t, at + 2);
+            at = at + (u32_at(&t, at + 4) as usize);
+        }
+        if inner == 2 {
+            let p = subtable(&t, at, index as u32, &mut sets)?;
+            put(&mut out, p)?;
+        }
+    }
+    Ok(())
+}
+
+/// How many bits of `x` are set.
+fn ones(x: u16) -> u8
+    ensures result <= 16
+{
+    let mut n: u8 = 0;
+    for i in 0..16u32
+        invariant n <= i
+    {
+        if (x >> i) & 1 == 1 {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Read the head of a subtable for pairs and see that all of it lies in the table.
+fn subtable(t: &[u8], at: usize, lookup: u32, sets: &mut usize) -> Result<Pairs, Error>
+    requires at <= 0x1ffffffff
+{
+    let form = u16_at(&t, at);
+    let first = u16_at(&t, at + 4);
+    let second = u16_at(&t, at + 6);
+    let coverage: usize = at + (u16_at(&t, at + 2) as usize);
+    if !holds(&t, at, 10) || coverage > 0xffffffff || first > 0xff || second > 0xff {
+        return Err(Error::Format(at));
+    }
+    if !is_list(&t, coverage, true) {
+        return Err(Error::Format(at));
+    }
+    let mut p = Pairs {
+        form: SETS,
+        lookup: lookup,
+        at: at as% u32,
+        coverage: coverage as% u32,
+        left: 0,
+        right: 0,
+        count: u16_at(&t, at + 8) as u32,
+        width: 0,
+        step: 2 * (ones(first) + ones(second)),
+        // The placement, two numbers, comes before the advance.
+        skip: if first & 4 == 0 { 255 } else { 2 * ones(first & 3) },
+        replaces: false,
+    };
+    let good = match form {
+        1 => sets_fit(&t, at, &p, &mut sets)?,
+        2 => classes_fit(&t, at, &mut p),
+        _ => false,
+    };
+    if !good {
+        return Err(Error::Format(at));
+    }
+    Ok(p)
+}
+
+/// Whether a list of glyphs (`covers`) or of classes at `at` lies in the table.
+fn is_list(t: &[u8], at: usize, covers: bool) -> bool
+    requires at <= 0xffffffff
+{
+    let form = u16_at(&t, at);
+    if form == 2 {
+        return holds(&t, at, 4 + 6 * (u16_at(&t, at + 2) as usize));
+    }
+    if form != 1 {
+        return false;
+    }
+    if covers {
+        return holds(&t, at, 4 + 2 * (u16_at(&t, at + 2) as usize));
+    }
+    holds(&t, at, 6 + 2 * (u16_at(&t, at + 4) as usize))
+}
+
+fn sets_fit(t: &[u8], at: usize, p: &Pairs, sets: &mut usize) -> Result<bool, Error>
+    requires at <= 0xffffffff && p.count <= 0xffff
+{
+    let n = p.count as usize;
+    if !holds(&t, at, 10 + 2 * n) {
+        return Ok(false);
+    }
+    if sets > MOST_SETS || n > MOST_SETS - sets {
+        return Err(Error::Limit);
+    }
+    sets = sets + n;
+    let row: usize = 2 + (p.step as usize);
+    for i in 0..n {
+        let set: usize = at + (u16_at(&t, at + 10 + 2 * i) as usize);
+        if !holds(&t, set, 2 + row * (u16_at(&t, set) as usize)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn classes_fit(t: &[u8], at: usize, p: &mut Pairs) -> bool
+    requires at <= 0xffffffff
+{
+    if !holds(&t, at, 16) {
+        return false;
+    }
+    let left: usize = at + (u16_at(&t, at + 8) as usize);
+    let right: usize = at + (u16_at(&t, at + 10) as usize);
+    if left > 0xffffffff || right > 0xffffffff {
+        return false;
+    }
+    if !is_list(&t, left, false) || !is_list(&t, right, false) {
+        return false;
+    }
+    p.form = CLASSES;
+    p.left = left as u32;
+    p.right = right as u32;
+    p.count = u16_at(&t, at + 12) as u32;
+    p.width = u16_at(&t, at + 14) as u32;
+    let cells: usize = (u16_at(&t, at + 12) as usize) * (u16_at(&t, at + 14) as usize);
+    holds(&t, at, 16 + cells * (p.step as usize))
+}
+
+/// The place of a glyph in a list of glyphs, or `None` when the list lacks it.
+fn covered(t: &[u8], at: usize, g: u16) -> Option<usize>
+    requires at <= 0xffffffff
+{
+    let n = u16_at(&t, at + 2) as usize;
+    if u16_at(&t, at) == 1 {
+        let i = search16(&t, at + 4, 2, n, g as u32);
+        if i < n && u16_at(&t, at + 4 + 2 * i) == g {
+            return Some(i);
+        }
+        return None;
+    }
+    let i = search16(&t, at + 6, 6, n, g as u32);
+    let range: usize = at + 4 + 6 * i;
+    let first = u16_at(&t, range);
+    if i >= n || g < first {
+        return None;
+    }
+    Some((u16_at(&t, range + 4) as usize) + ((g - first) as usize))
+}
+
+/// The class of a glyph, 0 for one that is in no list.
+fn class_of(t: &[u8], at: usize, g: u16) -> u16
+    requires at <= 0xffffffff
+{
+    if u16_at(&t, at) == 1 {
+        let first = u16_at(&t, at + 2);
+        if g < first || g - first >= u16_at(&t, at + 4) {
+            return 0;
+        }
+        return u16_at(&t, at + 6 + 2 * ((g - first) as usize));
+    }
+    let n = u16_at(&t, at + 2) as usize;
+    let i = search16(&t, at + 6, 6, n, g as u32);
+    let range: usize = at + 4 + 6 * i;
+    if i >= n || g < u16_at(&t, range) {
+        return 0;
+    }
+    u16_at(&t, range + 4)
+}
+
+/// The value that a subtable has for a pair, or `None` when it leaves the pair to the next one.
+fn value(t: &[u8], p: &Pairs, left: u16, right: u16) -> Option<i16> {
+    let at = p.at as usize;
+    let step = p.step as usize;
+    if p.form == LIST {
+        let key = (left as u32) * 65536 + (right as u32);
+        let n = p.count as usize;
+        let i = search32(&t, at + 14, 6, n, key);
+        let row: usize = at + 14 + 6 * i;
+        if i >= n || u32_at(&t, row) != key {
+            return None;
+        }
+        return Some(i16_at(&t, row + 4));
+    }
+    let Some(k) = covered(&t, p.coverage as usize, left) else {
+        return None;
+    };
+    let mut cell: usize = 0;
+    if p.form == SETS {
+        if k >= (p.count as usize) {
+            return None;
+        }
+        let set: usize = at + (u16_at(&t, at +% 10 +% 2 *% k) as usize);
+        let n = u16_at(&t, set) as usize;
+        let i = search16(&t, set + 2, 2 + step, n, right as u32);
+        let row: usize = set + 2 + (2 + step) * i;
+        if i >= n || u16_at(&t, row) != right {
+            return None;
+        }
+        cell = row + 2;
+    } else {
+        let a = class_of(&t, p.left as usize, left) as usize;
+        let b = class_of(&t, p.right as usize, right) as usize;
+        if a >= (p.count as usize) || b >= (p.width as usize) {
+            return None;
+        }
+        cell = at +% 16 +% (a *% (p.width as usize) +% b) *% step;
+    }
+    if p.skip == 255 {
+        return Some(0);
+    }
+    Some(i16_at(&t, cell +% (p.skip as usize)))
+}
+
+pub fn kern_of(t: &[u8], all: &[Pairs], left: u16, right: u16) -> i16 {
+    let mut sum: i32 = 0;
+    // The lookup that had the pair last.
+    let mut done: u32 = 0xffffffff;
+    for i in 0..all.len()
+        invariant -40000 <= sum && sum <= 40000
+        invariant all.len() == 0 ==> sum == 0
+    {
+        let p = all[i];
+        if p.lookup != done {
+            if let Some(v) = value(&t, &p, left, right) {
+                done = p.lookup;
+                sum = narrow(if p.replaces { v as i32 } else { sum + (v as i32) }) as i32;
+            }
+        }
+    }
+    narrow(sum)
+}
+
+/// `x`, or the nearest number of 16 bits.
+fn narrow(x: i32) -> i16
+    ensures x == 0 ==> result == 0
+{
+    if x > 32767 {
+        return 32767;
+    }
+    if x < -32768 {
+        return -32768;
+    }
+    x as i16
+}

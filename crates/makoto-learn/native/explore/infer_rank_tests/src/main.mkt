@@ -1,0 +1,312 @@
+// Checks of `ml_infer_rank`. With an argument the program runs its own checks: what the tests
+// refuse, and the coverage of the intervals. Without one it answers the requests of `verify.py`
+// from the standard input, as `ml_infer_requests` describes them.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_kruskal;
+mod ml_infer_mann_whitney;
+mod ml_infer_requests;
+mod ml_infer_signed_rank;
+mod ml_random;
+mod ml_real;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{exponential, fill_normal};
+use ml_error::Error;
+use ml_infer::{Method, Options, Test, options};
+use ml_infer_kruskal::{kruskal_wallis, kruskal_wallis_present};
+use ml_infer_mann_whitney::{mann_whitney, mann_whitney_present};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_number,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_numbers,
+    take_options,
+};
+use ml_infer_signed_rank::{
+    signed_rank,
+    signed_rank_pairs,
+    signed_rank_pairs_present,
+    signed_rank_present,
+};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            of_samples(op, &mut i, &mut b)?;
+        } else {
+            if op < 20 {
+                of_groups(op, &mut i, &mut b)?;
+            } else {
+                repeated(op, &mut i, &mut b)?;
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn of_samples(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let o = take_options(&mut i);
+    let xs = take_numbers(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let r = match op {
+        0 => mann_whitney(&xs, &ys, o),
+        1 => mann_whitney_present(&xs, &ys, o),
+        2 => signed_rank(&xs, o),
+        3 => signed_rank_present(&xs, o),
+        4 => signed_rank_pairs(&xs, &ys, o),
+        _ => signed_rank_pairs_present(&xs, &ys, o),
+    };
+    show_test(&mut b, &r);
+    Ok(())
+}
+
+fn of_groups(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let levels = take_count(&mut i);
+    let codes = take_counts(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let r = if op == 10 {
+        kruskal_wallis(&codes, levels, &ys)
+    } else {
+        kruskal_wallis_present(&codes, levels, &ys)
+    };
+    show_test(&mut b, &r);
+    Ok(())
+}
+
+/// Round to whole numbers, which makes ties.
+fn coarse(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = f64_floor(4.0 * xs[i]);
+    }
+}
+
+fn cycle(v: &mut [usize], n: usize)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = if n > 0 { i % n } else { 0 };
+    }
+}
+
+/// Repeated work, for its processor time.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let m = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(3);
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(m, 0.0)?;
+    let mut codes = filled(n, 0usize)?;
+    fill_normal(&mut xs, &mut g);
+    fill_normal(&mut ys, &mut g);
+    cycle(&mut codes, 10);
+    if op == 21 {
+        coarse(&mut xs);
+        coarse(&mut ys);
+    }
+    let mut s = 0.0;
+    for _k in 0..times {
+        if op == 22 {
+            s = s + kruskal_wallis(&codes, 10, &xs)?.p_value;
+        } else {
+            if op == 23 {
+                s = s + signed_rank(&xs, options())?.p_value;
+            } else {
+                s = s + mann_whitney(&xs, &ys, options())?.p_value;
+            }
+        }
+    }
+    show_number(&mut b, s);
+    Ok(())
+}
+
+fn is_domain(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_limit(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Limit => true,
+            _ => false,
+        },
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    coverage(&mut r)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options();
+    let none: [f64; 0] = [];
+    let some = [1.0, 2.0, 4.0];
+    let same = [2.0, 2.0, 2.0];
+    let hole = [1.0, NAN, 4.0];
+    let wild = [1.0, INFINITY, 4.0];
+    let zeros = [0.0, 0.0];
+    r.expect("an empty sample", is_domain(mann_whitney(&none, &some, o)));
+    r.expect("another empty sample", is_domain(mann_whitney(&some, &none, o)));
+    r.expect("a missing value", is_domain(mann_whitney(&hole, &some, o)));
+    r.expect("an infinity among gaps", is_domain(mann_whitney_present(&some, &wild, o)));
+    r.expect("equal values have an exact answer", !is_domain(mann_whitney(&same, &same, o)));
+    let mut limit = options();
+    limit.method = Method::Asymptotic;
+    r.expect("equal values have no limit", is_domain(mann_whitney(&same, &same, limit)));
+    r.expect("nothing but zeros", is_domain(signed_rank(&zeros, o)));
+    r.expect("no values", is_domain(signed_rank(&none, o)));
+    r.expect("no pairs", is_domain(signed_rank_pairs(&some, &some, o)));
+    let mut whole = options();
+    whole.method = Method::Exact;
+    let long = filled(127, 1.0)?;
+    r.expect("too many values for the exact test", is_limit(signed_rank(&long, whole)));
+    r.expect("too many pairs for the exact test", is_limit(mann_whitney(&long, &long, whole)));
+    r.expect("the limit serves instead", !is_limit(signed_rank(&long, o)));
+    let codes = [0usize, 1, 1];
+    let one = [1usize, 1, 1];
+    r.expect("equal values in groups", is_domain(kruskal_wallis(&codes, 2, &same)));
+    r.expect("one group", is_domain(kruskal_wallis(&one, 2, &some)));
+    r.expect("a missing value in a group", is_domain(kruskal_wallis(&codes, 2, &hole)));
+    let mut wrong = options();
+    wrong.level = 1.5;
+    r.expect("a level of 1.5", is_domain(mann_whitney(&some, &same, wrong)));
+    r.expect("a level of 1.5 for one sample", is_domain(signed_rank(&some, wrong)));
+    Ok(())
+}
+
+/// Values of a skewed distribution about `shift`.
+fn fill_skewed(xs: &mut [f64], shift: f64, g: &mut Rng)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        let x = exponential(&mut g);
+        xs[i] = x + shift;
+    }
+}
+
+/// Report the share of intervals that contain the true value. It is at least `level` for the
+/// exact distribution, since that has steps, and close to it for the limiting one.
+fn enough(r: &mut Report, name: &[u8], hits: usize, rounds: usize, level: f64)
+    uses io, alloc
+{
+    let n = rounds as% f64;
+    let share = hits as% f64 / n;
+    let error = f64_sqrt(level * (1.0 - level) / n);
+    r.expect(&name, share >= level - 4.0 * error && share <= level + 0.05);
+    let mut b = Buffer::new();
+    b.text("coverage ");
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    match print_line(b) {
+        Ok(_) => {}
+        Err(_) => r.expect("no memory", false),
+    }
+}
+
+fn inside(t: &Test, x: f64) -> usize {
+    if t.low <= x && x <= t.high { 1 } else { 0 }
+}
+
+/// How often the intervals for a shift of 0.75 and for a centre of 0 contain it.
+fn simulate(n: usize, m: usize, rounds: usize, o: Options, g: &mut Rng) -> Result<
+    (usize, usize),
+    Error,
+>
+    uses alloc
+{
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(m, 0.0)?;
+    let mut zs = filled(n, 0.0)?;
+    let mut two: usize = 0;
+    let mut one: usize = 0;
+    for _k in 0..rounds {
+        fill_skewed(&mut xs, 0.75, &mut g);
+        fill_skewed(&mut ys, 0.0, &mut g);
+        fill_normal(&mut zs, &mut g);
+        let a = mann_whitney(&xs, &ys, o)?;
+        two = two +% inside(&a, 0.75);
+        let b = signed_rank(&zs, o)?;
+        one = one +% inside(&b, 0.0);
+    }
+    Ok((two, one))
+}
+
+fn coverage(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut g = seeded(2029);
+    let mut o = options();
+    o.level = 0.9;
+    let near = simulate(8, 11, rounds, o, &mut g)?;
+    enough(&mut r, "shift, exact", near.0, rounds, 0.9);
+    enough(&mut r, "centre, exact", near.1, rounds, 0.9);
+    o.method = Method::Asymptotic;
+    let far = simulate(20, 25, rounds, o, &mut g)?;
+    enough(&mut r, "shift, limit", far.0, rounds, 0.9);
+    enough(&mut r, "centre, limit", far.1, rounds, 0.9);
+    Ok(())
+}

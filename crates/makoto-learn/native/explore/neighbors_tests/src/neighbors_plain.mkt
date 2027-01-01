@@ -1,0 +1,120 @@
+use ml_neighbors::distances;
+use ml_neighbors_metric::unusable;
+use ml_vec::{filled, push};
+
+/// The rows of one line of distances in the order of the answers: `ml_sort::argsort` is stable,
+/// so equal distances keep the order of their rows.
+fn in_order(ds: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys = filled(ds.len(), 0i64)?;
+    key_all(&ds, &mut keys);
+    ml_sort::argsort(&keys)
+}
+
+fn key_all(ds: &[f64], keys: &mut [i64])
+    requires ds.len() == keys.len()
+{
+    for i in 0..ds.len()
+        invariant ds.len() == keys.len()
+    {
+        keys[i] = ml_real::order_key(ds[i]);
+    }
+}
+
+/// Append the first `k` rows of `order` that are not `skipped` and not above `radius`.
+fn take(
+    ds: &[f64],
+    order: &[usize],
+    skipped: usize,
+    k: usize,
+    radius: f64,
+    out: &mut Links,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut taken: usize = 0;
+    for t in 0..order.len()
+        invariant taken <= t
+    {
+        let i = order[t];
+        if i < ds.len() && i != skipped && taken < k && ds[i] <= radius {
+            push(&mut out.indices, i)?;
+            push(&mut out.distances, ds[i])?;
+            taken = taken + 1;
+        }
+    }
+    push(&mut out.offsets, out.indices.len())
+}
+
+pub fn plain(
+    data: &Matrix,
+    queries: &Matrix,
+    how: &Metric,
+    k: usize,
+    radius: f64,
+    own: bool,
+) -> Result<Links, Error> {
+    let table = distances(&queries, &data, &how)?;
+    let mut out = Links { offsets: filled(1, 0usize)?, indices: vec_new(), distances: vec_new() };
+    for i in 0..table.rows {
+        let ds = ml_matrix::row(&table, i)?;
+        let order = in_order(&ds)?;
+        take(&ds, &order, if own { usize::MAX } else { i }, k, radius, &mut out)?;
+    }
+    Ok(out)
+}
+
+pub fn same_indices(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same_nearest(a: &Nearest, b: &Links) -> bool {
+    same_indices(&a.indices, &b.indices) && same_bits(&a.distances, &b.distances)
+}
+
+pub fn same_links(a: &Links, b: &Links) -> bool {
+    same_indices(&a.offsets, &b.offsets)
+        && same_indices(&a.indices, &b.indices)
+        && same_bits(&a.distances, &b.distances)
+}
+
+pub fn some_radius(ds: &[f64]) -> f64 {
+    if ds.len() == 0 {
+        return 1.0;
+    }
+    ds[ds.len() / 2]
+}
+
+pub fn refuses(s: &Sets, how: &Metric) -> bool {
+    match unusable(&s.data, &how) {
+        Some(_) => {
+            return true;
+        }
+        None => {}
+    }
+    match unusable(&s.queries, &how) {
+        Some(_) => true,
+        None => false,
+    }
+}

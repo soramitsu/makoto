@@ -28,6 +28,9 @@ use wasm_vec::put8;
 
 const LOCAL: usize = 32768;
 const PRESERVE: usize = 65534;
+const CONSTANT_LIMIT: usize = 32767;
+const SMALL_CONSTANTS: usize = 16;
+const SLOTS: usize = 65536;
 
 // Tags of operands.
 const OPERAND: u8 = 0;
@@ -100,10 +103,11 @@ pub struct Model {
     occupied: usize,
     removed: Vec<usize>,
     marked: Vec<u8>,
-    // The constants of the function, as a hash table that is empty again
-    // when `round` changes.
+    // The first constant_count values belong to this function. Once a
+    // function outgrows a short linear search, index them by hash. A slot
+    // holds round + index, so an older function's slots are all < round.
     constants: Vec<u64>,
-    rounds: Vec<usize>,
+    slots: Vec<usize>,
     round: usize,
     constant_count: usize,
     // Items taken off the stack.
@@ -134,7 +138,7 @@ pub fn model() -> Model uses alloc {
     Model { amounts: vec_new(), registers: 0, tags: vec_new(), kinds: vec_new(), values: vec_new(), chain: vec_new(),
         height: 0, newest: vec_new(), active: vec_new(), listed: vec_new(), held: 0, indexed: false, locals: 0,
         next: 0, most: 0, least: 0, counts: vec_new(), vacant: vec_new(), free: 0, occupied: 0, removed: vec_new(),
-        marked: vec_new(), constants: vec_new(), rounds: vec_new(), round: 0, constant_count: 0, items: vec_new(),
+        marked: vec_new(), constants: vec_new(), slots: vec_new(), round: 0, constant_count: 0, items: vec_new(),
         taken: 0, words: 0, last: NONE, form: OTHER, made: NONE, comparison: 0, immediate: false, number: 0,
         inputs: vec_new(), labels: vec_new(), users: vec_new(), control: vec_new(), depth: 0, others: vec_new(),
         charges: vec_new(), marks: vec_new(), alive: true, targets: vec_new() }
@@ -152,24 +156,47 @@ fn charge(f: &mut Model, amount: usize) {
     f.charges[c] += amount as u64;
 }
 
+// Return the matching slot or the first vacant one. The table is at most
+// half full, even for a function at the register limit.
+fn constant_slot(f: &Model, v: u64) -> usize {
+    let mut at = (((v ^ (v >> 32)) *% 0x9e3779b97f4a7c15) >> 48) as usize;
+    for i in 0usize..SLOTS {
+        let key = f.slots[at];
+        if key < f.round || f.constants[key-f.round] == v { return at; }
+        at = (at+1) & (SLOTS-1);
+    }
+    NONE
+}
+
 // Remember a constant that needs a register of its own.
 fn keep(f: &mut Model, v: u64) -> Result<(),Fault> uses alloc {
-    if f.constant_count == 32767 { return full(); }
-    if f.constants.len() == 0 {
-        for i in 0usize..65536 { put64(&mut f.constants,0u64); put(&mut f.rounds,0usize); }
-    }
-    let mut at = (((v ^ (v >> 32)) *% 0x9e3779b97f4a7c15) >> 48) as usize;
-    for i in 0usize..65536 {
-        if f.rounds[at] != f.round {
-            f.rounds[at] = f.round;
-            f.constants[at] = v;
-            f.constant_count += 1;
-            return Ok(());
+    let n = f.constant_count;
+    // At the limit even a duplicate is refused.
+    if n == CONSTANT_LIMIT { return full(); }
+    if f.slots.len() == 0 {
+        for i in 0usize..n { if f.constants[i] == v { return Ok(()); } }
+        if n == SMALL_CONSTANTS {
+            let room = vec_try_reserve(&mut f.slots,SLOTS);
+            assert room;
+            let empty = [0usize;512];
+            for i in 0usize..SLOTS/empty.len() { vec_extend_from_slice(&mut f.slots,&empty); }
+            for i in 0usize..n {
+                let at = constant_slot(&f,f.constants[i]);
+                if at == NONE { return full(); }
+                f.slots[at] = f.round+i;
+            }
         }
-        if f.constants[at] == v { return Ok(()); }
-        at = (at+1) & 65535;
     }
-    full()
+    if f.slots.len() != 0 {
+        let at = constant_slot(&f,v);
+        if at == NONE { return full(); }
+        if f.slots[at] >= f.round { return Ok(()); }
+        f.slots[at] = f.round+n;
+    }
+    if n == f.constants.len() { put64(&mut f.constants,v); }
+    else { f.constants[n] = v; }
+    f.constant_count += 1;
+    Ok(())
 }
 
 fn is_local(f: &Model, r: usize) -> bool { r >= LOCAL && r < f.locals }
@@ -1309,7 +1336,7 @@ fn reset(f: &mut Model, locals: usize) uses alloc {
     f.free = 0;
     f.occupied = 0;
     forget_removed(&mut f);
-    f.round += 1;
+    f.round += CONSTANT_LIMIT;
     f.constant_count = 0;
     f.words = 1;
     f.last = 0;
@@ -1365,4 +1392,34 @@ pub fn measure(d: &[u8], m: &Module, f: &mut Model, index: usize) -> Result<u64,
         put64(&mut f.amounts,amount);
     }
     Ok(f.charges[0])
+}
+
+#[test]
+fn constants_are_distinct_per_function() uses alloc {
+    let mut f = model();
+    reset(&mut f,0);
+    match keep(&mut f,0) { Ok(_) => {}, Err(_) => { assert false; }, }
+    reset(&mut f,0);
+    // All the values have the same low 32 bits. Revisit earlier ones on
+    // both sides of promotion, including a duplicate just below the limit.
+    for i in 0usize..32767 {
+        if i > 0 {
+            match keep(&mut f,((i/2) as u64) << 32) { Ok(_) => {}, Err(_) => { assert false; }, }
+            assert f.constant_count == i;
+        }
+        match keep(&mut f,(i as u64) << 32) { Ok(_) => {}, Err(_) => { assert false; }, }
+        assert f.constant_count == i+1;
+    }
+    for i in 0usize..2 {
+        match keep(&mut f,i as u64) {
+            Ok(_) => { assert false; },
+            Err(e) => { assert e.code == wasm_fault::REGISTERS && e.at == 0; },
+        }
+    }
+    // Reuse the same model for a short function after filling the index.
+    reset(&mut f,0);
+    for i in 0usize..2 {
+        match keep(&mut f,0) { Ok(_) => {}, Err(_) => { assert false; }, }
+        assert f.constant_count == 1;
+    }
 }

@@ -1,0 +1,454 @@
+use ml_real::{INFINITY, from_order_key, order_key};
+use ml_select_exact::{capped_sum, quotient, whole, wide, zero};
+use ml_sort::sort;
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+use ml_vec::{copied, filled, push};
+
+/// The scores of the rows inside the class and of the others, each as falling keys: the key of a
+/// score is smaller for a larger score. Sorting two lists of keys needs no positions.
+struct Parted {
+    inside: Vec<i64>,
+    outside: Vec<i64>,
+}
+
+/// The key of a score that is not a NaN. The sum gives both zeros one key.
+fn falling(x: f64) -> i64 {
+    -1 - order_key(x + 0.0)
+}
+
+fn score_of(key: i64) -> f64 {
+    from_order_key(-1 - key)
+}
+
+/// The number of true entries, at most the length.
+fn trues(truth: &[bool]) -> usize
+    ensures result <= truth.len()
+{
+    let mut n: usize = 0;
+    for i in 0..truth.len()
+        invariant n <= i
+    {
+        if truth[i] {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Put the key of each score into one of two lists. False when a score is a NaN.
+fn part(truth: &[bool], scores: &[f64], inside: &mut [i64], outside: &mut [i64]) -> bool
+    requires truth.len() == scores.len()
+    ensures inside.len() == old(inside).len()
+    ensures outside.len() == old(outside).len()
+{
+    let mut a: usize = 0;
+    let mut b: usize = 0;
+    for i in 0..truth.len()
+        invariant inside.len() == old(inside).len()
+        invariant outside.len() == old(outside).len()
+        invariant a <= i && b <= i
+    {
+        let x = scores[i];
+        if x != x {
+            return false;
+        }
+        if truth[i] {
+            if a < inside.len() {
+                inside[a] = falling(x);
+            }
+            a = a + 1;
+        } else {
+            if b < outside.len() {
+                outside[b] = falling(x);
+            }
+            b = b + 1;
+        }
+    }
+    true
+}
+
+fn parted(truth: &[bool], scores: &[f64]) -> Result<Parted, Error>
+    uses alloc
+{
+    if truth.len() != scores.len() {
+        return Err(Error::Shape);
+    }
+    let positives = trues(&truth);
+    let mut inside = filled(positives, 0i64)?;
+    let mut outside = filled(truth.len() - positives, 0i64)?;
+    let numbers = part(&truth, &scores, &mut inside, &mut outside);
+    if !numbers {
+        return Err(Error::Domain);
+    }
+    sort(&mut inside)?;
+    sort(&mut outside)?;
+    Ok(Parted { inside: inside, outside: outside })
+}
+
+/// The number of elements from `from` on that equal `key`, without a gap.
+fn run_of(a: &[i64], from: usize, key: i64) -> usize
+    requires from <= a.len()
+    ensures from + result <= a.len()
+{
+    let mut n: usize = 0;
+    while from + n < a.len() && a[from + n] == key
+        invariant from + n <= a.len()
+        decreases a.len() - (from + n)
+    {
+        n = n + 1;
+    }
+    n
+}
+
+/// The rows with the next score: how many there are inside and outside the class.
+#[derive(Copy)]
+struct Group {
+    key: i64,
+    inside: usize,
+    outside: usize,
+}
+
+/// The group of the smallest key from `i` and `j` on.
+fn group(p: &[i64], q: &[i64], i: usize, j: usize) -> Group
+    requires i <= p.len() && j <= q.len()
+    ensures i + result.inside <= p.len() && j + result.outside <= q.len()
+{
+    let mut key: i64 = i64::MAX;
+    if i < p.len() {
+        key = p[i];
+    }
+    if j < q.len() && q[j] < key {
+        key = q[j];
+    }
+    Group { key: key, inside: run_of(&p, i, key), outside: run_of(&q, j, key) }
+}
+
+/// Twice the number of pairs in which the score inside is higher, plus the pairs with equal ones.
+fn doubled_wins(p: &[i64], q: &[i64]) -> u128 {
+    let mut wins: u128 = 0;
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < p.len() || j < q.len()
+        invariant i <= p.len() && j <= q.len()
+        decreases (p.len() - i) + (q.len() - j)
+    {
+        let g = group(&p, &q, i, j);
+        if g.inside == 0 && g.outside == 0 {
+            return wins;
+        }
+        // Each of `g.outside` rows loses to the `i` rows before and ties with `g.inside`.
+        let higher: u128 = (g.outside as u128) * (i as u128);
+        let equal: u128 = (g.outside as u128) * (g.inside as u128);
+        wins = capped_sum(wins, capped_sum(capped_sum(higher, higher), equal));
+        i = i + g.inside;
+        j = j + g.outside;
+    }
+    wins
+}
+
+pub fn roc_area(truth: &[bool], scores: &[f64]) -> Result<f64, Error> {
+    let s = parted(&truth, &scores)?;
+    let pairs: u128 = (s.inside.len() as u128) * (s.outside.len() as u128);
+    Ok(quotient(wide(doubled_wins(&s.inside, &s.outside)), wide(capped_sum(pairs, pairs))))
+}
+
+/// The sum over the groups of the rows inside, each times the precision down to the group.
+fn precisions(p: &[i64], q: &[i64]) -> Pair {
+    let mut sum = zero();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < p.len() || j < q.len()
+        invariant i <= p.len() && j <= q.len()
+        decreases (p.len() - i) + (q.len() - j)
+    {
+        let g = group(&p, &q, i, j);
+        if g.inside == 0 && g.outside == 0 {
+            return sum;
+        }
+        i = i + g.inside;
+        j = j + g.outside;
+        if g.inside > 0 {
+            let above = whole(i as u64);
+            let all = pair_add(above, whole(j as u64));
+            sum = pair_add(sum, pair_mul(whole(g.inside as u64), pair_div(above, all)));
+        }
+    }
+    sum
+}
+
+pub fn average_precision(truth: &[bool], scores: &[f64]) -> Result<f64, Error> {
+    let s = parted(&truth, &scores)?;
+    Ok(quotient(precisions(&s.inside, &s.outside), whole(s.inside.len() as u64)))
+}
+
+/// The number of different scores.
+fn groups(p: &[i64], q: &[i64]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < p.len() || j < q.len()
+        invariant i <= p.len() && j <= q.len()
+        decreases (p.len() - i) + (q.len() - j)
+    {
+        let g = group(&p, &q, i, j);
+        if g.inside == 0 && g.outside == 0 {
+            return n;
+        }
+        i = i + g.inside;
+        j = j + g.outside;
+        n = n +% 1;
+    }
+    n
+}
+
+/// Write the counts down to each group.
+fn walk(p: &[i64], q: &[i64], at: &mut [f64], hits: &mut [u64], alarms: &mut [u64])
+    requires hits.len() == at.len() && alarms.len() == at.len()
+    ensures at.len() == old(at).len()
+    ensures hits.len() == old(hits).len()
+    ensures alarms.len() == old(alarms).len()
+{
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    for k in 0..at.len()
+        invariant at.len() == old(at).len()
+        invariant hits.len() == at.len() && alarms.len() == at.len()
+        invariant i <= p.len() && j <= q.len()
+    {
+        let g = group(&p, &q, i, j);
+        i = i + g.inside;
+        j = j + g.outside;
+        at[k] = score_of(g.key);
+        hits[k] = i as u64;
+        alarms[k] = j as u64;
+    }
+}
+
+/// `c` itself after a test of its lengths, which proves the contracts below.
+fn sealed(c: Cutoffs) -> Result<Cutoffs, Error>
+    ensures match result {
+        Ok(d) => even(d),
+        Err(_) => true,
+    }
+{
+    if c.true_positives.len() != c.at.len() || c.false_positives.len() != c.at.len() {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn counted(s: &Parted) -> Result<Cutoffs, Error>
+    uses alloc
+{
+    let n = groups(&s.inside, &s.outside);
+    let mut at = filled(n, 0.0)?;
+    let mut hits = filled(n, 0u64)?;
+    let mut alarms = filled(n, 0u64)?;
+    walk(&s.inside, &s.outside, &mut at, &mut hits, &mut alarms);
+    Ok(
+        Cutoffs {
+            at: at,
+            true_positives: hits,
+            false_positives: alarms,
+            positives: s.inside.len() as u64,
+            negatives: s.outside.len() as u64,
+        },
+    )
+}
+
+pub fn cutoffs(truth: &[bool], scores: &[f64]) -> Result<Cutoffs, Error> {
+    let s = parted(&truth, &scores)?;
+    let c = counted(&s)?;
+    sealed(c)
+}
+
+/// Whether the steps from `a` to `b` and from `b` to `c` have the same direction.
+fn straight(a: Counts, b: Counts, c: Counts) -> bool {
+    let up: u128 = (less(b.hits, a.hits) as u128) * (less(c.alarms, b.alarms) as u128);
+    let along: u128 = (less(c.hits, b.hits) as u128) * (less(b.alarms, a.alarms) as u128);
+    up == along
+}
+
+/// `a - b`, or 0 when `b` is larger.
+fn less(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+/// The counts at one cutoff.
+#[derive(Copy)]
+struct Counts {
+    hits: u64,
+    alarms: u64,
+}
+
+/// The counts at the cutoffs `k - 1`, `k` and `k + 1`, where nothing is counted before the first,
+/// form a bend at `k`, or `k` is the last.
+fn bends(hits: &[u64], alarms: &[u64], k: usize) -> bool
+    requires alarms.len() == hits.len() && k < hits.len()
+{
+    if k + 1 == hits.len() {
+        return true;
+    }
+    let mut before = Counts { hits: 0, alarms: 0 };
+    if k > 0 {
+        before = Counts { hits: hits[k - 1], alarms: alarms[k - 1] };
+    }
+    let here = Counts { hits: hits[k], alarms: alarms[k] };
+    !straight(before, here, Counts { hits: hits[k + 1], alarms: alarms[k + 1] })
+}
+
+fn bent(hits: &[u64], alarms: &[u64]) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires alarms.len() == hits.len()
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..hits.len() {
+        if bends(&hits, &alarms, k) {
+            push(&mut out, k)?;
+        }
+    }
+    Ok(out)
+}
+
+fn thinned(c: &Cutoffs) -> Result<Cutoffs, Error>
+    uses alloc
+    requires even(c)
+{
+    let kept = bent(&c.true_positives, &c.false_positives)?;
+    let mut at = filled(kept.len(), 0.0)?;
+    let mut hits = filled(kept.len(), 0u64)?;
+    let mut alarms = filled(kept.len(), 0u64)?;
+    pick(&c.at, &kept, &mut at);
+    pick(&c.true_positives, &kept, &mut hits);
+    pick(&c.false_positives, &kept, &mut alarms);
+    Ok(
+        Cutoffs {
+            at: at,
+            true_positives: hits,
+            false_positives: alarms,
+            positives: c.positives,
+            negatives: c.negatives,
+        },
+    )
+}
+
+pub fn corners(c: &Cutoffs) -> Result<Cutoffs, Error> {
+    let d = thinned(&c)?;
+    sealed(d)
+}
+
+/// `out[i] = x[rows[i]]`.
+fn pick<T: Copy>(x: &[T], rows: &[usize], out: &mut [T])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < rows.len() && rows[i] < x.len() {
+            out[i] = x[rows[i]];
+        }
+    }
+}
+
+/// `out[from + i] = counts[i] / of`, each rounded once.
+fn rates(counts: &[u64], of: u64, out: &mut [f64], from: usize)
+    requires from <= out.len()
+    ensures out.len() == old(out).len()
+{
+    for i in from..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i - from < counts.len() {
+            out[i] = quotient(whole(counts[i - from]), whole(of));
+        }
+    }
+}
+
+/// `out[i] = hits[i] / (hits[i] + alarms[i])`.
+fn shares_of_hits(hits: &[u64], alarms: &[u64], out: &mut [f64])
+    requires alarms.len() == hits.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < hits.len() {
+            let top = whole(hits[i]);
+            out[i] = quotient(top, pair_add(top, whole(alarms[i])));
+        }
+    }
+}
+
+/// `out` becomes infinity and then the elements of `at`.
+fn with_infinity(at: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i == 0 {
+            out[i] = INFINITY;
+        } else if i - 1 < at.len() {
+            out[i] = at[i - 1];
+        }
+    }
+}
+
+/// `c` itself after a test that it has `n` points, which proves the contracts below.
+fn of_length(c: Curve, n: usize) -> Result<Curve, Error>
+    ensures match result {
+        Ok(d) => d.x.len() == n && d.y.len() == n && d.at.len() == n,
+        Err(_) => true,
+    }
+{
+    if c.x.len() != n || c.y.len() != n || c.at.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn roc_points(c: &Cutoffs, n: usize) -> Result<Curve, Error>
+    uses alloc
+    requires n >= 1
+{
+    let mut x = filled(n, 0.0)?;
+    let mut y = filled(n, 0.0)?;
+    let mut at = filled(n, 0.0)?;
+    rates(&c.false_positives, c.negatives, &mut x, 1);
+    rates(&c.true_positives, c.positives, &mut y, 1);
+    with_infinity(&c.at, &mut at);
+    Ok(Curve { x: x, y: y, at: at })
+}
+
+pub fn roc_curve(c: &Cutoffs) -> Result<Curve, Error> {
+    if c.positives == 0 || c.negatives == 0 {
+        return Err(Error::Domain);
+    }
+    let n: usize = c.at.len();
+    if n == usize::MAX {
+        return Err(Error::Limit);
+    }
+    let d = roc_points(&c, n + 1)?;
+    of_length(d, n + 1)
+}
+
+fn precision_points(c: &Cutoffs) -> Result<Curve, Error>
+    uses alloc
+    requires even(c)
+{
+    let n: usize = c.at.len();
+    let mut x = filled(n, 0.0)?;
+    let mut y = filled(n, 0.0)?;
+    let at = copied(&c.at)?;
+    rates(&c.true_positives, c.positives, &mut x, 0);
+    shares_of_hits(&c.true_positives, &c.false_positives, &mut y);
+    Ok(Curve { x: x, y: y, at: at })
+}
+
+pub fn precision_recall_curve(c: &Cutoffs) -> Result<Curve, Error> {
+    if c.positives == 0 {
+        return Err(Error::Domain);
+    }
+    let d = precision_points(&c)?;
+    of_length(d, c.at.len())
+}

@@ -1,0 +1,129 @@
+/// A line of base 85 ends after this many characters or a few more.
+const COLUMNS: usize = 240;
+
+pub fn ascii85(b: &mut Buffer, data: &[u8]) {
+    let mut column: usize = 0;
+    let mut start = b.data.len();
+    let whole: usize = data.len() / 4;
+    for i in 0..whole
+        invariant b.data.len() >= old(b).data.len()
+        invariant start <= b.data.len()
+    {
+        if column >= COLUMNS {
+            b.byte(10);
+            column = 0;
+            start = b.data.len();
+        }
+        let word = joined(data[4 * i], data[4 * i + 1], data[4 * i + 2], data[4 * i + 3]);
+        if word == 0 {
+            b.byte(122);
+            column = column +% 1;
+        } else {
+            put_group(&mut b, word, 5, column == 0);
+            column = column +% 5;
+        }
+    }
+    // The last one to three bytes are filled up with zeros, and as many digits are left out.
+    let rest: usize = data.len() - 4 * whole;
+    // Count the space before a leading percent sign. The partial group and the end
+    // mark take rest + 3 more characters, with 247 available on the line.
+    if rest > 0 && b.data.len() - start > 244 - rest {
+        b.byte(10);
+        column = 0;
+    }
+    if rest == 1 {
+        let word = joined(data[4 * whole], 0, 0, 0);
+        put_group(&mut b, word, 2, column == 0);
+    }
+    if rest == 2 {
+        let word = joined(data[4 * whole], data[4 * whole + 1], 0, 0);
+        put_group(&mut b, word, 3, column == 0);
+    }
+    if rest == 3 {
+        let word = joined(data[4 * whole], data[4 * whole + 1], data[4 * whole + 2], 0);
+        put_group(&mut b, word, 4, column == 0);
+    }
+    b.text("~>");
+}
+
+fn joined(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a as u32) * 16777216 + (b as u32) * 65536 + (c as u32) * 256 + (d as u32)
+}
+
+/// Append the first `count` of the five digits of `word` in base 85. A space goes before a `%`
+/// at the beginning of a line. The filter skips it.
+fn put_group(b: &mut Buffer, word: u32, count: usize, first: bool)
+    uses alloc
+    requires count <= 5
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut digits: [u8; 5] = [33; 5];
+    let mut rest: u32 = word;
+    for k in 0..5usize {
+        digits[4 - k] = 33 + ((rest % 85) as u8);
+        rest = rest / 85;
+    }
+    if first && digits[0] == 37 {
+        b.byte(32);
+    }
+    b.text(&digits[0..count]);
+}
+
+pub fn run_length(b: &mut Buffer, data: &[u8]) {
+    // `data[from..at]` is still to be written as it is.
+    let mut from: usize = 0;
+    let mut at: usize = 0;
+    while at < data.len()
+        invariant from <= at && at <= data.len()
+        invariant b.data.len() >= old(b).data.len()
+        decreases data.len() - at
+    {
+        let n = equal_bytes(&data, at);
+        if n >= 3 {
+            put_plain(&mut b, &data[from..at]);
+            b.byte((257 - n) as u8);
+            b.byte(data[at]);
+            from = at + n;
+        }
+        at = at + n;
+    }
+    put_plain(&mut b, &data[from..at]);
+    b.byte(128);
+}
+
+/// How many bytes from `at` on are equal, up to 128.
+fn equal_bytes(data: &[u8], at: usize) -> usize
+    requires at < data.len()
+    ensures 1 <= result && result <= 128 && at + result <= data.len()
+{
+    let mut n: usize = 1;
+    while n < 128 && n < data.len() - at
+        invariant 1 <= n && n <= 128 && at + n <= data.len()
+        decreases 128 - n
+    {
+        if data[at + n] != data[at] {
+            return n;
+        }
+        n = n + 1;
+    }
+    n
+}
+
+/// Append `s` in pieces of up to 128 bytes, each after its length less 1.
+fn put_plain(b: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut at: usize = 0;
+    while at < s.len()
+        invariant at <= s.len()
+        invariant b.data.len() >= old(b).data.len()
+        decreases s.len() - at
+    {
+        let left: usize = s.len() - at;
+        let n: usize = if left < 128 { left } else { 128 };
+        b.byte((n - 1) as u8);
+        b.text(&s[at..at + n]);
+        at = at + n;
+    }
+}

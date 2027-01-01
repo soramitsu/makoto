@@ -1,0 +1,106 @@
+use cmd_integer::Found;
+use learn_exact_model::Range;
+use ml_buffer::Buffer;
+
+/// The type of one scalar input or output.
+#[derive(Copy)]
+pub enum Kind {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    BigInt,
+    BigUint,
+}
+
+/// The type with this name in source text. The language reserves the word `isize` and has no such
+/// type.
+pub fn named(s: &[u8]) -> Option<Kind>
+    ensures s.len() == 0 ==> result == None;
+
+example named("u128") == Some(Kind::U128);
+example named("isize") == None;
+example named("") != Some(Kind::Bool);
+
+/// Append the name of the type in source text.
+pub fn put_kind(k: Kind, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_kind(
+    Kind::U8,
+    Buffer { data: [], full: false } => Buffer { data: [117, 56], full: false },
+);
+example put_kind(
+    Kind::U8,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The bytes of a machine integer or a `bool`, and 0 for the types without a bound.
+pub fn size(k: Kind) -> usize
+    ensures result <= 16;
+
+example size(Kind::I128) == 16;
+example size(Kind::I128) != 17;
+
+/// The values of the type.
+pub fn range(k: Kind) -> Range
+    ensures k == Kind::BigInt ==> result.min == None;
+
+example range(Kind::U8) == Range { min: Some(0), max: Some(255) };
+example range(Kind::BigInt) != Range { min: Some(0), max: None };
+
+/// Whether the 32-bit learner cannot have the type.
+pub fn wide(k: Kind) -> bool
+    ensures k == Kind::BigInt ==> result;
+
+example wide(Kind::U32) == false;
+example wide(Kind::BigInt) != false;
+
+/// Append a value as people read it, with `true` and `false` for a `bool`.
+pub fn put_value(k: Kind, n: BigInt, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_value(
+    Kind::U8,
+    7,
+    Buffer { data: [], full: false } => Buffer { data: [55], full: false },
+);
+example put_value(
+    Kind::U8,
+    7,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append a value as the bytes of a row.
+pub fn put_scalar(k: Kind, n: BigInt, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_scalar(
+    Kind::I16,
+    -2,
+    Buffer { data: [], full: false } => Buffer { data: [254, 255], full: false },
+);
+example put_scalar(
+    Kind::I16,
+    -2,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Read the value of the type that starts at `at` in the bytes of a row.
+pub fn scalar_at(k: Kind, s: &[u8], at: usize) -> Option<Found>
+    uses alloc
+    ensures at >= s.len() ==> result == None;
+
+example scalar_at(Kind::I16, [254, 255], 0) == Some(Found { value: -2, end: 2 });
+example scalar_at(Kind::I16, [], 0) != Some(Found { value: 0, end: 2 });

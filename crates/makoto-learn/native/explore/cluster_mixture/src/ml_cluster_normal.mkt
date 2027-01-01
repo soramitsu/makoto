@@ -1,0 +1,295 @@
+use ml_cluster_expect::{expect, panels};
+use ml_matrix::{is_valid, zeros};
+use ml_vec::{filled, product, row_fits};
+
+/// ln(2 pi).
+const LOG_CIRCLE: f64 = 1.8378770664093453;
+
+/// Products and sums that stop at the largest number.
+fn times(a: usize, b: usize) -> usize {
+    match product(a, b) {
+        Some(n) => n,
+        None => usize::MAX,
+    }
+}
+
+fn plus(a: usize, b: usize) -> usize
+    ensures result >= b
+{
+    if a > usize::MAX - b { usize::MAX } else { a + b }
+}
+
+pub fn parameters(form: Covariance, count: usize, cols: usize) -> usize {
+    // One of `cols` and `cols + 1` is even.
+    let square = if cols % 2 == 0 {
+        times(cols / 2, plus(cols, 1))
+    } else {
+        times(cols, plus(cols, 1) / 2)
+    };
+    let own = match form {
+        Covariance::Full => times(count, square),
+        Covariance::Tied => square,
+        Covariance::Diagonal => times(count, cols),
+        Covariance::Spherical => count,
+    };
+    let weights = if count == 0 { 0 } else { count - 1 };
+    plus(plus(own, times(count, cols)), weights)
+}
+
+fn get(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { ml_real::NAN }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// The logarithm of the density at the mean, for a covariance matrix with the logarithm `log_det` of
+/// its determinant, and that of the weight.
+fn peak(weight: f64, cols: usize, log_det: f64) -> f64 {
+    ml_log::ln(weight) - 0.5 * (cols as% f64 * LOG_CIRCLE + log_det)
+}
+
+/// Table `c` of `size * size` numbers in `from`.
+fn table_of(from: &[f64], c: usize, size: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = zeros(size, size)?;
+    let whole = m.data.len();
+    for t in 0..whole {
+        put(&mut m.data, t, get(&from, c *% whole +% t));
+    }
+    Ok(m)
+}
+
+/// Write `xs` to `out` from `start` on.
+fn put_all(out: &mut [f64], start: usize, xs: &[f64])
+    ensures out.len() == old(out).len()
+{
+    for t in 0..xs.len()
+        invariant out.len() == old(out).len()
+    {
+        put(&mut out, start +% t, xs[t]);
+    }
+}
+
+/// The sum of `prior[j] a[j][j]`.
+fn weighed_trace(prior: &[f64], a: &Matrix) -> f64 {
+    let mut s: f64 = 0.0;
+    for j in 0..prior.len() {
+        s = s + prior[j] * get(&a.data, j *% a.cols +% j);
+    }
+    s
+}
+
+/// What a matrix adds to the numbers of the mixture.
+struct Factored {
+    factor: Matrix,
+    log_det: f64,
+    trace: f64,
+}
+
+fn factored(from: &[f64], c: usize, prior: &[f64]) -> Result<Factored, Error>
+    uses alloc
+{
+    let a = table_of(&from, c, prior.len())?;
+    let l = ml_cholesky::factor(&a)?;
+    let log_det = ml_cholesky::log_determinant(&l)?;
+    let inverse = ml_cholesky::inverse(&l)?;
+    let trace = weighed_trace(&prior, &inverse);
+    Ok(Factored { factor: l, log_det: log_det, trace: trace })
+}
+
+/// The factors and the peaks of matrices. With `tied` all components use the first one.
+fn full_parts(
+    m: &Mixture,
+    prior: &[f64],
+    tied: bool,
+    factors: &mut [f64],
+    peaks: &mut [f64],
+) -> Result<f64, Error>
+    uses alloc
+{
+    let cols = prior.len();
+    let size = cols *% cols;
+    let mut penalty: f64 = 0.0;
+    let own = factored(&m.covariances, 0, &prior)?;
+    let mut now = own;
+    for c in 0..peaks.len() {
+        if c > 0 && !tied {
+            let next = factored(&m.covariances, c, &prior)?;
+            now = next;
+        }
+        put_all(&mut factors, c *% size, &now.factor.data);
+        put(&mut peaks, c, peak(get(&m.weights, c), cols, now.log_det));
+        if c == 0 || !tied {
+            penalty = penalty + 0.5 * now.trace;
+        }
+    }
+    Ok(penalty)
+}
+
+/// The same for variances. With `one` a component has a single one.
+fn diagonal_parts(
+    m: &Mixture,
+    prior: &[f64],
+    one: bool,
+    factors: &mut [f64],
+    peaks: &mut [f64],
+) -> Result<f64, Error> {
+    let cols = prior.len();
+    let mut penalty: f64 = 0.0;
+    for c in 0..peaks.len() {
+        let mut log_det: f64 = 0.0;
+        for j in 0..cols {
+            let v = get(&m.covariances, if one { c } else { c *% cols +% j });
+            if !(v > 0.0) || !ml_real::is_finite(v) {
+                return Err(Error::Domain);
+            }
+            put(&mut factors, c *% cols +% j, f64_sqrt(v));
+            log_det = log_det + ml_log::ln(v);
+            penalty = penalty + 0.5 * prior[j] / v;
+        }
+        put(&mut peaks, c, peak(get(&m.weights, c), cols, log_det));
+    }
+    Ok(penalty)
+}
+
+/// How many numbers the covariances have, and how many the factor of a component.
+fn needs(form: Covariance, count: usize, cols: usize) -> Result<(usize, usize), Error> {
+    let Some(size) = product(cols, cols) else {
+        return Err(Error::Limit);
+    };
+    match form {
+        Covariance::Full => match product(count, size) {
+            Some(n) => Ok((n, size)),
+            None => Err(Error::Limit),
+        },
+        Covariance::Tied => Ok((size, size)),
+        Covariance::Diagonal => match product(count, cols) {
+            Some(n) => Ok((n, cols)),
+            None => Err(Error::Limit),
+        },
+        Covariance::Spherical => Ok((count, cols)),
+    }
+}
+
+pub fn prepared(m: &Mixture, prior: &[f64]) -> Result<Prepared, Error> {
+    let count = m.weights.len();
+    let cols = prior.len();
+    let (numbers, size) = needs(m.form, count, cols)?;
+    if !is_valid(&m.means) || m.means.rows != count || m.means.cols != cols {
+        return Err(Error::Shape);
+    }
+    if m.covariances.len() != numbers || count == 0 {
+        return Err(Error::Shape);
+    }
+    let Some(whole) = product(count, size) else {
+        return Err(Error::Limit);
+    };
+    let means = ml_vec::copied(&m.means.data)?;
+    let mut factors = filled(whole, 0.0)?;
+    let mut peaks = filled(count, 0.0)?;
+    let mut full: bool = false;
+    let mut penalty: f64 = 0.0;
+    match m.form {
+        Covariance::Full => {
+            full = true;
+            penalty = full_parts(&m, &prior, false, &mut factors, &mut peaks)?;
+        }
+        Covariance::Tied => {
+            full = true;
+            penalty = full_parts(&m, &prior, true, &mut factors, &mut peaks)?;
+        }
+        Covariance::Diagonal => {
+            penalty = diagonal_parts(&m, &prior, false, &mut factors, &mut peaks)?;
+        }
+        Covariance::Spherical => {
+            penalty = diagonal_parts(&m, &prior, true, &mut factors, &mut peaks)?;
+        }
+    }
+    let ready = Ready { full: full, means: means, factors: factors, peaks: peaks };
+    Ok(Prepared { ready: ready, penalty: penalty })
+}
+
+pub fn shares(m: &Mixture, points: &Matrix) -> Result<Shares, Error> {
+    if !is_valid(&points) || points.cols != m.means.cols {
+        return Err(Error::Shape);
+    }
+    let prior = filled(points.cols, 0.0)?;
+    let p = prepared(&m, &prior)?;
+    let count = m.weights.len();
+    let x = panels(&points.data, points.rows, points.cols)?;
+    if x.count > usize::MAX / 8 || count > usize::MAX / 8 {
+        return Err(Error::Limit);
+    }
+    let Some(size) = product(x.count, 8 * count) else {
+        return Err(Error::Limit);
+    };
+    let mut parts = filled(size, 0.0)?;
+    let mut logs = filled(points.rows, 0.0)?;
+    let sum = expect(&x, &p.ready, &mut parts, &mut logs)?;
+    let mut out = zeros(points.rows, count)?;
+    unpack(&parts, count, &mut out.data);
+    Ok(Shares { shares: out, logs: logs, log_likelihood: sum })
+}
+
+/// Copy the shares from their panels to rows.
+fn unpack(parts: &[f64], count: usize, out: &mut [f64]) {
+    if count == 0 {
+        return;
+    }
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let i = t / count;
+        out[t] = get(&parts, (i / 8) *% (8 *% count) +% 8 *% (t % count) +% i % 8);
+    }
+}
+
+/// The place of the largest number, the first one among equal ones.
+fn largest(xs: &[f64]) -> usize {
+    let mut at: usize = 0;
+    for i in 1..(if xs.len() < 1 { 1 } else { xs.len() }) {
+        if get(&xs, i) > get(&xs, at) {
+            at = i;
+        }
+    }
+    at
+}
+
+/// Write the place of the largest number of each row.
+fn largest_in_rows(data: &[f64], cols: usize, out: &mut [usize])
+    requires data.len() == out.len() * cols
+{
+    let rows = out.len();
+    for i in 0..rows
+        invariant out.len() == rows
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        out[i] = largest(&data[i * cols..i * cols + cols]);
+    }
+}
+
+pub fn assigned(shares: &Matrix) -> Result<Clusters, Error> {
+    if !is_valid(&shares) || shares.cols == 0 {
+        return Err(Error::Shape);
+    }
+    let mut labels = filled(shares.rows, 0usize)?;
+    largest_in_rows(&shares.data, shares.cols, &mut labels);
+    Ok(Clusters { labels: labels, count: shares.cols })
+}
+
+pub fn bic(log_likelihood: f64, parameters: usize, rows: usize) -> f64 {
+    parameters as% f64 * ml_log::ln(rows as% f64) - 2.0 * log_likelihood
+}
+
+pub fn aic(log_likelihood: f64, parameters: usize) -> f64 {
+    2.0 * parameters as% f64 - 2.0 * log_likelihood
+}

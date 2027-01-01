@@ -1,0 +1,53 @@
+/// The kernels of density estimates, and what the two estimators share.
+///
+/// Both kernels have the standard deviation 1, so a bandwidth is the standard deviation of the
+/// kernel in the unit of the data, and one bandwidth smooths about equally with either. Some
+/// programs give the half width of the Epanechnikov kernel instead, which is `sqrt(5)` times as
+/// large.
+
+#[derive(Copy)]
+pub enum Kernel {
+    /// `exp(-u^2 / 2) / sqrt(2 pi)`.
+    Gaussian,
+    /// `3 (1 - u^2 / 5) / (4 sqrt(5))` for `|u| < sqrt(5)`, and 0 beyond.
+    Epanechnikov,
+}
+
+/// How the sum of the kernels is computed.
+#[derive(Copy)]
+pub enum Evaluation {
+    /// Exactly for few values and binned for many.
+    Automatic,
+    /// Every kernel at every point of the grid.
+    Exact,
+    /// Each value is divided between the two nearest nodes of a mesh with at least this many
+    /// nodes in a bandwidth, in proportion to its distance from the other one. The points of the
+    /// grid are nodes. This replaces each kernel by a linear interpolation between nodes, whose
+    /// error is at most `d^2 / 8` times the second derivative for the distance `d` of the nodes.
+    Binned(usize),
+}
+
+/// The height of the kernel.
+pub fn kernel_at(kernel: Kernel, u: f64) -> f64;
+
+/// Beyond this many bandwidths a kernel is 0 or below the smallest number.
+pub fn reach(kernel: Kernel) -> f64;
+
+/// Beyond this many bandwidths binned evaluation leaves a kernel out. For the Gaussian this is 9,
+/// where it is below 2^-58 of its peak.
+pub fn short_reach(kernel: Kernel) -> f64;
+
+/// The largest slope of the kernel.
+pub fn slope(kernel: Kernel) -> f64;
+
+/// Kernels at the nodes `-half` to `half` of a mesh with `step` bandwidths between nodes.
+/// `edge` is the largest height of the kernel up to the next nodes, and `bend` the largest
+/// second derivative there. At the end of the Epanechnikov kernel, where its slope jumps,
+/// `bend` is the number that gives the same error. The three slices are `2 half + 1` long.
+pub fn tabulate(kernel: Kernel, step: f64, table: &mut [f64], edge: &mut [f64], bend: &mut [f64])
+    ensures table.len() == old(table).len()
+    ensures edge.len() == old(edge).len()
+    ensures bend.len() == old(bend).len();
+
+/// The sum of the products of two slices, over the shorter length. It adds in eight lanes.
+pub fn product_sum(a: &[f64], b: &[f64]) -> f64;

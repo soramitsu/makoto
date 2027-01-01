@@ -1,0 +1,686 @@
+// Checks of `ml_survival_diagnose`. With an argument the program runs its own checks: what the
+// functions refuse, how often the tests reject, and how close robust errors come to the spread of the
+// estimates. Without one it answers the requests of `verify.py` from the standard input.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_cox_requests;
+mod ml_cox_stage;
+mod ml_cox_sums;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_infer_requests;
+mod ml_matrix;
+mod ml_matrix_parts;
+mod ml_random;
+mod ml_real;
+mod ml_survival_band;
+mod ml_survival_baseline;
+mod ml_survival_concordance;
+mod ml_survival_cox;
+mod ml_survival_proportional;
+mod ml_survival_requests;
+mod ml_survival_residuals;
+mod ml_survival_sample;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cox_requests::{Request, simulated, take_request};
+use ml_cox_stage::{Study, study};
+use ml_cox_sums::Ties;
+use ml_draw::{exponential, uniform};
+use ml_error::Error;
+use ml_exp::exp;
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+};
+use ml_matrix::{Matrix, from_vec};
+use ml_random::{Rng, seeded};
+use ml_survival_band::Scale;
+use ml_survival_baseline::{Expected, baseline, expected, expected_options};
+use ml_survival_concordance::{Concordance, concordance, fitted_concordance};
+use ml_survival_cox::{Cox, cox, cox_options};
+use ml_survival_proportional::{Clock, clock_values, proportional};
+use ml_survival_requests::{field, field_count, fields, fields_of_test, take_sample};
+use ml_survival_residuals::{
+    influence,
+    robust,
+    robust_term,
+    robust_wald,
+    schoenfeld,
+    score_residuals,
+};
+use ml_survival_sample::sample;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            let r = take_request(&mut i)?;
+            of_fit(op, &r, &mut i, &mut b)?;
+        } else if op == 10 {
+            of_scores(&mut i, &mut b)?;
+        } else {
+            repeated(op, &mut i, &mut b)?;
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+// Requests
+
+fn show_table(b: &mut Buffer, m: Result<Matrix, Error>)
+    uses alloc
+{
+    match m {
+        Ok(m) => {
+            b.text("table");
+            field_count(&mut b, m.rows);
+            field_count(&mut b, m.cols);
+            fields(&mut b, &m.data);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn clock_of(n: usize) -> Clock {
+    match n {
+        0 => Clock::Time,
+        1 => Clock::Log,
+        2 => Clock::Rank,
+        _ => Clock::Curve,
+    }
+}
+
+fn scale_of(n: usize) -> Scale {
+    match n {
+        0 => Scale::Plain,
+        1 => Scale::Log,
+        _ => Scale::LogLog,
+    }
+}
+
+fn of_fit(op: usize, r: &Request, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let codes = take_counts(&mut i)?;
+    let extra = take_numbers(&mut i)?;
+    let number = take_number(&mut i);
+    let choice = take_byte(&mut i);
+    match cox(&r.study, &r.options) {
+        Ok(f) => match op {
+            0 => show_table(&mut b, score_residuals(&r.study, &f)),
+            1 => show_table(&mut b, influence(&r.study, &f)),
+            2 => of_events(&r.study, &f, &mut b),
+            3 => of_robust(&r.study, &f, &codes, &mut b),
+            4 => of_clock(&r.study, &f, clock_of(choice), &mut b),
+            5 => of_pairs(&mut b, fitted_concordance(&r.study.sample, &r.study.strata, &f)),
+            7 => of_term(&r.study, &f, &codes, &extra, number, &mut b)?,
+            _ => of_curves(&r.study, &f, &codes, &extra, number, scale_of(choice), &mut b)?,
+        },
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn of_events(s: &Study, f: &Cox, b: &mut Buffer)
+    uses alloc
+{
+    match schoenfeld(&s, &f) {
+        Ok(x) => {
+            b.text("events");
+            field_count(&mut b, x.rows.len());
+            for k in 0..x.rows.len() {
+                field_count(&mut b, x.rows[k]);
+            }
+            fields(&mut b, &x.times);
+            for k in 0..x.strata.len() {
+                field_count(&mut b, x.strata[k]);
+            }
+            fields(&mut b, &x.residuals.data);
+            fields(&mut b, &x.scaled.data);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn of_robust(s: &Study, f: &Cox, codes: &[usize], b: &mut Buffer)
+    uses alloc
+{
+    match robust(&s, &f, &codes) {
+        Ok(x) => {
+            b.text("robust");
+            field_count(&mut b, x.clusters);
+            fields(&mut b, &x.covariance.data);
+            fields(&mut b, &x.errors);
+            fields(&mut b, &x.ratios);
+            b.byte(124);
+            match robust_wald(&f, &x) {
+                Ok(t) => fields_of_test(&mut b, &t),
+                Err(e) => show_error(&mut b, e),
+            }
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+/// The robust test of the columns in `extra`.
+fn of_term(
+    s: &Study,
+    f: &Cox,
+    codes: &[usize],
+    extra: &[f64],
+    level: f64,
+    b: &mut Buffer,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut columns: Vec<usize> = vec_new();
+    for i in 0..extra.len() {
+        push(&mut columns, extra[i] as% usize)?;
+    }
+    match robust(&s, &f, &codes) {
+        Ok(x) => match robust_term(&f, &x, &columns, level) {
+            Ok(t) => fields_of_test(&mut b, &t),
+            Err(e) => show_error(&mut b, e),
+        },
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn of_clock(s: &Study, f: &Cox, clock: Clock, b: &mut Buffer)
+    uses alloc
+{
+    match proportional(&s, &f, clock) {
+        Ok(x) => {
+            b.text("clock");
+            fields(&mut b, &x.slopes);
+            for j in 0..x.each.len() {
+                b.byte(124);
+                fields_of_test(&mut b, &x.each[j]);
+            }
+            b.byte(124);
+            fields_of_test(&mut b, &x.together);
+            match clock_values(&s, &f, clock) {
+                Ok(v) => fields(&mut b, &v),
+                Err(e) => show_error(&mut b, e),
+            }
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn of_pairs(b: &mut Buffer, c: Result<Concordance, Error>)
+    uses alloc
+{
+    match c {
+        Ok(x) => {
+            b.text("pairs");
+            field(&mut b, x.estimate);
+            field(&mut b, x.error);
+            field(&mut b, x.concordant);
+            field(&mut b, x.discordant);
+            field(&mut b, x.tied);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn show_curve(b: &mut Buffer, c: &Expected)
+    uses alloc
+{
+    field_count(&mut b, c.times.len());
+    fields(&mut b, &c.times);
+    fields(&mut b, &c.hazard);
+    fields(&mut b, &c.hazard_error);
+    fields(&mut b, &c.hazard_low);
+    fields(&mut b, &c.hazard_high);
+    fields(&mut b, &c.survival);
+    fields(&mut b, &c.error);
+    fields(&mut b, &c.low);
+    fields(&mut b, &c.high);
+    field(&mut b, c.until);
+    field(&mut b, c.level);
+}
+
+/// `codes` holds the stratum, `extra` the offset and the predictors, or the offset alone for the
+/// baseline.
+fn of_curves(
+    s: &Study,
+    f: &Cox,
+    codes: &[usize],
+    extra: &[f64],
+    level: f64,
+    scale: Scale,
+    b: &mut Buffer,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut o = expected_options();
+    o.level = level;
+    o.scale = scale;
+    if codes.len() > 0 {
+        o.stratum = codes[0];
+    }
+    let mut x: Vec<f64> = vec_new();
+    for k in 0..extra.len() {
+        if k == 0 {
+            o.offset = extra[0];
+        } else {
+            push(&mut x, extra[k])?;
+        }
+    }
+    if x.len() == 0 {
+        match baseline(&s, &f, o) {
+            Ok(c) => {
+                b.text("curves");
+                show_curve(&mut b, &c);
+            }
+            Err(e) => show_error(&mut b, e),
+        }
+        return Ok(());
+    }
+    let p = s.design.cols;
+    if p == 0 {
+        return Err(Error::Shape);
+    }
+    let xs = from_vec(x, (extra.len() -% 1) / p, p)?;
+    match expected(&s, &f, &xs, o) {
+        Ok(cs) => {
+            b.text("curves");
+            for k in 0..cs.len() {
+                show_curve(&mut b, &cs[k]);
+            }
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+/// A sample, strata and scores.
+fn of_scores(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let s = take_sample(&mut i)?;
+    let strata = take_counts(&mut i)?;
+    let scores = take_numbers(&mut i)?;
+    of_pairs(&mut b, concordance(&s, &strata, &scores));
+    Ok(())
+}
+
+fn first_of(x: &[f64]) -> f64 {
+    if x.len() > 0 { x[0] } else { ml_real::NAN }
+}
+
+fn put_first(x: &mut [f64], v: f64)
+    ensures x.len() == old(x).len()
+{
+    if x.len() > 0 {
+        x[0] = v;
+    }
+}
+
+/// One function for a large sample, for its processor time. The fit is op 11.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let p = take_count(&mut i);
+    let mut g = seeded(3);
+    let truth = filled(p, 0.3)?;
+    let s = simulated(n, &truth, 0.5, &mut g)?;
+    let o = cox_options();
+    let f = cox(&s, &o)?;
+    b.text("sum");
+    match op {
+        12 => {
+            let none: [usize; 0] = [];
+            let v = robust(&s, &f, &none)?;
+            field(&mut b, first_of(&v.errors));
+        }
+        13 => field(&mut b, proportional(&s, &f, Clock::Curve)?.together.statistic),
+        14 => field(&mut b, fitted_concordance(&s.sample, &s.strata, &f)?.estimate),
+        15 => field(&mut b, baseline(&s, &f, expected_options())?.until),
+        16 => {
+            let v = schoenfeld(&s, &f)?;
+            field(&mut b, first_of(&v.residuals.data));
+        }
+        _ => field(&mut b, f.statistics.likelihood),
+    }
+    Ok(())
+}
+
+// The checks of the program itself
+
+fn is_domain<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    }
+}
+
+fn is_shape<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => e == Error::Shape,
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    constant_ratios(&mut r)?;
+    changing_ratio(&mut r)?;
+    clusters(&mut r)?;
+    curves(&mut r)?;
+    order_of_events(&mut r)
+}
+
+/// `x` is 1 for the rows that all have their event first when `apart`, and mixed otherwise.
+fn small(apart: bool) -> Result<Study, Error>
+    uses alloc
+{
+    let mut times: Vec<f64> = vec_new();
+    let mut seen: Vec<bool> = vec_new();
+    let mut x: Vec<f64> = vec_new();
+    for k in 0..8usize {
+        push(&mut times, k as% f64 + 1.0)?;
+        push(&mut seen, true)?;
+        let one = if apart { k < 4 } else { k % 3 == 0 };
+        push(&mut x, if one { 1.0 } else { 0.0 })?;
+    }
+    Ok(study(from_vec(x, 8, 1)?, sample(times, seen)))
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = cox_options();
+    let s = small(false)?;
+    let f = cox(&s, &o)?;
+    let apart = small(true)?;
+    let g = cox(&apart, &o)?;
+    let two: [usize; 2] = [1, 2];
+    r.expect("clusters of another length", is_shape(robust(&s, &f, &two)));
+    r.expect("no baseline with a separation", is_domain(baseline(&apart, &g, expected_options())));
+    r.expect("no clock with a separation", is_domain(proportional(&apart, &g, Clock::Time)));
+    let mut e = expected_options();
+    e.stratum = 5;
+    r.expect("a stratum that does not exist", is_domain(baseline(&s, &f, e)));
+    let mut l = expected_options();
+    l.level = 1.0;
+    r.expect("a level of 1", is_domain(baseline(&s, &f, l)));
+    let wide = ml_matrix::zeros(1, 2)?;
+    r.expect("curves for other columns", is_shape(expected(&s, &f, &wide, expected_options())));
+    let c = fitted_concordance(&apart.sample, &apart.strata, &g)?;
+    let d = fitted_concordance(&s.sample, &s.strata, &f)?;
+    r.expect("levels order the rows of a separation", c.estimate > d.estimate);
+    let mut z = small(false)?;
+    put_first(&mut z.sample.times, 0.0);
+    let h = cox(&z, &o)?;
+    r.expect("no logarithm of the time 0", is_domain(proportional(&z, &h, Clock::Log)));
+    Ok(())
+}
+
+/// Print a share and compare it with what is expected.
+fn near(r: &mut Report, name: &[u8], hits: usize, rounds: usize, wanted: f64, slack: f64)
+    uses io, alloc
+{
+    let n = rounds as% f64;
+    let share = hits as% f64 / n;
+    let mut b = Buffer::new();
+    b.text("share ");
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    match print_line(b) {
+        Ok(_) => {}
+        Err(_) => r.expect("no memory", false),
+    }
+    r.expect(&name, f64_abs(share - wanted) <= 4.0 * f64_sqrt(wanted * (1.0 - wanted) / n) + slack);
+}
+
+fn planted() -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut b: Vec<f64> = vec_new();
+    push(&mut b, 0.7)?;
+    push(&mut b, -0.5)?;
+    Ok(b)
+}
+
+/// The tests reject a constant ratio about as often as they should.
+fn constant_ratios(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 2000;
+    let mut g = seeded(71);
+    let b = planted()?;
+    let o = cox_options();
+    let mut curve: usize = 0;
+    let mut place: usize = 0;
+    let mut one: usize = 0;
+    for _k in 0..rounds {
+        let s = simulated(200, &b, 0.5, &mut g)?;
+        let f = cox(&s, &o)?;
+        let x = proportional(&s, &f, Clock::Curve)?;
+        let y = proportional(&s, &f, Clock::Rank)?;
+        if x.together.p_value < 0.05 {
+            curve = curve +% 1;
+        }
+        if y.together.p_value < 0.05 {
+            place = place +% 1;
+        }
+        if x.each.len() > 0 && x.each[0].p_value < 0.05 {
+            one = one +% 1;
+        }
+    }
+    near(&mut r, "constant ratios rejected, curve", curve, rounds, 0.05, 0.01);
+    near(&mut r, "constant ratios rejected, rank", place, rounds, 0.05, 0.01);
+    near(&mut r, "constant ratios rejected, one column", one, rounds, 0.05, 0.01);
+    Ok(())
+}
+
+/// Two groups whose log hazard ratio is `early` up to the time 0.5 and `late` after it.
+fn changing(n: usize, early: f64, late: f64, g: &mut Rng) -> Result<Study, Error>
+    uses alloc
+{
+    let mut times: Vec<f64> = vec_new();
+    let mut seen: Vec<bool> = vec_new();
+    let mut x: Vec<f64> = vec_new();
+    for i in 0..n {
+        let one = i % 2 == 1;
+        let a = exponential(&mut g);
+        let b = exponential(&mut g);
+        let first = if one { a / exp(early) } else { a };
+        let more = if one { b / exp(late) } else { b };
+        let t = if first <= 0.5 { first } else { 0.5 + more };
+        let u = uniform(&mut g);
+        let cut = 1.0 + 2.0 * u;
+        push(&mut times, if t < cut { t } else { cut })?;
+        push(&mut seen, t <= cut)?;
+        push(&mut x, if one { 1.0 } else { 0.0 })?;
+    }
+    Ok(study(from_vec(x, n, 1)?, sample(times, seen)))
+}
+
+fn changing_ratio(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 500;
+    let mut g = seeded(73);
+    let o = cox_options();
+    let mut found: usize = 0;
+    let mut falls: usize = 0;
+    for _k in 0..rounds {
+        let s = changing(200, 1.0, -0.5, &mut g)?;
+        let f = cox(&s, &o)?;
+        let x = proportional(&s, &f, Clock::Curve)?;
+        if x.together.p_value < 0.05 {
+            found = found +% 1;
+        }
+        if x.slopes.len() > 0 && x.slopes[0] < 0.0 {
+            falls = falls +% 1;
+        }
+    }
+    near(&mut r, "changing ratio found", found, rounds, 0.95, 0.05);
+    near(&mut r, "changing ratio falls", falls, rounds, 0.99, 0.01);
+    Ok(())
+}
+
+/// Every row twice, as when two records of one person are taken for two persons.
+fn doubled(s: &Study) -> Result<Study, Error>
+    uses alloc
+{
+    let n = s.sample.times.len();
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut rows, i)?;
+        push(&mut rows, i)?;
+    }
+    let x = ml_matrix_parts::take_rows(&s.design, &rows)?;
+    Ok(study(x, ml_survival_sample::chosen(&s.sample, &rows)?))
+}
+
+fn clusters(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 1000;
+    let mut g = seeded(79);
+    let b = planted()?;
+    let mut o = cox_options();
+    o.ties = Ties::Breslow;
+    let mut plain: usize = 0;
+    let mut held: usize = 0;
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..400usize {
+        push(&mut codes, i / 2)?;
+    }
+    for _k in 0..rounds {
+        let one = simulated(200, &b, 0.5, &mut g)?;
+        let s = doubled(&one)?;
+        let f = cox(&s, &o)?;
+        let v = robust(&s, &f, &codes)?;
+        let away = f64_abs(first_of(&f.coefficients) - 0.7);
+        if away <= 1.959963984540054 * first_of(&f.errors) {
+            plain = plain +% 1;
+        }
+        if away <= 1.959963984540054 * first_of(&v.errors) {
+            held = held +% 1;
+        }
+    }
+    near(&mut r, "doubled rows, taken as independent", plain, rounds, 0.834, 0.02);
+    near(&mut r, "doubled rows, robust by person", held, rounds, 0.945, 0.015);
+    Ok(())
+}
+
+/// The hazard of a row with the predictors 1 and 1 is `exp(0.2)`.
+fn curves(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 2000;
+    let mut g = seeded(83);
+    let b = planted()?;
+    let o = cox_options();
+    let truth = exp(-0.5 * exp(0.2));
+    let mut hits: usize = 0;
+    let ones = filled(2, 1.0)?;
+    let xs = from_vec(ones, 1, 2)?;
+    for _k in 0..rounds {
+        let s = simulated(200, &b, 0.5, &mut g)?;
+        let f = cox(&s, &o)?;
+        let c = expected(&s, &f, &xs, expected_options())?;
+        if c.len() > 0 && holds(&c[0], truth) {
+            hits = hits +% 1;
+        }
+    }
+    near(&mut r, "expected survival at 0.5", hits, rounds, 0.95, 0.01);
+    Ok(())
+}
+
+/// Whether the interval at the last step up to 0.5 contains `truth`.
+fn holds(c: &Expected, truth: f64) -> bool {
+    let mut k = c.times.len();
+    for i in 0..c.times.len() {
+        if c.times[i] <= 0.5 {
+            k = i;
+        }
+    }
+    k < c.low.len() && k < c.high.len() && c.low[k] <= truth && truth <= c.high[k]
+}
+
+/// The error of the concordance against the spread of the estimates.
+fn order_of_events(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 2000;
+    let mut g = seeded(89);
+    let b = planted()?;
+    let (mut sum, mut squares, mut errors) = (0.0, 0.0, 0.0);
+    for _k in 0..rounds {
+        let s = simulated(200, &b, 0.5, &mut g)?;
+        let mut scores = filled(200, 0.0)?;
+        for i in 0..200usize
+            invariant scores.len() == 200
+        {
+            if i < s.design.rows && 2 * i + 1 < s.design.data.len() {
+                scores[i] = 0.7 * s.design.data[2 * i] - 0.5 * s.design.data[2 * i + 1];
+            }
+        }
+        let none: [usize; 0] = [];
+        let c = concordance(&s.sample, &none, &scores)?;
+        sum = sum + c.estimate;
+        squares = squares + c.estimate * c.estimate;
+        errors = errors + c.error;
+    }
+    let n = rounds as% f64;
+    let mean = sum / n;
+    let spread = f64_sqrt(squares / n - mean * mean);
+    let ratio = errors / n / spread;
+    let mut t = Buffer::new();
+    t.text("concordance: the mean error over the spread of the estimates, in percent: ");
+    t.uint((100.0 * ratio + 0.5) as% u64);
+    print_line(t)?;
+    r.expect("the error of the concordance", ratio > 0.92 && ratio < 1.08);
+    r.expect("the concordance of a real effect", mean > 0.62 && mean < 0.75);
+    Ok(())
+}

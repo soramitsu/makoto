@@ -1,0 +1,313 @@
+// Observe operands in a copy of the runtime while the model runs.
+use cbody::definitions;
+use plan::cell;
+use plan::rows;
+use plan::text;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use text::at;
+use text::extend;
+use text::line_end;
+use text::occurrences;
+use text::replace;
+use text::seek;
+use text::swap;
+
+fn say(note: &mut Vec<u8>, text: &[u8], name: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&name);
+}
+
+pub fn expanded(plan: &[u8], probe: &[u8]) -> Option<Vec<u8>> {
+    if plan.len() == 0 { return None; }
+    let before = b"MIXED_HELPERS(X) HELPERS";
+    let mut after = copy(b"MIXED_HELPERS(X) ")?;
+    for i in 0usize..rows(&plan,b"functions") {
+        let name = cell(&plan,b"functions",i,0)?;
+        let ok = if i > 0 { append(&mut after,b" X(") } else { append(&mut after,b"X(") };
+        let ok = append(&mut after,&name);
+        let ok = append(&mut after,b")");
+        if !ok { return None; }
+    }
+    replace(&probe,b"MIXED_HELPERS(X) HELPERS",&after)
+}
+
+pub fn instrumented(plan: &[u8], source: &[u8], probe: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if plan.len() == 0 { return None; }
+    let strict = seek(&plan,b"\"strict\":true",0) < plan.len();
+    let call = text(&plan,b"note")?;
+    let mut whole = copy(&source)?;
+    let count = rows(&plan,b"functions");
+    if count == 0 { return None; }
+    for i in 0usize..count {
+        let key = cell(&plan,b"functions",i,0)?;
+        let name = cell(&plan,b"functions",i,1)?;
+        let found = definitions(&whole,&name,strict,false)?;
+        if found.len() != 3 {
+            if strict { say(&mut note,b"probe position ",&key); } else { say(&mut note,b"probe position ",&name); }
+            return None;
+        }
+        let from = found[0];
+        let to = found[1];
+        if from > to || to > whole.len() { return None; }
+        let head = copy(&whole[from..to])?;
+        let mut longer = copy(&head)?;
+        let inside = cell(&plan,b"functions",i,2)?;
+        let other = cell(&plan,b"functions",i,3)?;
+        let ok = append(&mut longer,b"  ");
+        let ok = append(&mut longer,&call);
+        let ok = append(&mut longer,&key);
+        let ok = append(&mut longer,b", ");
+        let ok = append(&mut longer,&inside);
+        let ok = append(&mut longer,b", ");
+        let ok = append(&mut longer,&other);
+        let ok = append(&mut longer,b");\n");
+        if !ok { return None; }
+        let next = replace(&whole,&head,&longer)?;
+        whole = copy(&next)?;
+    }
+    let name = text(&plan,b"macro")?;
+    let mut first = copy(b"#define ")?;
+    let ok = append(&mut first,&name);
+    let ok = append(&mut first,b"\n");
+    let ok = append(&mut first,&probe);
+    let ok = append(&mut first,b"uint64_t bzhi_u64(");
+    if !ok { return None; }
+    swap(&whole,b"uint64_t bzhi_u64(",&first,false,&mut note)
+}
+
+pub fn declarations(template: &[u8]) -> Option<Vec<u8>> {
+    let mark = b"@DECLARATIONS@\n";
+    let from = seek(&template,b"@DECLARATIONS@\n",0);
+    if from >= template.len() || template.len()-from < 15 { return None; }
+    let start = from+15;
+    let next = seek(&template,b"@DECLARATIONS@\n",start);
+    let stop = seek(&template,b"@REGS@",start);
+    let end = if next < stop { next } else { stop };
+    if end <= start || end > template.len() { return None; }
+    let part = copy(&template[start..end])?;
+    if part.len() == 0 { return None; }
+    Some(part)
+}
+
+// Where the only copy of the template text starts in a driver.
+fn declared(harness: &[u8], template: &[u8]) -> Option<usize> uses alloc {
+    let prefix = declarations(&template)?;
+    if occurrences(&harness,&prefix) != 1 { return None; }
+    Some(seek(&harness,&prefix,0))
+}
+
+pub fn program(harness: &[u8], template: &[u8], probe: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if harness.len() == 0 { return None; }
+    let found = declared(&harness,&template);
+    let to = match found { Some(i) => i, None => harness.len(), };
+    if to >= harness.len() {
+        say(&mut note,b"ambiguous reset driver",b"");
+        return None;
+    }
+    let mut registers: Vec<u8> = vec_new();
+    for r in 0usize..31 {
+        let ok = if r > 0 { append(&mut registers,b", &zR") } else { append(&mut registers,b"&zR") };
+        let n = std::decimal::digits(r as u64)?;
+        let ok = append(&mut registers,&n);
+        if !ok { return None; }
+    }
+    let filled = replace(&probe,b"REGS",&registers)?;
+    let mut out: Vec<u8> = vec_new();
+    let ok = extend(&mut out,&harness[0..to]);
+    if !ok { return None; }
+    let ok = extend(&mut out,&filled);
+    if !ok { return None; }
+    Some(out)
+}
+
+// The numbers between single spaces after a first word. Up to six.
+fn numbers(line: &[u8], from: usize) -> Option<Vec<u64>> uses alloc
+    ensures match result { Some(v) => v.len() <= 6, None => true, }
+{
+    let mut out: Vec<u64> = vec_new();
+    let mut p = from;
+    while p < line.len()
+        decreases line.len()-p
+    {
+        if line[p] != 32 || out.len() >= 6 { return None; }
+        let start = p+1;
+        let mut end = start;
+        while end < line.len() && line[end] != 32
+            invariant start <= end && end <= line.len()
+            decreases line.len()-end
+        {
+            end += 1;
+        }
+        let n = parse_u64(&line[start..end])?;
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,n);
+        p = end;
+    }
+    if out.len() > 6 { return None; }
+    Some(out)
+}
+
+// The first line names each number. Returns the numbers.
+fn labelled(line: &[u8], names: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    let mut n = 0usize;
+    for turn_in in 0usize..6 {
+        if n >= names.len() { break; }
+        if turn_in > 0 {
+            if p >= line.len() || line[p] != 32 { return None; }
+            p += 1;
+        }
+        let end = seek(&names,b",",n);
+        if end < n || end > names.len() { return None; }
+        if !at(&line,&names[n..end],p) { return None; }
+        p = p+(end-n);
+        n = if end < names.len() { end+1 } else { end };
+        if p >= line.len() || line[p] != 32 { return None; }
+        p += 1;
+        let start = p;
+        while p < line.len() && line[p] != 32
+            invariant start <= p && p <= line.len()
+            decreases line.len()-p
+        {
+            p += 1;
+        }
+        let value = parse_u64(&line[start..p])?;
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,value);
+    }
+    if p != line.len() { return None; }
+    Some(out)
+}
+
+fn balanced(values: &[u64], words: u64) -> bool {
+    if values.len() < 2 || values[0] != words { return false; }
+    let mut left = words;
+    for i in 1usize..values.len() {
+        if values[i] > left { return false; }
+        left -= values[i];
+    }
+    left == 0
+}
+
+fn summed(line: &[u8], names: &[u8], words: u64) -> Option<bool> uses alloc {
+    let values = labelled(&line,&names)?;
+    Some(balanced(&values,words))
+}
+
+// The start of the line of one function. The mixed probe prints the
+// functions in the order of the plan. The other probe has its own order.
+fn row_start(output: &[u8], from: usize, key: &[u8], any: bool) -> Option<usize> uses alloc {
+    let mut p = from;
+    while p < output.len() decreases output.len()-p {
+        let end = line_end(&output,p);
+        if end < p || end >= output.len() { return None; }
+        let found = observation(&output,p,end,&key);
+        match found { Some(v) => { return Some(p); }, None => {}, }
+        if !any { return None; }
+        p = end+1;
+    }
+    None
+}
+
+fn line_count(output: &[u8], from: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..output.len()
+        invariant n <= i
+    {
+        if i >= from && output[i] == 10 { n += 1; }
+    }
+    n
+}
+
+pub fn counted(plan: &[u8], output: &[u8], words: u64, note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let strict = seek(&plan,b"\"strict\":true",0) < plan.len();
+    let end = line_end(&output,0);
+    if end > output.len() { return None; }
+    let names = text(&plan,b"summary")?;
+    let first = summed(&output[0..end],&names,words);
+    let whole_run = match first { Some(b) => b, None => false, };
+    if !whole_run {
+        say(&mut note,b"probe programs",b"");
+        return None;
+    }
+    let count = rows(&plan,b"functions");
+    let mut out = writer();
+    put(&mut out,b"{\"calls\":{");
+    let start = if end < output.len() { end+1 } else { end };
+    let mut from = start;
+    let mut wrong = false;
+    for i in 0usize..count {
+        let key = cell(&plan,b"functions",i,0)?;
+        let place = row_start(&output,if strict { start } else { from },&key,strict);
+        let p = match place { Some(p) => p, None => output.len(), };
+        let line = line_end(&output,p);
+        let found = observation(&output,p,line,&key);
+        let known = match found { Some(v) => true, None => false, };
+        let row = match found { Some(v) => v, None => [0u64,0,0], };
+        if !known || line >= output.len() || line < p {
+            say(&mut note,b"probe inventory",b"");
+            return None;
+        }
+        from = line+1;
+        if row[1] != 0 || row[2] != 0 { wrong = true; }
+        if i > 0 { put(&mut out,b","); }
+        if strict {
+            let label = encode(&key)?;
+            put(&mut out,&label);
+            put(&mut out,b":");
+            number(&mut out,row[0]);
+        } else {
+            let name = cell(&plan,b"functions",i,1)?;
+            let label = encode(&name)?;
+            put(&mut out,&label);
+            put(&mut out,b":{\"calls\":");
+            number(&mut out,row[0]);
+            put(&mut out,b",\"outside\":");
+            number(&mut out,row[1]);
+            put(&mut out,b",\"shared\":");
+            number(&mut out,row[2]);
+            put(&mut out,b"}");
+        }
+    }
+    // Each function has one line, and there is no other line.
+    if (!strict && from != output.len()) || line_count(&output,start) != count || output.len() == 0
+        || output[output.len()-1] != 10 || count == 0
+    {
+        say(&mut note,b"probe inventory",b"");
+        return None;
+    }
+    if strict && wrong {
+        say(&mut note,b"operand outside a precondition was observed",b"");
+        return None;
+    }
+    put(&mut out,b"},\"programs\":");
+    let line = encode(&output[0..end])?;
+    put(&mut out,&line);
+    put(&mut out,b"}");
+    let whole = finish(out)?;
+    let ordered = sorted_ascii(&whole)?;
+    let result_line = concat(&ordered,b"\n")?;
+    if result_line.len() == 0 { return None; }
+    Some(result_line)
+}
+
+fn observation(output: &[u8], from: usize, line: usize, key: &[u8]) -> Option<[u64;3]> uses alloc {
+    if from > line || line > output.len() || key.len() > line-from { return None; }
+    if !at(&output,&key,from) { return None; }
+    let list = numbers(&output[from+key.len()..line],0)?;
+    if list.len() != 3 { return None; }
+    Some([list[0],list[1],list[2]])
+}

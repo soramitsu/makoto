@@ -1,0 +1,149 @@
+use ml_model_statistics::Weighting;
+use ml_real::NAN;
+use ml_sum::{Pair, accumulate_product, total};
+use ml_vec::filled;
+
+pub fn p_value(t: f64, df: f64) -> f64 {
+    2.0 * ml_student::sf(f64_abs(t), df)
+}
+
+pub fn critical(level: f64, df: f64) -> f64 {
+    if level > 0.0 && level < 1.0 { ml_student::sf_quantile(0.5 * (1.0 - level), df) } else { NAN }
+}
+
+fn fill_in(estimates: &[f64], errors: &[f64], v: &mut Intervals)
+    requires estimates.len() == errors.len()
+    ensures v.p_values.len() == old(v).p_values.len()
+    ensures v.lower.len() == old(v).lower.len() && v.upper.len() == old(v).upper.len()
+{
+    let (df, c) = (v.df, v.critical);
+    fill_tests(&estimates, &errors, df, &mut v.p_values);
+    fill_ends(&estimates, &errors, -c, &mut v.lower);
+    fill_ends(&estimates, &errors, c, &mut v.upper);
+}
+
+fn fill_tests(estimates: &[f64], errors: &[f64], df: f64, out: &mut [f64])
+    requires estimates.len() == errors.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..estimates.len() {
+        if i < out.len() {
+            out[i] = if errors[i] > 0.0 { p_value(estimates[i] / errors[i], df) } else { NAN };
+        }
+    }
+}
+
+fn fill_ends(estimates: &[f64], errors: &[f64], c: f64, out: &mut [f64])
+    requires estimates.len() == errors.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..estimates.len() {
+        if i < out.len() {
+            out[i] = estimates[i] + c * errors[i];
+        }
+    }
+}
+
+pub fn intervals(estimates: &[f64], errors: &[f64], df: f64, level: f64) -> Result<
+    Intervals,
+    Error,
+> {
+    let n = estimates.len();
+    if errors.len() != n {
+        return Err(Error::Shape);
+    }
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut v = Intervals {
+        p_values: filled(n, NAN)?,
+        lower: filled(n, NAN)?,
+        upper: filled(n, NAN)?,
+        critical: critical(level, df),
+        df: df,
+        level: level,
+    };
+    fill_in(&estimates, &errors, &mut v);
+    Ok(v)
+}
+
+pub fn for_coefficients(f: &Linear, level: f64) -> Result<Intervals, Error> {
+    intervals(&f.coefficients, &f.errors, f.statistics.residual_df, level)
+}
+
+pub fn for_robust(f: &Linear, r: &Robust, level: f64) -> Result<Intervals, Error> {
+    intervals(&f.coefficients, &r.errors, f.statistics.residual_df, level)
+}
+
+pub fn for_means(f: &Linear, p: &Prediction, level: f64) -> Result<Intervals, Error> {
+    intervals(&p.mean, &p.mean_error, f.statistics.residual_df, level)
+}
+
+pub fn for_observations(f: &Linear, p: &Prediction, level: f64) -> Result<Intervals, Error> {
+    intervals(&p.mean, &p.new_error, f.statistics.residual_df, level)
+}
+
+pub fn overall(f: &Linear) -> Test {
+    let s = f.statistics;
+    Test {
+        statistic: s.f,
+        df: s.f_df,
+        residual_df: s.residual_df,
+        p_value: ml_fisher::sf(s.f, s.f_df, s.residual_df),
+    }
+}
+
+/// The weighted sum of the squares of `x - y`.
+fn distance(x: &[f64], y: &[f64], w: &[f64]) -> f64
+    requires x.len() == y.len() && w.len() == x.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..x.len() {
+        let d = x[i] - y[i];
+        accumulate_product(&mut s, w[i] * d, d);
+    }
+    total(s)
+}
+
+fn same_kind(a: Weighting, b: Weighting) -> bool {
+    match a {
+        Weighting::Precision => match b {
+            Weighting::Precision => true,
+            Weighting::Frequency => false,
+        },
+        Weighting::Frequency => match b {
+            Weighting::Precision => false,
+            Weighting::Frequency => true,
+        },
+    }
+}
+
+pub fn nested(small: &Linear, large: &Linear) -> Result<Test, Error> {
+    let n = small.fitted.len();
+    if large.fitted.len() != n || large.weights.len() != n {
+        return Err(Error::Shape);
+    }
+    if !same_kind(small.weighting, large.weighting) {
+        return Err(Error::Shape);
+    }
+    let (s, l) = (small.statistics, large.statistics);
+    if s.rank >= l.rank {
+        return Err(Error::Domain);
+    }
+    let rise = distance(&small.fitted, &large.fitted, &large.weights);
+    let gap = s.residual_squares - l.residual_squares;
+    if !(f64_abs(gap - rise) <= 9.5367431640625e-7 * s.residual_squares) {
+        return Err(Error::Domain);
+    }
+    let df = (l.rank - s.rank) as% f64;
+    // For a perfect fit the variance is 0 and there is nothing to compare with.
+    let f = if l.variance > 0.0 { rise / df / l.variance } else { NAN };
+    Ok(
+        Test {
+            statistic: f,
+            df: df,
+            residual_df: l.residual_df,
+            p_value: ml_fisher::sf(f, df, l.residual_df),
+        },
+    )
+}

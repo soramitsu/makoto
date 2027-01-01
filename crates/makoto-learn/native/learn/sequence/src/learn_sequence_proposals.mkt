@@ -1,0 +1,288 @@
+use learn_failure::{made, put};
+use learn_hidden_graph::Layer;
+use learn_matrix::{constant, identity};
+
+/// Row `i` of a projection of `n` features that starts at feature `offset`, with `x` for ones.
+/// Rows past the features are zero.
+fn cycled(n: usize, i: usize, offset: usize, x: i32) -> Result<Vec<i32>, Failure>
+    uses alloc
+{
+    let mut row = made(n, 0i32)?;
+    if i < n && n > 0 {
+        let at: usize = (i +% offset) % n;
+        if at < row.len() {
+            row[at] = x;
+        }
+    }
+    Ok(row)
+}
+
+fn columns(width: usize, n: usize, offset: usize, x: i32) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(m) => m.len() == width,
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..width
+        invariant out.len() == i
+    {
+        let row = cycled(n, i, offset, x)?;
+        put(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+fn plan(depth: usize, own: bool, incoming: bool, bias: i32, offset: usize) -> GraphPlan {
+    GraphPlan {
+        depth: depth,
+        own: own,
+        incoming: incoming,
+        bias: bias,
+        nodes: true,
+        offset: offset,
+        edges: 0,
+    }
+}
+
+fn edge_plan(depth: usize, nodes: bool, edges: i32) -> GraphPlan {
+    GraphPlan {
+        depth: depth,
+        own: false,
+        incoming: true,
+        bias: 0,
+        nodes: nodes,
+        offset: 0,
+        edges: edges,
+    }
+}
+
+/// The plans of one depth.
+fn deep(out: &mut Vec<GraphPlan>, depth: usize, n: usize, e: usize, w: usize) -> Result<(), Failure>
+    uses alloc
+{
+    put(&mut out, plan(depth, false, true, 0, 0))?;
+    put(&mut out, plan(depth, true, true, 0, 0))?;
+    if depth == 1 {
+        put(&mut out, plan(1, true, false, 0, 0))?;
+        put(&mut out, plan(1, false, false, 1, 0))?;
+    }
+    if e > 0 {
+        put(&mut out, edge_plan(depth, true, 1))?;
+        put(&mut out, edge_plan(depth, true, -1))?;
+        put(&mut out, edge_plan(depth, false, 1))?;
+    }
+    if w < n {
+        for offset in 1..n {
+            put(&mut out, plan(depth, false, true, 0, offset))?;
+            if depth == 1 {
+                put(&mut out, plan(1, true, false, 0, offset))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn graph_plans(n: usize, e: usize, w: usize, max_hops: usize) -> Result<
+    Vec<GraphPlan>,
+    Failure,
+> {
+    let mut out: Vec<GraphPlan> = vec_new();
+    for hop in 0..max_hops
+        invariant max_hops == 0 ==> out.len() == 0
+    {
+        deep(&mut out, hop + 1, n, e, w)?;
+    }
+    Ok(out)
+}
+
+/// The identity or zeros.
+fn square(w: usize, one: bool) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+{
+    if one {
+        return identity(w, w);
+    }
+    constant(w, w, 0)
+}
+
+fn layer(own: bool, incoming: bool, bias: i32, w: usize) -> Result<Layer, Failure>
+    uses alloc
+{
+    let kept = square(w, own)?;
+    let sent = square(w, incoming)?;
+    let offsets = made(w, bias)?;
+    Ok(Layer { own: kept, incoming: sent, bias: offsets })
+}
+
+/// The network with these layers and an identity readout.
+fn stacked(
+    plan: GraphPlan,
+    n: usize,
+    e: usize,
+    w: usize,
+    layers: Vec<Layer>,
+    readout: Vec<Vec<i32>>,
+    bias: Vec<i32>,
+) -> Result<learn_hidden_graph::MultiNetwork, Failure>
+    uses alloc
+    ensures match result {
+        Ok(net) => net.node_weights.len() == w && net.edge_weights.len() == w,
+        Err(_) => true,
+    }
+{
+    let nodes = columns(w, n, plan.offset, if plan.nodes { 1 } else { 0 })?;
+    let edges = columns(w, e, 0, plan.edges)?;
+    Ok(
+        learn_hidden_graph::MultiNetwork {
+            node_weights: nodes,
+            edge_weights: edges,
+            layers: layers,
+            readout: readout,
+            bias: bias,
+        },
+    )
+}
+
+/// All layers of a plan.
+fn deepened(plan: GraphPlan, w: usize) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Layer> = vec_new();
+    for k in 0..plan.depth {
+        let one = layer(plan.own, plan.incoming, plan.bias, w)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+pub fn graph_network(plan: GraphPlan, n: usize, e: usize, w: usize) -> Result<
+    learn_hidden_graph::MultiNetwork,
+    Failure,
+> {
+    let layers = deepened(plan, w)?;
+    let readout = identity(w, w)?;
+    let bias = made(w, 0i32)?;
+    stacked(plan, n, e, w, layers, readout, bias)
+}
+
+fn tree_plan(offset: usize, first: bool, second: bool) -> TreePlan {
+    TreePlan { offset: offset, first: first, second: second, size: false }
+}
+
+/// The plans that count no nodes.
+fn projections(fields: usize, links: usize, w: usize) -> Result<Vec<TreePlan>, Failure>
+    uses alloc
+{
+    let mut out: Vec<TreePlan> = vec_new();
+    // Without a hidden channel there is nothing to compare.
+    if w == 0 {
+        return Ok(out);
+    }
+    let last: usize = if w < fields { fields } else { 1 };
+    for offset in 0..last {
+        put(&mut out, tree_plan(offset, true, true))?;
+        put(&mut out, tree_plan(offset, false, false))?;
+        if links == 2 {
+            put(&mut out, tree_plan(offset, true, false))?;
+            put(&mut out, tree_plan(offset, false, true))?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn tree_plans(fields: usize, links: usize, w: usize) -> Result<Vec<TreePlan>, Failure> {
+    if links == 0 {
+        return Ok(vec_new());
+    }
+    let mut out = projections(fields, links, w)?;
+    put(&mut out, TreePlan { offset: 0, first: true, second: true, size: true })?;
+    Ok(out)
+}
+
+/// The projection of a plan. A channel that counts nodes reads no field.
+fn payload(plan: TreePlan, fields: usize, w: usize) -> Result<Vec<Vec<i32>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(m) => m.len() == w,
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<Vec<i32>> = vec_new();
+    for i in 0..w
+        invariant out.len() == i
+    {
+        let x: i32 = if plan.size && i + 1 == w { 0 } else { 1 };
+        let row = cycled(fields, i, plan.offset, x)?;
+        put(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+/// The biases of a plan.
+fn biases(plan: TreePlan, w: usize) -> Result<Vec<i32>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == w,
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<i32> = vec_new();
+    for i in 0..w
+        invariant out.len() == i
+    {
+        put(&mut out, if plan.size && i + 1 == w { 1 } else { 0 })?;
+    }
+    Ok(out)
+}
+
+/// The matrix of each child position.
+fn joined(plan: TreePlan, links: usize, w: usize) -> Result<Vec<Vec<Vec<i32>>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<Vec<i32>>> = vec_new();
+    for l in 0..links {
+        let one = square(w, if l == 0 { plan.first } else { plan.second })?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// The network with these children and an identity readout.
+fn folded(
+    plan: TreePlan,
+    fields: usize,
+    w: usize,
+    children: Vec<Vec<Vec<i32>>>,
+    readout: Vec<Vec<i32>>,
+    output_bias: Vec<i32>,
+) -> Result<learn_hidden_fold::MultiNetwork, Failure>
+    uses alloc
+    ensures match result {
+        Ok(net) => net.payload.len() == w && net.bias.len() == w,
+        Err(_) => true,
+    }
+{
+    let own = payload(plan, fields, w)?;
+    let bias = biases(plan, w)?;
+    Ok(
+        learn_hidden_fold::MultiNetwork {
+            payload: own,
+            children: children,
+            bias: bias,
+            readout: readout,
+            output_bias: output_bias,
+        },
+    )
+}
+
+pub fn tree_network(plan: TreePlan, fields: usize, links: usize, w: usize) -> Result<
+    learn_hidden_fold::MultiNetwork,
+    Failure,
+> {
+    let children = joined(plan, links, w)?;
+    let readout = identity(w, w)?;
+    let output_bias = made(w, 0i32)?;
+    folded(plan, fields, w, children, readout, output_bias)
+}

@@ -1,0 +1,236 @@
+use ml_buffer::Buffer;
+use ml_clip::{clip_line, clip_polygon};
+use ml_color::{Vision, seen};
+use ml_colormap::{Map, colors};
+use ml_font_face::Face;
+use ml_geometry::{Point, level, point, rect, shifted};
+use ml_label::{Anchor, Baseline, plain};
+use ml_markup::markup;
+use ml_paint::{Rgba, faded, fill, grey, hex, stroke};
+use ml_path::Path;
+use ml_random::{Rng, next, seeded};
+use ml_sample_forms::paper;
+use ml_scene::{Image, Pixels};
+use ml_shapes::{Marker, marker};
+use ml_simplify::simplified;
+use ml_swatches::{okabe_ito, ten};
+use ml_vec::push;
+
+/// Random steps from -1 to 1, by the seed.
+fn wander(n: usize, seed: u64) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<Point> = vec_new();
+    let mut y: f64 = 100.0;
+    for i in 0..n {
+        let r = next(&mut g);
+        y += (r >> 32) as% f64 / 2147483648.0 - 1.0;
+        push(&mut out, point(10.0 + 280.0 * i as% f64 / n as% f64, y))?;
+    }
+    Ok(out)
+}
+
+pub fn clipped() -> Result<Scene, Error> {
+    let mut s = paper(300.0, 200.0);
+    let frame = rect(20.0, 120.0, 140.0, 190.0);
+    let mut f = Path::new();
+    f.rect(frame);
+    s.draw(&f, stroke(grey(0.6), 0.5));
+    let nan = 0.0 / 0.0;
+    let wild = [
+        point(0.0, 100.0),
+        point(40.0, 180.0),
+        point(50.0, 250.0),
+        point(60.0, 130.0),
+        point(70.0, nan),
+        point(80.0, 130.0),
+        point(90.0, 1e300),
+        point(95.0, 170.0),
+        point(100.0, 150.0),
+        point(1e9, 150.0),
+        point(120.0, 140.0),
+        point(120.0, -1e12),
+    ];
+    let mut p = Path::new();
+    clip_line(&mut p, &wild, frame);
+    s.draw(&p, stroke(hex(0x0072B2), 1.5));
+    let other = rect(160.0, 120.0, 280.0, 190.0);
+    let mut g = Path::new();
+    g.rect(other);
+    s.draw(&g, stroke(grey(0.6), 0.5));
+    let corners = [
+        point(220.0, 230.0),
+        point(150.0, 150.0),
+        point(200.0, 100.0),
+        point(230.0, 140.0),
+        point(300.0, 130.0),
+        point(260.0, 175.0),
+    ];
+    let mut q = Path::new();
+    clip_polygon(&mut q, &corners, other)?;
+    s.draw(&q, fill(hex(0xE69F00)));
+    let long = wander(2000, 7)?;
+    let few = simplified(&long, 0.5)?;
+    let mut a = Path::new();
+    a.polyline(&long);
+    let mut b = Path::new();
+    b.polyline(&few);
+    s.begin(shifted(0.0, -30.0), 1.0);
+    s.draw(&a, stroke(grey(0.6), 2.0));
+    s.draw(&b, stroke(hex(0xD55E00), 0.5));
+    s.end();
+    let mut n = Buffer::new();
+    n.uint(long.len() as u64);
+    n.text(" points, ");
+    n.uint(few.len() as u64);
+    n.text(" kept within 0.5 pt");
+    let text = n.finish()?;
+    let l = plain(Face::Helvetica, 8.0, &text, true)?;
+    s.label(&l, point(20.0, 10.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    Ok(s)
+}
+
+pub fn scatter(n: usize) -> Result<Scene, Error> {
+    let mut s = paper(360.0, 270.0);
+    let dot = marker(Marker::Circle, 2.0);
+    let k = s.symbol(&dot);
+    let mut g: Rng = seeded(1);
+    let mut at: Vec<Point> = vec_new();
+    for i in 0..n {
+        // The mean of four draws is close to normal.
+        let mut x: f64 = 0.0;
+        let mut y: f64 = 0.0;
+        for j in 0..4usize {
+            let r = next(&mut g);
+            x += (r >> 44) as% f64 / 1048576.0;
+            y += ((r >> 20) % 1048576) as% f64 / 1048576.0;
+        }
+        push(
+            &mut at,
+            point(180.0 + 100.0 * (x - 2.0), 135.0 + 50.0 * (y - 2.0) + 30.0 * (x - 2.0)),
+        )?;
+    }
+    s.marks(k, &at, fill(faded(hex(0x0072B2), 0.3)));
+    Ok(s)
+}
+
+pub fn long(n: usize) -> Result<Scene, Error> {
+    let mut s = paper(400.0, 200.0);
+    let mut g: Rng = seeded(3);
+    let mut walk: Vec<Point> = vec_new();
+    let mut y: f64 = 100.0;
+    for i in 0..n {
+        let r = next(&mut g);
+        y += 0.2 * ((r >> 32) as% f64 / 2147483648.0 - 1.0);
+        // A weak pull keeps the walk on the page.
+        y += 0.0004 * (100.0 - y);
+        push(&mut walk, point(10.0 + 380.0 * i as% f64 / n as% f64, y))?;
+    }
+    let few = simplified(&walk, 0.1)?;
+    let mut p = Path::new();
+    clip_line(&mut p, &few, rect(10.0, 20.0, 390.0, 190.0));
+    s.draw(&p, stroke(hex(0x0072B2), 0.5));
+    let mut b = Buffer::new();
+    b.uint(walk.len() as u64);
+    b.text(" points, ");
+    b.uint(few.len() as u64);
+    b.text(" kept within 0.1 pt");
+    let text = b.finish()?;
+    let l = plain(Face::Helvetica, 8.0, &text, true)?;
+    s.label(&l, point(10.0, 6.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    Ok(s)
+}
+
+pub fn maps() -> Result<Scene, Error> {
+    let mut s = paper(340.0, 330.0);
+    let kinds = [
+        Map::Lagoon,
+        Map::Ember,
+        Map::Blue,
+        Map::Grey,
+        Map::BlueRed,
+        Map::PurpleGreen,
+        Map::Cycle,
+    ];
+
+    let mut top: f64 = 320.0;
+    for i in 0..7usize {
+        let table = colors(kinds[i], 256)?;
+        for k in 0..4usize {
+            let rgb = strip(&table, k)?;
+            let y = top - 8.0 * k as% f64;
+            s.image(
+                Image {
+                    width: 256,
+                    height: 1,
+                    pixels: Pixels::Rgb,
+                    place: rect(60.0, y - 8.0, 330.0, y),
+                    smooth: false,
+                },
+                &rgb,
+            );
+        }
+        let l = caption(i)?;
+        s.label(&l, point(10.0, top - 12.0), Anchor::Left, Baseline::Middle, level(), grey(0.0));
+        top -= 37.0;
+    }
+    let dot = marker(Marker::Circle, 11.0);
+    let k = s.symbol(&dot);
+    let eight = okabe_ito();
+    let more = ten();
+    for v in 0..4usize {
+        let mut at: Vec<Point> = vec_new();
+        let mut paint: Vec<Rgba> = vec_new();
+        for i in 0..18usize {
+            let gap: f64 = if i < 8 { 0.0 } else { 14.0 };
+            push(&mut at, point(66.0 + gap + 14.5 * i as% f64, top - 5.0 - 14.0 * v as% f64))?;
+            push(&mut paint, viewed(if i < 8 { eight[i] } else { more[i - 8] }, v))?;
+        }
+        let none: [f64; 0] = [];
+        s.varied(k, &at, &none, &paint, fill(grey(0.0)));
+    }
+    Ok(s)
+}
+
+/// One row of samples.
+fn strip(table: &[Rgba], k: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut rgb: Vec<u8> = vec_new();
+    for j in 0..table.len() {
+        let c = viewed(table[j], k);
+        push(&mut rgb, byte(c.r))?;
+        push(&mut rgb, byte(c.g))?;
+        push(&mut rgb, byte(c.b))?;
+    }
+    Ok(rgb)
+}
+
+fn caption(i: usize) -> Result<ml_label::Label, Error>
+    uses alloc
+{
+    match i {
+        0 => markup(Face::Helvetica, 8.0, "Lagoon"),
+        1 => markup(Face::Helvetica, 8.0, "Ember"),
+        2 => markup(Face::Helvetica, 8.0, "Blue"),
+        3 => markup(Face::Helvetica, 8.0, "Grey"),
+        4 => markup(Face::Helvetica, 8.0, "BlueRed"),
+        5 => markup(Face::Helvetica, 8.0, "PurpleGreen"),
+        _ => markup(Face::Helvetica, 8.0, "Cycle"),
+    }
+}
+
+/// A colour as someone sees it: 0 for normal vision, then the three deficiencies.
+fn viewed(c: Rgba, k: usize) -> Rgba {
+    match k {
+        0 => c,
+        1 => seen(c, Vision::Protan),
+        2 => seen(c, Vision::Deutan),
+        _ => seen(c, Vision::Tritan),
+    }
+}
+
+fn byte(x: f64) -> u8 {
+    (x * 255.0 + 0.5) as% u8
+}

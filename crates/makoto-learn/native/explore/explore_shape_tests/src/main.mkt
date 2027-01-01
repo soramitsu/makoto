@@ -1,0 +1,489 @@
+mod ml_arrange;
+mod ml_beta_distribution;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_category;
+mod ml_chi_squared;
+mod ml_cholesky;
+mod ml_cluster;
+mod ml_cluster_bounds;
+mod ml_cluster_centres;
+mod ml_cluster_frame;
+mod ml_cluster_gap;
+mod ml_cluster_hopkins;
+mod ml_cluster_lanes;
+mod ml_cluster_lloyd;
+mod ml_cluster_means;
+mod ml_cluster_seeds;
+mod ml_cluster_silhouette;
+mod ml_condition;
+mod ml_decompose;
+mod ml_decompose_centre;
+mod ml_decompose_rules;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_explore_cloud;
+mod ml_explore_day;
+mod ml_explore_dip;
+mod ml_explore_fields;
+mod ml_explore_groups;
+mod ml_explore_json;
+mod ml_explore_peaks;
+mod ml_explore_profile;
+mod ml_explore_shape;
+mod ml_explore_shape_record;
+mod ml_explore_strange;
+mod ml_explore_values;
+mod ml_explore_words;
+mod ml_extended;
+mod ml_files;
+mod ml_float_bits;
+mod ml_float_digits;
+mod ml_float_format;
+mod ml_float_powers;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_font_measure;
+mod ml_font_tables;
+mod ml_fontfile;
+mod ml_fontfile_bytes;
+mod ml_fontfile_characters;
+mod ml_fontfile_container;
+mod ml_fontfile_metrics;
+mod ml_fontfile_names;
+mod ml_fontfile_pairs;
+mod ml_gamma;
+mod ml_gamma_distribution;
+mod ml_geometry;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_infer_adjust;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_linalg;
+mod ml_log;
+mod ml_markup;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_outlier;
+mod ml_outlier_book;
+mod ml_outlier_columns;
+mod ml_outlier_deviates;
+mod ml_outlier_distance;
+mod ml_outlier_forest;
+mod ml_outlier_near;
+mod ml_outlier_reach;
+mod ml_outlier_robust;
+mod ml_outlier_search;
+mod ml_outlier_single;
+mod ml_outlier_steps;
+mod ml_outlier_subsets;
+mod ml_outlier_survey;
+mod ml_outlier_tree;
+mod ml_outlier_units;
+mod ml_plot_date;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sign_names;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_svd;
+mod ml_table;
+mod ml_table_group;
+mod ml_table_order;
+mod ml_table_rows;
+mod ml_text;
+mod ml_texts;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_draw::{exponential, normal, uniform};
+use ml_error::{Error, status};
+use ml_explore_dip::{dip, dip_chance, rising, spacing, standing_for, uniform_dips};
+use ml_explore_fields::{Field, of_numbers};
+use ml_explore_json::Json;
+use ml_explore_peaks::parting;
+use ml_explore_shape::shape;
+use ml_explore_shape_record::shape_of;
+use ml_files::{argument, write_file};
+use ml_random::{Rng, below, seeded};
+use ml_vec::{filled, push};
+
+/// Write what `explore_shape` finds in invented numbers and tables, with the data, for `verify.py`.
+///
+///     explore_shape_tests FOLDER [TABLES [FIRST]]
+///
+/// With the number of the first table, which is for `study.py`, it leaves the data out.
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let done = work();
+    match done {
+        Ok(_) => {
+            print_str("written");
+            println();
+            0
+        }
+        Err(e) => {
+            print_str("failed ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn work() -> Result<(), Error>
+    uses alloc, env, fs
+{
+    let folder = argument(1)?;
+    let given = argument(2);
+    let mut count: usize = 48;
+    if let Ok(digits) = given {
+        count = whole(&digits);
+    }
+    let start = argument(3);
+    let mut first: usize = 0;
+    let mut few = true;
+    if let Ok(digits) = start {
+        first = whole(&digits);
+        few = false;
+    }
+    if few {
+        let one = samples()?;
+        save(&folder, "samples.json", &one)?;
+        let two = chances()?;
+        save(&folder, "chances.json", &two)?;
+    }
+    let mut j = Json::new();
+    j.array();
+    for i in 0..count {
+        one_table(&mut j, first +% i, few)?;
+    }
+    j.close();
+    let bytes = j.finish()?;
+    save(&folder, "tables.json", &bytes)
+}
+
+fn whole(digits: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..digits.len() {
+        if digits[i] >= 48 && digits[i] <= 57 && n < 1000000 {
+            n = n *% 10 +% (digits[i] - 48) as usize;
+        }
+    }
+    n
+}
+
+fn save(folder: &[u8], name: &[u8], bytes: &[u8]) -> Result<(), Error>
+    uses alloc, fs
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    let path = b.finish()?;
+    let n = write_file(&path, &bytes)?;
+    Ok(())
+}
+
+/// A number of sort `k`: uniform, one of a few whole numbers, normal, exponential, from two places, or
+/// from three.
+fn drawn(k: usize, r: &mut Rng) -> f64 {
+    let u = uniform(&mut r);
+    let z = normal(&mut r);
+    let e = exponential(&mut r);
+    if k == 0 {
+        return u;
+    }
+    if k == 1 {
+        return f64_floor(u * 5.0);
+    }
+    if k == 2 {
+        return z;
+    }
+    if k == 3 {
+        return e;
+    }
+    if k == 4 {
+        return if u < 0.4 { z } else { z + 7.0 };
+    }
+    f64_floor(u * 3.0) * 20.0 + e
+}
+
+fn sample(n: usize, k: usize, r: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for _ in 0..n {
+        let x = drawn(k, &mut r);
+        push(&mut v, x)?;
+    }
+    Ok(v)
+}
+
+/// The dip, the least difference and the parting of 600 samples.
+fn samples() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut j = Json::new();
+    j.array();
+    let mut r = seeded(20260729);
+    for i in 0..600usize {
+        let n = if i < 420 { 1 + i % 14 } else { 15 + i % 180 };
+        let v = sample(n, i % 6, &mut r)?;
+        let up = rising(&v)?;
+        let d = dip(&up)?;
+        j.object();
+        j.reals_of("numbers", &up);
+        j.real_of("dip", d.value);
+        j.real_of("low", d.low);
+        j.real_of("high", d.high);
+        j.real_of("spacing", spacing(&up));
+        let p = parting(&up);
+        if let Ok(q) = p {
+            j.real_of("cut", q.cut);
+            j.whole_of("lower_rows", q.lower.count);
+            j.real_of("lower_median", q.lower.median);
+            j.whole_of("upper_rows", q.upper.count);
+            j.real_of("upper_median", q.upper.median);
+            j.real_of("between", q.between);
+        }
+        j.close();
+    }
+    j.close();
+    j.finish()
+}
+
+/// The probabilities of 2,000 samples of uniform, normal and exponential numbers each, for several sizes.
+fn chances() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let sizes = [20usize, 50, 200, 1000];
+    let sorts = [0usize, 2, 3];
+    let mut j = Json::new();
+    j.array();
+    for a in 0..sizes.len() {
+        let mut r = seeded(a as u64);
+        let reference = uniform_dips(standing_for(sizes[a]), 1999, &mut r)?;
+        for b in 0..sorts.len() {
+            j.object();
+            j.whole_of("rows", sizes[a]);
+            j.whole_of("sort", sorts[b]);
+            let v = tested(sizes[a], sorts[b], &reference, &mut r)?;
+            j.reals_of("p", &v);
+            j.close();
+        }
+    }
+    j.close();
+    j.finish()
+}
+
+fn tested(n: usize, k: usize, reference: &[f64], r: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for _ in 0..2000usize {
+        let x = sample(n, k, &mut r)?;
+        let up = rising(&x)?;
+        let d = dip(&up)?;
+        push(&mut v, dip_chance(d, &reference))?;
+    }
+    Ok(v)
+}
+
+// Tables of twelve kinds: independent columns that are 0 normal, 1 uniform, 2 whole numbers below 30,
+// 3 exponential, 4 normal and rounded to tenths, 5 columns with a common part, 6 two groups, 7 four groups,
+// 8 three wild rows, 9 a common part and three rows against it, 10 gaps, a constant, a column that is mostly
+// 0 and one of three values, and 11 a common part with whole numbers.
+
+fn one_table(j: &mut Json, i: usize, whole: bool) -> Result<(), Error>
+    uses alloc
+{
+    let rows = [20usize, 45, 160, 1200, 90, 400];
+    let cols = [2usize, 3, 5, 8, 4, 12, 6];
+    let kind = i % 12;
+    let n = rows[(i / 12 +% i) % 6];
+    let p = if kind == 10 { 7 } else { cols[(i / 12 +% 3 *% i) % 7] };
+    let mut r = seeded(1000 +% i as u64);
+    let data = table(kind, n, p, &mut r)?;
+    let mut f: Vec<Field> = vec_new();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut rowed: Vec<usize> = vec_new();
+    for c in 0..p {
+        let x = column(&data, c, p, n)?;
+        let one = of_numbers(c, x)?;
+        push(&mut f, one)?;
+        let mut b = Buffer::new();
+        b.uint(c as u64);
+        push(&mut names, b.finish()?)?;
+    }
+    for k in 0..n {
+        push(&mut rowed, k)?;
+    }
+    let mut out: Vec<bool> = filled(p, false)?;
+    let all = shape(&f, &out, n, i as u64)?;
+    j.object();
+    j.whole_of("kind", kind);
+    j.whole_of("rows", n);
+    j.whole_of("columns", p);
+    if whole {
+        j.name("data");
+        j.array();
+        for c in 0..p {
+            let x = column(&data, c, p, n)?;
+            gapped(&mut j, &x);
+        }
+        j.close();
+    }
+    shape_of(&mut j, &all, &names, &rowed)?;
+    j.close();
+    Ok(())
+}
+
+/// Numbers, with `null` for a missing one.
+fn gapped(j: &mut Json, x: &[f64])
+    uses alloc
+{
+    j.array();
+    for i in 0..x.len() {
+        if x[i] == x[i] {
+            j.real(x[i]);
+        } else {
+            j.nothing();
+        }
+    }
+    j.close();
+}
+
+fn column(data: &[f64], c: usize, p: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..n {
+        let at = i *% p +% c;
+        push(&mut v, if at < data.len() { data[at] } else { 0.0 })?;
+    }
+    Ok(v)
+}
+
+fn table(kind: usize, n: usize, p: usize, r: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..n {
+        let common = normal(&mut r);
+        let part = below(&mut r, 4);
+        let group = part as usize;
+        for c in 0..p {
+            let x = cell(kind, i, c, common, group, &mut r);
+            push(&mut v, x)?;
+        }
+    }
+    Ok(v)
+}
+
+fn cell(kind: usize, i: usize, c: usize, common: f64, group: usize, r: &mut Rng) -> f64 {
+    let z = normal(&mut r);
+    let u = uniform(&mut r);
+    let size = 10.0 * (c as% f64 + 1.0);
+    if kind == 1 {
+        return u * size;
+    }
+    if kind == 2 {
+        return f64_floor(u * 30.0);
+    }
+    if kind == 3 {
+        let e = exponential(&mut r);
+        return e * size;
+    }
+    if kind == 4 {
+        return f64_floor((50.0 + 12.0 * z) * 10.0) / 10.0;
+    }
+    if kind == 5 {
+        return common * size + z * size * 0.7;
+    }
+    if kind == 6 {
+        return z + (if group == 0 { 6.0 } else { 0.0 });
+    }
+    if kind == 7 {
+        let up = if c % 2 == 0 { group == 0 || group == 1 } else { group == 0 || group == 2 };
+        return z + (if up { 9.0 } else { 0.0 });
+    }
+    if kind == 8 {
+        return if i == 3 || i == 11 || i == 17 { z + 12.0 + size } else { z };
+    }
+    if kind == 9 {
+        // In rows 7, 12 and 15 the second column goes against the first, inside the range of each.
+        if (i == 7 || i == 12 || i == 15) && c < 2 {
+            return if c == 0 { 2.2 } else { -2.2 };
+        }
+        return common + z * 0.2;
+    }
+    if kind == 10 {
+        if c == 0 {
+            return if u < 0.1 { 0.0 / 0.0 } else { z };
+        }
+        if c == 1 {
+            return 4.0;
+        }
+        if c == 2 {
+            return if u < 0.6 { 0.0 } else { z };
+        }
+        if c == 3 {
+            return f64_floor(u * 3.0);
+        }
+        if c == 4 {
+            return if u < 0.4 { 0.0 / 0.0 } else { z };
+        }
+        return z * size;
+    }
+    if kind == 11 {
+        return f64_floor((common + z) * 4.0);
+    }
+    z * size
+}

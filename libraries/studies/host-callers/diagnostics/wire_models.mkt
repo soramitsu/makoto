@@ -1,0 +1,190 @@
+// Read models and Lean's answers for wire_models.sh.
+//   wire_models axioms REPORT MODULE THEOREM...
+//     Every theorem rests on Lean's three standard axioms at most.
+//   wire_models edit MODEL BEFORE AFTER
+//     Write the model with its only occurrence of BEFORE replaced.
+//   wire_models rejected REPORT MODEL THEOREM
+//     Lean reported an error inside the theorem of Altered.lean.
+use std::byte_fields::Span;
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::source_text::replace_unique;
+
+const LIMIT: usize = 16777216;
+const FIRST: usize = 4;
+const MOST: usize = 64;
+
+// The argument, or no bytes if it is missing.
+fn argument(index: usize) -> Vec<u8> uses env, alloc {
+    let read = path_argument(index);
+    let text: Vec<u8> = match read { Some(v) => v, None => { return vec_new(); } };
+    return text;
+}
+
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    let done = finish(out);
+    let text: Vec<u8> = match done { Some(v) => v, None => { return vec_new(); } };
+    return text;
+}
+
+fn line_at(text: &[u8], at: usize) -> Span {
+    match line(&text, at) { Some(s) => s, None => Span { start: at, end: at, next: text.len() } }
+}
+
+fn standard(name: &[u8]) -> bool {
+    equal(&name, b"propext") || equal(&name, b"Classical.choice") || equal(&name, b"Quot.sound")
+}
+
+// The names of a list that ends with its bracket and the line.
+fn only_standard(list: &[u8]) -> bool {
+    if list.len() == 0 || list[list.len() - 1] != 93 { return false; }
+    let stop = list.len() - 1;
+    let mut at: usize = 0;
+    while at < stop
+        decreases stop + 2 - at
+    {
+        let end = find(&list[0..stop], b", ", at);
+        if !standard(&list[at..end]) { return false; }
+        at = end + 2;
+    }
+    at == stop + 2
+}
+
+// Exactly one line lists the axioms of the theorem.
+fn supported(report: &[u8], theorem: &[u8]) -> bool uses alloc {
+    let head = joined(b"'", &theorem, b"' depends on axioms: [");
+    let mut hits: usize = 0;
+    let mut at: usize = 0;
+    while at < report.len()
+        decreases report.len() - at
+    {
+        let row = line_at(&report, at);
+        if starts_with(&report[at..row.end], &head) {
+            if !only_standard(&report[at + head.len()..row.end]) { return false; }
+            hits += 1;
+        }
+        at = row.next;
+    }
+    hits == 1
+}
+
+// Whether argument number index is a theorem that must be refused.
+fn unsupported(report: &[u8], module: &[u8], index: usize) -> bool uses env, io, alloc {
+    let name = argument(index);
+    if name.len() == 0 { return false; }
+    let theorem = joined(&module, b".", &name);
+    if supported(&report, &theorem) { return false; }
+    eprint_bytes(b"Unexpected assumptions for ");
+    eprint_bytes(&theorem);
+    eprint_bytes(b"\n");
+    true
+}
+
+fn axioms(report: &[u8]) -> bool uses env, io, alloc {
+    let module = argument(3);
+    let more = argument(MOST);
+    if more.len() > 0 { return false; }
+    for index in FIRST..MOST {
+        if unsupported(&report, &module, index) { return false; }
+    }
+    true
+}
+
+fn edit(model: &[u8]) -> bool uses env, io, alloc {
+    let before = argument(3);
+    let after = argument(4);
+    let changed = replace_unique(&model, &before, &after);
+    match changed {
+        Some(text) => { print_bytes(&text); true }
+        None => {
+            eprint_bytes(b"Review the edit at ");
+            eprint_bytes(&before);
+            eprint_bytes(b"\n");
+            false
+        }
+    }
+}
+
+fn digits_end(text: &[u8], start: usize) -> usize {
+    match digit_run(&text, start, 10) { Some(s) => s.end, None => start }
+}
+
+// The line number in an error record of Altered.lean.
+fn error_line(row: &[u8]) -> Option<u64> {
+    let first: usize = 13;
+    if !starts_with(&row, b"Altered.lean:") { return None; }
+    let stop = digits_end(&row, first);
+    if stop == first || stop >= row.len() || row[stop] != 58 { return None; }
+    let last = digits_end(&row, stop + 1);
+    if last == stop + 1 || !starts_with(&row[last..row.len()], b": error:") { return None; }
+    parse_u64(&row[first..stop])
+}
+
+// The theorem ends before the next empty line.
+fn rejected(report: &[u8], model: &[u8], theorem: &[u8]) -> bool uses alloc {
+    let head = joined(b"theorem ", &theorem, b" ");
+    let mut number: u64 = 0;
+    let mut first: u64 = 0;
+    let mut last: u64 = 0;
+    let mut at: usize = 0;
+    while at < model.len() && last == 0
+        decreases model.len() - at
+    {
+        let row = line_at(&model, at);
+        number += 1;
+        if first > 0 && row.end == at { last = number - 1; }
+        if first == 0 && starts_with(&model[at..row.end], &head) { first = number; }
+        at = row.next;
+    }
+    if last == 0 { return false; }
+    at = 0;
+    while at < report.len()
+        decreases report.len() - at
+    {
+        let row = line_at(&report, at);
+        let found = match error_line(&report[at..row.end]) { Some(n) => n, None => 0u64 };
+        if first <= found && found <= last { return true; }
+        at = row.next;
+    }
+    false
+}
+
+fn unreadable() -> u8 uses io {
+    eprint_bytes(b"Unreadable input\n");
+    2
+}
+
+fn main() -> u8 uses env, io, fs, alloc {
+    let mode = argument(1);
+    let fourth = argument(4);
+    let more = argument(5);
+    if fourth.len() == 0 || (more.len() > 0 && !equal(&mode, b"axioms")) { return 2; }
+    let read = read_argument(2, LIMIT);
+    let text: Vec<u8> = match read { Some(v) => v, None => { return unreadable(); } };
+    let mut held = false;
+    if equal(&mode, b"axioms") {
+        held = axioms(&text);
+    } else if equal(&mode, b"edit") {
+        held = edit(&text);
+    } else if equal(&mode, b"rejected") {
+        let altered = read_argument(3, LIMIT);
+        let model: Vec<u8> = match altered { Some(v) => v, None => { return unreadable(); } };
+        held = rejected(&text, &model, &fourth);
+    } else {
+        return 2;
+    }
+    if held { 0 } else { 1 }
+}

@@ -1,0 +1,57 @@
+use ml_exp::exp;
+use ml_series_smoothing::Slope;
+use ml_student::sf_quantile;
+use ml_vec::push;
+
+fn turned_back(x: f64, product: bool) -> f64 {
+    if product { exp(x) } else { x }
+}
+
+pub fn forecast(s: &Smoothing, steps: usize, level: f64) -> Result<Forecast, Error> {
+    if !(level > 0.0 && level < 1.0) || s.count <= s.fitted_numbers {
+        return Err(Error::Domain);
+    }
+    let t = sf_quantile((1.0 - level) / 2.0, (s.count - s.fitted_numbers) as% f64);
+    let sigma = s.deviation;
+    let w = s.weights;
+    let damping = match s.parts.slope {
+        Slope::Level => 0.0,
+        Slope::Steady => 1.0,
+        Slope::Damped => w.damping,
+    };
+    let steep = match s.parts.slope {
+        Slope::Level => 0.0,
+        _ => w.slope,
+    };
+    let mut out = Forecast {
+        middle: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+        deviation: vec_new(),
+    };
+    // The sum of d, d^2 .. up to the present step, and the variance so far.
+    let mut run = 0.0;
+    let mut power = 1.0;
+    let mut variance = 1.0;
+    let m = s.season.len();
+    for h in 0..steps {
+        if h > 0 {
+            // `run` holds the powers up to `h`.
+            let mut c = w.level * (1.0 + steep * run);
+            if m > 0 && h % m == 0 {
+                c = c + (1.0 - w.level) * w.season;
+            }
+            variance = variance + c * c;
+        }
+        power = power * damping;
+        run = run + power;
+        let own = if m > 0 { s.season[h % m] } else { 0.0 };
+        let f = s.level + run * s.slope + own;
+        let d = sigma * f64_sqrt(variance);
+        push(&mut out.middle, turned_back(f, s.parts.product))?;
+        push(&mut out.low, turned_back(f - t * d, s.parts.product))?;
+        push(&mut out.high, turned_back(f + t * d, s.parts.product))?;
+        push(&mut out.deviation, d)?;
+    }
+    Ok(out)
+}

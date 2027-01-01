@@ -1,0 +1,201 @@
+// Reading and writing text. The functions of std::bytes check their contracts
+// for every byte, which is slow for listings of this size.
+
+/// A part of a text.
+#[derive(Copy)]
+pub struct Part {
+    pub from: usize,
+    pub to: usize,
+}
+
+pub fn part(from: usize, to: usize) -> Part { Part { from: from, to: to } }
+
+pub fn empty(p: Part) -> bool { p.from >= p.to }
+
+/// Whether the word is in the text at `at`.
+pub fn here(text: &[u8], at: usize, word: &[u8]) -> bool {
+    if at > text.len() || text.len() - at < word.len() { return false; }
+    let mut i: usize = 0;
+    while i < word.len()
+        decreases word.len() - i
+    {
+        if text[at + i] != word[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn is(text: &[u8], p: Part, word: &[u8]) -> bool { p.to - p.from == word.len() && here(&text, p.from, &word) }
+
+pub fn starts(text: &[u8], p: Part, word: &[u8]) -> bool { p.to - p.from >= word.len() && here(&text, p.from, &word) }
+
+pub fn ends(text: &[u8], p: Part, word: &[u8]) -> bool {
+    p.to - p.from >= word.len() && here(&text, p.to - word.len(), &word)
+}
+
+pub fn same(a: &[u8], p: Part, b: &[u8], q: Part) -> bool { is(&a, p, &b[q.from..q.to]) }
+
+/// The first place of the word in the part, or its end.
+pub fn find(text: &[u8], p: Part, word: &[u8]) -> usize {
+    let mut at = p.from;
+    while at + word.len() <= p.to
+        decreases p.to - at
+    {
+        if here(&text, at, &word) { return at; }
+        at += 1;
+    }
+    p.to
+}
+
+pub fn has(text: &[u8], p: Part, word: &[u8]) -> bool {
+    let at = find(&text, p, &word);
+    at < p.to
+}
+
+/// The line that starts at `at`, without its end.
+pub fn line(text: &[u8], at: usize) -> Part {
+    let mut to = at;
+    while to < text.len() && text[to] != 10
+        decreases text.len() - to
+    {
+        to += 1;
+    }
+    part(at, to)
+}
+
+pub fn space(c: u8) -> bool { c == 32 || c == 9 }
+
+pub fn trim(text: &[u8], p: Part) -> Part {
+    let mut from = p.from;
+    let mut to = p.to;
+    while from < to && space(text[from])
+        decreases to - from
+    {
+        from += 1;
+    }
+    while from < to && space(text[to - 1])
+        decreases to - from
+    {
+        to -= 1;
+    }
+    part(from, to)
+}
+
+pub fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+/// A character of an identifier.
+pub fn letter(c: u8) -> bool { digit(c) || c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// The identifier that starts at `at`, or nothing.
+pub fn word(text: &[u8], at: usize) -> Part {
+    let mut to = at;
+    while to < text.len() && letter(text[to])
+        decreases text.len() - to
+    {
+        to += 1;
+    }
+    part(at, to)
+}
+
+/// The next place of an identifier from `at` on, or the end of the part.
+pub fn find_word(text: &[u8], p: Part, name: &[u8]) -> usize {
+    let mut at = p.from;
+    while at < p.to
+        decreases p.to - at
+    {
+        if letter(text[at]) {
+            let w = word(&text, at);
+            if is(&text, w, &name) { return at; }
+            at = w.to;
+        } else {
+            at += 1;
+        }
+    }
+    p.to
+}
+
+/// Whether text a comes before text b.
+pub fn before(c: &[u8], a: Part, b: Part) -> bool {
+    let mut i: usize = 0;
+    while a.from + i < a.to && b.from + i < b.to
+        decreases a.to - a.from - i
+    {
+        if c[a.from + i] != c[b.from + i] { return c[a.from + i] < c[b.from + i]; }
+        i += 1;
+    }
+    a.to - a.from < b.to - b.from
+}
+
+/// The value of a hexadecimal digit, or 16.
+fn nibble(c: u8) -> u64 {
+    if digit(c) { return (c - 48) as u64; }
+    if c >= 97 && c <= 102 { return (c - 87) as u64; }
+    if c >= 65 && c <= 70 { return (c - 55) as u64; }
+    16
+}
+
+/// The number in the part in the given base. None for other text and for
+/// numbers above 2^63 - 1.
+pub fn number(text: &[u8], p: Part, base: u64) -> Option<u64> {
+    if empty(p) { return None; }
+    let mut value: u64 = 0;
+    for i in p.from..p.to {
+        let d = nibble(text[i]);
+        if d >= base || value > (9223372036854775807 - d) / base { return None; }
+        value = value * base + d;
+    }
+    Some(value)
+}
+
+/// A decimal number or one after 0x, with an optional sign.
+pub fn integer(text: &[u8], p: Part) -> Option<i64> {
+    if empty(p) { return None; }
+    let minus = text[p.from] == 45;
+    let start = if minus { p.from + 1 } else { p.from };
+    let hex = here(&text, start, b"0x");
+    let from = if hex { start + 2 } else { start };
+    let value = number(&text, part(from, p.to), if hex { 16 } else { 10 })?;
+    Some(if minus { 0 - value as i64 } else { value as i64 })
+}
+
+pub fn put(out: &mut Vec<u8>, bytes: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out, bytes.len());
+    assert room;
+    let mut i: usize = 0;
+    while i < bytes.len()
+        decreases bytes.len() - i
+    {
+        vec_push(&mut out, bytes[i]);
+        i += 1;
+    }
+}
+
+pub fn put_part(out: &mut Vec<u8>, text: &[u8], p: Part) uses alloc { put(&mut out, &text[p.from..p.to]); }
+
+pub fn spaces(out: &mut Vec<u8>, count: usize) uses alloc {
+    for i in 0usize..count { put(&mut out, b" "); }
+}
+
+/// The text, then spaces up to the width.
+pub fn padded(out: &mut Vec<u8>, text: &[u8], width: usize) uses alloc {
+    put(&mut out, &text);
+    if text.len() < width { spaces(&mut out, width - text.len()); }
+}
+
+/// A number after spaces up to the width.
+pub fn aligned(out: &mut Vec<u8>, value: u64, width: usize) uses alloc {
+    let mut digits = [0u8; 20];
+    let mut at: usize = 20;
+    let mut rest = value;
+    while at == 20 || rest > 0
+        decreases at
+    {
+        at -= 1;
+        digits[at] = 48 + (rest % 10) as u8;
+        rest = rest / 10;
+    }
+    if 20 - at < width { spaces(&mut out, width - (20 - at)); }
+    put(&mut out, &digits[at..20]);
+}
+
+pub fn put_number(out: &mut Vec<u8>, value: u64) uses alloc { aligned(&mut out, value, 0); }

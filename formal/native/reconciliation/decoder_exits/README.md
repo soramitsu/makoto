@@ -6,7 +6,7 @@ a frozen executable as its first argument. It reads the C fixture as
 data and compares the generated Lean bytes against an independent
 reference digest.
 
-The [archive host](../operand_proofs.py) invokes the following modes.
+The [archive host](../operand_proofs.sh) invokes the following modes.
 
 - `earlier LINES` reads arrays of C statements. Each decoder has its own
   block stack, forward label map and set of unit locals. The reader checks
@@ -34,7 +34,7 @@ The [archive host](../operand_proofs.py) invokes the following modes.
 
 For the pinned replay run `check_inner returns` in the
 [inner audit](../inner-paths.md#reproduction). This selects
-`operand_proofs.py --run-returns`, validates the report identity and
+`operand_proofs.sh --run-returns`, validates the report identity and
 checks the [transfer theorem](../InnerReturns.lean) and generated rows.
 The theorem assumes that external calls preserve the pending flag and
 the specified destructor preserves the projected state.

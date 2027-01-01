@@ -1,0 +1,157 @@
+use ml_deflate::Level;
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_scene::{Loss, Scene};
+use ml_tikz_writer::Picture;
+use ml_typeface::Named;
+
+pub struct Options {
+    /// Decimals of a coordinate, in points. More than 9 count as 9, and TeX itself keeps about
+    /// four.
+    pub places: usize,
+    /// The beginning of the names of the image files. The first image of a figure `fig-2` is
+    /// `fig-2-1.png`. Characters other than letters, digits and `-` become `-`.
+    pub name: Vec<u8>,
+    /// The directory of the image files as LaTeX is to look for them, with its last `/`, as in
+    /// `figures/`. Empty for the directory of the figure file.
+    pub folder: Vec<u8>,
+    /// Whether a label that is wider in the font of the document than the space around it allows
+    /// is set smaller. Otherwise it keeps its size and may run into its neighbours.
+    pub fit: bool,
+    /// Whether labels have the sizes of the document, from `\tiny` to `\Huge`, in place of those
+    /// of the scene.
+    pub document_sizes: bool,
+    /// Whether characters without a LaTeX command are written as they are, for XeLaTeX or
+    /// LuaLaTeX with a font that has them. Otherwise they become `?`.
+    pub raw: bool,
+    /// Whether each image is also made as an EPS file, which `latex` with `dvips` needs.
+    pub postscript: bool,
+    /// Whether to write a figure that pdfTeX has no memory for.
+    pub heavy: bool,
+    /// The work spent on compressing images.
+    pub level: Level,
+}
+
+/// Three decimals, images named `figure-1.png` and so on beside the figure, sizes of the scene,
+/// and labels that fit.
+pub fn options() -> Result<Options, Error>
+    uses alloc
+    ensures match result {
+        Ok(o) => o.places == 3 && o.fit,
+        Err(_) => true,
+    };
+
+example options() == Ok(
+    Options {
+        places: 3,
+        name: [102, 105, 103, 117, 114, 101],
+        folder: [],
+        fit: true,
+        document_sizes: false,
+        raw: false,
+        postscript: false,
+        heavy: false,
+        level: Level::Default,
+    },
+);
+example options() != Ok(
+    Options {
+        places: 2,
+        name: [102, 105, 103, 117, 114, 101],
+        folder: [],
+        fit: true,
+        document_sizes: false,
+        raw: false,
+        postscript: false,
+        heavy: false,
+        level: Level::Default,
+    },
+);
+
+/// A figure for LaTeX.
+pub struct Files {
+    /// The file to read with `\input`, or the document.
+    pub text: Vec<u8>,
+    /// The image files that it needs, with their names and without a directory.
+    pub pictures: Vec<Picture>,
+    /// What LaTeX cannot show as the scene has it.
+    pub lost: Vec<Loss>,
+    /// Text whose font the file does not contain, a record for each run in one font. That is all
+    /// text of the scene that the file shows, because LaTeX sets it. `face` is the standard face of
+    /// the run. For a loaded font it is the face whose place the font takes, or else the one of
+    /// Helvetica with its weight and its slant. `lacks` is 0.
+    pub named: Vec<Named>,
+    /// About how many words of its main memory pdfTeX needs for the figure at one time.
+    pub pdftex: u64,
+    /// The same for XeTeX, which has no way to write a part of a page before the rest. LuaTeX has
+    /// no limit of its own.
+    pub xetex: u64,
+}
+
+/// The words of memory that are left for a figure in TeX Live. A figure that needs more says so
+/// in the log of LaTeX before TeX stops. `write` refuses it where it is pdfTeX that needs more.
+pub const MEMORY: u64 = 3500000;
+
+/// The drawing as LaTeX code, to read with `\input` in a document that loads `pgf` or `tikz`.
+///
+/// One unit of the scene is one PostScript point. The figure is a box as large as its page, with
+/// the baseline at the lower side. LaTeX sets every label in the font around the figure, so that
+/// `{\sffamily\input{figure}}` changes them. Each label is one piece that keeps its anchor, its
+/// turn and its baseline.
+///
+/// `Lost::Glyph` reports a label with a character that has no LaTeX command. `Lost::Smoothing` reports
+/// each image that is to be smoothed, which PDF viewers may leave out. With
+/// `postscript`, `Lost::Opacity` reports each translucent image whose EPS file is opaque.
+///
+/// Errors are the fault of the scene and `Error::Memory`; `Error::Domain` for text in a loaded font,
+/// which needs `write_in`; `Error::Format` for a character in `folder` that LaTeX would not take
+/// as it is, with its position; and `Error::Limit` for a figure that pdfTeX has no memory for,
+/// unless `heavy` holds, and for a label more than 16000 points away from the page or more than
+/// 16000 times as large as a font. The same scene and options give the same bytes.
+pub fn write(scene: &Scene, options: &Options) -> Result<Files, Error>
+    uses alloc;
+
+/// `write` for a drawing whose text is laid out in loaded fonts. `fonts` are those of the layout, in
+/// the same order. `Error::Domain` means text in a font that is not among them.
+///
+/// The figure does not contain the fonts, because LaTeX sets the text. Each family of `fonts` has a
+/// macro, `\makotofontA` for that of the first font and so on. A label calls the macro and adds
+/// `\bfseries` and `\itshape` by the style of its font. A document that does not define the macro
+/// gets its own font, and a line in the log says so. The figure names the fonts in a comment, with
+/// the definitions that choose the same ones under LuaLaTeX and XeLaTeX. Text in a standard font
+/// whose place one of `fonts` takes calls the macro too.
+///
+/// Signs and Greek letters come from the font of the document where that is encoded in Unicode and
+/// has them, and otherwise from the font for mathematics. A character that `Lost::Glyph` reports is
+/// shown in the first case, and is `?` in the second.
+pub fn write_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Files, Error>
+    uses alloc;
+
+/// `write` as a document of its own, whose page is the figure. `preamble` is LaTeX that chooses
+/// the fonts, and may be empty. The document has the class `standalone` where that is installed
+/// and `article` otherwise.
+pub fn document(scene: &Scene, preamble: &[u8], options: &Options) -> Result<Files, Error>
+    uses alloc;
+
+/// `document` for a drawing whose text is laid out in loaded fonts, as `write_in` has it. With
+/// `font_lines(fonts)` in `preamble`, LuaLaTeX and XeLaTeX set the labels in these fonts.
+pub fn document_in(scene: &Scene, fonts: &[Loaded], preamble: &[u8], options: &Options) -> Result<
+    Files,
+    Error,
+>
+    uses alloc;
+
+/// Lines for the preamble of a document, which give the macros of `write_in` the fonts of the layout
+/// by their PostScript names. They load `fontspec` under LuaLaTeX and XeLaTeX and do nothing under
+/// another program. Where a font is not installed, the log has a warning and its macro stays
+/// undefined. Without fonts there are no lines.
+pub fn font_lines(fonts: &[Loaded]) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures fonts.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example font_lines([]) == Ok([]);
+example font_lines([]) != Ok([37]);

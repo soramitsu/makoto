@@ -1,0 +1,232 @@
+use ml_neighbors_kernel::{Rule, lowered};
+use ml_pow::pow;
+use ml_real::INFINITY;
+use ml_vec::row_fits;
+
+// Each small loop over the two children is in a function with one caller, as in the kernel.
+
+const WIDE: usize = 8;
+
+fn larger(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Widen a box to hold one more row.
+fn hold(row: &[f64], side: usize, pair: &mut [f64])
+    requires pair.len() == 4 * row.len() && side < 2
+    ensures pair.len() == old(pair).len()
+{
+    for j in 0..row.len()
+        invariant pair.len() == old(pair).len()
+    {
+        let x = row[j];
+        if x < pair[4 * j + side] {
+            pair[4 * j + side] = x;
+        }
+        if x > pair[4 * j + side + 2] {
+            pair[4 * j + side + 2] = x;
+        }
+    }
+}
+
+pub fn write_box(
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    side: usize,
+    pair: &mut [f64],
+) {
+    for j in 0..dims
+        invariant pair.len() == 4 * dims
+        invariant pair.len() == old(pair).len()
+    {
+        pair[4 * j + side] = INFINITY;
+        pair[4 * j + side + 2] = -INFINITY;
+    }
+    for t in 0..ids.len()
+        invariant pair.len() == 4 * dims
+        invariant pair.len() == old(pair).len()
+    {
+        let i = ids[t];
+        if i < count {
+            proof {
+                row_fits(i as int, count as int, dims as int);
+            }
+            hold(&rows[i * dims..i * dims + dims], side, &mut pair);
+        }
+    }
+}
+
+pub fn widest(pair: &[f64], side: usize) -> usize {
+    let mut best: usize = 0;
+    let mut most = 0.0;
+    for j in 0..pair.len() / 4 {
+        let width = pair[4 * j + side + 2] - pair[4 * j + side];
+        if width > most {
+            most = width;
+            best = j;
+        }
+    }
+    best
+}
+
+/// The gap between `q` and a side of the box. One of the differences is negative or zero.
+fn gap(b: &[f64], side: usize, q: f64) -> f64
+    requires b.len() == 4 && side < 2
+{
+    larger(larger(b[side] - q, q - b[side + 2]), 0.0)
+}
+
+fn square_first(s: &mut [f64], b: &[f64], y: f64)
+    requires s.len() == 2 && b.len() == 4
+{
+    for i in 0..2usize {
+        let g = gap(&b, i, y);
+        s[i] = s[i] + g * g;
+    }
+}
+
+fn square_block(pair: &[f64], q: &[f64], total: &mut [f64])
+    requires pair.len() == 32 && q.len() == 8 && total.len() == 2
+{
+    let mut s: [f64; 2] = [0.0; 2];
+    for j in 0..WIDE {
+        square_first(&mut s, &pair[4 * j..4 * j + 4], q[j]);
+    }
+    for i in 0..2usize {
+        total[i] = total[i] + s[i];
+    }
+}
+
+fn square_last(s: &mut [f64], b: &[f64], y: f64)
+    requires s.len() == 2 && b.len() == 4
+{
+    for i in 0..2usize {
+        let g = gap(&b, i, y);
+        s[i] = s[i] + g * g;
+    }
+}
+
+fn squares(pair: &[f64], q: &[f64], total: &mut [f64])
+    requires pair.len() == 4 * q.len() && total.len() == 2
+{
+    let n = q.len();
+    let steps = n / WIDE;
+    let mut sums: [f64; 2] = [0.0; 2];
+    for k in 0..steps {
+        let j = WIDE * k;
+        square_block(&pair[4 * j..4 * j + 32], &q[j..j + 8], &mut sums);
+    }
+    for j in WIDE * steps..n {
+        square_last(&mut sums, &pair[4 * j..4 * j + 4], q[j]);
+    }
+    total[0] = sums[0];
+    total[1] = sums[1];
+}
+
+fn magnitude_first(s: &mut [f64], b: &[f64], y: f64)
+    requires s.len() == 2 && b.len() == 4
+{
+    for i in 0..2usize {
+        s[i] = s[i] + gap(&b, i, y);
+    }
+}
+
+fn magnitude_block(pair: &[f64], q: &[f64], total: &mut [f64])
+    requires pair.len() == 32 && q.len() == 8 && total.len() == 2
+{
+    let mut s: [f64; 2] = [0.0; 2];
+    for j in 0..WIDE {
+        magnitude_first(&mut s, &pair[4 * j..4 * j + 4], q[j]);
+    }
+    for i in 0..2usize {
+        total[i] = total[i] + s[i];
+    }
+}
+
+fn magnitude_last(s: &mut [f64], b: &[f64], y: f64)
+    requires s.len() == 2 && b.len() == 4
+{
+    for i in 0..2usize {
+        s[i] = s[i] + gap(&b, i, y);
+    }
+}
+
+fn magnitudes(pair: &[f64], q: &[f64], total: &mut [f64])
+    requires pair.len() == 4 * q.len() && total.len() == 2
+{
+    let n = q.len();
+    let steps = n / WIDE;
+    let mut sums: [f64; 2] = [0.0; 2];
+    for k in 0..steps {
+        let j = WIDE * k;
+        magnitude_block(&pair[4 * j..4 * j + 32], &q[j..j + 8], &mut sums);
+    }
+    for j in WIDE * steps..n {
+        magnitude_last(&mut sums, &pair[4 * j..4 * j + 4], q[j]);
+    }
+    total[0] = sums[0];
+    total[1] = sums[1];
+}
+
+fn keep_larger(s: &mut [f64], b: &[f64], y: f64)
+    requires s.len() == 2 && b.len() == 4
+{
+    for i in 0..2usize {
+        s[i] = larger(gap(&b, i, y), s[i]);
+    }
+}
+
+fn largest(pair: &[f64], q: &[f64], total: &mut [f64])
+    requires pair.len() == 4 * q.len() && total.len() == 2
+{
+    let mut most: [f64; 2] = [0.0; 2];
+    for j in 0..q.len() {
+        keep_larger(&mut most, &pair[4 * j..4 * j + 4], q[j]);
+    }
+    total[0] = most[0];
+    total[1] = most[1];
+}
+
+/// The Minkowski length of the gaps to one child.
+fn power_of(m: Measure, pair: &[f64], side: usize, q: &[f64], top: f64) -> f64
+    requires pair.len() == 4 * q.len() && side < 2
+{
+    if top == 0.0 || top == INFINITY {
+        return top;
+    }
+    let mut s = 0.0;
+    for j in 0..q.len() {
+        s = s + pow(gap(&pair[4 * j..4 * j + 4], side, q[j]) / top, m.p);
+    }
+    top * pow(s, m.inverse)
+}
+
+/// As in the kernel, the cheap bounds come first.
+fn powers(m: Measure, pair: &[f64], q: &[f64], limit: f64, total: &mut [f64])
+    requires pair.len() == 4 * q.len() && total.len() == 2
+{
+    let mut top: [f64; 2] = [0.0; 2];
+    let mut sum: [f64; 2] = [0.0; 2];
+    largest(&pair, &q, &mut top);
+    magnitudes(&pair, &q, &mut sum);
+    for i in 0..2usize {
+        let cheap = lowered(m, larger(top[i], m.spread * sum[i]));
+        total[i] = if cheap > limit {
+            cheap
+        } else {
+            lowered(m, power_of(m, &pair, i, &q, top[i]))
+        };
+    }
+}
+
+pub fn box_totals(m: Measure, pair: &[f64], q: &[f64], limit: f64, low: &mut [f64]) {
+    match m.rule {
+        Rule::Root => squares(&pair, &q, &mut low),
+        Rule::Half => squares(&pair, &q, &mut low),
+        Rule::Sum => magnitudes(&pair, &q, &mut low),
+        Rule::Largest => largest(&pair, &q, &mut low),
+        Rule::Power => powers(m, &pair, &q, limit, &mut low),
+    }
+}

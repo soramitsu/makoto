@@ -1,0 +1,446 @@
+use learn_failure::plain;
+use learn_minimize_big_int::{abs, bits, equal, max, min, pow2};
+use learn_minimize_big_shared::{add, lost, same, settled};
+use learn_minimize_big_table::{enter, lookup};
+use ml_error::Error;
+
+// Coordinates may always reach 64 bits. A call can then add as many bits as the widest coordinate
+// already has, up to 4,096, or reach the width of the largest output so far. Beyond 65,536 bits, a
+// call adds at most 256.
+const FREE_BITS: u64 = 64;
+const FAST_BITS: u64 = 4096;
+const SLOW_BITS: u64 = 256;
+
+fn within(b: Bound, x: BigInt) -> bool {
+    let (lo, hi) = b;
+    if let Some(l) = lo {
+        if x < l {
+            return false;
+        }
+    }
+    if let Some(h) = hi {
+        if x > h {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn inside(bounds: &[Bound], x: &[BigInt]) -> bool {
+    if x.len() != bounds.len() {
+        return false;
+    }
+    for j in 0..x.len() {
+        if !within(bounds[j], x[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn known(r: &Run, x: &[BigInt]) -> Option<usize> {
+    lookup(&r.seen, &r.observations, &x)
+}
+
+pub fn value(r: &Run, i: usize) -> Result<BigInt, Halt> {
+    if i >= r.observations.len() {
+        return Err(lost());
+    }
+    Ok(r.observations[i].value)
+}
+
+pub fn coordinate(r: &Run, i: usize, j: usize) -> Result<BigInt, Halt> {
+    if i >= r.observations.len() || j >= r.observations[i].input.len() {
+        return Err(lost());
+    }
+    Ok(r.observations[i].input[j])
+}
+
+pub fn input(r: &Run, i: usize) -> Result<Vec<BigInt>, Halt> {
+    if i >= r.observations.len() {
+        return Err(lost());
+    }
+    same(&r.observations[i].input)
+}
+
+pub fn reach(r: &Run) -> u64 {
+    let next: u64 = if r.widest < WIDE_BITS {
+        r.widest + (if r.widest < FAST_BITS { r.widest } else { FAST_BITS })
+    } else {
+        r.widest +% SLOW_BITS
+    };
+    let loud: u64 = if r.loudest < WIDE_BITS - FREE_BITS {
+        r.loudest + FREE_BITS
+    } else {
+        WIDE_BITS
+    };
+    if next < loud { loud } else { next }
+}
+
+pub fn range(r: &Run, j: usize) -> Result<Interval, Halt> {
+    if j >= r.bounds.len() {
+        return Err(lost());
+    }
+    let (lo, hi) = r.bounds[j];
+    let cap: BigInt = if lo == None || hi == None { pow2(reach(&r)) } else { 0 };
+    Ok(
+        Interval {
+            lo: match lo {
+                Some(l) => l,
+                None => -cap,
+            },
+            hi: match hi {
+                Some(h) => h,
+                None => cap,
+            },
+        },
+    )
+}
+
+fn set(x: &mut [BigInt], j: usize, y: BigInt)
+    ensures x.len() == old(x).len()
+{
+    if j < x.len() {
+        x[j] = y;
+    }
+}
+
+pub fn admit(r: &Run, x: &mut Vec<BigInt>) -> Result<(), Halt> {
+    for i in 0..r.axes.len()
+        invariant x.len() == old(x).len()
+    {
+        let j: usize = r.axes[i];
+        let w = range(&r, j)?;
+        if j >= x.len() {
+            return Err(lost());
+        }
+        let t: BigInt = x[j];
+        if t < w.lo {
+            set(&mut x, j, w.lo);
+        } else if t > w.hi {
+            set(&mut x, j, w.hi);
+        }
+    }
+    Ok(())
+}
+
+/// The bits of the widest coordinate.
+fn width(x: &[BigInt]) -> u64 {
+    let mut most: u64 = 0;
+    for j in 0..x.len() {
+        let b: u64 = bits(x[j]);
+        if b > most {
+            most = b;
+        }
+    }
+    most
+}
+
+/// Enter a new observation. The search ends when its value settles the question.
+fn accept(r: &mut Run, x: Vec<BigInt>, y: BigInt) -> Result<usize, Halt>
+    uses alloc
+{
+    let i: usize = r.observations.len();
+    enter(&mut r.seen, &x)?;
+    let wide: u64 = width(&x);
+    if wide > r.widest {
+        r.widest = wide;
+    }
+    let loud: u64 = bits(y);
+    if loud > r.loudest {
+        r.loudest = loud;
+    }
+    add(&mut r.observations, Observation { input: x, value: y, index: None })?;
+    if i > 0 {
+        let best = value(&r, r.best)?;
+        if y >= best {
+            return Ok(i);
+        }
+    }
+    r.best = i;
+    match settled(y, r.target, r.floor) {
+        Some(stop) => Err(Halt::Stop(stop)),
+        None => Ok(i),
+    }
+}
+
+/// `i` when it is the number of an observation. `accept` returns no other.
+fn present(r: &Run, i: usize) -> Result<usize, Halt>
+    ensures match result {
+        Ok(k) => k < r.observations.len(),
+        Err(_) => true,
+    }
+{
+    if i < r.observations.len() { Ok(i) } else { Err(lost()) }
+}
+
+/// Accept every prior measurement that this search has not met.
+fn recall(r: &mut Run) -> Result<(), Halt>
+    uses alloc
+{
+    for i in 0..r.prior.len() {
+        if i >= r.prior.len() {
+            return Err(lost());
+        }
+        if known(&r, &r.prior[i].input) == None {
+            let x = same(&r.prior[i].input)?;
+            let y: BigInt = r.prior[i].value;
+            r.reused = r.reused +% 1;
+            accept(&mut r, x, y)?;
+        }
+    }
+    r.prior = vec_new();
+    Ok(())
+}
+
+/// The guide's value during a search that minimizes it. A failure ends that search.
+fn ask<O: Objective>(r: &mut Run, o: &mut O, x: &[BigInt]) -> Result<BigInt, Halt>
+    uses io, alloc
+{
+    if width(&x) > r.trial.limit {
+        r.trial.escaped = true;
+        return Err(Halt::Failed(plain(Error::Limit)));
+    }
+    r.guidance.evaluations = r.guidance.evaluations +% 1;
+    let answer = o.guide(&x);
+    let y: BigInt = match answer {
+        Some(v) => v,
+        None => {
+            r.trial.rejected = true;
+            return Err(Halt::Failed(plain(Error::Domain)));
+        }
+    };
+    let lower: bool = match r.trial.low {
+        Some(l) => y < l,
+        None => true,
+    };
+    if lower {
+        r.trial.at = same(&x)?;
+        r.trial.low = Some(y);
+    }
+    Ok(y)
+}
+
+fn measured<O: Objective>(r: &mut Run, o: &mut O, x: &[BigInt]) -> Result<BigInt, Halt>
+    uses io, alloc
+{
+    if r.trial.on {
+        return ask(&mut r, &mut o, &x);
+    }
+    let y = o.measure(&x);
+    match y {
+        Ok(v) => Ok(v),
+        Err(f) => Err(Halt::Failed(f)),
+    }
+}
+
+/// The stored measurement at `x`, once.
+fn remembered(r: &mut Run, x: &[BigInt]) -> Option<BigInt> {
+    let i: usize = lookup(&r.saved, &r.prior, &x)?;
+    r.waiting = r.waiting -% 1;
+    r.reused = r.reused +% 1;
+    Some(r.prior[i].value)
+}
+
+pub fn probe<O: Objective>(r: &mut Run, o: &mut O, x: Vec<BigInt>) -> Result<usize, Halt> {
+    if let Some(i) = known(&r, &x) {
+        return Ok(i);
+    }
+    if r.waiting > 0 {
+        let stored = remembered(&mut r, &x);
+        if let Some(y) = stored {
+            let i = accept(&mut r, x, y)?;
+            return present(&r, i);
+        }
+        // The earlier run took a different path. Learn from everything it measured before
+        // spending another call.
+        r.waiting = 0;
+        recall(&mut r)?;
+    }
+    if r.observations.len() -% r.reused == r.budget {
+        return Err(Halt::Stop(Stop::Budget));
+    }
+    let y = measured(&mut r, &mut o, &x)?;
+    let i = accept(&mut r, x, y)?;
+    present(&r, i)
+}
+
+pub fn consult<O: Objective>(r: &mut Run, o: &mut O, x: &[BigInt]) -> Option<BigInt> {
+    if !r.guide {
+        return None;
+    }
+    r.guidance.evaluations = r.guidance.evaluations +% 1;
+    o.guide(&x)
+}
+
+pub fn suggest<O: Objective>(r: &mut Run, o: &mut O, x: Vec<BigInt>) -> Result<usize, Halt> {
+    let best: usize = r.best;
+    let count: usize = r.observations.len();
+    let found = probe(&mut r, &mut o, x);
+    if r.observations.len() > count {
+        r.guidance.proposals = r.guidance.proposals +% 1;
+    }
+    if r.best != best {
+        r.guidance.improvements = r.guidance.improvements +% 1;
+    }
+    found
+}
+
+/// The least corner of the box, or nothing without one.
+fn bottom(bounds: &[Bound]) -> Result<Option<Vec<BigInt>>, Halt>
+    uses alloc
+{
+    let mut low: Vec<BigInt> = vec_new();
+    for j in 0..bounds.len() {
+        let (lo, _) = bounds[j];
+        match lo {
+            Some(l) => {
+                add(&mut low, l)?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(low))
+}
+
+/// Advance an odometer whose first digit turns fastest. False at the last point of the box.
+fn advance(x: &mut [BigInt], bounds: &[Bound]) -> bool
+    ensures x.len() == old(x).len()
+{
+    for j in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if j >= bounds.len() {
+            return false;
+        }
+        let (lo, hi) = bounds[j];
+        let more: bool = match hi {
+            Some(h) => x[j] < h,
+            None => true,
+        };
+        if more {
+            x[j] = x[j] + 1;
+            return true;
+        }
+        if let Some(l) = lo {
+            x[j] = l;
+        }
+    }
+    false
+}
+
+pub fn next_unseen(r: &mut Run) -> Result<Option<Vec<BigInt>>, Halt> {
+    if r.cursor.len() == 0 {
+        let low = bottom(&r.bounds)?;
+        match low {
+            Some(x) => {
+                r.cursor = x;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    for _ in 0..u64::MAX
+        invariant r.best == old(r).best
+    {
+        if known(&r, &r.cursor) == None {
+            let x = same(&r.cursor)?;
+            return Ok(Some(x));
+        }
+        // Rust leaves the cursor at the last point, which `advance` would reset.
+        let mut x = same(&r.cursor)?;
+        let more: bool = advance(&mut x, &r.bounds);
+        if !more {
+            return Ok(None);
+        }
+        r.cursor = x;
+    }
+    Err(lost())
+}
+
+/// The observations that lowered the best value, in order.
+fn records(rows: &[Observation]) -> Result<Vec<usize>, Halt>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut low: BigInt = 0;
+    for i in 0..rows.len() {
+        let y: BigInt = rows[i].value;
+        if i == 0 || y < low {
+            add(&mut out, i)?;
+            low = y;
+        }
+    }
+    Ok(out)
+}
+
+fn part(x: &[BigInt], j: usize) -> BigInt {
+    if j < x.len() { x[j] } else { 0 }
+}
+
+/// Whether some row lies farther from `origin` than `end` on the same side of axis `j`.
+fn farther(rows: &[Observation], origin: BigInt, end: BigInt, j: usize) -> bool {
+    for i in 0..rows.len() {
+        let d: BigInt = part(&rows[i].input, j) - origin;
+        if (end > 0 && d > end) || (end < 0 && d < end) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How often the records more than doubled the distance to `origin` along axis `j`.
+fn doublings(rows: &[Observation], chosen: &[usize], origin: BigInt, j: usize) -> usize {
+    let mut steps: usize = 0;
+    let mut last: BigInt = 0;
+    for k in 0..chosen.len() {
+        let i: usize = chosen[k];
+        if i < rows.len() {
+            let d: BigInt = abs(part(&rows[i].input, j) - origin);
+            if d > last * 2 {
+                steps = steps +% 1;
+                last = d;
+            }
+        }
+    }
+    steps
+}
+
+/// The improvements along axis `j`, or 0 where the best input does not lead an open side.
+fn falling(r: &Run, chosen: &[usize], j: usize) -> Result<usize, Halt> {
+    let at = coordinate(&r, r.best, j)?;
+    if j >= r.origin.len() || j >= r.bounds.len() {
+        return Err(lost());
+    }
+    let origin: BigInt = r.origin[j];
+    let end: BigInt = at - origin;
+    let (lo, hi) = r.bounds[j];
+    let side: Option<BigInt> = if end < 0 { lo } else { hi };
+    if end == 0 || side != None || farther(&r.observations, origin, end, j) {
+        return Ok(0);
+    }
+    Ok(doublings(&r.observations, &chosen, origin, j))
+}
+
+pub fn descent(r: &Run) -> Result<Option<Descent>, Halt> {
+    if r.axes.len() == 0 {
+        return Ok(None);
+    }
+    let chosen = records(&r.observations)?;
+    let mut most: usize = 0;
+    let mut axes: Vec<usize> = vec_new();
+    for a in 0..r.axes.len() {
+        let j: usize = r.axes[a];
+        let steps = falling(&r, &chosen, j)?;
+        if steps >= 4 {
+            if steps > most {
+                most = steps;
+            }
+            add(&mut axes, j)?;
+        }
+    }
+    if most > 0 { Ok(Some(Descent { steps: most, axes: axes })) } else { Ok(None) }
+}

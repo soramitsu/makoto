@@ -1,0 +1,427 @@
+use ml_log::log2;
+use ml_real::frexp;
+use ml_vec::filled;
+
+/// The numbers that `forward` keeps for each knot: the matrix `t` that takes the state of the
+/// next knot to this one, by rows, the state `u` that belongs to 0 at the next knot, and the
+/// variances `n` that the next state does not explain.
+const KEPT: usize = 9;
+
+/// The square root of 12.
+const ROOT_12: f64 = 3.4641016151377544;
+
+#[derive(Copy)]
+struct Rotation {
+    c: f64,
+    s: f64,
+    r: f64,
+}
+
+/// The rotation that takes `(a, b)` to `(r, 0)`.
+fn rotation(a: f64, b: f64) -> Rotation {
+    let r = f64_sqrt(a * a + b * b);
+    if r > 0.0 {
+        Rotation { c: a / r, s: b / r, r: r }
+    } else {
+        Rotation { c: 1.0, s: 0.0, r: 0.0 }
+    }
+}
+
+fn rates(gaps: &[f64], first: &mut [f64], second: &mut [f64])
+    ensures first.len() == old(first).len()
+    ensures second.len() == old(second).len()
+{
+    for k in 0..gaps.len() {
+        if gaps[k] > 0.0 && k < first.len() && k < second.len() {
+            first[k] = 1.0 / f64_sqrt(gaps[k]);
+            second[k] = ROOT_12 * first[k] / gaps[k];
+        }
+    }
+}
+
+fn roots_of(v: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..v.len() {
+        if k < out.len() {
+            out[k] = f64_sqrt(v[k]);
+        }
+    }
+}
+
+pub fn system(p: &Points) -> Result<System, Error> {
+    let m = p.xs.len();
+    let mut first = filled(m, 0.0)?;
+    let mut second = filled(m, 0.0)?;
+    let mut roots = filled(m, 0.0)?;
+    rates(&p.gaps, &mut first, &mut second);
+    roots_of(&p.sums, &mut roots);
+    let gaps = ml_vec::copied(&p.gaps)?;
+    let means = ml_vec::copied(&p.means)?;
+    Ok(System { gaps: gaps, first: first, second: second, roots: roots, means: means })
+}
+
+/// The product of the pivots with its exponent apart.
+#[derive(Copy)]
+struct Product {
+    part: f64,
+    exponent: f64,
+}
+
+fn times(p: Product, x: f64) -> Product {
+    let y = p.part * x;
+    if y > 1e-90 && y < 1e90 {
+        return Product { part: y, exponent: p.exponent };
+    }
+    let s = frexp(y);
+    Product { part: s.fraction, exponent: p.exponent + s.exponent as f64 }
+}
+
+/// The equations about one knot that the knots before it leave: `a g + b s = p` and `d s = q`.
+#[derive(Copy)]
+struct Front {
+    a: f64,
+    b: f64,
+    d: f64,
+    p: f64,
+    q: f64,
+    /// The squares that no unknown can take away.
+    rest: f64,
+}
+
+/// Add the equation `root g = root y` of the rows at the knot.
+fn absorbed(f: Front, root: f64, y: f64) -> Front {
+    let one = rotation(f.a, root);
+    let e = -(one.s * f.b);
+    let z = root * y;
+    let two = rotation(f.d, e);
+    let eq = one.c * z - one.s * f.p;
+    let left = two.c * eq - two.s * f.q;
+    Front {
+        a: one.r,
+        b: one.c * f.b,
+        d: two.r,
+        p: one.c * f.p + one.s * z,
+        q: two.c * f.q + two.s * eq,
+        rest: f.rest + left * left,
+    }
+}
+
+/// Write the numbers of a knot from its two finished equations, `r11 g + r12 s + c1 = z1` and
+/// `r22 s + c2 = z2`, where `c1` and `c2` are the parts of the next knot.
+fn keep(out: &mut [f64], f: Front, c11: f64, c12: f64, c21: f64, c22: f64)
+    ensures out.len() == old(out).len()
+{
+    if out.len() == KEPT {
+        let i1 = 1.0 / f.a;
+        let i2 = 1.0 / f.d;
+        let t21 = c21 * i2;
+        let t22 = c22 * i2;
+        let u2 = f.q * i2;
+        let e = -(f.b * i1 * i2);
+        out[0] = (c11 - f.b * t21) * i1;
+        out[1] = (c12 - f.b * t22) * i1;
+        out[2] = t21;
+        out[3] = t22;
+        out[4] = (f.p - f.b * u2) * i1;
+        out[5] = u2;
+        out[6] = i1 * i1 + e * e;
+        out[7] = e * i2;
+        out[8] = i2 * i2;
+    }
+}
+
+/// Write the equations that the data up to a knot leave for it.
+fn note(out: &mut [f64], f: Front)
+    ensures out.len() == old(out).len()
+{
+    if out.len() == ARRIVALS {
+        out[0] = f.a;
+        out[1] = f.b;
+        out[2] = f.d;
+        out[3] = f.p;
+        out[4] = f.q;
+    }
+}
+
+fn pass(
+    gaps: &[f64],
+    first: &[f64],
+    second: &[f64],
+    roots: &[f64],
+    means: &[f64],
+    root: f64,
+    kept: &mut [f64],
+    arrivals: &mut [f64],
+) -> Forward
+    ensures kept.len() == old(kept).len()
+    ensures arrivals.len() == old(arrivals).len()
+{
+    let m = gaps.len();
+    if first.len() != m || second.len() != m || roots.len() != m || means.len() != m {
+        return Forward { least: 0.0 / 0.0, half_log: 0.0 / 0.0 };
+    }
+    let mut f = Front { a: 0.0, b: 0.0, d: 0.0, p: 0.0, q: 0.0, rest: 0.0 };
+    let mut product = Product { part: 1.0, exponent: 0.0 };
+    for k in 0..m
+        invariant kept.len() == old(kept).len() && arrivals.len() == old(arrivals).len()
+    {
+        f = absorbed(f, roots[k], means[k]);
+        let own = ARRIVALS *% k;
+        if arrivals.len() >= ARRIVALS && own <= arrivals.len() - ARRIVALS {
+            note(&mut arrivals[own..own + ARRIVALS], f);
+        }
+        let at = KEPT *% k;
+        if kept.len() < KEPT || at > kept.len() - KEPT {
+            break;
+        }
+        if k + 1 == m {
+            product = times(product, f.a * f.d);
+            keep(&mut kept[at..at + KEPT], f, 0.0, 0.0, 0.0, 0.0);
+            break;
+        }
+        // The equations between this knot and the next one:
+        // t (g1 + e b1 - g2 + e b2) = 0 and o (b2 - b1) = 0.
+        let t = root * second[k];
+        let o = root * first[k];
+        let te = 0.5 * t * gaps[k];
+        // Take g1 out of the first one.
+        let x = rotation(f.a, t);
+        let c11 = -(x.s * t);
+        let c12 = x.s * te;
+        let a2 = x.c * te - x.s * f.b;
+        let a3 = -(x.c * t);
+        let a4 = x.c * te;
+        let ap = -(x.s * f.p);
+        // Take b1 out of what is left of it.
+        let y = rotation(f.d, a2);
+        let r3 = y.s * a3;
+        let r4 = y.s * a4;
+        let rq = y.c * f.q + y.s * ap;
+        let u3 = y.c * a3;
+        let u4 = y.c * a4;
+        let up = y.c * ap - y.s * f.q;
+        // Take b1 out of the second one.
+        let z = rotation(y.r, -o);
+        let done = Front {
+            a: x.r,
+            b: x.c * f.b + x.s * te,
+            d: z.r,
+            p: x.c * f.p,
+            q: z.c * rq,
+            rest: f.rest,
+        };
+        let v3 = -(z.s * r3);
+        let v4 = z.c * o - z.s * r4;
+        let vp = -(z.s * rq);
+        product = times(product, done.a * done.d);
+        keep(&mut kept[at..at + KEPT], done, c11, c12, z.c * r3, z.c * r4 + z.s * o);
+        // The two equations left are about the next knot. Bring them to triangular form.
+        let n = rotation(u3, v3);
+        f = Front {
+            a: n.r,
+            b: n.c * u4 + n.s * v4,
+            d: n.c * v4 - n.s * u4,
+            p: n.c * up + n.s * vp,
+            q: n.c * vp - n.s * up,
+            rest: f.rest,
+        };
+    }
+    Forward { least: f.rest, half_log: product.exponent + log2(f64_abs(product.part)) }
+}
+
+pub fn forward(s: &System, root: f64, kept: &mut [f64], arrivals: &mut [f64]) -> Forward {
+    pass(&s.gaps, &s.first, &s.second, &s.roots, &s.means, root, &mut kept, &mut arrivals)
+}
+
+/// The state at a knot and its variances.
+#[derive(Copy)]
+struct State {
+    g: f64,
+    b: f64,
+    gg: f64,
+    gb: f64,
+    bb: f64,
+    /// Its covariances with the next state.
+    g_g: f64,
+    g_b: f64,
+    b_g: f64,
+    b_b: f64,
+}
+
+fn nothing() -> State {
+    State { g: 0.0, b: 0.0, gg: 0.0, gb: 0.0, bb: 0.0, g_g: 0.0, g_b: 0.0, b_g: 0.0, b_b: 0.0 }
+}
+
+/// The state at a knot from that at the next one and the nine numbers `t`.
+fn before(t: &[f64], s: State) -> State {
+    if t.len() != KEPT {
+        return nothing();
+    }
+    let x11 = t[0] * s.gg + t[1] * s.gb;
+    let x12 = t[0] * s.gb + t[1] * s.bb;
+    let x21 = t[2] * s.gg + t[3] * s.gb;
+    let x22 = t[2] * s.gb + t[3] * s.bb;
+    State {
+        g: t[4] - (t[0] * s.g + t[1] * s.b),
+        b: t[5] - (t[2] * s.g + t[3] * s.b),
+        gg: t[6] + (x11 * t[0] + x12 * t[1]),
+        gb: t[7] + (x11 * t[2] + x12 * t[3]),
+        bb: t[8] + (x21 * t[2] + x22 * t[3]),
+        g_g: -x11,
+        g_b: -x12,
+        b_g: -x21,
+        b_b: -x22,
+    }
+}
+
+/// The sums over the rows of all knots.
+fn gathered(start: &[usize], ys: &[f64], ws: &[f64], kept: &[f64]) -> Measure {
+    let mut sums = Measure { freedom: 0.0, squares: 0.0, deleted: 0.0 };
+    let mut s = nothing();
+    if start.len() > 0 && ws.len() == ys.len() {
+        let m = start.len() - 1;
+        for i in 0..m {
+            let k = m - 1 - i;
+            let at = KEPT *% k;
+            if kept.len() < KEPT || at > kept.len() - KEPT {
+                break;
+            }
+            s = before(&kept[at..at + KEPT], s);
+            let (a, b) = (start[k], start[k + 1]);
+            if a <= b && b <= ys.len() {
+                for j in a..b {
+                    let h = ws[j] * s.gg;
+                    let r = ys[j] - s.g;
+                    let d = r / (1.0 - h);
+                    sums.freedom = sums.freedom + h;
+                    sums.squares = sums.squares + ws[j] * r * r;
+                    if ws[j] > 0.0 {
+                        sums.deleted = sums.deleted + ws[j] * d * d;
+                    }
+                }
+            }
+        }
+    }
+    sums
+}
+
+pub fn measure(p: &Points, kept: &[f64]) -> Measure {
+    gathered(&p.start, &p.ys, &p.ws, &kept)
+}
+
+fn put(out: &mut [f64], s: State)
+    ensures out.len() == old(out).len()
+{
+    if out.len() == SPREAD {
+        out[0] = s.gg;
+        out[1] = s.gb;
+        out[2] = s.bb;
+        out[3] = s.g_g;
+        out[4] = s.g_b;
+        out[5] = s.b_g;
+        out[6] = s.b_b;
+    }
+}
+
+pub fn trace(kept: &[f64], values: &mut [f64], slopes: &mut [f64], spread: &mut [f64]) {
+    let m = values.len();
+    let mut s = nothing();
+    if slopes.len() != m {
+        return;
+    }
+    for i in 0..m
+        invariant m == values.len() && m == slopes.len()
+        invariant values.len() == old(values).len() && slopes.len() == old(slopes).len()
+        invariant spread.len() == old(spread).len()
+    {
+        let k = m - 1 - i;
+        let at = KEPT *% k;
+        let to = SPREAD *% k;
+        if kept.len() < KEPT || at > kept.len() - KEPT {
+            break;
+        }
+        if spread.len() < SPREAD || to > spread.len() - SPREAD {
+            break;
+        }
+        s = before(&kept[at..at + KEPT], s);
+        values[k] = s.g;
+        slopes[k] = s.b;
+        put(&mut spread[to..to + SPREAD], s);
+    }
+}
+
+/// A second derivative and the size of its rounding error in units of 2^-53.
+#[derive(Copy)]
+struct Bend {
+    value: f64,
+    size: f64,
+}
+
+/// The second derivative at a knot from what the data up to it leave open. How the least sum of
+/// squares of these data changes with the slope at the knot is `2 penalty` times the second
+/// derivative there. Close knots do no harm to this.
+fn by_balance(v: &[f64], g: f64, b: f64, root: f64) -> Bend {
+    if v.len() != ARRIVALS {
+        return Bend { value: 0.0, size: 1.0 / 0.0 };
+    }
+    let one = v[0] * g + v[1] * b - v[3];
+    let two = v[2] * b - v[4];
+    let most = f64_abs(v[1]) * (f64_abs(v[0] * g) + f64_abs(v[1] * b) + f64_abs(v[3]))
+        + f64_abs(v[2]) * (f64_abs(v[2] * b) + f64_abs(v[4]));
+    Bend { value: (v[1] * one + v[2] * two) / root / root, size: most / root / root }
+}
+
+/// The second derivative at an end of a gap `h`, from the values and slopes at both ends. `h` is
+/// negative when the other end is to the left.
+fn by_gap(g: f64, b: f64, other_g: f64, other_b: f64, h: f64) -> Bend {
+    let near = 4.0 * b + 2.0 * other_b;
+    let value = (6.0 * ((other_g - g) / h) - near) / h;
+    let size = (6.0 * (f64_abs(other_g) + f64_abs(g)) / f64_abs(h) + f64_abs(near)) / f64_abs(h);
+    Bend { value: value, size: size }
+}
+
+fn better(a: Bend, b: Bend) -> Bend {
+    if b.size < a.size { b } else { a }
+}
+
+pub fn curvature(
+    s: &System,
+    root: f64,
+    arrivals: &[f64],
+    values: &[f64],
+    slopes: &[f64],
+    bends: &mut [f64],
+) {
+    let m = values.len();
+    if slopes.len() != m || s.gaps.len() != m || bends.len() != m || !(root < 1e30) {
+        return;
+    }
+    for k in 0..m
+        invariant slopes.len() == m && s.gaps.len() == m && bends.len() == m
+        invariant bends.len() == old(bends).len()
+    {
+        let at = ARRIVALS *% k;
+        if k == 0 || k + 1 >= m || arrivals.len() < ARRIVALS || at > arrivals.len() - ARRIVALS {
+            continue;
+        }
+        let (g, b) = (values[k], slopes[k]);
+        let mut v = by_balance(&arrivals[at..at + ARRIVALS], g, b, root);
+        v = better(v, by_gap(g, b, values[k + 1], slopes[k + 1], s.gaps[k]));
+        v = better(v, by_gap(g, b, values[k - 1], slopes[k - 1], -s.gaps[k - 1]));
+        bends[k] = v.value;
+    }
+}
+
+pub fn roughness(s: &System, bends: &[f64]) -> f64 {
+    let mut total = 0.0;
+    for k in 0..bends.len() {
+        if k + 1 < bends.len() && k < s.gaps.len() {
+            let (a, b) = (bends[k], bends[k + 1]);
+            // a^2 + a b + b^2
+            let half = a + 0.5 * b;
+            total = total + s.gaps[k] * (half * half + 0.75 * b * b) / 3.0;
+        }
+    }
+    total
+}

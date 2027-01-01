@@ -1,0 +1,238 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_crc;
+mod ml_deflate;
+mod ml_error;
+mod ml_files;
+mod ml_fontfile;
+mod ml_fontfile_bytes;
+mod ml_fontfile_cff;
+mod ml_fontfile_characters;
+mod ml_fontfile_charstring;
+mod ml_fontfile_container;
+mod ml_fontfile_glyf;
+mod ml_fontfile_metrics;
+mod ml_fontfile_names;
+mod ml_fontfile_outline;
+mod ml_fontfile_pairs;
+mod ml_fontfile_stack;
+mod ml_fontfile_subset;
+mod ml_fontfile_used;
+mod ml_huffman;
+mod ml_pdf;
+mod ml_plot;
+mod ml_plot_compose;
+mod ml_plot_gallery;
+mod ml_plot_raster;
+mod ml_plot_scale;
+mod ml_plot_theme;
+mod ml_png;
+mod ml_raster;
+mod ml_raster_band;
+mod ml_raster_blend;
+mod ml_raster_cell;
+mod ml_raster_fill;
+mod ml_raster_line;
+mod ml_raster_mark;
+mod ml_raster_page;
+mod ml_raster_picture;
+mod ml_raster_stroke;
+mod ml_raster_trace;
+mod ml_raster_type;
+mod ml_scene;
+mod ml_typeface;
+mod ml_typeface_load;
+mod ml_zlib;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_label_fonts::Loaded;
+use ml_plot::Figure;
+use ml_scene::Scene;
+use ml_typeface_load::load;
+use ml_vec::push;
+
+/// Write figures of the gallery to the directory that is argument 1: all of them, or that with the
+/// number in argument 2. `figure-07.png` has the pixels per inch of argument 3, or 100.
+///
+/// Arguments 4 to 15 are font files for the standard faces in the order of `ml_font_face::Face`. `-`
+/// leaves a face without one, and 41 in argument 2 stands for all figures. With fonts, `figure-07.png`
+/// and `figure-07.pdf` are laid out in them, and `standard-07.png` and `standard-07.pdf` in the standard
+/// fonts. Without the directory nothing is done.
+fn main() -> u8
+    uses fs, io, env, alloc
+{
+    let mut r = Report::new();
+    let done = work(&mut r);
+    if let Err(e) = done {
+        print_str("failed with status ");
+        print_uint(status(e) as u64);
+        println();
+        return status(e);
+    }
+    r.finish()
+}
+
+fn work(r: &mut Report) -> Result<(), Error>
+    uses fs, io, env, alloc
+{
+    let mut ppi: f64 = 100.0;
+    if let Some(n) = number(3) {
+        ppi = n as% f64;
+    }
+    let one = number(2);
+    let place = argument(1);
+    let fonts = loaded()?;
+    match place {
+        Ok(directory) => figures(one, &directory, ppi, &fonts, &mut r),
+        Err(_) => Ok(()),
+    }
+}
+
+fn figures(
+    one: Option<usize>,
+    directory: &[u8],
+    ppi: f64,
+    fonts: &[Loaded],
+    r: &mut Report,
+) -> Result<(), Error>
+    uses fs, io, alloc
+{
+    let every = one == None || one == Some(41);
+    if let Some(n) = one {
+        if !every {
+            return figure(n, &directory, ppi, &fonts, &mut r);
+        }
+    }
+    for n in 0..ml_plot_gallery::COUNT {
+        figure(n, &directory, ppi, &fonts, &mut r)?;
+    }
+    Ok(())
+}
+
+/// The fonts of the arguments from 4 on.
+fn loaded() -> Result<Vec<Loaded>, Error>
+    uses fs, env, alloc
+{
+    let mut fonts: Vec<Loaded> = vec_new();
+    for k in 0..12usize {
+        let given = argument(4 + k);
+        match given {
+            Ok(path) => read(&path, k, &mut fonts)?,
+            Err(_) => {}
+        }
+    }
+    Ok(fonts)
+}
+
+fn read(path: &[u8], face: usize, fonts: &mut Vec<Loaded>) -> Result<(), Error>
+    uses fs, alloc
+{
+    if path.len() < 2 {
+        return Ok(());
+    }
+    let data = read_file(&path)?;
+    let mut l = load(data, 0)?;
+    if face < 12 {
+        l.instead[face] = true;
+    }
+    push(&mut fonts, l)
+}
+
+/// Argument `i` as a whole number.
+fn number(i: usize) -> Option<usize>
+    uses env, alloc
+{
+    let given = argument(i);
+    match given {
+        Ok(text) => parsed(&text),
+        Err(_) => None,
+    }
+}
+
+fn parsed(text: &[u8]) -> Option<usize> {
+    let mut n: usize = 0;
+    for k in 0..text.len() {
+        let d = text[k];
+        if d < 48 || d > 57 || n > 1000000 {
+            return None;
+        }
+        n = n *% 10 +% (d - 48) as usize;
+    }
+    if text.len() == 0 { None } else { Some(n) }
+}
+
+/// `directory/STEM-NN` and an ending.
+fn name(directory: &[u8], stem: &[u8], n: usize, ending: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&directory);
+    b.byte(47);
+    b.text(&stem);
+    b.byte(45);
+    b.byte(48 +% ((n / 10) % 10) as% u8);
+    b.byte(48 +% (n % 10) as% u8);
+    b.text(&ending);
+    if b.full {
+        return Err(Error::Memory);
+    }
+    let made = mem_replace(&mut b.data, vec_new());
+    Ok(made)
+}
+
+fn figure(n: usize, directory: &[u8], ppi: f64, fonts: &[Loaded], r: &mut Report) -> Result<
+    (),
+    Error,
+>
+    uses fs, io, alloc
+{
+    let mut f = ml_plot_gallery::figure(n)?;
+    let mut title = Buffer::new();
+    title.text("Figure ");
+    title.uint(n as u64);
+    f.describe(&title.data, "Größe in µm\nof the gallery");
+    let path = name(&directory, "figure", n, ".png")?;
+    if fonts.len() == 0 {
+        let lost = ml_plot_raster::png(&f, &path, ppi)?;
+        tell("figure ", n, lost.len(), 0);
+        r.expect("written", true);
+        return Ok(());
+    }
+    let o = ml_plot_raster::png_in(&f, &fonts, &path, ppi)?;
+    tell("figure ", n, o.lost.len(), o.named.len());
+    let scene = f.scene_in(&fonts)?;
+    let file = name(&directory, "figure", n, ".pdf")?;
+    document(&scene, &fonts, &file)?;
+    let other = name(&directory, "standard", n, ".png")?;
+    let q = ml_plot_raster::png_standard(&f, &fonts, &other, ppi)?;
+    tell("standard ", n, q.lost.len(), q.named.len());
+    let same = f.scene()?;
+    let last = name(&directory, "standard", n, ".pdf")?;
+    document(&same, &fonts, &last)?;
+    r.expect("written", true);
+    Ok(())
+}
+
+fn document(scene: &Scene, fonts: &[Loaded], path: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let choice = ml_pdf::options();
+    let d = ml_pdf::write_in(&scene, &fonts, &choice)?;
+    write_file(&path, &d.bytes)?;
+    Ok(())
+}
+
+fn tell(what: &[u8], n: usize, lost: usize, named: usize)
+    uses io
+{
+    print_bytes(&what);
+    print_uint(n as u64);
+    print_str(" losses ");
+    print_uint(lost as u64);
+    print_str(" runs without a font ");
+    print_uint(named as u64);
+    println();
+}

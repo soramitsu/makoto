@@ -1,0 +1,99 @@
+// The few HTTP/1.1 head operations of the opening handshake.
+use link::receive;
+use link::WAIT_MS;
+
+fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Read until the empty line after a head. The bytes may go past it.
+pub fn read_head(h: i64) -> Vec<u8> uses net, time, alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut open = true;
+    while open {
+        let got = receive(h, &mut out, WAIT_MS);
+        let end = head_end(&out);
+        open = got > 0 && end == 0;
+    }
+    return out;
+}
+
+/// The offset after the empty line, or zero without one.
+pub fn head_end(raw: &[u8]) -> usize {
+    let mut i = 3usize;
+    while i < raw.len()
+        decreases raw.len() - i
+    {
+        if raw[i] == 10 && raw[i - 1] == 13 && raw[i - 2] == 10 && raw[i - 3] == 13 { return i + 1; }
+        i += 1;
+    }
+    0
+}
+
+fn line_end(raw: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < raw.len() && raw[i] != 13
+        decreases raw.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The first line of the head is exactly this text.
+pub fn status_is(raw: &[u8], want: &[u8]) -> bool {
+    let end = line_end(&raw, 0);
+    if end != want.len() { return false; }
+    for i in 0usize..end {
+        if raw[i] != want[i] { return false; }
+    }
+    true
+}
+
+/// The bounds of the last value of a field, without spaces around it. The
+/// name must be in lower case. Both bounds are zero when there is no field.
+pub fn field(raw: &[u8], name: &[u8]) -> [usize; 2] {
+    let mut found = [0usize; 2];
+    let stop = head_end(&raw);
+    let first = line_end(&raw, 0);
+    let mut at = first + 2;
+    while at < stop
+        decreases stop - at
+    {
+        let end = line_end(&raw, at);
+        if end - at > name.len() && raw[at + name.len()] == 58 {
+            let mut equal = true;
+            for i in 0usize..name.len() {
+                let b = lower(raw[at + i]);
+                if b != name[i] { equal = false; }
+            }
+            if equal {
+                let mut from = at + name.len() + 1;
+                let mut to = end;
+                while from < to && raw[from] == 32 { from += 1; }
+                while to > from && raw[to - 1] == 32 { to -= 1; }
+                found = [from, to];
+            }
+        }
+        at = end + 2;
+    }
+    found
+}
+
+pub fn has(raw: &[u8], name: &[u8]) -> bool {
+    let at = field(&raw, &name);
+    at[1] > 0
+}
+
+/// The field has this value. `fold` ignores the case of letters, and the
+/// wanted value is then in lower case.
+pub fn field_is(raw: &[u8], name: &[u8], want: &[u8], fold: bool) -> bool {
+    let at = field(&raw, &name);
+    if at[1] == 0 || at[1] - at[0] != want.len() { return false; }
+    for i in 0usize..want.len() {
+        let b = raw[at[0] + i];
+        let folded = lower(b);
+        if b != want[i] && !(fold && folded == want[i]) { return false; }
+    }
+    true
+}

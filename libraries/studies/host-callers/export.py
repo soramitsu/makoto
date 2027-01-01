@@ -42,7 +42,8 @@ def main():
     parser.add_argument("destination", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--original", action="store_true", help="reproduce the earlier modular baseline")
-    mode.add_argument("--vectors", action="store_true", help="check legacy finite vectors with 0.2 scratch allocation")
+    mode.add_argument("--vectors", type=Path, metavar="EQUATIONS",
+                      help="attach the finite vectors written by contracts/equations.sh")
     mode.add_argument("--modular-contracts", action="store_true", help="strengthen the /4 contracts (default)")
     mode.add_argument("--closed-tests", action="store_true",
                         help=f"select {CLOSED_TESTS} for the trial root only (default {MODULAR})")
@@ -64,7 +65,7 @@ def main():
             contracts.apply_patches(stage, contracts.HERE / "scratch")
             if args.vectors:
                 expected = contracts.inventory()[args.package]
-                if contracts.attach(stage, contracts.equations()) != (expected["functions"], expected["vectors"]):
+                if contracts.attach(stage, contracts.equations(args.vectors)) != (expected["functions"], expected["vectors"]):
                     raise ValueError(f"Unexpected vector count for {args.package}")
             if args.closed_tests:
                 select_closed_tests(stage, args.package)

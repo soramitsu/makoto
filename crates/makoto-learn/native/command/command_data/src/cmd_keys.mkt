@@ -1,0 +1,119 @@
+use cmd_json::{Reason, explain, parse, start};
+use cmd_rows::{beginning, refused};
+use cmd_table::{entry_at, wrong};
+use cmd_value::{Value, tag, unsigned};
+use learn_failure::put;
+
+/// JSON values in the file. One of 1 MiB cannot hold more.
+const VALUES: usize = 1048576;
+const MOST: usize = 65535;
+
+/// Refuse the first value of another form than `[1, 2, 3]`, in the order of the text.
+fn formed(s: &[u8], v: &Value, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if v.nodes.len() == 0 {
+        return true;
+    }
+    let from = beginning(&s);
+    if tag(&v, 0) != 7 {
+        wrong(&s, &v, 0, from, "a sequence", &mut why);
+        return false;
+    }
+    for k in 1..v.nodes.len()
+        invariant v.nodes.len() > 0 && why.data.len() >= old(why).data.len()
+    {
+        let fine = match unsigned(&v, k) {
+            Some(x) => x <= u32::MAX as u64,
+            None => false,
+        };
+        if !fine {
+            // Every value before it was a number, which is one node.
+            refused(&s, &v, k, entry_at(&s, from, k - 1), "u32", &mut why);
+            return false;
+        }
+    }
+    true
+}
+
+fn read(s: &[u8], why: &mut Buffer) -> Option<Vec<u32>>
+    uses alloc
+{
+    let done = parse(&s, VALUES);
+    let v = match done {
+        Ok(v) => v,
+        Err(e) => {
+            if e.reason == Reason::Memory {
+                why.full = true;
+                return None;
+            }
+            why.text("--keys requires a JSON array of u32 values: ");
+            let x = start(&s, VALUES);
+            let fine = formed(&s, &x.value, &mut why);
+            if fine {
+                explain(&s, e, &mut why);
+            }
+            return None;
+        }
+    };
+    let mut reason = Buffer::new();
+    let fine = formed(&s, &v, &mut reason);
+    if !fine {
+        why.text("--keys requires a JSON array of u32 values: ");
+        why.text(&reason.data);
+        why.full = why.full || reason.full;
+        return None;
+    }
+    let mut out: Vec<u32> = vec_new();
+    let mut sorted = true;
+    let mut last: u32 = 0;
+    for k in 0..v.nodes.len() {
+        if k > 0 {
+            let x: u32 = match unsigned(&v, k) {
+                Some(x) => if x <= u32::MAX as u64 { x as u32 } else { 0 },
+                None => 0,
+            };
+            sorted = sorted && last <= x;
+            last = x;
+            let done = put(&mut out, x);
+            match done {
+                Ok(_) => {}
+                Err(_) => {
+                    why.full = true;
+                    return None;
+                }
+            }
+        }
+    }
+    if out.len() == 0 || out.len() > MOST || !sorted {
+        why.text("--keys requires 1 to 65535 non-decreasing u32 keys");
+        return None;
+    }
+    Some(out)
+}
+
+pub fn keys(s: &[u8], why: &mut Buffer) -> Option<Vec<u32>> {
+    let mut reason = Buffer::new();
+    let made = read(&s, &mut reason);
+    why.text(&reason.data);
+    if reason.full {
+        why.full = true;
+    }
+    made
+}
+
+pub fn untied(keys: &[u32]) -> Result<Vec<(u32, usize)>, Failure> {
+    let mut out: Vec<(u32, usize)> = vec_new();
+    for i in 0..keys.len()
+        invariant out.len() <= i
+    {
+        let x = keys[i];
+        let before = i > 0 && keys[i - 1] == x;
+        let behind = keys.len() - i > 1 && keys[i + 1] == x;
+        if !before && !behind {
+            put(&mut out, (x, i))?;
+        }
+    }
+    Ok(out)
+}

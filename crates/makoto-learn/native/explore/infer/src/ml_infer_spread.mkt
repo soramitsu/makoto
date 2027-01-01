@@ -1,0 +1,157 @@
+use ml_infer::Alternative;
+use ml_real::{INFINITY, pair_ldexp};
+use ml_stats_sums::{ZERO, collect, deviation, difference, larger, number, settled, unit};
+use ml_sum::{pair_add, pair_div, pair_mul, two_product, two_sum};
+
+pub fn no_spread() -> Spread {
+    Spread { size: 0, mean: ZERO, squares: ZERO }
+}
+
+pub fn common_unit(e: Extent, other: f64) -> i32 {
+    unit(larger(larger(e.low, e.high), other))
+}
+
+/// The first value as the origin of the others, so that equal values give exact zeros.
+fn origin(x: f64, factor: f64) -> Pair {
+    Pair { hi: factor * x, lo: 0.0 }
+}
+
+/// The spread from the sum of the differences from `c` and the sum of their squares, for a `c`
+/// that is close to the mean.
+fn finished(n: usize, c: Pair, sum: Pair, squares: Pair) -> Spread {
+    let s = settled(sum);
+    let less = pair_div(pair_mul(s, s), number(n));
+    Spread {
+        size: n,
+        mean: pair_add(c, pair_div(s, number(n))),
+        squares: difference(settled(squares), less),
+    }
+}
+
+/// The square of a difference, whose parts may overlap a little.
+fn square(d: Pair) -> Pair {
+    let p = two_product(d.hi, d.hi);
+    Pair { hi: p.hi, lo: p.lo + 2.0 * (d.hi * d.lo) }
+}
+
+fn all_equal(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] != xs[0] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn spread(xs: &[f64], factor: f64) -> Spread {
+    let n = xs.len();
+    if n == 0 {
+        return no_spread();
+    }
+    if all_equal(&xs) {
+        return Spread { size: n, mean: origin(xs[0], factor), squares: ZERO };
+    }
+    let mut total = ZERO;
+    for i in 0..n {
+        collect(&mut total, Pair { hi: factor * xs[i], lo: 0.0 });
+    }
+    let c = pair_div(settled(total), number(n));
+    let mut sum = ZERO;
+    let mut squares = ZERO;
+    for i in 0..n {
+        let d = deviation(factor * xs[i], c);
+        collect(&mut sum, d);
+        collect(&mut squares, square(d));
+    }
+    finished(n, c, sum, squares)
+}
+
+/// `factor * (x - y)` without an error.
+fn apart(x: f64, y: f64, factor: f64) -> Pair {
+    two_sum(factor * x, -(factor * y))
+}
+
+pub fn spread_of_differences(xs: &[f64], ys: &[f64], factor: f64) -> Spread {
+    let n = xs.len();
+    if n == 0 || ys.len() != n {
+        return no_spread();
+    }
+    let first = apart(xs[0], ys[0], factor);
+    let mut equal = true;
+    let mut total = ZERO;
+    for i in 0..n {
+        let d = apart(xs[i], ys[i], factor);
+        equal = equal && d.hi == first.hi && d.lo == first.lo;
+        collect(&mut total, d);
+    }
+    if equal {
+        return Spread { size: n, mean: first, squares: ZERO };
+    }
+    let c = pair_div(settled(total), number(n));
+    let mut sum = ZERO;
+    let mut squares = ZERO;
+    for i in 0..n {
+        let d = difference(apart(xs[i], ys[i], factor), c);
+        collect(&mut sum, d);
+        collect(&mut squares, square(d));
+    }
+    finished(n, c, sum, squares)
+}
+
+fn distance(x: f64, c: Pair) -> Pair {
+    let d = deviation(x, c);
+    if d.hi < 0.0 { Pair { hi: -d.hi, lo: -d.lo } } else { d }
+}
+
+pub fn spread_of_distances(xs: &[f64], factor: f64, c: Pair) -> Spread {
+    let n = xs.len();
+    if n == 0 {
+        return no_spread();
+    }
+    let first = distance(factor * xs[0], c);
+    let mut equal = true;
+    let mut total = ZERO;
+    for i in 0..n {
+        let d = distance(factor * xs[i], c);
+        equal = equal && d.hi == first.hi && d.lo == first.lo;
+        collect(&mut total, d);
+    }
+    if equal {
+        return Spread { size: n, mean: first, squares: ZERO };
+    }
+    let m = pair_div(settled(total), number(n));
+    let mut sum = ZERO;
+    let mut squares = ZERO;
+    for i in 0..n {
+        let d = difference(distance(factor * xs[i], c), m);
+        collect(&mut sum, d);
+        collect(&mut squares, square(d));
+    }
+    finished(n, m, sum, squares)
+}
+
+pub fn squared_error(s: Spread) -> Pair {
+    let n = s.size as% f64;
+    pair_div(s.squares, two_product(n, n - 1.0))
+}
+
+pub fn at_unit(p: Pair, k: i32) -> f64 {
+    pair_ldexp(p, k)
+}
+
+pub fn put_interval(r: &mut Test, o: Options, centre: Pair, margin: Pair, k: i32) {
+    r.estimate = at_unit(centre, k) + 0.0;
+    let low = at_unit(difference(centre, margin), k);
+    let high = at_unit(pair_add(centre, margin), k);
+    r.low = low;
+    r.high = high;
+    match o.alternative {
+        Alternative::TwoSided => {}
+        Alternative::Less => {
+            r.low = -INFINITY;
+        }
+        Alternative::Greater => {
+            r.high = INFINITY;
+        }
+    }
+}

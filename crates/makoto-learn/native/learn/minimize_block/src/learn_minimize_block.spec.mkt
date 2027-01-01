@@ -1,0 +1,103 @@
+use learn_failure::Failure;
+use learn_minimize_block_model::{Point, Surrogate};
+use learn_minimize_block_projection::Projection;
+use learn_minimize_block_strategy::Strategy;
+use learn_minimize_block_visited::Visited;
+
+/// From this many movable axes on, blocks can leave the choice of axes to the caller: Rust
+/// `block::BLOCK`.
+pub const FIRST_BLOCK: usize = 8;
+
+/// The projection search takes over from this many movable axes: Rust `block::PROJECTED`.
+pub const PROJECTED: usize = 288;
+
+/// Fit one group of coordinates at a time: Rust `block::Blocks`. Only measurements from that
+/// group enter the fit. Early responses guide the choice of probes.
+///
+/// A search measures the midpoint of the box and its two corners, in this order, and then asks
+/// `next` for every further input until `next` has none. After an input that `next` did not
+/// propose, `restart` must be called first. Boxes of `PROJECTED` or more movable axes change to a
+/// projection search when the first costs call for it.
+pub struct Blocks {
+    /// The movable axes in their random order. No axes with a positive `count` denote all of
+    /// them, until the initial order is drawn.
+    pub axes: Vec<usize>,
+    /// Whether all spans are equal and fit in a word. The caller has already checked this when
+    /// forming the corners.
+    pub uniform_word: bool,
+    pub slow_decay: Option<bool>,
+    /// The present group is `axes[first..until]`.
+    pub first: usize,
+    pub until: usize,
+    /// The number of sweeps over all axes with the present strategy, the running one included.
+    pub pass: usize,
+    pub strategy: Strategy,
+    pub alternative: Strategy,
+    pub failed_descent: bool,
+    pub plateau: bool,
+    pub allow_wide: bool,
+    pub probe_peak: f64,
+    /// The best point is allowed to change during a block. Keep the original anchor for the
+    /// one-sided differences and both trials on the fitted line.
+    pub anchor: usize,
+    /// The first row of the present group.
+    pub start: Option<usize>,
+    pub slope: f64,
+    pub ray: Vec<f64>,
+    pub projection: Option<Projection>,
+}
+
+/// The last measurement if just one axis changed in it.
+#[derive(Copy)]
+pub struct Probe {
+    /// The row that it changed.
+    pub anchor: usize,
+    pub axis: usize,
+}
+
+impl Blocks {
+    /// A search over `count` movable axes, or none when there are fewer than two. It takes the
+    /// list `axes`. An empty list with a positive count denotes all axes. The buffer then stays
+    /// empty until the initial order is known.
+    pub fn new(axes: &mut Vec<usize>, count: usize, uniform_word: bool) -> Option<Blocks>
+        ensures count <= 1 ==> axes@ == old(axes)@;
+
+    /// The number of movable axes.
+    pub fn count(&self) -> usize;
+
+    /// Whether every group had its turn at the current scale.
+    pub fn pass_over(&self) -> bool;
+
+    /// Continue from another incumbent. Pass zero returns to coarse probes. The answer is the
+    /// pass that was left.
+    pub fn reopen(&mut self, pass: usize) -> usize;
+
+    /// The anchor and axis of the last of `count` measurements if just one axis changed. `best`
+    /// is the row of the incumbent before it.
+    pub fn probed(&self, count: usize, best: usize) -> Option<Probe>;
+
+    /// Forget the present group, because the last measurement was not one that `next` proposed.
+    pub fn restart(&mut self);
+
+    /// Judge the last group and choose the strategy of the next one. `next` does this before it
+    /// starts a group.
+    pub fn review(&mut self, model: &Surrogate, best: usize);
+
+    /// Start the next group at the incumbent `best`, after `count` measurements in a box with
+    /// `dimension` coordinates. A new sweep shuffles the axes. Rust keeps this private. It is
+    /// public here for the test of the order.
+    pub fn begin(&mut self, best: usize, count: usize, rng: &mut u64, dimension: usize) -> Result<
+        (),
+        Failure,
+    >
+        uses alloc;
+
+    /// The next input to measure, or none when the present group shows no direction. `best` is
+    /// the row of the incumbent, `rng` the generator of the search and `seen` the index of all
+    /// rows in `model`.
+    pub fn next(&mut self, model: &Surrogate, best: usize, rng: &mut u64, seen: &Visited) -> Result<
+        Option<Point>,
+        Failure,
+    >
+        uses alloc;
+}

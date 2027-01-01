@@ -1,0 +1,264 @@
+use ml_impute_data::check;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{cell_fits, read_column, write_row};
+use ml_matrix_gram::gram;
+use ml_real::is_finite;
+use ml_stats::Estimate;
+use ml_stats_moments::{mean_of, moments_present, standard_deviation_of};
+use ml_vec::{copied, filled, push, row_fits};
+use ml_vector::add_scaled;
+
+/// The most columns of a design.
+const MOST: usize = 1000000;
+
+fn empty_design(d: &Data) -> Result<Design, Error>
+    uses alloc
+{
+    let z = zeros(0, 0)?;
+    let levels = copied(&d.levels)?;
+    Ok(
+        Design {
+            z: z,
+            first: vec_new(),
+            count: vec_new(),
+            centre: vec_new(),
+            scale: vec_new(),
+            levels: levels,
+        },
+    )
+}
+
+/// Note the units of a column of numbers.
+fn push_units(x: &[f64], o: &mut Design) -> Result<(), Error>
+    uses alloc
+{
+    let m = moments_present(&x)?;
+    let centre = mean_of(m)?;
+    let s = standard_deviation_of(m, Estimate::Population)?;
+    if !is_finite(centre) || !is_finite(s) {
+        return Err(Error::Domain);
+    }
+    push(&mut o.centre, centre)?;
+    push(&mut o.scale, if s > 0.0 { s } else { 0.0 })
+}
+
+/// Lay out the columns. The number of columns of `z`.
+fn lay_out(d: &Data, o: &mut Design) -> Result<usize, Error>
+    uses alloc
+{
+    check(&d)?;
+    let mut column = filled(d.x.rows, 0.0)?;
+    let mut width: usize = 1;
+    for j in 0..d.x.cols
+        invariant column.len() == d.x.rows && width <= MOST
+    {
+        let k = d.levels[j];
+        let own: usize = if k == 0 { 1 } else { k - 1 };
+        push(&mut o.first, width)?;
+        push(&mut o.count, own)?;
+        if k == 0 {
+            read_column(&d.x.data, d.x.rows, d.x.cols, j, &mut column);
+            push_units(&column, &mut o)?;
+        } else {
+            push(&mut o.centre, 0.0)?;
+            push(&mut o.scale, 1.0)?;
+        }
+        if own > MOST - width {
+            return Err(Error::Limit);
+        }
+        width = width + own;
+    }
+    Ok(width)
+}
+
+fn put_ones(z: &mut [f64], rows: usize, width: usize)
+    requires z.len() == rows * width && width > 0
+    ensures z.len() == old(z).len()
+{
+    for i in 0..rows {
+        proof {
+            cell_fits(i as int, 0, rows as int, width as int);
+        }
+        z[i * width] = 1.0;
+    }
+}
+
+pub fn design(d: &Data, x: &Matrix) -> Result<Design, Error> {
+    if !is_valid(&x) || x.rows != d.x.rows || x.cols != d.x.cols {
+        return Err(Error::Shape);
+    }
+    let mut o = empty_design(&d)?;
+    let width = lay_out(&d, &mut o)?;
+    if width == 0 {
+        return Err(Error::Shape);
+    }
+    let mut z = zeros(x.rows, width)?;
+    put_ones(&mut z.data, x.rows, width);
+    o.z = z;
+    let mut column = filled(x.rows, 0.0)?;
+    for j in 0..x.cols
+        invariant column.len() == x.rows
+    {
+        read_column(&x.data, x.rows, x.cols, j, &mut column);
+        set_column(&mut o, j, &column)?;
+    }
+    Ok(o)
+}
+
+/// Where column `j` of the table stands in `z`.
+#[derive(Copy)]
+struct Place {
+    first: usize,
+    count: usize,
+    centre: f64,
+    scale: f64,
+    levels: usize,
+}
+
+fn place(d: &Design, j: usize) -> Result<Place, Error>
+    ensures match result {
+        Ok(p) => p.first + p.count <= d.z.cols,
+        Err(_) => true,
+    }
+{
+    if j >= d.first.len() || j >= d.count.len() || j >= d.centre.len() || j >= d.scale.len() {
+        return Err(Error::Shape);
+    }
+    if j >= d.levels.len() || d.first[j] > d.z.cols || d.count[j] > d.z.cols - d.first[j] {
+        return Err(Error::Shape);
+    }
+    Ok(
+        Place {
+            first: d.first[j],
+            count: d.count[j],
+            centre: d.centre[j],
+            scale: d.scale[j],
+            levels: d.levels[j],
+        },
+    )
+}
+
+/// The value of design column `k` of a table column.
+fn coded(v: f64, p: Place, k: usize) -> f64 {
+    if p.levels > 0 {
+        return if v == k as% f64 + 1.0 { 1.0 } else { 0.0 };
+    }
+    if p.scale > 0.0 { (v - p.centre) / p.scale } else { 0.0 }
+}
+
+fn write(z: &mut [f64], rows: usize, width: usize, p: Place, values: &[f64])
+    requires z.len() == rows * width && p.first + p.count <= width && values.len() == rows
+    ensures z.len() == old(z).len()
+{
+    for i in 0..rows {
+        for k in 0..p.count {
+            proof {
+                cell_fits(i as int, p.first + k, rows as int, width as int);
+            }
+            z[i * width + (p.first + k)] = coded(values[i], p, k);
+        }
+    }
+}
+
+pub fn set_column(d: &mut Design, j: usize, values: &[f64]) -> Result<(), Error> {
+    let p = place(&d, j)?;
+    if !is_valid(&d.z) || values.len() != d.z.rows {
+        return Err(Error::Shape);
+    }
+    write(&mut d.z.data, d.z.rows, d.z.cols, p, &values);
+    Ok(())
+}
+
+pub fn products(d: &Design) -> Result<Matrix, Error> {
+    gram(&d.z)
+}
+
+/// The sum over the rows of `z[c]` times the row.
+fn along(z: &[f64], rows: usize, width: usize, c: usize, out: &mut [f64])
+    requires z.len() == rows * width && c < width && out.len() == width
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, width as int);
+            cell_fits(i as int, c as int, rows as int, width as int);
+        }
+        let v = z[i * width + c];
+        if v != 0.0 {
+            add_scaled(v, &z[i * width..i * width + width], &mut out);
+        }
+    }
+}
+
+/// Write `v` in row `c` and in column `c`.
+fn put_both(g: &mut [f64], n: usize, c: usize, v: &[f64])
+    requires g.len() == n * n && c < n && v.len() == n
+    ensures g.len() == old(g).len()
+{
+    for k in 0..n {
+        proof {
+            cell_fits(c as int, k as int, n as int, n as int);
+            cell_fits(k as int, c as int, n as int, n as int);
+        }
+        g[c * n + k] = v[k];
+        g[k * n + c] = v[k];
+    }
+}
+
+fn renew_one(z: &Matrix, c: usize, g: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures g.len() == old(g).len()
+{
+    let n = z.cols;
+    let mut v = filled(n, 0.0)?;
+    let square = match ml_vec::product(n, n) {
+        Some(k) => k,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    if !is_valid(&z) || c >= n || g.len() != square {
+        return Err(Error::Shape);
+    }
+    along(&z.data, z.rows, n, c, &mut v);
+    put_both(&mut g, n, c, &v);
+    Ok(())
+}
+
+pub fn renew(d: &Design, j: usize, g: &mut Matrix) -> Result<(), Error> {
+    let p = place(&d, j)?;
+    for k in 0..p.count
+        invariant g.rows == old(g).rows && g.cols == old(g).cols
+    {
+        renew_one(&d.z, p.first + k, &mut g.data)?;
+    }
+    Ok(())
+}
+
+fn gather(z: &[f64], n: usize, width: usize, rows: &[usize], out: &mut [f64])
+    requires z.len() == n * width && out.len() == rows.len() * width
+    ensures out.len() == old(out).len()
+{
+    let m = rows.len();
+    for i in 0..m {
+        let r = rows[i];
+        if r < n {
+            proof {
+                row_fits(r as int, n as int, width as int);
+            }
+            write_row(&mut out, m, width, i, &z[r * width..r * width + width]);
+        }
+    }
+}
+
+pub fn rows_of(d: &Design, rows: &[usize]) -> Result<Matrix, Error> {
+    if !is_valid(&d.z) {
+        return Err(Error::Shape);
+    }
+    let mut m = zeros(rows.len(), d.z.cols)?;
+    gather(&d.z.data, d.z.rows, d.z.cols, &rows, &mut m.data);
+    proof {
+        assert shaped(m, rows.len(), d.z.cols as int);
+    }
+    Ok(m)
+}

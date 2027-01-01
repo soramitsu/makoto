@@ -1,0 +1,203 @@
+use ml_real::{INFINITY, is_finite};
+use ml_vec::filled;
+
+/// The elements per step. The array types below repeat the number.
+const LANES: usize = 8;
+
+/// Take eight values into the running extremes of eight lanes. In `doubt` a finite value leaves
+/// zero and any other a NaN.
+fn widen(low: &mut [f64], high: &mut [f64], doubt: &mut [f64], x: &[f64])
+    requires low.len() == 8 && high.len() == 8 && doubt.len() == 8 && x.len() == 8
+{
+    for j in 0..LANES {
+        let v = x[j];
+        low[j] = if v < low[j] { v } else { low[j] };
+        high[j] = if v > high[j] { v } else { high[j] };
+        doubt[j] = doubt[j] + (v - v);
+    }
+}
+
+pub fn extent(xs: &[f64]) -> Result<Extent, Error> {
+    let n = xs.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut low: [f64; 8] = [INFINITY; 8];
+    let mut high: [f64; 8] = [-INFINITY; 8];
+    let mut doubt: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps {
+        let i = LANES * k;
+        widen(&mut low, &mut high, &mut doubt, &xs[i..i + LANES]);
+    }
+    let mut e = Extent { low: INFINITY, high: -INFINITY };
+    let mut all = 0.0;
+    for j in 0..LANES {
+        // Fewer than eight values leave the lanes at the infinities they started with.
+        e = Extent {
+            low: if low[j] < e.low { low[j] } else { e.low },
+            high: if high[j] > e.high { high[j] } else { e.high },
+        };
+        all = all + doubt[j];
+    }
+    for i in LANES * steps..n {
+        e = wider(e, xs[i]);
+        all = all + (xs[i] - xs[i]);
+    }
+    if all != 0.0 {
+        return Err(Error::Domain);
+    }
+    // Adding zero turns -0 into 0 and changes nothing else.
+    Ok(Extent { low: e.low + 0.0, high: e.high + 0.0 })
+}
+
+fn wider(e: Extent, x: f64) -> Extent {
+    Extent { low: if x < e.low { x } else { e.low }, high: if x > e.high { x } else { e.high } }
+}
+
+struct Tally {
+    present: usize,
+    finite: bool,
+}
+
+/// How many values are not NaN, and whether none of them is infinite.
+fn tally(xs: &[f64]) -> Tally
+    ensures result.present <= xs.len()
+{
+    let mut n: usize = 0;
+    let mut finite = true;
+    for i in 0..xs.len()
+        invariant n <= i
+    {
+        if xs[i] == xs[i] {
+            n = n + 1;
+            if !is_finite(xs[i]) {
+                finite = false;
+            }
+        }
+    }
+    Tally { present: n, finite: finite }
+}
+
+fn keep_present(xs: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] && n < out.len() {
+            out[n] = xs[i];
+            n = n + 1;
+        }
+    }
+}
+
+pub fn present(xs: &[f64]) -> Result<PresentValues, Error> {
+    let t = tally(&xs);
+    if !t.finite {
+        return Err(Error::Domain);
+    }
+    let n = t.present;
+    let mut values = filled(n, 0.0)?;
+    keep_present(&xs, &mut values);
+    Ok(PresentValues { values: values, used: n, missing: xs.len() - n })
+}
+
+pub fn gather(xs: &[f64], out: &mut [f64]) -> Result<usize, Error> {
+    let t = tally(&xs);
+    let n = t.present;
+    if out.len() < xs.len() {
+        return Err(Error::Shape);
+    }
+    if !t.finite {
+        return Err(Error::Domain);
+    }
+    keep_present(&xs, &mut out);
+    Ok(n)
+}
+
+fn count_pairs(xs: &[f64], ys: &[f64]) -> usize
+    ensures result <= xs.len()
+{
+    let mut n: usize = 0;
+    for i in 0..xs.len()
+        invariant n <= i
+    {
+        if i < ys.len() && xs[i] == xs[i] && ys[i] == ys[i] {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+fn keep_pairs(xs: &[f64], ys: &[f64], first: &mut [f64], second: &mut [f64])
+    ensures first.len() == old(first).len()
+    ensures second.len() == old(second).len()
+{
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if i < ys.len() && xs[i] == xs[i] && ys[i] == ys[i] {
+            if n < first.len() && n < second.len() {
+                first[n] = xs[i];
+                second[n] = ys[i];
+                n = n + 1;
+            }
+        }
+    }
+}
+
+pub fn present_pairs(xs: &[f64], ys: &[f64]) -> Result<PresentPairs, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let a = tally(&xs);
+    let b = tally(&ys);
+    if !a.finite || !b.finite {
+        return Err(Error::Domain);
+    }
+    let n = count_pairs(&xs, &ys);
+    let mut first = filled(n, 0.0)?;
+    let mut second = filled(n, 0.0)?;
+    keep_pairs(&xs, &ys, &mut first, &mut second);
+    let used = first.len();
+    if second.len() != used {
+        return Err(Error::Limit);
+    }
+    Ok(PresentPairs { first: first, second: second, used: used, missing: xs.len() - n })
+}
+
+pub fn noted(value: f64, p: &PresentValues) -> Present {
+    Present { value: value, used: p.used, missing: p.missing }
+}
+
+pub fn minimum(xs: &[f64]) -> Result<f64, Error> {
+    let e = extent(&xs)?;
+    Ok(e.low)
+}
+
+pub fn minimum_present(xs: &[f64]) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = minimum(&p.values)?;
+    Ok(noted(v, &p))
+}
+
+pub fn maximum(xs: &[f64]) -> Result<f64, Error> {
+    let e = extent(&xs)?;
+    Ok(e.high)
+}
+
+pub fn maximum_present(xs: &[f64]) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = maximum(&p.values)?;
+    Ok(noted(v, &p))
+}
+
+pub fn range(xs: &[f64]) -> Result<f64, Error> {
+    let e = extent(&xs)?;
+    Ok(e.high - e.low)
+}
+
+pub fn range_present(xs: &[f64]) -> Result<Present, Error> {
+    let p = present(&xs)?;
+    let v = range(&p.values)?;
+    Ok(noted(v, &p))
+}

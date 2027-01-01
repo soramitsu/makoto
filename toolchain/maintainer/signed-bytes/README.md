@@ -27,9 +27,9 @@ mode builds the compiler. The `check` mode also builds the runtime contract
 checker and runs [the signed byte tests](test.sh). Use `SANITIZE=1` to
 instrument the test programs on hosts with ASan and UBSan.
 
-The element code is 60 (`i8`). The three collection codes are 16777510
-for the local owner, 16777511 for the exclusive argument of `vec_push`
-and `vec_try_reserve`, and 16777512 for a shared whole-vector parameter.
+The element code is 60 (`i8`). The three collection codes are 16777540
+for the local owner, 16777541 for the exclusive argument of `vec_push`
+and `vec_try_reserve`, and 16777542 for a shared whole-vector parameter.
 The owner uses the existing typed series storage. A shared call passes
 a read-only view of that storage. The element retains signed scalar
 range checks, including in companion examples. Slices, mutable parameters,

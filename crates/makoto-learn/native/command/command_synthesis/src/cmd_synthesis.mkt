@@ -1,0 +1,268 @@
+use cmd_bench::measure;
+use cmd_edit::Subject;
+use cmd_expression::Signature;
+use cmd_families::{Proposals, retain};
+use cmd_group::{GROUP, Judged, attempt};
+use cmd_host::{Class, finish, publish, refuse};
+use cmd_paired::{Candidate, Choice, put_rule, select};
+use cmd_proposed::{ATTEMPTS, proposals};
+use cmd_subject::read;
+use cmd_told::{Selected, describe, tell};
+use cmd_trial::{Frozen, freeze};
+use cmd_value::{Value, field, put_key, put_list, put_map, put_text, unsigned};
+use ml_buffer::Buffer;
+use ml_vec::{copied, push};
+
+pub fn synthesize(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error> {
+    let done = command(&args, r, &path);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+fn argument(args: &[Vec<u8>], i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if i < args.len() {
+        return copied(&args[i]);
+    }
+    Ok(vec_new())
+}
+
+/// End the command with this reason.
+fn fail(before: &[u8], reason: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&before);
+    b.text(&reason);
+    let text = b.finish()?;
+    refuse(&text)?;
+    finish(Class::Failure)
+}
+
+fn number(v: &Value, key: &[u8]) -> u64 {
+    match field(&v, 0, &key) {
+        Some(k) => match unsigned(&v, k) {
+            Some(n) => n,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+/// What the search found so far.
+struct Progress {
+    /// The libraries with code of their own.
+    pool: Vec<Candidate>,
+    /// How many times as fast as the first function each of them was at the screening, as bits.
+    ratios: Vec<u64>,
+    /// The claims of all bodies, which are empty for a refused one.
+    sentences: Vec<Vec<u8>>,
+}
+
+/// Screen the library of a body that holds. The result is its ratio, or the reason why there is
+/// none.
+fn screen(p: &mut Progress, attempt: usize, build: u64, first: u64) -> Result<
+    Result<u64, Vec<u8>>,
+    Error,
+>
+    uses io, alloc
+{
+    for i in 0..p.pool.len() {
+        if p.pool[i].build == first && i < p.ratios.len() {
+            return Ok(Ok(p.ratios[i]));
+        }
+    }
+    let timed = measure(build)?;
+    match timed {
+        Ok(t) => {
+            let c = Candidate { attempt: attempt, build: build, score: t.p05, speedup: t.speedup };
+            push(&mut p.pool, c)?;
+            push(&mut p.ratios, t.speedup)?;
+            Ok(Ok(t.speedup))
+        }
+        Err(reason) => Ok(Err(reason)),
+    }
+}
+
+/// Take the answer about one body. The result is the reason why the search ends, if it does.
+fn take(p: &mut Progress, family: &[u8], j: &Judged) -> Result<Option<Vec<u8>>, Error>
+    uses io, alloc
+{
+    let index = p.sentences.len();
+    match j {
+        Judged::Rejected(reason) => {
+            tell(&family, None, &reason)?;
+            push(&mut p.sentences, vec_new())?;
+            Ok(None)
+        }
+        Judged::Fatal(reason) => {
+            let why = copied::<u8>(&reason)?;
+            Ok(Some(why))
+        }
+        Judged::Built(build, first, sentence) => {
+            let claim = copied::<u8>(&sentence)?;
+            push(&mut p.sentences, claim)?;
+            let ratio = screen(&mut p, index, build, first)?;
+            match ratio {
+                Ok(x) => {
+                    tell(&family, Some(x), "")?;
+                    Ok(None)
+                }
+                Err(reason) => Ok(Some(reason)),
+            }
+        }
+    }
+}
+
+/// Try the bodies in their order, in groups. The result is the reason why the search ends, if it
+/// does.
+fn tried(proposals: &Proposals, p: &mut Progress) -> Result<Option<Vec<u8>>, Error>
+    uses io, alloc
+{
+    let mut from: usize = 0;
+    let total: usize = proposals.bodies.len();
+    while from < total && p.sentences.len() < ATTEMPTS
+        decreases total - from
+    {
+        let results = attempt(&proposals.bodies, from)?;
+        let mut i = from;
+        for j in 0..results.len() {
+            if i < proposals.families.len() && j < results.len() {
+                let ended = take(&mut p, &proposals.families[i], &results[j])?;
+                match ended {
+                    Some(reason) => {
+                        return Ok(Some(reason));
+                    }
+                    None => {}
+                }
+                i += 1;
+            }
+        }
+        if total - from <= GROUP {
+            from = total;
+        } else {
+            from += GROUP;
+        }
+    }
+    Ok(None)
+}
+
+/// The proposals for the body, or the reason why the list of families is refused.
+fn proposed(args: &[Vec<u8>], r: Request, types: &Signature, s: &Subject) -> Result<
+    Result<Proposals, Vec<u8>>,
+    Error,
+>
+    uses io, alloc
+{
+    let mut p = proposals(&types, &s)?;
+    if r.families != 0 {
+        let list = argument(&args, r.families)?;
+        let refused = retain(&mut p, &list)?;
+        match refused {
+            Some(reason) => {
+                return Ok(Err(reason));
+            }
+            None => {}
+        }
+    }
+    Ok(Ok(p))
+}
+
+fn command(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let start = freeze()?;
+    let answer = match start {
+        Frozen::Package(v) => v,
+        Frozen::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let item = argument(&args, r.item)?;
+    let target = argument(&args, r.target)?;
+    let opened = read(&answer, &item, &target, true)?;
+    let subject = match opened {
+        Ok(s) => s,
+        Err(reason) => {
+            return fail("", &reason);
+        }
+    };
+    let at = match field(&answer, 0, "function") {
+        Some(k) => k,
+        None => 0,
+    };
+    let types = Signature { answer: answer, at: at };
+    let made = proposed(&args, r, &types, &subject)?;
+    let bodies = match made {
+        Ok(p) => p,
+        Err(reason) => {
+            return fail("", &reason);
+        }
+    };
+    let mut p = Progress { pool: vec_new(), ratios: vec_new(), sentences: vec_new() };
+    let ended = tried(&bodies, &mut p)?;
+    match ended {
+        Some(reason) => {
+            return fail("native selection failed: ", &reason);
+        }
+        None => {}
+    }
+    if p.pool.len() == 0 {
+        return fail("no synthesized body proved equivalent on all inputs", "");
+    }
+    let tie_rows = number(&types.answer, "tie_rows");
+    let chosen = select(&p.pool, tie_rows, true)?;
+    let choice = match chosen {
+        Ok(c) => c,
+        Err(reason) => {
+            return fail("native selection failed: ", &reason);
+        }
+    };
+    let count = number(&types.answer, "count");
+    let mut selected = Selected {
+        attempt: choice.attempt,
+        total: p.sentences.len(),
+        family: vec_new(),
+        sentence: vec_new(),
+        rows: count,
+        speedup: choice.speedup,
+    };
+    if choice.attempt < bodies.families.len() && choice.attempt < p.sentences.len() {
+        selected.family = copied::<u8>(&bodies.families[choice.attempt])?;
+        selected.sentence = copied::<u8>(&p.sentences[choice.attempt])?;
+    }
+    let text = describe(&item, &target, &path, &selected)?;
+    let report = report(&bodies, p.sentences.len(), &choice, tie_rows)?;
+    let stopped = publish(choice.attempt as u64, &report, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}
+
+/// The part of `synthesis.json` that says who proposed a body and how one was selected. The host
+/// adds the bodies with their proofs and times.
+fn report(proposals: &Proposals, total: usize, c: &Choice, tie_rows: u64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let n = if total < proposals.families.len() { total } else { proposals.families.len() };
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "attempts");
+    put_list(&mut b, n);
+    for i in 0..n {
+        put_map(&mut b, 1);
+        put_key(&mut b, "family");
+        if i < proposals.families.len() {
+            put_text(&mut b, &proposals.families[i]);
+        }
+    }
+    put_key(&mut b, "objective");
+    put_text(&mut b, "median paired teacher_ns / candidate_ns over all confirmation pairs");
+    put_key(&mut b, "selection_rule");
+    put_rule(&mut b, &c, tie_rows);
+    b.finish()
+}

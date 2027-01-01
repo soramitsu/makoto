@@ -1,0 +1,55 @@
+use ml_cluster::Clusters;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// Spectral clustering (Ng, Jordan and Weiss 2002): clusters of rows that a graph connects, whatever
+/// their shape.
+///
+/// 1. The **affinity** `W` of two rows is a number that is not negative. `Affinity` has two kinds,
+///    both with a diagonal of zeros.
+/// 2. With `D` the sums of the rows of `W`, `M = D^-1/2 W D^-1/2`. The normalized Laplacian is
+///    `I - M`. A row without any affinity has zeros in `M`.
+/// 3. The eigenvectors of the `count` largest eigenvalues of `M` are the columns of a table, with
+///    the sign rule of `ml_linalg::points_down`. `ml_eigen` finds them, and all others with them.
+/// 4. Each row of the table is divided by its length, except for a row of zeros.
+/// 5. `ml_cluster_means::fit_usual` clusters these rows.
+///
+/// The whole matrix is decomposed, which takes a time that is cubic in the number of rows. Two
+/// thousand rows are a practical limit.
+
+#[derive(Copy)]
+pub enum Affinity {
+    /// `exp(-d^2 / (2 s^2))` for the Euclidean distance `d` and this width `s`.
+    Gaussian(f64),
+    /// 1 when one of the two rows is among this many nearest neighbours of the other, and 0
+    /// otherwise. `ml_neighbors::nearest_own` states the rule for equal distances.
+    Neighbors(usize),
+}
+
+pub struct Spectral {
+    /// Clusters are numbered as k-means numbers them.
+    pub clusters: Clusters,
+    /// The eigenvalues of the normalized Laplacian, from 0 up. The number of zeros is the number of
+    /// parts of the graph that no affinity connects, where a row without any affinity does not
+    /// count as a part. A wide gap after the first `k` speaks for `k` clusters.
+    pub eigenvalues: Vec<f64>,
+    /// The rows that k-means clusters, and their inertia.
+    pub embedding: Matrix,
+    pub inertia: f64,
+}
+
+/// The affinities of the rows of `points`. `Error::Domain` for a width that is not positive, for no
+/// neighbours or as many as there are rows, and for numbers that are not finite.
+pub fn affinities(points: &Matrix, a: Affinity) -> Result<Matrix, Error>
+    uses alloc;
+
+/// The clusters for a symmetric matrix of affinities. Only the triangle below its diagonal is read.
+/// `Error::Domain` for a negative or infinite affinity or a NaN, for no clusters, and for more than
+/// there are rows. `Error::Shape` for a matrix that is not square.
+pub fn spectral_from(w: &Matrix, count: usize, r: &mut Rng) -> Result<Spectral, Error>
+    uses alloc;
+
+/// The clusters of the rows of `points`.
+pub fn spectral(points: &Matrix, a: Affinity, count: usize, r: &mut Rng) -> Result<Spectral, Error>
+    uses alloc;

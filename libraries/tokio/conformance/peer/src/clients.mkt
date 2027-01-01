@@ -1,0 +1,211 @@
+// Waves of 64 clients on one thread. Every client writes a random payload in
+// random pieces while it reads the echo, half-closes after the last byte and
+// expects the same bytes and then the end of the stream.
+use random::Random;
+use random::bytes;
+use random::random;
+use random::range;
+
+const CLIENTS: usize = 64;
+/// How long a wave may go without moving a byte.
+const STALL_MS: i64 = 30000;
+
+/// The payloads of one wave, one after the other, and the end of each write.
+struct Wave {
+    data: Vec<u8>,
+    writes: Vec<usize>,
+    first: [usize; 65],
+    turn: [usize; 65],
+}
+
+/// A client's place in the wave. `h` is negative after the client finished.
+struct Clients {
+    h: [i64; 64],
+    sent: [usize; 64],
+    got: [usize; 64],
+    turn: [usize; 64],
+    identical: usize,
+}
+
+/// The draws of Python's Random(1000 * wave + client) for each client.
+fn draw(number: usize) -> Wave uses alloc {
+    let sizes = [1usize, 2, 7, 100, 4096, 16384, 65536, 262144];
+    let mut data: Vec<u8> = vec_new();
+    let mut writes: Vec<usize> = vec_new();
+    let mut first = [0usize; 65];
+    let mut turn = [0usize; 65];
+    for i in 0usize..CLIENTS {
+        let mut r = random((1000 * number + i) as u32);
+        let any = range(&mut r, 1, 262145);
+        let pick = range(&mut r, 0, 9);
+        let size = if pick < 8 { sizes[pick] } else { any };
+        bytes(&mut r, &mut data, size);
+        let end = first[i] + size;
+        let mut at = first[i];
+        while at < end
+            decreases end - at
+        {
+            at += range(&mut r, 1, 20001);
+            if at > end { at = end; }
+            let room = vec_try_reserve(&mut writes, 1);
+            assert room;
+            vec_push(&mut writes, at);
+        }
+        first[i + 1] = end;
+        turn[i + 1] = writes.len();
+    }
+    return Wave { data: data, writes: writes, first: first, turn: turn };
+}
+
+/// A deadline of zero gives this status when the socket is not ready, on
+/// macOS and on Linux.
+fn not_ready(status: i64) -> bool {
+    status == -60 || status == -110
+}
+
+fn failed(c: &mut Clients, i: usize, why: &[u8], status: i64) uses io, net {
+    print_str("FAIL client ");
+    print_uint(i as u64);
+    print_str(": ");
+    print_bytes(&why);
+    print_str(" ");
+    print_int(status);
+    println();
+    let closed = os_net_close(c.h[i]);
+    c.h[i] = -1;
+}
+
+/// Send what the socket takes of the current write.
+fn write(w: &Wave, c: &mut Clients, i: usize) -> bool uses io, net {
+    if c.h[i] < 0 || c.sent[i] == w.first[i + 1] { return false; }
+    let stop = w.writes[c.turn[i]];
+    let n = os_send(c.h[i], &w.data, c.sent[i], stop - c.sent[i], 0);
+    if n <= 0 {
+        let wait = not_ready(n);
+        if !wait { failed(&mut c, i, b"send", n); }
+        return false;
+    }
+    c.sent[i] += n as usize;
+    if c.sent[i] == stop { c.turn[i] += 1; }
+    if c.sent[i] == w.first[i + 1] {
+        let half = os_shutdown(c.h[i], 1);
+        if half != 0 { failed(&mut c, i, b"half-close", half); }
+    }
+    true
+}
+
+/// Compare what has arrived with the payload.
+fn read(w: &Wave, c: &mut Clients, i: usize, piece: &mut [u8]) -> bool uses io, net {
+    if c.h[i] < 0 { return false; }
+    let room = piece.len();
+    let n = os_recv(c.h[i], &mut piece, 0, room, 0);
+    if n < 0 {
+        let wait = not_ready(n);
+        if !wait { failed(&mut c, i, b"receive", n); }
+        return false;
+    }
+    if n == 0 {
+        if c.got[i] != w.first[i + 1] {
+            failed(&mut c, i, b"the echo ended early", 0);
+            return true;
+        }
+        let closed = os_net_close(c.h[i]);
+        c.h[i] = -1;
+        c.identical += 1;
+        return true;
+    }
+    let size = n as usize;
+    let at = c.got[i];
+    if size > w.first[i + 1] - at {
+        failed(&mut c, i, b"more bytes than sent", n);
+        return true;
+    }
+    for k in 0usize..size {
+        if piece[k] != w.data[at + k] {
+            failed(&mut c, i, b"a wrong byte at", (at + k - w.first[i]) as i64);
+            return true;
+        }
+    }
+    c.got[i] = at + size;
+    true
+}
+
+fn connect(w: &Wave, port: u16) -> Clients uses io, net {
+    let mut c = Clients { h: [-1i64; 64], sent: [0usize; 64], got: [0usize; 64], turn: [0usize; 64], identical: 0 };
+    for i in 0usize..CLIENTS {
+        c.sent[i] = w.first[i];
+        c.got[i] = w.first[i];
+        c.turn[i] = w.turn[i];
+        c.h[i] = os_connect(b"127.0.0.1", 9, port, 30000);
+        if c.h[i] < 0 {
+            let status = c.h[i];
+            failed(&mut c, i, b"connect", status);
+        }
+    }
+    return c;
+}
+
+fn open(c: &Clients) -> bool {
+    for i in 0usize..CLIENTS {
+        if c.h[i] >= 0 { return true; }
+    }
+    false
+}
+
+/// Play one wave and return the bytes it sent when every echo was identical.
+/// Without a port only count the bytes.
+fn play(number: usize, port: u16) -> Option<u64> uses io, alloc, net, time {
+    let w = draw(number);
+    let total = w.data.len();
+    let mut identical = CLIENTS;
+    if port != 0 {
+        let mut c = connect(&w, port);
+        let mut piece = [0u8; 65535];
+        let mut last = os_steady_ms();
+        let mut live = true;
+        while live {
+            let mut moved = false;
+            for i in 0usize..CLIENTS {
+                let wrote = write(&w, &mut c, i);
+                let took = read(&w, &mut c, i, &mut piece);
+                moved = moved || wrote || took;
+            }
+            let now = os_steady_ms();
+            if moved {
+                last = now;
+            } else if now - last > STALL_MS {
+                for i in 0usize..CLIENTS {
+                    if c.h[i] >= 0 { failed(&mut c, i, b"no progress", 0); }
+                }
+            } else {
+                let slept = os_sleep_ms(1);
+            }
+            live = open(&c);
+        }
+        identical = c.identical;
+    }
+    print_str("wave ");
+    print_uint(number as u64);
+    print_str(": 64 concurrent clients, ");
+    print_uint(total as u64);
+    print_str(" bytes, ");
+    print_uint(identical as u64);
+    print_str(" identical echoes\n");
+    if identical == CLIENTS { Some(total as u64) } else { None }
+}
+
+pub fn waves(port: u16, count: usize) -> bool uses io, alloc, net, time {
+    let mut total = 0u64;
+    let mut good = true;
+    for number in 0usize..count {
+        let sent = play(number, port);
+        match sent {
+            Some(n) => { total += n; }
+            None => { good = false; }
+        }
+    }
+    print_str("clients sent ");
+    print_uint(total);
+    print_str(" bytes\n");
+    good
+}

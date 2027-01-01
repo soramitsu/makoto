@@ -1,0 +1,264 @@
+use learn_failure::Failure;
+use learn_graph_layer::clipped;
+
+// The decoder that every sequence model shares: clipped affine heads over the context of an
+// encoder, the previous row and the position.
+
+/// The greatest number of rows of a sequence whose length is a byte.
+pub const MAX_ROWS: usize = 255;
+
+/// The state of an encoder. Channels past its width are zero.
+pub type Context = [u8; 4];
+
+/// The inputs of a transition: the context, the previous row and the position, without gaps.
+/// Bytes past the position are zero.
+pub type Inputs = [u8; 13];
+
+/// A dot product plus bias, clipped to an unsigned byte.
+pub struct Head {
+    /// One coefficient in −2..=2 per input feature.
+    pub weights: Vec<i32>,
+    /// Signed offset in −255..=255.
+    pub bias: i32,
+}
+
+impl Head {
+    /// Whether there are `features` coefficients and all numbers are in range.
+    pub fn valid(&self, features: usize) -> bool
+        ensures result ==> self.weights.len() == features
+        ensures result ==> -255 <= self.bias && self.bias <= 255;
+
+    /// The output for some features. Features without a coefficient do not count.
+    pub fn value(&self, features: &[u8]) -> u8
+        ensures features.len() == 0 ==> result == clipped(self.bias);
+
+    /// Whether both have the same coefficients and bias.
+    pub fn same(&self, other: &Head) -> bool
+        ensures self.bias != other.bias ==> !result;
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Head, Failure>
+        uses alloc
+        ensures match result {
+            Ok(h) => h.weights.len() == self.weights.len() && h.bias == self.bias,
+            Err(_) => true,
+        };
+}
+
+example Head::valid(Head { weights: [1, -2], bias: 3 }, 2) == true;
+example Head::valid(Head { weights: [1, -2], bias: 3 }, 3) != true;
+example Head::value(Head { weights: [1, -2], bias: 3 }, [9, 5]) == 2;
+example Head::value(Head { weights: [1, -2], bias: 3 }, []) != 2;
+example Head::same(Head { weights: [1], bias: 3 }, Head { weights: [1], bias: 3 }) == true;
+example Head::same(Head { weights: [1], bias: 3 }, Head { weights: [1], bias: 4 }) != true;
+example Head::copied(Head { weights: [1], bias: 3 }) == Ok(Head { weights: [1], bias: 3 });
+example Head::copied(Head { weights: [1], bias: 3 }) != Ok(Head { weights: [1], bias: 4 });
+
+/// A copy of a list of heads, or `Error::Memory`.
+pub fn copied(heads: &[Head]) -> Result<Vec<Head>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == heads.len(),
+        Err(_) => true,
+    };
+
+example copied([Head { weights: [1], bias: 3 }]) == Ok([Head { weights: [1], bias: 3 }]);
+example copied([Head { weights: [1], bias: 3 }]) != Ok([]);
+
+/// Whether two lists have the same heads in the same order.
+pub fn same(a: &[Head], b: &[Head]) -> bool
+    ensures a.len() != b.len() ==> !result;
+
+example same([Head { weights: [1], bias: 3 }], [Head { weights: [1], bias: 3 }]) == true;
+example same([Head { weights: [1], bias: 3 }], []) != true;
+
+/// A length predictor, one initial readout and a shared recurrent update.
+pub struct Decoder {
+    /// Receives only the context vector. A zero result emits nothing.
+    pub length: Head,
+    /// One head per byte of the first row, each receiving only the context.
+    pub initial: Vec<Head>,
+    /// One head per byte of every subsequent row. Inputs are the context, the entire previous
+    /// row, and the low byte of the new row's zero-based index (1..=254 for the byte-length
+    /// decoder). Channels are updated simultaneously.
+    pub transition: Vec<Head>,
+}
+
+impl Decoder {
+    /// Validate context width, row width, coefficient shapes and bounds.
+    pub fn valid(&self, width: usize) -> bool
+        ensures result ==> 0 < width && width <= 4
+        ensures result ==> 0 < self.initial.len() && self.initial.len() <= 8;
+
+    /// `valid` without the head of the length, which some models do not use.
+    pub fn valid_readouts(&self, width: usize) -> bool
+        ensures result ==> 0 < width && width <= 4
+        ensures result ==> 0 < self.initial.len() && self.initial.len() <= 8;
+
+    /// Whether every transition only adds a fixed bias to its own channel. For such updates,
+    /// repeated clipping is equivalent to clipping once at the requested index because all
+    /// steps have the same sign.
+    pub fn indexable(&self) -> bool
+        ensures self.initial.len() == 0 ==> !result;
+
+    /// The condition of `indexable` for a decoder with `valid_readouts(width)`.
+    pub fn translations(&self, width: usize) -> bool
+        ensures self.transition.len() == 0 ==> result;
+
+    /// Generate consecutive output bytes in row-major order given a context of 1..=4 bytes.
+    /// `None` for incompatible shapes. The error is a refused allocation.
+    pub fn predict_flat(&self, context: &[u8]) -> Result<Option<Vec<u8>>, Failure>
+        uses alloc
+        ensures context.len() == 0 ==> result == Ok(None);
+
+    /// The rows for the length that the decoder predicts. Assumes `valid(context.len())`. For
+    /// other decoders the bytes mean nothing.
+    pub fn generate(&self, context: &[u8]) -> Result<Vec<u8>, Failure>
+        uses alloc
+        ensures self.initial.len() == 0
+            ==> match result {
+                Ok(v) => v.len() == 0,
+                Err(_) => true,
+            };
+
+    /// The first `n` rows. Assumes `valid_readouts(context.len())`.
+    pub fn generate_count(&self, context: &[u8], n: u8) -> Result<Vec<u8>, Failure>
+        uses alloc
+        ensures self.initial.len() == 0
+            ==> match result {
+                Ok(v) => v.len() == 0,
+                Err(_) => true,
+            };
+
+    /// Whether both have the same heads.
+    pub fn same(&self, other: &Decoder) -> bool
+        ensures self.length.bias != other.length.bias ==> !result;
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<Decoder, Failure>
+        uses alloc
+        ensures match result {
+            Ok(d) => d.length.bias == self.length.bias,
+            Err(_) => true,
+        };
+}
+
+example Decoder::valid(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    1,
+) == false;
+example Decoder::valid(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    1,
+) != true;
+example Decoder::valid_readouts(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    1,
+) == false;
+example Decoder::valid_readouts(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    1,
+) != true;
+example Decoder::indexable(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) == false;
+example Decoder::indexable(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+) != true;
+example Decoder::translations(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    1,
+) == true;
+example Decoder::translations(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    1,
+) != false;
+example Decoder::predict_flat(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+) == Ok(None);
+example Decoder::predict_flat(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+) != Ok(Some([]));
+example Decoder::generate(
+    Decoder { length: Head { weights: [], bias: 2 }, initial: [], transition: [] },
+    [7],
+) == Ok([]);
+example Decoder::generate(
+    Decoder { length: Head { weights: [], bias: 2 }, initial: [], transition: [] },
+    [7],
+) != Ok([7]);
+example Decoder::generate_count(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [7],
+    2,
+) == Ok([]);
+example Decoder::generate_count(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [7],
+    2,
+) != Ok([7]);
+example Decoder::same(
+    Decoder { length: Head { weights: [], bias: 1 }, initial: [], transition: [] },
+    Decoder { length: Head { weights: [], bias: 1 }, initial: [], transition: [] },
+) == true;
+example Decoder::same(
+    Decoder { length: Head { weights: [], bias: 1 }, initial: [], transition: [] },
+    Decoder { length: Head { weights: [], bias: 2 }, initial: [], transition: [] },
+) != true;
+example Decoder::copied(
+    Decoder { length: Head { weights: [], bias: 1 }, initial: [], transition: [] },
+) == Ok(Decoder { length: Head { weights: [], bias: 1 }, initial: [], transition: [] });
+example Decoder::copied(
+    Decoder { length: Head { weights: [], bias: 1 }, initial: [], transition: [] },
+) != Ok(Decoder { length: Head { weights: [], bias: 2 }, initial: [], transition: [] });
+
+/// Up to eight heads in arrays, with zeros where a head has no coefficient.
+#[derive(Copy)]
+pub struct Bank {
+    pub weights: [[i32; 13]; 8],
+    pub bias: [i32; 8],
+}
+
+impl Bank {
+    /// One row from the first `channels` heads, with zeros behind it.
+    pub fn row(&self, inputs: &Inputs, channels: usize) -> [u8; 8]
+        ensures channels == 0 ==> result == [0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+example Bank::row(Bank { weights: [[1; 13]; 8], bias: [1; 8] }, [2; 13], 1) == [
+    27,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+example Bank::row(Bank { weights: [[1; 13]; 8], bias: [1; 8] }, [2; 13], 0) != [
+    27,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// The heads in arrays. Heads after the eighth and coefficients after the thirteenth are left
+/// out.
+pub fn bank(heads: &[Head]) -> Bank
+    ensures heads.len() == 0 ==> result.bias == [0, 0, 0, 0, 0, 0, 0, 0];
+
+example bank([]) == Bank { weights: [[0; 13]; 8], bias: [0; 8] };
+example bank([]) != Bank { weights: [[0; 13]; 8], bias: [1; 8] };
+
+/// A context as the inputs of a transition, before the first row.
+pub fn inputs(context: &[u8]) -> Inputs
+    ensures context.len() == 0 ==> result == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+example inputs([5]) == [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+example inputs([]) != [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];

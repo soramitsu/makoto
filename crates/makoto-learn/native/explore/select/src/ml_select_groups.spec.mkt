@@ -1,0 +1,89 @@
+use ml_error::Error;
+use ml_random::Rng;
+use ml_select_folds::{Folds, folded};
+use ml_vec::within;
+
+/// Folds that keep groups of rows whole: all rows of one patient, one site or one photograph are
+/// in the same fold. Rows of a group resemble each other, so a model tested on rows whose group it
+/// has seen looks better than it is.
+
+/// Rows with the same group have the same fold.
+pub spec fn whole(groups: Seq<i64>, of: Seq<usize>) -> bool
+    requires groups.len() == of.len()
+{
+    forall |i in 0..of.len()| forall |j in 0..i| groups[i] == groups[j] ==> of[i] == of[j]
+}
+
+/// `folds` folds of about the same size, with no group in two of them. `groups[i]` is the group of
+/// row `i`, any number, such as an identifier or the code of a category.
+///
+/// The groups are taken from the largest to the smallest, those of the same size in random order,
+/// and each goes to the fold with the fewest rows so far, the first one among equals. A large
+/// group makes a large fold. `Error::Domain` for fewer than two folds and for more folds than
+/// groups.
+pub fn grouped_k_fold(groups: &[i64], folds: usize, r: &mut Rng) -> Result<Folds, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == groups.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == folds && f.repeats == 1,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.of.len() == groups.len() && whole(groups@, f.of@),
+        Err(_) => true,
+    };
+
+example grouped_k_fold(
+    [5, -1, 5],
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok(Folds { rows: 3, folds: 2, repeats: 1, of: [0, 1, 0] });
+example grouped_k_fold(
+    [5, -1, 5],
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok(Folds { rows: 3, folds: 2, repeats: 1, of: [0, 1, 1] });
+
+/// Numbers for the different values of a list, such as the identifiers of patients.
+pub struct Numbered {
+    /// The number of each entry.
+    pub of: Vec<usize>,
+    /// The different values in rising order. Number `k` stands for `values[k]`.
+    pub values: Vec<i64>,
+}
+
+/// Every element is greater than all before it.
+pub spec fn rising(s: Seq<i64>) -> bool {
+    forall |i in 0..s.len()| forall |j in 0..i| s[j] < s[i]
+}
+
+/// Entry `i` of `keys` is the value with number `of[i]`.
+pub spec fn stands_for(of: Seq<usize>, values: Seq<i64>, keys: Seq<i64>) -> bool
+    requires of.len() == keys.len() && within(of, values.len())
+{
+    forall |i in 0..keys.len()| values[of[i] as int] == keys[i]
+}
+
+/// Number the different values of `keys` in rising order, from 0 without gaps.
+pub fn numbered(keys: &[i64]) -> Result<Numbered, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.of.len() == keys.len() && within(v.of@, v.values.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => rising(v.values@),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => v.of.len() == keys.len()
+            && within(v.of@, v.values.len())
+            && stands_for(v.of@, v.values@, keys@),
+        Err(_) => true,
+    };
+
+example numbered([30, -5, 30]) == Ok(Numbered { of: [1, 0, 1], values: [-5, 30] });
+example numbered([30, -5, 30]) != Ok(Numbered { of: [1, 0, 2], values: [-5, 30] });

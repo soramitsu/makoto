@@ -1,0 +1,822 @@
+// Host side of the comparison between compiled bodies and the Lean
+// interpreter. This reader checks the C layout and the Sail clauses, makes
+// the test states and the C program, and compares the two outputs.
+mod states;
+
+use std::byte_fields::Span;
+use std::byte_fields::split_ranges;
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::byte_pattern::all;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::join;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::get;
+use std::json_object::unique_names;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use states::body_states;
+use states::flag_states;
+
+fn say(head: &[u8], detail: &[u8]) uses io {
+    eprint_bytes(&head);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+}
+
+fn push_text(rows: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,text);
+    Some(())
+}
+
+fn document(position: usize) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    match read_argument(position,16777216) {
+        Some(raw) => match compact(&raw) {
+            Some(doc) => if unique_names(&doc) { return Some(doc); },
+            None => (),
+        },
+        None => (),
+    }
+    say(b"JSON input",b"");
+    None
+}
+
+fn member(doc: &[u8], at: usize, name: &[u8]) -> Option<usize> uses alloc,io {
+    match std::json_object::index(&doc,at) {
+        Some(table) => match get(&table,&name) { Some(n) => { return Some(n); }, None => (), },
+        None => (),
+    }
+    say(b"missing field ",&name);
+    None
+}
+
+fn strings(doc: &[u8], at: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let items = array_offsets(&doc,at)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        push_text(&mut out,string(&doc,items[i])?)?;
+    }
+    Some(out)
+}
+
+fn planned(plan: &[u8], section: &[u8], name: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let at = member(&plan,0,&section)?;
+    strings(&plan,member(&plan,at,&name)?)
+}
+
+fn position(names: &[Vec<u8>], name: &[u8]) -> Option<usize> {
+    for i in 0usize..names.len() { if equal(&names[i],&name) { return Some(i); } }
+    None
+}
+
+// The generated C model.
+
+fn identifier_byte(c: u8) -> bool {
+    c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// The names of the 64-bit fields of the processor state, in order.
+fn processor(model: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let start = find(&model,b"\nstruct zProcState {\n",0);
+    let end = find(&model,b"\n};",start);
+    if start >= end || end >= model.len() { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = start;
+    while p < end
+        decreases end-p
+    {
+        let row = match text_line(&model,p) { Some(x) => x, None => { break; }, };
+        if row.next <= p || row.start > row.end || row.end > model.len() { return None; }
+        let stop = if row.end < end { row.end } else { end };
+        if stop > row.start && stop-row.start > 12 && model[stop-1] == 59
+            && starts_with(&model[row.start..stop],b"  uint64_t ") {
+            let first = row.start+11;
+            let mut plain = first < stop-1;
+            for i in first..stop {
+                if i < stop-1 && i < model.len() { if !identifier_byte(model[i]) { plain = false; } }
+            }
+            if plain { push_text(&mut out,copy(&model[first..stop-1])?)?; }
+        }
+        p = row.next;
+    }
+    Some(out)
+}
+
+// EL0 is assigned once, from a constant temporary that holds zero.
+fn starts_at_zero(model: &[u8]) -> Option<bool> uses alloc {
+    let mut count = 0usize;
+    let mut p = find(&model,b"zEL0 = ",0);
+    while p < model.len()
+        decreases model.len()-p
+    {
+        if p == 0 || !identifier_byte(model[p-1]) { if count < 2 { count += 1; } }
+        let next = find(&model,b"zEL0 = ",p+1);
+        if next <= p { return None; }
+        p = next;
+    }
+    if count != 1 { return Some(false); }
+    let rows = all(&model,b"  uint64_t zgsz@d@;\n  zgsz@d@ = UINT64_C(0b00);\n  zEL0 = zgsz@d@;\n")?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || rows[i].captures.len() != 3 { return None; }
+        if equal(&rows[i].captures[0],&rows[i].captures[1]) && equal(&rows[i].captures[0],&rows[i].captures[2]) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn fields(pinned: bool, model: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let stamp = std::sha256::hex(&model);
+    if pinned && !equal(&stamp,b"74b5d1e22aca1a8baaeadbc633f640eac2c1a6bba1ddf7afcf3a1a37fca46014") {
+        say(b"generated C digest",b"");
+        return None;
+    }
+    let names = match processor(&model) { Some(x) => x, None => vec_new(), };
+    if names.len() != 32 { say(b"structure fields",b""); return None; }
+    if !starts_at_zero(&model)? { say(b"EL0 initializer",b""); return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&names[i]);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// Every quoted clause starts a line of its Sail file exactly once.
+fn clauses(plan: &[u8], section: &[u8], folder: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let group = member(&plan,0,&section)?;
+    let files = member_offsets(&plan,member(&plan,group,b"clauses")?)?;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let name = string(&plan,files[i].key)?;
+        let path = match std::path::join(&folder,&name) { Ok(x) => x, Err(_) => { return None; }, };
+        let text = match std::fs::read(&path,67108864) {
+            Ok(x) => x,
+            Err(_) => { say(b"cannot read ",&name); return None; },
+        };
+        let rows = strings(&plan,files[i].value)?;
+        for k in 0usize..rows.len() {
+            if k >= rows.len() { return None; }
+            let row = concat(b"\n",&rows[k])?;
+            if occurrences(&text,&row) != 1 {
+                let end = find(&rows[k],b"\n",0);
+                if end > rows[k].len() { return None; }
+                say(b"Sail clause ",&rows[k][0..end]);
+                return None;
+            }
+        }
+    }
+    Some(vec_new())
+}
+
+// The registers that both images number first.
+struct Cell {
+    symbol: Vec<u8>,
+    field: Vec<u8>,
+}
+
+fn push_cell(rows: &mut Vec<Cell>, row: Cell) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+fn cells(plan: &[u8]) -> Option<Vec<Cell>> uses alloc,io {
+    let at = member(&plan,0,b"bodies")?;
+    let rows = array_offsets(&plan,member(&plan,at,b"cells")?)?;
+    let mut out: Vec<Cell> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&plan,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let symbol = string(&plan,pair[0])?;
+        let field = match string(&plan,pair[1]) { Some(x) => x, None => vec_new(), };
+        push_cell(&mut out,Cell { symbol: symbol, field: field })?;
+    }
+    Some(out)
+}
+
+fn symbols(packet: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let summary = member(&packet,0,b"summary")?;
+    let rows = array_offsets(&packet,member(&packet,summary,b"symbols")?)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&packet,rows[i])?;
+        if pair.len() != 2 { return None; }
+        push_text(&mut out,string(&packet,pair[0])?)?;
+    }
+    Some(out)
+}
+
+fn put_offset(out: &mut Writer, symbol: usize, place: usize) -> Option<()> uses alloc {
+    if place > 1048576 { return None; }
+    put(&mut out,b"[");
+    number(&mut out,symbol as u64);
+    put(&mut out,b",");
+    number(&mut out,(8*place) as u64);
+    Some(())
+}
+
+fn body_layout(plan: &[u8], packet: &[u8], names: &[Vec<u8>]) -> Option<bool> uses alloc,io {
+    let rows = cells(&plan)?;
+    let known = symbols(&packet)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let k = match position(&known,&rows[i].symbol) { Some(n) => n, None => { return Some(false); }, };
+        let mut place = 0usize;
+        if rows[i].field.len() > 0 {
+            match position(&names,&rows[i].field) { Some(n) => { place = n; }, None => { return Some(false); }, }
+        }
+        if i > 0 { put(&mut out,b","); }
+        put_offset(&mut out,k,place)?;
+        put(&mut out,b",\"i64\"]");
+    }
+    put(&mut out,b"]");
+    let want = finish(out)?;
+    let summary = member(&packet,0,b"summary")?;
+    let got = encoded(&packet,member(&packet,summary,b"cells")?)?;
+    Some(equal(&want,&got))
+}
+
+// One cell of the wide image: symbol, offset and size.
+fn triple(packet: &[u8], rows: &[usize], k: usize) -> Option<[u64;3]> uses alloc {
+    if k >= rows.len() { return None; }
+    let items = array_offsets(&packet,rows[k])?;
+    if items.len() != 3 { return None; }
+    let symbol = unsigned(&packet,items[0])?;
+    let offset = unsigned(&packet,items[1])?;
+    let size = unsigned(&packet,items[2])?;
+    Some([symbol,offset,size])
+}
+
+fn register_cells(packet: &[u8], rows: &[usize], old_packet: &[u8]) -> Option<bool> uses alloc,io {
+    let summary = member(&old_packet,0,b"summary")?;
+    let earlier = array_offsets(&old_packet,member(&old_packet,summary,b"cells")?)?;
+    if rows.len() < 9 || earlier.len() != 9 { return Some(false); }
+    for i in 0usize..9usize {
+        if i >= earlier.len() { return None; }
+        let items = array_offsets(&old_packet,earlier[i])?;
+        if items.len() != 3 { return Some(false); }
+        let symbol = unsigned(&old_packet,items[0])?;
+        let offset = unsigned(&old_packet,items[1])?;
+        match triple(&packet,&rows,i) {
+            Some(x) => if x[0] != symbol || x[1] != offset || x[2] != 8 { return Some(false); },
+            None => { return Some(false); },
+        }
+    }
+    Some(true)
+}
+
+fn symbol_size(packet: &[u8], k: usize) -> Option<u64> uses alloc,io {
+    let summary = member(&packet,0,b"summary")?;
+    let rows = array_offsets(&packet,member(&packet,summary,b"symbols")?)?;
+    if k >= rows.len() { return None; }
+    let pair = array_offsets(&packet,rows[k])?;
+    if pair.len() != 2 { return None; }
+    unsigned(&packet,pair[1])
+}
+
+// The generated enumeration gives each planned name its planned number.
+fn enumeration(model: &[u8], name: &[u8], plan: &[u8], at: usize) -> Option<()> uses alloc,io {
+    let head = glue(b"\nenum ",&name,b" { ")?;
+    let mut count = 0usize;
+    let mut found = Span { start: 0, end: 0, next: 0 };
+    let mut p = find(&model,&head,0);
+    while p < model.len()
+        decreases model.len()-p
+    {
+        if model.len()-p <= head.len() { break; }
+        let first = p+head.len();
+        let close = find(&model,b"}",first);
+        if close < model.len() && close > first && model.len()-close >= 3 {
+            if model[close-1] == 32 && model[close+1] == 59 && model[close+2] == 10 {
+                if count < 2 { count += 1; }
+                found = Span { start: first, end: close-1, next: close };
+            }
+        }
+        let next = find(&model,&head,first);
+        if next <= p { return None; }
+        p = next;
+    }
+    if count != 1 || found.start > found.end || found.end > model.len() {
+        say(b"enumeration ",&name);
+        return None;
+    }
+    numbers(&model[found.start..found.end],&name,&plan,at)
+}
+
+fn numbers(body: &[u8], name: &[u8], plan: &[u8], at: usize) -> Option<()> uses alloc,io {
+    let rows = split_ranges(&body,b", ")?;
+    let wanted = member_offsets(&plan,at)?;
+    for i in 0usize..wanted.len() {
+        if i >= wanted.len() { return None; }
+        let key = string(&plan,wanted[i].key)?;
+        let want = unsigned(&plan,wanted[i].value)?;
+        let mut same = false;
+        for k in 0usize..rows.len() {
+            if k >= rows.len() { return None; }
+            let row = Span { start: rows[k].start, end: rows[k].end, next: rows[k].next };
+            if row.start > row.end || row.end > body.len() { return None; }
+            if equal(&body[row.start..row.end],&key) {
+                same = want == k as u64;
+                break;
+            }
+        }
+        if !same { say(b"numbers of ",&name); return None; }
+    }
+    if !equal(&name,b"zFeature") && rows.len() != wanted.len() { say(b"exceptions",b""); return None; }
+    Some(())
+}
+
+fn cell_number(plan: &[u8], key: usize) -> Option<u64> uses alloc {
+    let text = string(&plan,key)?;
+    parse_u64(&text)
+}
+
+fn flag_layout(plan: &[u8], packet: &[u8], names: &[Vec<u8>], old_packet: &[u8], model: &[u8])
+    -> Option<()> uses alloc,io {
+    let known = symbols(&packet)?;
+    let summary = member(&packet,0,b"summary")?;
+    let rows = array_offsets(&packet,member(&packet,summary,b"cells")?)?;
+    if !register_cells(&packet,&rows,&old_packet)? { say(b"register cells",b""); return None; }
+    let group = member(&plan,0,b"flags")?;
+    let more = member_offsets(&plan,member(&plan,group,b"fields")?)?;
+    for i in 0usize..more.len() {
+        if i >= more.len() { return None; }
+        let k = cell_number(&plan,more[i].key)?;
+        let field = string(&plan,more[i].value)?;
+        let mut same = false;
+        match triple(&packet,&rows,k as usize) {
+            Some(x) => match position(&names,&field) {
+                Some(place) => match position(&known,b"zPSTATE") {
+                    Some(owner) => if place < 1048576 {
+                        same = x[0] == owner as u64 && x[1] == (8*place) as u64 && x[2] == 8;
+                    },
+                    None => (),
+                },
+                None => (),
+            },
+            None => (),
+        }
+        if !same { say(b"field ",&field); return None; }
+    }
+    let objects = member_offsets(&plan,member(&plan,group,b"cells")?)?;
+    for i in 0usize..objects.len() {
+        if i >= objects.len() { return None; }
+        let k = cell_number(&plan,objects[i].key)?;
+        let name = string(&plan,objects[i].value)?;
+        let mut same = false;
+        match triple(&packet,&rows,k as usize) {
+            Some(x) => {
+                let owner = x[0] as usize;
+                if owner < known.len() {
+                    let size = symbol_size(&packet,owner)?;
+                    same = equal(&known[owner],&name) && x[1] == 0 && x[2] == size;
+                }
+            },
+            None => (),
+        }
+        if !same { say(b"object ",&name); return None; }
+    }
+    let lists = member_offsets(&plan,member(&plan,group,b"enums")?)?;
+    for i in 0usize..lists.len() {
+        if i >= lists.len() { return None; }
+        let name = string(&plan,lists[i].key)?;
+        enumeration(&model,&name,&plan,lists[i].value)?;
+    }
+    Some(())
+}
+
+// The C program that runs the compiled functions on the same states.
+
+fn glue(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,&b);
+    put(&mut out,&c);
+    finish(out)
+}
+
+fn numbered(head: &[u8], n: usize, tail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&head);
+    number(&mut out,n as u64);
+    put(&mut out,&tail);
+    finish(out)
+}
+
+fn fill(template: &[u8], names: &[Vec<u8>], values: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    std::template::render_named(&template,&names,&values)
+}
+
+fn body_program(plan: &[u8], packet: &[u8], names: &[Vec<u8>], template: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let bodies = planned(&plan,b"bodies",b"targets")?;
+    let decoders = planned(&plan,b"bodies",b"decoders")?;
+    let summary = member(&packet,0,b"summary")?;
+    let functions = strings(&packet,member(&packet,summary,b"functions")?)?;
+    let mut prototypes: Vec<Vec<u8>> = vec_new();
+    let mut calls: Vec<Vec<u8>> = vec_new();
+    if bodies.len() > 4096 || decoders.len() > 4096 { return None; }
+    for i in 0usize..bodies.len()+decoders.len() {
+        let name = if i < bodies.len() { copy(&bodies[i])? } else {
+            if i-bodies.len() >= decoders.len() { return None; }
+            copy(&decoders[i-bodies.len()])?
+        };
+        let mut same = false;
+        if i < functions.len() { same = equal(&functions[i],&name); }
+        if !same { say(b"function order",b""); return None; }
+        let full = occurrences(&name,b"SETPAN") > 0 || occurrences(&name,b"A1enc") > 0;
+        let mut row = writer();
+        put(&mut row,b"int ");
+        put(&mut row,&name);
+        if full { put(&mut row,b"(unsigned long long);"); } else { put(&mut row,b"(int);"); }
+        push_text(&mut prototypes,finish(row)?)?;
+        let call = numbered(b"    case ",i,b": r = ")?;
+        push_text(&mut calls,glue(&call,&name,b"(x); break;")?)?;
+    }
+    let rows = cells(&plan)?;
+    let mut stores: Vec<Vec<u8>> = vec_new();
+    let mut prints: Vec<Vec<u8>> = vec_new();
+    let mut others: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let mut place = copy(&rows[i].symbol)?;
+        if rows[i].field.len() > 0 {
+            let k = position(&names,&rows[i].field)?;
+            place = numbered(b"zPSTATE[",k,b"]")?;
+            push_text(&mut others,numbered(b"i != ",k,b"")?)?;
+        }
+        let left = glue(b"    ",&place,b" = c[")?;
+        push_text(&mut stores,numbered(&left,i,b"];")?)?;
+        push_text(&mut prints,glue(b"    printf(\" %llu\", ",&place,b");")?)?;
+    }
+    let mut keys: Vec<Vec<u8>> = vec_new();
+    let mut values: Vec<Vec<u8>> = vec_new();
+    push_text(&mut keys,copy(b"prototypes")?)?;
+    push_text(&mut values,join(&prototypes,b"\n")?)?;
+    push_text(&mut keys,copy(b"calls")?)?;
+    push_text(&mut values,join(&calls,b"\n")?)?;
+    push_text(&mut keys,copy(b"stores")?)?;
+    push_text(&mut values,join(&stores,b"\n")?)?;
+    push_text(&mut keys,copy(b"prints")?)?;
+    push_text(&mut values,join(&prints,b"\n")?)?;
+    push_text(&mut keys,copy(b"others")?)?;
+    push_text(&mut values,join(&others,b" && ")?)?;
+    push_text(&mut keys,copy(b"count")?)?;
+    push_text(&mut values,numbered(b"",rows.len(),b"")?)?;
+    push_text(&mut keys,copy(b"bodies")?)?;
+    push_text(&mut values,numbered(b"",bodies.len(),b"")?)?;
+    fill(&template,&keys,&values)
+}
+
+fn flag_program(plan: &[u8], names: &[Vec<u8>], template: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let decoders = planned(&plan,b"flags",b"decoders")?;
+    let mut prototypes: Vec<Vec<u8>> = vec_new();
+    let mut calls: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..decoders.len() {
+        if i >= decoders.len() { return None; }
+        push_text(&mut prototypes,glue(b"int ",&decoders[i],b"(word);")?)?;
+        let call = numbered(b"  case ",i,b": r = ")?;
+        push_text(&mut calls,glue(&call,&decoders[i],b"(x); break;")?)?;
+    }
+    let mut places: Vec<Vec<u8>> = vec_new();
+    let rows = cells(&plan)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if rows[i].field.len() > 0 {
+            push_text(&mut places,numbered(b"zPSTATE+",position(&names,&rows[i].field)?,b"")?)?;
+        } else {
+            push_text(&mut places,concat(b"&",&rows[i].symbol)?)?;
+        }
+    }
+    let group = member(&plan,0,b"flags")?;
+    let more = member_offsets(&plan,member(&plan,group,b"fields")?)?;
+    let mut last = 0u64;
+    for i in 0usize..more.len() {
+        if i >= more.len() { return None; }
+        let k = cell_number(&plan,more[i].key)?;
+        if k <= last { return None; }
+        last = k;
+        let field = string(&plan,more[i].value)?;
+        push_text(&mut places,numbered(b"zPSTATE+",position(&names,&field)?,b"")?)?;
+    }
+    let mut keys: Vec<Vec<u8>> = vec_new();
+    let mut values: Vec<Vec<u8>> = vec_new();
+    push_text(&mut keys,copy(b"prototypes")?)?;
+    push_text(&mut values,join(&prototypes,b"\n")?)?;
+    push_text(&mut keys,copy(b"cells")?)?;
+    push_text(&mut values,join(&places,b", ")?)?;
+    push_text(&mut keys,copy(b"calls")?)?;
+    push_text(&mut values,join(&calls,b"\n")?)?;
+    fill(&template,&keys,&values)
+}
+
+// The outputs.
+
+fn lines(text: &[u8]) -> Option<Vec<Span>> uses alloc {
+    let mut out: Vec<Span> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let row = match text_line(&text,p) { Some(x) => x, None => { return None; }, };
+        if row.next <= p || row.start > row.end || row.end > text.len() { return None; }
+        let next = row.next;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,row);
+        p = next;
+    }
+    Some(out)
+}
+
+fn same_line(text: &[u8], row: &Span, key: &[u8]) -> bool {
+    if row.start > row.end || row.end > text.len() { return false; }
+    equal(&text[row.start..row.end],&key)
+}
+
+fn slice(text: &[u8], row: &Span) -> Option<Vec<u8>> uses alloc {
+    if row.start > row.end || row.end > text.len() { return None; }
+    copy(&text[row.start..row.end])
+}
+
+fn stopped(text: &[u8], rows: &[Span]) -> usize
+    ensures result <= rows.len()
+{
+    let mut count = 0usize;
+    for i in 0usize..rows.len()
+        invariant count <= i
+    {
+        if same_line(&text,&rows[i],b"aborted") { count += 1; }
+    }
+    count
+}
+
+fn quoted_text(row: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !starts_with(&row,b"@.str.20 = ") { return None; }
+    let open = find(&row,b" c\"",10);
+    if open >= row.len() || row.len()-open <= 3 { return None; }
+    let first = open+3;
+    let close = find(&row,b"\"",first);
+    if close > row.len() || close < first { return None; }
+    if close-first < 3 || !equal(&row[close..row.len()],b"\", align 1") { return None; }
+    if !equal(&row[close-3..close],b"\\00") { return None; }
+    copy(&row[first..close-3])
+}
+
+// The text of the assertion in the listing of the model.
+fn assertion(listing: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut found: Vec<u8> = vec_new();
+    let mut count = 0usize;
+    let mut p = 0usize;
+    while p < listing.len()
+        decreases listing.len()-p
+    {
+        let end = find(&listing,b"\n",p);
+        if end < p || end > listing.len() { return None; }
+        match quoted_text(&listing[p..end]) {
+            Some(text) => {
+                found = text;
+                if count < 2 { count += 1; }
+            },
+            None => (),
+        }
+        if end >= listing.len() { break; }
+        p = end+1;
+    }
+    if count != 1 { say(b"assertion messages",b""); return None; }
+    Some(found)
+}
+
+// Every stop prints the Sail position of the assertion and nothing else.
+fn stops(output: &[u8], errors: &[u8], message: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = lines(&output)?;
+    let count = stopped(&output,&rows);
+    let mut want = writer();
+    for i in 0usize..count {
+        put(&mut want,b"Assertion failed: ");
+        put(&mut want,&message);
+        put(&mut want,b"\n");
+    }
+    let text = finish(want)?;
+    if count == 0 || !equal(&text,&errors) { say(b"assertion messages",b""); return None; }
+    Some(vec_new())
+}
+
+fn put_count(out: &mut Writer, name: &[u8], n: usize) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",");
+}
+
+fn put_digest(out: &mut Writer, name: &[u8], text: &[u8]) uses alloc {
+    let stamp = std::sha256::hex(&text);
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":\"");
+    put(&mut out,&stamp);
+    put(&mut out,b"\"");
+}
+
+fn body_results(inputs: &[u8], output: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !equal(&output,&model) { say(b"native and Lean bodies differ",b""); return None; }
+    let rows = lines(&output)?;
+    let count = lines(&inputs)?.len();
+    if rows.len() != count { say(b"case count",b""); return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    put_count(&mut out,b"cases",count);
+    put_count(&mut out,b"stops",stopped(&output,&rows));
+    put_digest(&mut out,b"inputs",&inputs);
+    put(&mut out,b",");
+    put_digest(&mut out,b"outputs",&output);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+// The cases, those on bytes, and the digest of the lines without the last
+// newline. An archived report must repeat these facts.
+fn put_states(out: &mut Writer, inputs: &[u8]) -> Option<()> uses alloc {
+    let rows = lines(&inputs)?;
+    let mut bytes = 0usize;
+    for i in 0usize..rows.len()
+        invariant bytes <= i
+    {
+        if i >= rows.len() { return None; }
+        let row = slice(&inputs,&rows[i])?;
+        let first = word(&row,0)?;
+        let second = word(&row,first.next)?;
+        let third = word(&row,second.next)?;
+        if third.start > third.end || third.end > row.len() { return None; }
+        if equal(&row[third.start..third.end],b"1") { bytes += 1; }
+    }
+    if inputs.len() == 0 { return None; }
+    put_count(&mut out,b"cases",rows.len());
+    put_count(&mut out,b"bytes",bytes);
+    let end = if inputs[inputs.len()-1] == 10 { inputs.len()-1 } else { inputs.len() };
+    put_digest(&mut out,b"inputs",&inputs[0..end]);
+    Some(())
+}
+
+fn flag_results(inputs: &[u8], output: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let given = lines(&inputs)?;
+    let native = lines(&output)?;
+    let got = lines(&model)?;
+    if given.len() != native.len() || given.len() != got.len() { say(b"case count",b""); return None; }
+    let mut thrown = 0usize;
+    for i in 0usize..given.len()
+        invariant thrown <= i
+    {
+        if i >= given.len() || i >= native.len() || i >= got.len() { return None; }
+        let x = slice(&output,&native[i])?;
+        let y = slice(&model,&got[i])?;
+        if !equal(&x,&y) {
+            eprint_bytes(b"different results\n");
+            let row = slice(&inputs,&given[i])?;
+            eprint_bytes(&row);
+            eprint_bytes(b"\nnative ");
+            eprint_bytes(&x);
+            say(b"\nmodel  ",&y);
+            return None;
+        }
+        if occurrences(&x,b"src/") > 0 { thrown += 1; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{");
+    put_states(&mut out,&inputs)?;
+    put(&mut out,b",");
+    put_count(&mut out,b"exceptions",thrown);
+    put_count(&mut out,b"stops",stopped(&output,&native));
+    put_digest(&mut out,b"outputs",&output);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn recorded(report: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"{");
+    let made = flag_states()?;
+    put_states(&mut out,&made)?;
+    put(&mut out,b"}");
+    let facts = finish(out)?;
+    let rows = member_offsets(&facts,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&facts,rows[i].key)?;
+        let mut same = false;
+        match std::json_object::index(&report,0) {
+            Some(table) => match get(&table,&name) {
+                Some(at) => { same = std::json_value::same_encoded(&facts,rows[i].value,&report,at); },
+                None => (),
+            },
+            None => (),
+        }
+        if !same { say(b"changed test states",b""); return None; }
+    }
+    Some(vec_new())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let kind = path_argument(2)?;
+    let flags = equal(&kind,b"flags");
+    if equal(&mode,b"fields") {
+        let pinned = equal(&kind,b"pinned");
+        if !pinned && !equal(&kind,b"extracted") { return None; }
+        let model = read_argument(3,536870912)?;
+        return fields(pinned,&model);
+    }
+    if !flags && !equal(&kind,b"bodies") { return None; }
+    if equal(&mode,b"inputs") { return if flags { flag_states() } else { body_states() }; }
+    if equal(&mode,b"recorded") {
+        let report = document(3)?;
+        return recorded(&report);
+    }
+    if equal(&mode,b"clauses") {
+        let plan = document(3)?;
+        let folder = path_argument(4)?;
+        return clauses(&plan,&kind,&folder);
+    }
+    if equal(&mode,b"stops") {
+        let output = read_argument(3,16777216)?;
+        let errors = read_argument(4,16777216)?;
+        if flags {
+            let listing = read_argument(5,536870912)?;
+            let message = assertion(&listing)?;
+            return stops(&output,&errors,&message);
+        }
+        return stops(&output,&errors,b"src/instrs32.sail:43243.29-43243.30");
+    }
+    if equal(&mode,b"results") {
+        let inputs = read_argument(3,16777216)?;
+        let output = read_argument(4,16777216)?;
+        let model = read_argument(5,16777216)?;
+        return if flags { flag_results(&inputs,&output,&model) } else { body_results(&inputs,&output,&model) };
+    }
+    if equal(&mode,b"layout") {
+        let plan = document(3)?;
+        let packet = document(4)?;
+        let list = document(5)?;
+        let names = strings(&list,0)?;
+        if flags {
+            let earlier = document(6)?;
+            let model = read_argument(7,536870912)?;
+            flag_layout(&plan,&packet,&names,&earlier,&model)?;
+        } else if !body_layout(&plan,&packet,&names)? {
+            say(b"register layout",b"");
+            return None;
+        }
+        return Some(vec_new());
+    }
+    if equal(&mode,b"program") {
+        let plan = document(3)?;
+        let packet = document(4)?;
+        let list = document(5)?;
+        let names = strings(&list,0)?;
+        let template = read_argument(6,1048576)?;
+        return if flags { flag_program(&plan,&names,&template) }
+            else { body_program(&plan,&packet,&names,&template) };
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => {
+            // A check has no result. Silence would mean a failed run.
+            if data.len() == 0 { print_bytes(b"ok\n"); } else { print_bytes(&data); }
+            0
+        },
+        None => 1,
+    }
+}

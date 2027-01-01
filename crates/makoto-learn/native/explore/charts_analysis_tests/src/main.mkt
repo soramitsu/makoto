@@ -1,0 +1,276 @@
+mod ml_buffer;
+mod ml_charts;
+mod ml_charts_choosing;
+mod ml_charts_clustering;
+mod ml_charts_columns;
+mod ml_charts_data;
+mod ml_charts_effects;
+mod ml_charts_fits;
+mod ml_charts_linear;
+mod ml_charts_loadings;
+mod ml_charts_parts;
+mod ml_charts_record;
+mod ml_charts_rules;
+mod ml_charts_samples;
+mod ml_charts_structure;
+mod ml_charts_trees;
+mod ml_check;
+mod ml_cluster_gap;
+mod ml_cluster_optics;
+mod ml_cluster_scan;
+mod ml_cluster_tree;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_matrix;
+mod ml_model_linear;
+mod ml_neighbors;
+mod ml_neighbors_metric;
+mod ml_plot;
+mod ml_plot_compose;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_table;
+mod ml_texts;
+mod ml_trig;
+mod ml_vec;
+mod figures;
+mod samples;
+
+use figures::{COUNT, figure};
+use ml_buffer::Buffer;
+use ml_charts_parts::part_options;
+use ml_charts_record::{record_layout, save_figure, save_text};
+use ml_charts_rules::{faults, total};
+use ml_charts_samples::{Look, look, roomy};
+use ml_charts_structure::{clustered, components, components_by, shares};
+use ml_charts_trees::tree_options;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::argument;
+use ml_plot::Figure;
+use ml_plot_compose::Drawn;
+use ml_table::{Table, empty};
+use samples::related;
+
+/// How many random figures there are.
+const TRIALS: usize = 200;
+
+/// Draw the figures into the folder that argument 1 names, and lay out the random ones.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let mut layout = Buffer::new();
+    let mut data = Buffer::new();
+    let mut inputs = Buffer::new();
+    print_uint(COUNT as u64);
+    print_str(" figures, 24 calls on small and large tables and ");
+    print_uint(TRIALS as u64);
+    print_str(" random figures");
+    println();
+    for n in 0..COUNT {
+        let done = draw(&folder, n, &mut layout, &mut data, &mut inputs);
+        match done {
+            Ok(bad) => r.expect("a figure keeps its rules", bad == 0),
+            Err(e) => {
+                print_str("figure ");
+                print_uint(n as u64);
+                print_str(": ");
+                stop(e);
+                r.expect("a figure is drawn", false);
+            }
+        }
+    }
+    let sized = sizes(&mut r);
+    if let Err(e) = sized {
+        stop(e);
+        r.expect("tables of all sizes can be made", false);
+    }
+    for k in 0..TRIALS {
+        let done = attempt(k, &mut layout);
+        match done {
+            Ok(bad) => r.expect("a random figure keeps its rules", bad == 0),
+            Err(e) => {
+                print_str("random figure ");
+                print_uint(k as u64);
+                print_str(": ");
+                stop(e);
+                r.expect("a random figure is drawn", false);
+            }
+        }
+    }
+    let first = keep(&folder, "layout.txt", layout);
+    if let Err(e) = first {
+        return stop(e);
+    }
+    let second = keep(&folder, "data.txt", data);
+    if let Err(e) = second {
+        return stop(e);
+    }
+    let third = keep(&folder, "inputs.txt", inputs);
+    if let Err(e) = third {
+        return stop(e);
+    }
+    r.finish()
+}
+
+fn draw(
+    folder: &[u8],
+    n: usize,
+    layout: &mut Buffer,
+    data: &mut Buffer,
+    inputs: &mut Buffer,
+) -> Result<usize, Error>
+    uses io, fs, alloc
+{
+    inputs.text("figure ");
+    inputs.uint(n as u64);
+    inputs.byte(10);
+    let f = figure(n, &mut inputs)?;
+    save_figure(&folder, n, &f, &mut layout, &mut data)
+}
+
+fn keep(folder: &[u8], name: &[u8], b: Buffer) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let text = b.finish()?;
+    save_text(&folder, &name, &text)
+}
+
+/// Chart `v` of a table whose last column is a category.
+fn chart(t: &Table, v: usize, l: &Look) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = part_options();
+    o.theme = l.theme;
+    match v {
+        0 => components(&t, o),
+        1 => components_by(&t, t.columns.len() -% 1, o),
+        2 => shares(&t, o),
+        _ => {
+            let mut own = tree_options();
+            own.theme = l.theme;
+            clustered(&t, own)
+        }
+    }
+}
+
+/// Whether a chart was refused with `Error::Domain`.
+fn refused(t: &Table, v: usize) -> bool
+    uses alloc
+{
+    let l = look(0);
+    let drawn = chart(&t, v, &l);
+    match drawn {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    }
+}
+
+fn drawable(t: &Table, v: usize) -> bool
+    uses alloc
+{
+    let l = roomy(look(0));
+    let drawn = chart(&t, v, &l);
+    match drawn {
+        Ok(f) => {
+            let d = f.drawn();
+            match d {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Tables that are too small for these charts are refused, and the least and large ones are drawn.
+fn sizes(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let nothing = empty();
+    let no_rows = related(0, 4, 1, true)?;
+    let two_rows = related(2, 4, 1, true)?;
+    let one_column = related(50, 1, 1, false)?;
+    let least = related(3, 2, 1, false)?;
+    let wide = related(80, 60, 1, false)?;
+    for v in 0..4usize {
+        r.expect("a table without columns is refused", refused(&nothing, v));
+        r.expect("a table without rows is refused", refused(&no_rows, v));
+        r.expect("two rows are refused", refused(&two_rows, v));
+        r.expect("one column is refused", refused(&one_column, v));
+        r.expect("three rows and two columns are drawn", drawable(&least, v));
+        r.expect("sixty columns are drawn", drawable(&wide, v));
+    }
+    Ok(())
+}
+
+/// A figure and its layout.
+struct Laid {
+    f: Figure,
+    d: Drawn,
+}
+
+/// Random figure `k`, on a larger page if `large`.
+fn laid_out(k: usize, large: bool) -> Result<Laid, Error>
+    uses alloc
+{
+    let own: Look = look(k);
+    let l: Look = if large { roomy(own) } else { own };
+    let spoiled = l.choice / 4 % 3 > 0;
+    let rows = if l.rows < 12 { l.rows +% 12 } else { l.rows };
+    let t = related(rows, 2 +% l.choice / 12 % 25, l.seed, spoiled)?;
+    let f = chart(&t, l.choice % 4, &l)?;
+    let d = f.drawn()?;
+    Ok(Laid { f: f, d: d })
+}
+
+/// Lay out random figure `k`, and record it with a number from 1000 on. Those that break a rule are named.
+fn attempt(k: usize, layout: &mut Buffer) -> Result<usize, Error>
+    uses io, alloc
+{
+    let first = laid_out(k, false);
+    let l = match first {
+        Ok(l) => l,
+        Err(e) => {
+            if e != Error::Limit {
+                return Err(e);
+            }
+            // The page has no room for the texts and the panels. A larger one must do.
+            print_str("random figure ");
+            print_uint(k as u64);
+            print_str(" gets a larger page");
+            println();
+            laid_out(k, true)?
+        }
+    };
+    let found = faults(&l.d, l.f.theme.width, l.f.theme.height)?;
+    let bad = total(found);
+    if bad > 0 {
+        print_str("random figure ");
+        print_uint(k as u64);
+        print_str(" breaks ");
+        print_uint(bad as u64);
+        print_str(" rules");
+        println();
+    }
+    record_layout(&mut layout, &l.d, 1000 +% k, &l.f)?;
+    Ok(bad)
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}

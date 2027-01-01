@@ -1,0 +1,511 @@
+// Checks of `ml_dates`.
+//
+//     dates_tests DIRECTORY           walk through the calendar
+//     dates_tests DIRECTORY serve     read DIRECTORY/requests.txt and write answers.txt
+//     dates_tests DIRECTORY years     walk through every year that an `i32` holds
+//     dates_tests DIRECTORY time N    read N texts, for the time it takes
+//     dates_tests                     walk through a few years, and answer the requests below
+//
+// The last form uses no files, so that the interpreter can run it.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_date;
+mod ml_date_clock;
+mod ml_date_column;
+mod ml_date_moment;
+mod ml_date_scan;
+mod ml_date_shift;
+mod ml_date_steps;
+mod ml_date_text;
+mod ml_date_words;
+mod ml_date_write;
+mod ml_error;
+mod ml_files;
+mod ml_text;
+mod ml_vec;
+mod serve;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_date::{
+    Date,
+    FIRST_DAY,
+    LAST_DAY,
+    WeekDate,
+    date_of,
+    is_leap,
+    month_days,
+    month_number,
+    month_start,
+    number,
+    of_week_date,
+    of_year_day,
+    quarter,
+    week_date,
+    weekday,
+    weeks,
+    year_day,
+};
+use ml_date_column::{form_of, infer, read};
+use ml_error::Error;
+use ml_files::{argument, read_file, write_file};
+use ml_text::Span;
+use ml_vec::push;
+use serve::answers;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    match argument(1) {
+        Ok(directory) => {
+            match argument(2) {
+                Ok(word) => asked(&mut r, &directory, &word),
+                Err(_) => {
+                    walks(&mut r, 1200);
+                    eras(&mut r);
+                    ends(&mut r);
+                    Ok(())
+                }
+            }
+        }
+        Err(_) => {
+            walks(&mut r, 1);
+            ends(&mut r);
+            small(&mut r)
+        }
+    }
+}
+
+fn asked(r: &mut Report, directory: &[u8], word: &[u8]) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    if word.len() == 5 && word[0] == 121 {
+        every_year(&mut r);
+        return Ok(());
+    }
+    if word.len() == 4 {
+        let digits = argument(3)?;
+        let n: u64 = ml_text::parse_uint(&digits)?;
+        if n < 100000001 {
+            return timed(&mut r, n as usize);
+        }
+        return Err(Error::Limit);
+    }
+    let path = joined(&directory, "requests.txt")?;
+    let requests = read_file(&path)?;
+    let out = answers(&requests)?;
+    let to = joined(&directory, "answers.txt")?;
+    let _n = write_file(&to, &out)?;
+    Ok(())
+}
+
+fn joined(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&directory);
+    b.byte(47);
+    b.text(&name);
+    b.finish()
+}
+
+/// Requests of each kind, whose answers `verify.py` compares with those of the native program.
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("read 1969 30332f30342f32303234\n");
+    b.text("read 1969 53756e2c203331204d617220323032342031383a33303a3035202b30323030\n");
+    b.text("month 30 1 0\napart 30 -400\nround 15 1 0 2 19813 66605000000000\n");
+    b.text("edges 1 5 0 0 0 100 10\nduration 50315931334d543048\nspan 14 3 0\n");
+    b.text("put 1 32 1 84 1 3 120 3 1711902605250\nperiod 1 4 0 2830\n");
+    b.text("column 1969 30332f30342f32303234 31332f30342f32303234 - 7a\n");
+    let requests = b.finish()?;
+    let out = answers(&requests)?;
+    r.expect("answers", out.len() > 0);
+    print_bytes(&out);
+    Ok(())
+}
+
+// A walk through the calendar, one day after the other, which counts everything that `ml_date`
+// computes. It knows the lengths of the months, that every fourth year has a leap day, every
+// hundredth not and every four hundredth again, and nothing else.
+
+const LENGTHS: [i64; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+#[derive(Copy)]
+struct Walk {
+    number: i64,
+    year: i64,
+    month: i64,
+    day: i64,
+    /// Years since the last one that 4, 100 and 400 divide.
+    four: i64,
+    hundred: i64,
+    era: i64,
+    weekday: i64,
+    year_day: i64,
+    week: i64,
+    week_year: i64,
+}
+
+/// 1 January 1970, a Thursday.
+fn beginning() -> Walk {
+    Walk {
+        number: 0,
+        year: 1970,
+        month: 1,
+        day: 1,
+        four: 2,
+        hundred: 70,
+        era: 370,
+        weekday: 4,
+        year_day: 1,
+        week: 1,
+        week_year: 1970,
+    }
+}
+
+fn leaps(w: Walk) -> bool {
+    w.four == 0 && (w.hundred != 0 || w.era == 0)
+}
+
+fn length(w: Walk) -> i64 {
+    if w.month == 2 && leaps(w) {
+        return 29;
+    }
+    if w.month >= 1 && w.month <= 12 { LENGTHS[w.month as usize] } else { 0 }
+}
+
+fn turned(n: i64, end: i64) -> i64 {
+    if n +% 1 == end { 0 } else { n +% 1 }
+}
+
+fn new_year(w: Walk) -> Walk {
+    let mut v = w;
+    v.year = w.year +% 1;
+    v.month = 1;
+    v.day = 1;
+    v.year_day = 1;
+    v.four = turned(w.four, 4);
+    v.hundred = turned(w.hundred, 100);
+    v.era = turned(w.era, 400);
+    v
+}
+
+fn next_day(w: Walk) -> Walk {
+    let mut v = w;
+    v.number = w.number +% 1;
+    v.weekday = if w.weekday == 7 { 1 } else { w.weekday +% 1 };
+    if w.day < length(w) {
+        v.day = w.day +% 1;
+        v.year_day = w.year_day +% 1;
+    } else if w.month < 12 {
+        v.day = 1;
+        v.month = w.month +% 1;
+        v.year_day = w.year_day +% 1;
+    } else {
+        v = new_year(v);
+    }
+    if v.weekday != 1 {
+        return v;
+    }
+    // A week belongs to the year of its Thursday, three days after its Monday.
+    v.week = w.week +% 1;
+    if v.month == 12 && v.day >= 29 {
+        v.week = 1;
+        v.week_year = v.year +% 1;
+    } else if v.month == 1 && v.day <= 4 {
+        v.week = 1;
+        v.week_year = v.year;
+    }
+    v
+}
+
+fn is_number(r: Result<i64, Error>, n: i64) -> bool {
+    match r {
+        Ok(m) => m == n,
+        Err(_) => false,
+    }
+}
+
+fn date_agrees(w: Walk) -> bool {
+    match date_of(w.number) {
+        Ok(d) => {
+            let same = d.year as i64 == w.year
+                && d.month as i64 == w.month
+                && d.day as i64 == w.day;
+            same && is_number(number(d), w.number) && year_day(d) as i64 == w.year_day
+        }
+        Err(_) => false,
+    }
+}
+
+fn week_agrees(w: Walk) -> bool {
+    match week_date(w.number) {
+        Ok(d) => {
+            let same = d.year == w.week_year
+                && d.week as i64 == w.week
+                && d.weekday as i64 == w.weekday;
+            // At the ends of the range the week can belong to a year that no `i32` holds.
+            let back = d.year < -2147483648 || d.year > 2147483647;
+            same && (back || is_number(of_week_date(d), w.number))
+        }
+        Err(_) => false,
+    }
+}
+
+fn agrees(w: Walk) -> bool {
+    if !date_agrees(w) || !week_agrees(w) || weekday(w.number) as i64 != w.weekday {
+        return false;
+    }
+    if w.year < -2147483648 || w.year > 2147483647 || w.year_day < 1 || w.year_day > 366 {
+        return false;
+    }
+    if !is_number(of_year_day(w.year as i32, w.year_day as u16), w.number) {
+        return false;
+    }
+    if w.day != 1 {
+        return true;
+    }
+    let month: i64 = w.year *% 12 +% w.month -% 1;
+    let days: i64 = month_days(w.year as i32, w.month as% u8) as i64;
+    is_number(month_start(month), w.number)
+        && days == length(w)
+        && is_leap(w.year as i32) == leaps(w)
+}
+
+/// `w` in a year `400 * eras` later. 400 years have a whole number of weeks.
+fn moved(w: Walk, eras: i64, days: i64) -> Walk {
+    let mut v = w;
+    v.year = w.year +% 400 *% eras;
+    v.week_year = w.week_year +% 400 *% eras;
+    v.number = w.number +% days *% eras;
+    v
+}
+
+/// The state on 1 January, `years` years after that of `w`.
+fn after(w: Walk, years: i64) -> Walk {
+    let mut v = w;
+    for i in 0..1000000usize {
+        if v.year == w.year +% years {
+            break;
+        }
+        v = next_day(v);
+    }
+    v
+}
+
+/// Walk through `years` years from `start` on. The result is the number of days, or -1 at the
+/// first difference.
+fn walk(start: Walk, years: i64) -> i64 {
+    let mut w = start;
+    let mut n: i64 = 0;
+    for i in 0..1000000usize {
+        if w.year == start.year +% years || w.number > LAST_DAY {
+            break;
+        }
+        if !agrees(w) {
+            return -1;
+        }
+        n = n +% 1;
+        w = next_day(w);
+    }
+    n
+}
+
+fn tell(name: &[u8], n: i64)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.sint(n);
+    b.byte(10);
+    match b.finish() {
+        Ok(v) => print_bytes(&v),
+        Err(_) => {}
+    }
+}
+
+fn walks(r: &mut Report, years: i64)
+    uses io, alloc
+{
+    let start = beginning();
+    // 400 years later the calendar begins anew, 146,097 days on.
+    let era: i64 = if years > 400 { after(start, 400).number } else { 146097 };
+    r.expect("days of 400 years", era == 146097);
+    let here = walk(start, years);
+    r.expect("from 1970 on", here > 0);
+    let zero = walk(moved(start, -5, era), years);
+    r.expect("from 31 BC on", zero > 0);
+    tell("days walked from 1970: ", here);
+    tell("days walked from year -30: ", zero);
+    // The first year of an `i32`, -2147483648, is year 352 of its era, as 1952 is.
+    let first = moved(after(moved(start, -1, era), 382), -5368714, era);
+    r.expect("first year", first.year == -2147483648 && first.number == FIRST_DAY);
+    let low = walk(first, years);
+    r.expect("from the first year on", low > 0);
+    // The last one, 2147483647, is year 47 of its era. Its last day is the last of all.
+    let last = moved(after(start, if years > 400 { 77 } else { 77 }), 5368704, era);
+    r.expect("last year", last.year == 2147483647);
+    let high = walk(last, 1);
+    r.expect("the last year", high == 365);
+    let before = walk(moved(after(start, 77), 5368701, era), years);
+    r.expect("the last years", before > 0);
+    tell("days walked from the first year: ", low);
+    tell("days walked up to the last: ", before);
+}
+
+/// The first day of every 400 years, and the days around it.
+fn eras(r: &mut Report)
+    uses io, alloc
+{
+    let start = beginning();
+    let mut n: i64 = 0;
+    let mut wrong: i64 = 0;
+    for i in 0..10737415usize {
+        let w = moved(start, i as i64 -% 5368713, 146097);
+        if w.year >= -2147483648 && w.year < 2147483647 {
+            n = n +% 1;
+            if !agrees(w) || !agrees(next_day(w)) {
+                wrong = wrong +% 1;
+            }
+        }
+    }
+    r.expect("every era", wrong == 0);
+    tell("eras visited: ", n);
+}
+
+fn is_error(r: Result<i64, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn no_date(r: Result<Date, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// What lies just outside of the calendar.
+fn ends(r: &mut Report)
+    uses io
+{
+    r.expect("day after the last", no_date(date_of(LAST_DAY + 1)));
+    r.expect("day before the first", no_date(date_of(FIRST_DAY - 1)));
+    r.expect("largest number", no_date(date_of(i64::MAX)) && no_date(date_of(i64::MIN)));
+    r.expect("weekday of the largest number", weekday(i64::MAX) == 4);
+    r.expect("weekday of the least number", weekday(i64::MIN) == 3);
+    let bad = Date { year: 2023, month: 2, day: 29 };
+    r.expect("29 February 2023", is_error(number(bad)) && year_day(bad) == 0);
+    r.expect("day 0", is_error(number(Date { year: 2023, month: 2, day: 0 })));
+    r.expect("month 0", is_error(number(Date { year: 2023, month: 0, day: 1 })));
+    r.expect("day 366 of 2023", is_error(of_year_day(2023, 366)));
+    r.expect("day 366 of 2024", is_number(of_year_day(2024, 366), 20088));
+    let w = WeekDate { year: 2023, week: 53, weekday: 1 };
+    r.expect("week 53 of 2023", is_error(of_week_date(w)) && weeks(2023) == 52);
+    r.expect(
+        "quarters",
+        quarter(3) == 1 && quarter(4) == 2 && quarter(12) == 4 && quarter(13) == 0,
+    );
+    let m = month_number(Date { year: i32::MAX, month: 12, day: 1 });
+    r.expect("month after the last", is_error(month_start(m + 1)));
+    r.expect("the last month", is_number(month_start(m), LAST_DAY - 30));
+}
+
+/// Five days of every year, against a running number of days.
+fn every_year(r: &mut Report)
+    uses io, alloc
+{
+    let mut n: i64 = FIRST_DAY;
+    let mut zero: i64 = 1;
+    let mut four: i64 = 0;
+    let mut hundred: i64 = 52;
+    let mut era: i64 = 352;
+    let mut wrong: i64 = 0;
+    let mut count: i64 = 0;
+    for i in 0..4294967296usize {
+        let year: i64 = i as i64 -% 2147483648;
+        let leap = four == 0 && (hundred != 0 || era == 0);
+        let more: i64 = if leap { 1 } else { 0 };
+        if year == 1970 {
+            zero = n;
+        }
+        let good = is_day(n, year, 1, 1)
+            && is_day(n +% 58, year, 2, 28)
+            && is_day(n +% 59 +% more, year, 3, 1)
+            && is_day(n +% 364 +% more, year, 12, 31)
+            && (!leap || is_day(n +% 59, year, 2, 29));
+        if good {
+            count = count +% 1;
+        } else {
+            wrong = wrong +% 1;
+        }
+        n = n +% 365 +% more;
+        four = turned(four, 4);
+        hundred = turned(hundred, 100);
+        era = turned(era, 400);
+    }
+    r.expect("every year", wrong == 0);
+    r.expect("1970 begins on day 0", zero == 0);
+    r.expect("the last day", n == LAST_DAY + 1);
+    tell("years walked: ", count);
+}
+
+/// Whether day `n` is this date and the date has this number.
+fn is_day(n: i64, year: i64, month: u8, day: u8) -> bool {
+    match date_of(n) {
+        Ok(d) => {
+            d.year as i64 == year && d.month == month && d.day == day && is_number(number(d), n)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Read texts such as `2024-03-31T18:30:05.123`, once to infer the form and once for the moments.
+fn timed(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    let mut spans: Vec<Span> = vec_new();
+    for i in 0..n {
+        let start: usize = b.data.len();
+        b.uint((1900 + i % 200) as u64);
+        b.byte(45);
+        b.padded((1 + i % 12) as u64, 2);
+        b.byte(45);
+        b.padded((1 + i % 28) as u64, 2);
+        b.byte(84);
+        b.padded((i % 24) as u64, 2);
+        b.text(":30:05.");
+        b.padded((i % 1000) as u64, 3);
+        push(&mut spans, Span { start: start, end: b.data.len() })?;
+    }
+    let bytes = b.finish()?;
+    let valid = ml_vec::filled(spans.len(), true)?;
+    let f = infer(&bytes, &spans, &valid, 1969)?;
+    r.expect("every text has the form", f.year_first == n && f.digits == 3);
+    let form = form_of(&f, 1969);
+    let t = read(&bytes, &spans, &valid, &form)?;
+    r.expect("every text is read", t.refused == 0);
+    Ok(())
+}

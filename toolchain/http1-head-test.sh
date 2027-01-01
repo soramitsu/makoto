@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 
-printf 'makoto-seed/1 sha256:8137a7ba7e1249c59b2654a8af54dc68aafc875ee96f7364d0ad0fde5ca6bab4\n' > "$tmp/lock"
+printf 'makoto-seed/1 sha256:c01b703f22c06e189b50c5be2699d2050fe3c2f10cadf2f614684246a3cae5be\n' > "$tmp/lock"
 "$package" locked "$library" "$tmp/lock" > "$tmp/input"
 "$derive" qualified "$tmp/input" "$here/http1-head.qualification"
 
@@ -44,39 +44,39 @@ refuse() {
 }
 
 refuse stride 's/invariant n <= cap \&\& 4 \* n <= fields.len()/invariant n <= cap \&\& 5 * n <= fields.len()/' \
-    3f2c838922f0d984c43e84429aa745be978bccaffdd7091aedc5ee5772e06c8c \
-    7eebb2aff66ed5efd8373f5ff4555f61e87213a4fd64ba76bab1620f6432e538 208
+    3bd56f6b6ce4de046edf1a382cfba6b831e05cd6f70fd2d7d0bd64514387ac8f \
+    4cbcdc079365baf239fabf4b4f0990d78853d6d972f19caefd7bf6032fb046a1 216
 refuse short_splice 's/fields\[at\.\.at + 4\]/fields[at..at + 3]/' \
-    c2314fccd7aa4e3625aba0a496d6da513886d166c56eadf6d9e0b07c4b5e600c \
-    b249ee639d565eaea87db0f5c5f604e02301cccd12e89781882d393995e167a9 208
+    ead3ca47937e79fba2f29a4bf30ce4cb1a6d4587fa1bcf0a938965d7fce58aac \
+    94d28fca40d35bf2b8c2955ffda1766c82a4a2b961de83ce186c3608d717b825 216
 refuse bad_update 's/            count\[0\] = n;/            count[0] = n + 1;/' \
-    66e23c21250e4d4149766ad2ab5effb7fe39643b4cd0ce577d01cadae8ed6ba2 \
-    14980dbfbc41b303b61553ceb6c8f1d5f233aca685486c80ecc0347103bed40b 209
-refuse wrong_line 's/invariant p - start <= limit/invariant p - start < limit/' \
-    16a2bed23d9c8d110e96908faee8dc6c61c91dd962e083568cbceef8ae1bcce1 \
-    6d0136ddc9cf2e9da74f2f2134c6ed4e91111c82e37fb102c8efc8d1d8abfa27 208
-refuse wrong_call 's/ensures result == is_ows(b)/ensures result != is_ows(b)/' \
-    f68e41b15c77c4fc547761b13d4b7e52bc70dbae5e9604adb2a00327194523a8 \
-    ea64769a2327b506a41a5bb29fd0adf6fc6693991c4ccdda57164bb67c340812 208
+    6a4b4efdf9c60b6b760501e9184eb94f5cf028c069e5f51c5d2ab1f5d8c539b7 \
+    760ee88279457dc9e5bbf9b03b0829633980e509a7a4ecd4e5737de92467937d 217
+refuse wrong_line 's/invariant start <= p \&\& p <= stop \&\&/invariant start <= p \&\& p < stop \&\&/' \
+    6c213b8ab9b936baba0feaed73985e414364423b9ee23e080ef5c0e8a356c2a3 \
+    1cd1e6b8468d5bce40e69fee8ab37da9956c226390cf73936a38114b40ffaf64 216
+refuse wrong_call 's/ensures result == is_ows(b)/ensures result == !is_ows(b)/' \
+    41713922b79061ba7bda0b2603b66777e0c0ae9dde09ecf14ae84938257a76b6 \
+    9fb6995a945cfbaccde4fe6013d556e9bc76630baf7208d994137451a6cd719f 216
 refuse wrong_table 's/    FIELD_BYTE\[b as usize\] == 1/    FIELD_BYTE[b as usize] == 0/' \
-    442e439b16716528baf131b71b12e41847df78f029fa1843a639044252ed1270 \
-    a45d6d67b339dc1c2affe3fd57eb8046b22f6b251c3fa867ff4ba88063357c3b 208
+    39e4f5dde602e616cf4a1d2bc38593f68bd77c7e183f9ab533ed2744e85d0cf0 \
+    3883ab6d4610c4abcd83594fa69aaa81d10a35737a958a40b0c129d1aaf63cec 216
 refuse wrong_end 's/line_end(\[65, 10\], 0, 2, 8) == E_BARE_LF/line_end([65, 10], 0, 2, 8) == E_METHOD/' \
-    32f371ea158f93d0dc0ca52aba4d14b0433fec5bdbe7d1feda427dc5e0b2c546 \
-    a88dcfb30950dca913f2d7c335c9d7252c49303a74923f3ce120fdca0c5a6310 208
+    6f1cb17d6019102bd2a37e5e5aaf4d24cfa4d38540e09f47b20979577bad3787 \
+    49e2d28a038cf6dd3e13172971e5925304fc9e009475d5167991da5c97c06081 216
 
 # These changes would resolve to the same unqualified names if use
 # declarations, source modules or visibility were ignored.
 refuse missing '/^use h1_bytes::is_ows;$/d' \
-    7515bb4a4704253c00a57e233df874a36b68467224820b52298117c16eb3ef04 \
-    9714a93fcc4e582261a86e28fa320bf31995ec10c28776e78f4b23a013720d0b 208
+    b07f57c97c10055b596e84a10debca17504055d36b78f38eaf005e0f085360fc \
+    a2f377f4e9c4e5dc38df88e3cade753b979ca6be4de64719d9b804886b2e6ccf 216
 refuse private 's/^pub spec fn is_tchar(/spec fn is_tchar(/' \
-    75d95883a037a53ab3ea7faa0efece800e4c085ca5fea3feeb74c24cb8f8dfaf \
-    9714a93fcc4e582261a86e28fa320bf31995ec10c28776e78f4b23a013720d0b 208
+    6eab2e0385a14c3caa3e58a168ab307046da43da0f153eb3edfcd0dd8c65b5cb \
+    a2f377f4e9c4e5dc38df88e3cade753b979ca6be4de64719d9b804886b2e6ccf 216
 refuse wrong 's/^use h1_bytes::FIELD_BYTE;/use h1_others::FIELD_BYTE;/' \
-    61cb862fe4eb6eb986a0f0725d850c37a003ff93eb9a8c2cd405f5813c6ac861 \
-    9714a93fcc4e582261a86e28fa320bf31995ec10c28776e78f4b23a013720d0b 208
+    e8bde611468aae481ce9cbbc1a2650317682684f873b0a96ae3599df0e0b662a \
+    a2f377f4e9c4e5dc38df88e3cade753b979ca6be4de64719d9b804886b2e6ccf 216
 refuse duplicate 's/^use h1_bytes::is_field_byte;/use h1_bytes::is_field_byte; use h1_bytes::is_field_byte;/' \
-    a50d8c6909bc59869cdf55b7564056c1378f02496f6a5971176a421b76c58230 \
-    9714a93fcc4e582261a86e28fa320bf31995ec10c28776e78f4b23a013720d0b 208
+    bd42e7379e6653901d7bab16267a38a5a26af1255e55b876f595fe9b161475ec \
+    a2f377f4e9c4e5dc38df88e3cade753b979ca6be4de64719d9b804886b2e6ccf 216
 echo 'HTTP/1 h1_bytes and h1_head source proof controls passed.'

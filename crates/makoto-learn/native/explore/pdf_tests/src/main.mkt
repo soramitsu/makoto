@@ -1,0 +1,361 @@
+mod ml_atrig;
+mod ml_bits;
+mod ml_bounds;
+mod ml_buffer;
+mod ml_check;
+mod ml_clip;
+mod ml_codes;
+mod ml_color;
+mod ml_colormap;
+mod ml_crc;
+mod ml_decode;
+mod ml_deflate;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_float_bits;
+mod ml_float_digits;
+mod ml_float_format;
+mod ml_float_parse;
+mod ml_float_powers;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_font_measure;
+mod ml_font_tables;
+mod ml_geometry;
+mod ml_gzip;
+mod ml_huffman;
+mod ml_hyper;
+mod ml_inflate;
+mod ml_label;
+mod ml_log;
+mod ml_markup;
+mod ml_match;
+mod ml_paint;
+mod ml_palette;
+mod ml_path;
+mod ml_pdf;
+mod ml_pdf_canvas;
+mod ml_pdf_file;
+mod ml_pdf_image;
+mod ml_pdf_page;
+mod ml_pdf_resource;
+mod ml_pdf_style;
+mod ml_png;
+mod ml_pow;
+mod ml_random;
+mod ml_reader;
+mod ml_real;
+mod ml_sample_data;
+mod ml_sample_figure;
+mod ml_sample_forms;
+mod ml_sample_marks;
+mod ml_sample_paint;
+mod ml_sample_rules;
+mod ml_sample_texts;
+mod ml_sample_type;
+mod ml_samples;
+mod ml_scene;
+mod ml_set;
+mod ml_shapes;
+mod ml_sign_names;
+mod ml_simplify;
+mod ml_sort;
+mod ml_sum;
+mod ml_swatches;
+mod ml_symbols;
+mod ml_text;
+mod ml_ticks;
+mod ml_trig;
+mod ml_vec;
+mod ml_zlib;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_geometry::{point, rect, shifted};
+use ml_paint::{dashed, fill, grey, pen};
+use ml_path::Path;
+use ml_pdf::{Document, Options, options, write};
+use ml_pdf_canvas::Canvas;
+use ml_scene::{Lost, Scene};
+use ml_text::equal;
+
+/// With an argument, or without input, write every scene in memory and check what the writer
+/// promises. Without an argument, the standard input asks for a file: `n` for that of scene
+/// `n`, or `REPORT` for the document of many pages, and `n times` to write it that often, for
+/// a measurement of time. The file follows a line `== number items losses`.
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 {
+        if let Some(n) = request() {
+            let mut times: usize = 1;
+            if let Some(k) = request() {
+                times = k;
+            }
+            return show(n, times);
+        }
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    if let Err(e) = done {
+        return stop(e);
+    }
+    r.finish()
+}
+
+/// The next number on the standard input, or `None`.
+fn request() -> Option<usize>
+    uses io
+{
+    let mut n: usize = 0;
+    let mut some = false;
+    for i in 0..9usize {
+        let b = read_byte();
+        let Some(d) = b else {
+            break;
+        };
+        if d < 48 || d > 57 {
+            break;
+        }
+        n = n *% 10 +% (d - 48) as usize;
+        some = true;
+    }
+    if some { Some(n) } else { None }
+}
+
+/// The number that asks for the document of many pages.
+const REPORT: usize = 100;
+
+fn show(n: usize, times: usize) -> u8
+    uses io, alloc
+{
+    if n == REPORT {
+        let made = report();
+        return match made {
+            Ok(v) => send(n, 0, 0, &v),
+            Err(e) => stop(e),
+        };
+    }
+    let built = ml_samples::build(n);
+    let s = match built {
+        Ok(s) => s,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let choice = options();
+    let mut left = times;
+    while left > 1
+        decreases left
+    {
+        let made = write(&s, &choice);
+        if let Err(e) = made {
+            return stop(e);
+        }
+        left = left - 1;
+    }
+    match write(&s, &choice) {
+        Ok(d) => send(n, s.count(), d.lost.len(), &d.bytes),
+        Err(e) => stop(e),
+    }
+}
+
+fn send(n: usize, items: usize, lost: usize, bytes: &[u8]) -> u8
+    uses io
+{
+    print_str("== ");
+    print_uint(n as u64);
+    print_str(" ");
+    print_uint(items as u64);
+    print_str(" ");
+    print_uint(lost as u64);
+    println();
+    print_bytes(&bytes);
+    0
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("== error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}
+
+/// A document of seven pages, with an outline that uses every rule for depths.
+fn report() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut choice = options();
+    choice.open = 2;
+    let mut d = Document::new(&choice);
+    d.describe("Sample report", "Seven pages (and an outline)", "Zoë Example");
+    let pages = [24usize, 0, 18, 14, 17, 9, 26];
+    for i in 0..7usize {
+        let s = ml_samples::build(pages[i])?;
+        let lost = d.add(&s)?;
+        let top = s.page().height;
+        match i {
+            0 => {
+                d.entry("Results", 0, top);
+                d.entry("Uptake & decay (n = 11)", 1, 150.0);
+                d.entry("Legend", 2, 110.0);
+            }
+            1 => d.entry("Lines", 1, top),
+            2 => {
+                d.entry("Größe, 日本 𝛼", 0, top);
+                // Skips two levels, and becomes the child of the entry before it.
+                d.entry("Courier", 3, 160.0);
+            }
+            3 => d.entry("Paint", 0, top),
+            4 => d.entry("Clips", 1, 0.0 / 0.0),
+            5 => d.entry("Scatter", 1, top),
+            _ => {
+                d.entry("Edges", 2, top);
+                d.entry("End", 0, 0.0);
+            }
+        }
+    }
+    d.finish()
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // Both lengths round to zero at one decimal place. The pattern is
+    // long enough to pass the same 0.001-point rule as a normal dash.
+    let mut t = pen(grey(0.0), 1.0);
+    let fine: [f64; 2] = [0.03125, 0.015625];
+    t.dash = dashed(&fine, 0.0);
+    let mut c = Canvas::new(0);
+    c.thin_line(&t, 1.0, 0);
+    r.expect(
+        "a coarse writer preserves the nonzero butt dash",
+        !c.body.full && equal(&c.body.data, "1 w [0.03125 0.015625 ] 0 d "),
+    );
+    let blank: [f64; 2] = [0.0, 0.03125];
+    t.dash = dashed(&blank, 0.0);
+    let mut d = Canvas::new(0);
+    d.thin_line(&t, 1.0, 0);
+    r.expect(
+        "an intentional zero stays invisible",
+        !d.body.full && equal(&d.body.data, "1 w [0 0.03125 ] 0 d "),
+    );
+    for i in 0..ml_samples::COUNT {
+        promises(&mut r, i)?;
+    }
+    faults(&mut r)?;
+    pages(&mut r)
+}
+
+/// The same scene gives the same file, options change what they name, and nothing is lost that
+/// the scene does not lose by itself.
+fn promises(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let s = ml_samples::build(n)?;
+    let mut choice = options();
+    let first = write(&s, &choice)?;
+    let again = write(&s, &choice)?;
+    r.expect("equal files", equal(&first.bytes, &again.bytes));
+    choice.places = 0;
+    let coarse = write(&s, &choice)?;
+    r.expect("a shorter file", coarse.bytes.len() <= first.bytes.len());
+    // One label of `texts` has a character without a glyph. Three images of `pictures` and
+    // one of `images`, `glass` and `bare` ask for smoothing.
+    let wanted: usize = match n {
+        3 => 1,
+        5 => 1,
+        14 => 1,
+        15 => 1,
+        16 => 3,
+        _ => 0,
+    };
+    r.expect("the losses", first.lost.len() == wanted);
+    for i in 0..first.lost.len() {
+        let right = match first.lost[i].what {
+            Lost::Glyph => n == 3,
+            Lost::Smoothing => n != 3,
+            Lost::Opacity => false,
+        };
+        r.expect("the kind of a loss", right);
+    }
+    Ok(())
+}
+
+fn is_error(done: &Result<ml_scene::Drawing, Error>, e: Error) -> bool {
+    match done {
+        Ok(_) => false,
+        Err(x) => x == e,
+    }
+}
+
+/// A scene with a fault never becomes a file.
+fn faults(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let choice = options();
+    let wide = Scene::new(0.0 / 0.0, 10.0);
+    let a = write(&wide, &choice);
+    r.expect("a page without a width", is_error(&a, Error::Domain));
+    let mut open = Scene::new(10.0, 10.0);
+    open.begin(shifted(1.0, 1.0), 1.0);
+    let b = write(&open, &choice);
+    r.expect("a group without an end", is_error(&b, Error::Shape));
+    let mut far = Scene::new(10.0, 10.0);
+    let mut p = Path::new();
+    p.move_to(0.0, 1e7);
+    p.line_to(1.0, 1.0);
+    far.draw(&p, ml_paint::stroke(grey(0.0), 1.0));
+    let c = write(&far, &choice);
+    r.expect("a coordinate out of range", is_error(&c, Error::Domain));
+    Ok(())
+}
+
+/// The promises of a document.
+fn pages(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let choice = options();
+    let none = Document::new(&choice);
+    let empty = none.finish();
+    r.expect(
+        "no page",
+        match empty {
+            Ok(_) => false,
+            Err(e) => e == Error::Shape,
+        },
+    );
+    let first = report()?;
+    let again = report()?;
+    r.expect("equal documents", equal(&first, &again));
+    // A document of one page without an entry is the file of its scene, and a scene with a
+    // fault leaves no trace in it.
+    let mut s = Scene::new(20.0, 30.0);
+    let mut p = Path::new();
+    p.rect(rect(1.0, 2.0, 3.0, 4.0));
+    s.draw(&p, fill(grey(0.5)));
+    let bad = Scene::new(-1.0, 1.0);
+    let mut d = Document::new(&choice);
+    let refused = d.add(&bad);
+    r.expect(
+        "a page with a fault",
+        match refused {
+            Ok(_) => false,
+            Err(e) => e == Error::Domain,
+        },
+    );
+    r.expect("no page yet", d.count() == 0);
+    d.add(&s)?;
+    r.expect("one page", d.count() == 1);
+    let one = d.finish()?;
+    let same = write(&s, &choice)?;
+    r.expect("the file of its scene", equal(&one, &same.bytes));
+    Ok(())
+}

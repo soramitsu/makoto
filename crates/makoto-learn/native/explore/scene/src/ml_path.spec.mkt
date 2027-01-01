@@ -1,0 +1,83 @@
+use ml_geometry::{Affine, Point, Rect};
+
+/// One step of a path. `Move` and `Line` take one point, `Curve` takes three (two control
+/// points and the end of a cubic Bézier curve), and `Close` takes none.
+#[derive(Copy)]
+pub enum Verb {
+    Move,
+    Line,
+    Curve,
+    Close,
+}
+
+/// A path under construction. `points` holds the points of the verbs, one after the other, so a
+/// polyline costs one point and one verb for each vertex. Appends never fail at the call: a
+/// refused allocation sets `full`, and the scene that is given the path reports it.
+///
+/// A path begins with `Move`. After `Close` the current point is where the closed part began.
+/// Coordinates are checked when a scene takes the path, and not before.
+pub struct Path {
+    pub verbs: Vec<Verb>,
+    pub points: Vec<Point>,
+    pub full: bool,
+}
+
+/// Receives the steps of a path. See `trace`.
+pub trait Pen {
+    fn move_to(&mut self, p: Point)
+        uses alloc;
+    fn line_to(&mut self, p: Point)
+        uses alloc;
+    /// A cubic Bézier curve from the current point to `c` with the control points `a` and `b`.
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc;
+    /// A straight line back to the last `move_to`, joined to it. `at` is that point.
+    fn close(&mut self, at: Point)
+        uses alloc;
+}
+
+impl Path {
+    pub fn new() -> Path
+        ensures result.verbs.len() == 0 && result.points.len() == 0 && !result.full;
+
+    /// Begin a new part at a point.
+    pub fn move_to(&mut self, x: f64, y: f64)
+        uses alloc;
+
+    pub fn line_to(&mut self, x: f64, y: f64)
+        uses alloc;
+
+    /// A cubic Bézier curve to `(x, y)` with the control points `(x1, y1)` and `(x2, y2)`.
+    pub fn curve_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64)
+        uses alloc;
+
+    pub fn close(&mut self)
+        uses alloc;
+
+    /// A closed rectangle, counter-clockwise from its lower left corner.
+    pub fn rect(&mut self, r: Rect)
+        uses alloc;
+
+    /// An open line through all of `points`. No point adds nothing.
+    pub fn polyline(&mut self, points: &[Point])
+        uses alloc;
+
+    /// A closed line through all of `points`.
+    pub fn polygon(&mut self, points: &[Point])
+        uses alloc;
+
+    /// Append `other`, mapped by `map`.
+    pub fn add(&mut self, other: &Path, map: Affine)
+        uses alloc;
+}
+
+/// Call `pen` for each step of a path that `complete` accepts. Of another path, the steps that
+/// lack points are left out.
+pub fn trace<P: Pen>(verbs: &[Verb], points: &[Point], pen: &mut P)
+    uses alloc;
+
+/// Whether the path begins with `Move`, or is empty, and has exactly the points that its verbs
+/// take.
+pub fn complete(verbs: &[Verb], points: &[Point]) -> bool
+    ensures verbs.len() == 0 && points.len() == 0 ==> result
+    ensures verbs.len() == 0 && points.len() > 0 ==> !result;

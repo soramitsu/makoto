@@ -1,0 +1,158 @@
+use learn_failure::{made, plain, put};
+use learn_bits_words::{lowest, ones};
+use ml_sort::argsort;
+
+pub fn scatter(x: usize, mask: usize) -> usize {
+    let mut rest: usize = mask;
+    let mut from: usize = x;
+    let mut y: usize = 0;
+    for _ in 0..64u32
+        invariant mask == 0 ==> rest == 0 && y == 0
+    {
+        if rest == 0 {
+            break;
+        }
+        let at: u32 = lowest(rest as u64);
+        if at < 64 {
+            y = y | ((from & 1) <<% at);
+        }
+        rest = rest & (rest -% 1);
+        from = from >> 1;
+    }
+    y
+}
+
+fn entry(table: &[bool], at: usize) -> bool {
+    at < table.len() && table[at]
+}
+
+/// Whether rows `a` and `b` of the table agree in every column.
+fn agree(table: &[bool], columns: &[usize], a: usize, b: usize) -> bool {
+    for k in 0..columns.len() {
+        if entry(&table, a | columns[k]) != entry(&table, b | columns[k]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The response of the other pins for each assignment of the pins in `mask`: false for the one
+/// that assignment 0 has, true for a second one, whose first row is the result. `None` when all
+/// assignments have the same response, or when there is a third.
+fn patterns(table: &[bool], columns: &[usize], mask: usize, inner: &mut [bool]) -> Option<usize> {
+    let mut second: Option<usize> = None;
+    for i in 0..inner.len()
+        invariant inner.len() == old(inner).len()
+    {
+        let row: usize = scatter(i, mask);
+        if agree(&table, &columns, row, 0) {
+            inner[i] = false;
+        } else {
+            match second {
+                None => {
+                    second = Some(row);
+                }
+                Some(other) => {
+                    if !agree(&table, &columns, row, other) {
+                        return None;
+                    }
+                }
+            }
+            inner[i] = true;
+        }
+    }
+    second
+}
+
+/// The response for assignment 0, then the one for row `other`.
+fn responses(table: &[bool], columns: &[usize], other: usize) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let mut outer: Vec<bool> = vec_new();
+    for k in 0..columns.len() {
+        put(&mut outer, entry(&table, columns[k]))?;
+    }
+    for k in 0..columns.len() {
+        put(&mut outer, entry(&table, other | columns[k]))?;
+    }
+    Ok(outer)
+}
+
+/// The split of `table` by one mask with `n` assignments, if two responses suffice.
+fn divide(table: &[bool], all: usize, mask: usize, n: usize) -> Result<Option<Factor>, Failure>
+    uses alloc
+    requires n > 0
+{
+    let mut columns: Vec<usize> = vec_new();
+    for j in 0..table.len() / n {
+        put(&mut columns, scatter(j, all ^ mask))?;
+    }
+    let mut inner = made(n, false)?;
+    let second = patterns(&table, &columns, mask, &mut inner);
+    let other = match second {
+        Some(row) => row,
+        None => {
+            return Ok(None);
+        }
+    };
+    let outer = responses(&table, &columns, other)?;
+    Ok(Some(Factor { mask: mask, inner: inner, outer: outer }))
+}
+
+/// The number of assignments of the pins in `mask`.
+fn arity(mask: usize) -> usize
+    ensures result > 0
+{
+    let k: u32 = ones(mask as u64);
+    if k >= 63 {
+        return 1;
+    }
+    let n: usize = 1usize <<% k;
+    if n == 0 { 1 } else { n }
+}
+
+pub fn factor(table: &[bool]) -> Result<Option<Factor>, Failure> {
+    if table.len() < 8 {
+        // Fewer than three pins leave no proper subset of two.
+        return Ok(None);
+    }
+    let all: usize = table.len() - 1;
+    let mut masks: Vec<usize> = vec_new();
+    let mut sizes: Vec<u64> = vec_new();
+    for m in 1..all {
+        if ones(m as u64) >= 2 {
+            let n: usize = arity(m);
+            put(&mut masks, m)?;
+            put(&mut sizes, (n +% 2 *% (table.len() / n)) as u64)?;
+        }
+    }
+    let order = match argsort(&sizes) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    first(&table, all, &masks, &order)
+}
+
+/// The split by the first mask in this order that allows one.
+fn first(table: &[bool], all: usize, masks: &[usize], order: &[usize]) -> Result<
+    Option<Factor>,
+    Failure,
+>
+    uses alloc
+{
+    for k in 0..order.len() {
+        let i: usize = order[k];
+        if i < masks.len() {
+            let found = divide(&table, all, masks[i], arity(masks[i]))?;
+            match found {
+                Some(f) => {
+                    return Ok(Some(f));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(None)
+}

@@ -1,0 +1,216 @@
+use ml_charts_choices::{choice, reachability};
+use ml_charts_effects::{coefficients, dependence, effect_options, importances};
+use ml_charts_fits::{diagnostics, fit, fit_options};
+use ml_charts_loadings::{loading_options, loadings};
+use ml_charts_parts::{biplot, clusters, part_options, scree, silhouettes};
+use ml_charts_samples::{Look, look, random_levels, roomy};
+use ml_charts_scores::{ScoreCurve, confusion, roc, score_options};
+use ml_charts_trees::{Tree, ordered_map, tree, tree_options};
+use ml_vec::push;
+use results::{
+    answers,
+    components,
+    effects,
+    heaps,
+    joined,
+    kinds,
+    left_over,
+    line,
+    pattern,
+    responses,
+    roc_of,
+    silhouettes_of,
+    table,
+};
+use walks::{ratios, rising, walked};
+
+/// Names of random lengths.
+fn curves_of(l: Look, names: &[Vec<u8>]) -> Result<Vec<ScoreCurve>, Error>
+    uses alloc
+{
+    let mut all: Vec<ScoreCurve> = vec_new();
+    for i in 0..names.len() {
+        let a = answers(20 +% few_rows(l, 500), 0.4, 0.3 * i as% f64, l.seed +% i as u64)?;
+        push(&mut all, roc_of(&names[i], &a)?)?;
+    }
+    Ok(all)
+}
+
+/// Each number over their sum, and 0 for a missing one.
+fn shares_of(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut sum: f64 = 0.0;
+    for i in 0..xs.len() {
+        sum += if xs[i] == xs[i] { xs[i] } else { 0.0 };
+    }
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, if xs[i] == xs[i] { xs[i] / sum } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+fn names(l: Look, count: usize) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut own = random_levels("", 0, count, 0, l.seed)?;
+    let all = mem_replace(&mut own.names, vec_new());
+    Ok(all)
+}
+
+fn few_rows(l: Look, most: usize) -> usize {
+    if l.rows < most { l.rows } else { most }
+}
+
+pub fn trial(k: usize, large: bool) -> Result<Figure, Error> {
+    let own: Look = look(k);
+    let l: Look = if large { roomy(own) } else { own };
+    let which = l.choice % 14;
+    let more = l.choice / 14;
+    if which < 3 {
+        return scored(l, which, more);
+    }
+    if which < 6 {
+        return explained(l, which, more);
+    }
+    if which < 9 {
+        return grouped(l, which, more);
+    }
+    if which == 11 {
+        return weights(l, more);
+    }
+    if which > 11 {
+        return choosing(l, which, more);
+    }
+    let mut o = tree_options();
+    o.theme = l.theme;
+    let n = 1 +% few_rows(l, 150);
+    let d = kinds(n, 1 + more % 40, l.seed)?;
+    let t = joined(&d.values)?;
+    let mut xs: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut xs, if i < d.values.len() { d.values[i] } else { 0.0 })?;
+    }
+    let u: Tree = joined(&xs)?;
+    if which == 9 {
+        let own = names(l, n)?;
+        if more % 3 == 0 {
+            o.cut = 0.1;
+        }
+        return tree(&u, &own, "Distance", o);
+    }
+    let none: Vec<f64> = vec_new();
+    let empty = joined(&none)?;
+    let mut e = d;
+    e.row_names = names(l, n)?;
+    e.around_zero = more % 2 == 0;
+    ordered_map(&e, &u, &empty, "Value", o)
+}
+
+fn choosing(l: Look, which: usize, more: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = part_options();
+    o.theme = l.theme;
+    if which == 12 {
+        let own = names(l, 1)?;
+        if own.len() > 0 {
+            let c = rising(&own[0], more % 40, more % 2 == 0, l.seed)?;
+            return choice(&c, o);
+        }
+    }
+    let p = heaps(few_rows(l, 900), more % 16, l.seed)?;
+    let mut w = walked(&p, 0.2 + 0.1 * (more % 11) as% f64)?;
+    if more % 5 == 0 {
+        w.labels = vec_new();
+    }
+    if more % 3 == 0 {
+        w.radius = 0.0 / 0.0;
+    }
+    reachability(&w, o)
+}
+
+fn weights(l: Look, more: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = loading_options();
+    o.theme = l.theme;
+    o.sorted = more % 3 > 0;
+    o.grow = more % 5 > 0;
+    let parts = more % 21;
+    let n = few_rows(l, 100);
+    let mut p = pattern(n, parts, l.seed)?;
+    p.variables = names(l, n)?;
+    if more % 4 == 0 {
+        p.parts = names(l, parts)?;
+    }
+    loadings(&p, o)
+}
+
+fn scored(l: Look, which: usize, more: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = score_options();
+    o.theme = l.theme;
+    if which == 0 {
+        let own = names(l, more % 9)?;
+        let all = curves_of(l, &own)?;
+        return roc(&all, o);
+    }
+    if which == 1 {
+        let classes = more % 14;
+        let counts = table(classes, l.rows, 0.8, l.seed)?;
+        let own = names(l, classes)?;
+        return confusion(&own, &counts, o);
+    }
+    let mut p = fit_options();
+    p.theme = l.theme;
+    let f = line(3 +% l.rows, l.seed)?;
+    if more % 2 == 0 {
+        return fit(&f, 0.9, p);
+    }
+    let r = left_over(&f)?;
+    diagnostics(&r, p)
+}
+
+fn explained(l: Look, which: usize, more: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = effect_options();
+    o.theme = l.theme;
+    o.ordered = more % 2 == 0;
+    if which == 5 {
+        let d = responses(few_rows(l, 300), l.seed)?;
+        return dependence(&d, o);
+    }
+    let n = more % 60;
+    o.ratios = which == 3 && more % 4 > 1;
+    let wide = 1.05 + (more % 7 * (more % 7)) as% f64 * (more % 11) as% f64;
+    let mut e = if o.ratios { ratios(n, wide, l.seed)? } else { effects(n, which == 4, l.seed)? };
+    e.names = names(l, n)?;
+    if which == 3 { coefficients(&e, "Coefficient", o) } else { importances(&e, "Importance", o) }
+}
+
+fn grouped(l: Look, which: usize, more: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = part_options();
+    o.theme = l.theme;
+    if which == 6 {
+        let mut c = components(l.rows, more % 30, l.seed)?;
+        c.names = names(l, more % 30)?;
+        return biplot(&c, o);
+    }
+    if which == 7 {
+        let e = effects(more % 40, true, l.seed)?;
+        let ratios = shares_of(&e.values)?;
+        return scree(&ratios, o);
+    }
+    let p = heaps(few_rows(l, 300), more % 16, l.seed)?;
+    if more % 2 == 0 {
+        return clusters(&p, o);
+    }
+    let s = silhouettes_of(&p)?;
+    silhouettes(&s, &p.labels, p.count, o)
+}

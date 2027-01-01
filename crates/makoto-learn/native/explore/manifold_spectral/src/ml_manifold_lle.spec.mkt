@@ -1,0 +1,81 @@
+use ml_error::Error;
+use ml_manifold::Embedding;
+use ml_manifold_graph::Broken;
+use ml_manifold_links::Parts;
+use ml_matrix::Matrix;
+use ml_neighbors::{Links, Nearest};
+use ml_random::Rng;
+
+/// Locally linear embedding (Roweis and Saul, 2000): each point is written as a weighted mean of
+/// its neighbours, and the places are those that the same weights reproduce best.
+///
+/// 1. The neighbours are the `neighbours` nearest other rows by the Euclidean distance. The graph
+///    that joins each row with them is tested for parts by `ml_manifold_graph::joined`.
+/// 2. `reconstruction` gives the weights `W`, which add up to 1 for each point.
+/// 3. With `M = (I - W)^T (I - W)`, the axes are the eigenvectors of the least eigenvalues after 0,
+///    which belongs to equal places. `ml_manifold_lanczos::largest` finds them, with the
+///    tolerance 1e-10 and at most 300 products in a pass, as the largest of `(M + s I)^-1`
+///    orthogonal to the constant vector. `s` is the mean of the diagonal of `M` times 1e-12, or
+///    times `n 2^-50` when that is larger, and only serves to factor the matrix.
+///
+/// Every axis has the mean 0 and the mean square 1, and different axes are uncorrelated. The axes
+/// are in rising order of the eigenvalues with the largest component positive. The spread of the
+/// data is lost, since every axis has the same.
+///
+/// The method can fail quietly where the graph is connected. When two sets of points have all
+/// their neighbours among themselves, and only other points join them, each set can shrink to one
+/// place at no cost. The least eigenvalue is then 0 up to rounding, so look at `values`.
+
+/// The largest number of rows that are embedded. `M` and its factor are two tables of `n^2`
+/// numbers, 1 GiB in all at the limit.
+pub const MOST: usize = 8192;
+
+pub struct LleConfig {
+    /// The number of axes, 2 by default.
+    pub dims: usize,
+    /// 10 by default. With as many other rows or fewer, all are neighbours.
+    pub neighbours: usize,
+    /// 1e-3 by default, see `reconstruction`.
+    pub regularization: f64,
+    /// `Refuse` by default.
+    pub broken: Broken,
+}
+
+pub struct Lle {
+    /// Without an objective. `iterations` counts the products of the eigenvalue problem, and
+    /// `converged` says that the graph was connected, or `Largest` was asked for, and that the
+    /// eigenvalues were found to the tolerance.
+    pub embedding: Embedding,
+    /// The row of the data that each embedded point is.
+    pub rows: Vec<usize>,
+    /// The parts of the graph on all rows.
+    pub parts: Parts,
+    /// The weights of the embedded points. The list of a point has its neighbours, the nearest
+    /// first, as numbers of embedded points.
+    pub weights: Links,
+    /// The eigenvalues of `M` for the axes, computed as `|(I - W) u|^2` for the unit vector `u`, so
+    /// small ones keep their digits. When there are not more points than axes, the last columns
+    /// are 0 and have no value here.
+    pub values: Vec<f64>,
+    /// The largest norm of `M u - value u` over the unit eigenvectors.
+    pub residual: f64,
+}
+
+pub fn lle_default() -> LleConfig;
+
+/// The weights that reproduce each row of `x` from its neighbours.
+///
+/// Let `Z` have the rows `x_j - x_i` for the neighbours `j` of row `i`, and `G = Z Z^T`. The weights
+/// solve `(G + c I) w = 1` with `c = regularization * trace(G)` and are then divided by their sum.
+/// Without `c`, `G` has no inverse when there are more neighbours than columns. When all
+/// neighbours are copies of the row, `G` is 0 and the weights are equal.
+///
+/// `Error::Domain` unless `regularization` is positive and finite, or when it is so small that
+/// `ml_cholesky::factor` refuses the table. `Error::Shape` when `near` is not a list for each row.
+pub fn reconstruction(x: &Matrix, near: &Nearest, regularization: f64) -> Result<Links, Error>
+    uses alloc;
+
+/// Embed the rows of `x`. The errors are those of `joined` and `reconstruction`, `Error::Domain`
+/// when `dims` is 0, and `Error::Limit` for more than `MOST` rows to embed.
+pub fn lle(x: &Matrix, c: &LleConfig, r: &mut Rng) -> Result<Lle, Error>
+    uses alloc;

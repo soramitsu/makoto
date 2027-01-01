@@ -1,0 +1,102 @@
+// The functions that a call can reach. A comparison is for closed Core
+// only: no host, no effect, no task, no scratch buffer and no test body.
+// Every branch counts, also one that can never be taken.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use core_types::append;
+use core_ids::ARG_SCRATCH;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_TEST;
+use core_ids::PROGRAM_FNS;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::SWITCHARM_BODY;
+
+fn mark(seen: &mut Vec<u64>, id: usize) { if id < seen.len() { seen[id] = 1; } }
+
+// Scan the blocks of one function. New callees go to `todo`.
+fn scan(p: &Image, body: u64, seen: &mut Vec<u64>, todo: &mut Vec<u64>) -> Option<()> uses alloc {
+    let mut blocks: Vec<u64> = vec_new();
+    append(&mut blocks,body);
+    // Every block has a cell of its own.
+    let mut fuel = p.cells.len();
+    while blocks.len() > 0
+        decreases fuel
+    {
+        if fuel == 0 { return None; }
+        fuel -= 1;
+        let block = eq_value::pop(&mut blocks);
+        for i in 0usize..len(&p,block) {
+            let stmt = get(&p,item(&p,block,i),STMT_KIND);
+            let k = tag(&p,stmt);
+            if k == STMTKIND_SPAWN || k == STMTKIND_WITHLOCK { return None; }
+            if k == STMTKIND_IF {
+                append(&mut blocks,get(&p,payload(&p,stmt),STMTIF_THEN_BLOCK));
+                append(&mut blocks,get(&p,payload(&p,stmt),STMTIF_ELSE_BLOCK));
+            }
+            if k == STMTKIND_WHILE {
+                append(&mut blocks,get(&p,payload(&p,stmt),STMTWHILE_HEAD));
+                append(&mut blocks,get(&p,payload(&p,stmt),STMTWHILE_BODY));
+            }
+            if k == STMTKIND_SWITCH {
+                let arms = get(&p,payload(&p,stmt),STMTSWITCH_ARMS);
+                for j in 0usize..len(&p,arms) { append(&mut blocks,get(&p,item(&p,arms,j),SWITCHARM_BODY)); }
+            }
+            if k == STMTKIND_CALL {
+                let args = get(&p,payload(&p,stmt),STMTCALL_ARGS);
+                for j in 0usize..len(&p,args) { if tag(&p,item(&p,args,j)) == ARG_SCRATCH { return None; } }
+                let id = payload(&p,get(&p,payload(&p,stmt),STMTCALL_CALLEE)) as usize;
+                if id >= seen.len() { return None; }
+                if seen[id] == 0 {
+                    mark(&mut seen,id);
+                    append(&mut todo,id as u64);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+// A mark for each function of the program: 1 when `root` is or reaches it.
+// None when something in the closure can not be compared.
+pub fn functions(p: &Image, root: u64) -> Option<Vec<u64>> uses alloc {
+    let count = len(&p,get(&p,p.root,PROGRAM_FNS));
+    if root >= count as u64 { return None; }
+    let mut seen: Vec<u64> = vec_new();
+    for _i in 0usize..count { append(&mut seen,0); }
+    seen[root as usize] = 1;
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,root);
+    let mut fuel = count;
+    while todo.len() > 0
+        decreases fuel
+    {
+        if fuel == 0 { return None; }
+        fuel -= 1;
+        let id = eq_value::pop(&mut todo);
+        let func = eq_predicate::function(&p,id);
+        if get(&p,func,FUNC_TEST) == 1 || get(&p,func,FUNC_PARTIAL) == 1 || get(&p,func,FUNC_EFFECTS) != 0
+            || get(&p,func,FUNC_INTRINSIC) != 0 || get(&p,func,FUNC_BODY) == 0 { return None; }
+        scan(&p,get(&p,func,FUNC_BODY)-1,&mut seen,&mut todo)?;
+    }
+    Some(seen)
+}

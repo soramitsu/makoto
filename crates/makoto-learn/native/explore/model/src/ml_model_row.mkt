@@ -1,0 +1,89 @@
+use ml_matrix_product::{add_transposed, whole};
+use ml_sum::{Pair, accumulate_product, total};
+use ml_vec::{fill, row_fits};
+use ml_vector::norm;
+
+/// 2^-30.
+const AGREEMENT: f64 = 9.313225746154785e-10;
+
+pub fn gather(x: &[f64], at: &[usize], out: &mut [f64]) {
+    for k in 0..at.len() {
+        let i = at[k];
+        out[k] = if i < x.len() { x[i] } else { 0.0 };
+    }
+}
+
+pub fn scatter(x: &[f64], at: &[usize], out: &mut [f64]) {
+    for k in 0..at.len() {
+        let i = at[k];
+        if i < out.len() {
+            out[i] = x[k];
+        }
+    }
+}
+
+/// Whether `value` is the sum of the products of `factors` and `picked`.
+fn agrees(value: f64, factors: &[f64], picked: &[f64]) -> bool
+    requires factors.len() == picked.len()
+{
+    let mut s = value;
+    let mut size = f64_abs(value);
+    for l in 0..picked.len() {
+        let v = factors[l] * picked[l];
+        s = s - v;
+        size = size + f64_abs(v);
+    }
+    f64_abs(s) <= AGREEMENT * size
+}
+
+fn all_agree(row: &[f64], aliased: &[usize], aliases: &[f64], picked: &[f64]) -> bool
+    requires aliases.len() == aliased.len() * picked.len()
+{
+    let k = picked.len();
+    for i in 0..aliased.len() {
+        let at = aliased[i];
+        if at >= row.len() {
+            return false;
+        }
+        proof {
+            row_fits(i as int, aliased.len() as int, k as int);
+        }
+        if !agrees(row[at], &aliases[i * k..i * k + k], &picked) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The sum of `picked[l] * coefficients[kept[l]]`.
+fn combined(picked: &[f64], kept: &[usize], coefficients: &[f64]) -> f64
+    requires picked.len() == kept.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for l in 0..kept.len() {
+        let j = kept[l];
+        if j < coefficients.len() {
+            accumulate_product(&mut s, picked[l], coefficients[j]);
+        }
+    }
+    total(s)
+}
+
+pub fn evaluate(
+    row: &[f64],
+    kept: &[usize],
+    aliased: &[usize],
+    aliases: &[f64],
+    coefficients: &[f64],
+    root: &[f64],
+    picked: &mut [f64],
+    spare: &mut [f64],
+) -> Value {
+    let k = kept.len();
+    gather(&row, &kept, &mut picked);
+    let determined = all_agree(&row, &aliased, &aliases, &picked);
+    let mean = combined(&picked, &kept, &coefficients);
+    fill(&mut spare, 0.0);
+    add_transposed(1.0, &root, whole(k), &picked, &mut spare);
+    Value { mean: mean, lever: norm(&spare), determined: determined }
+}

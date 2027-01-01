@@ -1,0 +1,79 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_model_linear::{Linear, sized};
+use ml_model_statistics::Weighting;
+
+/// Ridge regression: the coefficients `b` that minimize
+/// `sum w_i (y_i - x_i b)^2 + lambda sum s_j^2 b_j^2`.
+///
+/// `s_j` is the weighted standard deviation of column `j` with the sum of the weights as its
+/// divisor, so that the penalty does not depend on units, or 1 without `standardize`. A
+/// constant column is not penalized. The residual sum is not divided by the number of
+/// observations, so without `standardize` this `lambda` is the `alpha` of scikit-learn's
+/// `Ridge`.
+///
+/// The problem is solved as least squares with one more row `sqrt(lambda) s_j` for each
+/// penalized column, by `ml_model_solve` with its refinement. The work is that of `p` more
+/// observations for `p` columns.
+
+#[derive(Copy)]
+pub struct Options {
+    /// The strength of the penalty, not negative.
+    pub lambda: f64,
+    pub standardize: bool,
+    pub weighting: Weighting,
+    /// As in `ml_model_linear::Options`. Columns can be aliased only when `lambda` is 0 or so
+    /// small that it does not tell them apart.
+    pub tolerance: Option<f64>,
+}
+
+/// `lambda` 1, standardized, weights of the kind `Precision`, the usual tolerance.
+pub fn defaults() -> Options
+    ensures result.standardize;
+
+pub struct Ridge {
+    /// The coefficients and the statistics. Those that differ from least squares:
+    ///
+    /// - The leverages are the diagonal of the matrix that takes the response to the fitted
+    ///   values, and `parameters`, their sum, stands for the rank in every formula. The
+    ///   residual degrees of freedom are `n - parameters`.
+    /// - `covariance` is `s^2 (X^T W X + P)^-1 X^T W X (X^T W X + P)^-1` for the diagonal
+    ///   matrix `P` of the penalties. It is the covariance of the estimates about their own
+    ///   mean. The penalty pulls that mean toward 0, and the data do not show how far. So `t`
+    ///   and intervals from `errors` say how much the estimates vary, and they are no test of a
+    ///   coefficient.
+    /// - `inflation` compares these variances with those for uncorrelated columns without a
+    ///   penalty, and falls below 1 for a strong penalty.
+    /// - There is no F statistic.
+    ///
+    /// `ml_model_linear::predict` gives predictions with it.
+    pub fit: Linear,
+    /// `lambda s_j^2` for every column, 0 for a constant one.
+    pub penalties: Vec<f64>,
+    /// The effective number of parameters: the sum of the leverages of the observations, each
+    /// taken as often as it counts.
+    pub parameters: f64,
+    /// `(RSS / n) / (1 - parameters / n)^2`, the generalized cross-validation score. The
+    /// `lambda` with the least score is a usual choice.
+    pub gcv: f64,
+}
+
+/// Fit with every weight 1. The errors are those of `ml_model_linear::fit`, and
+/// `Error::Domain` for a `lambda` that is negative, infinite or a NaN.
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Ridge, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => sized(r.fit, x.rows as int, x.cols as int, r.fit.kept.len()),
+        Err(_) => true,
+    };
+
+/// Fit with weights as in `ml_model_linear::fit_weighted`.
+pub fn fit_weighted(x: &Matrix, y: &[f64], weights: &[f64], options: &Options) -> Result<
+    Ridge,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(r) => sized(r.fit, x.rows as int, x.cols as int, r.fit.kept.len()),
+        Err(_) => true,
+    };

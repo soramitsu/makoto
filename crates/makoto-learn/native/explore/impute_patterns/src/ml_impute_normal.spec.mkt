@@ -1,0 +1,100 @@
+use ml_error::Error;
+use ml_impute_patterns::Patterns;
+use ml_matrix::{Matrix, shaped};
+
+/// The mean and the covariance of a normal distribution from data with missing numbers.
+///
+/// They are those with the greatest likelihood of the numbers that are there. That is right when
+/// the holes do not depend on the missing numbers, given the numbers that are there, and it uses
+/// every row that has a number. Without holes they are the means and the covariances with the
+/// divisor `n`.
+///
+/// The EM algorithm finds them. A step puts the expected values in the holes, given the numbers of
+/// the row and the estimates so far, takes the means and products of the filled data, and adds the
+/// covariance of what is missing. The likelihood never falls. It begins with the means and
+/// variances of the numbers of each column and covariances of 0, and works on columns with the mean
+/// 0 and the variance 1, so the result does not depend on the units.
+///
+/// Near its end every step makes the error smaller by the same factor `rate`, the largest share of
+/// the information about any combination of the parameters that the holes have taken. The iteration
+/// ends when the error that is left, `d rate / (1 - rate)` for the largest change `d` of the last
+/// step, is below the tolerance. With several maxima of the likelihood, which is possible when many
+/// numbers are missing, it can end in one that is not the greatest.
+
+#[derive(Copy)]
+pub struct NormalOptions {
+    /// The error to stop at, in units of the standard deviations of the columns.
+    pub tolerance: f64,
+    /// The most steps.
+    pub limit: usize,
+}
+
+/// 1e-10, and at most 10,000 steps.
+pub fn normal_options() -> NormalOptions;
+
+pub struct Normal {
+    pub mean: Vec<f64>,
+    /// With the divisor `n`, the number of rows with a number. Symmetric to the bit.
+    pub covariance: Matrix,
+    /// The natural logarithm of the density of the numbers that are there, with all constants.
+    pub log_likelihood: f64,
+    /// The number of rows that have a number, and of numbers.
+    pub rows: usize,
+    pub numbers: usize,
+    pub iterations: usize,
+    /// Whether the error was brought below the tolerance.
+    pub converged: bool,
+    /// The estimate of the error that is left, in units of the standard deviations.
+    pub remaining: f64,
+    /// The factor by which the last steps made the change smaller. 0 without holes.
+    pub rate: f64,
+    /// The units of the fit: column `j` is `centre[j] + scale[j] z`.
+    pub centre: Vec<f64>,
+    pub scale: Vec<f64>,
+    /// The mean of `z`, and the inverse of its covariance.
+    pub unit_mean: Vec<f64>,
+    pub unit_inverse: Matrix,
+}
+
+/// The lengths in `f` belong to `p` columns.
+pub spec fn normal_of(f: Normal, p: int) -> bool {
+    f.mean.len() == p
+        && f.centre.len() == p
+        && f.scale.len() == p
+        && f.unit_mean.len() == p
+        && shaped(f.covariance, p, p)
+        && shaped(f.unit_inverse, p, p)
+}
+
+/// Fit the rows of `x`, where NaN is a missing number.
+///
+/// `Error::Domain` for an infinity, for a column with fewer than two different numbers, and when
+/// the covariance becomes singular: the columns before a column leave less than `2^-40` of its
+/// variance unexplained. That happens when a column is a combination of others, and when there are
+/// not more rows than columns. The likelihood then has no greatest value.
+pub fn fit(x: &Matrix, o: NormalOptions) -> Result<Normal, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => normal_of(f, x.cols as int),
+        Err(_) => true,
+    };
+
+/// `fit` for the patterns `p` of `x`, for a caller that has them already.
+pub fn fit_patterns(x: &Matrix, p: &Patterns, o: NormalOptions) -> Result<Normal, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => normal_of(f, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The rows of `x` in the order of `p.order` and in the units of `centre` and `scale`, with a NaN
+/// in every hole.
+pub fn arranged_rows(x: &Matrix, p: &Patterns, centre: &[f64], scale: &[f64]) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(t) => shaped(t, x.rows as int, x.cols as int),
+        Err(_) => true,
+    };

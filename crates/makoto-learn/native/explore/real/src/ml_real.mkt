@@ -1,0 +1,327 @@
+use ml_sum::{pair_div, pair_mul, two_sum};
+
+const SIGN: u64 = 0x8000000000000000;
+const MAGNITUDE: u64 = 0x7fffffffffffffff;
+const INFINITE: u64 = 0x7ff0000000000000;
+const FRACTION: u64 = 0x000fffffffffffff;
+
+/// `2^54`, which makes any subnormal number normal.
+const TWO_54: f64 = 18014398509481984.0;
+
+/// `2^52`, from which on every number is an integer.
+const TWO_52: f64 = 4503599627370496.0;
+
+pub fn classify(x: f64) -> Class {
+    let m: u64 = f64_to_bits(x) & MAGNITUDE;
+    if m == 0 {
+        return Class::Zero;
+    }
+    if m > INFINITE {
+        return Class::Nan;
+    }
+    if m == INFINITE {
+        return Class::Infinite;
+    }
+    if m <= FRACTION {
+        return Class::Subnormal;
+    }
+    Class::Normal
+}
+
+pub fn is_nan(x: f64) -> bool {
+    x != x
+}
+
+pub fn is_finite(x: f64) -> bool {
+    f64_abs(x) <= LARGEST
+}
+
+pub fn is_infinite(x: f64) -> bool {
+    f64_abs(x) == INFINITY
+}
+
+pub fn is_negative(x: f64) -> bool {
+    f64_to_bits(x) >= SIGN
+}
+
+pub fn signum(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    copy_sign(1.0, x)
+}
+
+pub fn copy_sign(x: f64, sign: f64) -> f64 {
+    f64_from_bits((f64_to_bits(x) & MAGNITUDE) | (f64_to_bits(sign) & SIGN))
+}
+
+pub fn min(x: f64, y: f64) -> f64 {
+    if x != x {
+        return y;
+    }
+    if x < y || y != y {
+        return x;
+    }
+    if x == y {
+        // Equal numbers differ only as 0 and -0 do.
+        return if is_negative(x) { x } else { y };
+    }
+    y
+}
+
+pub fn max(x: f64, y: f64) -> f64 {
+    if x != x {
+        return y;
+    }
+    if x > y || y != y {
+        return x;
+    }
+    if x == y {
+        return if is_negative(x) { y } else { x };
+    }
+    y
+}
+
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    let y = if x < lo { lo } else { x };
+    if y > hi { hi } else { y }
+}
+
+pub fn order_key(x: f64) -> i64 {
+    let b: u64 = f64_to_bits(x);
+    if b >= SIGN {
+        // -0 is -1, and larger magnitudes come earlier.
+        return (b ^ MAGNITUDE) as% i64;
+    }
+    b as% i64
+}
+
+pub fn from_order_key(key: i64) -> f64 {
+    let b: u64 = key as% u64;
+    if key < 0 {
+        return f64_from_bits(b ^ MAGNITUDE);
+    }
+    f64_from_bits(b)
+}
+
+pub fn compare(x: f64, y: f64) -> i32 {
+    let a: i64 = order_key(x);
+    let b: i64 = order_key(y);
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    0
+}
+
+pub fn next_up(x: f64) -> f64 {
+    if x != x || x == INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return LEAST;
+    }
+    let b: u64 = f64_to_bits(x);
+    f64_from_bits(if x > 0.0 { b +% 1 } else { b -% 1 })
+}
+
+pub fn next_down(x: f64) -> f64 {
+    -next_up(-x)
+}
+
+pub fn frexp(x: f64) -> Scaled {
+    if x == 0.0 || !is_finite(x) {
+        return Scaled { fraction: x, exponent: 0 };
+    }
+    let small: bool = f64_abs(x) < LEAST_NORMAL;
+    let b: u64 = f64_to_bits(if small { x * TWO_54 } else { x });
+    let field: i32 = ((b >> 52) & 0x7ff) as i32;
+    Scaled {
+        fraction: f64_from_bits((b & (SIGN | FRACTION)) | 0x3fe0000000000000),
+        exponent: field - (if small { 1076 } else { 1022 }),
+    }
+}
+
+/// `2^n` for `-1022 <= n <= 1023`, from its bits. Other `n` give a meaningless number.
+fn normal_power(n: i32) -> f64 {
+    f64_from_bits(((n +% 1023) as% u64) <<% 52)
+}
+
+pub fn power_of_two(n: i32) -> f64 {
+    if n > 1023 {
+        return INFINITY;
+    }
+    if n >= -1022 {
+        return normal_power(n);
+    }
+    if n < -1074 {
+        return 0.0;
+    }
+    normal_power(n + 100) * normal_power(-100)
+}
+
+pub fn ldexp(x: f64, n: i32) -> f64 {
+    if n >= -1022 && n <= 1023 {
+        return x * normal_power(n);
+    }
+    if n > 1023 {
+        // Any `n` above 2098 makes the least number overflow.
+        let k: i32 = if n > 2100 { 2100 } else { n };
+        // Two exact steps, or an infinite one.
+        let y = x * normal_power(1023);
+        let z = y * normal_power(if k - 1023 > 1023 { 1023 } else { k - 1023 });
+        return z * normal_power(if k - 1023 > 1023 { k - 2046 } else { 0 });
+    }
+    // Only the last step may give a subnormal number, or two roundings could follow each
+    // other. The first ones therefore stop while 53 bits are left.
+    let k: i32 = if n < -2200 { -2200 } else { n };
+    let y = x * normal_power(-969);
+    let m: i32 = k + 969;
+    if m >= -1022 {
+        return y * normal_power(m);
+    }
+    y * normal_power(-969) * normal_power(m + 969)
+}
+
+pub fn pair_ldexp(p: Pair, n: i32) -> f64 {
+    let s = p.hi + p.lo;
+    if s == 0.0 || !is_finite(s) {
+        return ldexp(s, n);
+    }
+    let k: i32 = if n > 5000 { 5000 } else { if n < -5000 { -5000 } else { n } };
+    let top: i32 = frexp(p.hi).exponent +% k;
+    if top >= -1021 {
+        return ldexp(s, k);
+    }
+    if top < -1074 {
+        return copy_sign(0.0, s);
+    }
+    // The last bit of `c` is the last bit that the result keeps, so adding `c` rounds there.
+    // The error of that addition joins `lo` before the one rounding that counts. If that sum
+    // is not exact, its last bit is made odd, so that it cannot look like a tie.
+    let c = power_of_two(-1022 - k);
+    let t = two_sum(c, f64_abs(p.hi));
+    let lo = if p.hi < 0.0 { -p.lo } else { p.lo };
+    let u = two_sum(t.lo, lo);
+    let mut rest = u.hi;
+    if u.lo != 0.0 && f64_to_bits(rest) % 2 == 0 {
+        rest = if u.lo > 0.0 { next_up(rest) } else { next_down(rest) };
+    }
+    copy_sign(ldexp((t.hi + rest) - c, k), s)
+}
+
+pub fn round(x: f64) -> f64 {
+    let t = f64_trunc(x);
+    // Both differences are exact. A NaN or an infinity fails the comparison.
+    if f64_abs(x - t) >= 0.5 { t + copy_sign(1.0, x) } else { t }
+}
+
+pub fn round_even(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a < TWO_52 {
+        // The sum has no bits below the units, and its rounding is to even.
+        return copy_sign((a + TWO_52) - TWO_52, x);
+    }
+    x
+}
+
+/// A finite number as `digits * 2^unit`.
+struct Integral {
+    digits: u64,
+    unit: i32,
+}
+
+/// For finite `x >= 0`.
+fn integral(x: f64) -> Integral {
+    let b: u64 = f64_to_bits(x);
+    if b <= FRACTION {
+        return Integral { digits: b, unit: -1074 };
+    }
+    Integral { digits: (b & FRACTION) | (FRACTION + 1), unit: ((b >> 52) & 0x7ff) as i32 - 1075 }
+}
+
+pub fn fmod(x: f64, y: f64) -> f64 {
+    let a = f64_abs(x);
+    let d = f64_abs(y);
+    if !is_finite(x) || d != d || d == 0.0 {
+        return NAN;
+    }
+    if a < d {
+        return x;
+    }
+    let p = integral(a);
+    let q = integral(d);
+    if q.digits == 0 {
+        return NAN;
+    }
+    let m: u128 = q.digits as u128;
+    let mut r: u128 = (p.digits as u128) % m;
+    // Long division, 64 binary digits at a time. The remainder is below 2^53.
+    let mut left: u32 = (p.unit -% q.unit) as% u32;
+    for _step in 0..40u32 {
+        if left == 0 {
+            break;
+        }
+        let k: u32 = if left > 64 { 64 } else { left };
+        r = (r <<% k) % m;
+        left = left - k;
+    }
+    copy_sign(ldexp(r as% f64, q.unit), x)
+}
+
+/// A pair scaled so that `0.5 <= |hi| < 1`, and its exponent.
+struct Power {
+    p: Pair,
+    e: i64,
+}
+
+fn normalized(p: Pair, e: i64) -> Power {
+    let s = frexp(p.hi);
+    let f = normal_power(0 -% s.exponent);
+    Power { p: Pair { hi: p.hi * f, lo: p.lo * f }, e: e +% (s.exponent as i64) }
+}
+
+pub fn powi(x: f64, n: i32) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    if n == 1 {
+        return x;
+    }
+    if n == 2 {
+        return x * x;
+    }
+    if n == -1 {
+        return 1.0 / x;
+    }
+    let mut m: u32 = if n < 0 { (n as% u32) ^ 0xffffffff } else { n as% u32 };
+    if n < 0 {
+        m = m +% 1;
+    }
+    let odd: bool = m % 2 == 1;
+    if x == 0.0 || !is_finite(x) {
+        // One multiplication gives the zero, infinity or NaN with the right sign.
+        let y = if odd { x } else { x * x };
+        return if n < 0 { 1.0 / y } else { y };
+    }
+    let s = frexp(x);
+    let mut base = Power { p: Pair { hi: s.fraction, lo: 0.0 }, e: s.exponent as i64 };
+    let mut y = Power { p: Pair { hi: 1.0, lo: 0.0 }, e: 0 };
+    for _bit in 0..32u32 {
+        if m % 2 == 1 {
+            y = normalized(pair_mul(y.p, base.p), y.e +% base.e);
+        }
+        m = m / 2;
+        if m == 0 {
+            break;
+        }
+        base = normalized(pair_mul(base.p, base.p), base.e +% base.e);
+    }
+    let e: i32 = if y.e > 5000 { 5000 } else { if y.e < -5000 { -5000 } else { y.e as i32 } };
+    if n < 0 {
+        return pair_ldexp(pair_div(Pair { hi: 1.0, lo: 0.0 }, y.p), -e);
+    }
+    pair_ldexp(y.p, e)
+}

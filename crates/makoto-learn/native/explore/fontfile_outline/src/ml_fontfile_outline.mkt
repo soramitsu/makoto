@@ -1,0 +1,126 @@
+use ml_fontfile::{advance, measures};
+use ml_fontfile_cff::{List, structure};
+use ml_fontfile_container::{CFF, GLYF, LOCA, lies};
+use ml_real::{max, min};
+
+fn none() -> List {
+    List { count: 0, size: 1, offsets: 0, base: 0, end: 0 }
+}
+
+pub fn outlines(f: &FontFile) -> Result<Outlines, Error> {
+    if f.data.len() < 4 {
+        return Err(Error::Format(0));
+    }
+    let glyf = f.tables.parts[GLYF];
+    let loca = f.tables.parts[LOCA];
+    let mut o = Outlines {
+        form: Form::TrueType,
+        quadratic: Glyf {
+            at: glyf.at,
+            len: glyf.len,
+            loca: loca.at,
+            long: f.long_offsets,
+            glyphs: f.glyphs,
+        },
+        cubic: Cff { glyphs: none(), common: none(), own: vec_new(), select: 0, names: 0 },
+    };
+    if loca.len == 0 {
+        let table = f.tables.parts[CFF];
+        let own = structure_of(&f.data, table)?;
+        o.form = Form::Cff;
+        o.cubic = own;
+    }
+    Ok(o)
+}
+
+/// Count the position of an error from the beginning of the file and not of the table.
+fn later(e: Error, start: u32) -> Error {
+    match e {
+        Error::Format(at) => Error::Format((start as usize) +% at),
+        _ => e,
+    }
+}
+
+fn structure_of(d: &[u8], p: Part) -> Result<Cff, Error>
+    uses alloc
+{
+    if !lies(p, d.len()) {
+        return Err(Error::Format(0));
+    }
+    let start = p.at as usize;
+    match structure(&d[start..start + (p.len as usize)]) {
+        Ok(c) => Ok(c),
+        Err(e) => Err(later(e, p.at)),
+    }
+}
+
+pub fn outline(f: &FontFile, o: &Outlines, g: u16) -> Result<Path, Error> {
+    let mut out = Path::new();
+    if g >= f.glyphs {
+        return Ok(out);
+    }
+    if g == 0 {
+        return missing(&f);
+    }
+    if o.form == Form::TrueType {
+        ml_fontfile_glyf::add_glyph(&f.data, &o.quadratic, g, &mut out)?;
+    } else {
+        cubic(&f.data, f.tables.parts[CFF], &o.cubic, g, &mut out)?;
+    }
+    if out.full {
+        return Err(Error::Memory);
+    }
+    Ok(out)
+}
+
+/// The box for a missing character.
+fn missing(f: &FontFile) -> Result<Path, Error>
+    uses alloc
+{
+    let units = f.units as f64;
+    let width = advance(&f, 0) as f64;
+    let line = max(f64_floor(units / 25.0), 1.0);
+    let left = f64_floor(width / 10.0);
+    // A font could state a width beyond all measure.
+    let right = left + min(width - 2.0 * left, units);
+    let cap = match measures(&f) {
+        Ok(m) => m.cap as f64,
+        Err(_) => 0.0,
+    };
+    let top = if cap >= 4.0 * line && cap <= units { cap } else { f64_floor(7.0 * units / 10.0) };
+    let mut out = Path::new();
+    out.move_to(left, 0.0);
+    out.line_to(left, top);
+    out.line_to(right, top);
+    out.line_to(right, 0.0);
+    out.close();
+    // The hole runs the other way round.
+    out.move_to(left + line, line);
+    out.line_to(right - line, line);
+    out.line_to(right - line, top - line);
+    out.line_to(left + line, top - line);
+    out.close();
+    if out.full {
+        return Err(Error::Memory);
+    }
+    Ok(out)
+}
+
+fn cubic(d: &[u8], p: Part, c: &Cff, g: u16, out: &mut Path) -> Result<(), Error>
+    uses alloc
+{
+    if !lies(p, d.len()) {
+        return Err(Error::Format(0));
+    }
+    let start = p.at as usize;
+    let done = ml_fontfile_charstring::add_glyph(
+        &d[start..start + (p.len as usize)],
+        &c,
+        g,
+        &mut out,
+    );
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(later(e, p.at)),
+    }
+}

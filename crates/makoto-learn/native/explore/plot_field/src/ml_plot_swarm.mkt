@@ -1,0 +1,143 @@
+use ml_real::{is_finite, order_key};
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+/// The golden section.
+const GOLDEN: f64 = 0.6180339887498949;
+
+fn shift(i: usize, most: f64) -> f64 {
+    let x = (i +% 1) as% f64 * GOLDEN;
+    most * (2.0 * (x - f64_floor(x)) - 1.0)
+}
+
+pub fn scattered(n: usize, most: f64) -> Result<Vec<f64>, Error> {
+    let mut out = filled(n, 0.0)?;
+    scatter(&mut out, most);
+    Ok(out)
+}
+
+fn scatter(out: &mut [f64], most: f64) {
+    for i in 0..out.len() {
+        out[i] = shift(i, most);
+    }
+}
+
+pub fn swarmed(along: &[f64], size: f64, most: f64) -> Result<Vec<f64>, Error> {
+    let order = ranked(&along)?;
+    let mut out = filled(along.len(), 0.0)?;
+    place_all(&along, &order, size, most, &mut out);
+    Ok(out)
+}
+
+/// The numbers of the positions in increasing order.
+fn ranked(along: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..along.len() {
+        push(&mut keys, order_key(along[i]))?;
+    }
+    argsort(&keys)
+}
+
+fn place_all(along: &[f64], order: &[usize], size: f64, most: f64, out: &mut [f64]) {
+    // The first mark in the order that can still touch the present one.
+    let mut low: usize = 0;
+    for i in 0..order.len() {
+        let k = order[i];
+        if k < along.len() && is_finite(along[k]) {
+            while low < i && !near(&along, &order, low, along[k], size)
+                decreases i - low
+            {
+                low = low + 1;
+            }
+            let x = nearest(&along, &order, low, i, along[k], size, most, &out);
+            store(&mut out, k, if f64_abs(x) <= most { x } else { shift(i, most) });
+        }
+    }
+}
+
+fn store(out: &mut [f64], i: usize, x: f64)
+    ensures out.len() == old(out).len()
+{
+    if i < out.len() {
+        out[i] = x;
+    }
+}
+
+/// Whether mark `order[j]` lies less than `size` from `y` along the axis.
+fn near(along: &[f64], order: &[usize], j: usize, y: f64, size: f64) -> bool {
+    if j >= order.len() || order[j] >= along.len() {
+        return false;
+    }
+    f64_abs(along[order[j]] - y) < size
+}
+
+/// The free shift nearest to 0 for a mark at `y`, given the marks `order[low..high]`.
+fn nearest(
+    along: &[f64],
+    order: &[usize],
+    low: usize,
+    high: usize,
+    y: f64,
+    size: f64,
+    most: f64,
+    shifts: &[f64],
+) -> f64 {
+    if is_free(&along, &order, low, high, y, 0.0, size, &shifts) {
+        return 0.0;
+    }
+    let mut best: f64 = 1.0 / 0.0;
+    if low > high || high > order.len() {
+        return best;
+    }
+    for j in low..high {
+        let k = order[j];
+        if k < along.len() && k < shifts.len() {
+            let d = along[k] - y;
+            // A hair more than touching, so that rounding does not count as an overlap.
+            let aside = f64_sqrt(size * size * 1.000001 - d * d);
+            for side in 0..2usize {
+                let x = if side == 0 { shifts[k] + aside } else { shifts[k] - aside };
+                if f64_abs(x) <= most && is_better(x, best, 1e-9 * size) {
+                    if is_free(&along, &order, low, high, y, x, size, &shifts) {
+                        best = x;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Whether a shift is nearer to 0 than another, or as near and on the right.
+fn is_better(x: f64, best: f64, hair: f64) -> bool {
+    let d = f64_abs(x) - f64_abs(best);
+    d < 0.0 - hair || d <= hair && x > best
+}
+
+fn is_free(
+    along: &[f64],
+    order: &[usize],
+    low: usize,
+    high: usize,
+    y: f64,
+    x: f64,
+    size: f64,
+    shifts: &[f64],
+) -> bool {
+    if low > high || high > order.len() {
+        return false;
+    }
+    for j in low..high {
+        let k = order[j];
+        if k < along.len() && k < shifts.len() {
+            let dy = along[k] - y;
+            let dx = shifts[k] - x;
+            if dx * dx + dy * dy < size * size {
+                return false;
+            }
+        }
+    }
+    true
+}

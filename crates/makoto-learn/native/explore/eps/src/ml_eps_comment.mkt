@@ -1,0 +1,132 @@
+use ml_font_encoding::decode;
+
+/// A line of text ends after this many bytes or a few more.
+const COLUMNS: usize = 220;
+
+pub fn put_title(b: &mut Buffer, title: &[u8]) {
+    if title.len() == 0 {
+        return;
+    }
+    let wide = !is_latin(&title);
+    b.text("%%Title: ");
+    if wide {
+        b.text("\\376\\377");
+    }
+    let mut at: usize = 0;
+    let start = b.data.len();
+    while at < title.len() && b.data.len() -% start < COLUMNS
+        invariant b.data.len() >= old(b).data.len()
+        decreases title.len() - at
+    {
+        let mut c: u32 = 0xFFFD;
+        match decode(&title, at) {
+            Ok(d) => {
+                c = if d.scalar < 32 || d.scalar == 127 { 32 } else { d.scalar };
+                at = d.next;
+            }
+            Err(_) => {
+                at = at + 1;
+            }
+        }
+        if !wide {
+            // A bracket at the beginning could be read as a word of the format.
+            if c == 40 && b.data.len() == start {
+                put_octal(&mut b, 40);
+            } else {
+                put_byte(&mut b, (c % 256) as u8);
+            }
+        } else if c < 0x10000 {
+            put_unit(&mut b, c);
+        } else {
+            let over: u32 = c - 0x10000;
+            put_unit(&mut b, 0xD800 +% (over >> 10));
+            put_unit(&mut b, 0xDC00 +% (over & 0x3FF));
+        }
+    }
+    b.byte(10);
+}
+
+/// Whether a text has only characters with the same number in Latin 1 and in the encoding of
+/// titles in PDF.
+fn is_latin(s: &[u8]) -> bool {
+    let mut at: usize = 0;
+    while at < s.len()
+        decreases s.len() - at
+    {
+        match decode(&s, at) {
+            Ok(d) => {
+                if d.scalar > 255 || (d.scalar > 127 && d.scalar < 161) {
+                    return false;
+                }
+                at = d.next;
+            }
+            Err(_) => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// A unit of UTF-16, the high byte first.
+fn put_unit(b: &mut Buffer, unit: u32)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_byte(&mut b, (unit / 256 % 256) as u8);
+    let low = (unit % 256) as u8;
+    // A space at the end of the line would be lost.
+    if low == 32 {
+        put_octal(&mut b, low);
+    } else {
+        put_byte(&mut b, low);
+    }
+}
+
+fn put_byte(b: &mut Buffer, c: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 32 || c > 126 || c == 92 {
+        put_octal(&mut b, c);
+    } else {
+        b.byte(c);
+    }
+}
+
+fn put_octal(b: &mut Buffer, c: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.byte(92);
+    b.byte(48 + c / 64);
+    b.byte(48 + c / 8 % 8);
+    b.byte(48 + c % 8);
+}
+
+pub fn put_about(b: &mut Buffer, about: &[u8]) {
+    if about.len() == 0 {
+        return;
+    }
+    b.text("% ");
+    let mut taken: usize = 0;
+    for i in 0..about.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let c = about[i];
+        if c == 10 || taken >= COLUMNS {
+            b.text("\n% ");
+            taken = 0;
+        }
+        if c != 10 {
+            if c < 32 || c > 126 {
+                put_octal(&mut b, c);
+                taken = taken +% 4;
+            } else {
+                b.byte(c);
+                taken = taken +% 1;
+            }
+        }
+    }
+    b.byte(10);
+}

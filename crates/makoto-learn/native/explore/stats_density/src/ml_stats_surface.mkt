@@ -1,0 +1,382 @@
+use ml_pow::pow;
+use ml_stats::{Estimate, extent, present_pairs};
+use ml_stats_kernel::{kernel_at, product_sum, reach, short_reach, slope, tabulate};
+use ml_stats_moments::standard_deviation;
+use ml_stats_quantile::{Method, interquartile_range};
+use ml_stats_sums::{larger, unit};
+use ml_vec::filled;
+
+const MOST_PRODUCTS: f64 = 67108864.0;
+const MOST_NODES: f64 = 4194304.0;
+const FINEST: usize = 64;
+const UNIT: f64 = 2.220446049250313e-16;
+
+/// One axis: the grid, the bandwidth, and a mesh with `every` nodes from one point to the next
+/// and `half` nodes beyond the grid.
+#[derive(Copy)]
+struct Axis {
+    low: f64,
+    gap: f64,
+    points: usize,
+    width: f64,
+    every: usize,
+    half: usize,
+    size: usize,
+}
+
+fn width_of(xs: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let s = standard_deviation(&xs, Estimate::Sample)?;
+    let q = interquartile_range(&xs, Method::Linear)? / 1.34;
+    if s == 0.0 {
+        return Err(Error::Domain);
+    }
+    let m = if q > 0.0 && q < s { q } else { s };
+    Ok(m * pow(xs.len() as% f64, -1.0 / 6.0))
+}
+
+fn axis(xs: &[f64], width: f64, points: usize) -> Result<Axis, Error> {
+    let e = extent(&xs)?;
+    if points < 2 || !(width > 0.0) || unit(larger(larger(e.low, e.high), width)) != 0 {
+        return Err(Error::Domain);
+    }
+    let low = e.low - 3.0 * width;
+    let gap = (e.high + 3.0 * width - low) / (points as% f64 - 1.0);
+    if unit(larger(gap, width)) != 0 || !(gap > 0.0) {
+        return Err(Error::Domain);
+    }
+    Ok(Axis { low: low, gap: gap, points: points, width: width, every: 0, half: 0, size: 0 })
+}
+
+/// The axis with a mesh of at least `nodes` nodes in a bandwidth. `size` is 0 when that is more
+/// than `MOST_NODES`.
+fn meshed(a: Axis, kernel: Kernel, nodes: usize) -> Axis {
+    let mut m = a;
+    let wanted = f64_ceil(a.gap / a.width * (nodes as% f64));
+    let every = if wanted > 1.0 { wanted } else { 1.0 };
+    let half = f64_ceil(short_reach(kernel) * a.width / (a.gap / every)) + 1.0;
+    let size = (a.points as% f64 - 1.0) * every + 1.0 + 2.0 * half;
+    if size <= MOST_NODES {
+        m.every = every as% usize;
+        m.half = half as% usize;
+        m.size = size as% usize;
+    }
+    m
+}
+
+fn fill_grid(a: Axis, grid: &mut [f64])
+    ensures grid.len() == old(grid).len()
+{
+    for i in 0..grid.len() {
+        grid[i] = a.low + a.gap * (i as% f64) + 0.0;
+    }
+}
+
+/// The kernel of a value at every point of an axis.
+fn kernels(a: Axis, kernel: Kernel, x: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        out[i] = kernel_at(kernel, (a.low + a.gap * (i as% f64) - x) / a.width);
+    }
+}
+
+/// `out[k] += x * v[k]`.
+fn add_scaled(x: f64, v: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let n = if v.len() < out.len() { v.len() } else { out.len() };
+    for k in 0..n {
+        out[k] = out[k] + x * v[k];
+    }
+}
+
+fn exact(xs: &[f64], ys: &[f64], a: Axis, b: Axis, kernel: Kernel, values: &mut [f64]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures values.len() == old(values).len()
+{
+    let mut u = filled(a.points, 0.0)?;
+    let mut v = filled(b.points, 0.0)?;
+    for i in 0..xs.len()
+        invariant values.len() == old(values).len()
+    {
+        if i < ys.len() {
+            kernels(a, kernel, xs[i], &mut u);
+            kernels(b, kernel, ys[i], &mut v);
+            spread(&u, &v, &mut values);
+        }
+    }
+    Ok(())
+}
+
+/// Add the products of `u` and `v`.
+fn spread(u: &[f64], v: &[f64], values: &mut [f64])
+    ensures values.len() == old(values).len()
+{
+    let across = v.len();
+    for i in 0..u.len() {
+        let from = i *% across;
+        let end = from +% across;
+        if u[i] != 0.0 && from <= end && end <= values.len() {
+            add_scaled(u[i], &v, &mut values[from..end]);
+        }
+    }
+}
+
+/// Divide each observation among the four nodes around it.
+fn weigh(xs: &[f64], ys: &[f64], a: Axis, b: Axis, w: &mut [f64])
+    ensures w.len() == old(w).len()
+{
+    let x_step = a.gap / (a.every as% f64);
+    let y_step = b.gap / (b.every as% f64);
+    for i in 0..xs.len() {
+        if i < ys.len() {
+            let s = (xs[i] - a.low) / x_step + (a.half as% f64);
+            let t = (ys[i] - b.low) / y_step + (b.half as% f64);
+            let j = f64_floor(s) as% usize;
+            let k = f64_floor(t) as% usize;
+            let f = s - f64_floor(s);
+            let g = t - f64_floor(t);
+            let at = j *% b.size +% k;
+            let next = at +% b.size;
+            if k +% 1 < b.size
+                && at < w.len()
+                && at + 1 < w.len()
+                && next < w.len()
+                && next + 1 < w.len() {
+                w[at] = w[at] + (1.0 - f) * (1.0 - g);
+                w[at + 1] = w[at + 1] + (1.0 - f) * g;
+                w[next] = w[next] + f * (1.0 - g);
+                w[next + 1] = w[next + 1] + f * g;
+            }
+        }
+    }
+}
+
+/// One table of kernels for each axis.
+struct Tables {
+    height: Vec<f64>,
+    edge: Vec<f64>,
+    bend: Vec<f64>,
+}
+
+fn tables(a: Axis, kernel: Kernel) -> Result<Tables, Error>
+    uses alloc
+{
+    let n = 2 *% a.half +% 1;
+    let mut height = filled(n, 0.0)?;
+    let mut edge = filled(n, 0.0)?;
+    let mut bend = filled(n, 0.0)?;
+    tabulate(kernel, a.gap / (a.every as% f64) / a.width, &mut height, &mut edge, &mut bend);
+    Ok(Tables { height: height, edge: edge, bend: bend })
+}
+
+/// The sums of the products of two tables with the weights, at the points of the grid. `line` is
+/// storage for a row of the mesh. Returns the largest.
+fn convolve(
+    w: &[f64],
+    a: Axis,
+    b: Axis,
+    first: &[f64],
+    second: &[f64],
+    line: &mut [f64],
+    out: &mut [f64],
+) -> f64
+    ensures line.len() == old(line).len()
+    ensures out.len() == old(out).len()
+{
+    let mut largest = 0.0;
+    for i in 0..a.points {
+        ml_vec::fill(&mut line, 0.0);
+        for k in 0..first.len() {
+            let from = (i *% a.every +% k) *% b.size;
+            let end = from +% b.size;
+            if first[k] != 0.0 && from <= end && end <= w.len() {
+                add_scaled(first[k], &w[from..end], &mut line);
+            }
+        }
+        for j in 0..b.points {
+            let from = j *% b.every;
+            let end = from +% second.len();
+            let at = i *% b.points +% j;
+            if from <= end && end <= line.len() && at < out.len() {
+                let s = product_sum(&line[from..end], &second);
+                out[at] = s;
+                if s > largest {
+                    largest = s;
+                }
+            }
+        }
+    }
+    largest
+}
+
+/// How far rounding moves the points and the places on the mesh, in bandwidths. The points are
+/// rounded once and the places in four steps.
+fn shift(a: Axis) -> f64 {
+    let across = a.gap * (a.points as% f64);
+    UNIT * (3.0 * across + larger(a.low, a.low + across)) / a.width
+}
+
+/// Fill `values` with the sums of kernels and return the bound on their error.
+fn binned(xs: &[f64], ys: &[f64], a: Axis, b: Axis, kernel: Kernel, values: &mut [f64]) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+    ensures values.len() == old(values).len()
+{
+    let mut w = filled(a.size *% b.size, 0.0)?;
+    weigh(&xs, &ys, a, b, &mut w);
+    let s = tables(a, kernel)?;
+    let t = tables(b, kernel)?;
+    let mut line = filled(b.size, 0.0)?;
+    let mut spare = filled(values.len(), 0.0)?;
+    let bend_x = convolve(&w, a, b, &s.bend, &t.edge, &mut line, &mut spare);
+    let bend_y = convolve(&w, a, b, &s.edge, &t.bend, &mut line, &mut spare);
+    let largest = convolve(&w, a, b, &s.height, &t.height, &mut line, &mut values);
+    let p = a.gap / (a.every as% f64) / a.width;
+    let q = b.gap / (b.every as% f64) / b.width;
+    let n = xs.len() as% f64;
+    // Interpolation in each direction, the kernels left out, the sums, and the rounded points.
+    let bends = 0.125 * (p * p * bend_x + q * q * bend_y);
+    let moved = (shift(a) + shift(b)) * slope(kernel) * n;
+    Ok(bends + 3e-18 * n + n * UNIT * largest + moved)
+}
+
+fn divide(values: &mut [f64], divisor: f64)
+    ensures values.len() == old(values).len()
+{
+    for i in 0..values.len() {
+        values[i] = values[i] / divisor;
+    }
+}
+
+/// The two axes with their meshes, or without a mesh for exact evaluation.
+struct Axes {
+    x: Axis,
+    y: Axis,
+}
+
+fn fits(a: Axis, b: Axis) -> bool {
+    a.size > 0 && b.size > 0 && a.size as% f64 * (b.size as% f64) <= MOST_NODES
+}
+
+fn plan(a: Axis, b: Axis, n: f64, kernel: Kernel, evaluation: Evaluation) -> Result<Axes, Error> {
+    let none = Axes { x: a, y: b };
+    match evaluation {
+        Evaluation::Exact => Ok(none),
+        Evaluation::Binned(nodes) => {
+            let x = meshed(a, kernel, nodes);
+            let y = meshed(b, kernel, nodes);
+            if fits(x, y) { Ok(Axes { x: x, y: y }) } else { Err(Error::Limit) }
+        }
+        Evaluation::Automatic => {
+            if n * (a.points as% f64) * (b.points as% f64) <= MOST_PRODUCTS {
+                return Ok(none);
+            }
+            let mut nodes = FINEST;
+            for _halving in 0..5u32 {
+                let x = meshed(a, kernel, nodes);
+                let y = meshed(b, kernel, nodes);
+                if fits(x, y) {
+                    return Ok(Axes { x: x, y: y });
+                }
+                nodes = nodes / 2;
+            }
+            Ok(none)
+        }
+    }
+}
+
+pub fn density_of_pairs(
+    xs: &[f64],
+    ys: &[f64],
+    kernel: Kernel,
+    rule: Bandwidths,
+    x_points: usize,
+    y_points: usize,
+    evaluation: Evaluation,
+) -> Result<Surface, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    extent(&xs)?;
+    extent(&ys)?;
+    let mut x_width = 0.0;
+    let mut y_width = 0.0;
+    match rule {
+        Bandwidths::Widths(a, b) => {
+            x_width = a;
+            y_width = b;
+        }
+        Bandwidths::Scott => {
+            x_width = width_of(&xs)?;
+            y_width = width_of(&ys)?;
+        }
+    }
+    let a = axis(&xs, x_width, x_points)?;
+    let b = axis(&ys, y_width, y_points)?;
+    let n = xs.len() as% f64;
+    let axes = plan(a, b, n, kernel, evaluation)?;
+    let size: usize = match ml_vec::product(x_points, y_points) {
+        Some(s) => s,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut x_grid = filled(x_points, 0.0)?;
+    let mut y_grid = filled(y_points, 0.0)?;
+    fill_grid(a, &mut x_grid);
+    fill_grid(b, &mut y_grid);
+    let mut values = filled(size, 0.0)?;
+    let mut error = 0.0;
+    let mesh = fits(axes.x, axes.y);
+    if mesh {
+        error = binned(&xs, &ys, axes.x, axes.y, kernel, &mut values)?;
+    } else {
+        exact(&xs, &ys, a, b, kernel, &mut values)?;
+    }
+    let divisor = n * x_width * y_width;
+    divide(&mut values, divisor);
+    Ok(
+        Surface {
+            x_grid: x_grid,
+            y_grid: y_grid,
+            values: values,
+            x_bandwidth: x_width,
+            y_bandwidth: y_width,
+            binned: mesh,
+            error: error / divisor,
+            used: xs.len(),
+            missing: 0,
+        },
+    )
+}
+
+pub fn density_of_pairs_present(
+    xs: &[f64],
+    ys: &[f64],
+    kernel: Kernel,
+    rule: Bandwidths,
+    x_points: usize,
+    y_points: usize,
+    evaluation: Evaluation,
+) -> Result<Surface, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut s = density_of_pairs(
+        &p.first,
+        &p.second,
+        kernel,
+        rule,
+        x_points,
+        y_points,
+        evaluation,
+    )?;
+    s.missing = p.missing;
+    Ok(s)
+}

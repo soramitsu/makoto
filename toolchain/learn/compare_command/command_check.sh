@@ -13,7 +13,9 @@
 #   contracts  refine_contracts.rs
 #   examples   the examples of this repository that compare two functions
 #   finite     finite sets of graphs and trees, and failing allocations
-#   options    options and saved proofs that are refused
+#   options    options, and saved proofs that were changed
+#   trained    the proofs in the records of models that the reference trained:
+#              replays, and changed records
 # Everything is compared whole, except for the numbers in the line that counts
 # the searches and the reused entries of the proof store.
 set -eu
@@ -21,7 +23,7 @@ if [ "$#" -lt 1 ]; then echo "usage: command_check.sh KAMOTSU [GROUP ...]" >&2; 
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 shift
-if [ "$#" = 0 ]; then set -- modes state refine contracts examples finite options; fi
+if [ "$#" = 0 ]; then set -- modes state refine contracts examples finite options trained; fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-compare.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM

@@ -1,0 +1,99 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_outlier::{Cut, Flagged, covers};
+use ml_outlier_tree::Node;
+use ml_random::Rng;
+
+/// The isolation forest of Liu, Ting and Zhou (2008): rows that random cuts separate from the
+/// others after a few steps are outliers.
+///
+/// Each tree sees `sample` rows of the table, drawn without replacement, and cuts them as
+/// `ml_outlier_tree::grow` says. The **path length** of a row in a tree is the number of cuts
+/// that it passes, plus `c(m)` when it ends in a leaf with `m` rows of the sample, for the cuts
+/// that were not made. With `E` for the mean path length over the trees, the score is
+///
+///     2^(-E / c(sample)),
+///
+/// where `c(n)` is the path length to expect in a tree of `n` rows (`expected_paths`). It is
+/// between 0 and 1: near 1 for a row that is always alone after one cut, and 0.5 for a row with
+/// the expected path length. When all scores are near 0.5 there are no clear outliers.
+///
+/// **The threshold is a convention and not a test.** The score has no known distribution on clean
+/// data, so `Each` and `Any` are refused. `At(0.6)` is the default. `Share(p)` flags a share of
+/// the rows for their rank, whether or not they are far away.
+///
+/// A cut looks at one column, so the units of the columns do not matter. Neither does any
+/// increasing change of a column that keeps the ratios of its differences.
+///
+/// The draws for tree `t`: one output of the generator of the caller seeds the generator of the
+/// tree. `sample` draws `i + below(n - i)` for `i = 0, 1, ..` pick rows from the list `0, 1, ..,
+/// n - 1`, where each pick changes places with entry `i`. Then the nodes draw in the order in
+/// which they are made. A tree depends on its seed and the table alone.
+
+#[derive(Copy)]
+pub struct Settings {
+    pub trees: usize,
+    /// The rows that each tree sees, at least 2. A table with fewer rows is used whole.
+    pub sample: usize,
+}
+
+/// 100 trees of 256 rows, a common choice.
+pub fn settings_default() -> Settings
+    ensures result.trees == 100 && result.sample == 256;
+
+example settings_default() == Settings { trees: 100, sample: 256 };
+example settings_default() != Settings { trees: 100, sample: 255 };
+
+/// `At(0.6)`.
+pub fn forest_cut_default() -> Cut;
+
+pub struct Forest {
+    pub columns: usize,
+    /// The rows that each tree saw.
+    pub sample: usize,
+    /// The nodes of all trees. Those of tree `t` begin at `starts[t]` and end before the next
+    /// start or the end.
+    pub nodes: Vec<Node>,
+    pub starts: Vec<usize>,
+}
+
+/// Grow the trees. `Error::Domain` for a NaN or an infinity, fewer than two rows, no columns, no
+/// trees or a sample below 2.
+pub fn fit(x: &Matrix, settings: &Settings, r: &mut Rng) -> Result<Forest, Error>
+    uses alloc;
+
+/// The mean path length of each row of `x`, which need not be the table of the trees. The mean is
+/// rounded once.
+pub fn mean_paths(f: &Forest, x: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == x.rows,
+        Err(_) => true,
+    };
+
+/// The score of each row of `x`.
+pub fn forest_scores(f: &Forest, x: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == x.rows,
+        Err(_) => true,
+    };
+
+/// Grow a forest on `x` and flag the rows of `x` with a score above the threshold.
+pub fn isolation(x: &Matrix, settings: &Settings, cut: Cut, r: &mut Rng) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, x.rows as int),
+        Err(_) => true,
+    };
+
+/// The same for the rows without a NaN. The others count as missing.
+pub fn isolation_present(x: &Matrix, settings: &Settings, cut: Cut, r: &mut Rng) -> Result<
+    Flagged,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, x.rows as int),
+        Err(_) => true,
+    };

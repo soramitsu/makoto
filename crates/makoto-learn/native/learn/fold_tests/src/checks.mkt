@@ -1,0 +1,103 @@
+use learn_case_text::{forest, row};
+use learn_config::{Architecture, Config, Objective};
+use learn_failure::{made, put};
+use learn_fold::predict;
+use learn_fold_fit::fit;
+use learn_fold_node::Node;
+use learn_model::Model;
+use learn_sample::{Bounds, Linear};
+
+const BYTE: Bounds = Bounds { min: 0, max: 255 };
+const BIT: Bounds = Bounds { min: 0, max: 1 };
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    clipped_fold_extrapolates_to_unseen_depth_without_a_depth_feature(&mut r)?;
+    rejects_forward_links_and_uses_predictions_instead_of_labels(&mut r)
+}
+
+fn config() -> Config {
+    Config { architecture: Architecture::Affine, objective: Objective::Latency, max_error: 0 }
+}
+
+/// Whether the results of a chain are its depths, clipped to a byte.
+fn depths(output: &[i64]) -> bool {
+    for depth in 0..output.len() {
+        let wanted: i64 = if depth < 255 { depth as i64 } else { 255 };
+        if output[depth] != wanted {
+            return false;
+        }
+    }
+    true
+}
+
+fn clipped_fold_extrapolates_to_unseen_depth_without_a_depth_feature(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let train = forest("4 - -; 13 - -; 7 - -; 2 0 -; 5 - 1; 9 1 -; 18 - 2; 3 2 0; 241 1 0", 1)?;
+    let labels = row("4 13 7 6 18 22 25 14 255")?;
+    let inputs: [Bounds; 5] = [BYTE, BYTE, BYTE, BIT, BIT];
+    let rules = fit(&train, &labels, &inputs, BYTE, config())?;
+    r.expect("a rule", rules.len() > 0);
+    if rules.len() == 0 {
+        return Ok(());
+    }
+    unseen_depths(&mut r, &rules[0].model)
+}
+
+fn unseen_depths(r: &mut Report, model: &Model) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut chain = forest("0 - -", 1)?;
+    for i in 0..10000usize {
+        let mut children: Vec<Option<usize>> = vec_new();
+        put(&mut children, Some(i))?;
+        put(&mut children, None)?;
+        put(&mut chain, Node { payload: made(1, 1i64)?, children: children })?;
+    }
+    match predict(&chain, &model, BYTE)? {
+        Some(output) => {
+            r.expect("a result for every node", output.len() == 10001);
+            r.expect("the depth of every node", depths(&output));
+        }
+        None => r.expect("a prediction for a chain", false),
+    }
+    Ok(())
+}
+
+fn rejects_forward_links_and_uses_predictions_instead_of_labels(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let m = Model::Affine { linear: Linear { bias: 0, weights: row("1 2 0 0 0")? }, divisor: 1 };
+    let invalid = forest("0 0 -", 1)?;
+    match predict(&invalid, &m, BYTE)? {
+        Some(_) => r.expect("a forward link", false),
+        None => r.expect("a forward link", true),
+    }
+    let zero: [i64; 1] = [0];
+    let inputs: [Bounds; 5] = [BYTE, BYTE, BYTE, BIT, BIT];
+    match fit(&invalid, &zero, &inputs, BYTE, config()) {
+        Ok(_) => r.expect("a fit of a forward link", false),
+        Err(_) => r.expect("a fit of a forward link", true),
+    }
+    let chain = forest("1 - -; 0 0 -; 0 1 -", 1)?;
+    let mut doubled = false;
+    match predict(&chain, &m, BYTE)? {
+        Some(y) => {
+            if y.len() == 3 {
+                doubled = y[0] == 1 && y[1] == 2 && y[2] == 4;
+            }
+        }
+        None => {}
+    }
+    r.expect("predictions as inputs", doubled);
+    Ok(())
+}

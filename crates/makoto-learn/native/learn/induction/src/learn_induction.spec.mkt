@@ -1,0 +1,212 @@
+use learn_failure::Failure;
+use learn_induction_program::{Program, Ranked, Ranking};
+use learn_interventions::{Always, Teacher};
+use ml_error::Error;
+
+// Counterexample-guided program induction on anonymous, whole scalar values. Inputs arrive as
+// typed records flattened at field boundaries. No source, operator shortlist, per-bit labels or
+// decomposition of a word is supplied.
+
+/// A program that gives every label, and every answer of the teacher to the questions asked.
+///
+/// `rows` are full observations with one value for each of `widths`, and `labels` their
+/// answers of `output` bits. A width is 1 for a `bool`, or 8, 16, 32 or 64. The answer has one
+/// of the latter.
+///
+/// Start from full observations. Isolate fields with witnessed effects by changing groups of
+/// inputs and asking the teacher for one whole answer. Reconstruct the queries from the answer
+/// tape after the columns are known, so no second full-width observation matrix is needed. Then
+/// search for the first program that matches a few witnesses, and add the first observation
+/// that refutes it to them, until none does.
+///
+/// The program agrees with the observations. Nothing is established about other inputs.
+pub fn learn<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    teacher: &mut T,
+) -> Result<Program, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => rows.len() >= 2,
+        Err(_) => true,
+    };
+
+example learn([], [], [], 8, Always { answer: 4 } => Always { answer: 4 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            105,
+            110,
+            118,
+            97,
+            108,
+            105,
+            100,
+            32,
+            117,
+            110,
+            115,
+            105,
+            103,
+            110,
+            101,
+            100,
+            32,
+            112,
+            114,
+            111,
+            103,
+            114,
+            97,
+            109,
+            32,
+            111,
+            98,
+            115,
+            101,
+            114,
+            118,
+            97,
+            116,
+            105,
+            111,
+            110,
+            115,
+        ],
+    },
+);
+example learn([], [], [], 8, Always { answer: 4 } => Always { answer: 4 }) != Ok(
+    Program { code: [], queries: 0, rounds: [] },
+);
+
+/// Select the grammar order with one shared bounded search budget.
+pub fn ranked<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    ranking: Ranking,
+    teacher: &mut T,
+) -> Result<Ranked, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => rows.len() >= 2,
+        Err(f) => rows.len() < 2 ==> f.kind == Error::Domain,
+    };
+
+example ranked(
+    [],
+    [],
+    [],
+    8,
+    Ranking::Learned,
+    Always { answer: 4 } => Always { answer: 4 },
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            105,
+            110,
+            118,
+            97,
+            108,
+            105,
+            100,
+            32,
+            117,
+            110,
+            115,
+            105,
+            103,
+            110,
+            101,
+            100,
+            32,
+            112,
+            114,
+            111,
+            103,
+            114,
+            97,
+            109,
+            32,
+            111,
+            98,
+            115,
+            101,
+            114,
+            118,
+            97,
+            116,
+            105,
+            111,
+            110,
+            115,
+        ],
+    },
+);
+example ranked(
+    [],
+    [],
+    [],
+    8,
+    Ranking::Learned,
+    Always { answer: 4 } => Always { answer: 4 },
+) != Err(Failure { kind: Error::Limit, text: [] });
+
+/// Rebuild on the full training records followed by the distinct later
+/// observations in lexicographic order. The previous search's work counts
+/// toward the same budget. Only adaptive retries receive the shift seeds.
+pub fn refit(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    shifts: &[u32],
+    queries: usize,
+    previous: learn_induction_program::Stats,
+) -> Result<Ranked, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => rows.len() >= 2,
+        Err(f) => rows.len() < 2 ==> f.kind == Error::Domain,
+    };
+
+example refit(
+    [],
+    [],
+    [],
+    8,
+    [],
+    0,
+    learn_induction_program::Stats {
+        ranking: Ranking::Size,
+        work: 0,
+        size_work: 0,
+        candidates: 0,
+        peak_classes: 0,
+        rounds: 0,
+        fallbacks: 0,
+        selected_size: false,
+    },
+) == Err(Failure { kind: Error::Domain, text: [] });
+example refit(
+    [],
+    [],
+    [],
+    8,
+    [],
+    0,
+    learn_induction_program::Stats {
+        ranking: Ranking::Size,
+        work: 0,
+        size_work: 0,
+        candidates: 0,
+        peak_classes: 0,
+        rounds: 0,
+        fallbacks: 0,
+        selected_size: false,
+    },
+) != Err(Failure { kind: Error::Limit, text: [] });

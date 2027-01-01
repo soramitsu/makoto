@@ -1,0 +1,281 @@
+// One pass over a list of cases. The same list prints the commands for the
+// client driver and later checks the driver's answers.
+
+/// The fields of an answer to one call, in the order of the driver's line.
+pub const OK: usize = 1;
+pub const KIND: usize = 2;
+pub const CODE: usize = 3;
+pub const SENT: usize = 4;
+pub const REFUSED: usize = 5;
+pub const FRESH: usize = 6;
+pub const H2: usize = 7;
+pub const HTTP: usize = 8;
+pub const LENGTH: usize = 10;
+pub const ADLER: usize = 11;
+pub const MESSAGE: usize = 12;
+pub const DETAILS: usize = 13;
+pub const MS: usize = 14;
+
+pub struct Run {
+    checking: bool,
+    answers: Vec<u8>,
+    at: usize,
+    next: u64,
+    /// The calls so far that must reach the server.
+    streams: u64,
+    pub port: u64,
+    pub failed: u64,
+}
+
+/// An answer. A missing or malformed line gives `whole` false.
+pub struct Reply {
+    pub whole: bool,
+    pub v: [i64; 15],
+    pub message: Vec<u8>,
+    line: Vec<u8>,
+}
+
+pub fn append(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let done = std::bytes::append(&mut out, &data);
+    assert done;
+}
+
+pub fn append_number(out: &mut Vec<u8>, n: u64) uses alloc {
+    let done = std::bytes::append_decimal(&mut out, n);
+    assert done;
+}
+
+pub fn printing(port: u64) -> Run {
+    return Run { checking: false, answers: vec_new(), at: 0, next: 1, streams: 0, port: port, failed: 0 };
+}
+
+pub fn checking(port: u64, answers: Vec<u8>) -> Run {
+    return Run { checking: true, answers: answers, at: 0, next: 1, streams: 0, port: port, failed: 0 };
+}
+
+/// The next line without its newline. A last line without one counts as
+/// missing.
+fn line(r: &mut Run) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let from = r.at;
+    let size = r.answers.len();
+    let mut p = from;
+    while p < size && r.answers[p] != 10
+        decreases size - p
+    {
+        p += 1;
+    }
+    if p == size { return out; }
+    append(&mut out, &r.answers[from..p]);
+    r.at = p + 1;
+    return out;
+}
+
+pub fn check(r: &mut Run, name: &[u8], good: bool, reply: &Reply) uses io {
+    if !r.checking { return; }
+    if good && reply.whole {
+        print_str("PASS ");
+        print_bytes(&name);
+        println();
+        return;
+    }
+    r.failed += 1;
+    print_str("FAIL ");
+    print_bytes(&name);
+    println();
+    print_str("     got ");
+    print_bytes(&reply.line);
+    println();
+}
+
+/// The driver must print exactly this line.
+pub fn says(r: &mut Run, want: &[u8]) -> Reply uses alloc {
+    let mut reply = Reply { whole: false, v: [0i64; 15], message: vec_new(), line: vec_new() };
+    if !r.checking { return reply; }
+    let got = line(&mut r);
+    reply.whole = std::bytes::equal(&got, &want);
+    append(&mut reply.line, &got);
+    return reply;
+}
+
+fn hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else { 0 }
+}
+
+/// Read the words after the first one. Word MESSAGE of a call is hexadecimal.
+fn parse(reply: &mut Reply, words: usize, call: bool) -> bool uses alloc {
+    let size = reply.line.len();
+    let mut from: usize = 2;
+    for n in 0usize..words {
+        if from >= size { return false; }
+        let mut end = from;
+        while end < size && reply.line[end] != 32
+            decreases size - end
+        {
+            end += 1;
+        }
+        if call && n == MESSAGE {
+            let mut k = from;
+            while k + 1 < end
+                decreases end - k
+            {
+                let high = hex(reply.line[k]);
+                let low = hex(reply.line[k + 1]);
+                let both = [high * 16 + low];
+                append(&mut reply.message, &both);
+                k += 2;
+            }
+        } else {
+            let value = std::decimal::parse_i64(&reply.line[from..end]);
+            match value {
+                Some(x) => { reply.v[n] = x; }
+                None => { return false; }
+            }
+        }
+        from = end + 1;
+    }
+    from == size + 1
+}
+
+/// The answer that starts with `first`, after any progress lines.
+fn answer(r: &mut Run, first: u8, words: usize) -> Reply uses alloc {
+    let mut reply = Reply { whole: false, v: [0i64; 15], message: vec_new(), line: vec_new() };
+    if !r.checking { return reply; }
+    for i in 0u32..1000 {
+        let got = line(&mut r);
+        if got.len() > 1 && got[0] == 71 && got[1] == 32 { continue; }
+        append(&mut reply.line, &got);
+        break;
+    }
+    if reply.line.len() < 2 || reply.line[0] != first || reply.line[1] != 32 { return reply; }
+    let good = parse(&mut reply, words, first == 82);
+    reply.whole = good && reply.v[0] == (r.next - 1) as i64;
+    return reply;
+}
+
+/// One call with a message of `length` octets, where octet i is (i + 7) mod
+/// 251.
+pub fn call_as(r: &mut Run, path: &[u8], length: u64, timeout: u64, limit: u64, timed: u64, token: u64) -> Reply uses io, alloc {
+    let id = r.next;
+    r.next += 1;
+    r.streams += 1;
+    if !r.checking {
+        print_str("C ");
+        print_uint(id);
+        print_str(" /t.T/");
+        print_bytes(&path);
+        let rest = [length, 7, timeout, limit, timed, token];
+        for i in 0usize..6 {
+            print_str(" ");
+            print_uint(rest[i]);
+        }
+        println();
+    }
+    let reply = answer(&mut r, 82, 15);
+    return reply;
+}
+
+pub fn call(r: &mut Run, path: &[u8]) -> Reply uses io, alloc {
+    let reply = call_as(&mut r, &path, 5, 10000, 4194304, 1, 0);
+    return reply;
+}
+
+/// The last call must fail before it reaches the server.
+pub fn unsent(r: &mut Run) {
+    r.streams -= 1;
+}
+
+/// The answer to `parallel`: id, done, ok, bad, failed, the first failure's
+/// kind and code, the time in ms and the refused calls.
+pub const DONE: usize = 1;
+pub const GOOD: usize = 2;
+pub const BAD: usize = 3;
+pub const FAILED: usize = 4;
+pub const FIRST_KIND: usize = 5;
+pub const FIRST_CODE: usize = 6;
+pub const TOOK: usize = 7;
+pub const TURNED_AWAY: usize = 8;
+
+/// `calls` calls on `tasks` tasks.
+pub fn parallel(r: &mut Run, path: &[u8], calls: u64, tasks: u64, length: u64, timeout: u64, limit: u64, every: u64) -> Reply uses io, alloc {
+    let id = r.next;
+    r.next += 1;
+    r.streams += calls;
+    if !r.checking {
+        print_str("P ");
+        print_uint(id);
+        print_str(" ");
+        print_uint(calls);
+        print_str(" ");
+        print_uint(tasks);
+        print_str(" /t.T/");
+        print_bytes(&path);
+        let rest = [length, timeout, limit, every];
+        for i in 0usize..4 {
+            print_str(" ");
+            print_uint(rest[i]);
+        }
+        println();
+    }
+    let reply = answer(&mut r, 83, 9);
+    return reply;
+}
+
+/// Let the driver wait, so that a GOAWAY can arrive.
+pub fn wait(r: &mut Run, ms: u64) uses io, alloc {
+    if !r.checking {
+        print_str("W ");
+        print_uint(ms);
+        println();
+        return;
+    }
+    let done = says(&mut r, b"W");
+    if !done.whole { check(&mut r, b"wait", false, &done); }
+}
+
+/// A line for the script: read the server's counters once it has seen this
+/// many streams.
+pub fn mark(r: &mut Run) uses io {
+    if r.checking { return; }
+    print_str("S ");
+    print_uint(r.streams);
+    println();
+}
+
+/// The Adler-32 of the message that a call of this length sends.
+fn adler(length: u64) -> i64 {
+    let mut a: u64 = 1;
+    let mut b: u64 = 0;
+    for i in 0u64..length {
+        a = (a + (i + 7) % 251) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b * 65536 + a) as i64
+}
+
+/// The call succeeded and its message came back unchanged.
+pub fn echoed(reply: &Reply, length: u64) -> bool {
+    let sum = adler(length);
+    reply.v[OK] == 1 && reply.v[KIND] == 0 && reply.v[CODE] == 0 && reply.v[SENT] == 1 && reply.v[HTTP] == 200
+        && reply.v[ADLER] == sum
+}
+
+/// The call failed with this kind and code.
+pub fn failed(reply: &Reply, kind: i64, code: i64) -> bool {
+    reply.v[OK] == 0 && reply.v[KIND] == kind && reply.v[CODE] == code
+}
+
+/// End the list. After the last answer the driver closes its pool and prints
+/// nothing else.
+pub fn quit(r: &mut Run) uses io, alloc {
+    if !r.checking {
+        print_str("Q");
+        println();
+        return;
+    }
+    let last = says(&mut r, b"BYE");
+    if last.whole && r.at == r.answers.len() { return; }
+    r.failed += 1;
+    print_str("FAIL the driver's output does not end with its last answer");
+    println();
+}

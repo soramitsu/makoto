@@ -1,0 +1,358 @@
+use ml_explore_sheets::Look;
+use ml_explore_marked::{mistake, plainly, styled};
+use ml_explore_web::{element, tabular};
+use ml_label_fonts::Loaded;
+use ml_pdf::Document;
+use ml_scene::Lost;
+use ml_svg::Letters;
+use ml_typeface::Outcome;
+use ml_vec::{copied, push};
+
+impl Book {
+    pub fn new(paper: Paper, first: usize, foot: &[u8]) -> Book {
+        Book {
+            sheets: Sheets::new(paper, first, &foot),
+            web: Buffer::new(),
+            files: vec_new(),
+            plates: vec_new(),
+            series: 1,
+            fault: None,
+        }
+    }
+
+    pub fn failed(&mut self, e: Error) {
+        if self.fault == None {
+            self.fault = Some(e);
+        }
+    }
+
+    /// Record a mistake in markup, which would otherwise look like a want of memory.
+    fn read(&mut self, text: &[u8])
+        uses alloc
+    {
+        if let Some(i) = mistake(&text) {
+            self.failed(Error::Format(i));
+        }
+    }
+
+    pub fn trouble(&self) -> Option<Error> {
+        if let Some(e) = self.fault {
+            return Some(e);
+        }
+        if let Some(e) = self.sheets.fault {
+            return Some(e);
+        }
+        if self.web.full { Some(Error::Memory) } else { None }
+    }
+
+    pub fn chapter(&mut self, title: &[u8], anchor: &[u8]) {
+        self.read(&title);
+        self.sheets.chapter(&title);
+        self.sheets.anchor(&anchor);
+        element(&mut self.web, "h1", &anchor, &title);
+    }
+
+    pub fn keep(&mut self, height: f64) {
+        self.sheets.need(height);
+    }
+
+    pub fn section(&mut self, title: &[u8], anchor: &[u8]) {
+        self.read(&title);
+        self.sheets.section(&title);
+        self.sheets.anchor(&anchor);
+        element(&mut self.web, "h2", &anchor, &title);
+    }
+
+    pub fn text(&mut self, text: &[u8]) {
+        self.read(&text);
+        self.sheets.text(&text, Look::Body);
+        element(&mut self.web, "p", "", &text);
+    }
+
+    pub fn remark(&mut self, text: &[u8]) {
+        self.read(&text);
+        self.sheets.text(&text, Look::Small);
+        self.web.text("<p class=\"small\">");
+        styled(&mut self.web, &text);
+        self.web.text("</p>\n");
+    }
+
+    pub fn item(&mut self, text: &[u8]) {
+        self.read(&text);
+        self.sheets.item(&text);
+        self.web.text("<ul><li>");
+        styled(&mut self.web, &text);
+        self.web.text("</li></ul>\n");
+    }
+
+    pub fn text_from(&mut self, b: Buffer) {
+        let made = b.finish();
+        match made {
+            Ok(v) => self.text(&v),
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn remark_from(&mut self, b: Buffer) {
+        let made = b.finish();
+        match made {
+            Ok(v) => self.remark(&v),
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn item_from(&mut self, b: Buffer) {
+        let made = b.finish();
+        match made {
+            Ok(v) => self.item(&v),
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn table(&mut self, g: &Grid) {
+        for i in 0..g.heads.len() {
+            self.read(&g.heads[i]);
+        }
+        for i in 0..g.cells.len() {
+            self.read(&g.cells[i]);
+        }
+        self.sheets.table(&g);
+        self.web.text("<div class=\"wide\">\n");
+        tabular(&mut self.web, &g);
+        self.web.text("</div>\n");
+    }
+
+    pub fn plot(&mut self, name: &[u8], figure: &Figure, caption: &[u8]) {
+        let made = figure.scene_in(&self.sheets.fonts);
+        match made {
+            Ok(s) => self.figure(&name, &s, &caption),
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn figure(&mut self, name: &[u8], figure: &Scene, caption: &[u8]) {
+        self.read(&caption);
+        self.sheets.drawing(&figure, &caption);
+        self.sheets.anchor(&name);
+        self.web.text("<figure id=\"");
+        plainly(&mut self.web, &name);
+        // A quarter larger than on paper, and no wider than the page.
+        let sheet = figure.page();
+        self.web.text("\"><div style=\"max-width:");
+        self.web.uint(f64_ceil(sheet.width * 5.0 / 3.0) as% u64);
+        self.web.text("px\">\n");
+        let mut o = ml_svg::options();
+        o.declaration = false;
+        o.series = self.series;
+        self.series = self.series +% 1;
+        let drawn = ml_svg::write_in(&figure, &self.sheets.fonts, Letters::Embedded, &o);
+        match drawn {
+            Ok(d) => self.web.text(&d.bytes),
+            Err(e) => self.failed(e),
+        }
+        self.web.text("</div><figcaption>");
+        styled(&mut self.web, &caption);
+        self.web.text("</figcaption>\n</figure>\n");
+        let done = self.filed(&name, &figure);
+        if let Err(e) = done {
+            self.failed(e);
+        }
+    }
+
+    /// Make the three files of a figure.
+    fn filed(&mut self, name: &[u8], figure: &Scene) -> Result<(), Error>
+        uses alloc
+    {
+        let svg_options = ml_svg::options();
+        let mut svg = ml_svg::write_in(
+            &figure,
+            &self.sheets.fonts,
+            Letters::Embedded,
+            &svg_options,
+        )?;
+        let pdf_options = ml_pdf::options();
+        let mut pdf = ml_pdf::write_in(&figure, &self.sheets.fonts, &pdf_options)?;
+        let eps_options = ml_eps::options();
+        let mut eps = ml_eps::write_in(&figure, &self.sheets.fonts, &eps_options)?;
+        let svg_bytes = mem_replace(&mut svg.bytes, vec_new());
+        push(&mut self.files, file(&name, ".svg", svg_bytes)?)?;
+        let pdf_bytes = mem_replace(&mut pdf.bytes, vec_new());
+        push(&mut self.files, file(&name, ".pdf", pdf_bytes)?)?;
+        let eps_bytes = mem_replace(&mut eps.bytes, vec_new());
+        push(&mut self.files, file(&name, ".eps", eps_bytes)?)?;
+        let page = self.sheets.first +% self.sheets.pages.len();
+        let named = largest(
+            svg.outcome.named.len(),
+            pdf.outcome.named.len(),
+            eps.outcome.named.len(),
+        );
+        push(
+            &mut self.plates,
+            Plate {
+                name: path(&name, "")?,
+                page: page,
+                lost: eps.outcome.lost.len(),
+                named: named,
+                window: 0.0 / 0.0,
+            },
+        )
+    }
+
+    pub fn curved(&mut self, share: f64) {
+        let n = self.plates.len();
+        if n > 0 {
+            self.plates[n - 1].window = share;
+        }
+    }
+
+    pub fn finding(&mut self, number: usize, lead: &[u8], more: &[u8], target: &[u8], page: usize) {
+        self.read(&lead);
+        self.read(&more);
+        let mut b = Buffer::new();
+        if target.len() > 0 {
+            b.text("page ");
+            b.uint(page as u64);
+        }
+        let made = b.finish();
+        match made {
+            Ok(v) => self.sheets.finding(number, &lead, &more, &v),
+            Err(e) => self.failed(e),
+        }
+        self.web.text("<div class=\"finding\"><span class=\"n\">");
+        self.web.uint(number as u64);
+        self.web.text("</span>\n<p class=\"lead\">");
+        styled(&mut self.web, &lead);
+        self.web.text("</p>\n<p class=\"small\">");
+        styled(&mut self.web, &more);
+        if target.len() > 0 {
+            self.web.text(" <a href=\"#");
+            plainly(&mut self.web, &target);
+            self.web.text("\">more</a>");
+        }
+        self.web.text("</p></div>\n");
+    }
+
+    pub fn close(&mut self) {
+        self.sheets.close();
+    }
+}
+
+fn largest(a: usize, b: usize, c: usize) -> usize {
+    let both = if a > b { a } else { b };
+    if both > c { both } else { c }
+}
+
+fn path(name: &[u8], ending: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("figures/");
+    b.text(&name);
+    b.text(&ending);
+    b.finish()
+}
+
+fn file(name: &[u8], ending: &[u8], bytes: Vec<u8>) -> Result<File, Error>
+    uses alloc
+{
+    Ok(File { name: path(&name, &ending)?, bytes: bytes })
+}
+
+pub fn bound(front: &Book, body: &Book, title: &[u8], about: &[u8]) -> Result<Bound, Error> {
+    if let Some(e) = front.trouble() {
+        return Err(e);
+    }
+    if let Some(e) = body.trouble() {
+        return Err(e);
+    }
+    let mut o = ml_pdf::options();
+    o.open = 1;
+    let mut d = Document::new(&o);
+    d.describe(&title, &about, "");
+    let mut lacks = Lacks { blank: 0, named: 0 };
+    add_pages(&mut d, &front.sheets, &front.sheets.fonts, &mut lacks)?;
+    add_pages(&mut d, &body.sheets, &front.sheets.fonts, &mut lacks)?;
+    let pages = d.count();
+    let pdf = d.finish_in(&front.sheets.fonts)?;
+    let mut web = Buffer::new();
+    opening(&mut web, &title);
+    web.text(&front.web.data);
+    web.text(&body.web.data);
+    ending(&mut web);
+    Ok(
+        Bound {
+            pdf: pdf,
+            html: web.finish()?,
+            pages: pages,
+            blank: lacks.blank,
+            named: lacks.named,
+        },
+    )
+}
+
+/// What the PDF file cannot show by itself.
+struct Lacks {
+    blank: usize,
+    named: usize,
+}
+
+fn missed(l: &mut Lacks, o: &Outcome) {
+    for i in 0..o.lost.len() {
+        if o.lost[i].what == Lost::Glyph {
+            l.blank = l.blank +% 1;
+        }
+    }
+    l.named = l.named +% o.named.len();
+}
+
+/// Add the pages of a part with their entries in the outline.
+fn add_pages(d: &mut Document, s: &Sheets, fonts: &[Loaded], l: &mut Lacks) -> Result<(), Error>
+    uses alloc
+{
+    for p in 0..s.pages.len() {
+        let o = d.add_in(&s.pages[p], &fonts)?;
+        missed(&mut l, &o);
+        for i in 0..s.entries.len() {
+            if s.entries[i].page == p {
+                d.entry(&s.entries[i].title, s.entries[i].depth, s.entries[i].height);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Append the beginning of the web page, up to the first part. `title` is plain text.
+fn opening(b: &mut Buffer, title: &[u8])
+    uses alloc
+{
+    b.text("<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"en\">\n<head>\n");
+    b.text("<meta charset=\"utf-8\" />\n");
+    b.text("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>");
+    plainly(&mut b, &title);
+    b.text("</title>\n<style>\n");
+    b.text("body{font:16px/1.5 Helvetica,Arial,sans-serif;color:#1a1a1a;background:#fff;");
+    b.text("max-width:46rem;margin:2rem auto;padding:0 1rem}\n");
+    b.text("h1{font-size:1.8rem;line-height:1.2;border-bottom:1px solid #000;");
+    b.text("padding-bottom:.3rem;margin-top:3rem}\n");
+    b.text("h2{font-size:1.25rem;margin:2rem 0 .4rem}\np{margin:.5rem 0}\n");
+    b.text(".small,figcaption{font-size:.85rem;color:#525252}\n");
+    b.text("ul{margin:.4rem 0;padding-left:1.3rem}\n");
+    b.text(".wide{overflow-x:auto}\nsup,sub{line-height:0}\n");
+    b.text("table{border-collapse:collapse;font-size:.85rem;margin:.8rem 0}\n");
+    b.text("th,td{text-align:left;vertical-align:top;padding:.12rem 1rem .12rem 0}\n");
+    b.text("th{border-bottom:1px solid #777}\n.r{text-align:right}\n");
+    b.text("figure{margin:1.2rem 0}\nfigure svg{display:block;width:100%;height:auto}\n");
+    b.text(".finding{margin:1rem 0;padding-left:2.2rem;position:relative}\n");
+    b.text(".finding .n{position:absolute;left:0;font-weight:bold;color:#1f5f99}\n");
+    b.text(".finding .lead{font-weight:bold;margin:0}\na{color:#1f5f99}\n");
+    b.text("@media print{body{font-size:10pt;max-width:none;margin:0}");
+    b.text("h1{break-before:page}h1:first-of-type{break-before:auto}");
+    b.text("figure,.finding,tr{break-inside:avoid}h2{break-after:avoid}}\n");
+    b.text("</style>\n</head>\n<body>\n");
+}
+
+fn ending(b: &mut Buffer)
+    uses alloc
+{
+    b.text("</body>\n</html>\n");
+}

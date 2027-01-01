@@ -1,0 +1,351 @@
+use fixtures::{
+    is_none,
+    Table,
+    answered,
+    byte,
+    contains,
+    covers,
+    distinct,
+    grid,
+    magnitude,
+    names,
+    point,
+    prefix,
+    same_calls,
+    table,
+};
+use learn_conic_space::{Space, difference, observe, value};
+use learn_emit::emit;
+use learn_failure::{made, put};
+use learn_model::Model;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    check_clipping(&mut r)?;
+    check_curves(&mut r)?;
+    check_prior(&mut r)?;
+    check_refusals(&mut r)?;
+    check_unsafe_squares(&mut r)?;
+    Ok(())
+}
+
+/// Whether a conic search ended for the reason that the Rust library writes this way.
+fn curve_ends(t: &learn_conic_queries::Trace, word: &[u8]) -> bool
+    uses alloc
+{
+    let mut own = Buffer::new();
+    t.stop.name(&mut own);
+    equal(&own.data, &word)
+}
+
+/// The place of a form and center in a table of all of them.
+fn slot(q: [i64; 3], x: i64, y: i64) -> usize {
+    let mut k: i64 = q[0] +% 6;
+    k = k *% 13 +% q[1] +% 6;
+    k = k *% 13 +% q[2] +% 6;
+    k = k *% 9 +% x +% 4;
+    k = k *% 8 +% y -% 5;
+    if k < 0 { 0 } else { k as usize }
+}
+
+/// The curvatures that the Rust library enumerates.
+fn curvature(q: [i64; 3]) -> bool {
+    let norm: i64 = magnitude(q[0]) +% magnitude(q[1]) +% magnitude(q[2]);
+    if norm > 6 || 4i64 *% q[0] *% q[2] == q[1] *% q[1] {
+        return false;
+    }
+    for k in 2..7i64 {
+        if q[0] % k == 0 && q[1] % k == 0 && q[2] % k == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a form about a center puts the first class strictly below the second.
+fn orders(q: [i64; 3], c: [i64; 2], first: &[[i64; 2]], second: &[[i64; 2]]) -> bool {
+    for i in 0..first.len() {
+        for j in 0..second.len() {
+            if value(q, difference(first[i], c)) >= value(q, difference(second[j], c)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The number of forms and centers that satisfy all constraints, or `None` when one of them is
+/// not marked. The direct test never expands a polynomial.
+fn enumerated(marked: &[bool], first: &[[i64; 2]], second: &[[i64; 2]]) -> Option<usize> {
+    let mut count: usize = 0;
+    for a in -6..7i64 {
+        for b in -6..7i64 {
+            for c in -6..7i64 {
+                let q: [i64; 3] = [a, b, c];
+                if curvature(q) {
+                    for x in -4..5i64 {
+                        for y in 5..13i64 {
+                            if orders(q, [x, y], &first, &second) {
+                                let k = slot(q, x, y);
+                                if k >= marked.len() || !marked[k] {
+                                    return None;
+                                }
+                                count = count +% 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(count)
+}
+
+/// Mark every form and center of the strips. The number of marks, or `None` for a repeated one.
+fn marks(marked: &mut Vec<bool>, space: &Space) -> Option<usize> {
+    let mut count: usize = 0;
+    for i in 0..space.strips.len() {
+        let s = space.strips[i];
+        for y in 5..13i64 {
+            if s.lo <= y && y <= s.hi {
+                let k = slot(s.form, s.x, y);
+                if k >= marked.len() || marked[k] {
+                    return None;
+                }
+                marked[k] = true;
+                count = count +% 1;
+            }
+        }
+    }
+    Some(count)
+}
+
+// Includes both slope signs, zero slope, ties, nonzero origins and
+// centers on both edges.
+fn check_clipping(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let inputs: [Bounds; 2] = [Bounds { min: -4, max: 4 }, Bounds { min: 5, max: 12 }];
+    let points: [[i64; 2]; 5] = [[1, 6], [-3, 7], [0, 8], [3, 11], [-1, 5]];
+    let classes: [usize; 5] = [0, 1, 0, 1, 1];
+    let mut space = Space::new(&inputs)?;
+    for i in 0..5usize {
+        let p = points[i];
+        if classes[i] == 0 {
+            observe(&mut space.strips, &space.second, p, 0);
+            put(&mut space.first, p)?;
+        } else {
+            observe(&mut space.strips, &space.first, p, 1);
+            put(&mut space.second, p)?;
+        }
+        // 13 values for each coefficient, 9 for x and 8 for y.
+        let mut marked = made(158184, false)?;
+        let actual = marks(&mut marked, &space);
+        let expected = enumerated(&marked, &space.first, &space.second);
+        r.expect("conic: no center is outside the box or repeated", actual != None);
+        r.expect("conic: the centers of exhaustive enumeration", actual == expected);
+        r.expect("conic: count of the centers", actual == Some(space.count()));
+    }
+    Ok(())
+}
+
+fn curve_labels(pool: &[Vec<i64>], q: [i64; 3], c: [i64; 2], t: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..pool.len() {
+        if pool[i].len() == 2 {
+            let z = value(q, difference([pool[i][0], pool[i][1]], c));
+            put(&mut out, if z <= t { 9 } else { -3 })?;
+        }
+    }
+    Ok(out)
+}
+
+fn falls(v: &[usize]) -> bool {
+    for i in 0..v.len() {
+        if i > 0 {
+            if v[i] > v[i - 1] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_curves(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    curve(&mut r, [1, 0, 1], [15, 15], 49, 12)?;
+    curve(&mut r, [2, -1, 2], [12, 18], 81, 64)?;
+    curve(&mut r, [0, 1, 0], [9, 16], -8, 64)
+}
+
+fn curve(r: &mut Report, q: [i64; 3], c: [i64; 2], t: i64, cap: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let pool = grid(32)?;
+    let inputs: [Bounds; 2] = [Bounds { min: 0, max: 31 }, Bounds { min: 0, max: 31 }];
+    let labels = curve_labels(&pool, q, c, t)?;
+    let mut teacher = table(&labels)?;
+    let trace = learn_conic_queries::probe(&pool, &inputs, cap, &mut teacher)?;
+    r.expect("curves: no query comes twice", distinct(&teacher.called));
+    r.expect("curves: the budget holds", teacher.called.len() <= cap);
+    r.expect("curves: queries in the trace", same_calls(&teacher.called, &trace.samples.indices));
+    r.expect("curves: the candidates only shrink", falls(&trace.remaining));
+    if cap == 64 {
+        r.expect("curves: agreement", curve_ends(&trace, "agreement"));
+    }
+    let rows = answered(&pool, &trace.samples)?;
+    let output = Bounds { min: -128, max: 127 };
+    match learn_conic::fit(&rows, &inputs)? {
+        Some(model) => {
+            r.expect("curves: every unseen row", covers(&model, &pool, &labels, output)?);
+            curve_code(&mut r, &model, q)?;
+            match model {
+                Model::Conic(cut) => {
+                    r.expect("curves: the center", cut.center == c);
+                    r.expect("curves: the weights", cut.weights == q);
+                }
+                _ => r.expect("curves: a conic", false),
+            }
+        }
+        None => r.expect("curves: a fit", false),
+    }
+    Ok(())
+}
+
+fn curve_code(r: &mut Report, model: &Model, q: [i64; 3]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let inputs: [Bounds; 2] = [Bounds { min: 0, max: 31 }, Bounds { min: 0, max: 31 }];
+    let words = names()?;
+    match emit(&model, &words, &inputs, Bounds { min: -128, max: 127 }, "q")? {
+        Some(code) => {
+            r.expect("curves: a binding for the value", contains(&code.statements, "let qq = "));
+            if q[1] != 0 {
+                r.expect("curves: the mixed product", contains(&code.statements, "qx * qy"));
+            }
+        }
+        None => r.expect("curves: emission", false),
+    }
+    Ok(())
+}
+
+fn check_prior(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let pool = grid(32)?;
+    let inputs: [Bounds; 2] = [Bounds { min: 0, max: 31 }, Bounds { min: 0, max: 31 }];
+    let labels = curve_labels(&pool, [1, 0, 1], [15, 15], 64)?;
+    let mut one = table(&labels)?;
+    let a = learn_conic_queries::probe(&pool, &inputs, 12, &mut one)?;
+    let mut two = table(&labels)?;
+    let b = learn_conic_queries::probe(&pool, &inputs, 64, &mut two)?;
+    r.expect("prior: 12 queries end at the budget", curve_ends(&a, "budget"));
+    r.expect("prior: 64 queries end in agreement", curve_ends(&b, "agreement"));
+    r.expect("prior: all 12 are used", a.samples.indices.len() == 12);
+    r.expect("prior: the longer run starts with the shorter", prefix(&a.samples, &b.samples));
+    Ok(())
+}
+
+/// Whether a conic search is refused, and after how many queries.
+fn curve_refusal(
+    pool: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    teacher: Table,
+) -> Option<usize>
+    uses io, alloc
+{
+    let mut own = teacher;
+    let done = learn_conic_queries::probe(&pool, &inputs, budget, &mut own);
+    match done {
+        Ok(_) => None,
+        Err(_) => Some(own.called.len()),
+    }
+}
+
+fn check_refusals(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut pool: Vec<Vec<i64>> = vec_new();
+    let mut repeated: Vec<Vec<i64>> = vec_new();
+    for i in 0..3i64 {
+        put(&mut pool, point(i, i)?)?;
+    }
+    for i in 0..4i64 {
+        put(&mut repeated, point(1, 1)?)?;
+    }
+    let one: [Bounds; 1] = [byte()];
+    let two: [Bounds; 2] = [byte(), byte()];
+    let wide: [Bounds; 2] = [Bounds { min: 0, max: 256 }, Bounds { min: 0, max: 256 }];
+    let narrow: [Bounds; 2] = [Bounds { min: 0, max: 1 }, Bounds { min: 0, max: 1 }];
+    let counting: [i64; 4] = [0, 1, 2, 3];
+    let sevens: [i64; 4] = [7, 7, 7, 7];
+    let mut answers = curve_refusal(&pool, &one, 3, table(&counting)?);
+    r.expect("conic: one feature, before any query", answers == Some(0));
+    answers = curve_refusal(&pool, &wide, 3, table(&counting)?);
+    r.expect("conic: 257 values, before any query", answers == Some(0));
+    answers = curve_refusal(&pool, &narrow, 2, table(&counting)?);
+    r.expect("conic: a row outside its range, before any query", answers == Some(0));
+    answers = curve_refusal(&pool, &two, 3, table(&counting)?);
+    r.expect("conic: a third label", answers == Some(3));
+    let pairs: [i64; 6] = [1, 2, 1, 2, 1, 2];
+    let mut two_wide = table(&pairs)?;
+    two_wide.width = 2;
+    answers = curve_refusal(&pool, &two, 2, two_wide);
+    r.expect("conic: two outputs", answers == Some(1));
+    answers = curve_refusal(&repeated, &two, 4, table(&counting)?);
+    r.expect("conic: two labels at one point", answers == Some(2));
+    let mut teacher = table(&sevens)?;
+    let constant = learn_conic_queries::probe(&repeated, &two, 4, &mut teacher)?;
+    r.expect("conic: a constant is asked everywhere", constant.samples.indices.len() == 4);
+    r.expect("conic: a constant ends at the budget", curve_ends(&constant, "budget"));
+    Ok(())
+}
+
+fn check_unsafe_squares(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let wide = Bounds { min: 0, max: 4294967295 };
+    let forms: [[i64; 3]; 3] = [[1, 0, 1], [0, 1, 0], [1, 0, 1]];
+    let centers: [[i64; 2]; 3] = [[0, 0], [0, 0], [i64::MIN, 0]];
+    let words = names()?;
+    let inputs: [Bounds; 2] = [wide, wide];
+    let corner: [i64; 2] = [wide.max, wide.max];
+    for i in 0..3usize {
+        let model = Model::Conic(
+            learn_conic_cut::Cut {
+                center: centers[i],
+                weights: forms[i],
+                threshold: 0,
+                below: 1,
+                above: 0,
+            },
+        );
+        let y = model.predict(&corner, wide)?;
+        r.expect("conic: a square past 64 bits has no value", y == None);
+        let code = emit(&model, &words, &inputs, wide, "q")?;
+        r.expect("conic: a square past 64 bits has no source", is_none(&code));
+    }
+    let model = Model::Conic(
+        learn_conic_cut::Cut {
+            center: [0, 0],
+            weights: [1, 1, -1],
+            threshold: 0,
+            below: 1,
+            above: 0,
+        },
+    );
+    let most = Bounds { min: 0, max: 3000000000 };
+    let both: [Bounds; 2] = [most, most];
+    let code = emit(&model, &words, &both, wide, "q")?;
+    r.expect("conic: a partial sum past 64 bits has no source", is_none(&code));
+    Ok(())
+}

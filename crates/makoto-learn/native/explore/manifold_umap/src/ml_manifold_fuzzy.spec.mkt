@@ -1,0 +1,39 @@
+use ml_error::Error;
+use ml_neighbors::{Links, Nearest};
+
+/// The memberships of UMAP (McInnes, Healy and Melville, 2018): how strongly each point of the
+/// data belongs to its neighbours.
+///
+/// Point `i` has `k` nearest others at the distances `d_ij`. Its membership in the neighbourhood
+/// of `j` is `exp(-max(0, d_ij - rho_i) / sigma_i)`.
+///
+/// - `rho_i` is the positive distance number `connectivity` in the list, or the last positive
+///   one when there are fewer, or 0 when there is none. So every point belongs fully to its
+///   nearest neighbour.
+/// - `sigma_i` is the number for which the memberships of the list add up to `log2 k`. With
+///   `s = 1 / sigma_i` the sum is a convex function of `s` that falls from `k`. Newton's method
+///   from `s = 0` therefore comes closer from one side only. It ends when the sum differs from
+///   `log2 k` by at most 1e-10, after at most 200 steps.
+/// - `sigma_i` is at least 1e-3 times the mean of the list, or of all lists when `rho_i` is 0. This
+///   is what remains when as many points as `log2 k` are not farther than `rho_i`.
+/// - A membership below 1e-300 is set to that number, so no edge is lost.
+///
+/// The two memberships `a` and `b` of a pair become `a + b - a b`, where a missing one is 0.
+
+pub struct Fuzzy {
+    /// The symmetric graph with the joint memberships, by `ml_manifold_links::blended`.
+    pub graph: Links,
+    pub rho: Vec<f64>,
+    pub sigma: Vec<f64>,
+    /// The number of points whose memberships do not add up to `log2 k`.
+    pub unmatched: usize,
+}
+
+/// The largest difference between the sum of the memberships and `log2 k`.
+pub const TOLERANCE: f64 = 1e-10;
+
+/// The memberships from lists of the nearest points of each point without itself, nearest first.
+/// `Error::Domain` for `connectivity` 0 or a distance that is not finite, and `Error::Shape` when the
+/// lists do not fit their shape.
+pub fn fuzzy(near: &Nearest, connectivity: usize) -> Result<Fuzzy, Error>
+    uses alloc;

@@ -1,0 +1,86 @@
+use ml_deflate::Level;
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_scene::{Drawing, Scene};
+use ml_typeface::Edition;
+
+#[derive(Copy)]
+pub struct Options {
+    /// Decimals of a coordinate, in points. A group that magnifies its content gets more, so
+    /// that this precision holds on the page. More than 9 count as 9.
+    pub places: usize,
+    /// Whether each text states the width it was laid out with. A viewer that substitutes a
+    /// font then spaces the letters to that width.
+    pub fit: bool,
+    /// Whether the file begins with an XML declaration. Leave it out to paste the drawing into
+    /// a web page.
+    pub declaration: bool,
+    /// A number that is part of every identifier in the file. Drawings that stand in one web
+    /// page need different ones.
+    pub series: u32,
+    /// The work spent on compressing images.
+    pub level: Level,
+}
+
+/// Three decimals, texts fitted to their width, a file of its own, images well compressed.
+pub fn options() -> Options
+    ensures result.places == 3 && result.fit && result.declaration && result.series == 0;
+
+example options() == Options {
+    places: 3,
+    fit: true,
+    declaration: true,
+    series: 0,
+    level: Level::Default,
+};
+example options() != Options {
+    places: 0,
+    fit: true,
+    declaration: true,
+    series: 0,
+    level: Level::Default,
+};
+
+/// The drawing as an SVG 1.1 file. One user unit is one point.
+///
+/// Text stays text. The font names are followed by those of common fonts of equal widths.
+/// Fonts are not embedded, so the viewer chooses the outlines. `write_in` embeds fonts. The viewer
+/// writes characters that the standard fonts lack in a font of its own, which is reported as
+/// `Lost::Glyph`.
+/// `Lost::Smoothing` reports each image with sharp samples: SVG 1.1 has only a hint for that,
+/// which browsers follow.
+///
+/// Errors are the fault of the scene, `Error::Shape` for a group without an end, and
+/// `Error::Memory`, and `Error::Domain` for text in a loaded font, which needs `write_in`. The same
+/// scene and options give the same bytes.
+pub fn write(scene: &Scene, options: &Options) -> Result<Drawing, Error>
+    uses alloc;
+
+/// How a file shows text in a font that it contains.
+#[derive(Copy)]
+pub enum Letters {
+    /// As the outlines of the glyphs. Every program draws them alike. Each label states its text for
+    /// people who listen to it, but a viewer cannot select it.
+    Shapes,
+    /// As text in a font, which the file holds as `@font-face`. The text can be selected, searched
+    /// and copied. Browsers know such fonts, and many other programs do not: they take a font of
+    /// their own. A run of text that has a character without a glyph is drawn as shapes.
+    Embedded,
+}
+
+/// `write` with embedded fonts. Where the drawing names a standard font that one of `fonts` takes the
+/// place of, the file contains the glyphs that the drawing needs of that font. The letters stay in
+/// their places.
+///
+/// `Edition::outcome` lists each run of text in a font that the file only names: one that no font
+/// replaces, such as Symbol, or one with a character that the font lacks. A file with none of these
+/// needs no font of the viewer.
+///
+/// Besides the errors of `write`, `Error::Domain` means a font whose maker forbids this, or that the
+/// text was laid out with other fonts, and
+/// `Error::Format` one with a malformed glyph. The value is the position in the file of the font.
+pub fn write_in(scene: &Scene, fonts: &[Loaded], letters: Letters, options: &Options) -> Result<
+    Edition,
+    Error,
+>
+    uses alloc;

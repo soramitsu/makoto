@@ -1,0 +1,189 @@
+//! Exact architecture selection on anonymous unsigned records. The numeric search sees
+//! training-selected scalar features. The binary search retains every input bit. Neither search
+//! needs field names or a teacher expression.
+
+use learn_bit_tree::Forest;
+use learn_config::{Architecture, Objective};
+use learn_failure::{Failure, silent};
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// A fitted function of a wide record. `search` returns the first two kinds. The others are the
+/// results of `learn_discover`, `learn_representation`, `learn_induction` and `learn_memory`,
+/// so that a caller can treat all of them alike.
+pub enum Model {
+    Numeric {
+        model: learn_model::Model,
+        /// The column of the record that each feature of the model reads.
+        columns: Vec<usize>,
+        inputs: Vec<Bounds>,
+        output: Bounds,
+    },
+    BitTree(Forest),
+    Graph(learn_discover::Graph),
+    Expansion(learn_representation_model::Model),
+    Program(learn_induction_program::Program),
+    Ranked(learn_induction_program::Ranked),
+    Memory(learn_memory_model::Model),
+}
+
+impl Model {
+    /// The answer for one record, or `None` where the model has none: for a missing column, and
+    /// for a value or an intermediate out of range. The error is a refused reservation.
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure>
+        uses alloc
+        ensures match self {
+            Model::BitTree(f) => f.trees.len() == 0 ==> result == Ok(None),
+            _ => true,
+        };
+}
+
+example Model::predict(Model::BitTree(Forest { trees: [] }), [1]) == Ok(None);
+example Model::predict(Model::BitTree(Forest { trees: [] }), [1]) != Ok(Some(1));
+
+/// Whole-result scores. For `u64` outputs even two errors can overflow a `u64` sum, so compare
+/// worst error and exact counts directly.
+#[derive(Copy)]
+pub struct Metrics {
+    pub exact: usize,
+    pub max_error: u64,
+}
+
+/// What a trial fitted.
+#[derive(Copy)]
+pub enum Family {
+    Numeric(Architecture),
+    BitTree,
+}
+
+impl Family {
+    /// Append the name of the Rust library: that of the architecture, or `bit-tree`.
+    pub fn name(&self, out: &mut Buffer)
+        uses alloc
+        ensures out.data.len() >= old(out).data.len();
+}
+
+example Family::name(
+    Family::BitTree,
+    Buffer { data: [], full: false } => Buffer {
+        data: [98, 105, 116, 45, 116, 114, 101, 101],
+        full: false,
+    },
+);
+example Family::name(
+    Family::BitTree,
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// One proposal and what became of it.
+pub struct Trial {
+    pub family: Family,
+    /// Maximum hidden width or maximum depth of a numeric family, zero for fixed ones.
+    pub capacity: Option<usize>,
+    pub depth_limit: Option<usize>,
+    pub refit_rows: usize,
+    /// Error on rows excluded from the first fit, before the refit.
+    pub validation: Option<Metrics>,
+    /// Error of the final model on every row.
+    pub score: Option<Metrics>,
+    pub cost: Option<usize>,
+    pub size: Option<usize>,
+    /// Why the proposal cannot be selected.
+    pub rejection: Option<Vec<u8>>,
+}
+
+pub struct Report {
+    pub training_rows: usize,
+    pub validation_rows: usize,
+    /// The columns that the numeric search saw, best first. Empty when it did not run.
+    pub numeric_columns: Vec<usize>,
+    /// The numeric trials, then the bit trees.
+    pub trials: Vec<Trial>,
+    /// The position of the returned model in `trials`.
+    pub selected: usize,
+}
+
+/// Compare exact refits by predictive accuracy before refitting, then by static complexity. No
+/// subsequent verification examples enter selection.
+///
+/// There are 2..=65536 rows, each with one value per width. A width is 1, 8, 16, 32 or 64, and
+/// `output_width` one of the last four. The returned model is exact on every row. Nothing is
+/// established about other records.
+///
+/// The numeric search runs when the output and some column have at most 32 bits. It fits at most
+/// 4096 rows, and the bit trees fit all of them.
+pub fn search(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    objective: Objective,
+) -> Result<(Model, Report), Failure>
+    uses alloc
+    ensures match result {
+        Ok(found) => found.1.selected < found.1.trials.len() && rows.len() >= 2,
+        Err(e) => silent(e),
+    };
+
+example search([], [1], [], 8, Objective::Size) == Err(
+    Failure {
+        kind: Error::Shape,
+        text: [
+            98,
+            105,
+            116,
+            32,
+            116,
+            114,
+            101,
+            101,
+            115,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            53,
+            53,
+            51,
+            54,
+            32,
+            114,
+            111,
+            119,
+            115,
+            32,
+            97,
+            110,
+            100,
+            32,
+            119,
+            105,
+            100,
+            116,
+            104,
+            115,
+            32,
+            105,
+            110,
+            32,
+            49,
+            46,
+            46,
+            61,
+            54,
+            52,
+        ],
+    },
+);
+example search([], [1], [], 8, Objective::Size) != Err(Failure { kind: Error::Memory, text: [65] });

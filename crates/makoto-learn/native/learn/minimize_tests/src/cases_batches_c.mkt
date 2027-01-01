@@ -1,0 +1,479 @@
+use cases_look::{between, delayed, even, faded, play, ring, row};
+use learn_failure::{made};
+
+pub fn batches_c_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    a_sparse_pair_needs_two_losses_or_a_confirmed_record(&mut r)?;
+    a_sparse_delayed_start_rechecks_the_fourth_center(&mut r)?;
+    a_late_record_can_confirm_a_sparse_provisional_start(&mut r)?;
+    six_rising_centers_can_narrow_a_fading_sweep(&mut r)?;
+    isolated_records_after_a_strong_middle_keep_most_of_the_winning_move(&mut r)?;
+    growing_probe_support_needs_a_fourth_batch_reversal_to_regroup(&mut r)?;
+    two_record_bursts_after_a_flat_window_favor_the_local_winner(&mut r)?;
+    quarter_review_needs_a_flat_window_and_two_record_centers(&mut r)?;
+    a_late_burst_with_moderate_total_progress_keeps_the_winner(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+/// `first` is the cost of the first center, 0 if it was not measured.
+fn sparse_pair(
+    r: &mut Report,
+    first: u128,
+    probe: u128,
+    fit: u128,
+    extra: bool,
+    regroup: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(576, u64::MAX as u128)?;
+    let none: bool = first == 0;
+    let at: usize = if none { 97 } else { 98 };
+    let last: u128 = at as u128;
+    let p: [u128; 8] = [
+        u128::MAX - 2_000,
+        if none { 65 } else { 0 },
+        last -% 16,
+        probe,
+        first,
+        if extra { last -% 15 } else { 0 },
+        last,
+        fit,
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        at +% 16,
+        None,
+        "+a 1=1000 2-11=1001 12=999 14=980 b=990 c=d 81=e f=997 g=h *=1002%7",
+        &p,
+    )?;
+    let step: u128 = faded(m.span, 0.035, if regroup { 4.0 } else { 2.0 }, 34, 576);
+    let winner: usize = if probe < 980 { at -% 17 } else { 13 };
+    let center = if regroup && probe > 1000 {
+        row(&m, winner)?
+    } else if regroup && !none {
+        between(&m, at -% 1, winner)?
+    } else {
+        row(&m, at -% 1)?
+    };
+    r.expect(
+        "a_sparse_pair_needs_two_losses_or_a_confirmed_record",
+        ring(&m, at, at +% 16, &center, step),
+    );
+    Ok(())
+}
+
+fn a_sparse_pair_needs_two_losses_or_a_confirmed_record(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // First center, best second probe, second center, whether more probes improve, and whether to
+    // regroup.
+    sparse_pair(&mut r, 1004, 1001, 1010, false, true)?;
+    // A tie with the middle.
+    sparse_pair(&mut r, 1000, 1001, 1010, false, false)?;
+    // The fit ties its best probe.
+    sparse_pair(&mut r, 1004, 1001, 1001, false, false)?;
+    sparse_pair(&mut r, 1004, 975, 985, true, true)?;
+    // Keep the first measured center.
+    sparse_pair(&mut r, 0, 975, 985, false, true)?;
+    // Three probes beat the middle.
+    sparse_pair(&mut r, 0, 975, 985, true, false)?;
+    // A lone record.
+    sparse_pair(&mut r, 1004, 975, 985, false, false)?;
+    // No strict record.
+    sparse_pair(&mut r, 1004, 980, 985, true, false)?;
+    // The center retained no gain.
+    sparse_pair(&mut r, 1004, 975, 1000, true, false)?;
+    // The center ties the record.
+    sparse_pair(&mut r, 1004, 975, 975, true, false)
+}
+
+fn fourth_center(
+    r: &mut Report,
+    sustained: bool,
+    wins: u128,
+    second: u128,
+    probe: u128,
+    fit: u128,
+    regroup: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    let p: [u128; 5] = [if sustained { 132 } else { 0 }, 384 +% wins, second, probe, fit];
+    let m = play(
+        &mut r,
+        &spans,
+        468,
+        None,
+        "1=1000 2-11=1001 12-13=997 129-a=970/1 346=960 14-384=980%10 385-b=995 401=999 402-406=c 418=990 419=975 435=989 436=d 452=e *=1001%7",
+        &p,
+    )?;
+    let origin: usize = if regroup && fit >= probe { 345 } else { 451 };
+    let scale = if regroup { 0.05 } else if sustained { 0.045 } else { 0.035 };
+    let decay = if regroup || sustained { 4.0 } else { 2.0 };
+    let center = row(&m, origin)?;
+    let radius: u128 = faded(m.span, scale, decay, 68, 576);
+    r.expect(
+        "a_sparse_delayed_start_rechecks_the_fourth_center",
+        ring(&m, 452, 468, &center, radius),
+    );
+    Ok(())
+}
+
+fn a_sparse_delayed_start_rechecks_the_fourth_center(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // A losing fit returns to the incumbent.
+    fourth_center(&mut r, true, 3, 993, 980, 981, true)?;
+    // A winning fit keeps the fourth center.
+    fourth_center(&mut r, false, 1, 993, 980, 979, true)?;
+    // A tie also returns to the incumbent.
+    fourth_center(&mut r, true, 3, 993, 980, 980, true)?;
+    // Too many early wins of probes.
+    fourth_center(&mut r, false, 4, 993, 980, 979, false)?;
+    // No early wins.
+    fourth_center(&mut r, true, 0, 993, 980, 981, false)?;
+    // Tied winners of the probes.
+    fourth_center(&mut r, false, 3, 993, 975, 979, false)?;
+    // Tied fitted centers.
+    fourth_center(&mut r, false, 3, 993, 980, 989, false)?;
+    // Tied first and second winners.
+    fourth_center(&mut r, true, 3, 995, 980, 981, false)?;
+    // Tied second and third winners.
+    fourth_center(&mut r, true, 3, 975, 980, 981, false)?;
+    // A new record.
+    fourth_center(&mut r, true, 3, 993, 980, 959, false)
+}
+
+/// `scale` is 0 when the schedule should not change.
+fn late_record(
+    r: &mut Report,
+    wins: u128,
+    second: u128,
+    third: u128,
+    count: u128,
+    last: u128,
+    scale: f64,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(577, u64::MAX as u128)?;
+    let p: [u128; 6] = [u128::MAX - 2_000, 64 +% wins, second, 97 +% count, third, last];
+    // The review is after ceil(577 / 32) = 19 and four more complete batches, at call 455.
+    let m = play(
+        &mut r,
+        &spans,
+        471,
+        None,
+        "+a 1=1000 2-11=1001 12=998 14=980 65-b=990 81-83=984 97=c 98-d=986 114=e 455=f *=1001%7",
+        &p,
+    )?;
+    let center = row(&m, 454)?;
+    let good: bool = if scale == 0.0 {
+        ring(&m, 455, 471, &center, faded(m.span, 0.035, 2.0, 391, 577))
+    } else {
+        even(&m, 455, 471, &center, faded(m.span, scale, 4.0, 391, 577))
+    };
+    r.expect("a_late_record_can_confirm_a_sparse_provisional_start", good);
+    Ok(())
+}
+
+fn a_late_record_can_confirm_a_sparse_provisional_start(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Wins in the first batch, second and third fit, wins in the third batch, last fit, new radius.
+    // The third fit beats every earlier trial.
+    late_record(&mut r, 1, 995, 978, 3, 955, 0.03)?;
+    // Two initial wins.
+    late_record(&mut r, 2, 995, 978, 3, 955, 0.0)?;
+    // The third fit only ties the earlier winner.
+    late_record(&mut r, 1, 995, 980, 3, 955, 0.0)?;
+    // Both fits give back most of the gain.
+    late_record(&mut r, 3, 995, 993, 3, 955, 0.04)?;
+    // The second fit retains exactly half the gain.
+    late_record(&mut r, 3, 992, 993, 3, 955, 0.0)?;
+    // The third fit ties the winner of the first probes.
+    late_record(&mut r, 3, 995, 990, 3, 955, 0.0)?;
+    // Fewer probes beat the middle.
+    late_record(&mut r, 3, 995, 993, 2, 955, 0.0)?;
+    // The last fit ties the previous record.
+    late_record(&mut r, 3, 995, 993, 3, 980, 0.0)
+}
+
+fn rising_centers(r: &mut Report, fifth: u128, probe: u128, fit: u128, scale: f64) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    let p: [u128; 3] = [fifth, probe, fit];
+    let m = play(
+        &mut r,
+        &spans,
+        502,
+        None,
+        "1=1000 2-11=1001 12-13=997 129=973 257=972 258=971 14-384=980%10 401=998 418=995 435=992 452=989 453=981 469=a 470=b 486=c *=1002%7",
+        &p,
+    )?;
+    let center = row(&m, 485)?;
+    r.expect(
+        "six_rising_centers_can_narrow_a_fading_sweep",
+        ring(&m, 486, 502, &center, faded(m.span, scale, 4.0, 102, 576)),
+    );
+    Ok(())
+}
+
+fn six_rising_centers_can_narrow_a_fading_sweep(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    rising_centers(&mut r, 984, 985, 983, 0.035)?;
+    // Tied fifth probe and fit.
+    rising_centers(&mut r, 981, 985, 980, 0.05)?;
+    // Tied winners of the probes.
+    rising_centers(&mut r, 984, 981, 980, 0.05)?;
+    // Tied sixth probe and fit.
+    rising_centers(&mut r, 984, 983, 983, 0.05)?;
+    // No strict improvement in the fit.
+    rising_centers(&mut r, 984, 985, 984, 0.05)?;
+    // A new record supersedes the older winner.
+    rising_centers(&mut r, 984, 985, 970, 0.05)
+}
+
+fn isolated_records(
+    r: &mut Report,
+    sustained: bool,
+    fifth: u128,
+    last: u128,
+    quarters: usize,
+    scale: f64,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let p: [u128; 3] = [if sustained { 131 } else { 0 }, fifth, last];
+    let m = play(
+        &mut r,
+        &spans,
+        400,
+        None,
+        "1=1000 2-11=1002 12-13=994 129-a=976/1 132=973 257=b 321=c *=980%11",
+        &p,
+    )?;
+    let good = delayed(&m, quarters, scale)?;
+    r.expect("isolated_records_after_a_strong_middle_keep_most_of_the_winning_move", good);
+    Ok(())
+}
+
+fn isolated_records_after_a_strong_middle_keep_most_of_the_winning_move(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    isolated_records(&mut r, false, 972, 971, 3, 0.04)?;
+    // No record in the fifth window.
+    isolated_records(&mut r, false, 973, 971, 0, 0.035)?;
+    // No final record.
+    isolated_records(&mut r, false, 972, 972, 0, 0.035)?;
+    // The gain did not shrink.
+    isolated_records(&mut r, false, 972, 966, 0, 0.035)?;
+    // Equal late gains keep the halfway start.
+    isolated_records(&mut r, true, 972, 971, 2, 0.045)?;
+    // Smaller final gain.
+    isolated_records(&mut r, true, 971, 970, 2, 0.045)?;
+    // Larger final gain, same radius.
+    isolated_records(&mut r, true, 972, 970, 3, 0.045)
+}
+
+fn probe_support(
+    r: &mut Report,
+    first: u128,
+    third: u128,
+    probe: u128,
+    fit: u128,
+    regroup: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    let p: [u128; 4] = [384 +% first, 418 +% third, probe, fit];
+    let m = play(
+        &mut r,
+        &spans,
+        468,
+        None,
+        "1=1000 2-11=1001 12-13=997 346=960 14-384=980%10 385-a=995 401=999 402-411=993 418=990 419-b=975 435=989 436=c 452=d *=1001%7",
+        &p,
+    )?;
+    let origin: usize = if regroup && fit >= probe { 345 } else { 451 };
+    let scale = if regroup { 0.04 } else { 0.035 };
+    let radius: u128 = faded(m.span, scale, if regroup { 4.0 } else { 2.0 }, 68, 576);
+    let center = row(&m, origin)?;
+    r.expect(
+        "growing_probe_support_needs_a_fourth_batch_reversal_to_regroup",
+        ring(&m, 452, 468, &center, radius),
+    );
+    Ok(())
+}
+
+fn growing_probe_support_needs_a_fourth_batch_reversal_to_regroup(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // A reversal of the probes keeps the winning fit.
+    probe_support(&mut r, 8, 12, 980, 979, true)?;
+    // A reversal of the fits returns to the incumbent.
+    probe_support(&mut r, 8, 12, 973, 990, true)?;
+    // Fewer than half beat the middle.
+    probe_support(&mut r, 7, 12, 980, 979, false)?;
+    // Support stopped growing.
+    probe_support(&mut r, 8, 10, 980, 979, false)?;
+    // Ties are not reversals.
+    probe_support(&mut r, 8, 12, 975, 989, false)?;
+    // A probe set a new record.
+    probe_support(&mut r, 8, 12, 959, 990, false)
+}
+
+fn bursts(r: &mut Report, first: u128, second: u128, third: u128, quarters: usize) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let p: [u128; 5] = [
+        192 +% first,
+        256 +% second,
+        979 -% first,
+        320 +% third,
+        979 -% first -% second,
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        400,
+        None,
+        "1=1000 2-11=1003 12-13=993 193-a=979/1 257-b=c/1 321-d=e/1 *=980%14",
+        &p,
+    )?;
+    let good = delayed(&m, quarters, 0.035)?;
+    r.expect("two_record_bursts_after_a_flat_window_favor_the_local_winner", good);
+    Ok(())
+}
+
+fn two_record_bursts_after_a_flat_window_favor_the_local_winner(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    bursts(&mut r, 4, 3, 4, 3)?;
+    bursts(&mut r, 4, 0, 4, 3)?;
+    bursts(&mut r, 3, 3, 4, 0)?;
+    bursts(&mut r, 4, 4, 4, 0)?;
+    bursts(&mut r, 4, 3, 3, 0)
+}
+
+fn quarter_review(
+    r: &mut Report,
+    flat: bool,
+    probe: u128,
+    a: u128,
+    b: u128,
+    regroup: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(577, pow2(48))?;
+    let p: [u128; 4] = [if flat { 0 } else { 129 }, probe, a, b];
+    // The review rounds up from 577 / 64 to ten full batches, after call 554.
+    let m = play(
+        &mut r,
+        &spans,
+        570,
+        None,
+        "1=1000 2-11=1001 12-13=997 a=979 14-384=980%10 536=b 537=c 554=d *=1001%7",
+        &p,
+    )?;
+    let radius: u128 = faded(m.span, 0.035, if regroup { 4.0 } else { 2.0 }, 170, 577);
+    let center = row(&m, 553)?;
+    r.expect(
+        "quarter_review_needs_a_flat_window_and_two_record_centers",
+        ring(&m, 554, 570, &center, radius),
+    );
+    Ok(())
+}
+
+fn quarter_review_needs_a_flat_window_and_two_record_centers(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    quarter_review(&mut r, true, 981, 970, 960, true)?;
+    quarter_review(&mut r, false, 981, 970, 960, false)?;
+    // The ninth center tied a probe.
+    quarter_review(&mut r, true, 970, 970, 960, false)?;
+    // The tenth tied the ninth.
+    quarter_review(&mut r, true, 981, 970, 970, false)?;
+    // Only one new low.
+    quarter_review(&mut r, true, 981, 985, 960, false)
+}
+
+fn moderate_burst(
+    r: &mut Report,
+    records: u128,
+    burst: u128,
+    late: u128,
+    quarters: usize,
+    scale: f64,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let p: [u128; 3] = [192 +% records, 955 -% burst +% records, 956 -% burst -% late];
+    // The peak response is 4. Both gains over two windows may reach twice that.
+    let m = play(
+        &mut r,
+        &spans,
+        400,
+        None,
+        "1=1000 2-11=1004 12-13=990 65-68=959/1 193-a=b/1 321=c *=960%20",
+        &p,
+    )?;
+    let good = delayed(&m, quarters, scale)?;
+    r.expect("a_late_burst_with_moderate_total_progress_keeps_the_winner", good);
+    Ok(())
+}
+
+fn a_late_burst_with_moderate_total_progress_keeps_the_winner(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    moderate_burst(&mut r, 4, 5, 8, 3, 0.04)?;
+    moderate_burst(&mut r, 4, 8, 8, 3, 0.04)?;
+    // The fourth window only tied the peak.
+    moderate_burst(&mut r, 4, 4, 8, 0, 0.035)?;
+    // Too few records.
+    moderate_burst(&mut r, 3, 8, 8, 0, 0.035)?;
+    // The middle gain is above twice the peak.
+    moderate_burst(&mut r, 4, 9, 8, 0, 0.035)?;
+    // The recent gain is above twice the peak.
+    moderate_burst(&mut r, 4, 8, 9, 0, 0.035)
+}

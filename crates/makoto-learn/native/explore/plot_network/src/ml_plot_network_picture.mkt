@@ -1,0 +1,321 @@
+use ml_buffer::Buffer;
+use ml_diagram::{has_room, inside};
+use ml_diagram_key::{color_bar, legend, note};
+use ml_diagram_place::{crowd, take_disc};
+use ml_diagram_text::{count, number, set, small_type};
+use ml_geometry::{Rect, point};
+use ml_order_links::{nth, real};
+use ml_paint::{Rgba, outlined, pen};
+use ml_path::Path;
+use ml_plot_network::{checked, correlated, group, link_colors, most_of, thing_colors};
+use ml_plot_network_links::{draw_links, widths};
+use ml_plot_network_names::{CLEAR, LEVEL, Pages, block_of, draw_names};
+use ml_plot_network_layers::Laid;
+use ml_plot_network_places::{fitted_in, given, laid};
+use ml_plot_theme::hue;
+use ml_real::{clamp, max, min, order_key};
+use ml_shapes::circle;
+use ml_sort::argsort;
+use ml_vec::push;
+
+pub fn network(fonts: &[Loaded], w: &Network, title: &[u8], o: &NetworkOptions) -> Result<
+    Picture,
+    Error,
+> {
+    checked(&w)?;
+    let l = laid(&w, &o)?;
+    drawn(&fonts, &w, l, &title, &o)
+}
+
+pub fn network_at(
+    fonts: &[Loaded],
+    w: &Network,
+    places: &[Point],
+    title: &[u8],
+    o: &NetworkOptions,
+) -> Result<Picture, Error> {
+    checked(&w)?;
+    if places.len() != w.names.len() {
+        return Err(Error::Shape);
+    }
+    let l = given(&places)?;
+    drawn(&fonts, &w, l, &title, &o)
+}
+
+/// The radius of each dot, where a thing has the room `room` on average.
+fn radii_of(w: &Network, room: f64, o: &NetworkOptions) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = w.names.len();
+    let small = o.theme.small;
+    let most = most_of(&w.sizes);
+    let varied = w.sizes.len() == n && most > 0.0;
+    let own = if varied {
+        clamp(0.3 * room, 1.0, 2.2 * small)
+    } else {
+        clamp(0.16 * room, 0.6, 0.6 * small)
+    };
+    let large = if o.largest > 0.0 { o.largest } else { own };
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let r = if varied { large * f64_sqrt(real(&w.sizes, i) / most) } else { large };
+        push(&mut out, max(r, 0.4))?;
+    }
+    Ok(out)
+}
+
+fn is_named(w: &Network) -> bool {
+    for i in 0..w.names.len() {
+        if w.names[i].len() > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The room at each side that names outside of a ring need.
+#[derive(Copy)]
+struct Around {
+    side: f64,
+    above: f64,
+}
+
+/// That of the widest and the highest one, but at most 24 hundredths of the page.
+fn name_room(fonts: &[Loaded], w: &Network, o: &NetworkOptions) -> Result<Around, Error>
+    uses alloc
+{
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    let turned = w.names.len() > LEVEL;
+    let mut wide: f64 = 0.0;
+    let mut tall: f64 = 0.0;
+    for i in 0..w.names.len() {
+        let b = block_of(&fonts, &w, i, &o)?;
+        wide = max(wide, b.wide);
+        tall = max(tall, b.tall);
+    }
+    let space = 0.35 * ty.size;
+    let long = min(wide, 0.24 * o.theme.width) + space;
+    let high = if turned { wide } else { tall };
+    Ok(Around { side: long, above: min(high, 0.24 * o.theme.height) + space })
+}
+
+/// The middle one of the distances of the things to the nearest other one. Infinity for fewer than two things, and for more than 3000, whose dots are small in any case.
+fn usual_distance(at: &[Point]) -> Result<f64, Error>
+    uses alloc
+{
+    let n = at.len();
+    let far: f64 = ml_real::INFINITY;
+    if n < 2 || n > 3000 {
+        return Ok(far);
+    }
+    let mut keys: Vec<i64> = vec_new();
+    let mut all: Vec<f64> = vec_new();
+    for i in 0..n {
+        let mut least = far;
+        for k in 0..n {
+            if k != i {
+                let x = at[k].x - at[i].x;
+                let y = at[k].y - at[i].y;
+                least = min(least, x * x + y * y);
+            }
+        }
+        push(&mut keys, order_key(least))?;
+        push(&mut all, f64_sqrt(least))?;
+    }
+    let order = argsort(&keys)?;
+    Ok(real(&all, nth(&order, n / 2)))
+}
+
+/// Make all dots smaller by the same factor if the largest one has a radius above `most`.
+fn thinner(radii: &mut [f64], most: f64) {
+    let mut largest: f64 = 0.0;
+    for i in 0..radii.len() {
+        largest = max(largest, radii[i]);
+    }
+    if largest > most && most >= 0.0 {
+        for i in 0..radii.len() {
+            radii[i] = max(radii[i] * (most / largest), 0.4);
+        }
+    }
+}
+
+/// The rectangle for the middles of the dots. Dots stay in the area, and there is a line of type around them for names.
+fn place_for(area: Rect, largest: f64, size: f64, l: &Laid, named: bool, names: Around) -> Rect {
+    let pad = largest + (if named { 1.25 * size } else { 0.0 });
+    let around = l.ring && named;
+    let side = if around { largest + names.side } else { pad };
+    let above = if around { largest + names.above } else { pad };
+    Rect {
+        left: area.left + side,
+        bottom: area.bottom + above,
+        right: area.right - side,
+        top: area.top - above,
+    }
+}
+
+fn drawn(fonts: &[Loaded], w: &Network, l_: Laid, title: &[u8], o: &NetworkOptions) -> Result<
+    Picture,
+    Error,
+>
+    uses alloc
+{
+    let mut l = l_;
+    let t = o.theme;
+    let mut s = Sheet::new(&t);
+    let mut area = ml_diagram_key::title(&mut s, &fonts, inside(&t), &title)?;
+    let ty = small_type(&fonts, &t, o.markup);
+    let things = thing_colors(&w, &o)?;
+    let links = link_colors(&w, &o)?;
+    area = note(&mut s, &fonts, area, &w.note)?;
+    if w.kinds.len() > 0 && w.values.len() == 0 {
+        let mut own: Vec<Rgba> = vec_new();
+        for k in 0..w.kinds.len() {
+            push(&mut own, hue(&t, k))?;
+        }
+        area = legend(&mut s, &fonts, area, ty, &w.kinds, &own)?;
+    }
+    match things.shades {
+        Some(k) => {
+            area = color_bar(&mut s, &fonts, area, &k, &w.value_name)?;
+        }
+        None => {}
+    }
+    match links.shades {
+        Some(k) => {
+            area = color_bar(&mut s, &fonts, area, &k, &w.tone_name)?;
+        }
+        None => {}
+    }
+    if !has_room(area) {
+        return Err(Error::Limit);
+    }
+    let n = w.names.len();
+    let room = f64_sqrt((area.right - area.left) * (area.top - area.bottom) / max(n as% f64, 1.0));
+    let mut radii = radii_of(&w, room, &o)?;
+    let named = is_named(&w);
+    let names = name_room(&fonts, &w, &o)?;
+    for round in 0..2u32 {
+        let place = place_for(area, most_of(&radii), ty.size, &l, named, names);
+        if !has_room(place) {
+            return Err(Error::Limit);
+        }
+        fitted_in(&mut l, place);
+        // Dots as large as the page allows can be too large for the drawing on it.
+        if round == 0 && !(o.largest > 0.0) {
+            thinner(&mut radii, 0.42 * usual_distance(&l.at)?);
+        }
+    }
+    let largest = most_of(&radii);
+    let own = if o.thick > 0.0 { o.thick } else { clamp(1.3 * largest, 1.0, 7.0 * t.axis) };
+    let crowded = clamp(room / 12.0, 0.25, 1.0);
+    let wide = widths(&w, own, 1.6 * t.axis * crowded)?;
+    let side = clamp(0.4 * room, 4.0, 12.0);
+    let mut pages = Pages { all: crowd(area, side)?, solid: crowd(area, side)? };
+    draw_links(&mut s, &mut pages.all, &w, &l, &radii, &wide, &links.colors, area, named, &o)?;
+    draw_dots(&mut s, &l.at, &radii, &things.colors, &o)?;
+    if named {
+        for i in 0..l.at.len() {
+            let p = point_at(&l.at, i);
+            let r = real(&radii, i) + CLEAR * ty.size;
+            take_disc(&mut pages.all, p.x, p.y, r)?;
+            take_disc(&mut pages.solid, p.x, p.y, r)?;
+        }
+        draw_names(&mut s, &mut pages, &fonts, &w, &l, &radii, &things.colors, &o)?;
+    }
+    s.sound()?;
+    let at = mem_replace(&mut l.at, vec_new());
+    Ok(Picture { sheet: s, at: at, radii: radii })
+}
+
+fn point_at(all: &[Point], i: usize) -> Point {
+    if i < all.len() { all[i] } else { point(0.0, 0.0) }
+}
+
+/// Draw the dots, the largest first, each with a thin edge in the colour of the paper.
+fn draw_dots(
+    s: &mut Sheet,
+    at: &[Point],
+    radii: &[f64],
+    colors: &[Rgba],
+    o: &NetworkOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..radii.len() {
+        push(&mut keys, order_key(0.0 - radii[i]))?;
+    }
+    let order = argsort(&keys)?;
+    let mut points: Vec<Point> = vec_new();
+    let mut sizes: Vec<f64> = vec_new();
+    let mut inks: Vec<Rgba> = vec_new();
+    let mut varied = false;
+    for k in 0..order.len() {
+        let i = nth(&order, k);
+        push(&mut points, point_at(&at, i))?;
+        push(&mut sizes, real(&radii, i))?;
+        push(&mut inks, if i < colors.len() { colors[i] } else { o.theme.ink })?;
+        varied = varied || real(&radii, i) != real(&radii, 0);
+    }
+    let first = real(&sizes, 0);
+    let mut shape = Path::new();
+    circle(&mut shape, 0.0, 0.0, if varied { 1.0 } else { first });
+    let k = s.scene.symbol(&shape);
+    let edge = min(0.5, 0.25 * first);
+    let style = outlined(o.theme.ink, pen(o.theme.paper, edge));
+    if varied {
+        s.scene.varied(k, &points, &sizes, &inks, style);
+    } else {
+        let none: [f64; 0] = [];
+        s.scene.varied(k, &points, &none, &inks, style);
+    }
+    Ok(())
+}
+
+pub fn correlations(
+    fonts: &[Loaded],
+    names: &[Vec<u8>],
+    table: &[f64],
+    least_: f64,
+    title: &[u8],
+    o: &NetworkOptions,
+) -> Result<Picture, Error> {
+    let mut w = correlated(&names, &table, least_)?;
+    group(&mut w, 1.0, o.seed)?;
+    // Colours are for the groups here, and a list of their sizes would say little.
+    w.kinds = vec_new();
+    let mut alone: usize = 0;
+    let g = ml_plot_network::as_graph(&w)?;
+    for i in 0..names.len() {
+        if ml_graph::degree(&g, i) == 0 {
+            alone = alone +% 1;
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("Links: correlations of ");
+    number(&mut b, least_, 3);
+    b.text(" or more in magnitude, ");
+    count(&mut b, w.from.len());
+    b.text(". Things without a link: ");
+    count(&mut b, alone);
+    b.text(". Colours of dots: groups by modularity.");
+    w.note = b.finish()?;
+    let mut c = Buffer::new();
+    c.text("correlation");
+    w.tone_name = c.finish()?;
+    let own = NetworkOptions {
+        theme: o.theme,
+        markup: o.markup,
+        least: o.least,
+        layout: o.layout,
+        seed: o.seed,
+        directed: o.directed,
+        curved: o.curved,
+        largest: o.largest,
+        thick: o.thick,
+        map: o.map,
+        tone_map: o.tone_map,
+        span: 1.0,
+    };
+    network(&fonts, &w, &title, &own)
+}

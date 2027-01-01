@@ -1,0 +1,128 @@
+use ml_deflate::Level;
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_pdf_page::Writer;
+use ml_scene::{Drawing, Loss, Scene};
+use ml_typeface::{Edition, Outcome};
+
+#[derive(Copy)]
+pub struct Options {
+    /// Decimals of a coordinate, in points. A group that magnifies its content gets more, so
+    /// that this precision holds on the page. More than 9 count as 9.
+    pub places: usize,
+    /// The work spent on compression.
+    pub level: Level,
+    /// How many levels of the outline of a document are unfolded when it is opened.
+    pub open: usize,
+}
+
+/// Three decimals, well compressed, and two levels of the outline unfolded.
+pub fn options() -> Options
+    ensures result.places == 3 && result.open == 2;
+
+example options() == Options { places: 3, level: Level::Default, open: 2 };
+example options() != Options { places: 0, level: Level::Default, open: 2 };
+
+/// The drawing as a PDF 1.4 file of one page, whose size is that of the scene. The title and
+/// the description of the scene become those of the document.
+///
+/// Text stays text, in the standard fonts by name. **Fonts are not embedded**: the viewer
+/// supplies them or others of equal widths. `write_in` embeds fonts. Characters without a glyph are drawn as `?` and
+/// reported as `Lost::Glyph`. Opacity has four decimals. `Lost::Smoothing` reports each image
+/// that asks for smoothing, which the format leaves to the viewer.
+///
+/// Errors are the fault of the scene, `Error::Shape` for a group without an end,
+/// `Error::Memory`, `Error::Limit` for a file of 10 GB, and `Error::Domain` for text in a loaded font,
+/// which needs `write_in`. The same scene and options give the
+/// same bytes: the file has no date and no identifier.
+pub fn write(scene: &Scene, options: &Options) -> Result<Drawing, Error>
+    uses alloc;
+
+/// `write` with embedded fonts. Where the drawing names a standard font that one of `fonts` takes the
+/// place of, the file contains the glyphs that the drawing needs of that font. The letters stay in
+/// their places, and the text can be selected, searched and copied.
+///
+/// `Edition::outcome` lists each run of text in a font that the file only names: one that no font
+/// replaces, such as Symbol, or one with a character that the font lacks. A file with none of these
+/// needs no font of the viewer.
+///
+/// Besides the errors of `write`, `Error::Domain` means a font whose maker forbids this, or that the
+/// text was laid out with other fonts, and
+/// `Error::Format` one with a malformed glyph. The value is the position in the file of the font.
+pub fn write_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Edition, Error>
+    uses alloc;
+
+/// A document of many pages with an outline, for reports. Add the scenes one after the other.
+/// Each may have a size of its own, and none is kept. Pages share fonts and opacities.
+pub struct Document {
+    writer: Writer,
+    options: Options,
+    title: Vec<u8>,
+    about: Vec<u8>,
+    author: Vec<u8>,
+    /// The entries of the outline, whose titles follow each other in `names`.
+    entries: Vec<Entry>,
+    names: Vec<u8>,
+}
+
+/// An entry of the outline: `names[from..to]` leads to the height `y` of a page.
+#[derive(Copy)]
+struct Entry {
+    from: usize,
+    to: usize,
+    depth: usize,
+    page: usize,
+    y: f64,
+}
+
+/// An entry or, at position 0, the outline itself, and its neighbours by position. 0 stands for
+/// none. `below` counts the entries beneath it that can be seen when it is unfolded.
+#[derive(Copy)]
+struct Node {
+    parent: usize,
+    before: usize,
+    after: usize,
+    first: usize,
+    last: usize,
+    below: usize,
+    depth: usize,
+}
+
+impl Document {
+    pub fn new(options: &Options) -> Document
+        uses alloc;
+
+    /// The title, the subject and the author of the document, in UTF-8. Without a title the
+    /// document has that of its first scene.
+    pub fn describe(&mut self, title: &[u8], about: &[u8], author: &[u8])
+        uses alloc;
+
+    /// Append a page with a scene, and return what it lacks of the scene. After an error of the
+    /// scene the document is as before.
+    pub fn add(&mut self, scene: &Scene) -> Result<Vec<Loss>, Error>
+        uses alloc;
+
+    /// `add` with embedded fonts, as in `write_in`. Lend each page and `finish_in` the same fonts.
+    /// All pages share one subset of each.
+    pub fn add_in(&mut self, scene: &Scene, fonts: &[Loaded]) -> Result<Outcome, Error>
+        uses alloc;
+
+    /// How many pages there are.
+    pub fn count(&self) -> usize;
+
+    /// Add an entry to the outline that leads to the page added last, or to the first page if
+    /// there is none yet, and shows the height `y` at the top of the window. `depth` is 0 for a
+    /// chapter, 1 for a section of the chapter before it, and so on up to 14. A depth that skips
+    /// a level is reduced.
+    pub fn entry(&mut self, title: &[u8], depth: usize, y: f64)
+        uses alloc;
+
+    /// The file. `Error::Shape` for a document without pages, `Error::Memory`, `Error::Limit` as in
+    /// `write`, and `Error::Domain` for a document that needs `finish_in`.
+    pub fn finish(self) -> Result<Vec<u8>, Error>
+        uses alloc;
+
+    /// The file of a document with pages from `add_in`.
+    pub fn finish_in(self, fonts: &[Loaded]) -> Result<Vec<u8>, Error>
+        uses alloc;
+}

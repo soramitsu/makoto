@@ -1,0 +1,50 @@
+// This repeats the private `padded` of `ml_plot_axes`, and the lines of `side` there that say how much room it gets,
+// as commit efc626ac left them. It is to go as soon as `ml_plot_plan::Side` holds the range that went to the
+// ticker. `verify.py` of `plot_html_tests` chooses the ticks of every axis of the gallery from it again.
+
+use ml_plot_reach::{setting, shares};
+use ml_plot_scale::{bent, straight};
+use ml_plot_theme::Frame;
+
+pub fn asked(f: &Figure, panel: usize, y: bool, need: &Need, length: f64, ends: Range) -> Asked {
+    let equal = if panel < f.panels.len() { f.panels[panel].equal } else { false };
+    if equal || is_shared(&f, panel, y) {
+        // Panels that share an axis take its ends from all of them, and those with equal units from the
+        // shape of the plot. Ticks do not move these.
+        return Asked { low: ends.low, high: ends.high, held: Held { low: true, high: true } };
+    }
+    let s = setting(&f, panel, y);
+    let boxed = match f.theme.frame {
+        Frame::Open => false,
+        Frame::Box => true,
+    };
+    let tight = if y { need.y_tight } else { need.x_tight };
+    let range = if y { need.y } else { need.x };
+    let held = if y { need.y_held } else { need.x_held };
+    let mut out = Asked { low: range.low, high: range.high, held: held };
+    let room = if tight { 0.0 } else { need.pad + 0.5 - if boxed { -3.0 } else { f.theme.offset } };
+    if !(room > 0.0) || !(length > 4.0 * room) {
+        return out;
+    }
+    let a = bent(s.scale, range.low);
+    let b = bent(s.scale, range.high);
+    let d = (b - a) * (room / (length - 2.0 * room));
+    let low = straight(s.scale, a - d);
+    let high = straight(s.scale, b + d);
+    if !held.low && f64_abs(low) < 1e300 {
+        out.low = low;
+    }
+    if !held.high && f64_abs(high) < 1e300 {
+        out.high = high;
+    }
+    out
+}
+
+fn is_shared(f: &Figure, panel: usize, y: bool) -> bool {
+    for i in 0..f.panels.len() {
+        if i != panel && shares(&f, panel, i, y) {
+            return true;
+        }
+    }
+    false
+}

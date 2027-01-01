@@ -1,0 +1,210 @@
+use ml_cox_columns::{centre_blocks, columns};
+use ml_cox_layout::layout;
+use ml_linalg::rank_tolerance;
+use ml_matrix::is_valid;
+use ml_matrix_parts::{beside, take_columns, take_rows};
+use ml_model_frame::near_exponent;
+use ml_real::{ldexp, power_of_two};
+use ml_stats_order::order;
+use ml_sum::{Pair, accumulate_product, total};
+use ml_survival_sample::{check, weight};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::all_finite;
+
+pub fn study(design: Matrix, sample: Sample) -> Study {
+    Study { design: design, sample: sample, strata: vec_new(), offset: vec_new() }
+}
+
+fn has_event(s: &Sample) -> bool {
+    for i in 0..s.seen.len() {
+        if s.seen[i] && weight(&s, i) > 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn check_study(s: &Study) -> Result<(), Error> {
+    let n = s.sample.times.len();
+    if !is_valid(&s.design) || s.design.rows != n {
+        return Err(Error::Shape);
+    }
+    if (s.strata.len() != n && s.strata.len() != 0)
+        || (s.offset.len() != n && s.offset.len() != 0) {
+        return Err(Error::Shape);
+    }
+    check(&s.sample)?;
+    if !all_finite(&s.design.data) || !all_finite(&s.offset) || !has_event(&s.sample) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+/// Raise `most[j]` to the distance of the element from that of the first row.
+fn widen(row: &[f64], first: &[f64], most: &mut [f64])
+    ensures most.len() == old(most).len()
+{
+    for j in 0..most.len()
+        invariant most.len() == old(most).len()
+    {
+        if j < row.len() && j < first.len() {
+            let d = f64_abs(row[j] - first[j]);
+            if d > most[j] {
+                most[j] = d;
+            }
+        }
+    }
+}
+
+fn copy_first(row: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < row.len() {
+            out[j] = row[j];
+        }
+    }
+}
+
+/// The largest distance in each column from the first row of positive weight, over such rows.
+fn spreads(a: &[f64], n: usize, p: usize, s: &Sample, first: &mut [f64], most: &mut [f64])
+    requires a.len() == n * p
+    ensures most.len() == old(most).len()
+{
+    let mut begun = false;
+    for i in 0..n
+        invariant most.len() == old(most).len()
+    {
+        if weight(&s, i) > 0.0 {
+            proof {
+                row_fits(i as int, n as int, p as int);
+            }
+            if !begun {
+                copy_first(&a[i * p..i * p + p], &mut first);
+                begun = true;
+            }
+            widen(&a[i * p..i * p + p], &first, &mut most);
+        }
+    }
+}
+
+fn exponents_of(most: &[f64], out: &mut [i32], factors: &mut [f64])
+    ensures out.len() == old(out).len()
+    ensures factors.len() == old(factors).len()
+{
+    for j in 0..most.len()
+        invariant out.len() == old(out).len() && factors.len() == old(factors).len()
+    {
+        if j < out.len() && j < factors.len() {
+            let e = if most[j] > 0.0 { near_exponent(most[j]) } else { 0 };
+            out[j] = e;
+            factors[j] = power_of_two(-e);
+        }
+    }
+}
+
+pub fn scaled(s: &Study) -> Result<Scaled, Error> {
+    let (n, p) = (s.design.rows, s.design.cols);
+    if !is_valid(&s.design) {
+        return Err(Error::Shape);
+    }
+    let mut first = filled(p, 0.0)?;
+    let mut most = filled(p, 0.0)?;
+    spreads(&s.design.data, n, p, &s.sample, &mut first, &mut most);
+    let mut exponents = filled(p, 0i32)?;
+    let mut factors = filled(p, 1.0)?;
+    exponents_of(&most, &mut exponents, &mut factors);
+    let mut design = ml_matrix::copied(&s.design)?;
+    ml_matrix_columns::scale_columns(&mut design, &factors)?;
+    let by_time = order(&s.sample.times)?;
+    Ok(Scaled { design: design, exponents: exponents, by_time: by_time })
+}
+
+pub fn at_places(x: &[f64], rows: &[usize], missing: f64) -> Result<Vec<f64>, Error> {
+    let mut out = filled(rows.len(), missing)?;
+    fill_places(&x, &rows, &mut out);
+    Ok(out)
+}
+
+fn fill_places(x: &[f64], rows: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for p in 0..rows.len()
+        invariant out.len() == old(out).len()
+    {
+        if p < out.len() && rows[p] < x.len() {
+            out[p] = x[rows[p]];
+        }
+    }
+}
+
+fn root_each(x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = f64_sqrt(x[i]);
+    }
+}
+
+pub fn stage(s: &Study, d: &Scaled, levels: &[usize], ties: Ties, dependence: f64) -> Result<
+    Stage,
+    Error,
+> {
+    let l = layout(&s.sample, &s.strata, &levels, &d.by_time)?;
+    let weights = at_places(&s.sample.weights, &l.rows, 1.0)?;
+    let offset = at_places(&s.offset, &l.rows, 0.0)?;
+    let mut roots = ml_vec::copied(&weights)?;
+    root_each(&mut roots);
+    let mut a = take_rows(&d.design, &l.rows)?;
+    let sizes = weighted_norms(&a, &roots)?;
+    centre_blocks(&mut a, &l, &weights)?;
+    let c = columns(&a, &roots, &sizes, dependence)?;
+    let own = take_columns(&a, &c.kept)?;
+    let turned = ml_matrix_product::multiply(&own, &c.root)?;
+    let wide = beside(&own, &turned)?;
+    let table = Table { wide: wide, weights: weights, k: c.kept.len(), ties: ties };
+    Ok(Stage { layout: l, columns: c, table: table, offset: offset })
+}
+
+fn weighted_norms(a: &Matrix, roots: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut w = ml_matrix::copied(&a)?;
+    ml_matrix_columns::scale_rows(&mut w, &roots)?;
+    ml_matrix_columns::column_norms(&w)
+}
+
+/// `out[i]` is the offset and the product of row `i` with `b`, which may be shorter than the row.
+fn predict(a: &[f64], m: usize, q: usize, offset: &[f64], b: &[f64], out: &mut [f64])
+    requires a.len() == m * q && offset.len() == m && out.len() == m && b.len() <= q
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m
+        invariant out.len() == m
+    {
+        proof {
+            row_fits(i as int, m as int, q as int);
+        }
+        out[i] = predict_row(&a[i * q..i * q + q], &b, offset[i]);
+    }
+}
+
+fn predict_row(row: &[f64], b: &[f64], offset: f64) -> f64
+    requires b.len() <= row.len()
+{
+    let mut s = Pair { hi: offset, lo: 0.0 };
+    for j in 0..b.len() {
+        accumulate_product(&mut s, row[j], b[j]);
+    }
+    total(s)
+}
+
+pub fn linear(g: &Stage, b: &[f64]) -> Result<Vec<f64>, Error> {
+    let (m, q) = (g.table.wide.rows, g.table.wide.cols);
+    if !is_valid(&g.table.wide) || g.offset.len() != m || b.len() > q {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(m, 0.0)?;
+    predict(&g.table.wide.data, m, q, &g.offset, &b, &mut out);
+    Ok(out)
+}

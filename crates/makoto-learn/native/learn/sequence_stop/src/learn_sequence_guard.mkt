@@ -1,0 +1,160 @@
+use learn_sequence_rows::rows;
+use ml_vec::product;
+
+impl Guard for Always {
+    fn stops(&self, row: Row, context: Context, index: usize) -> bool {
+        self.answer && row.width > 0
+    }
+}
+
+pub fn guarded(decoder: &Decoder, context: &[u8], n: usize) -> GuardedRows {
+    let mut x: Context = [0; 4];
+    for i in 0..4usize {
+        if i < context.len() {
+            x[i] = context[i];
+        }
+    }
+    GuardedRows { inner: rows(&decoder, &context, n), context: x, index: 0, done: false }
+}
+
+pub fn next<G: Guard>(rows: &mut GuardedRows, decoder: &Decoder, guard: &G) -> Option<Row> {
+    if rows.done || rows.inner.remaining == 0 {
+        return None;
+    }
+    let row: Row = rows.inner.row;
+    if guard.stops(row, rows.context, rows.index) {
+        rows.done = true;
+        return None;
+    }
+    rows.index = rows.index +% 1;
+    let taken = rows.inner.next(&decoder);
+    taken
+}
+
+/// Fill `n` more bytes with repetitions of what follows `start`.
+fn repeated(out: &mut Vec<u8>, start: usize, n: usize) -> bool
+    uses alloc
+{
+    let ready = vec_try_reserve(&mut out, n);
+    if !ready {
+        return false;
+    }
+    let end: usize = out.len();
+    if start >= end {
+        return false;
+    }
+    let block: usize = end - start;
+    for k in 0..n {
+        let from: usize = start +% k % block;
+        if from < out.len() {
+            let x: u8 = out[from];
+            let more = learn_failure::put(&mut out, x);
+            match more {
+                Ok(_) => {}
+                Err(_) => {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// What became of a stretch of rows.
+#[derive(Copy)]
+struct Stretch {
+    /// All rows are there.
+    finished: bool,
+    /// The memory did not suffice.
+    failed: bool,
+}
+
+const GOING: Stretch = Stretch { finished: false, failed: false };
+const FINISHED: Stretch = Stretch { finished: true, failed: false };
+const FAILED: Stretch = Stretch { finished: false, failed: true };
+
+/// Append up to 256 rows. The entire recurrent state consists of the row and the position byte. If
+/// both repeat with no stop, only the budget can end the remaining periodic sequence.
+fn block<G: Guard>(
+    rows: &mut GuardedRows,
+    decoder: &Decoder,
+    guard: &G,
+    out: &mut Vec<u8>,
+    start: usize,
+    checkpoint: Row,
+) -> Stretch
+    uses alloc
+    requires rows.inner.remaining > 0
+    ensures !result.finished && !result.failed ==> rows.inner.remaining < old(rows).inner.remaining
+{
+    let mut width: usize = 0;
+    let mut left: usize = 256;
+    let before: usize = rows.inner.remaining;
+    while left > 0 && rows.inner.remaining > 0
+        invariant rows.inner.remaining <= before
+        invariant left < 256 ==> rows.inner.remaining < before
+        invariant left <= 256
+        decreases left
+    {
+        let one = next(&mut rows, &decoder, &guard);
+        match one {
+            Some(row) => {
+                width = row.width;
+                let kept = row.append(&mut out);
+                match kept {
+                    Ok(_) => {}
+                    Err(_) => {
+                        return FAILED;
+                    }
+                }
+            }
+            None => {
+                return FINISHED;
+            }
+        }
+        left = left - 1;
+    }
+    if left == 0 && rows.inner.remaining > 0 && checkpoint.same(rows.inner.row) {
+        match product(rows.inner.remaining, width) {
+            Some(n) => {
+                let done = repeated(&mut out, start, n);
+                return if done { FINISHED } else { FAILED };
+            }
+            None => {
+                return FAILED;
+            }
+        }
+    }
+    GOING
+}
+
+pub fn collect<G: Guard>(rows: &mut GuardedRows, decoder: &Decoder, guard: &G) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    if rows.done {
+        return Some(out);
+    }
+    // Compare with a checkpoint that moves to the current row at doubling distances.
+    let mut span: usize = 1;
+    let mut blocks: usize = 0;
+    let mut start: usize = 0;
+    let mut checkpoint: Row = rows.inner.row;
+    while rows.inner.remaining > 0
+        decreases rows.inner.remaining
+    {
+        if blocks == span {
+            span = span *% 2;
+            blocks = 0;
+            start = out.len();
+            checkpoint = rows.inner.row;
+        }
+        let state = block(&mut rows, &decoder, &guard, &mut out, start, checkpoint);
+        if state.failed {
+            return None;
+        }
+        if state.finished {
+            return Some(out);
+        }
+        blocks = blocks +% 1;
+    }
+    Some(out)
+}

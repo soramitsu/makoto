@@ -1,0 +1,277 @@
+use learn_extrema_types::{checked, checked_read, lost, score, validate_probability};
+use learn_failure::{put, refuse};
+use ml_exp::expm1;
+use ml_log::log1p;
+use ml_real::min;
+
+/// The number just below 1.
+const ALMOST_ONE: f64 = 0.9999999999999999;
+
+fn bump(bins: &mut Histogram, count: u16)
+    requires count <= 256
+{
+    bins[count as usize] = bins[count as usize] +% 1;
+}
+
+pub fn histogram<T: Reader>(len: usize, read: &mut T) -> Result<Histogram, Failure> {
+    if len == 0 {
+        return Err(refuse(Error::Domain, "a histogram needs a nonempty recording"));
+    }
+    let mut bins: Histogram = [0usize; 257];
+    for time in 0..len {
+        let count = checked_read(&mut read, time)?;
+        bump(&mut bins, count);
+    }
+    Ok(bins)
+}
+
+pub fn histogram_of(row: &[u16]) -> Result<Histogram, Failure> {
+    if row.len() == 0 {
+        return Err(refuse(Error::Domain, "a histogram needs a nonempty recording"));
+    }
+    let mut bins: Histogram = [0usize; 257];
+    for time in 0..row.len() {
+        let count = checked(row[time], time)?;
+        bump(&mut bins, count);
+    }
+    Ok(bins)
+}
+
+/// Walk the scores from the best one down until 1% of the recording is covered.
+fn cut(direction: Direction, bins: &Histogram, n: usize) -> Tail
+    ensures result.cutoff <= 256
+{
+    let least: usize = if n % 100 == 0 { n / 100 } else { n / 100 + 1 };
+    let mut hits: usize = 0;
+    for down in 0..256u16 {
+        let s: u16 = MAX_COUNT - down;
+        hits = hits +% bins[score(direction, s) as usize];
+        if hits >= least {
+            return Tail { cutoff: s, hits: hits };
+        }
+    }
+    Tail { cutoff: 0, hits: n }
+}
+
+pub fn tail(direction: Direction, row: &[u16]) -> Result<Tail, Failure> {
+    if row.len() == 0 {
+        return Err(refuse(Error::Domain, "empty training recording"));
+    }
+    let bins = histogram_of(&row);
+    match bins {
+        Ok(b) => Ok(cut(direction, &b, row.len())),
+        Err(e) => Err(e),
+    }
+}
+
+/// How many positions of a recording have at least each score. `length` is that of score 0.
+struct Tails {
+    counts: Histogram,
+    length: usize,
+}
+
+fn overflow() -> Failure
+    uses alloc
+{
+    refuse(Error::Limit, "recording length overflow")
+}
+
+fn tails(direction: Direction, histogram: &Histogram) -> Result<Tails, Failure>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.length > 0,
+        Err(_) => true,
+    }
+{
+    let mut counts: Histogram = [0usize; 257];
+    let mut total: usize = 0;
+    let mut full: bool = false;
+    for down in 0..257u16 {
+        let s: u16 = MAX_COUNT - down;
+        let here: usize = histogram[score(direction, s) as usize];
+        if here > usize::MAX - total {
+            full = true;
+        } else {
+            total = total + here;
+        }
+        counts[s as usize] = total;
+    }
+    if full {
+        return Err(overflow());
+    }
+    if total == 0 {
+        return Err(refuse(Error::Domain, "empty recording histogram"));
+    }
+    Ok(Tails { counts: counts, length: total })
+}
+
+/// Whether score `s` is reached often enough.
+fn attains(t: &Tails, s: usize, budget: usize, probability: f64) -> bool {
+    if s > 256 || t.counts[s] > t.length {
+        return false;
+    }
+    hit_probability(t.length, t.counts[s], budget) >= probability
+}
+
+/// The number of scores from 0 to `last` that attain the probability, by the binary search of
+/// Rust's `partition_point`, which asks about the same scores.
+fn attained(t: &Tails, last: usize, budget: usize, probability: f64) -> usize
+    requires last <= 256
+    ensures result <= last + 1
+{
+    let mut size: usize = last + 1;
+    let mut base: usize = 0;
+    while size > 1
+        invariant size >= 1 && base + size <= last + 1
+        decreases size
+    {
+        let half: usize = size / 2;
+        if attains(&t, base + half, budget, probability) {
+            base = base + half;
+        }
+        size = size - half;
+    }
+    if attains(&t, base, budget, probability) { base + 1 } else { base }
+}
+
+pub fn calibrate(
+    direction: Direction,
+    histograms: &[Histogram],
+    budget: usize,
+    probability: f64,
+) -> Result<Calibration, Failure> {
+    validate_probability(probability)?;
+    if budget == 0 || histograms.len() == 0 {
+        return Err(
+            refuse(Error::Domain, "calibration needs a positive budget and at least one recording"),
+        );
+    }
+    // Higher scores always mean stricter thresholds. Intersect the feasible prefixes across
+    // recordings so long recordings get no extra weight.
+    let mut best: usize = 256;
+    for i in 0..histograms.len()
+        invariant best <= 256
+    {
+        let counts = tails(direction, &histograms[i])?;
+        // Score zero qualifies everywhere, so the prefix is nonempty.
+        let n: usize = attained(&counts, best, budget, probability);
+        if n == 0 {
+            return Err(lost());
+        }
+        best = n - 1;
+    }
+    let mut rule = Calibration {
+        direction: direction,
+        threshold: score(direction, best as u16),
+        budget: budget,
+        probability: probability,
+        recordings: vec_new(),
+    };
+    for i in 0..histograms.len() {
+        let row = rule.evaluate(&histograms[i])?;
+        put(&mut rule.recordings, row)?;
+    }
+    Ok(rule)
+}
+
+/// The report on a recording of `length` positions, `qualifying` of which meet the threshold.
+fn appraise(length: usize, qualifying: usize, budget: usize) -> CalibrationRow
+    requires qualifying <= length && budget <= length && budget > 0
+{
+    let hit: f64 = hit_probability(length, qualifying, budget);
+    // Sum the survival probabilities C(N-i,K)/C(N,K) for i=0..B-1 by the hockey-stick identity,
+    // without iterating over the budget.
+    let calls: f64 = (budget as% f64 + ((length - budget + 1) as% f64) * hit)
+        / (qualifying as% f64 + 1.0);
+    CalibrationRow {
+        length: length,
+        qualifying: qualifying,
+        hit_probability: hit,
+        expected_calls: calls,
+    }
+}
+
+impl Calibration {
+    pub fn evaluate(&self, histogram: &Histogram) -> Result<CalibrationRow, Failure> {
+        if self.threshold > MAX_COUNT || self.budget == 0 {
+            return Err(refuse(Error::Domain, "invalid calibration threshold or budget"));
+        }
+        let counts = tails(self.direction, &histogram)?;
+        let length: usize = counts.length;
+        let qualifying: usize = counts.counts[score(self.direction, self.threshold) as usize];
+        let budget: usize = if self.budget < length { self.budget } else { length };
+        if qualifying > length {
+            return Err(lost());
+        }
+        Ok(appraise(length, qualifying, budget))
+    }
+}
+
+/// The hit probability as a quotient of two products, or `None` when one of them passes 128 bits.
+fn counted(n: usize, terms: usize, removed: usize) -> Option<f64>
+    requires terms <= removed && removed <= n - terms
+{
+    let mut all: u128 = 1;
+    let mut misses: u128 = 1;
+    for i in 0..terms
+        invariant all >= 1
+    {
+        let left: u128 = (n - i) as u128;
+        if left == 0 || all > u128::MAX / left {
+            return None;
+        }
+        all = all *% left;
+        if all == 0 {
+            return None;
+        }
+        misses = misses *% ((n - removed - i) as u128);
+    }
+    Some(min(((all -% misses) as% f64) / (all as% f64), ALMOST_ONE))
+}
+
+/// The logarithm of the miss rate, term by term.
+fn log_product(n: usize, terms: usize, y: f64) -> f64
+    requires terms <= n
+{
+    let mut sum: f64 = -0.0;
+    for i in 0..terms {
+        sum = sum + log1p(-y / ((n - i) as% f64));
+    }
+    sum
+}
+
+// 1 - C(N-K,B)/C(N,B). Interchanging K and B leaves the miss rate unchanged.
+pub fn hit_probability(n: usize, k: usize, budget: usize) -> f64 {
+    let b: usize = if budget < n { budget } else { n };
+    if b > n - k {
+        return 1.0;
+    }
+    if k == 0 {
+        return 0.0;
+    }
+    let terms: usize = if k < b { k } else { b };
+    let removed: usize = if k < b { b } else { k };
+    // Count ordered samples exactly while they fit. Rounding intermediate ratios can otherwise
+    // reject a threshold right at the requested rate.
+    if let Some(p) = counted(n, terms, removed) {
+        return p;
+    }
+    let x: f64 = terms as% f64;
+    let y: f64 = removed as% f64;
+    let size: f64 = n as% f64;
+    let rate: f64 = x * y / size;
+    if rate >= 38.0 {
+        // P(miss) <= exp(-KB/N), already below half an ulp at 1.
+        return ALMOST_ONE;
+    }
+    let log_miss: f64 = if terms < 65536 {
+        log_product(n, terms, y)
+    } else {
+        // Both K and B are huge but KB/N < 38, so R = N-K-B > 10^8. Group Stirling's log
+        // factorials into small log ratios to avoid cancelling O(N log N) terms. The omitted
+        // 1/(12N) corrections change the result by less than KB/(6 R^3).
+        let r: f64 = (n - k - b) as% f64;
+        (r + 0.5) * log1p(rate / r) + x * log1p(-y / size) + y * log1p(-x / size)
+    };
+    min(-expm1(log_miss), ALMOST_ONE)
+}

@@ -1,0 +1,306 @@
+// Compare four results of the serde_json client with the generic service
+// reference: the parser, and the Kasumi, receipt and audit writers.
+use reply_text::Span;
+use reply_text::digest;
+use reply_text::fault;
+use reply_text::is;
+use reply_text::is_hex;
+use reply_text::lines;
+use reply_text::number;
+use reply_text::put;
+use reply_text::quote;
+
+// Five counts for each mode: agree, both_refuse, duplicate, float and range.
+pub struct Tally { pub counts: [u64; 20], pub rows: usize, pub affected: usize }
+
+struct Case { index: usize, mode: usize }
+
+pub fn empty() -> Tally { Tally { counts: [0u64; 20], rows: 0, affected: 0 } }
+
+fn put_mode(out: &mut Vec<u8>, mode: usize) uses alloc {
+    if mode == 0 { put(&mut out, b"parse"); }
+    else if mode == 1 { put(&mut out, b"kasumi"); }
+    else if mode == 2 { put(&mut out, b"receipt"); }
+    else { put(&mut out, b"audit"); }
+}
+
+fn put_outcome(out: &mut Vec<u8>, outcome: usize) uses alloc {
+    if outcome == 0 { put(&mut out, b"agree"); }
+    else if outcome == 1 { put(&mut out, b"both_refuse"); }
+    else if outcome == 2 { put(&mut out, b"duplicate"); }
+    else if outcome == 3 { put(&mut out, b"float"); }
+    else { put(&mut out, b"range"); }
+}
+
+// Always false. NOUN names the fault, after the mode if the mode matters.
+fn refuse(problem: &mut Vec<u8>, head: &[u8], mode: usize, noun: &[u8], index: usize) -> bool uses alloc {
+    put(&mut problem, &head);
+    if mode < 4 { put_mode(&mut problem, mode); }
+    put(&mut problem, &noun);
+    put(&mut problem, b" at ");
+    number(&mut problem, index as u64);
+    false
+}
+
+// The answer for a mode in a line of the reference, which is err, or ok and the
+// output of the three writers. The parser accepts what the Kasumi writer does.
+fn expected(line: &[u8], mode: usize) -> Option<Span> {
+    if is(&line, b"err") { return Some(Span { start: 0, end: 3 }); }
+    let mut found = Span { start: 0, end: 0 };
+    let mut start = 0usize;
+    let mut place = 0usize;
+    for i in 0usize..line.len() + 1 {
+        if i == line.len() || line[i] == 32 {
+            let right = if place == 0 { is(&line[start..i], b"ok") }
+                else { is_hex(&line[start..i]) || (place > 1 && is(&line[start..i], b"err")) };
+            if !right { return None; }
+            if place == mode { found = Span { start: start, end: i }; }
+            place += 1;
+            start = i + 1;
+        }
+    }
+    if place != 4 { return None; }
+    Some(found)
+}
+
+fn difference(out: &mut Vec<u8>, c: &Case, reason: usize, offset: u64, document: &[u8], label: &[u8], wanted: &[u8]) uses alloc {
+    if out.len() > 0 { put(&mut out, b","); }
+    put(&mut out, b"{\"index\":");
+    number(&mut out, c.index as u64);
+    put(&mut out, b",\"input_sha256\":");
+    digest(&mut out, &document);
+    put(&mut out, b",\"label\":");
+    quote(&mut out, &label);
+    put(&mut out, b",\"mode\":\"");
+    put_mode(&mut out, c.mode);
+    put(&mut out, b"\",\"offset\":");
+    number(&mut out, offset);
+    put(&mut out, b",\"reason\":\"");
+    put_outcome(&mut out, reason);
+    // Preserve the historical field name and the pinned difference digest.
+    put(&mut out, b"\",\"rust_sha256\":");
+    let bytes = match std::hex::decode(&wanted) { Some(found) => found, None => { assert false; return; }, };
+    digest(&mut out, &bytes);
+    put(&mut out, b"}");
+}
+
+fn disagree(problem: &mut Vec<u8>, c: &Case, label: &[u8]) -> bool uses alloc {
+    let no = refuse(&mut problem, b"unexpected ", c.mode, b" disagreement", c.index);
+    put(&mut problem, b" (");
+    put(&mut problem, &label);
+    put(&mut problem, b")");
+    no
+}
+
+fn reply(c: &Case, document: &[u8], label: &[u8], wanted: &[u8], row: &[u8],
+         tally: &mut Tally, rows: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc
+{
+    let refused = is(&wanted, b"err");
+    match fault(&row) {
+        Some(f) => {
+            // This driver calls json_scan::parse or json_canon::canonical.
+            // Buffer failures cannot count as agreement on invalid JSON.
+            let writer = c.mode != 0 && f.kind >= 13 && f.kind <= 15;
+            if f.kind > 10 && !writer { return refuse(&mut problem, b"unexpected ", c.mode, b" error kind", c.index); }
+            if f.offset > document.len() as u64 {
+                return refuse(&mut problem, b"invalid error offset", 4, b"", c.index);
+            }
+            if refused { tally.counts[c.mode * 5 + 1] += 1; return true; }
+            if !writer { return disagree(&mut problem, &c, &label); }
+            // 13 is a range, 14 a floating number and 15 a repeated key.
+            let reason = (17 - f.kind) as usize;
+            tally.counts[c.mode * 5 + reason] += 1;
+            tally.rows += 1;
+            difference(&mut rows, &c, reason, f.offset, &document, &label, &wanted);
+            return true;
+        },
+        None => {},
+    }
+    let mut got = Span { start: 0, end: 2 };
+    if c.mode == 0 {
+        if !is(&row, b"ok") { return refuse(&mut problem, b"invalid validation result", 4, b"", c.index); }
+    } else {
+        // ok HEX ICLV and S if the input was canonical, otherwise s.
+        let n = row.len();
+        if n < 9 || !std::bytes::starts_with(&row, b"ok ") || !is(&row[n - 6..n - 1], b" ICLV")
+            || (row[n - 1] != 83 && row[n - 1] != 115) || !is_hex(&row[3..n - 6])
+        {
+            return refuse(&mut problem, b"invalid canonical output", 4, b"", c.index);
+        }
+        got = Span { start: 3, end: n - 6 };
+        let bytes = match std::hex::decode(&row[3..n - 6]) { Some(found) => found, None => { return false; }, };
+        let same = is(&bytes, &document);
+        if same != (row[n - 1] == 83) {
+            return refuse(&mut problem, b"incorrect canonical input flag", 4, b"", c.index);
+        }
+    }
+    if !is(&row[got.start..got.end], &wanted) { return disagree(&mut problem, &c, &label); }
+    tally.counts[c.mode * 5] += 1;
+    true
+}
+
+// Append the differences as JSON objects, or explain the first wrong reply.
+pub fn compare(documents: &[u8], frames: &[Span], names: &[u8], labels: &[Span], reference: &[u8], native: &[u8],
+               tally: &mut Tally, rows: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc
+{
+    let mut right: Vec<Span> = vec_new();
+    let mut left: Vec<Span> = vec_new();
+    let whole = lines(&reference, &mut right);
+    let complete = lines(&native, &mut left);
+    if !whole || !complete || labels.len() != frames.len() || right.len() != frames.len()
+        || left.len() != 3 * frames.len()
+    {
+        put(&mut problem, b"wrong response count");
+        return false;
+    }
+    for i in 0usize..frames.len() {
+        let before = tally.rows;
+        for mode in 0usize..4 {
+            // The audit writer must give the bytes of the Kasumi writer.
+            let at = if mode == 3 { 3 * i + 1 } else { 3 * i + mode };
+            let line = right[i];
+            let place = match expected(&reference[line.start..line.end], mode) {
+                Some(word) => word,
+                None => { return refuse(&mut problem, b"malformed service reference output", 4, b"", i); },
+            };
+            let c = Case { index: i, mode: mode };
+            let ok = reply(&c, &documents[frames[i].start..frames[i].end], &names[labels[i].start..labels[i].end],
+                           &reference[line.start + place.start..line.start + place.end], &native[left[at].start..left[at].end],
+                           &mut tally, &mut rows, &mut problem);
+            if !ok { return false; }
+        }
+        if tally.rows != before { tally.affected += 1; }
+    }
+    true
+}
+
+// The counts as JSON with sorted names. Outcomes that never occurred are absent.
+pub fn put_counts(out: &mut Vec<u8>, tally: &Tally) uses alloc {
+    let order = [3usize, 1, 0, 2];
+    put(&mut out, b"{");
+    for i in 0usize..4 {
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"\"");
+        put_mode(&mut out, order[i]);
+        put(&mut out, b"\":{");
+        let mut first = true;
+        for outcome in 0usize..5 {
+            let count = tally.counts[order[i] * 5 + outcome];
+            if count > 0 {
+                if !first { put(&mut out, b","); }
+                first = false;
+                put(&mut out, b"\"");
+                put_outcome(&mut out, outcome);
+                put(&mut out, b"\":");
+                number(&mut out, count);
+            }
+        }
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"}");
+}
+
+// ---- Tests ------------------------------------------------------------------
+
+// Two documents, `1` and `[`.
+fn run(reference: &[u8], native: &[u8], tally: &mut Tally, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut frames: Vec<Span> = vec_new();
+    let mut labels: Vec<Span> = vec_new();
+    let mut rows: Vec<u8> = vec_new();
+    assert reply_text::frames(b"\0\0\0\x011\0\0\0\x01[", &mut frames);
+    assert lines(b"integer\ntruncated\n", &mut labels);
+    let ok = compare(b"\0\0\0\x011\0\0\0\x01[", &frames, b"integer\ntruncated\n", &labels, &reference, &native,
+                     &mut tally, &mut rows, &mut problem);
+    assert rows.len() == 0;
+    ok
+}
+
+fn refused(reference: &[u8], native: &[u8], message: &[u8]) uses alloc {
+    let mut tally = empty();
+    let mut problem: Vec<u8> = vec_new();
+    assert !run(&reference, &native, &mut tally, &mut problem);
+    assert is(&problem, &message);
+}
+
+#[test]
+fn parse_and_emit() uses alloc {
+    let mut tally = empty();
+    let mut problem: Vec<u8> = vec_new();
+    assert run(b"ok 31 31 31\nerr\n", b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", &mut tally, &mut problem);
+    assert problem.len() == 0 && tally.rows == 0 && tally.affected == 0;
+    let mut out: Vec<u8> = vec_new();
+    put_counts(&mut out, &tally);
+    assert is(&out, b"{\"audit\":{\"agree\":1,\"both_refuse\":1},\"kasumi\":{\"agree\":1,\"both_refuse\":1},\"parse\":{\"agree\":1,\"both_refuse\":1},\"receipt\":{\"agree\":1,\"both_refuse\":1}}");
+}
+
+#[test]
+fn differences_identify_both_input_and_output() uses alloc {
+    // The document {"x":1,"x":2}, for which the service writes {"x":2}.
+    let stream = b"\0\0\0\x0d{\"x\":1,\"x\":2}";
+    let mut frames: Vec<Span> = vec_new();
+    let mut labels: Vec<Span> = vec_new();
+    assert reply_text::frames(&stream, &mut frames);
+    assert lines(b"repeat\n", &mut labels);
+    let mut tally = empty();
+    let mut rows: Vec<u8> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    assert compare(&stream, &frames, b"repeat\n", &labels, b"ok 7b2278223a327d 7b2278223a327d 7b2278223a327d\n",
+                   b"ok\nerr 15 7\nerr 15 7\n", &mut tally, &mut rows, &mut problem);
+    assert tally.rows == 3 && tally.affected == 1;
+    let mut wanted: Vec<u8> = vec_new();
+    for mode in 1usize..4 {
+        if mode > 1 { put(&mut wanted, b","); }
+        put(&mut wanted, b"{\"index\":0,\"input_sha256\":");
+        digest(&mut wanted, b"{\"x\":1,\"x\":2}");
+        put(&mut wanted, b",\"label\":\"repeat\",\"mode\":\"");
+        put_mode(&mut wanted, mode);
+        put(&mut wanted, b"\",\"offset\":7,\"reason\":\"duplicate\",\"rust_sha256\":");
+        digest(&mut wanted, b"{\"x\":2}");
+        put(&mut wanted, b"}");
+    }
+    assert is(&rows, &wanted);
+}
+
+#[test]
+fn inventory() uses alloc {
+    let count = b"wrong response count";
+    refused(b"ok 31 31 31\n", b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", &count);
+    refused(b"ok 31 31 31\nerr\nerr\n", b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", &count);
+    refused(b"ok 31 31 31\nerr\n", b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\n", &count);
+    refused(b"ok 31 31 31\nerr\n", b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\nerr 3 1\n", &count);
+    // A line that was cut.
+    refused(b"ok 31 31 31\nerr\n", b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1", &count);
+    refused(b"ok 31 31 31\nerr", b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", &count);
+}
+
+#[test]
+fn changed_reference() uses alloc {
+    let native = b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n";
+    let malformed = b"malformed service reference output at 0";
+    refused(b"ok 31 31\nerr\n", &native, &malformed);
+    refused(b"ok 3 31 31\nerr\n", &native, &malformed);
+    refused(b"ok 31 31 31 31\nerr\n", &native, &malformed);
+    refused(b"ok err 31 31\nerr\n", &native, &malformed);
+    refused(b"ok 31  31 31\nerr\n", &native, &malformed);
+    refused(b"ok 31 32 31\nerr\n", &native, b"unexpected receipt disagreement at 0 (integer)");
+    refused(b"ok 31 31 32\nerr\n", &native, b"unexpected audit disagreement at 0 (integer)");
+    refused(b"err\nerr\n", &native, b"unexpected parse disagreement at 0 (integer)");
+}
+
+#[test]
+fn changed_replies() uses alloc {
+    let reference = b"ok 31 31 31\nerr\n";
+    refused(&reference, b"err 3 0\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", b"unexpected parse disagreement at 0 (integer)");
+    refused(&reference, b"ok 31\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", b"invalid validation result at 0");
+    refused(&reference, b"ok\nok 31 ICLVs\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", b"incorrect canonical input flag at 0");
+    refused(&reference, b"ok\nok 31 ICL\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", b"invalid canonical output at 0");
+    refused(&reference, b"ok\nok 31 ICLVS\nok 32 ICLVs\nerr 3 1\nerr 3 1\nerr 3 1\n", b"unexpected receipt disagreement at 0 (integer)");
+    refused(&reference, b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 13 1\nerr 3 1\nerr 3 1\n", b"unexpected parse error kind at 1");
+    refused(&reference, b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 19 0\nerr 3 1\n", b"unexpected kasumi error kind at 1");
+    refused(&reference, b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 2\n", b"invalid error offset at 1");
+    refused(&reference, b"ok\nok 31 ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 03 1\n", b"invalid canonical output at 1");
+    // An ordinary parser error cannot explain a refusal by the writer alone.
+    refused(&reference, b"ok\nerr 3 0\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", b"unexpected kasumi disagreement at 0 (integer)");
+    refused(&reference, b"ok\nok  ICLVS\nok 31 ICLVS\nerr 3 1\nerr 3 1\nerr 3 1\n", b"invalid canonical output at 0");
+    refused(&reference, b"ok\nok 31 ICLVS\nok 31 ICLVS\nok\nerr 3 1\nerr 3 1\n", b"unexpected parse disagreement at 1 (truncated)");
+}

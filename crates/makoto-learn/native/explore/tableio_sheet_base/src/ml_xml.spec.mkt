@@ -1,0 +1,222 @@
+use ml_buffer::Buffer;
+use ml_text::Span;
+
+/// XML as spreadsheets hold it, one piece after the other: a parser that checks that a text is
+/// well formed and goes no further.
+///
+/// Document type declarations are refused, and with them every entity but the five that XML itself
+/// defines and those by number. So nothing outside of the text is ever read, and no text can grow
+/// by its own definitions. Texts are UTF-8. Prefixes of names are not resolved: `local` drops
+/// them.
+
+/// What is wrong with a text. The position is that of the first byte concerned.
+#[derive(Copy)]
+pub enum Wrong {
+    Nothing,
+    /// The text ends within a tag or before all elements are closed.
+    Ends,
+    /// Bytes that are not UTF-8, a control character, U+FFFE or U+FFFF.
+    Character,
+    /// A declaration of an encoding other than UTF-8, or a text in UTF-16.
+    Encoding,
+    /// A document type declaration.
+    Doctype,
+    /// A `<` that begins nothing known, or a tag, a comment or a declaration that is written wrongly.
+    Tag,
+    /// An attribute that is written wrongly, or stands twice in a tag.
+    Attribute,
+    /// An `&` that begins none of the entities allowed.
+    Entity,
+    /// An end tag that fits no open element.
+    Close,
+    /// Elements lie deeper in one another than `DEEPEST`.
+    Deep,
+    /// Text or a second element outside of the outermost element.
+    Outside,
+}
+
+pub enum Event {
+    /// The text is malformed. `wrong` and `place` say how and where.
+    Fault,
+    /// The end of a well-formed text.
+    End,
+    /// An element begins. `name` is its name, and `attribute` finds its attributes.
+    Open,
+    /// The element `name` ends. One that is written `<a/>` begins and ends too.
+    Close,
+    /// Text at `start..end`. `put_piece` gives what it stands for. A text can come in several
+    /// pieces.
+    Text,
+}
+
+/// The most elements that may lie in one another.
+pub const DEEPEST: usize = 64;
+
+#[derive(Copy)]
+pub struct Walk {
+    /// Where the last piece is.
+    pub start: usize,
+    pub end: usize,
+    pub name: Span,
+    /// Whether the last text is what it stands for, without entities and carriage returns.
+    pub plain: bool,
+    /// Whether the last text is from a `CDATA` section, in which `&` has no meaning.
+    pub literal: bool,
+    pub stuck: bool,
+    pub wrong: Wrong,
+    pub place: usize,
+    /// Where the next piece is looked for.
+    pub at: usize,
+    /// How many elements are open, and where their names begin and end.
+    pub depth: usize,
+    pub starts: [usize; 64],
+    pub ends: [usize; 64],
+    /// Whether the last tag was `<a/>`, and whether the outermost element has begun.
+    pub empty: bool,
+    pub begun: bool,
+}
+
+/// A walk at a position, for examples.
+pub spec fn walking(at: usize) -> Walk {
+    Walk {
+        start: at,
+        end: at,
+        name: Span { start: 0, end: 0 },
+        plain: false,
+        literal: false,
+        stuck: false,
+        wrong: Wrong::Nothing,
+        place: 0,
+        at: at,
+        depth: 0,
+        starts: [0; 64],
+        ends: [0; 64],
+        empty: false,
+        begun: false,
+    }
+}
+
+/// A walk that found a fault, for examples.
+pub spec fn stuck(at: usize) -> Walk {
+    Walk {
+        start: at,
+        end: at,
+        name: Span { start: 0, end: 0 },
+        plain: false,
+        literal: false,
+        stuck: true,
+        wrong: Wrong::Tag,
+        place: 0,
+        at: at,
+        depth: 0,
+        starts: [0; 64],
+        ends: [0; 64],
+        empty: false,
+        begun: false,
+    }
+}
+
+/// Begin with a text. The whole of it is checked to be UTF-8, and its declaration is read.
+pub fn walk(s: &[u8]) -> Walk
+    ensures s.len() == 0 ==> !result.stuck && result.at == 0;
+
+example walk([]) == walking(0);
+example walk([]) != walking(1);
+
+/// The next piece. Comments and processing instructions are passed over. After `Fault` it stays
+/// the same.
+pub fn next(w: &mut Walk, s: &[u8]) -> Event
+    ensures old(w).stuck ==> w.at == old(w).at;
+
+example next(stuck(0) => stuck(0), [60]) == Event::Fault;
+example next(stuck(0) => stuck(1), [60]) != Event::Fault;
+
+/// The part of a name behind its prefix, as `row` in `x:row`.
+pub fn local(s: &[u8], name: Span) -> Span
+    ensures result.start <= result.end && result.end <= s.len();
+
+example local([120, 58, 114], Span { start: 0, end: 3 }) == Span { start: 2, end: 3 };
+example local([120, 58, 114], Span { start: 0, end: 3 }) != Span { start: 2, end: 4 };
+
+/// Whether the last tag has this name behind its prefix.
+pub fn is_named(w: &Walk, s: &[u8], name: &[u8]) -> bool
+    ensures s.len() == 0 && name.len() > 0 ==> !result;
+
+example is_named(walking(0), [], [114]) == false;
+example is_named(walking(0), [], [114]) != true;
+
+/// The value of an attribute of the element that has just begun, between its quotes. The name is
+/// compared with its prefix, as in `r:id`. The closing quote stands at the end of the value.
+pub fn attribute(w: &Walk, s: &[u8], name: &[u8]) -> Option<Span>
+    ensures match result {
+        Some(at) => at.start <= at.end && at.end < s.len(),
+        None => true,
+    };
+
+example attribute(walking(0), [], [114]) == None;
+example attribute(walking(0), [], [114]) != Some(Span { start: 0, end: 0 });
+
+/// Append what the text that was just found stands for: entities are replaced, but for a `CDATA`
+/// section, and line ends become line feeds.
+pub fn put_piece(b: &mut Buffer, s: &[u8], w: &Walk)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_piece(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    [38],
+    walking(0),
+);
+example put_piece(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [38],
+    walking(0),
+) forbids ();
+
+/// Append what the value of an attribute stands for: entities are replaced, and line ends become
+/// line feeds. The same goes for a text that is no `CDATA` section.
+pub fn put_text(b: &mut Buffer, s: &[u8], at: Span)
+    uses alloc
+    requires at.start <= at.end && at.end <= s.len()
+    ensures b.data.len() >= old(b).data.len();
+
+example put_text(
+    Buffer { data: [], full: false } => Buffer { data: [60], full: false },
+    [38, 108, 116, 59],
+    Span { start: 0, end: 4 },
+);
+example put_text(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [38, 108, 116, 59],
+    Span { start: 0, end: 4 },
+) forbids ();
+
+/// Append a text with `&`, `<`, `>`, quotes and carriage returns written as entities, so that it
+/// can stand in an element or an attribute. Bytes that are not UTF-8 and characters that XML
+/// cannot hold become U+FFFD.
+pub fn put_escaped(b: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_escaped(
+    Buffer { data: [], full: false } => Buffer { data: [38, 97, 109, 112, 59], full: false },
+    [38],
+);
+example put_escaped(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [38],
+) forbids ();
+
+/// Append what is wrong as a phrase, or nothing.
+pub fn describe(b: &mut Buffer, wrong: Wrong)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example describe(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    Wrong::Nothing,
+);
+example describe(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Wrong::Nothing,
+) forbids ();

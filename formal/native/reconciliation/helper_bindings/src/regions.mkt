@@ -1,0 +1,419 @@
+use std::byte_fields::word;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use names::kind;
+use names::refuse;
+
+pub fn rfind(data: &[u8], needle: &[u8], limit: usize) -> usize {
+    let size = needle.len();
+    if size == 0 || size > data.len() || size > limit { return data.len(); }
+    let mut last = data.len()-size;
+    if limit-size < last { last = limit-size; }
+    let mut p = last+1;
+    while p > 0
+        invariant p <= last+1 && last+size <= data.len() && last+size <= limit
+        decreases p
+    {
+        p -= 1;
+        if data[p] == needle[0] && equal(&data[p..p+size],&needle) { return p; }
+    }
+    data.len()
+}
+
+fn word_byte(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+pub fn word_end(text: &[u8], start: usize) -> usize {
+    let mut p = start;
+    while p < text.len() && word_byte(text[p])
+        invariant start <= p && (start <= text.len() ==> p <= text.len())
+        decreases text.len()-p
+    { p += 1; }
+    p
+}
+
+fn missing(why: &mut Vec<u8>) -> Option<()> uses alloc
+    ensures result == None
+{
+    refuse(&mut why,b"subsection not found")
+}
+
+fn about(why: &mut Vec<u8>, reason: &[u8], name: &[u8]) -> Option<()> uses alloc
+    ensures result == None
+{
+    let mut out = writer();
+    put(&mut out,&reason);
+    put(&mut out,&name);
+    let text = finish(out)?;
+    refuse(&mut why,&text)
+}
+
+pub fn cells(body: &[u8], why: &mut Vec<u8>) -> Option<Pool> {
+    if body.len() == 0 { return None; }
+    let mut out = pool();
+    let mut p = 0usize;
+    while p < body.len()
+        decreases body.len()-p
+    {
+        let t = match std::c_tokens::next(&body,p) {
+            Some(s) => s, None => {
+                refuse(&mut why,b"invalid compiler observations")?;
+                return None;
+            },
+        };
+        if t.start >= t.end || t.end > body.len() || t.next <= p { break; }
+        if body[t.start] == 122 && kind(&body[t.start..t.end]) == 1 { intern(&mut out,&body[t.start..t.end])?; }
+        p = t.next;
+    }
+    Some(out)
+}
+
+fn managed(kind: &[u8]) -> bool {
+    std::byte_fields::contains_word(b"sail_int lbits zFaultRecord zAddressDescriptor",&kind)
+}
+
+// One declaration is a type, optionally tagged as a structure, and a cell.
+fn declaration(line: &[u8]) -> Option<[usize;3]>
+    ensures match result {
+        Some(r) => r[0] < r[1] && r[1] < r[2] && r[2] < line.len(),
+        None => true,
+    }
+{
+    let mut a = 0usize;
+    let mut b = word_end(&line,0);
+    if b >= line.len() || b == 0 || line[b] != 32 { return None; }
+    let mut c = word_end(&line,b+1);
+    if c < line.len() && line[c] == 32 && equal(&line[0..b],b"struct") {
+        a = b+1;
+        b = c;
+        c = word_end(&line,b+1);
+    }
+    if a >= b || b >= line.len() || c >= line.len() || b+1 >= c || c+1 != line.len() || line[c] != 59 { return None; }
+    if kind(&line[b+1..c]) != 1 { return None; }
+    Some([a,b,c])
+}
+
+// Compare the words of a lifetime function with those of the expected text.
+fn same_words(actual: &[u8], expected: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < actual.len()
+        decreases actual.len()-i
+    {
+        let a = match word(&actual,i) { Some(s) => s, None => { break; }, };
+        let b = match word(&expected,j) { Some(s) => s, None => { return false; }, };
+        if !equal(&actual[a.start..a.end],&expected[b.start..b.end]) { return false; }
+        i = a.next;
+        j = b.next;
+    }
+    if j > expected.len() { return false; }
+    let rest = match word(&expected,j) { Some(_) => false, None => true, };
+    rest
+}
+
+// Find the word at a position in the list of words.
+fn nth(text: &[u8], n: usize) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] < r[1] && r[1] <= text.len(), None => true, }
+{
+    let mut p = 0usize;
+    let mut i = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let w = match word(&text,p) { Some(s) => s, None => { return None; }, };
+        if i == n { return Some([w.start,w.end]); }
+        if i > n { return None; }
+        i += 1;
+        p = w.next;
+    }
+    None
+}
+
+// A word made of a prefix, decimal digits and one closing character.
+fn labelled(text: &[u8], row: [usize;2], prefix: &[u8], close: u8) -> bool {
+    let a = row[0];
+    let b = row[1];
+    if a >= b || b > text.len() || b-a < 2 || b-a-2 < prefix.len() || text[b-1] != close { return false; }
+    if !starts_with(&text[a..b],&prefix) { return false; }
+    for i in a+prefix.len()..b-1 {
+        if i >= text.len() || text[i] < 48 || text[i] > 57 { return false; }
+    }
+    true
+}
+
+fn limit_text(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cell = nth(&text,7)?;
+    let label = nth(&text,14)?;
+    if !labelled(&text,cell,b"zgsz3",59) || !labelled(&text,label,b"let_end_",58) { return None; }
+    if cell[0] >= cell[1] || cell[1] > text.len() || label[0] >= label[1] || label[1] > text.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"int64_t zMAX_VL; static void create_letbind_72(void) { int64_t ");
+    put(&mut out,&text[cell[0]..cell[1]]);
+    put(&mut out,b" ");
+    put(&mut out,&text[cell[0]..cell[1]-1]);
+    put(&mut out,b" = INT64_C(2048); zMAX_VL = ");
+    put(&mut out,&text[cell[0]..cell[1]]);
+    put(&mut out,b" ");
+    put(&mut out,&text[label[0]..label[1]]);
+    put(&mut out,b" ; } static void kill_letbind_72(void) { }");
+    finish(out)
+}
+
+pub fn vector_limit(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    match limit_text(&text) { Some(expected) => same_words(&text,&expected), None => false, }
+}
+
+fn call(out: &mut Writer, macro_name: &[u8], line: &[u8], row: [usize;3]) uses alloc {
+    if row[0] >= row[1] || row[1] >= row[2] || row[2] >= line.len() { return; }
+    if !managed(&line[row[0]..row[1]]) { return; }
+    put(&mut out,&macro_name);
+    put(&mut out,b"(");
+    put(&mut out,&line[row[0]..row[1]]);
+    put(&mut out,b")(&");
+    put(&mut out,&line[row[1]+1..row[2]]);
+    put(&mut out,b"); ");
+}
+
+fn header(prefix: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"void ");
+    put(&mut out,&prefix);
+    put(&mut out,b"_");
+    put(&mut out,&name);
+    put(&mut out,b"(void)\n{");
+    finish(out)
+}
+
+fn anchored(prefix: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = header(&prefix,&name)?;
+    std::bytes::concat(b"\n\n",&start)
+}
+
+// Expect the managed cells to be created in declaration order and to be
+// released in the opposite order.
+fn lifetime(decl: &[u8], create: bool, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut lines: Vec<usize> = vec_new();
+    let mut p = 0usize;
+    while p < decl.len()
+        decreases decl.len()-p
+    {
+        let q = find(&decl,b"\n",p);
+        if q >= decl.len() { return None; }
+        let room = vec_try_reserve(&mut lines,1);
+        if !room { return None; }
+        vec_push(&mut lines,p);
+        p = q+1;
+    }
+    let mut out = writer();
+    if create {
+        let head = header(b"startup",&name)?;
+        put(&mut out,&head);
+    } else {
+        let head = header(b"finish",&name)?;
+        put(&mut out,&head);
+    }
+    put(&mut out,b" ");
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let mut k = i;
+        if !create { k = lines.len()-1-i; }
+        if k >= lines.len() { return None; }
+        let start = lines[k];
+        let end = find(&decl,b"\n",start);
+        if start >= end || end > decl.len() { return None; }
+        let row = declaration(&decl[start..end])?;
+        if create { call(&mut out,b"CREATE",&decl[start..end],row); }
+        else { call(&mut out,b"KILL",&decl[start..end],row); }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// The declarations have to name each cell once and nothing else.
+fn declares(decl: &[u8], cells: &Pool) -> bool uses alloc {
+    let mut seen = pool();
+    let mut count = 0usize;
+    let mut p = 0usize;
+    while p < decl.len()
+        decreases decl.len()-p
+    {
+        let q = find(&decl,b"\n",p);
+        if q >= decl.len() || p >= q { return false; }
+        let row = match declaration(&decl[p..q]) { Some(r) => r, None => { return false; }, };
+        if p+row[2] > q || row[1]+1 > row[2] { return false; }
+        if locate(&cells,&decl[p+row[1]+1..p+row[2]]) == None { return false; }
+        let id = intern(&mut seen,&decl[p+row[1]+1..p+row[2]]);
+        if id == None { return false; }
+        if count >= size(&cells) { return false; }
+        count += 1;
+        p = q+1;
+    }
+    count == size(&cells) && size(&seen) == count
+}
+
+pub fn region(code: &[u8], begin: usize, end: usize, name: &[u8], cells: &Pool, why: &mut Vec<u8>)
+        -> Option<[usize;2]> {
+    if begin > end || end > code.len() { return None; }
+    if size(&cells) == 0 { return Some([begin,end]); }
+    let head = anchored(b"startup",&name)?;
+    let start = rfind(&code,&head,begin);
+    let first = rfind(&code,b"\n\n",start);
+    if start >= code.len() || first >= code.len() {
+        missing(&mut why)?;
+        return None;
+    }
+    // The declarations and the startup function share one of two line ends.
+    let top = first+2;
+    if top > start+1 { return None; }
+    if !declares(&code[top..start+1],&cells) {
+        about(&mut why,b"unbound or aliased static in ",&name)?;
+        return None;
+    }
+    let tail = find(&code,b"\n}",end);
+    let body = find(&code,b"\n}",start);
+    if tail >= code.len() || body >= code.len() || body+2 > begin {
+        missing(&mut why)?;
+        return None;
+    }
+    let stop = tail+2;
+    if stop > code.len() || end > stop || body+2 > code.len() || start > body+2 { return None; }
+    let created = lifetime(&code[top..start+1],true,&name)?;
+    let killed = lifetime(&code[top..start+1],false,&name)?;
+    if !same_words(&code[start..body+2],&created) || !same_words(&code[end..stop],&killed) {
+        about(&mut why,b"wrong lifetime for ",&name)?;
+        return None;
+    }
+    Some([top,stop])
+}
+
+fn parenthesized(line: &[u8], at: usize, before: &[u8]) -> usize
+    ensures result <= line.len()
+{
+    // Return the end of a word enclosed by the given text and ")".
+    if at > line.len() || !starts_with(&line[at..line.len()],&before) { return 0; }
+    let start = at+before.len();
+    let end = word_end(&line,start);
+    if start < end && end < line.len() && line[end] == 41 { return end+1; }
+    0
+}
+
+// Shutdown starts with the values that the model initializes itself.
+fn shutdown_line(line: &[u8]) -> bool {
+    if starts_with(&line,b"  kill_letbind_") {
+        let end = word_end(&line,15);
+        if end <= 15 || end > line.len() { return false; }
+        for i in 15usize..end {
+            if i >= line.len() || line[i] < 48 || line[i] > 57 { return false; }
+        }
+        return equal(&line[end..line.len()],b"();");
+    }
+    let next = parenthesized(&line,0,b"  KILL(");
+    if next == 0 { return false; }
+    let end = parenthesized(&line,next,b"(&");
+    end > 0 && end <= line.len() && equal(&line[end..line.len()],b";")
+}
+
+fn shutdown_lead(lead: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < lead.len()
+        decreases lead.len()-p
+    {
+        let q = find(&lead,b"\n",p);
+        if p > q || q > lead.len() || !shutdown_line(&lead[p..q]) { return false; }
+        if q == lead.len() { break; }
+        p = q+1;
+    }
+    true
+}
+
+// Return the end of the helper name in one direct call.
+fn hooked(line: &[u8], mark: &[u8]) -> usize
+    ensures result > 0 ==> mark.len() < result && result <= line.len()
+{
+    let at = mark.len();
+    if !starts_with(&line,&mark) || at >= line.len() || line[at] != 122 { return 0; }
+    let next = word_end(&line,at);
+    if next <= at+1 || next > line.len() || !equal(&line[next..line.len()],b"();") { return 0; }
+    next
+}
+
+// Count each active helper once.
+fn hook_lines(body: &[u8], mark: &[u8], first: usize, stop: usize, active: &Pool, why: &mut Vec<u8>)
+        -> Option<()> uses alloc {
+    let mut seen = pool();
+    let mut repeated = false;
+    let mut p = first;
+    while p < stop
+        decreases stop-p
+    {
+        let q = find(&body,b"\n",p);
+        if p > q || q > stop || q >= body.len() { return None; }
+        let next = hooked(&body[p..q],&mark);
+        if next == 0 { return refuse(&mut why,b"indirect or conditional model hook"); }
+        let from = p+mark.len();
+        let to = p+next;
+        if from >= to || to > body.len() { return None; }
+        if locate(&active,&body[from..to]) != None {
+            if locate(&seen,&body[from..to]) != None { repeated = true; }
+            intern(&mut seen,&body[from..to])?;
+        }
+        p = q+1;
+    }
+    if repeated || size(&seen) != size(&active) { return refuse(&mut why,b"wrong model hook count"); }
+    Some(())
+}
+
+fn hook_body(body: &[u8], active: &Pool, create: bool, mark: &[u8], why: &mut Vec<u8>) -> Option<()>
+    uses alloc
+{
+    let first = find(&body,&mark,0);
+    let last = rfind(&body,&mark,body.len());
+    if first >= body.len() || last >= body.len() { return missing(&mut why); }
+    if create {
+        if !equal(&body[0..first],b"  setup_rts();\n  current_exception = sail_new(struct zexception);\n  CREATE(zexception)(current_exception);\n  throw_location = sail_new(sail_string);\n  CREATE(sail_string)(throw_location);\n") {
+            return refuse(&mut why,b"unexpected init prefix");
+        }
+    } else if !shutdown_lead(&body[0..first]) {
+        return refuse(&mut why,b"unexpected fini prefix");
+    }
+    let stop = find(&body,b"\n",last);
+    if stop >= body.len() { return missing(&mut why); }
+    hook_lines(&body,&mark,first,stop,&active,&mut why)?;
+    let mut count = occurrences(&body,b"\n  kill_letbind_72();\n");
+    if create { count = occurrences(&body,b"\n  create_letbind_72();\n"); }
+    if count != 1 { return refuse(&mut why,b"missing MAX_VL hook"); }
+    Some(())
+}
+
+fn hook(code: &[u8], active: &Pool, create: bool, header: &[u8], mark: &[u8], why: &mut Vec<u8>)
+        -> Option<()> uses alloc
+    ensures match result { Some(_) => code.len() > 0, None => true, }
+{
+    if code.len() == 0 || occurrences(&code,&header) != 1 {
+        return refuse(&mut why,b"ambiguous model lifetime");
+    }
+    let at = find(&code,&header,0);
+    if at >= code.len() { return missing(&mut why); }
+    let begin = at+header.len();
+    let end = find(&code,b"\n}",begin);
+    if begin > end || end >= code.len() { return missing(&mut why); }
+    hook_body(&code[begin..end],&active,create,&mark,&mut why)
+}
+
+pub fn hooks(code: &[u8], active: &Pool, why: &mut Vec<u8>) -> Option<()> {
+    hook(&code,&active,true,b"\nvoid model_init(void)\n{\n",b"  startup_",&mut why)?;
+    hook(&code,&active,false,b"\nvoid model_fini(void)\n{\n",b"  finish_",&mut why)
+}

@@ -38,8 +38,8 @@ pub fn token(s: &[u8], p: usize) {
     if p < stop && stop <= s.len() { print_bytes(&s[p..stop]); }
 }
 
-// An inline error record needs a separate slot. A byte vector with
-// an enum error uses the same layout so the success arm keeps sole
+// An inline error record needs a separate slot. A vector with a
+// Copy enum error uses the same layout so the success arm keeps sole
 // ownership of the vector without aliasing the error payload.
 pub fn record_error(t: usize) -> bool {
     if t < 240000000 || t > 671092876777316 { return false; }
@@ -47,6 +47,9 @@ pub fn record_error(t: usize) -> bool {
     // three otherwise unassigned Result quotients.
     if t >= 2480000000 && t < 2600000000 { return false; }
     if t >= 820000100 && t <= 836777316 { return true; }
+    // Between the record errors of quotient 96 and those of 97, only
+    // the enum errors of a signed vector are inline.
+    if t > 3856777316 && t < 3880000100 { return t >= 3860000100 && t <= 3876777316; }
     let err: usize = t % 40000000;
     return err >= 100 && err <= 16777316;
 }
@@ -199,6 +202,7 @@ fn emit_atomic(t: usize, item: usize) uses io {
 
 pub fn emit_type(t: usize) {
     if t == 1 { print_str("void "); }
+    else if t == 16777510 { print_str("m_f64 "); }
     else if t == 2 { print_str("m_bool "); }
     else if t == 3 { print_str("m_u8 "); }
     else if t == 4 { print_str("m_u32 "); }
@@ -499,6 +503,14 @@ pub fn runtime(network: bool, legacy: bool, secure: bool) {
     u16_runtime();
     print_str("typedef struct { m_z *data; m_usize len; } m_bigarray;\n");
     print_str("#ifdef MAKOTO_MODEL_INTEGER\n");
+    // Signed vectors store bit patterns in unsigned slots. Give each
+    // projection its own typed proof storage, including after a grow.
+    print_str("static m_i64s signed_view(m_words a){\n");
+    print_str("if(!a.len)return (m_i64s){0};m_i64 *d=proof_storage(a.len,sizeof(*d));\n");
+    print_str("for(m_usize i=0;i<a.len;i++)d[i]=bits64(a.data[i]);return (m_i64s){d,a.len};}\n");
+    print_str("static m_i64s signed_push(m_i64s a,m_i64 x){\n");
+    print_str("check(a.len<SIZE_MAX/sizeof(m_i64));m_i64 *d=proof_storage(a.len+1,sizeof(*d));\n");
+    print_str("if(a.len)memcpy(d,a.data,a.len*sizeof(*d));d[a.len]=x;return (m_i64s){d,a.len+1};}\n");
     print_str("static m_bool same_bigarray(const m_z *a,const m_z *b,m_usize n){\n");
     print_str("for(m_usize i=0;i<n;i++)if(zcmp(a[i],b[i]))return 0;return 1;}\n#endif\n");
     print_str("typedef struct { m_usize used,cap; m_z data[]; } seq_buffer;\n");

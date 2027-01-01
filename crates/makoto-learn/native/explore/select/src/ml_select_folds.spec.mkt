@@ -1,0 +1,205 @@
+use ml_error::Error;
+use ml_random::Rng;
+use ml_select::{Plan, Split, clean};
+use ml_vec::within;
+
+/// Cross-validation: the rows are divided into folds, and each fold is the test set once, with the
+/// rows of all other folds to learn from.
+///
+/// The result says for each row which fold it is in. So every row is in exactly one fold, the
+/// folds share no row, and together they are all rows. `f.split(i)` (from `ml_select::Plan`) gives
+/// the two lists of rows for fold `i`.
+///
+/// Every function draws from the generator of the caller, so the same seed gives the same folds.
+
+/// The fold of each row, for one or more ways to put the rows into folds.
+pub struct Folds {
+    pub rows: usize,
+    /// The number of folds of each repeat.
+    pub folds: usize,
+    pub repeats: usize,
+    /// `of[r * rows + i]` is the fold of row `i` in repeat `r`, below `folds`.
+    pub of: Vec<usize>,
+}
+
+/// Every row has one fold in each repeat.
+pub spec fn folded(f: Folds) -> bool {
+    f.of.len() == f.repeats * f.rows && within(f.of@, f.folds as int)
+}
+
+/// Folds that the caller chose: row `i` is in fold `of[i]`. `Error::Domain` when an entry is not
+/// below `folds`.
+pub fn folds_of(of: Vec<usize>, folds: usize) -> Result<Folds, Error>
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == of.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == folds && f.repeats == 1 && f.of@ == of@,
+        Err(_) => true,
+    };
+
+example folds_of([1, 0], 2) == Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] });
+example folds_of([1, 0], 2) != Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [0, 1] });
+
+/// `folds` folds in random order whose sizes differ by at most one: the rows are put into random
+/// order and dealt to the folds in turn. `Error::Domain` for fewer than two folds and for more
+/// folds than rows.
+pub fn k_fold(rows: usize, folds: usize, r: &mut Rng) -> Result<Folds, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == rows,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == folds && f.repeats == 1,
+        Err(_) => true,
+    };
+
+example k_fold(
+    2,
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] });
+example k_fold(
+    2,
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [2, 0] });
+
+/// `k_fold` done `repeats` times with new random orders. Split `r * folds + i` tests fold `i` of
+/// repeat `r`. `Error::Domain` also for no repeats.
+pub fn repeated_k_fold(rows: usize, folds: usize, repeats: usize, r: &mut Rng) -> Result<
+    Folds,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == rows,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == folds && f.repeats == repeats,
+        Err(_) => true,
+    };
+
+example repeated_k_fold(
+    2,
+    2,
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] });
+example repeated_k_fold(
+    2,
+    2,
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [2, 0] });
+
+/// Folds with nearly the same share of every class. `classes[i]` is the class of row `i`, any
+/// number. If a class has `m` rows, each fold gets `m / folds` of them, rounded down or up, and
+/// the sizes of the folds differ by at most one.
+///
+/// A class with fewer rows than folds is missing from some folds. That is not refused, because no
+/// division could avoid it. A score that needs the class is then a NaN on those folds.
+/// `Error::Domain` as for `k_fold`.
+///
+/// The rows are put into random order, sorted by class without changing the order within one, and
+/// dealt to the folds in turn.
+pub fn stratified_k_fold(classes: &[usize], folds: usize, r: &mut Rng) -> Result<Folds, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == classes.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == folds && f.repeats == 1,
+        Err(_) => true,
+    };
+
+example stratified_k_fold(
+    [7, 7],
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] });
+example stratified_k_fold(
+    [7, 7],
+    2,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [2, 0] });
+
+/// `stratified_k_fold` done `repeats` times with new random orders, numbered as in
+/// `repeated_k_fold`.
+pub fn repeated_stratified_k_fold(
+    classes: &[usize],
+    folds: usize,
+    repeats: usize,
+    r: &mut Rng,
+) -> Result<Folds, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == classes.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == folds && f.repeats == repeats,
+        Err(_) => true,
+    };
+
+example repeated_stratified_k_fold(
+    [7, 7],
+    2,
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] });
+example repeated_stratified_k_fold(
+    [7, 7],
+    2,
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [2, 0] });
+
+/// One fold for each row, in order. It costs as many fits as there are rows. `Error::Domain` for
+/// fewer than two rows.
+pub fn leave_one_out(rows: usize) -> Result<Folds, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == rows,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == rows && f.repeats == 1,
+        Err(_) => true,
+    };
+
+example leave_one_out(2) == Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [0, 1] });
+example leave_one_out(2) != Ok(Folds { rows: 2, folds: 2, repeats: 1, of: [0, 2] });
+
+/// The rows in random order, those of one class together. The first step of the stratified
+/// divisions.
+pub fn by_class(classes: &[usize], r: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == classes.len(),
+        Err(_) => true,
+    };
+
+example by_class(
+    [7, 7],
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok([1, 0]);
+example by_class(
+    [7, 7],
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok([1]);
+
+example Folds::rows(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] }) == 2;
+example Folds::rows(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] }) != 3;
+example Folds::splits(Folds { rows: 2, folds: 2, repeats: 3, of: [1, 0] }) == 6;
+example Folds::splits(Folds { rows: 0, folds: 2, repeats: 3, of: [] }) != 6;
+example Folds::split(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] }, 1) == Ok(
+    Split { train: [1], test: [0] },
+);
+example Folds::split(Folds { rows: 2, folds: 2, repeats: 1, of: [1, 0] }, 1) != Ok(
+    Split { train: [0], test: [0] },
+);

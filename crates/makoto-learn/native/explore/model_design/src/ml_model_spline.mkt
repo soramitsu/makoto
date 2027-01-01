@@ -1,0 +1,332 @@
+use ml_matrix_cells::cell_fits;
+use ml_model_design::{Kind, Term, append};
+use ml_real::{from_order_key, order_key};
+use ml_vec::{fill, filled, product, push, row_fits};
+use ml_vector::all_finite;
+
+/// Whether the knots are at least two and increase.
+fn increasing(knots: &[f64]) -> bool
+    ensures result ==> knots.len() >= 2
+{
+    if knots.len() < 2 || !all_finite(&knots) {
+        return false;
+    }
+    for j in 1..knots.len() {
+        if !(knots[j - 1] < knots[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The piece that holds `x`: the last `j` below `knots.len() - 1` with `knots[j] <= x`, and 0
+/// for an `x` below all knots.
+fn piece(knots: &[f64], x: f64) -> usize
+    requires knots.len() >= 2
+    ensures result + 1 < knots.len()
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = knots.len() - 1;
+    while hi - lo > 1
+        invariant lo < hi && hi < knots.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if knots[mid] <= x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Knot `at` of the list in which the first and the last knot stand `degree + 1` times.
+fn repeated(knots: &[f64], degree: usize, at: usize) -> f64
+    requires knots.len() >= 2
+{
+    if at < degree {
+        return knots[0];
+    }
+    let j = at - degree;
+    if j < knots.len() { knots[j] } else { knots[knots.len() - 1] }
+}
+
+/// The `degree + 1` functions that are not 0 on piece `j`, at `x`.
+fn local(knots: &[f64], degree: usize, j: usize, x: f64, out: &mut [f64])
+    requires knots.len() >= 2 && j < knots.len() && degree <= 20 && out.len() == degree + 1
+    requires knots.len() < 0x7fffffffffffffff
+    ensures out.len() == old(out).len()
+{
+    let i = j + degree;
+    out[0] = 1.0;
+    for r in 1..degree + 1
+        invariant out.len() == degree + 1
+    {
+        let mut saved = 0.0;
+        for s in 0..r
+            invariant out.len() == degree + 1
+        {
+            let right = repeated(&knots, degree, i + s + 1) - x;
+            let left = x - repeated(&knots, degree, i + 1 + s - r);
+            let part = out[s] / (right + left);
+            out[s] = saved + right * part;
+            saved = left * part;
+        }
+        out[r] = saved;
+    }
+}
+
+/// Write `values` for observation `i` into the columns from `first` on. `c` holds `size`
+/// columns of `n` numbers.
+fn place(c: &mut [f64], size: usize, n: usize, i: usize, first: usize, values: &[f64])
+    requires c.len() == size * n && i < n && first + values.len() <= size
+    ensures c.len() == old(c).len()
+{
+    for s in 0..values.len() {
+        let k = first + s;
+        proof {
+            cell_fits(k as int, i as int, size as int, n as int);
+        }
+        c[k * n + i] = values[s];
+    }
+}
+
+/// All functions at all points. False when a point is out of the range.
+fn tabulate(
+    x: &[f64],
+    knots: &[f64],
+    degree: usize,
+    size: usize,
+    c: &mut [f64],
+    values: &mut [f64],
+) -> bool
+    requires knots.len() >= 2 && knots.len() < 0x7fffffffffffffff && degree <= 20
+    requires size == knots.len() - 1 + degree && c.len() == size * x.len()
+    requires values.len() == degree + 1
+    ensures c.len() == old(c).len()
+{
+    let last = knots[knots.len() - 1];
+    for i in 0..x.len()
+        invariant values.len() == degree + 1 && c.len() == size * x.len()
+    {
+        if !(x[i] >= knots[0] && x[i] <= last) {
+            return false;
+        }
+        let j = piece(&knots, x[i]);
+        local(&knots, degree, j, x[i], &mut values);
+        place(&mut c, size, x.len(), i, j, &values);
+    }
+    true
+}
+
+/// Append the columns from `first` on of a table of `size` columns.
+fn append_from(
+    d: &mut Design,
+    c: &[f64],
+    size: usize,
+    n: usize,
+    first: usize,
+    kind: Kind,
+    variable: usize,
+) -> Result<(), Error>
+    uses alloc
+    requires c.len() == size * n && first <= size
+    ensures d.rows == old(d).rows
+{
+    let rows = d.rows;
+    for k in first..size
+        invariant d.rows == rows
+    {
+        proof {
+            row_fits(k as int, size as int, n as int);
+        }
+        append(&mut d, &c[k * n..k * n + n], Term { kind: kind, variable: variable, part: k })?;
+    }
+    Ok(())
+}
+
+pub fn b_spline(
+    d: &mut Design,
+    x: &[f64],
+    variable: usize,
+    knots: &[f64],
+    degree: usize,
+    whole: bool,
+) -> Result<(), Error> {
+    let n = x.len();
+    if n != d.rows {
+        return Err(Error::Shape);
+    }
+    if degree > 20 || knots.len() >= 0x7fffffff {
+        return Err(Error::Limit);
+    }
+    if !increasing(&knots) {
+        return Err(Error::Domain);
+    }
+    let size = knots.len() - 1 + degree;
+    let cells = match product(size, n) {
+        Some(v) => v,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut c = filled(cells, 0.0)?;
+    let mut values = filled(degree + 1, 0.0)?;
+    let fine = tabulate(&x, &knots, degree, size, &mut c, &mut values);
+    if !fine {
+        return Err(Error::Domain);
+    }
+    if c.len() != cells {
+        return Err(Error::Shape);
+    }
+    append_from(&mut d, &c, size, n, if whole { 0 } else { 1 }, Kind::Spline, variable)
+}
+
+// Natural splines
+//
+// With the values `v` at the knots and the second derivatives `g` there, `g` is 0 at the ends
+// and solves `h[j-1] g[j-1] + 2 (h[j-1] + h[j]) g[j] + h[j] g[j+1] = 6 (s[j] - s[j-1])`, where
+// `h[j]` is the length of piece `j` and `s[j]` its slope `(v[j+1] - v[j]) / h[j]`.
+
+/// The second derivatives at the knots of the function that is 1 at knot `k`. `ratio` is
+/// working storage.
+fn bend(knots: &[f64], k: usize, ratio: &mut [f64], g: &mut [f64])
+    requires knots.len() >= 2 && ratio.len() == knots.len() && g.len() == knots.len()
+    ensures ratio.len() == old(ratio).len()
+    ensures g.len() == old(g).len()
+{
+    let n = knots.len();
+    ratio[0] = 0.0;
+    g[0] = 0.0;
+    for j in 1..n - 1
+        invariant ratio.len() == n && g.len() == n
+    {
+        let before = knots[j] - knots[j - 1];
+        let after = knots[j + 1] - knots[j];
+        let slope = (unit(j + 1, k) - unit(j, k)) / after;
+        let earlier = (unit(j, k) - unit(j - 1, k)) / before;
+        // The diagonal is more than twice the elements beside it, so no pivoting is needed.
+        let pivot = 2.0 * (before + after) - before * ratio[j - 1];
+        ratio[j] = after / pivot;
+        g[j] = (6.0 * (slope - earlier) - before * g[j - 1]) / pivot;
+    }
+    g[n - 1] = 0.0;
+    for back in 1..n
+        invariant ratio.len() == n && g.len() == n
+    {
+        let j = n - 1 - back;
+        g[j] = g[j] - ratio[j] * g[j + 1];
+    }
+    g[0] = 0.0;
+}
+
+fn unit(j: usize, k: usize) -> f64 {
+    if j == k { 1.0 } else { 0.0 }
+}
+
+/// The value at `x` of the spline that is 1 at knot `k` and has the second derivatives `g`.
+fn curve(knots: &[f64], k: usize, g: &[f64], x: f64) -> f64
+    requires knots.len() >= 2 && g.len() == knots.len()
+{
+    let n = knots.len();
+    let j = piece(&knots, x);
+    let (lo, hi) = (knots[j], knots[j + 1]);
+    let (v, w) = (unit(j, k), unit(j + 1, k));
+    let h = hi - lo;
+    if x < lo {
+        // Straight on from the first knot, with the slope there.
+        return v + (x - lo) * ((w - v) / h - h * g[j + 1] / 6.0);
+    }
+    if x > hi && j + 2 == n {
+        return w + (x - hi) * ((w - v) / h + h * g[j] / 6.0);
+    }
+    let (a, b) = (hi - x, x - lo);
+    let straight = (a * v + b * w) / h;
+    straight + (a * (a * a / h - h) * g[j] + b * (b * b / h - h) * g[j + 1]) / 6.0
+}
+
+fn curve_all(x: &[f64], knots: &[f64], k: usize, g: &[f64], out: &mut [f64])
+    requires knots.len() >= 2 && g.len() == knots.len() && out.len() == x.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..x.len() {
+        out[i] = curve(&knots, k, &g, x[i]);
+    }
+}
+
+pub fn natural(d: &mut Design, x: &[f64], variable: usize, knots: &[f64], whole: bool) -> Result<
+    (),
+    Error,
+> {
+    if x.len() != d.rows {
+        return Err(Error::Shape);
+    }
+    if !increasing(&knots) || !all_finite(&x) {
+        return Err(Error::Domain);
+    }
+    let mut ratio = filled(knots.len(), 0.0)?;
+    let mut g = filled(knots.len(), 0.0)?;
+    let mut column = filled(x.len(), 0.0)?;
+    let rows = d.rows;
+    let first: usize = if whole { 0 } else { 1 };
+    for k in first..knots.len()
+        invariant d.rows == rows && column.len() == x.len()
+        invariant ratio.len() == knots.len() && g.len() == knots.len()
+    {
+        bend(&knots, k, &mut ratio, &mut g);
+        curve_all(&x, &knots, k, &g, &mut column);
+        append(&mut d, &column, Term { kind: Kind::Natural, variable: variable, part: k })?;
+    }
+    Ok(())
+}
+
+// Knots
+
+fn key_each(x: &[f64], keys: &mut [i64])
+    requires keys.len() == x.len()
+    ensures keys.len() == old(keys).len()
+{
+    for i in 0..x.len() {
+        keys[i] = order_key(x[i]);
+    }
+}
+
+/// The quantile `part / parts` of the numbers whose sorted order keys are `keys`.
+fn quantile(keys: &[i64], part: usize, parts: usize) -> f64
+    requires keys.len() > 0
+{
+    let n = keys.len();
+    let at = (n - 1) as% f64 * part as% f64 / parts as% f64;
+    let below = f64_floor(at);
+    let i = below as% usize;
+    if i >= n || i + 1 >= n {
+        return from_order_key(keys[n - 1]);
+    }
+    let (v, w) = (from_order_key(keys[i]), from_order_key(keys[i + 1]));
+    v + (at - below) * (w - v)
+}
+
+pub fn quantile_knots(x: &[f64], count: usize) -> Result<Vec<f64>, Error> {
+    if count < 2 || x.len() == 0 || !all_finite(&x) {
+        return Err(Error::Domain);
+    }
+    let mut keys = filled(x.len(), 0i64)?;
+    key_each(&x, &mut keys);
+    ml_sort::sort(&mut keys)?;
+    if keys.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<f64> = vec_new();
+    let mut last = -ml_real::INFINITY;
+    for j in 0..count
+        invariant keys.len() > 0
+    {
+        let q = quantile(&keys, j, count - 1);
+        if q > last {
+            push(&mut out, q)?;
+            last = q;
+        }
+    }
+    Ok(out)
+}

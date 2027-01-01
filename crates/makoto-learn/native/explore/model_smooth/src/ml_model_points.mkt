@@ -1,0 +1,344 @@
+use ml_matrix_cells::copy;
+use ml_real::{frexp, is_finite, ldexp, order_key};
+use ml_sort::argsort;
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{filled, push};
+
+/// The share of the range below which two predictors are one: 2^-60.
+const NEAR: f64 = 8.673617379884035e-19;
+
+/// The exponent that brings the largest magnitude to at least 1/2 and below 1.
+fn scale_of(v: &[f64]) -> i32 {
+    let mut most = 0.0;
+    for i in 0..v.len() {
+        let a = f64_abs(v[i]);
+        most = if a > most { a } else { most };
+    }
+    let s = frexp(most);
+    s.exponent
+}
+
+fn all_finite(v: &[f64]) -> bool {
+    let mut good = true;
+    for i in 0..v.len() {
+        if !is_finite(v[i]) {
+            good = false;
+        }
+    }
+    good
+}
+
+fn none_negative(v: &[f64]) -> bool {
+    let mut good = true;
+    for i in 0..v.len() {
+        if !(v[i] >= 0.0) {
+            good = false;
+        }
+    }
+    good
+}
+
+fn keys(xs: &[f64], out: &mut [i64])
+    requires xs.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..xs.len() {
+        out[i] = order_key(xs[i] + 0.0);
+    }
+}
+
+/// `out[i] = v[order[i]] 2^-scale`.
+fn arrange(v: &[f64], order: &[usize], scale: i32, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < order.len() {
+            let row = order[i];
+            if row < v.len() {
+                out[i] = ldexp(v[row], 0 -% scale);
+            }
+        }
+    }
+}
+
+/// The weighted mean of `ys`.
+fn mean(ys: &[f64], ws: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut t = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..ys.len() {
+        if i < ws.len() {
+            accumulate_product(&mut s, ws[i], ys[i]);
+            accumulate(&mut t, ws[i]);
+        }
+    }
+    total(s) / total(t)
+}
+
+fn shift(ys: &mut [f64], amount: f64)
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..ys.len() {
+        ys[i] = ys[i] - amount;
+    }
+}
+
+/// The first rows of the different predictors, and the number of rows at the end. `x` is sorted.
+fn starts(x: &[f64], near: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut last = 0.0;
+    for i in 0..x.len() {
+        if i == 0 || x[i] - last > near {
+            push(&mut out, i)?;
+            last = x[i];
+        }
+    }
+    push(&mut out, x.len())?;
+    Ok(out)
+}
+
+/// The sums and means of the rows at each predictor. Returns the number of positive sums.
+fn collect(start: &[usize], ys: &[f64], ws: &[f64], sums: &mut [f64], means: &mut [f64]) -> usize
+    ensures sums.len() == old(sums).len()
+    ensures means.len() == old(means).len()
+{
+    let mut supported: usize = 0;
+    if ws.len() != ys.len() || means.len() != sums.len() {
+        return 0;
+    }
+    for k in 0..sums.len()
+        invariant ws.len() == ys.len() && means.len() == sums.len()
+        invariant sums.len() == old(sums).len() && means.len() == old(means).len()
+    {
+        if k + 1 >= start.len() {
+            break;
+        }
+        let mut t = Pair { hi: 0.0, lo: 0.0 };
+        let mut s = Pair { hi: 0.0, lo: 0.0 };
+        let (a, b) = (start[k], start[k + 1]);
+        if a < b && b <= ys.len() {
+            for i in a..b {
+                accumulate(&mut t, ws[i]);
+                accumulate_product(&mut s, ws[i], ys[i]);
+            }
+        }
+        sums[k] = total(t);
+        means[k] = if sums[k] > 0.0 { total(s) / sums[k] } else { 0.0 };
+        if sums[k] > 0.0 {
+            supported = supported +% 1;
+        }
+    }
+    supported
+}
+
+/// The predictors as given, and the distances from each to the next.
+fn places(
+    xs: &[f64],
+    order: &[usize],
+    scaled: &[f64],
+    start: &[usize],
+    scale: i32,
+    out: &mut [f64],
+    gaps: &mut [f64],
+)
+    ensures out.len() == old(out).len()
+    ensures gaps.len() == old(gaps).len()
+{
+    if gaps.len() != out.len() {
+        return;
+    }
+    for k in 0..out.len()
+        invariant gaps.len() == out.len()
+        invariant out.len() == old(out).len() && gaps.len() == old(gaps).len()
+    {
+        if k + 1 >= start.len() {
+            break;
+        }
+        let (a, b) = (start[k], start[k + 1]);
+        if a < order.len() {
+            let row = order[a];
+            if row < xs.len() {
+                out[k] = xs[row] + 0.0;
+            }
+        }
+        if a < scaled.len() && b < scaled.len() {
+            gaps[k] = ldexp(scaled[b] - scaled[a], 0 -% scale);
+        }
+    }
+}
+
+fn positive(ws: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..ws.len() {
+        if ws[i] > 0.0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The distance from the first element to the last.
+fn width(x: &[f64]) -> f64 {
+    let n = x.len();
+    if n == 0 { 0.0 } else { x[n - 1] - x[0] }
+}
+
+pub fn is_pointed(p: &Points) -> bool {
+    let n = p.order.len();
+    let m = p.xs.len();
+    p.gaps.len() == m
+        && p.start.len() > m
+        && p.start.len() - 1 == m
+        && p.sums.len() == m
+        && p.means.len() == m
+        && p.ys.len() == n
+        && p.ws.len() == n
+}
+
+/// The rows sorted, before they are put together.
+struct Sorted {
+    order: Vec<usize>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    w: Vec<f64>,
+    x_scale: i32,
+    y_scale: i32,
+    w_scale: i32,
+}
+
+fn sorted(xs: &[f64], ys: &[f64], weights: &[f64]) -> Result<Sorted, Error>
+    uses alloc
+{
+    let n = xs.len();
+    let mut key = filled(n, 0i64)?;
+    keys(&xs, &mut key);
+    let order = argsort(&key)?;
+    let mut x = filled(n, 0.0)?;
+    let mut y = filled(n, 0.0)?;
+    let mut w = filled(n, 0.0)?;
+    let (a, b, own) = (scale_of(&xs), scale_of(&ys), scale_of(&weights));
+    let c = if own % 2 == 0 { own } else { own +% 1 };
+    arrange(&xs, &order, a, &mut x);
+    arrange(&ys, &order, b, &mut y);
+    arrange(&weights, &order, c, &mut w);
+    Ok(Sorted { order: order, x: x, y: y, w: w, x_scale: a, y_scale: b, w_scale: c })
+}
+
+fn grouped(xs: &[f64], s: Sorted) -> Result<Points, Error>
+    uses alloc
+{
+    let mut t = s;
+    let whole = width(&t.x);
+    let extra = frexp(whole);
+    let start = starts(&t.x, whole * NEAR)?;
+    if start.len() < 1 {
+        return Err(Error::Domain);
+    }
+    let m = start.len() - 1;
+    let centre = mean(&t.y, &t.w);
+    shift(&mut t.y, centre);
+    let mut sums = filled(m, 0.0)?;
+    let mut means = filled(m, 0.0)?;
+    let mut out = filled(m, 0.0)?;
+    let mut gaps = filled(m, 0.0)?;
+    let supported = collect(&start, &t.y, &t.w, &mut sums, &mut means);
+    places(&xs, &t.order, &t.x, &start, extra.exponent, &mut out, &mut gaps);
+    let used = positive(&t.w);
+    let order = mem_replace(&mut t.order, vec_new());
+    let ys = mem_replace(&mut t.y, vec_new());
+    let ws = mem_replace(&mut t.w, vec_new());
+    Ok(
+        Points {
+            xs: out,
+            gaps: gaps,
+            order: order,
+            start: start,
+            ys: ys,
+            ws: ws,
+            sums: sums,
+            means: means,
+            centre: centre,
+            x_scale: t.x_scale +% extra.exponent,
+            y_scale: t.y_scale,
+            w_scale: t.w_scale,
+            used: used,
+            supported: supported,
+        },
+    )
+}
+
+pub fn prepare(xs: &[f64], ys: &[f64], weights: &[f64]) -> Result<Points, Error> {
+    let p = prepared(&xs, &ys, &weights)?;
+    if !is_pointed(&p) || p.order.len() != xs.len() {
+        return Err(Error::Shape);
+    }
+    Ok(p)
+}
+
+fn prepared(xs: &[f64], ys: &[f64], weights: &[f64]) -> Result<Points, Error>
+    uses alloc
+{
+    let n = xs.len();
+    if ys.len() != n || (weights.len() != n && weights.len() != 0) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&xs) || !all_finite(&ys) || !all_finite(&weights) || !none_negative(&weights) {
+        return Err(Error::Domain);
+    }
+    let mut own = filled(n, 1.0)?;
+    if weights.len() == n {
+        copy(&weights, &mut own);
+    }
+    let s = sorted(&xs, &ys, &own)?;
+    let p = grouped(&xs, s)?;
+    if p.supported < 2 || !is_finite(width(&p.xs)) {
+        return Err(Error::Domain);
+    }
+    Ok(p)
+}
+
+/// The sum of the weighted squares about the means of the groups.
+fn squares_within(start: &[usize], ys: &[f64], ws: &[f64], means: &[f64]) -> f64 {
+    let mut s = 0.0;
+    if ws.len() != ys.len() {
+        return s;
+    }
+    for k in 0..means.len() {
+        if k + 1 >= start.len() {
+            break;
+        }
+        let (a, b) = (start[k], start[k + 1]);
+        if a <= b && b <= ys.len() {
+            for i in a..b {
+                let r = ys[i] - means[k];
+                s = s + ws[i] * r * r;
+            }
+        }
+    }
+    s
+}
+
+pub fn within_groups(p: &Points) -> f64 {
+    squares_within(&p.start, &p.ys, &p.ws, &p.means)
+}
+
+pub fn segment(xs: &[f64], x: f64) -> usize {
+    let mut low: usize = 0;
+    let mut high = xs.len();
+    // xs[low] <= x or low is 0, and x < xs[high] or high is the length.
+    while high - low > 1
+        invariant low <= high && high <= xs.len()
+        invariant xs.len() > 0 ==> low < high
+        invariant xs.len() == 0 ==> low == 0
+        decreases high - low
+    {
+        let middle = low + (high - low) / 2;
+        if xs[middle] <= x {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}

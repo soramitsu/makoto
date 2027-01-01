@@ -1,0 +1,78 @@
+// Copies of the C for the check of what stays on the stack.
+use text::Part;
+use text::part;
+use text::here;
+use program::Program;
+
+/// Copies without the scrub of the stack, without the wipes of buffers as
+/// well, and with entries that clear the registers they used.
+pub const NO_SCRUB: usize = 0;
+pub const NO_WIPE: usize = 1;
+pub const CLEAR_REGISTERS: usize = 2;
+
+/// Whether a line declares or defines one of the entries.
+fn is_entry(p: &Program, line: Part) -> bool uses alloc {
+    if !text::starts(&p.c, line, b"static ") { return false; }
+    let name = source::call(&p.c, line, line.from);
+    if text::empty(name) || text::find(&p.c, line, b"(") != name.to { return false; }
+    let entry = program::of_c(&p, name);
+    if entry == program::NONE { return false; }
+    for i in 0usize..shape::ENTRIES { if shape::entry(&p, i) == entry { return true; } }
+    false
+}
+
+/// Write a line with `UINT64_C(0)` for each call of the scrub. The result is
+/// the number of the calls.
+fn put_unscrubbed(out: &mut Vec<u8>, p: &Program, line: Part, scrub: &[u8]) -> usize uses alloc {
+    let mut count: usize = 0;
+    let mut at = line.from;
+    let mut w = source::call(&p.c, line, at);
+    while !text::empty(w)
+        decreases line.to - w.from
+    {
+        if text::is(&p.c, w, &scrub) && here(&p.c, w.to, b"(UINT64_C(") {
+            text::put_part(&mut out, &p.c, part(at, w.from));
+            text::put(&mut out, b"UINT64_C(0)");
+            at = text::word(&p.c, w.to + 10).to + 2;
+            count += 1;
+        }
+        w = source::call(&p.c, line, w.to);
+    }
+    text::put_part(&mut out, &p.c, part(at, line.to));
+    count
+}
+
+/// The changed C, or nothing when it has no code to change.
+pub fn write(p: &Program, kind: usize) -> Vec<u8> uses alloc {
+    let scrub = program::c_name(&p, shape::scrub(&p));
+    let mut out: Vec<u8> = vec_new();
+    let mut entries: usize = 0;
+    let mut scrubs: usize = 0;
+    let mut wipes: usize = 0;
+    let mut at: usize = 0;
+    while at < p.c.len()
+        decreases p.c.len() - at
+    {
+        let line = text::line(&p.c, at);
+        if kind == CLEAR_REGISTERS {
+            let entry = is_entry(&p, line);
+            if entry {
+                text::put(&mut out, b"__attribute__((zero_call_used_regs(\"all\"))) ");
+                entries += 1;
+            }
+            text::put_part(&mut out, &p.c, line);
+        } else {
+            scrubs += put_unscrubbed(&mut out, &p, line, &scrub);
+            let wipe = text::is(&p.c, line, b"static int64_t mk_os_wipe(volatile uint8_t *data, uint64_t len) {");
+            if wipe && kind == NO_WIPE {
+                text::put(&mut out, b" (void)data; (void)len; return 0;");
+                wipes += 1;
+            }
+        }
+        if line.to < p.c.len() { text::put(&mut out, b"\n"); }
+        at = line.to + 1;
+    }
+    let changed = if kind == CLEAR_REGISTERS { entries > 0 } else { scrubs > 0 };
+    if !changed || (kind == NO_WIPE && wipes == 0) { return vec_new(); }
+    return out;
+}

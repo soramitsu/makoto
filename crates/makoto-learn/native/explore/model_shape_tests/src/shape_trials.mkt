@@ -1,0 +1,107 @@
+use ml_draw::{normal, uniform};
+use ml_exp::exp;
+use ml_model_choice::Band;
+use ml_model_shape::{band, defaults, fit};
+use ml_model_shape_basis::CurveShape;
+use ml_random::seeded;
+use ml_vec::{filled, push};
+use shape_show::show_numbers;
+
+const PLACES: usize = 50;
+
+fn planted(truth: usize, x: f64) -> f64 {
+    if truth == 0 {
+        return 0.0;
+    }
+    if truth == 1 {
+        return 2.0 / (1.0 + exp(-(x - 0.5) * 16.0)) - 1.0;
+    }
+    4.0 * (x - 0.5) * (x - 0.5)
+}
+
+/// What the band of one run adds: whether it holds the curve at each place, and its error.
+fn note(b: &Band, truth: usize, places: &[f64], held: &mut [f64]) -> f64
+    ensures held.len() == old(held).len()
+{
+    let mut s = 0.0;
+    for i in 0..places.len()
+        invariant held.len() == old(held).len()
+    {
+        if i < b.low.len() && i < b.high.len() && i < b.values.len() && i < held.len() {
+            let f = planted(truth, places[i]);
+            let d = b.values[i] - f;
+            s = s + d * d;
+            if b.low[i] <= f && f <= b.high[i] {
+                held[i] = held[i] + 1.0;
+            }
+        }
+    }
+    s
+}
+
+fn mean(x: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        s = s + x[i];
+    }
+    s / (x.len() as% f64)
+}
+
+fn least(x: &[f64]) -> f64 {
+    let mut s = 1.0 / 0.0;
+    for i in 0..x.len() {
+        if x[i] < s {
+            s = x[i];
+        }
+    }
+    s
+}
+
+pub fn trial(truth: usize, n: usize, noise: f64, runs: usize, seed: u64) -> Result<(), Error> {
+    let mut g = seeded(seed);
+    let none: [f64; 0] = [];
+    let shape = if truth == 2 { CurveShape::Convex } else { CurveShape::Rising };
+    let o = defaults();
+    let mut places: Vec<f64> = vec_new();
+    for i in 0..PLACES {
+        push(&mut places, (i as% f64 + 0.5) / (PLACES as% f64))?;
+    }
+    let mut held = filled(PLACES, 0.0)?;
+    let mut other = filled(PLACES, 0.0)?;
+    let mut own_error = 0.0;
+    let mut other_error = 0.0;
+    for run in 0..runs {
+        let mut xs: Vec<f64> = vec_new();
+        let mut ys: Vec<f64> = vec_new();
+        // The ends belong to the sample, so that every place lies in the range.
+        for i in 0..n {
+            let u = uniform(&mut g);
+            let e = normal(&mut g);
+            let x = if i == 0 { 0.0 } else { if i == 1 { 1.0 } else { u } };
+            push(&mut xs, x)?;
+            push(&mut ys, planted(truth, x) + noise * e)?;
+        }
+        let c = fit(&xs, &ys, &none, shape, &o)?;
+        let b = band(&c, &places, 0.95, 200, seed +% run as u64)?;
+        let e = note(&b, truth, &places, &mut held);
+        own_error = own_error + e;
+        let p = ml_model_penalized::band(&c.plain, &places, 0.95)?;
+        let d = note(&p, truth, &places, &mut other);
+        other_error = other_error + d;
+    }
+    let r = runs as% f64;
+    let all = r * (PLACES as% f64);
+    let line = [
+        truth as% f64,
+        n as% f64,
+        noise,
+        r,
+        mean(&held) / r,
+        mean(&other) / r,
+        least(&held) / r,
+        least(&other) / r,
+        f64_sqrt(own_error / all) / noise,
+        f64_sqrt(other_error / all) / noise,
+    ];
+    show_numbers("trial", &line)
+}

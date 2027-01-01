@@ -1,0 +1,80 @@
+use cmd_kind::Kind;
+use learn_failure::{Failure, silent};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// The function to minimize and its guide, as the host runs them.
+pub struct State {
+    /// The name of the function.
+    pub item: Vec<u8>,
+    /// The scalars of its arguments, unless the inputs have features.
+    pub kinds: Vec<Kind>,
+    pub output: Kind,
+    /// The result of the guide, if there is one.
+    pub guide: Option<Kind>,
+    /// The scalars of each numbered input, unless they have features.
+    pub rows: Vec<Vec<BigInt>>,
+    /// The arguments of each numbered input with features, in the form of the host.
+    pub encoded: Vec<Vec<u8>>,
+    /// Whether the host keeps the measurements in a file, and whether that has one already.
+    pub save: bool,
+    pub started: bool,
+}
+
+/// Measures inputs. Without a state it measures nothing.
+pub struct Meter {
+    pub state: Option<State>,
+}
+
+/// Append a measurement as a line of a saved search. Its input is empty when only the number
+/// says what it is.
+pub fn put_saved(index: Option<usize>, input: &[BigInt], value: BigInt, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_saved(None, [], 3, Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_saved(
+    None,
+    [],
+    3,
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// The value of the function at an input, which is the one with number `index` or otherwise has
+/// the scalars `x`. A failure has the message of the learner written in Rust.
+pub fn evaluate(m: &mut Meter, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example evaluate(Meter { state: None } => Meter { state: None }, [], None) == Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example evaluate(Meter { state: None } => Meter { state: None }, [], None) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// `evaluate`, after which the host adds the measurement to the saved search if there is one.
+pub fn measure(m: &mut Meter, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example measure(Meter { state: None } => Meter { state: None }, [], None) == Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example measure(Meter { state: None } => Meter { state: None }, [], None) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// The value of the guide at an input, or nothing where it has none.
+pub fn advise(m: &mut Meter, x: &[BigInt], index: Option<usize>) -> Option<BigInt>
+    uses io, alloc
+    ensures old(m).state == None ==> result == None;
+
+example advise(Meter { state: None } => Meter { state: None }, [], None) == None;
+example advise(Meter { state: None } => Meter { state: None }, [], None) != Some(3);

@@ -1,0 +1,382 @@
+// Checks of `ml_real`. With an argument, or without input, the program runs its own checks,
+// which are the special values and identities that need no reference. Otherwise it reads
+// requests from standard input and writes every result as eight bytes, the highest first, for
+// `verify.py` to compare with high-precision values. A request is a byte that names a function
+// followed by its arguments, eight bytes each. A slice has its length before its elements.
+
+mod ml_atrig;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_hyper;
+mod ml_log;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sum;
+mod ml_trig;
+mod ml_vec;
+
+use ml_atrig::{acos, asin, atan, atan2};
+use ml_check::Report;
+use ml_draw::{chance, exponential, fill_normal, normal, normal_pair, uniform, uniform_between};
+use ml_error::Error;
+use ml_exp::{exp, exp2, exp_pair, expm1, expm1_pair};
+use ml_hyper::{acosh, asinh, atanh, cosh, sinh, tanh};
+use ml_log::{ln, ln_pair, log10, log1p, log1p_pair, log2};
+use ml_pow::{cbrt, hypot, pow};
+use ml_random::{next, seeded};
+use ml_real::{
+    classify,
+    clamp,
+    compare,
+    copy_sign,
+    fmod,
+    frexp,
+    from_order_key,
+    is_finite,
+    is_infinite,
+    is_nan,
+    is_negative,
+    ldexp,
+    max,
+    min,
+    next_down,
+    next_up,
+    order_key,
+    pair_ldexp,
+    power_of_two,
+    powi,
+    round,
+    round_even,
+    signum,
+    Class,
+};
+use ml_sum::{
+    accumulate,
+    dot,
+    fast_two_sum,
+    horner,
+    horner_accurate,
+    pair_add,
+    pair_div,
+    pair_mul,
+    pair_sqrt,
+    pairwise_sum,
+    sum,
+    sum_squares,
+    total,
+    two_product,
+    two_square,
+    two_sum,
+    Pair,
+};
+use ml_trig::{cos, sin, sin_cos, tan};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 && serve() {
+        return 0;
+    }
+    let mut r = Report::new();
+    helpers(&mut r);
+    r.finish()
+}
+
+/// Answer requests until the input ends. False when there was none.
+fn serve() -> bool
+    uses io, alloc
+{
+    let mut any: bool = false;
+    for _request in 0..u64::MAX {
+        match read_byte() {
+            None => {
+                return any;
+            }
+            Some(op) => {
+                any = true;
+                if op < 100 {
+                    show(unary(op, number()));
+                } else if op < 150 {
+                    let x = number();
+                    show(binary(op, x, number()));
+                } else if op == 190 {
+                    match read_byte() {
+                        Some(timed) => {
+                            let n: u64 = word();
+                            let x = number();
+                            let step = number();
+                            show(repeated(timed, n, x, step, number()));
+                        }
+                        None => {}
+                    }
+                } else if op < 200 {
+                    let a = Pair { hi: number(), lo: number() };
+                    let b = Pair { hi: number(), lo: number() };
+                    let p = paired(op, a, b);
+                    show(p.hi);
+                    show(p.lo);
+                } else {
+                    match slices(op) {
+                        Ok(_) => {}
+                        Err(_) => {
+                            print_str("no memory");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    any
+}
+
+/// The next eight bytes.
+fn word() -> u64
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        match read_byte() {
+            Some(d) => {
+                b = (b <<% 8) | (d as u64);
+            }
+            None => {}
+        }
+    }
+    b
+}
+
+fn number() -> f64
+    uses io
+{
+    f64_from_bits(word())
+}
+
+fn show(x: f64)
+    uses io
+{
+    let b: u64 = f64_to_bits(x);
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((b >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}
+
+/// The sum of `n` results, for timing. The first arguments run through 1024 steps from `x`,
+/// and the second argument of a binary function stays the same.
+fn repeated(op: u8, n: u64, x: f64, step: f64, y: f64) -> f64 {
+    let mut s: f64 = 0.0;
+    for i in 0..n {
+        let a = x + step * ((i % 1024) as f64);
+        s = s + (if op < 100 { unary(op, a) } else { binary(op, a, y) });
+    }
+    s
+}
+
+fn unary(op: u8, x: f64) -> f64 {
+    match op {
+        1 => round(x),
+        2 => round_even(x),
+        3 => next_up(x),
+        4 => next_down(x),
+        5 => signum(x),
+        6 => frexp(x).fraction,
+        7 => frexp(x).exponent as f64,
+        8 => from_order_key(order_key(x)),
+        10 => sin(x),
+        11 => cos(x),
+        12 => tan(x),
+        13 => sin_cos(x).sin,
+        14 => sin_cos(x).cos,
+        15 => exp(x),
+        16 => exp2(x),
+        17 => expm1(x),
+        18 => ln(x),
+        19 => log1p(x),
+        20 => log2(x),
+        21 => log10(x),
+        22 => cbrt(x),
+        23 => atan(x),
+        24 => asin(x),
+        25 => acos(x),
+        26 => sinh(x),
+        27 => cosh(x),
+        28 => tanh(x),
+        29 => asinh(x),
+        30 => acosh(x),
+        31 => atanh(x),
+        _ => 0.0,
+    }
+}
+
+fn binary(op: u8, x: f64, y: f64) -> f64 {
+    match op {
+        100 => min(x, y),
+        101 => max(x, y),
+        102 => copy_sign(x, y),
+        103 => fmod(x, y),
+        104 => ldexp(x, y as% i32),
+        105 => powi(x, y as% i32),
+        106 => compare(x, y) as f64,
+        110 => pow(x, y),
+        111 => hypot(x, y),
+        112 => atan2(x, y),
+        _ => 0.0,
+    }
+}
+
+fn paired(op: u8, a: Pair, b: Pair) -> Pair {
+    match op {
+        150 => two_sum(a.hi, b.hi),
+        151 => fast_two_sum(a.hi, b.hi),
+        152 => two_product(a.hi, b.hi),
+        153 => two_square(a.hi),
+        154 => pair_add(a, b),
+        155 => pair_mul(a, b),
+        156 => pair_div(a, b),
+        157 => pair_sqrt(a),
+        158 => Pair { hi: pair_ldexp(a, b.hi as% i32), lo: 0.0 },
+        160 => Pair { hi: exp_pair(a), lo: 0.0 },
+        161 => expm1_pair(a.hi),
+        162 => ln_pair(a.hi),
+        163 => log1p_pair(a),
+        _ => a,
+    }
+}
+
+/// A slice and either a second one of the same length or a number.
+fn slices(op: u8) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: u64 = word();
+    if n > 1000000 {
+        return Err(Error::Limit);
+    }
+    if op == 206 {
+        return draws(n as usize, word());
+    }
+    let mut xs = filled(n as usize, 0.0)?;
+    let mut ys = filled(n as usize, 0.0)?;
+    fill_in(&mut xs);
+    if op == 200 {
+        show(sum(&xs));
+    }
+    if op == 201 {
+        show(pairwise_sum(&xs));
+    }
+    if op == 202 {
+        show(sum_squares(&xs));
+    }
+    if op == 203 {
+        fill_in(&mut ys);
+        show(dot(&xs, &ys));
+    }
+    if op == 204 {
+        show(horner(&xs, number()));
+    }
+    if op == 205 {
+        show(horner_accurate(&xs, number()));
+    }
+    Ok(())
+}
+
+/// `n` numbers of each kind, each kind from a generator with the same seed.
+fn draws(n: usize, seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut a = seeded(seed);
+    for _i in 0..n {
+        let x = uniform(&mut a);
+        show(x);
+    }
+    let mut b = seeded(seed);
+    for _i in 0..n {
+        let x = uniform_between(&mut b, -3.0, 7.0);
+        show(x);
+    }
+    let mut c = seeded(seed);
+    for _i in 0..n {
+        let x = normal(&mut c);
+        show(x);
+    }
+    let mut d = seeded(seed);
+    for _i in 0..n {
+        let p = normal_pair(&mut d);
+        show(p.first);
+        show(p.second);
+    }
+    let mut e = seeded(seed);
+    for _i in 0..n {
+        let x = exponential(&mut e);
+        show(x);
+    }
+    let mut f = seeded(seed);
+    for _i in 0..n {
+        let hit = chance(&mut f, 0.3);
+        show(if hit { 1.0 } else { 0.0 });
+    }
+    let mut xs = filled(n, 0.0)?;
+    let mut g = seeded(seed);
+    fill_normal(&mut xs, &mut g);
+    for i in 0..n {
+        show(xs[i]);
+    }
+    // The state after filling, as one more draw.
+    let last: u64 = next(&mut g);
+    show(f64_from_bits(last >> 12));
+    Ok(())
+}
+
+fn fill_in(xs: &mut [f64])
+    uses io
+{
+    for i in 0..xs.len() {
+        xs[i] = number();
+    }
+}
+
+fn same(x: f64, y: f64) -> bool {
+    f64_to_bits(x) == f64_to_bits(y)
+}
+
+fn helpers(r: &mut Report)
+    uses io
+{
+    let inf = ml_real::INFINITY;
+    let nan = ml_real::NAN;
+    r.expect("nan", is_nan(nan) && !is_nan(inf) && !is_nan(0.0));
+    r.expect("finite", is_finite(ml_real::LARGEST) && !is_finite(-inf) && !is_finite(nan));
+    r.expect("infinite", is_infinite(-inf) && !is_infinite(ml_real::LARGEST) && !is_infinite(nan));
+    r.expect("negative", is_negative(-0.0) && !is_negative(0.0) && !is_negative(nan));
+    r.expect(
+        "class",
+        classify(-0.0) == Class::Zero && classify(ml_real::LEAST) == Class::Subnormal,
+    );
+    r.expect("least normal", classify(ml_real::LEAST_NORMAL) == Class::Normal);
+    r.expect("class of the rest", classify(-inf) == Class::Infinite && classify(nan) == Class::Nan);
+    r.expect("clamp", same(clamp(3.0, 0.0, 1.0), 1.0) && same(clamp(-3.0, 0.0, 1.0), 0.0));
+    r.expect("clamp keeps", same(clamp(0.5, 0.0, 1.0), 0.5) && is_nan(clamp(nan, 0.0, 1.0)));
+    r.expect("clamp open", same(clamp(7.0, nan, nan), 7.0) && same(clamp(7.0, 9.0, 8.0), 8.0));
+    r.expect("key of 0", order_key(0.0) == 0 && order_key(-0.0) == -1);
+    r.expect("keys beyond", is_nan(from_order_key(i64::MAX)) && is_nan(from_order_key(i64::MIN)));
+    r.expect(
+        "powers",
+        same(power_of_two(-1074), ml_real::LEAST) && same(power_of_two(1023) * 2.0, inf),
+    );
+    r.expect(
+        "small power",
+        same(power_of_two(-1075), 0.0) && same(power_of_two(-1022), ml_real::LEAST_NORMAL),
+    );
+    r.expect("large power", same(power_of_two(1024), inf) && same(power_of_two(0), 1.0));
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    accumulate(&mut s, 1e100);
+    accumulate(&mut s, 1.0);
+    accumulate(&mut s, -1e100);
+    r.expect("running sum", same(total(s), 1.0));
+}

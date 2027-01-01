@@ -1,0 +1,198 @@
+use learn_failure::{plain, put};
+use learn_model::Coordinate;
+use learn_oblique_axes::{Separator, directions, form, separators};
+use learn_tree::Tree;
+
+/// The least and the greatest label when the rows have exactly these two.
+fn binary(rows: &[Sample]) -> Option<(i64, i64)> {
+    if rows.len() == 0 {
+        return None;
+    }
+    let mut low: i64 = rows[0].y;
+    let mut high: i64 = rows[0].y;
+    for i in 0..rows.len() {
+        if rows[i].y < low {
+            low = rows[i].y;
+        }
+        if rows[i].y > high {
+            high = rows[i].y;
+        }
+    }
+    if low == high {
+        return None;
+    }
+    for i in 0..rows.len() {
+        if rows[i].y != low && rows[i].y != high {
+            return None;
+        }
+    }
+    Some((low, high))
+}
+
+/// The points with one label.
+fn points(rows: &[Sample], y: i64) -> Result<Vec<[i64; 2]>, Failure>
+    uses alloc
+{
+    let mut out: Vec<[i64; 2]> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i].x.len() != 2 {
+            return Err(plain(Error::Shape));
+        }
+        if rows[i].y == y {
+            put(&mut out, [rows[i].x[0], rows[i].x[1]])?;
+        }
+    }
+    Ok(out)
+}
+
+fn magnitude(n: i64) -> i64 {
+    if n < 0 { 0i64 -% n } else { n }
+}
+
+/// Whether `s` is simpler than `t`: plain first, then the smaller weights, then `a` and `b`.
+fn simpler(s: Separator, t: Separator) -> bool {
+    if s.folded != t.folded {
+        return t.folded;
+    }
+    let u: i64 = magnitude(s.a) +% magnitude(s.b);
+    let v: i64 = magnitude(t.a) +% magnitude(t.b);
+    if u != v {
+        return u < v;
+    }
+    if s.a != t.a {
+        return s.a < t.a;
+    }
+    s.b < t.b
+}
+
+/// An additional direction from the observed class ordering. Try either orientation and prefer a
+/// short normal. The same constraints also inform acquisition.
+fn separator(rows: &[Sample]) -> Result<Option<Separator>, Failure>
+    uses alloc
+{
+    if rows.len() == 0 || rows.len() > MAX_PROBES {
+        return Ok(None);
+    }
+    if rows[0].x.len() != 2 {
+        return Ok(None);
+    }
+    match binary(&rows) {
+        Some(ends) => {
+            let low = points(&rows, ends.0)?;
+            let high = points(&rows, ends.1)?;
+            let all = separators(&low, &high)?;
+            Ok(simplest(&all))
+        }
+        None => Ok(None),
+    }
+}
+
+fn simplest(all: &[Separator]) -> Option<Separator> {
+    let mut best: Option<Separator> = None;
+    for i in 0..all.len() {
+        let wins = match best {
+            Some(b) => simpler(all[i], b),
+            None => true,
+        };
+        if wins {
+            best = Some(all[i]);
+        }
+    }
+    best
+}
+
+fn coordinate(s: Separator) -> Result<Coordinate, Failure>
+    uses alloc
+{
+    let first = form(2, 0, s.a, 1, s.b)?;
+    if s.folded {
+        let second = form(2, 0, 0i64 -% s.a, 1, 0i64 -% s.b)?;
+        return Ok(Coordinate { first: first, second: Some(second) });
+    }
+    Ok(Coordinate { first: first, second: None })
+}
+
+/// The values of all coordinates on one row.
+fn projected(axes: &[Coordinate], row: &Sample) -> Result<Sample, Failure>
+    uses alloc
+{
+    let mut x: Vec<i64> = vec_new();
+    for i in 0..axes.len() {
+        match axes[i].value(&row.x) {
+            Some(v) => {
+                put(&mut x, v)?;
+            }
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        }
+    }
+    Ok(Sample { x: x, y: row.y })
+}
+
+pub fn path(rows: &[Sample], depths: &[usize]) -> Result<Vec<Model>, Failure> {
+    if rows.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut axes = directions(rows[0].x.len())?;
+    match separator(&rows)? {
+        Some(s) => {
+            put(&mut axes, coordinate(s)?)?;
+        }
+        None => {}
+    }
+    grown(&rows, &axes, &depths)
+}
+
+fn grown(rows: &[Sample], axes: &[Coordinate], depths: &[usize]) -> Result<Vec<Model>, Failure>
+    uses alloc
+{
+    let mut table: Vec<Sample> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut table, projected(&axes, &rows[i])?)?;
+    }
+    let trees = learn_tree_path::path(&table, &depths)?;
+    let mut out: Vec<Model> = vec_new();
+    for i in 0..trees.len() {
+        if i < trees.len() {
+            put(&mut out, remapped(&trees[i], &axes)?)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The position of a coordinate among the kept ones, or their number.
+fn position(kept: &[Coordinate], axis: &Coordinate) -> usize {
+    for i in 0..kept.len() {
+        if kept[i].same(&axis) {
+            return i;
+        }
+    }
+    kept.len()
+}
+
+/// Keep only the coordinates read by this particular pruned tree. The nodes come in preorder,
+/// the order in which the recursion of the Rust library meets them.
+fn remapped(tree: &Tree, axes: &[Coordinate]) -> Result<Model, Failure>
+    uses alloc
+{
+    let mut own = tree.copied()?;
+    let mut kept: Vec<Coordinate> = vec_new();
+    for i in 0..own.nodes.len() {
+        if i < own.nodes.len() {
+            let mut node = own.nodes[i];
+            if node.right != 0 {
+                if node.feature >= axes.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let k = position(&kept, &axes[node.feature]);
+                if k == kept.len() {
+                    put(&mut kept, axes[node.feature].copied()?)?;
+                }
+                node.feature = k;
+                own.nodes[i] = node;
+            }
+        }
+    }
+    Ok(Model::Geometry { coordinates: kept, tree: own })
+}

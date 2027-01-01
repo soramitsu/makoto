@@ -1,0 +1,141 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_json_scan::Limits;
+use ml_json_text::Wrong;
+use ml_text::Span;
+
+/// A JSON text as a tree of values that can be looked through in any order. For files of records
+/// that are to become a table, `ml_json_table` needs far less memory.
+
+#[derive(Copy)]
+pub enum Kind {
+    Null,
+    False,
+    True,
+    Number,
+    Text,
+    Array,
+    Object,
+}
+
+/// One value. Those of an array or an object stand behind it, each followed by its own parts.
+#[derive(Copy)]
+pub struct Node {
+    pub kind: Kind,
+    /// The place of its key in `bytes`, when it stands in an object.
+    pub key: Span,
+    /// The place of a string without its escapes, or of the digits of a number as they were
+    /// written.
+    pub text: Span,
+    /// The `f64` nearest to a number, and 0 for all else.
+    pub value: f64,
+    /// How many values an array or object holds.
+    pub count: usize,
+    /// The number of the node behind this one and its parts.
+    pub next: usize,
+}
+
+/// A whole text. Node 0 is its value.
+pub struct Document {
+    pub nodes: Vec<Node>,
+    pub bytes: Vec<u8>,
+}
+
+/// What is wrong with a text and where: the byte offset, and the line and the character in it,
+/// both from 1.
+#[derive(Copy)]
+pub struct Defect {
+    pub what: Wrong,
+    pub position: usize,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// No defect, for `parse` to fill in.
+pub fn sound() -> Defect
+    ensures result.position == 0;
+
+example sound() == Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0 };
+example sound() != Defect { what: Wrong::Nothing, position: 1, line: 0, column: 0 };
+
+/// Read a JSON text by the grammar of RFC 8259. A byte-order mark in front is passed over. Nothing
+/// is repaired: a malformed text is `Error::Format` with the position, and `d` says more. An
+/// object with the same key twice is malformed here, since readers do not agree on what it means.
+/// That is noticed at the end of the object, so that a fault before is reported first.
+/// `Error::Limit` for keys that were made to collide.
+pub fn parse(s: &[u8], limits: &Limits, d: &mut Defect) -> Result<Document, Error>
+    uses alloc;
+
+/// `parse` with the usual limits and no more than the position of a defect.
+pub fn read(s: &[u8]) -> Result<Document, Error>
+    uses alloc;
+
+/// Append a sentence about a defect, such as `line 3, character 17: a key has no colon`. Nothing
+/// is written when there is none.
+pub fn explain(b: &mut Buffer, d: &Defect)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example explain(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0 },
+);
+example explain(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0 },
+) forbids ();
+
+// A node that does not exist counts as `null` without parts in all functions below.
+
+pub fn kind(d: &Document, node: usize) -> Kind;
+
+/// The nodes in an array or object, in order.
+pub fn children(d: &Document, node: usize) -> Result<Vec<usize>, Error>
+    uses alloc;
+
+/// The value of a key in an object, and value `k` of an array or object, from 0 on. Both go
+/// through the values before it.
+pub fn member(d: &Document, node: usize, name: &[u8]) -> Option<usize>;
+
+pub fn item(d: &Document, node: usize, k: usize) -> Option<usize>;
+
+/// Whether a part of a path by RFC 6901, in which `~1` stands for `/` and `~0` for `~`, is this
+/// key.
+pub fn matches(part: &[u8], name: &[u8]) -> bool
+    ensures part.len() == 0 && name.len() > 0 ==> !result;
+
+example matches([97, 126, 49], [97, 47]) == true;
+example matches([], [97]) != true;
+
+/// The value at a path from `node` by the rules of RFC 6901, as in `/data/items/0/name`. `~1`
+/// stands for `/` in a key and `~0` for `~`. An empty path is `node` itself.
+pub fn at_path(d: &Document, node: usize, path: &[u8]) -> Option<usize>;
+
+/// The places of a text or the digits of a number, and of a key, in `d.bytes`.
+pub fn text(d: &Document, node: usize) -> Span
+    ensures result.start <= result.end && result.end <= d.bytes.len();
+
+pub fn key(d: &Document, node: usize) -> Span
+    ensures result.start <= result.end && result.end <= d.bytes.len();
+
+/// A number that is written without a point and an exponent and fits an `i64`.
+pub fn integer(d: &Document, node: usize) -> Option<i64>;
+
+/// The `f64` nearest to a number. One beyond the range of `f64` is infinite.
+pub fn real(d: &Document, node: usize) -> Option<f64>;
+
+pub fn boolean(d: &Document, node: usize) -> Option<bool>;
+
+/// How a document is laid out.
+#[derive(Copy)]
+pub struct Layout {
+    /// How many spaces deeper each level begins on a line of its own. 0 writes everything on one
+    /// line without spaces.
+    pub indent: usize,
+    /// Whether characters beyond ASCII are written as `\u` escapes.
+    pub ascii: bool,
+}
+
+/// Append the value at `node`. Numbers keep their digits. Reading it back gives the same document.
+pub fn write(b: &mut Buffer, d: &Document, node: usize, l: Layout)
+    uses alloc;

@@ -1,0 +1,301 @@
+use learn_failure::{Failure, silent};
+use learn_interventions::Teacher;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// The cases that the test programs of `induction`, `memory` and `representation` share with the
+// Rust harness in `differential/`. A case is a line of numbers in `cases.txt`. It says how to
+// draw the rows and gives the labelling function as a postfix program. Both languages build the
+// same observations from it, run their own learner, and write the same report.
+
+/// One case of `cases.txt`.
+pub struct Case {
+    pub id: u64,
+    pub output: u32,
+    /// What to break before learning, and where. See `panel`.
+    pub fault: u64,
+    pub place: u64,
+    /// The call at which the teacher itself reports a failure. 0 never does.
+    pub stop: u64,
+    pub rows: usize,
+    pub seed: u64,
+    pub probes: usize,
+    pub widths: Vec<u32>,
+    /// The labelling function: operations and their arguments, in turn. See `value`.
+    pub code: Vec<u64>,
+}
+
+/// The cases of a file.
+pub fn cases(text: &[u8]) -> Result<Vec<Case>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => text.len() == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+example cases([]) == Ok([]);
+example cases([]) != Ok(
+    [
+        Case {
+            id: 0,
+            output: 8,
+            fault: 0,
+            place: 0,
+            stop: 0,
+            rows: 0,
+            seed: 0,
+            probes: 0,
+            widths: [],
+            code: [],
+        },
+    ],
+);
+
+/// The observations of a case, and further rows to predict.
+pub struct Panel {
+    pub rows: Vec<Vec<u64>>,
+    pub widths: Vec<u32>,
+    pub labels: Vec<u64>,
+    pub probes: Vec<Vec<u64>>,
+}
+
+/// Draw the rows and label them. Then break something: `fault` 1 drops a label, 2 changes a
+/// width to `place >> 8`, 3 shortens a row, 4 and 5 put the largest word into a row and into the
+/// labels, 6 changes one bit of a label and 7 drops all widths. 8 and 9 are for `Asked`.
+/// 10 keeps one bit of every value and sets all bits of the last row, before the labelling.
+pub fn panel(case: &Case) -> Result<Panel, Failure>
+    uses alloc
+    ensures match result {
+        Ok(p) => case.fault == 7 ==> p.widths.len() == 0,
+        Err(_) => true,
+    };
+
+example panel(
+    Case {
+        id: 0,
+        output: 8,
+        fault: 7,
+        place: 0,
+        stop: 0,
+        rows: 0,
+        seed: 1,
+        probes: 0,
+        widths: [],
+        code: [],
+    },
+) == Ok(Panel { rows: [], widths: [], labels: [], probes: [] });
+example panel(
+    Case {
+        id: 0,
+        output: 8,
+        fault: 7,
+        place: 0,
+        stop: 0,
+        rows: 0,
+        seed: 1,
+        probes: 0,
+        widths: [],
+        code: [],
+    },
+) != Ok(Panel { rows: [], widths: [8], labels: [], probes: [] });
+
+/// xorshift64, the generator of the Rust crate's own tests.
+pub fn draw(state: &mut u64) -> u64
+    ensures result == state;
+
+example draw(1 => 1082269761) == 1082269761;
+example draw(1 => 1082269761) != 1;
+
+/// Mix a word into a digest.
+pub fn mix(h: u64, x: u64) -> u64
+    ensures h == x ==> result == 0;
+
+example mix(3, 3) == 0;
+example mix(3, 3) != 1;
+
+/// The labelling function on one row, all in wrapping words. The operations are 0 for the
+/// constant `arg`, 1 for a field or 0 when it is missing, then `+ - * / % & | ^` as 2 to 9 with
+/// 0 for a division by zero, `!` as 10, `< ==` as 11 and 12, a choice from three values as 13,
+/// `<< >>` by the remainder modulo 64 as 14 and 15, and `mix(arg, x)` as 16.
+pub fn value(code: &[u64], row: &[u64]) -> Result<u64, Failure>
+    uses alloc
+    ensures code.len() == 0 ==> is_err(result);
+
+example value([0, 7, 1, 1, 2, 0], [5, 6]) == Ok(13);
+example value([], [5, 6]) != Ok(13);
+
+/// The teacher that both languages run, with a digest of every question and answer. At call
+/// `place` it answers with the largest word when `fault` is 8, and with one bit changed when it
+/// is 9.
+pub struct Asked {
+    pub code: Vec<u64>,
+    pub stop: u64,
+    pub fault: u64,
+    pub place: u64,
+    pub calls: u64,
+    pub digest: u64,
+}
+
+example Asked::answer(
+    Asked { code: [0, 7], stop: 0, fault: 0, place: 0, calls: 0, digest: 5 } => Asked {
+        code: [0, 7],
+        stop: 0,
+        fault: 0,
+        place: 0,
+        calls: 1,
+        digest: 6018027433648440320,
+    },
+    [5],
+) == Ok(7);
+example Asked::answer(
+    Asked { code: [0, 7], stop: 0, fault: 0, place: 0, calls: 0, digest: 5 } => Asked {
+        code: [0, 7],
+        stop: 0,
+        fault: 0,
+        place: 0,
+        calls: 1,
+        digest: 0,
+    },
+    [5],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The teacher of a case.
+pub fn asked(case: &Case) -> Result<Asked, Failure>
+    uses alloc
+    ensures match result {
+        Ok(a) => a.calls == 0 && a.digest == 0,
+        Err(_) => true,
+    };
+
+example asked(
+    Case {
+        id: 0,
+        output: 8,
+        fault: 0,
+        place: 0,
+        stop: 3,
+        rows: 0,
+        seed: 1,
+        probes: 0,
+        widths: [],
+        code: [],
+    },
+) == Ok(Asked { code: [], stop: 3, fault: 0, place: 0, calls: 0, digest: 0 });
+example asked(
+    Case {
+        id: 0,
+        output: 8,
+        fault: 0,
+        place: 0,
+        stop: 3,
+        rows: 0,
+        seed: 1,
+        probes: 0,
+        widths: [],
+        code: [],
+    },
+) != Ok(Asked { code: [], stop: 3, fault: 0, place: 0, calls: 1, digest: 0 });
+
+/// Field names: `a0`, `a1`, `r.f2`, `a3` and so on.
+pub fn names(n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures n == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example names(0) == Ok([]);
+example names(0) != Ok([[65]]);
+
+/// Append the line of one case to the report that the golden file holds: the number of
+/// questions, their digest, the length and a digest of the report, and its first 100 bytes.
+pub fn line(out: &mut Buffer, id: u64, asked: &Asked, text: &[u8])
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example line(
+    Buffer { data: [], full: false } => Buffer {
+        data: [49, 32, 48, 32, 48, 32, 48, 32, 48, 32, 10],
+        full: false,
+    },
+    1,
+    Asked { code: [], stop: 0, fault: 0, place: 0, calls: 0, digest: 0 },
+    [],
+);
+example line(
+    Buffer { data: [1], full: false } => Buffer { data: [], full: false },
+    1,
+    Asked { code: [], stop: 0, fault: 0, place: 0, calls: 0, digest: 0 },
+    [],
+) forbids ();
+
+// What the test programs draw memories and representations with that no fit produced. The Rust
+// harness makes the same calls in `models.rs`.
+
+/// A number below `n`, or 0 when there is none.
+pub fn below(state: &mut u64, n: u64) -> u64
+    ensures n > 0 ==> result < n;
+
+example below(1 => 1082269761, 10) == 2;
+example below(1 => 1082269761, 10) != 10;
+
+/// The largest value of a width. Widths that no learner accepts take every word.
+pub fn mask(width: u32) -> u64
+    ensures width == 0 || width >= 64 ==> result == u64::MAX;
+
+example mask(64) == u64::MAX;
+example mask(0) != 1;
+
+/// A row of values that fit the widths. Cells are often zero, the largest value or small, and
+/// otherwise uniform.
+pub fn drawn(widths: &[u32], state: &mut u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => widths.len() == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+example drawn([], 1 => 1) == Ok([]);
+example drawn([], 1 => 1) != Ok([1]);
+
+/// A width of an answer: 8, 16, 32 or 64, and now and then one that no source type has.
+pub fn answer_width(state: &mut u64) -> u32
+    ensures result <= 65;
+
+example answer_width(2 => 2305985997667575939) == 16;
+example answer_width(2 => 2305985997667575939) != 66;
+
+/// A number from -2 to 5. A wild one is now and then up to 2^127 in size.
+pub fn number(state: &mut u64, wild: bool) -> i128
+    ensures !wild ==> -2 <= result && result <= 5;
+
+example number(1 => 1082269761, false) == -2;
+example number(1 => 1082269761, false) != 6;
+
+/// All numbers of a text.
+pub fn seeds(text: &[u8]) -> Result<Vec<u64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => text.len() == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+example seeds([]) == Ok([]);
+example seeds([]) != Ok([1]);
+
+/// Append the line of one drawn model: its seed, and the length and a digest of its report.
+pub fn entry(out: &mut Buffer, seed: u64, text: &[u8])
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example entry(
+    Buffer { data: [], full: false } => Buffer { data: [49, 32, 48, 32, 48, 10], full: false },
+    1,
+    [],
+);
+example entry(
+    Buffer { data: [1], full: false } => Buffer { data: [], full: false },
+    1,
+    [],
+) forbids ();

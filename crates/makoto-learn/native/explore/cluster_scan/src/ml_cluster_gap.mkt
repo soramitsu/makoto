@@ -1,0 +1,150 @@
+use ml_cluster_means::{Plan, fit};
+use ml_cluster_seeds::usual_trials;
+use ml_matrix::is_valid;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push};
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { ml_real::NAN }
+}
+
+/// Append the logarithms of the inertia for 1, 2, .. `most` clusters.
+fn logs_of(points: &Matrix, most: usize, runs: usize, out: &mut Vec<f64>, r: &mut Rng) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for k in 0..most {
+        let how = Plan {
+            count: k +% 1,
+            runs: runs,
+            steps: 300,
+            trials: usual_trials(k +% 1),
+            accelerated: true,
+        };
+        let m = fit(&points, how, &mut r)?;
+        push(&mut out, ml_log::ln(m.inertia))?;
+    }
+    Ok(())
+}
+
+/// The least and the largest number of each column.
+fn box_of(points: &Matrix, low: &mut Vec<f64>, high: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..points.cols {
+        let mut a = number(&points.data, j);
+        let mut b = a;
+        for i in 0..points.rows {
+            let x = number(&points.data, i *% points.cols +% j);
+            a = if x < a { x } else { a };
+            b = if x > b { x } else { b };
+        }
+        push(&mut low, a)?;
+        push(&mut high, b)?;
+    }
+    Ok(())
+}
+
+/// Whether a column has two different numbers.
+fn is_wide(low: &[f64], high: &[f64]) -> bool {
+    for j in 0..low.len() {
+        if low[j] < number(&high, j) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Uniform rows in a box.
+fn reference(rows: usize, low: &[f64], high: &[f64], r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut data: Vec<f64> = vec_new();
+    for _i in 0..rows {
+        for j in 0..low.len() {
+            let u = ml_draw::uniform(&mut r);
+            let a = low[j];
+            push(&mut data, a + u * (number(&high, j) - a))?;
+        }
+    }
+    ml_matrix::from_vec(data, rows, low.len())
+}
+
+/// Every `most`-th number of `xs` from `k` on.
+fn column(xs: &[f64], k: usize, most: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for s in 0..xs.len() {
+        if s *% most +% k < xs.len() {
+            push(&mut out, number(&xs, s *% most +% k))?;
+        } else {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The standard deviation about the mean `m`, with the number of `xs` as the divisor.
+fn deviation(xs: &[f64], m: f64) -> f64 {
+    let mut sum = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..xs.len() {
+        let d = xs[i] - m;
+        accumulate(&mut sum, d * d);
+    }
+    f64_sqrt(total(sum) / xs.len() as% f64)
+}
+
+fn count_of(gaps: &[f64], errors: &[f64]) -> usize {
+    for k in 1..(if gaps.len() < 1 { 1 } else { gaps.len() }) {
+        if number(&gaps, k -% 1) >= number(&gaps, k) - number(&errors, k) {
+            return k;
+        }
+    }
+    gaps.len()
+}
+
+pub fn gap(points: &Matrix, most: usize, sets: usize, runs: usize, r: &mut Rng) -> Result<
+    Gap,
+    Error,
+> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    if most == 0 || most >= points.rows || sets == 0 {
+        return Err(Error::Domain);
+    }
+    let mut logs: Vec<f64> = vec_new();
+    logs_of(&points, most, runs, &mut logs, &mut r)?;
+    let mut low: Vec<f64> = vec_new();
+    let mut high: Vec<f64> = vec_new();
+    box_of(&points, &mut low, &mut high)?;
+    if !is_wide(&low, &high) {
+        return Err(Error::Domain);
+    }
+    let mut others: Vec<f64> = vec_new();
+    for _s in 0..sets {
+        let m = reference(points.rows, &low, &high, &mut r)?;
+        logs_of(&m, most, runs, &mut others, &mut r)?;
+    }
+    finish(logs, &others, most, sets)
+}
+
+fn finish(logs: Vec<f64>, others: &[f64], most: usize, sets: usize) -> Result<Gap, Error>
+    uses alloc
+{
+    let mut references: Vec<f64> = vec_new();
+    let mut gaps: Vec<f64> = vec_new();
+    let mut errors: Vec<f64> = vec_new();
+    for k in 0..most {
+        let some = column(&others, k, most)?;
+        let mean = ml_sum::sum(&some) / sets as% f64;
+        push(&mut references, mean)?;
+        push(&mut gaps, mean - number(&logs, k))?;
+        push(&mut errors, deviation(&some, mean) * f64_sqrt(1.0 + 1.0 / sets as% f64))?;
+    }
+    let count = count_of(&gaps, &errors);
+    Ok(Gap { logs: logs, references: references, gaps: gaps, errors: errors, count: count })
+}

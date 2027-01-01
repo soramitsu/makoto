@@ -1,0 +1,99 @@
+use ml_error::Error;
+use ml_vec::{distinct, within};
+
+/// Divisions of the rows of a data set into rows to learn from and rows to test on, as lists of
+/// row numbers. The lists rise, and the contracts below say what every division keeps: no row is
+/// in both lists, so nothing that is learned from `train` has seen a row of `test`.
+
+/// One division.
+pub struct Split {
+    pub train: Vec<usize>,
+    pub test: Vec<usize>,
+}
+
+/// `a` and `b` have no element in common.
+pub spec fn apart(a: Seq<usize>, b: Seq<usize>) -> bool {
+    forall |i in 0..a.len()| forall |j in 0..b.len()| a[i] != b[j]
+}
+
+/// Every row of both lists is one of the rows 0 to `rows - 1`, none is repeated, and no row is in
+/// both lists.
+pub spec fn clean(s: Split, rows: int) -> bool {
+    within(s.train@, rows)
+        && within(s.test@, rows)
+        && distinct(s.train@)
+        && distinct(s.test@)
+        && apart(s.train@, s.test@)
+}
+
+/// The number of rows before row `n` whose entry in `of` is `k`.
+pub spec fn members(of: Seq<usize>, k: int, n: int) -> int
+    requires 0 <= n && n <= of.len()
+    decreases n
+{
+    if n <= 0 { 0 } else { members(of, k, n - 1) + (if of[n - 1] == k { 1 } else { 0 }) }
+}
+
+/// A way to divide the same rows several times, for the drivers of `ml_select_validate`.
+/// `ml_select_folds::Folds` and `ml_select_forward::Forward` are two. Implement it for another: the
+/// contract then makes the checker prove that no division tests on a row it learned from.
+pub trait Plan {
+    /// What `rows` returns.
+    spec fn size(p: Self) -> int;
+    /// The number of rows that are divided.
+    fn rows(&self) -> usize
+        ensures result == Self::size(self);
+    /// The number of divisions, 0 for a plan without rows.
+    fn splits(&self) -> usize
+        ensures Self::size(self) == 0 ==> result == 0;
+    /// Division `i`, counted from 0. `Error::Domain` when there is no such one.
+    fn split(&self, i: usize) -> Result<Split, Error>
+        uses alloc
+        ensures match result {
+            Ok(s) => clean(s, Self::size(self)),
+            Err(_) => true,
+        };
+}
+
+/// Divide the rows of `of` by their entry: those with `of[r] == k` are the test rows, and all
+/// others the training rows.
+///
+/// Together the lists have as many entries as there are rows. As they repeat no row and share
+/// none, every row is in one of them.
+pub fn divided(of: &[usize], k: usize) -> Result<Split, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => clean(s, of.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.train.len() + s.test.len() == of.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.test.len() == members(of@, k as int, of.len()),
+        Err(_) => true,
+    };
+
+example divided([1, 0, 1], 1) == Ok(Split { train: [1], test: [0, 2] });
+example divided([1, 0, 1], 1) != Ok(Split { train: [1, 2], test: [0, 2] });
+
+/// A division of some of the rows, given as a division `s` of their positions in `rows`. Entry `i`
+/// of its lists becomes `rows[i]`. Use it to divide the training rows of a division once more,
+/// for a choice that must not see the test rows. `Error::Domain` when a position is not below
+/// `rows.len()`.
+pub fn nested(rows: &[usize], s: &Split, ghost bound: int) -> Result<Split, Error>
+    uses alloc
+    requires within(rows@, bound) && distinct(rows@)
+    requires clean(s, rows.len())
+    ensures match result {
+        Ok(r) => clean(r, bound),
+        Err(_) => true,
+    };
+
+example nested([5, 7, 9], Split { train: [2], test: [0] }, 10) == Ok(
+    Split { train: [9], test: [5] },
+);
+example nested([5, 7, 9], Split { train: [2], test: [0] }, 10) != Ok(
+    Split { train: [9], test: [9] },
+);

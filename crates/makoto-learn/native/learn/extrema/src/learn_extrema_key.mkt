@@ -1,0 +1,75 @@
+use ml_real::{from_order_key, is_finite, order_key};
+
+const TOP: u128 = 0x80000000000000000000000000000000;
+
+const ONES: u128 = 0xffffffffffffffffffffffffffffffff;
+
+pub fn above(a: Key, b: Key) -> bool {
+    a.high > b.high || (a.high == b.high && a.low > b.low)
+}
+
+pub fn same(a: Key, b: Key) -> bool {
+    a.high == b.high && a.low == b.low
+}
+
+pub fn unsigned(x: u128) -> Key {
+    Key { high: 0, low: x }
+}
+
+pub fn signed(x: i128) -> Key {
+    if x >= 0 {
+        return Key { high: 0, low: TOP + (x as u128) };
+    }
+    Key { high: 0, low: (x + 0x7fffffffffffffffffffffffffffffff + 1) as u128 }
+}
+
+pub fn as_unsigned(key: Key) -> u128 {
+    key.low
+}
+
+pub fn as_signed(key: Key) -> i128 {
+    if key.low >= TOP {
+        return (key.low - TOP) as i128;
+    }
+    (key.low as i128) - 0x7fffffffffffffffffffffffffffffff - 1
+}
+
+pub fn number(x: f64) -> Option<Key> {
+    if !is_finite(x) {
+        return None;
+    }
+    if x == 0.0 {
+        return Some(signed(order_key(0.0) as i128));
+    }
+    Some(signed(order_key(x) as i128))
+}
+
+pub fn as_number(key: Key) -> f64 {
+    from_order_key((key.low ^ TOP) as% i64)
+}
+
+/// The number in the 15 bytes from `at`.
+fn leading(x: &[u8; 32], at: usize) -> u128
+    requires at <= 16
+    ensures result < 0x1000000000000000000000000000000
+{
+    let mut n: u128 = 0;
+    for i in 0..15usize {
+        n = (n *% 256) +% (x[at + i] as u128);
+    }
+    n % 0x1000000000000000000000000000000
+}
+
+pub fn bytes(x: &[u8; 32]) -> Key {
+    Key {
+        high: leading(&x, 0) * 256 + (x[15] as u128),
+        low: leading(&x, 16) * 256 + (x[31] as u128),
+    }
+}
+
+pub fn oriented(direction: Direction, key: Key) -> Key {
+    match direction {
+        Direction::Max => key,
+        Direction::Min => Key { high: key.high ^ ONES, low: key.low ^ ONES },
+    }
+}

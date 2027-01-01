@@ -1,0 +1,144 @@
+use ml_vec::row_fits;
+
+pub fn read_row(a: &[f64], rows: usize, cols: usize, i: usize, out: &mut [f64]) {
+    proof {
+        row_fits(i as int, rows as int, cols as int);
+    }
+    copy(&a[i * cols..i * cols + cols], &mut out);
+}
+
+pub fn write_row(a: &mut [f64], rows: usize, cols: usize, i: usize, x: &[f64]) {
+    proof {
+        row_fits(i as int, rows as int, cols as int);
+    }
+    copy(&x, &mut a[i * cols..i * cols + cols]);
+}
+
+pub fn read_column(a: &[f64], rows: usize, cols: usize, j: usize, out: &mut [f64]) {
+    for i in 0..rows {
+        out[i] = a[i * cols + j];
+    }
+}
+
+pub fn write_column(a: &mut [f64], rows: usize, cols: usize, j: usize, x: &[f64]) {
+    for i in 0..rows {
+        a[i * cols + j] = x[i];
+    }
+}
+
+pub fn write_diagonal(a: &mut [f64], rows: usize, cols: usize, d: &[f64]) {
+    for k in 0..d.len() {
+        a[k * cols + k] = d[k];
+    }
+}
+
+pub fn read_diagonal(a: &[f64], rows: usize, cols: usize, out: &mut [f64]) {
+    for k in 0..out.len() {
+        out[k] = a[k * cols + k];
+    }
+}
+
+pub fn copy(from: &[f64], to: &mut [f64]) {
+    let n = to.len();
+    if from.len() != n {
+        return;
+    }
+    for i in 0..n {
+        to[i] = from[i];
+    }
+}
+
+pub fn swap(x: &mut [f64], y: &mut [f64]) {
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for i in 0..n {
+        let t = x[i];
+        x[i] = y[i];
+        y[i] = t;
+    }
+}
+
+/// `i < k`, so the two loans are disjoint.
+fn swap_ordered(a: &mut [f64], rows: usize, cols: usize, i: usize, k: usize)
+    requires a.len() == rows * cols && i < k && k < rows
+{
+    proof {
+        row_fits(i as int, k as int, cols as int);
+        row_fits(k as int, rows as int, cols as int);
+    }
+    swap(&mut a[i * cols..i * cols + cols], &mut a[k * cols..k * cols + cols]);
+}
+
+pub fn swap_rows(a: &mut [f64], rows: usize, cols: usize, i: usize, k: usize) {
+    if i < k {
+        swap_ordered(&mut a, rows, cols, i, k);
+    } else if k < i {
+        swap_ordered(&mut a, rows, cols, k, i);
+    }
+}
+
+pub fn swap_columns(a: &mut [f64], rows: usize, cols: usize, j: usize, k: usize) {
+    for i in 0..rows {
+        let t = a[i * cols + j];
+        a[i * cols + j] = a[i * cols + k];
+        a[i * cols + k] = t;
+    }
+}
+
+/// Transpose the cells of rows `top..bottom` and columns `left..right`.
+fn transpose_tile(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    out: &mut [f64],
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+)
+    requires a.len() == rows * cols && out.len() == cols * rows
+    requires top <= bottom && bottom <= rows
+    requires left <= right && right <= cols
+{
+    for i in top..bottom {
+        for j in left..right {
+            proof {
+                cell_fits(i as int, j as int, rows as int, cols as int);
+                cell_fits(j as int, i as int, cols as int, rows as int);
+            }
+            out[j * rows + i] = a[i * cols + j];
+        }
+    }
+}
+
+const TILE: usize = 16;
+
+/// The end of the tile that starts at `at`.
+fn tile_end(at: usize, n: usize) -> usize
+    requires at < n
+    ensures at < result && result <= n
+{
+    if n - at > TILE { at + TILE } else { n }
+}
+
+pub fn transpose(a: &[f64], rows: usize, cols: usize, out: &mut [f64]) {
+    let mut top: usize = 0;
+    while top < rows
+        invariant top <= rows
+        decreases rows - top
+    {
+        let bottom = tile_end(top, rows);
+        let mut left: usize = 0;
+        while left < cols
+            invariant left <= cols
+            decreases cols - left
+        {
+            let right = tile_end(left, cols);
+            transpose_tile(&a, rows, cols, &mut out, top, bottom, left, right);
+            left = right;
+        }
+        top = bottom;
+    }
+}

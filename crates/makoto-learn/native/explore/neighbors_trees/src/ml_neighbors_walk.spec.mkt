@@ -1,0 +1,46 @@
+use ml_error::Error;
+use ml_neighbors_store::{Store, stored};
+use ml_neighbors_tree::{Tree, fits, grown};
+
+// Searches in a tree.
+//
+// A search keeps the nodes that it still has to look at on a stack, each with a bound: no point
+// of the node has a smaller total. It takes the last node, drops it when the bound is above the
+// limit of the search, scans it when it is a leaf, and otherwise puts its children on the
+// stack, the nearer one last. The limit is `ml_neighbors_kernel::reach` of the worst distance
+// that is still kept, so whatever is dropped is farther away than all of the answer.
+//
+// The loop ends because each step takes one node and a node is put on the stack once, by its
+// parent: there are at most as many steps as nodes, and that number is the bound of the loop.
+// The stack holds at most one node for each level besides the last two, and a tree is cut in
+// halves, so 64 places are enough for any number of points. A search that ran into either
+// bound, which a tree from `ml_neighbors_grow` does not, says so in its result.
+
+/// Offer the points of the tree to the `k` best of the query `q` (see `ml_neighbors_scan::scan`).
+/// The result is false when the search could not be completed.
+pub fn walk(
+    t: &Tree,
+    s: &Store,
+    q: &[f64],
+    skipped: usize,
+    ds: &mut [f64],
+    rows: &mut [usize],
+) -> bool
+    requires fits(t, s.dims as int) && t.nodes > 0 && stored(s) && q.len() == s.dims
+    requires ds.len() == rows.len() && ds.len() > 0
+    ensures ds.len() == old(ds).len()
+    ensures rows.len() == old(rows).len();
+
+/// Append the points of the tree that are at most `radius` from `q`, except that of row
+/// `skipped`. `Error::Limit` when the search could not be completed.
+pub fn walk_around(
+    t: &Tree,
+    s: &Store,
+    q: &[f64],
+    skipped: usize,
+    radius: f64,
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+    requires fits(t, s.dims as int) && t.nodes > 0 && stored(s) && q.len() == s.dims;

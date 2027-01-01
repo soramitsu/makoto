@@ -1,0 +1,215 @@
+use learn_divisor::fit_scale;
+use learn_failure::{made, plain, put};
+use learn_model_int::middle;
+use learn_regression::affine;
+use learn_regression_relu::relu_path;
+use learn_sample::Linear;
+use learn_tree_path::path;
+
+pub fn fit(rows: &[Sample], inputs: &[Bounds], output: Bounds, config: Config) -> Result<
+    Vec<Fit>,
+    Failure,
+> {
+    if rows.len() == 0 {
+        return Err(plain(Error::Domain));
+    }
+    family(&rows, &inputs, output, config)
+}
+
+fn family(rows: &[Sample], inputs: &[Bounds], output: Bounds, config: Config) -> Result<
+    Vec<Fit>,
+    Failure,
+>
+    uses alloc
+    requires rows.len() > 0
+{
+    let kind = config.architecture;
+    let all = kind == Architecture::Auto;
+    let mut out: Vec<Fit> = vec_new();
+    if all || kind == Architecture::Constant {
+        constants(&mut out, &rows)?;
+    }
+    if all || kind == Architecture::Scale {
+        scales(&mut out, &rows, &inputs, output, config.max_error)?;
+    }
+    if all || kind == Architecture::Affine {
+        let model = affine(&rows, output)?;
+        propose(&mut out, Architecture::Affine, 0, model)?;
+    }
+    if all || kind == Architecture::Tree {
+        trees(&mut out, &rows)?;
+    }
+    // Opt in explicitly. Keep ordinary auto searches and their costs stable.
+    if kind == Architecture::Conic {
+        let model = learn_conic::fit(&rows, &inputs)?;
+        propose(&mut out, Architecture::Conic, 2, model)?;
+    }
+    if kind == Architecture::Radial {
+        let model = learn_radial::fit(&rows, &inputs)?;
+        let capacity: usize = match model {
+            Some(Model::Radial(cut)) => cut.thresholds.len(),
+            _ => 0,
+        };
+        propose(&mut out, Architecture::Radial, capacity, model)?;
+    }
+    if kind == Architecture::Geometry {
+        oblique(&mut out, &rows)?;
+    }
+    if all || kind == Architecture::Relu {
+        rectified(&mut out, &rows, output)?;
+    }
+    if all || kind == Architecture::Deep {
+        layered(&mut out, &rows, &inputs, output)?;
+    }
+    Ok(out)
+}
+
+/// Add one proposal to the list.
+fn propose(
+    out: &mut Vec<Fit>,
+    architecture: Architecture,
+    capacity: usize,
+    model: Option<Model>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    put(
+        &mut out,
+        Fit { architecture: architecture, capacity: capacity, depth_limit: None, model: model },
+    )
+}
+
+const WIDTHS: [usize; 4] = [1, 2, 4, 8];
+
+fn rectified(out: &mut Vec<Fit>, rows: &[Sample], output: Bounds) -> Result<(), Failure>
+    uses alloc
+{
+    let widths: [usize; 4] = WIDTHS;
+    let mut path = relu_path(&rows, output, &widths)?;
+    for i in 0..4usize {
+        let mut model: Option<Model> = None;
+        for k in 0..path.len() {
+            if k < path.len() {
+                if path[k].width == widths[i] {
+                    let found = mem_replace(&mut path[k].model, Model::Constant(0));
+                    model = Some(found);
+                    break;
+                }
+            }
+        }
+        propose(&mut out, Architecture::Relu, widths[i], model)?;
+    }
+    Ok(())
+}
+
+fn layered(out: &mut Vec<Fit>, rows: &[Sample], inputs: &[Bounds], output: Bounds) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let mut path = learn_regression_deep::path(&rows, &inputs, output)?;
+    for i in 0..path.len() {
+        if i < path.len() {
+            let model = mem_replace(&mut path[i].model, None);
+            propose(&mut out, Architecture::Deep, i +% 2, model)?;
+        }
+    }
+    Ok(())
+}
+
+fn constants(out: &mut Vec<Fit>, rows: &[Sample]) -> Result<(), Failure>
+    uses alloc
+    requires rows.len() > 0
+{
+    let mut low: i64 = rows[0].y;
+    let mut high: i64 = low;
+    for i in 0..rows.len() {
+        if rows[i].y < low {
+            low = rows[i].y;
+        }
+        if rows[i].y > high {
+            high = rows[i].y;
+        }
+    }
+    propose(&mut out, Architecture::Constant, 0, Some(Model::Constant(middle(low, high))))
+}
+
+/// The least-error divisor of a `u16` input and a `u8` output. Other ranges get no proposal.
+fn scales(
+    out: &mut Vec<Fit>,
+    rows: &[Sample],
+    inputs: &[Bounds],
+    output: Bounds,
+    max_error: u32,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if inputs.len() != 1 || output != (Bounds { min: 0, max: 255 }) {
+        return Ok(());
+    }
+    if inputs[0] != (Bounds { min: 0, max: 65535 }) {
+        return Ok(());
+    }
+    let mut pairs: Vec<(u16, u8)> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut pairs, pair(&rows[i])?)?;
+    }
+    let budget: u8 = if max_error < 255 { max_error as u8 } else { 255 };
+    match fit_scale(&pairs, budget) {
+        Ok(d) => {
+            let form = Linear { bias: 0, weights: made(1, 1i64)? };
+            let model = Model::Affine { linear: form, divisor: d as i64 };
+            propose(&mut out, Architecture::Scale, 0, Some(model))
+        }
+        Err(e) => {
+            if e.kind == Error::Memory {
+                return Err(e);
+            }
+            propose(&mut out, Architecture::Scale, 0, None)
+        }
+    }
+}
+
+/// The only feature and the label. `search` has checked the ranges.
+fn pair(row: &Sample) -> Result<(u16, u8), Failure> {
+    if row.x.len() != 1 || row.y < 0 || row.y > 255 {
+        return Err(plain(Error::Shape));
+    }
+    let x: i64 = row.x[0];
+    if x < 0 || x > 65535 {
+        return Err(plain(Error::Shape));
+    }
+    Ok((x as u16, row.y as u8))
+}
+
+const DEPTHS: [usize; 6] = [1, 2, 3, 4, 6, 8];
+
+fn trees(out: &mut Vec<Fit>, rows: &[Sample]) -> Result<(), Failure>
+    uses alloc
+{
+    let depths: [usize; 6] = DEPTHS;
+    let grown = path(&rows, &depths)?;
+    for i in 0..grown.len() {
+        if i < 6 && i < grown.len() {
+            let tree = Model::Tree(grown[i].copied()?);
+            propose(&mut out, Architecture::Tree, DEPTHS[i], Some(tree))?;
+        }
+    }
+    Ok(())
+}
+
+fn oblique(out: &mut Vec<Fit>, rows: &[Sample]) -> Result<(), Failure>
+    uses alloc
+{
+    let depths: [usize; 6] = DEPTHS;
+    let grown = learn_oblique::path(&rows, &depths)?;
+    for i in 0..grown.len() {
+        if i < 6 && i < grown.len() {
+            let mut own = Model::Constant(0);
+            grown[i].copy_to(&mut own)?;
+            propose(&mut out, Architecture::Geometry, DEPTHS[i], Some(own))?;
+        }
+    }
+    Ok(())
+}

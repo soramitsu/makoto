@@ -1,0 +1,164 @@
+use ml_extended::{
+    exactly,
+    exp_extended,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    negated,
+    rounded,
+    times,
+    whole,
+};
+use ml_family_tables::{LN_SPREAD, SIXTH_PI_SQUARE};
+use ml_gamma::{ln_gamma_one, ln_gamma_pair};
+use ml_real::{INFINITY, power_of_two};
+use ml_special_tables::LN_2;
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+
+/// `2^512` and `512 ln 2` in parts whose first two are exact.
+const TWO_512: f64 = 1.3407807929942597e154;
+
+const TWO_400: f64 = 2.5822498780869086e120;
+
+pub fn is_place(location: f64) -> bool {
+    f64_abs(location) <= 1e100
+}
+
+pub fn standard(x: f64, location: f64, scale: f64) -> Pair {
+    if f64_abs(x) == INFINITY {
+        return exactly(x);
+    }
+    if f64_abs(x) > 1e200 {
+        // The location is less than 2^-300 of `x`.
+        return enlarged(pair_div(exactly(x / TWO_512), exactly(scale)));
+    }
+    let d = two_sum(x, -location);
+    let z = d.hi / scale;
+    if f64_abs(d.hi) < 1e-250 || f64_abs(z) < 1e-150 {
+        exactly(z)
+    } else {
+        pair_div(d, exactly(scale))
+    }
+}
+
+pub fn enlarged(z: Pair) -> Pair {
+    let r = times(z, TWO_512);
+    if f64_abs(r.hi) < INFINITY { r } else { exactly(r.hi) }
+}
+
+pub fn ln_ratio(d: Pair, scale: f64) -> Pair {
+    if d.hi > 0.5 * scale && d.hi < 2.0 * scale {
+        // The difference is exact, and its logarithm keeps its accuracy also close to 0.
+        return log1p_extended(pair_div(pair_add(d, exactly(-scale)), exactly(scale)));
+    }
+    if d.hi > 1e-180 && d.hi < 1e200 {
+        return ln_extended(pair_div(d, exactly(scale)));
+    }
+    let up: bool = d.hi < 1.0;
+    let r = pair_div(times(d, if up { TWO_512 } else { 1.0 / TWO_512 }), exactly(scale));
+    let n: f64 = if up { -512.0 } else { 512.0 };
+    let shift = pair_add(two_sum(n * LN_2[0], n * LN_2[1]), exactly(n * LN_2[2]));
+    pair_add(ln_extended(r), shift)
+}
+
+pub fn power(l: Pair) -> Pair {
+    if l.hi < -700.0 {
+        return exactly(0.0);
+    }
+    if l.hi > 710.0 {
+        return exactly(INFINITY);
+    }
+    let p = exp_extended(l);
+    // In two steps, because the largest numbers have an exponent whose power is infinite.
+    let t = times(times(p.value, power_of_two(p.exponent -% 2)), 4.0);
+    if t.hi == INFINITY { exactly(INFINITY) } else { t }
+}
+
+pub fn survival(t: Pair) -> Tail {
+    Tail { log: negated(t), factor: exactly(1.0) }
+}
+
+pub fn arrival(t: Pair, ln_t: Pair) -> Tail {
+    if ln_t.hi < -60.0 {
+        return Tail { log: ln_t, factor: exactly(1.0) };
+    }
+    if t.hi > 100.0 {
+        return whole(true);
+    }
+    Tail { log: exactly(0.0), factor: negated(expm1_extended(negated(t))) }
+}
+
+pub fn ln_minus_ln(p: f64) -> Pair {
+    ln_extended(negated(ln_extended(exactly(p))))
+}
+
+pub fn ln_minus_log1p(p: f64) -> Pair {
+    if p < 1e-150 {
+        return ln_extended(exactly(p));
+    }
+    ln_extended(negated(log1p_extended(exactly(-p))))
+}
+
+pub fn located(location: f64, scale: f64, z: Pair) -> f64 {
+    let size = f64_abs(z.hi);
+    if size == INFINITY {
+        return z.hi;
+    }
+    // A power of two that keeps the parts of the product within the range of binary64.
+    let k = if size > 1e150 { 1.0 / TWO_400 } else if size < 1e-150 { TWO_400 } else { 1.0 };
+    let p = pair_add(exactly(k * location), pair_mul(times(z, k), exactly(scale)));
+    // Without a negative zero.
+    0.0 + (p.hi + p.lo) / k
+}
+
+pub fn located_tail(location: f64, scale: f64, z: Tail, below: bool) -> f64 {
+    let sign: f64 = if below { -1.0 } else { 1.0 };
+    let f = pair_mul(z.factor, exactly(scale));
+    let size = z.log.hi + ln_extended(z.factor).hi + ln_extended(exactly(scale)).hi;
+    if !(f64_abs(size) < 650.0 && f64_abs(z.log.hi) < 690.0) {
+        // One of the two terms leaves no trace.
+        if size < 0.0 && location != 0.0 {
+            return location;
+        }
+        return sign * rounded(Tail { log: z.log, factor: f });
+    }
+    let p = pair_add(exactly(location), times(pair_mul(power(z.log), f), sign));
+    0.0 + (p.hi + p.lo)
+}
+
+pub fn ln_gamma_above(h: Pair) -> Pair {
+    if f64_abs(h.hi) <= 0.5 { ln_gamma_one(h) } else { ln_gamma_pair(pair_add(exactly(1.0), h)) }
+}
+
+pub fn ln_spread(h: Pair) -> Pair {
+    let x = h.hi;
+    if f64_abs(x) <= 0.125 {
+        let c = LN_SPREAD;
+        let mut s: f64 = 0.0;
+        for k in 0..35usize {
+            s = s * x + c[40 - k];
+        }
+        let mut p = pair_add(Pair { hi: c[4], lo: c[5] }, exactly(s * x));
+        p = pair_add(Pair { hi: c[2], lo: c[3] }, pair_mul(p, h));
+        return pair_add(Pair { hi: c[0], lo: c[1] }, pair_mul(p, h));
+    }
+    let d = pair_add(ln_gamma_above(times(h, 2.0)), times(ln_gamma_above(h), -2.0));
+    pair_div(pair_div(d, h), h)
+}
+
+pub fn power_variance(h: Pair) -> Tail {
+    if f64_abs(h.hi) < 1e-20 {
+        return Tail {
+            log: exactly(0.0),
+            factor: Pair { hi: SIXTH_PI_SQUARE[0], lo: SIXTH_PI_SQUARE[1] },
+        };
+    }
+    let square = pair_mul(h, h);
+    let twice = times(ln_gamma_above(h), 2.0);
+    let d = pair_mul(ln_spread(h), square);
+    if d.hi > 500.0 {
+        // The square of the mean leaves no trace.
+        return Tail { log: pair_add(twice, d), factor: pair_div(exactly(1.0), square) };
+    }
+    Tail { log: twice, factor: pair_div(expm1_extended(d), square) }
+}

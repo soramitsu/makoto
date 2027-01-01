@@ -1,0 +1,395 @@
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use parts::refuse;
+
+pub fn locals(rows: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let procs = array_offsets(&rows,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut count = 0usize;
+    for i in 0usize..procs.len() {
+        if i >= procs.len() { return None; }
+        let row = array_offsets(&rows,procs[i])?;
+        if row.len() != 3 { return None; }
+        let steps = array_offsets(&rows,row[2])?;
+        for j in 0usize..steps.len() {
+            if j >= steps.len() { return None; }
+            let step = array_offsets(&rows,steps[j])?;
+            if step.len() == 0 { return None; }
+            if !is_value(&rows,step[0],b"\"declare\"") { continue; }
+            if count > 0 { put(&mut out,b","); }
+            if count > 1000000 || row.len() != 3 { return None; }
+            count += 1;
+            put(&mut out,b"[");
+            put_json(&mut out,&rows,row[0])?;
+            put(&mut out,b",");
+            put_json(&mut out,&rows,steps[j])?;
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]\n");
+    let data = finish(out)?;
+    let id = hex(&data);
+    if !equal(&id,b"e095e3532cbd2a06a2cb08090c2650648a7c2db17847a5fa87028115d3a32f00") {
+        let mut text = writer();
+        put(&mut text,b"changed local declarations ");
+        number(&mut text,count as u64);
+        put(&mut text,b" ");
+        put(&mut text,&id);
+        let reason = finish(text)?;
+        refuse(&mut why,&reason)?;
+        return None;
+    }
+    let answer = copy(&id)?;
+    if answer.len() == 0 { return None; }
+    Some(answer)
+}
+
+// Sail doubles a z in the name of a C function.
+fn symbol(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"z");
+    for i in 0usize..name.len() {
+        if i >= name.len() { return None; }
+        put(&mut out,&name[i..i+1]);
+        if name[i] == 122 { put(&mut out,b"z"); }
+    }
+    finish(out)
+}
+
+fn hashed(code: &[u8], rows: &[[usize;4]], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..rows.len() {
+        let row = rows[i];
+        if row[0] > row[1] || row[1] > code.len() || row[2] > row[3] || row[3] > code.len() { return None; }
+        if equal(&code[row[0]..row[1]],&name) {
+            let id = hex(&code[row[2]..row[3]]);
+            return copy(&id);
+        }
+    }
+    None
+}
+
+// A saved row holds the digests of the Sail source and the older C body.
+fn recorded(reached: &[u8], source: usize, saved: &[u8], at: usize, body: &[u8]) -> Option<bool> uses alloc {
+    let row = array_offsets(&saved,at)?;
+    if row.len() != 2 { return None; }
+    let first = string(&saved,row[1])?;
+    Some(same_encoded(&reached,source,&saved,row[0]) && equal(&first,&body))
+}
+
+pub fn definitions(reached: &[u8], older: &[u8], newer: &[u8], saved: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let prior = std::c_tokens::definition_spans(&older,b"z")?;
+    let recent = std::c_tokens::definition_spans(&newer,b"z")?;
+    let sources = field(&reached,0,b"sail_sha256");
+    let mut out = writer();
+    put(&mut out,b"{");
+    for k in 0usize..2 {
+        let mut group = field(&reached,0,b"decoder");
+        let mut expected = field(&saved,0,b"decoder");
+        if k == 0 { put(&mut out,b"\"decoder\":{"); }
+        else {
+            group = field(&reached,0,b"execution");
+            expected = field(&saved,0,b"execution");
+            put(&mut out,b",\"execution\":{");
+        }
+        if group >= reached.len() || expected >= saved.len() || sources >= reached.len() { return None; }
+        let tags = member_offsets(&reached,group)?;
+        for i in 0usize..tags.len() {
+            if i >= tags.len() { return None; }
+            let tag = string(&reached,tags[i].key)?;
+            let name = string(&reached,tags[i].value)?;
+            let key = symbol(&name)?;
+            let source = field(&reached,sources,&name);
+            if source >= reached.len() { return None; }
+            let a = hashed(&older,&prior,&key)?;
+            let b = hashed(&newer,&recent,&key)?;
+            if recorded(&reached,source,&saved,field(&saved,expected,&tag),&a) != Some(true) {
+                let text = concat(b"wrong old body ",&key)?;
+                refuse(&mut why,&text)?;
+                return None;
+            }
+            if i > 0 { put(&mut out,b","); }
+            put_json(&mut out,&reached,tags[i].key)?;
+            put(&mut out,b":[\"");
+            put(&mut out,&key);
+            put(&mut out,b"\",");
+            put_json(&mut out,&reached,source)?;
+            put(&mut out,b",\"");
+            put(&mut out,&a);
+            put(&mut out,b"\",\"");
+            put(&mut out,&b);
+            put(&mut out,b"\"]");
+        }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn require(ok: bool, why: &mut Vec<u8>, reason: &[u8]) -> Option<()> uses alloc
+    ensures match result { Some(_) => ok, None => true, }
+{
+    if !ok { return refuse(&mut why,&reason); }
+    Some(())
+}
+
+fn text_at(doc: &[u8], path: &[u8], expected: &[u8]) -> bool uses alloc {
+    let at = match at_path(&doc,0,&path,0) { Some(p) => p, None => { return false; }, };
+    is_value(&doc,at,&expected)
+}
+
+fn length(doc: &[u8], object: usize, key: &[u8]) -> Option<usize> uses alloc {
+    std::json::count(&doc,field(&doc,object,&key))
+}
+
+fn sizes(doc: &[u8], groups: usize) -> bool uses alloc {
+    if length(&doc,0,b"groups") != Some(6) { return false; }
+    length(&doc,groups,b"tables") == Some(6) && length(&doc,groups,b"decoders") == Some(62) &&
+        length(&doc,groups,b"instructions") == Some(35) && length(&doc,groups,b"profiles") == Some(11) &&
+        length(&doc,groups,b"helpers") == Some(30) && length(&doc,groups,b"system") == Some(3)
+}
+
+// Classes of a comparison, in the order of their totals.
+fn class_of(doc: &[u8], at: usize) -> usize
+    ensures result <= 4
+{
+    if is_value(&doc,at,b"\"identical\"") { return 0; }
+    if is_value(&doc,at,b"\"lexical\"") { return 1; }
+    if is_value(&doc,at,b"\"other\"") { return 2; }
+    if is_value(&doc,at,b"\"renumbered\"") { return 3; }
+    4
+}
+
+fn class_name(k: usize) -> Option<Vec<u8>> uses alloc {
+    if k == 0 { return copy(b"identical"); }
+    if k == 1 { return copy(b"lexical"); }
+    if k == 2 { return copy(b"other"); }
+    copy(b"renumbered")
+}
+
+// A total is absent when it would be zero.
+fn totals(doc: &[u8], object: usize, counts: &[usize]) -> bool uses alloc {
+    if counts.len() != 4 { return false; }
+    let mut present = 0usize;
+    for k in 0usize..4 {
+        if counts[k] == 0 { continue; }
+        if present < 4 { present += 1; }
+        let name = match class_name(k) { Some(v) => v, None => { return false; }, };
+        let at = field(&doc,object,&name);
+        if unsigned(&doc,at) != Some(counts[k] as u64) { return false; }
+    }
+    std::json::count(&doc,object) == Some(present)
+}
+
+fn zeros() -> Option<Vec<usize>> uses alloc
+    ensures match result { Some(v) => v.len() == 4, None => true, }
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..4 {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,0usize);
+    }
+    if out.len() != 4 { return None; }
+    Some(out)
+}
+
+fn size_sum(doc: &[u8], all: usize, list: &[u8], total: &[u8]) -> bool uses alloc {
+    let n = match length(&doc,0,&list) { Some(v) => v, None => { return false; }, };
+    let sum = match unsigned(&doc,field(&doc,0,&total)) { Some(v) => v, None => { return false; }, };
+    all <= 4294967296 && n <= 4294967296 && (all+n) as u64 == sum
+}
+
+// Compare the selected definitions and both group totals with the
+// complete inventory.
+fn selection(record: &[u8], inventory: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let groups = field(&record,0,b"groups");
+    require(sizes(&record,groups),&mut why,b"different selected C functions")?;
+    let chosen = field(&record,0,b"definitions");
+    let table = std::json_object::index(&inventory,field(&inventory,0,b"definitions"))?;
+    let selected = std::json_object::index(&record,chosen)?;
+    let sections = member_offsets(&record,groups)?;
+    let mut names = pool();
+    let mut unique = true;
+    let mut listed = 0usize;
+    let mut agree = true;
+    let mut grouped = true;
+    let compared = field(&record,0,b"compared");
+    let covered = field(&inventory,0,b"groups");
+    for i in 0usize..sections.len() {
+        if i >= sections.len() { return None; }
+        let section = string(&record,sections[i].key)?;
+        let items = array_offsets(&record,sections[i].value)?;
+        let mut counts = zeros()?;
+        for j in 0usize..items.len() {
+            if j >= items.len() { return None; }
+            let name = string(&record,items[j])?;
+            if locate(&names,&name) != None { unique = false; }
+            intern(&mut names,&name)?;
+            if listed > 1000000 { return None; }
+            listed += 1;
+            let here = std::json_object::get(&selected,&name);
+            let there = std::json_object::get(&table,&name);
+            if here == None { unique = false; continue; }
+            if there == None { agree = false; continue; }
+            let a = here?;
+            let b = there?;
+            if !same_encoded(&record,a,&inventory,b) { agree = false; }
+            let k = class_of(&inventory,b);
+            if k < 4 && k < counts.len() && counts[k] < 1000000 { counts[k] = counts[k]+1; }
+        }
+        if !totals(&inventory,field(&inventory,covered,&section),&counts) { grouped = false; }
+    }
+    if std::json::count(&record,chosen) != Some(size(&names)) || size(&names) != listed { unique = false; }
+    if std::json::count(&inventory,covered) != Some(sections.len()) { grouped = false; }
+    if !same_encoded(&record,compared,&inventory,covered) { grouped = false; }
+    require(unique,&mut why,b"duplicate or missing selection")?;
+    complete(&inventory,&mut why)?;
+    require(agree,&mut why,b"different selected inventory")?;
+    require(grouped,&mut why,b"different inventory totals")
+}
+
+fn complete(inventory: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let at = field(&inventory,0,b"definitions");
+    let members = member_offsets(&inventory,at)?;
+    require(size_sum(&inventory,members.len(),b"removed",b"old") && size_sum(&inventory,members.len(),b"added",b"fresh"),
+            &mut why,b"different model size")?;
+    let mut counts = zeros()?;
+    let mut known = true;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let k = class_of(&inventory,members[i].value);
+        if k >= 4 || k >= counts.len() { known = false; continue; }
+        if counts[k] >= 1000000000 { return None; }
+        counts[k] = counts[k]+1;
+    }
+    require(known && totals(&inventory,field(&inventory,0,b"totals"),&counts),&mut why,b"unaccounted comparison result")
+}
+
+// The first column of the bindings and the selected names are one set.
+fn bound(record: &[u8], kind: &[u8], section: &[u8]) -> Option<bool> uses alloc {
+    let rows = member_offsets(&record,field(&record,field(&record,0,b"bindings"),&kind))?;
+    let items = array_offsets(&record,field(&record,field(&record,0,b"groups"),&section))?;
+    let mut names = pool();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let name = string(&record,items[i])?;
+        intern(&mut names,&name)?;
+    }
+    let mut seen = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&record,rows[i].value)?;
+        if row.len() == 0 { return None; }
+        let name = string(&record,row[0])?;
+        if locate(&names,&name) == None { return Some(false); }
+        intern(&mut seen,&name)?;
+    }
+    Some(size(&seen) == size(&names))
+}
+
+fn members(record: &[u8], object: usize, list: &[u8]) -> bool uses alloc {
+    let mut p = 0usize;
+    while p < list.len()
+        decreases list.len()-p
+    {
+        let w = match std::byte_fields::word(&list,p) { Some(s) => s, None => { break; }, };
+        if field(&record,object,&list[w.start..w.end]) >= record.len() { return false; }
+        p = w.next;
+    }
+    true
+}
+
+fn sources(record: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let model = copy(b"\"ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748\"")?;
+    require(text_at(&record,b"[\"new_sha256\"]",&model) &&
+            text_at(&record,b"[\"before\"]",b"\"f7e11ae2622b099bfe5211aa7c37e38b9a653afb\"") &&
+            text_at(&record,b"[\"after\"]",b"\"329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8\"") &&
+            text_at(&record,b"[\"observation_sha256\"]",
+                    b"\"e363125ebbc8d00dc4c035ea59af7eb546c1833448d442ffc655198365b9b5de\""),
+            &mut why,b"different Arm inputs")?;
+    let execution = bound(&record,b"execution",b"instructions")?;
+    let decoder = bound(&record,b"decoder",b"decoders")?;
+    require(execution && decoder,&mut why,b"incomplete body bindings")?;
+    let archive = at_path(&record,0,b"[\"recording\",\"binding\",\"archive\"]",0)?;
+    require(same(&record,archive,field(&record,0,b"old_sha256")) &&
+            text_at(&record,b"[\"recording\",\"binding\",\"current\"]",&model) &&
+            text_at(&record,b"[\"recording\",\"locations\"]",b"{\"15\":28,\"39\":2,\"40\":25}"),
+            &mut why,b"different location map")?;
+    let helpers = at_path(&record,0,b"[\"recording\",\"binding\",\"definitions\"]",0)?;
+    require(text_at(&record,b"[\"profiles\"]",
+                b"[\"0bcef248adc9b1daf7756e856cb67db60ce5f0a137efd4608c65691a41712474\",\"0bcef248adc9b1daf7756e856cb67db60ce5f0a137efd4608c65691a41712474\"]") &&
+            text_at(&record,b"[\"recording\",\"reference\"]",
+                b"\"ce8399dbdc6adb85e4df2b611af7b87b1d47066ed9067a74420af10d7f93b802\"") &&
+            members(&record,helpers,b"zBRBEBranch zSPEBranch zSPEBranch__1 zAddWithCarry zIsZero zinteger_subrange zConditionHolds"),
+            &mut why,b"unverified recording or arithmetic helper")
+}
+
+fn truth(record: &[u8], group: &[u8], key: &[u8]) -> bool uses alloc {
+    let at = field(&record,field(&record,0,&group),&key);
+    is_value(&record,at,b"true")
+}
+
+fn falsehood(record: &[u8], group: &[u8], key: &[u8]) -> bool uses alloc {
+    let at = field(&record,field(&record,0,&group),&key);
+    is_value(&record,at,b"false")
+}
+
+fn effects(record: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    require(same(&record,field(&record,0,b"sail"),field(&record,0,b"generated")) &&
+            truth(&record,b"sail",b"hint") && truth(&record,b"sail",b"reset") &&
+            falsehood(&record,b"prior",b"hint") && falsehood(&record,b"prior",b"reset"),
+            &mut why,b"mismatched profiles")?;
+    let context = field(&record,0,b"context");
+    let sail = field(&record,context,b"sail");
+    let bodies = field(&record,context,b"bodies");
+    let names = std::json::count(&record,bodies) == Some(7) &&
+        members(&record,bodies,b"TranslationRegime AArch64_GetS1TLBContext AArch64_TLBContextEL3 AArch64_TLBContextEL2 AArch64_TLBContextEL20 AArch64_TLBContextEL10 AArch64_GetTranslationStartInfo");
+    require(same(&record,sail,field(&record,context,b"generated")) &&
+            std::json::count(&record,field(&record,context,b"controls")) == Some(12) &&
+            std::json::count(&record,field(&record,sail,b"selections")) == Some(32) &&
+            std::json::count(&record,field(&record,sail,b"contexts")) == Some(80) && names,
+            &mut why,b"different context effects")?;
+    let address = field(&record,0,b"address");
+    let current = field(&record,address,b"current");
+    let earlier = field(&record,address,b"earlier");
+    require(same(&record,current,field(&record,address,b"output")) &&
+            same(&record,earlier,field(&record,address,b"snapshot")) && !same(&record,current,earlier),
+            &mut why,b"different wrapper observations")
+}
+
+pub fn verified(record: &[u8], inventory: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    // Other commands read these witnesses, but a report has to hold them.
+    if !members(&record,0,b"recorder protocol profile_paths profile_guards registers") { return None; }
+    selection(&record,&inventory,&mut why)?;
+    sources(&record,&mut why)?;
+    effects(&record,&mut why)?;
+    let mut out = writer();
+    put_json(&mut out,&inventory,field(&inventory,0,b"totals"))?;
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

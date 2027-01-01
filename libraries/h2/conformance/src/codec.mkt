@@ -1,0 +1,392 @@
+// HPACK, Huffman strings and frames: the vectors of RFC 7541, and random and
+// malformed input that the library and the reference must read alike.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use report::Report;
+use report::hex;
+use headers::Coder;
+use draws::Random;
+use draws::chance;
+use draws::below;
+use draws::between;
+use lists::add;
+use lists::at;
+use lists::built;
+
+/// The most bytes in a decoded list.
+const MOST: usize = 16384;
+
+/// Names and values to choose from, each a list of fields whose names count.
+struct Pools {
+    names: Vec<u8>,
+    name_count: usize,
+    values: Vec<u8>,
+    value_count: usize,
+}
+
+fn pools(coder: &Coder) -> Pools uses alloc {
+    let mut names = writer();
+    put(&mut names, &coder.statics);
+    let mut values = writer();
+    let mut value_count: usize = 6;
+    let mut start: usize = 0;
+    while start < coder.statics.len()
+        decreases coder.statics.len() - start
+    {
+        let f = at(&coder.statics, start);
+        if f.end > f.value {
+            add(&mut values, &coder.statics[f.value..f.end], b"");
+            value_count += 1;
+        }
+        start = f.end;
+    }
+    add(&mut names, b"grpc-status", b"");
+    add(&mut names, b"grpc-message", b"");
+    add(&mut names, b"content-type", b"");
+    add(&mut names, b"te", b"");
+    add(&mut names, b"x-request-id", b"");
+    add(&mut names, b"grpc-encoding", b"");
+    add(&mut names, b"x-niue-trace", b"");
+    add(&mut names, b"authorization", b"");
+    add(&mut names, b"user-agent", b"");
+    add(&mut values, b"application/grpc", b"");
+    add(&mut values, b"trailers", b"");
+    add(&mut values, b"0", b"");
+    add(&mut values, b"13", b"");
+    add(&mut values, b"gzip", b"");
+    add(&mut values, b"identity", b"");
+    let name_list = built(&mut names);
+    let value_list = built(&mut values);
+    return Pools { names: name_list, name_count: tables::STATIC + 9, values: value_list, value_count: value_count };
+}
+
+fn token() -> [u8; 40] { b"abcdefghijklmnopqrstuvwxyz0123456789-_.:" }
+
+fn printable(r: &mut Random, low: usize, high: usize) -> Vec<u8> uses alloc {
+    let mut alphabet = [0u8; 95];
+    for i in 0usize..95 { alphabet[i] = (32 + i) as u8; }
+    draws::bytes(&mut r, low, high, &alphabet)
+}
+
+/// The name of one of the `count` fields of a list.
+fn pick(r: &mut Random, list: &[u8], count: usize) -> Vec<u8> uses alloc {
+    let k = below(&mut r, count);
+    let start = tables::entry(&list, k);
+    let f = at(&list, start);
+    let mut out = writer();
+    put(&mut out, &list[f.name..f.value]);
+    built(&mut out)
+}
+
+fn random_name(r: &mut Random, p: &Pools) -> Vec<u8> uses alloc {
+    let known = chance(&mut r, draws::P40);
+    if known { return pick(&mut r, &p.names, p.name_count); }
+    let letters = token();
+    draws::bytes(&mut r, 1, 24, &letters)
+}
+
+fn random_value(r: &mut Random, p: &Pools) -> Vec<u8> uses alloc {
+    let x = draws::fraction(&mut r);
+    if x < draws::P30 { return pick(&mut r, &p.values, p.value_count); }
+    if x < draws::P80 { return printable(&mut r, 0, 40); }
+    if x < draws::P95 { return draws::bytes(&mut r, 0, 40, b""); }
+    printable(&mut r, 100, 1500)
+}
+
+/// One to twelve fields.
+fn random_list(r: &mut Random, p: &Pools) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    let count = between(&mut r, 1, 12);
+    for i in 0usize..count {
+        let name = random_name(&mut r, &p);
+        let value = random_value(&mut r, &p);
+        add(&mut out, &name, &value);
+    }
+    built(&mut out)
+}
+
+/// Compare an answer of the library with the reference's.
+fn agree(out: &mut Report, kind: usize, input: &[u8], want: &[u8], got: &[u8]) uses io, alloc {
+    if out.trace {
+        print_bytes(&want);
+        println();
+    }
+    if equal(&want, &got) {
+        report::check(&mut out, kind, true, b"");
+        return;
+    }
+    let mut text = writer();
+    hex(&mut text, &input);
+    put(&mut text, b"\n  want ");
+    put(&mut text, &want);
+    put(&mut text, b"\n  got  ");
+    put(&mut text, &got);
+    let message = built(&mut text);
+    report::check(&mut out, kind, false, &message);
+}
+
+fn known_blocks(out: &mut Report, coder: &Coder) uses io, alloc {
+    let mut theirs = hpack::new_table(4096);
+    let mut ours = tables::table(4096);
+    for i in 0usize..vectors::COUNT {
+        let facts = vectors::facts(i);
+        if facts.limit > 0 {
+            theirs = hpack::new_table(facts.limit);
+            ours = tables::table(facts.limit);
+        }
+        let block = vectors::block(i);
+        let fields = vectors::fields(i);
+        let entries = vectors::table(i);
+        let want = library::decoded(facts.size, &fields, &entries);
+        let got = library::decode(&mut out, &mut theirs, &block);
+        let reference = decoded(&coder, &mut ours, &block);
+        agree(&mut out, report::RFC, &block, &want, &got);
+        if !equal(&want, &reference) { report::check(&mut out, report::RFC, false, b"the reference is wrong"); }
+    }
+}
+
+/// The reference's answer for a header block.
+fn decoded(coder: &Coder, t: &mut tables::Table, block: &[u8]) -> Vec<u8> uses alloc {
+    let fields = headers::decode(&coder, &mut t, MOST, &block);
+    match fields {
+        Some(list) => library::decoded(tables::size(&t), &list, &t.entries),
+        None => {
+            let mut line = writer();
+            put(&mut line, b"rejected");
+            built(&mut line)
+        }
+    }
+}
+
+fn accepted(answer: &[u8]) -> bool { answer[0] == 111 }
+
+const TABLE_LIMITS: [usize; 6] = [4096, 4096, 256, 1024, 0, 100];
+
+/// Connections of one to six blocks. A block that the reference refuses ends
+/// one.
+fn random_blocks(out: &mut Report, coder: &Coder, p: &Pools, r: &mut Random, rounds: usize) uses io, alloc {
+    for i in 0usize..rounds {
+        let limits = TABLE_LIMITS;
+        let limit = draws::choice(&mut r, &limits);
+        let mut sender = tables::table(limit);
+        let mut ours = tables::table(limit);
+        let mut theirs = hpack::new_table(limit);
+        let count = between(&mut r, 1, 6);
+        for k in 0usize..count {
+            let fields = random_list(&mut r, &p);
+            let mut text = writer();
+            let updated = chance(&mut r, draws::P15);
+            if updated {
+                let size = between(&mut r, 0, limit);
+                headers::update(&mut sender, size, &mut text);
+                let again = chance(&mut r, draws::P30);
+                if again {
+                    let next = between(&mut r, 0, limit);
+                    headers::update(&mut sender, next, &mut text);
+                }
+            }
+            let body = headers::encode(&coder, &mut sender, &mut r, true, &fields);
+            put(&mut text, &body);
+            let block = built(&mut text);
+            let want = decoded(&coder, &mut ours, &block);
+            let got = library::decode(&mut out, &mut theirs, &block);
+            let fine = accepted(&want);
+            agree(&mut out, if fine { report::DECODE } else { report::DECODE_REJECTED }, &block, &want, &got);
+            if !fine { break; }
+        }
+    }
+}
+
+fn flip_bit(r: &mut Random, data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let done = std::bytes::append(&mut out, &data);
+    let i = below(&mut r, data.len());
+    let bit = below(&mut r, 8) as u32;
+    if done { out[i] = out[i] ^ (1u8 << bit); }
+    out
+}
+
+/// A string literal that ends in bad padding or the end symbol.
+fn bad_string(r: &mut Random) -> Vec<u8> uses alloc {
+    let k = below(&mut r, 4);
+    if k == 0 { return copied(b"\0\x85\x1f\xff\xff\xff\xff\x01a"); }
+    if k == 1 { return copied(b"\0\x82\x1f\0\x01a"); }
+    if k == 2 { return copied(b"\0\x82\x1f\xfe\x01a"); }
+    copied(b"\0\x83\x1f\xff\xff\x01a")
+}
+
+fn copied(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &data);
+    built(&mut out)
+}
+
+/// Damage a header block.
+fn damaged(r: &mut Random, block: &[u8]) -> Vec<u8> uses alloc {
+    let x = draws::fraction(&mut r);
+    if x < draws::P25 {
+        let keep = below(&mut r, block.len());
+        return copied(&block[0..keep]);
+    }
+    if x < draws::P50 { return flip_bit(&mut r, &block); }
+    if x < draws::P70 {
+        let part = draws::bytes(&mut r, 1, 4, b"");
+        let from = below(&mut r, block.len() + 1);
+        let end = below(&mut r, block.len() + 1);
+        let mut out = writer();
+        put(&mut out, &block[0..from]);
+        put(&mut out, &part);
+        let rest = if end < from { from } else { end };
+        put(&mut out, &block[rest..block.len()]);
+        return built(&mut out);
+    }
+    if x < draws::P85 { return draws::bytes(&mut r, 1, 40, b""); }
+    bad_string(&mut r)
+}
+
+fn malformed_blocks(out: &mut Report, coder: &Coder, p: &Pools, r: &mut Random, rounds: usize) uses io, alloc {
+    for i in 0usize..rounds {
+        let mut sender = tables::table(4096);
+        let fields = random_list(&mut r, &p);
+        let good = headers::encode(&coder, &mut sender, &mut r, true, &fields);
+        let block = damaged(&mut r, &good);
+        let mut ours = tables::table(4096);
+        let mut theirs = hpack::new_table(4096);
+        let want = decoded(&coder, &mut ours, &block);
+        let got = library::decode(&mut out, &mut theirs, &block);
+        let kind = if accepted(&want) { report::MALFORMED } else { report::MALFORMED_REJECTED };
+        agree(&mut out, kind, &block, &want, &got);
+    }
+}
+
+/// Whether a block of the library's encoder has a Huffman string.
+fn huffman_used(block: &[u8]) -> bool {
+    let mut start: usize = 0;
+    while start < block.len()
+        decreases block.len() - start
+    {
+        let b = block[start];
+        let mut strings: usize = 0;
+        let mut place = headers::Number { ok: false, value: 0, next: start };
+        if b >= 128 { place = headers::number(&block, start, 7); }
+        else if b >= 32 && b < 64 { place = headers::number(&block, start, 5); }
+        else {
+            place = headers::number(&block, start, if b >= 64 { 6 } else { 4 });
+            strings = if place.value == 0 { 2 } else { 1 };
+        }
+        for i in 0usize..strings {
+            if place.next >= block.len() || block[place.next] >= 128 { return true; }
+            place = headers::number(&block, place.next, 7);
+            place.next += place.value as usize;
+        }
+        if place.next <= start { return true; }
+        start = place.next;
+    }
+    false
+}
+
+/// The reference must read what the library writes, without table entries.
+fn encoded_lists(out: &mut Report, coder: &Coder, p: &Pools, r: &mut Random, rounds: usize) uses io, alloc {
+    for i in 0usize..rounds {
+        let fields = random_list(&mut r, &p);
+        let choices = [below(&mut r, 4) as u8];
+        let mut text = writer();
+        put(&mut text, &choices);
+        put(&mut text, &fields);
+        let call = built(&mut text);
+        let block = library::encode(&mut out, &call);
+        let mut ours = tables::table(4096);
+        let read = headers::decode(&coder, &mut ours, 1073741824, &block);
+        let same = match read { Some(list) => equal(&list, &fields), None => false };
+        let updated = choices[0] < 2 || block[0] == 32;
+        report::check(&mut out, report::ENCODE, same && updated && ours.entries.len() == 0, &call);
+        if choices[0] % 2 == 0 { report::check(&mut out, report::ENCODE_PLAIN, !huffman_used(&block), &call); }
+    }
+}
+
+/// Any bytes, or letters and digits.
+fn string(r: &mut Random) -> Vec<u8> uses alloc {
+    let any = chance(&mut r, draws::P50);
+    if any { return draws::bytes(&mut r, 0, 64, b""); }
+    let letters = token();
+    draws::bytes(&mut r, 0, 64, &letters)
+}
+
+fn huffman_strings(out: &mut Report, coder: &Coder, r: &mut Random, rounds: usize) uses io, alloc {
+    for i in 0usize..rounds {
+        let text = string(&mut r);
+        let packed = huffman_code::encode(&coder.code, &text);
+        let want = library::huffman_line(packed.len(), &packed);
+        let got = library::huffman_encode(&mut out, &text);
+        agree(&mut out, report::HUFFMAN, &text, &want, &got);
+        let junk = chance(&mut r, draws::P50);
+        if junk {
+            let bytes = draws::bytes(&mut r, 0, 12, b"");
+            huffman_string(&mut out, &coder, &bytes);
+        } else {
+            let mut flipped = false;
+            if packed.len() > 0 { flipped = chance(&mut r, draws::P50); }
+            if flipped {
+                let bytes = flip_bit(&mut r, &packed);
+                huffman_string(&mut out, &coder, &bytes);
+            } else {
+                huffman_string(&mut out, &coder, &packed);
+            }
+        }
+    }
+}
+
+fn huffman_string(out: &mut Report, coder: &Coder, data: &[u8]) uses io, alloc {
+    let got = library::huffman_decode(&mut out, &data);
+    let plain = huffman_code::decode(&coder.code, &data);
+    match plain {
+        Some(text) => {
+            let want = library::huffman_line(text.len(), &text);
+            agree(&mut out, report::HUFFMAN_VALID, &data, &want, &got);
+        }
+        None => { agree(&mut out, report::HUFFMAN_INVALID, &data, b"rejected", &got); }
+    }
+}
+
+const FRAME_KINDS: [usize; 11] = [0, 1, 1, 2, 3, 4, 6, 7, 8, 9, 250];
+
+fn random_frames(out: &mut Report, r: &mut Random, rounds: usize) uses io, alloc {
+    for i in 0usize..rounds {
+        let mut text = writer();
+        let count = between(&mut r, 0, 5);
+        for k in 0usize..count {
+            let kinds = FRAME_KINDS;
+            let kind = draws::choice(&mut r, &kinds);
+            let flags = below(&mut r, 256);
+            let payload = draws::bytes(&mut r, 0, 40, b"");
+            // The reserved bit may be set.
+            let stream = draws::bits(&mut r, 32);
+            frames::write(&mut text, kind as u8, flags as u8, stream as u32, &payload);
+        }
+        let more = chance(&mut r, draws::P30);
+        if more {
+            let tail = draws::bytes(&mut r, 0, 12, b"");
+            put(&mut text, &tail);
+        }
+        let data = built(&mut text);
+        let want = frames::describe(&data);
+        let got = library::frames(&mut out, &data);
+        agree(&mut out, report::FRAMES, &data, &want, &got);
+    }
+}
+
+pub fn run(out: &mut Report, seed: u32, rounds: usize) uses io, alloc {
+    let coder = headers::coder();
+    let sound = huffman_code::sound(&coder.code);
+    if !sound { report::check(&mut out, report::HUFFMAN, false, b"the reference's Huffman code is wrong"); }
+    let p = pools(&coder);
+    let mut r = draws::random(seed);
+    known_blocks(&mut out, &coder);
+    random_blocks(&mut out, &coder, &p, &mut r, rounds);
+    malformed_blocks(&mut out, &coder, &p, &mut r, 3 * rounds);
+    encoded_lists(&mut out, &coder, &p, &mut r, rounds);
+    huffman_strings(&mut out, &coder, &mut r, 2 * rounds);
+    random_frames(&mut out, &mut r, rounds);
+}

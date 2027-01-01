@@ -1,0 +1,63 @@
+use ml_error::Error;
+use ml_random::Rng;
+use ml_trees::Tree;
+use ml_trees_columns::{Columns, ordered};
+use ml_trees_tally::Tally;
+
+// The growth of one tree, for `ml_trees_cart` and for the forests.
+
+/// The largest depth, for a tree that is limited by its rows alone.
+pub const NO_LIMIT: usize = 18446744073709551615;
+
+/// When to stop, and which splits to try.
+#[derive(Copy)]
+pub struct Plan {
+    /// Nodes at this depth are leaves. The root has depth 0.
+    pub max_depth: usize,
+    /// A node with fewer rows than this is a leaf.
+    pub min_split: usize,
+    /// A split leaves at least this many rows on each side. 0 counts as 1.
+    pub min_leaf: usize,
+    /// A node whose best split lowers the impurity of the tree by less than this is a leaf.
+    pub min_decrease: f64,
+    /// How many columns are tried in a node. When there are more, they are drawn at random.
+    pub tries: usize,
+    /// Try one random threshold in a column in place of every threshold.
+    pub random_cuts: bool,
+}
+
+/// Grow a tree on the rows in `order`, which `ml_trees_columns::select` made for `kept` rows,
+/// with the weights and targets in `t`. `order` is rearranged.
+///
+/// Nodes are split in preorder. A node is a leaf when it is at the largest depth, when it has
+/// fewer than `min_split` or than twice `min_leaf` rows, when all its rows have one class or
+/// one target, or when no column that is tried has two different values in it (a missing value
+/// differs from a known one). Otherwise the columns are tried in increasing
+/// order. In each column the splits with the missing rows on the right come first, by
+/// increasing threshold, up to the one that parts the known from the missing rows. If there
+/// are missing rows, the splits with them on the left follow, by increasing threshold. The
+/// first split that no other one beats is taken, even when it lowers the impurity by nothing.
+///
+/// The threshold is the middle of the two neighbouring values among the rows of the node, or
+/// the lower one when the middle is rounded to the upper one. When no row of the node misses
+/// the value, later rows that do go to the side with the greater weight, and left when the
+/// weights are equal.
+///
+/// `r` is used only as follows. With `plan.tries` below the number of columns, a node that is
+/// not a leaf by its depth, its number of rows or its targets draws
+/// columns until that many of them have two different values in the node or none is left: the
+/// `i`-th draw takes the element at `i + below(cols - i)` of a list of the columns and swaps it
+/// to place `i`. The list starts as 0, 1, .. and is kept from node to node. Then, with
+/// `plan.random_cuts`, each of the columns in increasing order takes one threshold from
+/// `ml_draw::uniform_between` its least and its greatest value in the node, unless these are
+/// equal. The threshold is tried with the missing rows on the right and then on the left.
+pub fn grow(
+    c: &Columns,
+    order: &mut [u64],
+    kept: usize,
+    t: &mut Tally,
+    plan: &Plan,
+    r: &mut Rng,
+) -> Result<Tree, Error>
+    uses alloc
+    requires order.len() == c.cols * kept;

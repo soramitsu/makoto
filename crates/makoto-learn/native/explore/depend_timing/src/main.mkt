@@ -1,0 +1,410 @@
+// CPU times of the packages `depend_*` on normal data with the correlation 0.5^|i - j| between columns i and j.
+//
+//     depend_timing WHAT ROWS COLUMNS
+//
+//   data          the table alone, to subtract
+//   covariance    one shrunk covariance, weight by Ledoit and Wolf for the target Identity
+//   correlation   the same for the target Correlation
+//   pearson       ml_stats_correlation::correlations, to compare
+//   shrunk        correlation() with the weight 0, which is the same matrix
+//   pairwise      covariances from pairs with a tenth of the values missing, and the repair
+//   nearest       the nearest correlation matrix to random numbers, COLUMNS by COLUMNS
+//   partials      all partial correlations, `ml_depend_partials::partials`
+//   relations     the same with a probability for each pair
+//   graph         the graphs for 30 penalties and the choice by the extended criterion
+//   folds         the same with the choice by five folds
+//   screen        `ml_depend_screen::screen` with its default settings, every fifth column a category with four levels
+//   spearman, distance, xi, hoeffding, near, cells, maximal    one measure of the first two columns
+//   counts        mutual information of two categories with ten levels from their table
+//
+// Measure with `/usr/bin/time`. Another first argument, such as the directory that `run_tests.py` gives, runs all of them on
+// small data as a check that the program works.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_chi_squared;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_depend_cells;
+mod ml_depend_centred;
+mod ml_depend_columns;
+mod ml_depend_counts;
+mod ml_depend_covariance;
+mod ml_depend_details;
+mod ml_depend_first;
+mod ml_depend_graph;
+mod ml_depend_groups;
+mod ml_depend_hoeffding;
+mod ml_depend_maximal;
+mod ml_depend_measure;
+mod ml_depend_near;
+mod ml_depend_nearest;
+mod ml_depend_newton;
+mod ml_depend_pairwise;
+mod ml_depend_partial;
+mod ml_depend_partials;
+mod ml_depend_path;
+mod ml_depend_samples;
+mod ml_depend_screen;
+mod ml_depend_weight;
+mod ml_depend_xi;
+mod ml_draw;
+mod ml_eigen;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_gamma_distribution;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_infer;
+mod ml_infer_adjust;
+mod ml_infer_permutation;
+mod ml_infer_spread;
+mod ml_infer_statistic;
+mod ml_infer_tail;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_model_descent;
+mod ml_model_frame;
+mod ml_model_row;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_select;
+mod ml_select_folds;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_category;
+mod ml_stats_correlation;
+mod ml_stats_distance;
+mod ml_stats_groups;
+mod ml_stats_kendall;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_pairwise;
+mod ml_stats_pearson;
+mod ml_stats_products;
+mod ml_stats_quantile;
+mod ml_stats_rank;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_svd;
+mod ml_text;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+mod one_measure;
+
+use ml_depend_covariance::{Shrinkage, correlation, covariance};
+use ml_depend_nearest::{same_diagonal, search_default};
+use ml_depend_pairwise::{pairwise, repair_default};
+use ml_depend_samples::{model, normal_rows};
+use ml_depend_weight::{Rule, Target};
+use ml_draw::uniform_between;
+use ml_error::Error;
+use ml_files::argument;
+use ml_matrix::{Matrix, zeros};
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_stats_correlation::correlations;
+use ml_stats_category::contingency;
+use one_measure::{is_measure, value};
+use ml_depend_columns::{Column, of_codes, of_numbers};
+use ml_depend_counts::counted;
+use ml_depend_partials::{basis_default, partials, relations};
+use ml_depend_path::{Choice, graph};
+use ml_depend_screen::{effort, screen};
+use ml_infer_adjust::Adjustment;
+use ml_matrix::is_valid;
+use ml_matrix_cells::read_column;
+use ml_vec::{filled, push};
+use ml_stats_products::Measure;
+use ml_text::{equal, parse_uint};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let done = select();
+    match done {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+/// Say whether a search ended, so that no result goes unused.
+fn say(good: bool)
+    uses io
+{
+    if good {
+        print_bytes("ended\n");
+    } else {
+        print_bytes("not ended\n");
+    }
+}
+
+fn select() -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let word = argument(1)?;
+    let found = known(&word);
+    if found {
+        let a = argument(2)?;
+        let b = argument(3)?;
+        let rows = parse_uint(&a)?;
+        let cols = parse_uint(&b)?;
+        return run(&word, rows as usize, cols as usize);
+    }
+    print_bytes("small data\n");
+    run("data", 200, 5)?;
+    run("covariance", 200, 5)?;
+    run("correlation", 200, 5)?;
+    run("pearson", 200, 5)?;
+    run("shrunk", 200, 5)?;
+    run("pairwise", 200, 5)?;
+    run("nearest", 200, 5)?;
+    run("partials", 200, 5)?;
+    run("relations", 200, 5)?;
+    run("graph", 200, 5)?;
+    run("folds", 200, 5)?;
+    run("screen", 200, 5)?;
+    run("spearman", 200, 2)?;
+    run("distance", 200, 2)?;
+    run("xi", 200, 2)?;
+    run("hoeffding", 200, 2)?;
+    run("near", 200, 2)?;
+    run("cells", 200, 2)?;
+    run("maximal", 200, 2)?;
+    run("counts", 200, 2)
+}
+
+fn known(word: &[u8]) -> bool {
+    equal(&word, "data")
+        || equal(&word, "covariance")
+        || equal(&word, "correlation")
+        || equal(&word, "pearson")
+        || equal(&word, "shrunk")
+        || equal(&word, "pairwise")
+        || equal(&word, "nearest")
+        || is_graph(&word)
+        || equal(&word, "screen")
+        || equal(&word, "counts")
+        || is_measure(&word)
+}
+
+fn is_graph(word: &[u8]) -> bool {
+    equal(&word, "partials")
+        || equal(&word, "relations")
+        || equal(&word, "graph")
+        || equal(&word, "folds")
+}
+
+fn table(rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut r = seeded(1);
+    let c = model(1, cols)?;
+    let l = ml_cholesky::factor(&c)?;
+    normal_rows(&l, rows, &mut r)
+}
+
+fn run(word: &[u8], rows: usize, cols: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    if equal(&word, "nearest") {
+        return nearest(cols);
+    }
+    let x = table(rows, cols)?;
+    if is_graph(&word) {
+        return graphs(&word, &x);
+    }
+    if equal(&word, "screen") {
+        return screened(&x);
+    }
+    if equal(&word, "counts") {
+        return shared(&x);
+    }
+    if is_measure(&word) {
+        return measure(&word, &x);
+    }
+    if equal(&word, "covariance") || equal(&word, "correlation") {
+        let one = equal(&word, "correlation");
+        let o = Shrinkage {
+            target: if one { Target::Correlation } else { Target::Identity },
+            rule: Rule::LedoitWolf,
+            standardized: false,
+        };
+        let c = covariance(&x, o)?;
+        say(c.spectrum.converged);
+    }
+    if equal(&word, "pairwise") {
+        return gaps(x);
+    }
+    if equal(&word, "pearson") {
+        let c = correlations(&x, Measure::Pearson)?;
+        say(c.values.rows == cols);
+    }
+    if equal(&word, "shrunk") {
+        let o = Shrinkage { target: Target::Diagonal, rule: Rule::Fixed(0.0), standardized: true };
+        let c = correlation(&x, o)?;
+        say(c.values.rows == cols);
+    }
+    Ok(())
+}
+
+fn pierce(x: &mut [f64], r: &mut Rng) {
+    for k in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        let u = ml_draw::uniform(&mut r);
+        if u < 0.1 {
+            x[k] = NAN;
+        }
+    }
+}
+
+fn crooked(a: &mut [f64], n: usize, r: &mut Rng) {
+    for k in 0..a.len()
+        invariant a.len() == old(a).len()
+    {
+        let u = uniform_between(&mut r, -1.0, 1.0);
+        a[k] = if n > 0 && k / n == k % n { 1.0 } else { u };
+    }
+}
+
+fn gaps(x: Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut own = x;
+    let mut r = seeded(2);
+    pierce(&mut own.data, &mut r);
+    let p = pairwise(&own, repair_default())?;
+    say(p.converged);
+    Ok(())
+}
+
+fn nearest(n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut a = zeros(n, n)?;
+    let mut r = seeded(3);
+    crooked(&mut a.data, n, &mut r);
+    let d = same_diagonal(&a, search_default())?;
+    say(d.converged);
+    Ok(())
+}
+
+fn graphs(word: &[u8], x: &Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    if equal(&word, "graph") || equal(&word, "folds") {
+        let how = if equal(&word, "graph") { Choice::Extended(0.5) } else { Choice::Folds(5, 1) };
+        let g = graph(&x, how)?;
+        say(g.path.converged);
+        return Ok(());
+    }
+    let p = partials(&x, basis_default())?;
+    if equal(&word, "relations") {
+        let r = relations(&p, Adjustment::Holm)?;
+        say(r.len() > 0);
+        return Ok(());
+    }
+    say(p.used == x.rows);
+    Ok(())
+}
+
+fn column(x: &Matrix, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = filled(x.rows, 0.0)?;
+    if j < x.cols && is_valid(&x) {
+        read_column(&x.data, x.rows, x.cols, j, &mut v);
+    }
+    Ok(v)
+}
+
+fn measure(word: &[u8], x: &Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    let a = column(&x, 0)?;
+    let b = column(&x, 1)?;
+    let v = value(&word, &a, &b)?;
+    say(v == v);
+    Ok(())
+}
+
+/// The codes of a normal variable in `levels` levels.
+fn coded(v: &[f64], levels: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..v.len() {
+        let u = ml_real::clamp((v[i] + 2.0) / 4.0, 0.0, 0.999) * (levels as% f64);
+        push(&mut out, u as% usize)?;
+    }
+    Ok(out)
+}
+
+fn shared(x: &Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    let u = column(&x, 0)?;
+    let v = column(&x, 1)?;
+    let a = coded(&u, 10)?;
+    let b = coded(&v, 10)?;
+    let t = contingency(&a, 10, &b, 10)?;
+    let c = counted(&t)?;
+    say(c.plugin >= 0.0);
+    Ok(())
+}
+
+fn screened(x: &Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut columns: Vec<Column> = vec_new();
+    for j in 0..x.cols {
+        let v = column(&x, j)?;
+        if j % 5 == 4 {
+            let c = coded(&v, 4)?;
+            push(&mut columns, of_codes(c, 4))?;
+        } else {
+            push(&mut columns, of_numbers(v))?;
+        }
+    }
+    let s = screen(&columns, effort())?;
+    say(s.pairs.len() > 0);
+    Ok(())
+}

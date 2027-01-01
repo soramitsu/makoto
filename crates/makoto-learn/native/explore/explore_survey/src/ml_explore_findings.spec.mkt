@@ -1,0 +1,107 @@
+use ml_buffer::Buffer;
+use ml_delimited_cells::Notes;
+use ml_error::Error;
+use ml_explore_copies::Copy;
+use ml_explore_survey::Survey;
+
+/// What stands out in a table, in the order in which it matters.
+
+#[derive(Copy)]
+pub enum Kind {
+    /// A column is text only because a few of its cells are no numbers.
+    Spoiled,
+    /// A column follows from another one, or from two others.
+    Copied,
+    Added,
+    /// A linear correlation rests on a few rows.
+    Carried,
+    /// Two columns go together.
+    Related,
+    /// Whether a column has a value goes with another column, or with the gaps of another one.
+    Gapped,
+    /// A few values of a column are far from the rest and move its mean or its spread.
+    Far,
+    /// Rows occur more than once.
+    Repeated,
+    /// A column has no value in many rows, or in none.
+    Missing,
+    /// A column has the same value in all rows, or in almost all.
+    Constant,
+    /// Three or more columns all go with each other.
+    Together,
+    /// Several rules flag some rows.
+    Strange,
+    /// The rows have groups.
+    Grouped,
+    /// A column has more than one peak.
+    Peaked,
+    /// A few components hold much of the variance of many columns.
+    Condensed,
+}
+
+#[derive(Copy)]
+pub struct Finding {
+    pub kind: Kind,
+    /// How much it matters, from 0 to 1. See `findings`.
+    pub weight: f64,
+    /// The place of what was found: a column, or a place in `copies`, `sums`, `weighed`, `pairs.pairs`,
+    /// `blocks` or `shape.peaks` of the survey. 0 for what a table has only once.
+    pub at: usize,
+}
+
+/// The largest adjusted probability of a finding about two columns, and its least strength. What is
+/// weaker is not called a finding however small its probability.
+pub const LEVEL: f64 = 0.05;
+pub const WEAKEST: f64 = 0.1;
+
+/// The findings with their weights, by these rules, from the largest weight down:
+///
+/// - `Spoiled`: at least four fifths of the cells and five of them are numbers. 0.97
+/// - `Copied`: 0.95 for a copy, 0.9 for a straight line and 0.85 otherwise. `Added`: 0.9
+/// - `Carried`: up to `carriers` rows carry a correlation of at least 0.5 that is at least 0.2 above
+///   that of the ranks. Its magnitude
+/// - `Related`: the adjusted probability is at most `LEVEL` and the strength at least `WEAKEST`. The
+///   strength. A pair that belongs to a sum or product is left out, because that says it already, and so
+///   is one inside a block
+/// - `Together`: a block (`ml_explore_blocks`). Its largest correlation
+/// - `Gapped`: the same for a pair with a question about gaps
+/// - `Far`: `ml_explore_summary::disagree`. 1 less the ratio of the robust deviation to the standard
+///   deviation, times 0.6 for up to 3 values or a fiftieth of them, which may be mistakes, and times 0.3
+///   for more, which are the nature of the column. At least 0.1. 0.8 when there are three or more and all
+///   are the same number, which then may stand for a missing value
+/// - `Repeated`: some column has more different values than half of the rows, so that no two rows need
+///   be alike. 0.3 and up to 0.6 more by their share
+/// - `Missing`: at least a fifth of the cells. Four fifths of their share
+/// - `Grouped`: the dip test finds more than one peak in a component. 0.5 and 0.4 times the mean silhouette
+/// - `Strange`: a row stands out by the rules of `ml_explore_strange`. 0.55 when the first row in the list is not simply one
+///   with a single number far away, which `Far` says as well, and 0.25 otherwise, and then no more than nine tenths of the weight of `Far` for
+///   this column. Half of that for more than 3 rows and a fiftieth of all, which are then the nature of the table
+/// - `Peaked`: an adjusted probability of at most `LEVEL` for the dip. 0.35, and up to 0.5 more by the part of
+///   the variance between the two sides of the cut that is above the 0.75 of uniform numbers. No more than
+///   nine tenths of the weight of `Grouped`, because the groups explain the peaks
+/// - `Condensed`: from 4 columns on, when at most half as many components exceed the noise and a pair of
+///   columns is a finding. Half of their share of the variance
+/// - `Constant`: 0.4 for one value and 0.3 for one that at least 19 of 20 rows have
+///
+/// Findings of one weight stay in the order of this list and of the columns. `notes` are those of the
+/// reader, one for each column, or nothing.
+pub fn findings(s: &Survey, notes: &[Notes], rows: usize) -> Result<Vec<Finding>, Error>
+    uses alloc;
+
+/// Whether one of two columns is the sum or the product of the other one and a third.
+pub fn explained(sums: &[Copy], a: usize, b: usize) -> bool;
+
+/// The word for a kind in files: `spoiled`, `copied`, `added`, `carried`, `related`, `gapped`,
+/// `far`, `repeated`, `missing`, `constant`, `together`, `strange`, `grouped`, `peaked` or `condensed`.
+pub fn put_kind(b: &mut Buffer, k: Kind)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_kind(
+    Buffer { data: [], full: false } => Buffer { data: [102, 97, 114], full: false },
+    Kind::Far,
+);
+example put_kind(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Kind::Far,
+) forbids ();

@@ -1,0 +1,112 @@
+mod ml_check;
+mod ml_error;
+mod ml_matrix;
+mod ml_model_additive;
+mod ml_model_choice;
+mod ml_model_family;
+mod ml_model_terms;
+mod ml_real;
+mod ml_vec;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_model_additive::{curve, defaults, fit};
+use ml_model_choice::factor;
+use ml_model_family::Family;
+use ml_model_terms::Part;
+use ml_real::{INFINITY, NAN};
+use ml_vec::copied;
+
+fn emit(x: f64)
+    uses io
+{
+    print_str(" ");
+    print_uint(f64_to_bits(x));
+}
+
+fn check(r: &mut Report) -> Result<(), Error>
+    uses alloc, io
+{
+    // A centred line with information 2, zero intercept and zero slope.
+    let data = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
+    let x = ml_matrix::from_vec(copied(&data)?, 8, 1)?;
+    let y = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let parts = [Part::Line(0)];
+    let none: [f64; 0] = [];
+    let o = defaults(Family::Binomial);
+    let f = fit(&parts, &x, &y, &none, &none, &none, &o)?;
+    let xs = [-1.0, 0.0, 1.0];
+    let levels = [
+        5e-324,
+        1e-323,
+        2e-323,
+        1e-310,
+        1e-300,
+        1e-200,
+        1e-60,
+        1e-30,
+        1e-18,
+        1e-16,
+        1e-15,
+        1e-10,
+        0.001,
+        0.1,
+        0.25,
+        0.49999999999999994,
+        0.5,
+        0.5000000000000001,
+        0.9,
+        0.95,
+        0.99,
+        0.999999,
+        0.9999999999999997,
+        0.9999999999999998,
+        0.9999999999999999,
+    ];
+    let df = [1.0, 2.0, 4.0, 6.0, 12.0, INFINITY];
+    for i in 0..levels.len() {
+        let c = levels[i];
+        let b = curve(&f, 0, &xs, c, false)?;
+        print_str("level");
+        emit(c);
+        for j in 0..df.len() {
+            emit(factor(c, df[j]));
+        }
+        emit(b.factor);
+        for j in 0..b.low.len() {
+            emit(b.low[j]);
+        }
+        for j in 0..b.high.len() {
+            emit(b.high[j]);
+        }
+        println();
+    }
+    let wrong = [-1.0, 0.0, 1.0, INFINITY, NAN];
+    for i in 0..wrong.len() {
+        r.expect("invalid interval level", ml_real::is_nan(factor(wrong[i], 4.0)));
+        r.expect(
+            "invalid curve level",
+            match curve(&f, 0, &xs, wrong[i], false) {
+                Err(Error::Domain) => true,
+                _ => false,
+            },
+        );
+    }
+    let bad_df = [-1.0, 0.0, NAN];
+    for i in 0..bad_df.len() {
+        r.expect("invalid residual freedom", ml_real::is_nan(factor(0.25, bad_df[i])));
+        r.expect("invalid residual freedom", ml_real::is_nan(factor(0.75, bad_df[i])));
+    }
+    Ok(())
+}
+
+fn main() -> u8
+    uses alloc, io
+{
+    let mut r = Report::new();
+    let done = check(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => ml_error::status(e),
+    }
+}

@@ -1,0 +1,105 @@
+use ml_real::INFINITY;
+use ml_vec::{copied, push};
+
+fn sample(lower: Vec<f64>, upper: Vec<f64>, missing: usize) -> Sample {
+    Sample {
+        lower: lower,
+        upper: upper,
+        weights: vec_new(),
+        from: -INFINITY,
+        to: INFINITY,
+        missing: missing,
+    }
+}
+
+pub fn exact(xs: &[f64]) -> Result<Sample, Error> {
+    if xs.len() == 0 {
+        return Err(Error::Domain);
+    }
+    for i in 0..xs.len() {
+        if !(f64_abs(xs[i]) < INFINITY) {
+            return Err(Error::Domain);
+        }
+    }
+    let lower = copied(&xs)?;
+    let upper = copied(&xs)?;
+    Ok(sample(lower, upper, 0))
+}
+
+pub fn exact_present(xs: &[f64]) -> Result<Sample, Error> {
+    let mut kept: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            push(&mut kept, xs[i])?;
+        }
+    }
+    let mut s = exact(&kept)?;
+    s.missing = xs.len() -% kept.len();
+    Ok(s)
+}
+
+/// Whether two limits say something and agree with each other.
+fn sensible(a: f64, b: f64) -> bool {
+    if a == b {
+        return f64_abs(a) < INFINITY;
+    }
+    a < b && (a > -INFINITY || b < INFINITY)
+}
+
+pub fn between(lower: &[f64], upper: &[f64]) -> Result<Sample, Error> {
+    if lower.len() != upper.len() {
+        return Err(Error::Shape);
+    }
+    if lower.len() == 0 {
+        return Err(Error::Domain);
+    }
+    for i in 0..lower.len() {
+        if i < upper.len() && !sensible(lower[i], upper[i]) {
+            return Err(Error::Domain);
+        }
+    }
+    let a = copied(&lower)?;
+    let b = copied(&upper)?;
+    Ok(sample(a, b, 0))
+}
+
+pub fn weighted(s: Sample, ws: &[f64]) -> Result<Sample, Error> {
+    if ws.len() != s.lower.len() {
+        return Err(Error::Shape);
+    }
+    let mut any: bool = false;
+    for i in 0..ws.len() {
+        if !(ws[i] >= 0.0 && ws[i] < INFINITY) {
+            return Err(Error::Domain);
+        }
+        any = any || ws[i] > 0.0;
+    }
+    if !any {
+        return Err(Error::Domain);
+    }
+    let kept = copied(&ws)?;
+    let mut r = s;
+    r.weights = kept;
+    Ok(r)
+}
+
+/// Whether an observation can come from the range. An interval may touch its limits, and a
+/// number must lie above the lower one.
+fn inside(a: f64, b: f64, from: f64, to: f64) -> bool {
+    if a == b { a > from && a <= to } else { a >= from && b <= to }
+}
+
+pub fn truncated(s: Sample, from: f64, to: f64) -> Result<Sample, Error> {
+    if !(from < to) {
+        return Err(Error::Domain);
+    }
+    for i in 0..s.lower.len() {
+        if i < s.lower.len() && i < s.upper.len() && !inside(s.lower[i], s.upper[i], from, to) {
+            return Err(Error::Domain);
+        }
+    }
+    let mut r = s;
+    r.from = from;
+    r.to = to;
+    Ok(r)
+}

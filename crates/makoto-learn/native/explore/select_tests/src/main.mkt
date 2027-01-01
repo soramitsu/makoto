@@ -1,0 +1,906 @@
+// Checks of `ml_select`.
+//
+//     select_tests DIRECTORY    check a few cases with known answers
+//     select_tests < REQUESTS   answer requests, which `verify.py` compares
+//
+// A request is its number, the count of its words and the words, each word a big-endian number of
+// eight bytes. The answer is the count of its words and the words.
+
+mod ml_check;
+mod ml_error;
+mod ml_matrix;
+mod ml_random;
+mod ml_select;
+mod ml_select_folds;
+mod ml_select_forward;
+mod ml_select_groups;
+mod ml_select_holdout;
+mod ml_select_impute;
+mod ml_select_measure;
+mod ml_select_scaling;
+mod ml_select_search;
+mod ml_select_transform;
+mod ml_select_validate;
+mod ml_sort;
+mod ml_sum;
+mod ml_vec;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, from_vec, zeros};
+use ml_random::{Rng, seeded};
+use ml_select::{Plan, Split, clean, nested};
+use ml_select_folds::{
+    Folds,
+    folds_of,
+    k_fold,
+    leave_one_out,
+    repeated_k_fold,
+    repeated_stratified_k_fold,
+    stratified_k_fold,
+};
+use ml_select_forward::forward;
+use ml_select_groups::{grouped_k_fold, numbered};
+use ml_select_holdout::{holdout, share_of, stratified_holdout};
+use ml_select_impute::{Fill, filling};
+use ml_select_measure::{Measure, measure};
+use ml_select_scaling::{Divisor, Scaling, standard};
+use ml_select_search::{Range, Trials, Tunable, grid, random_points, search, steps};
+use ml_select_transform::Transform;
+use ml_select_validate::{Model, Validation, held_out, summarized, validate, within_training};
+use ml_vec::{distinct, filled, identity, push, within};
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 && serve() {
+        return 0;
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The next word of the input, or `None` at its end.
+fn next_word() -> Option<u64>
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        match read_byte() {
+            Some(d) => {
+                b = (b <<% 8) | (d as u64);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    Some(b)
+}
+
+fn show_word(x: u64)
+    uses io
+{
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((x >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}
+
+/// Answer requests until the input ends. False when there was none.
+fn serve() -> bool
+    uses io, alloc
+{
+    let mut any: bool = false;
+    for _request in 0..u64::MAX {
+        match next_word() {
+            None => {
+                return any;
+            }
+            Some(op) => {
+                any = true;
+                let words = arguments();
+                match words {
+                    Ok(w) => respond(op, &w),
+                    Err(_) => show_word(0),
+                }
+            }
+        }
+    }
+    any
+}
+
+fn arguments() -> Result<Vec<u64>, Error>
+    uses io, alloc
+{
+    let mut w: Vec<u64> = vec_new();
+    match next_word() {
+        None => {}
+        Some(n) => {
+            for _i in 0..n {
+                match next_word() {
+                    Some(x) => push(&mut w, x)?,
+                    None => {
+                        return Ok(w);
+                    }
+                }
+            }
+        }
+    }
+    Ok(w)
+}
+
+fn respond(op: u64, w: &[u64])
+    uses io, alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    let done = answer(op, &w, &mut out);
+    match done {
+        Ok(_) => {
+            show_word(out.len() as u64);
+            for i in 0..out.len() {
+                show_word(out[i]);
+            }
+        }
+        Err(_) => show_word(0),
+    }
+}
+
+fn answer(op: u64, w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    if op == 1 {
+        return of_folds(&w, &mut out);
+    }
+    if op == 2 {
+        return of_holdout(&w, &mut out);
+    }
+    if op == 3 {
+        return of_forward(&w, &mut out);
+    }
+    if op == 4 {
+        return of_keys(&w, &mut out);
+    }
+    if op == 5 {
+        return timed(&w, &mut out);
+    }
+    if op == 6 {
+        return of_validation(&w, &mut out);
+    }
+    if op == 7 {
+        return of_search(&w, &mut out);
+    }
+    if op == 8 {
+        return of_points(&w, &mut out);
+    }
+    if op == 9 {
+        return of_inner(&w, &mut out);
+    }
+    Err(Error::Domain)
+}
+
+/// Word `i`, or 0 past the end.
+fn at(w: &[u64], i: usize) -> u64 {
+    if i < w.len() { w[i] } else { 0 }
+}
+
+/// Words `from` to `from + n` as numbers below 2^64.
+fn sizes(w: &[u64], from: usize, n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut out, at(&w, from +% i) as usize)?;
+    }
+    Ok(out)
+}
+
+fn code(e: Error) -> u64 {
+    match e {
+        Error::Shape => 1,
+        Error::Domain => 2,
+        Error::Limit => 3,
+        _ => 4,
+    }
+}
+
+fn put_sizes(out: &mut Vec<u64>, x: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i] as u64)?;
+    }
+    Ok(())
+}
+
+fn put_split(s: &Split, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    put_sizes(&mut out, &s.train)?;
+    put_sizes(&mut out, &s.test)
+}
+
+/// Folds of one of the kinds. Words: kind, seed, folds, repeats, rows, and a class or a group for
+/// each row.
+fn folds_for(w: &[u64], r: &mut Rng) -> Result<Folds, Error>
+    uses alloc
+{
+    let kind = at(&w, 0);
+    let folds = at(&w, 2) as usize;
+    let repeats = at(&w, 3) as usize;
+    let rows = at(&w, 4) as usize;
+    if kind == 0 {
+        return k_fold(rows, folds, &mut r);
+    }
+    if kind == 1 {
+        return repeated_k_fold(rows, folds, repeats, &mut r);
+    }
+    if kind == 5 {
+        return leave_one_out(rows);
+    }
+    if kind == 4 {
+        return of_groups(&w, folds, &mut r);
+    }
+    let labels = sizes(&w, 5, rows)?;
+    if kind == 2 {
+        return stratified_k_fold(&labels, folds, &mut r);
+    }
+    if kind == 3 {
+        return repeated_stratified_k_fold(&labels, folds, repeats, &mut r);
+    }
+    folds_of(labels, folds)
+}
+
+/// The words from `from` on as signed numbers.
+fn signed(w: &[u64], from: usize) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..w.len() {
+        if i >= from {
+            push(&mut out, w[i] as% i64)?;
+        }
+    }
+    Ok(out)
+}
+
+fn of_groups(w: &[u64], folds: usize, r: &mut Rng) -> Result<Folds, Error>
+    uses alloc
+{
+    let groups = signed(&w, 5)?;
+    grouped_k_fold(&groups, folds, &mut r)
+}
+
+fn of_folds(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(at(&w, 1));
+    let made = folds_for(&w, &mut r);
+    match made {
+        Ok(f) => {
+            push(&mut out, 0)?;
+            put_sizes(&mut out, &f.of)?;
+            put_plan(&f, &mut out)?;
+            // The state of the generator tells how much was drawn.
+            push(&mut out, r.a)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// Every division of a plan, and the error for one too many.
+fn put_plan<P: Plan>(p: &P, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, p.rows() as u64)?;
+    let n = p.splits();
+    push(&mut out, n as u64)?;
+    for i in 0..n {
+        let s = p.split(i)?;
+        put_split(&s, &mut out)?;
+    }
+    let beyond = p.split(n);
+    match beyond {
+        Ok(_) => push(&mut out, 0),
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// Words: seed, test rows, rows, whether there are classes, the classes.
+fn of_holdout(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(at(&w, 0));
+    let classes = sizes(&w, 4, at(&w, 2) as usize)?;
+    let made = chosen(&classes, at(&w, 3) == 1, at(&w, 1) as usize, &mut r);
+    put_twice(made, classes.len(), &mut r, &mut out)
+}
+
+fn chosen(classes: &[usize], by_class: bool, test: usize, r: &mut Rng) -> Result<Split, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => clean(s, classes.len()),
+        Err(_) => true,
+    }
+{
+    if by_class {
+        return stratified_holdout(&classes, test, &mut r);
+    }
+    holdout(classes.len(), test, &mut r)
+}
+
+/// The division, and a second one of its training rows.
+fn put_twice(made: Result<Split, Error>, rows: usize, r: &mut Rng, out: &mut Vec<u64>) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    requires match made {
+        Ok(s) => clean(s, rows as int),
+        Err(_) => true,
+    }
+{
+    match made {
+        Ok(s) => {
+            push(&mut out, 0)?;
+            put_split(&s, &mut out)?;
+            again(&s, rows, &mut r, &mut out)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// Divide the training rows once more, with a third of them to test on.
+fn again(s: &Split, rows: usize, r: &mut Rng, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+    requires clean(s, rows as int)
+{
+    let n = s.train.len();
+    let made = holdout(n, share_of(n, 1.0 / 3.0), &mut r);
+    match made {
+        Ok(inner) => {
+            let both = nested(&s.train, &inner, rows as int)?;
+            push(&mut out, 0)?;
+            put_split(&both, &mut out)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// Words: rows, divisions, test rows, gap, window.
+fn of_forward(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let made = forward(
+        at(&w, 0) as usize,
+        at(&w, 1) as usize,
+        at(&w, 2) as usize,
+        at(&w, 3) as usize,
+        at(&w, 4) as usize,
+    );
+    match made {
+        Ok(f) => {
+            push(&mut out, 0)?;
+            put_plan(&f, &mut out)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// Words: keys as signed numbers.
+fn of_keys(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let keys = signed(&w, 0)?;
+    let v = numbered(&keys)?;
+    put_sizes(&mut out, &v.of)?;
+    put_keys(&v.values, &mut out)
+}
+
+fn put_keys(x: &[i64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i] as% u64)?;
+    }
+    Ok(())
+}
+
+fn put(out: &mut Vec<u64>, x: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, f64_to_bits(x))
+}
+
+fn put_all(out: &mut Vec<u64>, x: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        put(&mut out, x[i])?;
+    }
+    Ok(())
+}
+
+fn floats(w: &[u64], from: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut out, f64_from_bits(at(&w, from +% i)))?;
+    }
+    Ok(out)
+}
+
+/// A model with two parameters that is easy to compute by hand: `a` times the mean of the target
+/// over the training rows, plus `b` times the row's own number.
+struct Shrunk {
+    truth: Vec<f64>,
+    x: Vec<f64>,
+    a: f64,
+    b: f64,
+    mean: f64,
+}
+
+fn mean_at(x: &[f64], rows: &[usize]) -> f64 {
+    let mut s = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..rows.len() {
+        if rows[i] < x.len() {
+            ml_sum::accumulate(&mut s, x[rows[i]]);
+        }
+    }
+    ml_sum::total(s) / (rows.len() as% f64)
+}
+
+fn put_line(x: &[f64], rows: &[usize], base: f64, b: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < rows.len() && rows[i] < x.len() {
+            out[i] = base + b * x[rows[i]];
+        }
+    }
+}
+
+impl Model for Shrunk {
+    fn fit(&mut self, rows: &[usize]) -> Result<(), Error>
+        uses alloc
+    {
+        if rows.len() == 0 {
+            return Err(Error::Domain);
+        }
+        self.mean = mean_at(&self.truth, &rows);
+        Ok(())
+    }
+    fn predict(&mut self, rows: &[usize]) -> Result<Vec<f64>, Error>
+        uses alloc
+    {
+        let mut out = filled(rows.len(), 0.0)?;
+        put_line(&self.x, &rows, self.a * self.mean, self.b, &mut out);
+        Ok(out)
+    }
+}
+
+impl Tunable for Shrunk {
+    fn set(&mut self, point: &[f64]) -> Result<(), Error>
+        uses alloc
+    {
+        if point.len() != 2 {
+            return Err(Error::Shape);
+        }
+        self.a = point[0];
+        self.b = point[1];
+        Ok(())
+    }
+}
+
+/// Predict the centre of the target, learned as the README of `select` shows, or with the mistake
+/// of learning it from all rows.
+struct Centred {
+    x: Matrix,
+    leaks: bool,
+    scaling: Scaling,
+}
+
+impl Model for Centred {
+    fn fit(&mut self, rows: &[usize]) -> Result<(), Error>
+        uses alloc
+    {
+        if rows.len() == 0 {
+            return Err(Error::Domain);
+        }
+        if self.leaks {
+            let every = identity(self.x.rows)?;
+            self.scaling = standard(&self.x, &every, Divisor::Count)?;
+            return Ok(());
+        }
+        self.scaling = standard(&self.x, &rows, Divisor::Count)?;
+        Ok(())
+    }
+    fn predict(&mut self, rows: &[usize]) -> Result<Vec<f64>, Error>
+        uses alloc
+    {
+        let middle = zeros(rows.len(), 1)?;
+        let back = self.scaling.invert(&middle)?;
+        let v = ml_matrix::column(&back, 0)?;
+        if v.len() == rows.len() {
+            return Ok(v);
+        }
+        Err(Error::Shape)
+    }
+}
+
+/// The squared error of `Centred` by leave-one-out.
+fn centred_error(values: &[f64], leaks: bool) -> Result<f64, Error>
+    uses alloc
+{
+    let n = values.len();
+    let own = ml_vec::copied(&values)?;
+    let x = from_vec(own, n, 1)?;
+    let start = Scaling { centre: vec_new(), scale: vec_new(), flat: vec_new() };
+    let mut m = Centred { x: x, leaks: leaks, scaling: start };
+    let plan = leave_one_out(n)?;
+    let v = validate(&mut m, &plan, &values, Measure::SquaredError)?;
+    Ok(v.mean)
+}
+
+fn measure_of(kind: u64) -> Measure {
+    if kind == 0 {
+        return Measure::SquaredError;
+    }
+    if kind == 1 {
+        return Measure::AbsoluteError;
+    }
+    if kind == 2 { Measure::RSquared } else { Measure::RocArea }
+}
+
+/// Words: measure, a, b, rows, truth, numbers, plan as for `of_folds`.
+fn shrunk_from(w: &[u64], rows: usize) -> Result<Shrunk, Error>
+    uses alloc
+{
+    let truth = floats(&w, 4, rows)?;
+    let x = floats(&w, 4 +% rows, rows)?;
+    Ok(
+        Shrunk {
+            truth: truth,
+            x: x,
+            a: f64_from_bits(at(&w, 1)),
+            b: f64_from_bits(at(&w, 2)),
+            mean: 0.0,
+        },
+    )
+}
+
+/// The words from `from` on.
+fn after(w: &[u64], from: usize) -> Result<Vec<u64>, Error>
+    uses alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    for i in 0..w.len() {
+        if i >= from {
+            push(&mut out, w[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Words: measure, a, b, rows, truth, numbers, then the words of `folds_for`.
+fn of_validation(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let rows = at(&w, 3) as usize;
+    let mut m = shrunk_from(&w, rows)?;
+    let truth = floats(&w, 4, rows)?;
+    let tail = after(&w, 4 +% rows +% rows)?;
+    let mut r = seeded(at(&tail, 1));
+    let plan = folds_for(&tail, &mut r)?;
+    let made = validate(&mut m, &plan, &truth, measure_of(at(&w, 0)));
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(v) => {
+            push(&mut out, 0)?;
+            put_validation(&v, &mut out)?;
+            let all = held_out(&mut m, &plan)?;
+            put_all(&mut out, &all)?;
+            put_plan(&plan, &mut out)
+        }
+    }
+}
+
+fn put_validation(v: &Validation, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    put_all(&mut out, &v.scores)?;
+    put(&mut out, v.mean)?;
+    put(&mut out, v.spread)?;
+    push(&mut out, v.undefined as u64)
+}
+
+/// Words: as for `of_validation`, then two axes, each with its length first. The words of the plan
+/// have five and no labels.
+fn of_search(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let rows = at(&w, 3) as usize;
+    let mut m = shrunk_from(&w, rows)?;
+    let truth = floats(&w, 4, rows)?;
+    let tail = after(&w, 4 +% rows +% rows)?;
+    let mut r = seeded(at(&tail, 1));
+    let plan = folds_for(&tail, &mut r)?;
+    let axes = axes_from(&tail, 5)?;
+    let points = grid(&axes)?;
+    let made = search(&mut m, &plan, &truth, measure_of(at(&w, 0)), &points);
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(t) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &points.data)?;
+            put_trials(&t, &mut out)
+        }
+    }
+}
+
+fn put_trials(t: &Trials, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    put_all(&mut out, &t.scores.data)?;
+    put_all(&mut out, &t.mean)?;
+    put_all(&mut out, &t.spread)?;
+    put_sizes(&mut out, &t.undefined)?;
+    match t.best {
+        None => push(&mut out, 0),
+        Some(k) => push(&mut out, k as u64 +% 1),
+    }
+}
+
+/// Two axes.
+fn axes_from(w: &[u64], from: usize) -> Result<Vec<Vec<f64>>, Error>
+    uses alloc
+{
+    let n = at(&w, from) as usize;
+    let first = floats(&w, from +% 1, n)?;
+    let m = at(&w, from +% 1 +% n) as usize;
+    let second = floats(&w, from +% 2 +% n, m)?;
+    let mut axes: Vec<Vec<f64>> = vec_new();
+    push(&mut axes, first)?;
+    push(&mut axes, second)?;
+    Ok(axes)
+}
+
+/// Words: what, low, high, count, logarithmic, seed. Steps for 0, random points for 1, of which
+/// the first parameter has this range and the second goes from -1 to 1.
+fn of_points(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let low = f64_from_bits(at(&w, 1));
+    let high = f64_from_bits(at(&w, 2));
+    let count = at(&w, 3) as usize;
+    let logarithmic = at(&w, 4) == 1;
+    if at(&w, 0) == 0 {
+        let made = steps(low, high, count, logarithmic);
+        return match made {
+            Err(e) => push(&mut out, code(e)),
+            Ok(v) => {
+                push(&mut out, 0)?;
+                put_all(&mut out, &v)
+            }
+        };
+    }
+    let mut r = seeded(at(&w, 5));
+    let ranges = [
+        Range { low: low, high: high, logarithmic: logarithmic },
+        Range { low: -1.0, high: 1.0, logarithmic: false },
+    ];
+    let made = random_points(&ranges, count, &mut r);
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(m) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &m.data)
+        }
+    }
+}
+
+/// Words: seed, rows, outer folds, inner folds. The first outer division and the inner ones.
+fn of_inner(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(at(&w, 0));
+    let rows = at(&w, 1) as usize;
+    let outer = k_fold(rows, at(&w, 2) as usize, &mut r)?;
+    let s = outer.split(0)?;
+    put_split(&s, &mut out)?;
+    let folds = k_fold(s.train.len(), at(&w, 3) as usize, &mut r)?;
+    let inner = within_training(&s, folds, rows)?;
+    put_plan(&inner, &mut out)
+}
+
+/// Words: what to time, rows. The answer is the number of test rows.
+fn timed(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let what = at(&w, 0);
+    let rows = at(&w, 1) as usize;
+    let mut r = seeded(1);
+    let mut classes = filled(rows, 0usize)?;
+    label(&mut r, &mut classes);
+    let mut tested: u64 = 0;
+    if what == 1 || what == 2 {
+        let f = stratified_k_fold(&classes, 10, &mut r)?;
+        tested = f.of.len() as u64;
+        if what == 2 {
+            tested = all_tested(&f)?;
+        }
+    }
+    if what == 3 {
+        let f = k_fold(rows, 10, &mut r)?;
+        tested = f.of.len() as u64;
+    }
+    push(&mut out, tested)
+}
+
+fn all_tested<P: Plan>(p: &P) -> Result<u64, Error>
+    uses alloc
+{
+    let mut n: u64 = 0;
+    for i in 0..p.splits() {
+        let s = p.split(i)?;
+        n = n +% (s.test.len() as u64);
+    }
+    Ok(n)
+}
+
+/// Classes 0 to 4 at random, with class 0 half of the time.
+fn label(r: &mut Rng, out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let k = ml_random::below(&mut r, 8);
+        out[i] = if k < 4 { 0 } else { (k - 3) as usize };
+    }
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(7);
+    let f = k_fold(10, 3, &mut g)?;
+    let s = f.split(0)?;
+    r.expect("four of ten rows in the first of three folds", s.test.len() == 4);
+    r.expect("six rows to learn from", s.train.len() == 6);
+    r.expect("three divisions", f.splits() == 3);
+    r.expect("a fifth of 12 rows", share_of(12, 0.2) == 2);
+    r.expect("at least one row", share_of(12, 0.0) == 1);
+    r.expect("at most all but one", share_of(12, 2.0) == 11);
+    r.expect("no share of one row", share_of(1, 0.5) == 0);
+    r.expect("no share for a NaN", share_of(12, 0.0 / 0.0) == 0);
+    leaks(&mut r)
+}
+
+/// The search of the README within the training rows of `s`, and the score of the point it finds on
+/// the test rows.
+fn searched(m: &mut Shrunk, s: &Split, truth: &[f64], points: &Matrix, r: &mut Rng) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+{
+    let folds = k_fold(s.train.len(), 3, &mut r)?;
+    let inner = within_training(&s, folds, truth.len())?;
+    let found = search(&mut m, &inner, &truth, Measure::SquaredError, &points)?;
+    match found.best {
+        None => Err(Error::Domain),
+        Some(k) => {
+            let point = ml_matrix::row(&points, k)?;
+            m.set(&point)?;
+            m.fit(&s.train)?;
+            let p = m.predict(&s.test)?;
+            let mut wanted = filled(s.test.len(), 0.0)?;
+            put_line(&truth, &s.test, 0.0, 1.0, &mut wanted);
+            measure(Measure::SquaredError, &wanted, &p)
+        }
+    }
+}
+
+/// The target is twice the column. Of the points only `a = 0, b = 2` says so, and then the error
+/// on the outer test rows is 0.
+fn nested_well(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut truth: Vec<f64> = vec_new();
+    let mut x: Vec<f64> = vec_new();
+    for i in 0..12u32 {
+        push(&mut truth, 2.0 * (i as% f64))?;
+        push(&mut x, i as% f64)?;
+    }
+    let own = ml_vec::copied(&truth)?;
+    let mut m = Shrunk { truth: own, x: x, a: 1.0, b: 0.0, mean: 0.0 };
+    let mut axes: Vec<Vec<f64>> = vec_new();
+    let first = steps(0.0, 1.0, 2, false)?;
+    let second = steps(0.0, 4.0, 5, false)?;
+    push(&mut axes, first)?;
+    push(&mut axes, second)?;
+    let points = grid(&axes)?;
+    let mut g = seeded(5);
+    let s = holdout(12, 3, &mut g)?;
+    let error = searched(&mut m, &s, &truth, &points, &mut g)?;
+    r.expect("the search finds the point without an error", error == 0.0);
+    r.expect("and leaves the model with it", m.a == 0.0 && m.b == 2.0);
+    Ok(())
+}
+
+/// The preparation of the README: numbers learned from the training rows, applied to all.
+fn prepared(x: &Matrix, s: &Split) -> Result<Matrix, Error>
+    uses alloc
+{
+    let gaps = filling(&x, &s.train, Fill::Median)?;
+    let whole = gaps.transform(&x)?;
+    let scaling = standard(&whole, &s.train, Divisor::Count)?;
+    scaling.transform(&whole)
+}
+
+/// The training rows are 1, 3 and a gap. The median 2 fills it, and the scaled column is the
+/// square root of 3/2 times -1, 0 and 1. The test row, 1000, has changed neither number.
+fn prepared_well(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut data: Vec<f64> = vec_new();
+    push(&mut data, 1.0)?;
+    push(&mut data, 1000.0)?;
+    push(&mut data, 0.0 / 0.0)?;
+    push(&mut data, 3.0)?;
+    let x = from_vec(data, 4, 1)?;
+    let mut train: Vec<usize> = vec_new();
+    push(&mut train, 0)?;
+    push(&mut train, 2)?;
+    push(&mut train, 3)?;
+    let mut test: Vec<usize> = vec_new();
+    push(&mut test, 1)?;
+    let s = Split { train: train, test: test };
+    let z = prepared(&x, &s)?;
+    if z.data.len() != 4 {
+        return Err(Error::Shape);
+    }
+    let a = z.data[0];
+    let b = z.data[2];
+    let c = z.data[3];
+    r.expect("the gap gets the median of the training rows", b == 0.0);
+    r.expect("the training rows are centred", a == -c && c > 1.224744 && c < 1.224745);
+    r.expect("the test row is not used", z.data[1] > 1222.0);
+    Ok(())
+}
+
+/// With `n` rows and leave-one-out, the mean of the other rows is off by `n / (n - 1)` times the
+/// distance of a row from the mean of all. So its squared error is `(n / (n - 1))^2` times the
+/// variance, 78.125 here, and it is the variance itself, 50, when the mean has seen the row.
+fn leaks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let values = [0.0, 5.0, 10.0, 15.0, 20.0];
+    let honest = centred_error(&values, false)?;
+    let leaking = centred_error(&values, true)?;
+    r.expect("a centre from the training rows has the known error", honest == 78.125);
+    r.expect("a centre from all rows looks better by the known amount", leaking == 50.0);
+    prepared_well(&mut r)?;
+    nested_well(&mut r)?;
+    let mut scores: Vec<f64> = vec_new();
+    push(&mut scores, 0.5)?;
+    push(&mut scores, 1.0 / 0.0)?;
+    let endless = summarized(scores);
+    r.expect("an infinite loss is not hidden", endless.mean == 1.0 / 0.0);
+    Ok(())
+}

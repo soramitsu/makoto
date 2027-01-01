@@ -1,0 +1,247 @@
+// The canonical executable closure of one function, as in Rust's
+// makoto_core::contract_model. Functions, constants and types are numbered
+// in the order of their discovery from the function itself, which is number
+// 0. Ghost locals, ghost parameters and proof statements are gone, and so
+// are names of locals, functions and types, positions and contracts. Every
+// branch counts, also one that can never run. Nothing is executed.
+//
+// Equal bytes are taken as equal behaviour. So everything else is in them:
+// the order of all statements, operators, constants, types of locals, modes
+// of parameters, effects, and the ordered names of fields and variants.
+//
+// The model is a value of the record CmModel in the work image. The program
+// image may share cells and is not changed.
+//
+// WHAT EQUAL MODELS NEED BESIDES. This holds for the bytes here and for the
+// models of cm_state, cm_scalar, cm_control and cm_loops.
+//
+// Tested inside, by `comparable`, for those four: the function has no
+// precondition and no ghost parameter, and except for cm_state no &mut
+// parameter. The closure drops contracts and ghost parameters, so nothing in
+// the bytes would show them. `contract` and `vector` do not test this: their
+// bytes also identify a function that is never compared, such as a pinned
+// one with a precondition. Whoever compares two of them tests it first.
+//
+// Left to the caller, because one function cannot show it:
+// - Both functions have the same parameter and result types by name. Names
+//   of types are gone here, so struct A { n: u8 } and struct B { n: u8 }
+//   give equal bytes.
+// - The program is checked and its proofs are complete. An image does not
+//   say whether they are. Without them a step may have no meaning at all.
+// - Equal means equal for the same outcomes of effects and allocations, and
+//   says nothing about whether the functions end.
+// - Whether a method did anything, such as at least one loop on each side.
+//   That only decides which method a report names.
+use cm_work::Work;
+use cm_walk::Ids;
+use cm_walk::Slots;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use wire::Type;
+
+fn refuse(w: &mut Work) -> Option<u64> {
+    w.refusal = cm_work::UNSUPPORTED;
+    None
+}
+
+fn list_of(ty: Type) -> Type { Type { id: ty.id, wrappers: (ty.wrappers << 2) | wire::LIST } }
+
+fn add(out: &mut Vec<u64>, v: u64) -> Option<()> uses alloc {
+    let ready = vec_try_reserve(&mut out,1);
+    if !ready { return None; }
+    vec_push(&mut out,v);
+    Some(())
+}
+
+fn no_slots() -> Slots { Slots { map: vec_new(), trace: false, seen: vec_new() } }
+
+// Only allocation and the vector operations that the table of parts names
+// have a model.
+fn function(w: &mut Work, p: &Image, ids: &mut Ids, f: u64) -> Option<u64> uses alloc {
+    if get(&p,f,core_ids::FUNC_PARTIAL) != 0 || get(&p,f,core_ids::FUNC_TEST) != 0 { return refuse(&mut w); }
+    let ty = w.ty;
+    let mut slots = no_slots();
+    let mut kept: Vec<u64> = vec_new();
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    for i in 0usize..len(&p,locals) {
+        let decl = item(&p,locals,i);
+        let mut new = 0u64;
+        if get(&p,decl,core_ids::LOCALDECL_GHOST) == 0 {
+            let own = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,ty,get(&p,decl,core_ids::LOCALDECL_TY))?;
+            add(&mut kept,own)?;
+            new = kept.len() as u64;
+        }
+        add(&mut slots.map,new)?;
+    }
+    let mut params: Vec<u64> = vec_new();
+    let given = get(&p,f,core_ids::FUNC_PARAMS);
+    let param = wire::named(&w.s,b"Param")?;
+    for i in 0usize..len(&p,given) {
+        let one = item(&p,given,i);
+        if get(&p,one,core_ids::PARAM_MODE) == core_ids::PARAMMODE_GHOST { continue; }
+        let own = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,param,one)?;
+        add(&mut params,own)?;
+    }
+    let ret = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,ty,get(&p,f,core_ids::FUNC_RET))?;
+    let effect = wire::named(&w.s,b"Effect")?;
+    let effects = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,list_of(effect),get(&p,f,core_ids::FUNC_EFFECTS))?;
+    // Either an operation without a body or a body.
+    let body = get(&p,f,core_ids::FUNC_BODY);
+    let given = get(&p,f,core_ids::FUNC_INTRINSIC);
+    if (given > 0) == (body > 0) { return refuse(&mut w); }
+    let mut intrinsic = 0u64;
+    let mut code = 0u64;
+    if given > 0 {
+        let operation = wire::named(&w.s,b"Intrinsic")?;
+        let own = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,operation,given-1)?;
+        intrinsic = own+1;
+    } else {
+        let block = list_of(w.stmt);
+        code = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,block,body-1)?;
+    }
+    let own_locals = image::list(&mut w.q,&kept)?;
+    let own_params = image::list(&mut w.q,&params)?;
+    let fields = [code,effects,intrinsic,own_locals,own_params,ret];
+    image::node(&mut w.q,&fields)
+}
+
+fn constant(w: &mut Work, p: &Image, ids: &mut Ids, c: u64) -> Option<u64> uses alloc {
+    let mut slots = no_slots();
+    let ty = w.ty;
+    let literal = wire::named(&w.s,b"Spec")?;
+    let own = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,ty,get(&p,c,core_ids::CONSTDEF_TY))?;
+    let value = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,literal,get(&p,c,core_ids::CONSTDEF_VALUE))?;
+    let fields = [own,value];
+    image::node(&mut w.q,&fields)
+}
+
+// The names of fields and variants stay, so exchanging two fields of one
+// type changes the model. The predicate of a refined type is a proof
+// matter. Only its base is executable.
+fn layout(w: &mut Work, p: &Image, ids: &mut Ids, def: u64) -> Option<u64> uses alloc {
+    let mut slots = no_slots();
+    let ty = w.ty;
+    let form = tag(&p,def);
+    let d = payload(&p,def);
+    let mut own = 0u64;
+    if form == core_ids::TYPEDEF_STRUCT {
+        let field = wire::named(&w.s,b"FieldDef")?;
+        let fields = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,list_of(field),get(&p,d,core_ids::STRUCTDEF_FIELDS))?;
+        let parts = [get(&p,d,core_ids::STRUCTDEF_COPY),fields,get(&p,d,core_ids::STRUCTDEF_LINEAR)];
+        own = image::node(&mut w.q,&parts)?;
+    } else if form == core_ids::TYPEDEF_ENUM {
+        // An enum whose variants are all empty has no list of payloads.
+        let given = get(&p,d,core_ids::ENUMDEF_PAYLOADS);
+        let mut loaded = false;
+        for i in 0usize..len(&p,given) { if item(&p,given,i) != 0 { loaded = true; } }
+        let mut payloads = 0u64;
+        if loaded { payloads = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,list_of(list_of(ty)),given)?; }
+        let name = wire::named(&w.s,b"str")?;
+        let variants = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,list_of(name),get(&p,d,core_ids::ENUMDEF_VARIANTS))?;
+        let parts = [payloads,variants];
+        own = image::node(&mut w.q,&parts)?;
+    } else if form == core_ids::TYPEDEF_REFINE {
+        own = cm_walk::copy(&mut w,&p,&mut ids,&mut slots,ty,get(&p,d,core_ids::REFINEDEF_BASE))?;
+    } else { return refuse(&mut w); }
+    let choice = [form,own];
+    image::node(&mut w.q,&choice)
+}
+
+// The model of function `root` of the program `p`, as an address in the
+// work image. The three tables grow while they are read.
+pub fn closure(w: &mut Work, p: &Image, root: u64, format: &[u8]) -> Option<u64> uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    let consts = get(&p,p.root,core_ids::PROGRAM_CONSTS);
+    let types = get(&p,p.root,core_ids::PROGRAM_TYPES);
+    if root >= len(&p,fns) as u64 { return refuse(&mut w); }
+    let fns_count = len(&p,fns);
+    let consts_count = len(&p,consts);
+    let types_count = len(&p,types);
+    let fn_table = cm_walk::table(fns_count)?;
+    let const_table = cm_walk::table(consts_count)?;
+    let type_table = cm_walk::table(types_count)?;
+    let mut ids = Ids { fns: fn_table, consts: const_table, types: type_table };
+    cm_walk::intern(&mut ids.fns,root)?;
+    let mut own_fns: Vec<u64> = vec_new();
+    while own_fns.len() < cm_walk::found(&ids.fns) decreases fns_count-own_fns.len() {
+        let id = cm_walk::nth(&ids.fns,own_fns.len()) as usize;
+        let own = function(&mut w,&p,&mut ids,item(&p,fns,id))?;
+        add(&mut own_fns,own)?;
+    }
+    let mut own_consts: Vec<u64> = vec_new();
+    while own_consts.len() < cm_walk::found(&ids.consts) decreases consts_count-own_consts.len() {
+        let id = cm_walk::nth(&ids.consts,own_consts.len()) as usize;
+        let own = constant(&mut w,&p,&mut ids,item(&p,consts,id))?;
+        add(&mut own_consts,own)?;
+    }
+    let mut own_types: Vec<u64> = vec_new();
+    while own_types.len() < cm_walk::found(&ids.types) decreases types_count-own_types.len() {
+        let id = cm_walk::nth(&ids.types,own_types.len()) as usize;
+        let own = layout(&mut w,&p,&mut ids,item(&p,types,id))?;
+        add(&mut own_types,own)?;
+    }
+    let name = image::intern(&mut w.q,&format)?;
+    let all_consts = image::list(&mut w.q,&own_consts)?;
+    let all_fns = image::list(&mut w.q,&own_fns)?;
+    let all_types = image::list(&mut w.q,&own_types)?;
+    let fields = [all_consts,all_fns,name,all_types];
+    image::node(&mut w.q,&fields)
+}
+
+// Whether equal models of this function may count as equal behaviour, as far
+// as the function alone can show it. Rust's equivalence.rs establishes the
+// same before it asks for a model: `matching_signature` refuses the first
+// two, and `prove` and `prove_on_success` ask only cm_state about a function
+// with a &mut parameter.
+pub fn comparable(w: &mut Work, p: &Image, root: u64, mutable: bool) -> Option<()> uses alloc {
+    w.refusal = cm_work::UNSUPPORTED;
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if root >= len(&p,fns) as u64 { return None; }
+    let f = item(&p,fns,root as usize);
+    if len(&p,get(&p,f,core_ids::FUNC_REQUIRES)) > 0 { return None; }
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let mode = get(&p,item(&p,params,i),core_ids::PARAM_MODE);
+        if mode == core_ids::PARAMMODE_GHOST { return None; }
+        if mode == core_ids::PARAMMODE_REFMUT && !mutable { return None; }
+    }
+    cm_work::begin(&mut w);
+    Some(())
+}
+
+pub fn write(w: &Work, model: u64) -> Option<Vec<u8>> uses alloc { image::encode(&w.s,w.model,&w.q,model) }
+
+// Whether no function of the closure has an effect or is an operation of
+// the runtime. The closure has already refused tests, partial functions,
+// missing bodies, tasks and scratch memory.
+pub fn pure(w: &Work, model: u64) -> bool {
+    let fns = get(&w.q,model,cm_work::MODEL_FNS);
+    for i in 0usize..len(&w.q,fns) {
+        let f = item(&w.q,fns,i);
+        if get(&w.q,f,cm_work::FUNCTION_EFFECTS) != 0 || get(&w.q,f,cm_work::FUNCTION_INTRINSIC) != 0 { return false; }
+    }
+    true
+}
+
+// The bytes of a function without effects. They describe the computation
+// with its writes through mutable loans. They say nothing about termination
+// or about a contract.
+pub fn contract(w: &mut Work, p: &Image, root: u64) -> Option<Vec<u8>> uses alloc {
+    cm_work::begin(&mut w);
+    let model = closure(&mut w,&p,root,b"makoto.contract-model.v1")?;
+    if !pure(&w,model) { w.refusal = cm_work::UNSUPPORTED; return None; }
+    write(&w,model)
+}
+
+// The bytes of a function that may also build vectors. They bind the
+// allocation effect and every single vector operation. The format differs,
+// so they are never equal to the bytes of `contract`.
+pub fn vector(w: &mut Work, p: &Image, root: u64) -> Option<Vec<u8>> uses alloc {
+    cm_work::begin(&mut w);
+    let model = closure(&mut w,&p,root,b"makoto.vector-model.v1")?;
+    write(&w,model)
+}

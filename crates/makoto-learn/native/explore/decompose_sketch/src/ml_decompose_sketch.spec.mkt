@@ -1,0 +1,86 @@
+use ml_decompose_centre::Centring;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+
+/// The first few components of a large matrix, by the randomized method of Halko, Martinsson and
+/// Tropp. It is approximate. No other function of these packages uses it by itself, and
+/// `ml_decompose` is exact up to rounding.
+///
+/// 1. `Y = A G` for a table `G` of normal numbers with `components + extra` columns, and `Q` is
+///    an orthonormal basis of the columns of `Y`.
+/// 2. `power` times: `Q` becomes a basis of `A^T Q`, and then one of `A` times that. This turns
+///    `Q` towards the largest singular vectors, the faster the more the values fall.
+/// 3. The singular value decomposition of `Q^T A` gives values and vectors for `A`.
+///
+/// Every value `d_i` is at most the singular value `s_i` of `A` at the same place, up to
+/// rounding, and some singular value of `A` is within `residuals[i]` of it. That one need not be
+/// `s_i`: no such method can prove that it missed nothing. Values that fall slowly after the
+/// last component need more `power`.
+
+#[derive(Copy)]
+pub struct Config {
+    /// The number of components, at least 1.
+    pub components: usize,
+    /// The number of further columns of `G`. There are never more columns than the smaller side
+    /// of the matrix.
+    pub extra: usize,
+    pub power: usize,
+}
+
+/// 10 further columns and 4 power iterations.
+pub fn defaults(components: usize) -> Config
+    ensures result.components == components && result.extra == 10 && result.power == 4;
+
+example defaults(2) == Config { components: 2, extra: 10, power: 4 };
+example defaults(2) != Config { components: 2, extra: 10, power: 0 };
+
+pub struct Sketch {
+    /// Orthonormal columns, a row for each row of the matrix.
+    pub u: Matrix,
+    /// The approximate singular values, the largest first.
+    pub values: Vec<f64>,
+    /// Orthonormal columns, a row for each column of the matrix. The leading element of each is
+    /// positive, by the rule of `ml_decompose`.
+    pub v: Matrix,
+    /// The norms of `A v_i - d_i u_i`. `A^T u_i - d_i v_i` is 0 up to rounding.
+    pub residuals: Vec<f64>,
+    /// The root of the sum of the squares of `A - U D V^T` over that of `A`, from the
+    /// differences themselves.
+    pub error: f64,
+    /// Whether the iteration for the singular values of `Q^T A` converged.
+    pub converged: bool,
+}
+
+/// The approximate decomposition of `a`. It has fewer components than asked for when `Q^T A` has
+/// a smaller rank, by the rule of `ml_decompose_svd::automatic` with the tolerance `2^-44`.
+///
+/// `Error::Domain` for an infinity or a NaN and for no components.
+pub fn decompose(a: &Matrix, config: &Config, g: &mut Rng) -> Result<Sketch, Error>
+    uses alloc;
+
+/// Approximate principal components. The fields are those of `ml_decompose::Pca`.
+pub struct Components {
+    pub centring: Centring,
+    pub loadings: Matrix,
+    pub scores: Matrix,
+    pub values: Vec<f64>,
+    /// With the divisor `n - 1`.
+    pub variances: Vec<f64>,
+    /// The variances over the exact total.
+    pub ratios: Vec<f64>,
+    pub total_variance: f64,
+    /// Those of the centred table, as above.
+    pub residuals: Vec<f64>,
+    pub error: f64,
+    pub converged: bool,
+}
+
+/// The first principal components of the rows of `x`, centred and, on request, scaled as in
+/// `ml_decompose`. The errors are those of `decompose` and `ml_decompose::fit`.
+pub fn fit(x: &Matrix, scale: bool, config: &Config, g: &mut Rng) -> Result<Components, Error>
+    uses alloc;
+
+/// The scores of new rows.
+pub fn transform(p: &Components, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc;

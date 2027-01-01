@@ -1,0 +1,128 @@
+mod output;
+mod runtime_base;
+mod runtime_integer;
+mod runtime_storage;
+mod runtime_float;
+mod runtime_big_bits;
+mod runtime_big_magnitude;
+mod runtime_big_quotient;
+mod runtime_big;
+mod runtime_host;
+mod runtime;
+mod faults;
+mod arena;
+mod words;
+mod scanner;
+mod prelude;
+mod tree;
+mod frame;
+mod report;
+mod pattern;
+mod expression;
+mod statement;
+mod item;
+mod parser;
+mod types;
+mod names;
+mod decimal;
+mod literal;
+mod scope;
+mod constant;
+mod resolve;
+mod facts;
+mod signature;
+mod local;
+mod mode;
+mod meaning;
+mod call;
+mod agree;
+mod operator;
+mod place;
+mod cases;
+mod expect;
+mod method;
+mod value;
+mod infer;
+mod cover;
+mod confirm;
+mod usage;
+mod layout;
+mod route;
+mod track;
+mod access;
+mod flow;
+mod graph;
+mod recur;
+mod conform;
+mod order;
+mod fold;
+mod entry;
+mod sample;
+mod body;
+mod glue;
+mod hold;
+mod quote;
+mod data;
+mod construct;
+mod reach;
+mod compute;
+mod instance;
+mod intrinsic;
+mod invoke;
+mod shape;
+mod branch;
+mod store;
+mod emit;
+mod globals;
+mod program;
+
+// Read the framed source from standard input after the built-in text.
+fn receive(source: &mut Vec<u8>) -> bool uses io, alloc {
+    let mut room: usize = 0;
+    let mut fuel: usize = 67108864;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if room == 0 {
+            let ready: bool = vec_try_reserve(&mut source, 65536);
+            if !ready { return false; }
+            room = 65536;
+        }
+        let next: Option<u8> = read_byte();
+        if next == None { return true; }
+        let byte: u8 = match next { Some(b) => b, None => 0 };
+        vec_push(&mut source, byte);
+        room = room - 1;
+    }
+    return false;
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut source: Vec<u8> = vec_new();
+    let ready: bool = prelude::load(&mut source);
+    let own: usize = source.len();
+    let whole: bool = receive(&mut source);
+    if !ready || !whole { eprint_bytes(b"makoto-general: cannot read the source\n"); return 1; }
+    let mut m: Vec<usize> = vec_new();
+    let zero: usize = arena::take(&mut m, 128);
+    arena::set_global(&mut m, arena::PROGRAM_AT, own);
+    scanner::scan(&source, &mut m, words::text(), words::KEYWORDS);
+    literal::fill(&source, &mut m);
+    types::start(&mut m);
+    let program: usize = parser::parse(&source, &mut m);
+    if !arena::failed(&m) { names::collect(&mut m, program); }
+    if !arena::failed(&m) { signature::all(&mut m); }
+    if !arena::failed(&m) { body::all(&mut m, program); }
+    let mut text: Vec<u8> = vec_new();
+    if !arena::failed(&m) { program::all(&source, &mut m, &mut text); }
+    if arena::failed(&m) {
+        let mut note: Vec<u8> = vec_new();
+        let begun: bool = output::start(&mut note, b"makoto-general: ");
+        report::line(&source, &m, &mut note);
+        eprint_bytes(&note);
+        return 1;
+    }
+    print_bytes(&text);
+    return 0;
+}

@@ -159,10 +159,8 @@ printf 'uncaught exception: case_pair.accepted unrelated failure\n' >"$tmp/bad"
 reject "$tmp/bad" call-record OtherDepth pair
 # A folder without the generators, the plans or a report.
 reject "$tmp/calls" call-production
-for op in call-inputs call-inputs-former; do reject "$tmp/calls" "$op" "$tmp/calls" values; done
-for op in finish-calls finish-calls-former archive-calls archive-calls-former archive-calls-snapshot; do
-    reject "$tmp/calls" "$op" "$tmp/calls" "$tmp/calls" values
-done
+reject "$tmp/calls" call-inputs "$tmp/calls" values
+for op in finish-calls archive-calls; do reject "$tmp/calls" "$op" "$tmp/calls" "$tmp/calls" values; done
 echo 'Checked group order, duties, sidecar bytes and targeted validator and VM failures.'
 [ "$#" -gt 0 ] || exit 0
 [ "$#" -ge 3 ] && [ "$#" -le 6 ] && [ "$1" = --archive ] || exit 1

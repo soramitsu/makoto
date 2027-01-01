@@ -1,0 +1,161 @@
+use ml_float_parse::{Token, parse_token};
+use ml_text::{equal, find, is_digit, lower};
+use ml_texts::{append, none, span};
+
+pub fn words(list: &[u8]) -> Result<Words, Error> {
+    if list.len() == 0 {
+        return listed("NA\nN/A\nn/a\n<NA>\n#N/A\n#NA\nNaN\nnan\n-NaN\n-nan\nNULL\nnull");
+    }
+    listed(&list)
+}
+
+fn listed(list: &[u8]) -> Result<Words, Error>
+    uses alloc
+    ensures match result {
+        Ok(w) => readable(w.texts),
+        Err(_) => true,
+    }
+{
+    let texts = lines(&list)?;
+    let leads = first_bytes(&texts);
+    Ok(Words { texts: texts, leads: leads })
+}
+
+/// The nonempty lines of `list`.
+fn lines(list: &[u8]) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t = none();
+    let mut at: usize = 0;
+    while at < list.len()
+        invariant at <= list.len()
+        invariant readable(t)
+        decreases list.len() - at
+    {
+        let end: usize = find(&list, 10, at);
+        if end > at {
+            append(&mut t, &list[at..end])?;
+        }
+        if end >= list.len() {
+            break;
+        }
+        at = end + 1;
+    }
+    Ok(t)
+}
+
+/// The set of the first bytes of the words.
+fn first_bytes(texts: &Texts) -> [u64; 4] {
+    let mut leads: [u64; 4] = [0; 4];
+    for i in 0..texts.spans.len() {
+        let at = span(&texts, i);
+        if at.start < at.end {
+            let b: u8 = texts.bytes[at.start];
+            let k: usize = (b / 64) as usize;
+            leads[k] = leads[k] | (1 <<% ((b % 64) as u32));
+        }
+    }
+    leads
+}
+
+/// Whether `s` is one of the words.
+fn listed_word(s: &[u8], w: &Words) -> bool {
+    for i in 0..w.texts.spans.len() {
+        let at = span(&w.texts, i);
+        if equal(&w.texts.bytes[at.start..at.end], &s) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn look(s: &[u8], w: &Words) -> Look {
+    if s.len() == 0 {
+        return Look::Missing;
+    }
+    let first: u8 = s[0];
+    let lead: usize = first as usize;
+    if (w.leads[lead / 64] >> ((first % 64) as u32)) & 1 == 1 && listed_word(&s, &w) {
+        return Look::Missing;
+    }
+    if is_digit(first) || first == 43 || first == 45 || first == 46 {
+        return number(&s);
+    }
+    let l: u8 = lower(first);
+    if l == 116 && spells(&s, "true") {
+        return Look::Boolean(true);
+    }
+    if l == 102 && spells(&s, "false") {
+        return Look::Boolean(false);
+    }
+    if l == 105 || l == 110 {
+        return number(&s);
+    }
+    Look::Word
+}
+
+/// Whether `s` is `word`, which is in lower case, in any mix of cases.
+fn spells(s: &[u8], word: &[u8]) -> bool {
+    if s.len() != word.len() {
+        return false;
+    }
+    for i in 0..s.len() {
+        if lower(s[i]) != word[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn number(s: &[u8]) -> Look {
+    match parse_token(&s) {
+        Ok(t) => {
+            if code(&s) {
+                return Look::Code;
+            }
+            match t {
+                Token::Integer(v) => Look::Integer(v),
+                Token::Large(bits) => Look::Large(bits),
+                Token::Float(bits) => real(&s, bits),
+            }
+        }
+        Err(_) => Look::Word,
+    }
+}
+
+/// A number with a point or an exponent, unless its digits give an infinity.
+fn real(s: &[u8], bits: u64) -> Look {
+    if bits & 0x7fffffffffffffff == 0x7ff0000000000000 {
+        for i in 0..s.len() {
+            if is_digit(s[i]) {
+                return Look::Code;
+            }
+        }
+    }
+    Look::Real(bits)
+}
+
+/// Whether the number `s` starts with a zero before another digit, or is a plus sign and more
+/// than seven digits.
+fn code(s: &[u8]) -> bool {
+    if s.len() < 2 {
+        return false;
+    }
+    let from: usize = if s[0] == 43 || s[0] == 45 { 1 } else { 0 };
+    if from + 1 < s.len() && s[from] == 48 && is_digit(s[from + 1]) {
+        return true;
+    }
+    if s[0] != 43 || s.len() < 9 {
+        return false;
+    }
+    for i in 1..s.len() {
+        if !is_digit(s[i]) {
+            return false;
+        }
+    }
+    true
+}

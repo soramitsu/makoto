@@ -1,0 +1,131 @@
+use learn_failure::{cloned, made, put};
+use learn_graph_layer::{MAX_HOPS, MAX_LEN};
+
+impl Graph {
+    pub fn valid(&self) -> bool {
+        let n: usize = self.nodes.len();
+        if self.root >= n || n > MAX_LEN || self.edges.len() > MAX_LEN {
+            return false;
+        }
+        for i in 0..self.edges.len() {
+            if self.edges[i][0] >= n || self.edges[i][1] >= n {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn valid_layers(layers: &[Layer]) -> bool {
+    if layers.len() == 0 || layers.len() > MAX_HOPS {
+        return false;
+    }
+    for i in 0..layers.len() {
+        if !layers[i].valid() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Replace `sums` with the sum of the sender states of every vertex.
+fn gather(sums: &mut [i32], state: &[u8], edges: &[[usize; 2]]) {
+    for i in 0..sums.len() {
+        sums[i] = 0;
+    }
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        let v: usize = edges[i][1];
+        if u < state.len() && v < sums.len() {
+            sums[v] = sums[v] +% (state[u] as i32);
+        }
+    }
+}
+
+fn activate(state: &mut [u8], sums: &[i32], layer: Layer) {
+    for i in 0..state.len() {
+        if i < sums.len() {
+            state[i] = layer.activate(state[i], sums[i]);
+        }
+    }
+}
+
+/// The state of the root before the first layer and after every one.
+fn run(graph: &Graph, layers: &[Layer]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut state = cloned(&graph.nodes)?;
+    let mut sums: Vec<i32> = made(graph.nodes.len(), 0i32)?;
+    let mut roots: Vec<i64> = vec_new();
+    if graph.root < state.len() {
+        put(&mut roots, state[graph.root] as i64)?;
+    }
+    for k in 0..layers.len() {
+        // Aggregate from the previous state before updating any vertex.
+        gather(&mut sums, &state, &graph.edges);
+        activate(&mut state, &sums, layers[k]);
+        if graph.root < state.len() {
+            put(&mut roots, state[graph.root] as i64)?;
+        }
+    }
+    Ok(roots)
+}
+
+/// Divide with truncation and clip. `None` without an answer.
+fn scaled(value: Option<i64>, divisor: i64, output: Bounds) -> Option<i64>
+    requires divisor > 0 && output.min <= output.max
+    ensures match result {
+        Some(y) => output.min <= y && y <= output.max,
+        None => true,
+    }
+{
+    match value {
+        Some(v) => {
+            let y: i64 = v / divisor;
+            Some(if y < output.min { output.min } else if y > output.max { output.max } else { y })
+        }
+        None => None,
+    }
+}
+
+fn same_layers(a: &[Layer], b: &[Layer]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if a[i].own != b[i].own || a[i].incoming != b[i].incoming || a[i].bias != b[i].bias {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl Network {
+    pub fn readout_model(&self) -> Result<Option<Model>, Failure> {
+        if self.divisor <= 0 {
+            return Ok(None);
+        }
+        let linear = self.readout.copied()?;
+        Ok(Some(Model::Affine { linear: linear, divisor: self.divisor }))
+    }
+
+    pub fn predict(&self, graph: &Graph, output: Bounds) -> Result<Option<i64>, Failure> {
+        if !graph.valid() || !valid_layers(&self.layers) {
+            return Ok(None);
+        }
+        if self.divisor <= 0 || output.min > output.max {
+            return Ok(None);
+        }
+        let roots = run(&graph, &self.layers)?;
+        Ok(scaled(self.readout.value(&roots), self.divisor, output))
+    }
+
+    pub fn same(&self, other: &Network) -> bool {
+        if self.divisor != other.divisor || !self.readout.same(&other.readout) {
+            return false;
+        }
+        same_layers(&self.layers, &other.layers)
+    }
+}

@@ -591,6 +591,11 @@ heap in the logical history. Both histories start with the same
 initialization. The induction covers cache writes, counter increments
 and constructor calls. It assumes view locality, allocator observations,
 the allocation schedule and separation on logical histories.
+[ZwFollow](../toolchain/reciprocity/meta/invert-zw-follow.goal)
+uses the physical input history in a guarded call to obtain logical
+histories before and after it. It preserves the returned handle,
+budget and any subsequent successful checked field read through that
+handle, using the descriptor selected after the call.
 
 [LzSound](../toolchain/reciprocity/meta/invert-l-sound.goal) covers
 the projected closing call and PI construction in lambda synthesis.
@@ -695,7 +700,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 3,813 theorems with 2,623
+Normal and sanitizer replay each checked 3,869 theorems with 2,679
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -805,8 +810,11 @@ and six changed conclusions. The metadata execution proofs added
 49 edits and 13 changed conclusions. The bucket loop added 47 edits
 and 24 changed conclusions. Slot reservation added 30 edits, 13
 changed conclusions and 14 generated C cases. The logical copy and
-push proofs added 36 edits and 13 changed conclusions. Counting each
-case once gives a staged total of 4,129 per build.
+push proofs added 36 edits and 13 changed conclusions. The two-heap
+constructor proofs added 70 edits and 52 changed conclusions, then
+guarded calls and field reads added ten edits and four changed
+conclusions. Counting each case once gives a staged total of 4,265
+per build.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -910,7 +918,17 @@ All three builds accepted it and rejected the changed final heap
 at `ZuAppend`. Ordinary and sanitizer builds matched on the 49
 additional refusals in five dependency groups. The previously
 rebuilt 3,800-theorem derivations and goals matched the respective
-prefixes of the final book byte for byte.
+prefixes of the live data book byte for byte.
+The physical constructor and history extension used 196,545,417
+units on 6,821,391 bytes. All three builds accepted it and refused
+substitution of the physical heap in the logical reachability claim
+at `ZvHistory`. Normal and sanitizer runs agreed on 122 additional
+refusals in eleven dependency groups.
+Guarded calls and field reads used 196,716,232 units on 6,840,858
+bytes. All three builds accepted the complete book. Normal and
+sanitizer runs agreed on 14 more refusals in three groups.
+Replacing the returned handle with an input operand in the final
+read failed at `ZwFollow` in all three builds.
 The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 gives the comparison on the same input and the scope of staged tests.
 Both dependent builds verified
@@ -1011,6 +1029,434 @@ Source obligations, package profiles and release pins are unchanged.
 The older specialized prime profile still relies on its written soundness
 arguments. The independent dependent proofs apply to the particular
 polynomials and products above. Support for general eta products remains open.
+## Self-hosted qualification on 30 December 2026
+
+The earlier development export at 14:37 JST contains 2,899 inputs from
+`cb5809ab0040339c18e39d29f84e77719dbe84097a16d3fa9750083c738659e8`
+with local edits. The SHA-256 of its file checksum list is
+`1ee93e5517b3905edaab433f64c84e98c398bd244ddf069af0450560362dc856`.
+Use this exact export to compare results. An updated checkout needs its
+own inventory and a fresh qualification.
+
+Two generations of the [Makoto compiler](../toolchain/src/compiler.mkt)
+matched in C and executable bytes. The [driver](../toolchain/tools/package.mkt)
+rebuilt itself byte for byte and the locked build reproduced the seed C.
+The executable had SHA-256
+`89fd1aa288c898f57a6731401caca5e4f7491c2f0473b1bf3b4a4970341c4b08`.
+These checks establish bootstrap reproducibility. Source verification,
+the standalone kit and a complete package release are separate gates.
+
+Run from a fresh export, keeping the toolchain fixed throughout the run.
+The bootstrap includes the source tests. The second invocation below
+allows the verifier checks to be repeated independently.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+sh toolchain/bootstrap.sh --snapshot
+gzip -dc toolchain/seed.c.gz | cmp - target/toolchain/makoto-seed.c
+sh toolchain/source-test.sh "$PWD/target/toolchain"
+sh toolchain/kit.sh
+```
+
+### Experimental source replay
+
+All seven acceptance examples were frozen and replayed with the same
+`makoto-seed-affine/7` toolkit. The source verifier executable had SHA-256
+`01df1ca769ebddf0bd7ef7ac6c1ae4be5007936bf412e258f08ab00760b23233`.
+Each proof was serialized and rechecked independently. Production repeated
+the same proof bytes. Verified C matched the ordinary locked build. Each
+local unsigned bundle reproduced its executable. The campaign rejected 77
+alterations to evidence, sources, locks and binaries.
+
+| Fixture | Verified | Open |
+| --- | ---: | ---: |
+| Codec | 86 | 0 |
+| Divrem | 51 | 0 |
+| Fill | 103 | 0 |
+| Ledger | 218 | 0 |
+| Mask | 17 | 0 |
+| Search | 101 | 0 |
+| Transfer | 75 | 0 |
+
+These 651 obligations use the experimental source translation. Compare
+the identity, class and order within a profile. Different translations
+have different proof families and goal counts. A separate Learn scalar
+package verified 53 obligations for the case fold and comparison functions.
+Both compiler modes ran its six boundary tests. Changing a boundary
+assertion trapped in both modes.
+
+The pinned Norito library and its SHA2 and SIMD UTF-8 dependencies came
+from Git archives at the [listed revisions](../libraries/export-sources.toml).
+The package driver verified all three tree digests. Both compiler modes
+ran 31 tests, and the checked build ran all 172 examples. Each source
+proof command returned 1 with no witness. A diagnostic-only build located
+the first failures at the result type of `open_entries`, the body of
+`rotate_right` and the `UTF8_HIGH` declaration. These are the first
+unsupported items. The remaining proof obligations are unmeasured.
+
+To reproduce from the source review archive, set `BIN` to the absolute
+path of the immutable tool directory. Use a new output path each time.
+This command checks every ordered identifier and goal digest and requires
+the current three library refusals. An improvement to a refusal needs
+its own verification.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+sh audit.sh "$BIN" /tmp/makoto-source-replay-fresh
+```
+
+### Ordered compatibility results
+
+The earlier independent Kamotsu reference executable had SHA-256
+`6b4f13a90b49226ec3bb2dd5bc3c70f552c0ee2dd8ac28574fc9cdcd46afbefb`.
+It passed both signed release, verification and locked rebuild regressions
+and 38 other tests. Its ordered comparison rejected 150 changes to reports
+and 80 changes to basis inputs. The four groups include repeated sources.
+Keep the groups separate when comparing by obligation identifier.
+
+| Input | Matched rows | Open rows on that revision |
+| --- | ---: | ---: |
+| Seven acceptance fixtures | 317 | 0 |
+| First signed Norito | 2,747 | 0 |
+| Second signed Norito | 2,804 | 0 |
+| Export-pinned libraries/norito | 2,804 | 0 |
+
+The Learn review archive includes the ordered results and basis identities.
+Run these checks from its extracted directory.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+cut -f1 evidence/ordered.tsv | LC_ALL=C sort | uniq -c
+awk -F '\t' 'NR==FNR {expected[$1]=$2; next}
+  {seen[$1]++; if (used[$1,$2]++ || !($1 in expected)) bad=1}
+  END {for (k in expected) if (seen[k] != expected[k]) bad=1; exit bad}' \
+  evidence/proof-bases.tsv evidence/ordered.tsv
+```
+
+These rows do not qualify a new proof interpretation. Replay each original
+proposition with the new verifier, require an empty assumption ledger and
+check rejected evidence before replacing a profile. The independent S1
+run has replayed SHA2, Norito, Router and Sorted. The remaining combined
+run and review of the twelve proposed audit corrections are still open.
+Keep the original axioms, proposition order and trusted pins.
+
+### Word operations in the separate experimental checker
+
+The earlier `makoto-seed-affine/7-word/10` translation handles typed
+unsigned shifts, OR and XOR, and compares checked subtraction with
+modular subtraction only after proving that underflow is impossible.
+Reusing a result in a sibling branch preserves the word bounds.
+Each use still needs its own operand and shift bounds. The verifier
+also recognizes a comparison of an inline sum of two named `usize`
+values with a third name. The widened temporary ranges from zero to
+twice the maximum word. Executable arithmetic still needs a separate
+machine bound. The checker for arithmetic and proof search remain
+separate. This proposal changes the trusted translation.
+
+The bounded pass precedes validation by the ordinary frontend.
+Neither proof nor C is emitted until both succeed. At depth 70 the
+frontend-first experiment exhausted its stack in an unoptimized build.
+The revised checker rejects the same input with exit 1 and no output.
+The regression suite includes direct and let-bound type mismatches,
+a false assertion across sibling branches and a false width claim.
+
+| Isolated declaration | Verified obligations |
+| --- | ---: |
+| SHA2 32-bit rotation | 43 |
+| SHA2 64-bit rotation | 43 |
+| SIMD UTF-8 byte comparison | 49 |
+| Norito `payload::fits` | 3 |
+| Norito `payload::unicode_scalar` | 1 |
+| Norito `payload::scalar_width` | 1 |
+| Norito `literal::digit` | 13 |
+| Norito `payload::varint_width` | 13 |
+| Norito `payload::groups` | 21 |
+
+The width model compares its integer parameter with one through eight
+word-sized literals. The application widens a named usize directly.
+A change to only the model or only the implementation leaves a goal
+open. A ninth literal exceeds the supported fragment.
+
+The digit rule applies to a pair of complete declarations. In the body
+the cast is before multiplication. In the model it is after. The checker
+requires both shifts to be defined with equal counts. The translator
+uses the fact that shifting the same unsigned 16-bit word by the same
+count and masking with 15 yields the same integer between 0 and 15.
+It checks both arms for any such integer, using the separate guards
+and both additions. This step is part of the trusted translation.
+It does not justify inlining a call to this function elsewhere.
+
+The [recursive group model](../toolchain/word-cases/varint/src/payload.spec.mkt)
+uses division by 128. The [width loop](../toolchain/word-cases/varint/src/payload.mkt)
+uses logical right shift by seven. The interpretation identifies both
+using the exact integer relation 128q ≤ x ≤ 128q + 127 on nonnegative
+inputs. The recursive branch needs a nonnegative quotient and a strict
+decrease on the full integer domain of the specification. The bounded
+result lemma grows the allowed input from 127 through nine successive
+limits up to the maximum unsigned 64-bit word. Each step checks the
+smaller domain before using the induction hypothesis. Loop entry and
+step each need all three original invariants. Exit uses the pre-step
+path with the false guard. This is a specific loop rule. Recurrence,
+induction, source correspondence and the interpretation of quotient
+are trusted. The linear verifier checks the resulting arithmetic.
+
+A combined package verifies 52 claims for the five Norito functions
+and their models. The 18-row package without the new loop and the
+34-row loop package overlap it exactly in scope. In all three packages
+the candidate refused each invalid single-byte numerical edit during
+verification and emission, 104 edits and 208 refusals. Multiplying a
+valid single negative constant row by nine still yields a valid
+contradiction. That edit is a positive control. A proof is accepted
+on its mathematical content, with source identity checked separately.
+
+Earlier private word profiles are unsuitable for release. An exported
+contract could name an imported model with the same spelling as a
+private proof model. The former lookup incorrectly used the call token
+as its own enclosing declaration. Word/9 accepted false exported digit,
+scalar width and base-128 contracts. Word/10 resolves arguments in the
+caller, a model body in its own declaration and the next clause back
+in the caller. A call from an attached contract uses its declaration.
+A loop whose model names resolve differently is unsupported.
+
+Fifteen independently compiled input streams cover exported, private,
+reversed, nested and attached cases. Seven valid programs produced
+65 verified rows in total and unchanged emitted C. The checker refused
+all eight false programs and all twelve attempts to reuse or rebind
+three earlier receipts. Four companion errors trapped only in checked
+mode. The ordinary compiler omits the separate companion checks.
+These counts are separate from the table.
+
+On word/10 all 135 rotation and mask positions
+rejected a changed weight row. Of 24 rotation changes, 20 left open
+claims and four were unsupported. Eleven one-sided mask changes left
+a goal open. Four simultaneous edits to the body and model and one
+unused constant change still proved agreement. An independent runtime
+comparison detected the four changes to behavior. The new checker
+preserved the original 135 identifiers, categories, digests and C.
+
+On the original eight packages all 704 ordered identities, categories,
+goal digests and emitted C matched. The header and proof base changed.
+The word/10 pinned library runs produced no certificate. The
+SHA2 and SIMD UTF-8 diagnostics name `compress` and `utf8_block`.
+The earlier diagnostic for Norito identified `open_entries`. The
+word/10 checker gives a general refusal on the full package.
+Do not add the 187 component claims to library coverage.
+Use the original verifiers for the two signed revisions.
+
+For reproduction, extract the source review with SHA-256
+`c67f57dc0e8d530cf0f566ede21677a1ff94fa2e71111c6de8c86d8717d8afcd`.
+Set REFERENCE to its review directory. Extract the separate word review
+with SHA-256
+`5b92cef6bcf729fca5726ca2384b9f2be08b1e424631ba7198318bbfd932c8eb`.
+Use the recorded tools in BIN and a fresh absolute WORK path. In the
+latter review directory run the following. The optional fourth argument
+for replay selects the recorded checker with SHA-256
+`5249bcc52f2436534f584edd163a9c116cb9cf3d48294f8d4ce6b4a28bf6b9bd`.
+Without that argument the script builds the checker from Makoto.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+sh replay.sh "$BIN" "$REFERENCE" "$WORK"
+for suite in exercise lanes norito width digit
+do
+  sh "$suite.sh" "$BIN" "$WORK/stage/selfhost/word-cases" "$WORK-$suite"
+done
+```
+
+Each runtime mode checked 202,748 rotation results including inverses
+and 13,107,264 lane comparisons across 1,638,408 calls. The first two
+Norito functions passed 21 boundary assertions. Each mode then tested
+65,538 widths and all 262,144 digit and position pairs. These comparisons
+check the generated programs separately from the proofs.
+
+
+### Prefix width and earlier obligations
+
+Word/11 first checks the entire loop and the induction on its model.
+The [short wrapper](../toolchain/word-cases/prefix/src/payload.mkt)
+selects either the width of the original argument or eight. The new
+rule checks the private callee in the same module, the binding of the
+model, the argument and the order of the declarations. Its true arm
+checks the two domains and uses the already proved postcondition on
+that argument. Its false arm uses neither call nor any true-arm
+hypotheses. The six claims depend on the translator correctly
+specializing that postcondition. The arithmetic checker alone cannot
+justify the specialization.
+
+The loop, model and wrapper together verified 40 claims. Adding the
+wrapper to the combined Norito example extended it from 52 to 58.
+All 52 previous identifiers matched after accounting for the source
+insertion and six new positions. Their goal digests and weights matched
+exactly. Both unsigned examples built, verified and rebuilt identically.
+In verification and emission, all 98 individual damaged row positions
+were refused. Verification rejected each changed executable. These
+checks cover overlapping examples. The twelve-package comparison uses
+only the 58-row package alongside the three rotation and mask examples
+and eight original packages. The total is 897, of which 193 are
+isolated component obligations. All 891 earlier obligations matched.
+
+The independent runtime comparison uses a threshold table for both
+selector values at 69,660 argument positions. In ordinary and checked
+modes, four valid and four unsupported but executable versions returned
+success. Fourteen deliberately false versions trapped in both modes.
+One incorrect argument list failed validation and both code generators.
+Unsupported syntax must leave its source proof open even when an
+execution agrees.
+
+Extract the source review with SHA-256
+`c67f57dc0e8d530cf0f566ede21677a1ff94fa2e71111c6de8c86d8717d8afcd`.
+Set REFERENCE to its review directory. Extract the separate prefix
+review with SHA-256
+`1fa4c0868f7c73cef8e6b2c36f8cf19ead47aa9effa3de889843c6c9e01e7aa0`.
+Use its review directory, the matching five executables in BIN and a
+fresh absolute WORK path. To rebuild from the locked checker sources
+and repeat the comparisons, run the following commands.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+nice -n 19 sh replay.sh "$BIN" "$REFERENCE" "$WORK"
+```
+
+A fourth argument may name the recorded word/11 checker with SHA-256
+`cab7b3682e2a6700788c761e7f9cbf5e3e644b5b02a20e25fbf3917ed39e222e`.
+This skips compilation of the checker. The input lock and the identities
+of the prepared source files are still checked. For a complete frozen
+checkout run the following with the newly built tools as well.
+
+```sh
+PATH=/usr/bin:/bin sh toolchain/source-test.sh "$PWD/target/toolchain"
+```
+
+The standalone checker and the compiler assembled with the Learn changes
+come from different source lists. Require the same source tests, combined
+release comparison and pinned package runs on the integrated build.
+
+### Layout selectors and exhaustive matches
+
+The word/13 development translation extends the same-module call
+check to the length selector in the Norito example. It checks the
+constructor set and every arm independently in the implementation
+and the companion. The model must resolve in its declaring scope.
+The full declaration lookup, enumeration and specialization remain
+trusted. Replaying the normalized equations does not prove that
+the original program selected the right model.
+
+The 11 new length_size obligations cover the prefix_width calls,
+domains and postconditions. The three array_stride equations each
+have a separate identity. The 72-row combined Norito example contains
+all 58 earlier claims. Account for the declaration insertions in
+the mapping between the old and new source positions. Compare each
+identifier, goal digest, translation and witness in order. All 897
+previous rows matched. The new total of 911 includes 704 earlier
+example obligations, 135 isolated rotation and mask obligations and
+the combined 72. The 51-row and 72-row unsigned releases overlap.
+Both rebuilt byte for byte. Verification and C emission each refused
+all 123 damaged row positions. Verification refused both changed
+executables.
+
+Of 22 source variants, nine verified, ten valid programs stayed open
+and three were invalid. Two compiler modes produced 22 successful
+executions and 16 expected traps in the independent runtime checks.
+The selector table covers 69,660 words for each of three layouts.
+A changed module companion may leave ordinary C unchanged. For the
+unknown constructor, validation and checked compilation must refuse
+the input. Keep runtime assertions for changed predicates distinct
+from the source that goes to the verifier.
+
+Reuse the source review, BIN and REFERENCE described above. From the
+layout review directory, with a fresh absolute WORK path, run
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+nice -n 19 sh replay.sh "$BIN" "$REFERENCE" "$WORK"
+```
+
+A fourth argument accepts the frozen checker with SHA-256
+`cf19f6de98139a154f85d6949c01ab238ca709c8a21830aa63af9ef0062cdbf2`.
+This omits the checker build. The proposed word/13 source patch has
+SHA-256 `0dab535c09600e22477c58b51e722123367dbe5d431fcdc5733d09073747dc88`.
+The standalone experiment and the full compiler integration have
+different source inventories. The combined proof replay, package
+tests, both signed regressions and locked rebuilds still require the
+same integrated executable. The next open families include general
+enum operations, nested calls and the full pinned library proofs.
+
+### Shared cursor decisions in Norito
+
+The separate word/14 experiment verifies the original
+`collections::can_advance` against its local `final_position` model.
+The source translator resolves record types, fields, parameters and
+the declaration that owns the model. It represents the count, limit
+and next position by three independent words over their entire
+ranges. The call widens the position to a mathematical integer.
+The model retains the nonnegative test. Compare both outcomes of
+the body guard with both outcomes of the model guard. Each pair
+must imply the result equality. The replay checker verifies the
+arithmetic consequences. Record and call resolution, translation
+and completeness of this split remain trusted.
+
+The seven acceptance inputs reproduced 651 records. The scalar
+example adds 53. All eight unsigned releases verified and rebuilt
+on one frozen checker. They passed 168 controls, including 64
+cross-profile refusals against the original affine/7 and word/13.
+Including the separate word examples and previous combined fixture,
+all 911 prior rows matched in order. Replacing that fixture increases
+the corpus to 915 obligations with 427 distinct goal digests.
+In the combined example 72 old rows moved and four new ones were
+inserted. The [cursor fixture](../toolchain/word-cases/advance) has
+44 obligations, including those same four. Do not sum the two
+fixtures. Both unsigned bundles rebuilt. At every one of the 120
+row positions, verification and emission refused a malformed weight
+array. Both altered executables failed byte comparison.
+
+For the two cross-branch tests, compare `left == 1` with `left <= 1`
+and then reverse the tests. With zero count and both positions zero,
+exactly one cross-branch claim fails in each version. A third case
+adds a second module with the same model name. The guards in the
+target module are complementary. The first feasible disagreement
+is ordinal 24 because ordinal 23 requires both guards to hold.
+Keep this distinct from a frontend refusal.
+
+For the portable reproduction, extract the cursor archive with
+SHA-256 `bbdcdfa14d2657e54f277cc0845cce63d40ed07821fb14a930f68af6d20bebd0`.
+Enter its review directory. Set BIN to the absolute directory
+containing the seed and package driver identified in compiler.
+Set WORK to a fresh absolute path and CHECKER to the recorded
+word/14 binary with SHA-256
+`74925cd051b6e8bbdbdd8c0c83dbc76488a8f8cf172064b500b4f9769f8eb5dc`.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+nice -n 19 sh replay.sh "$BIN" "$WORK" "$CHECKER"
+```
+
+Omit the last argument to regenerate the checker. The portable
+test compares all serialized evidence, both sets of ordered rows,
+locked C outputs and the two unsigned releases. It repeats the
+three named false contracts, eight row mutations focused on the
+cursor and 152,208 runtime inputs per mode. Use the full
+[bootstrap](../toolchain/README.md) and
+[source tests](../toolchain/source-test.sh) on the integrated
+compiler before relying on the translation.
+
+The pinned Norito closure still produces no certificate. The
+diagnostic was general. Inspection of `collections::open_entries`
+shows an unsupported `Option<Entries>` return and a call to
+`read_count`. The failure case also requires reasoning about the
+absence of a valid candidate length. The other two pinned runs
+named `compress` in SHA-2 and `utf8_block` in SIMD UTF-8. Neither
+successful compilation nor the 31 runtime tests on each image and
+172 checked examples close these proofs. The signed Norito gate
+and both complete package correctness theorems remain open.
 
 ## Repository generators in Makoto
 
@@ -1210,7 +1656,7 @@ prior inventory readers matched on all 153 Core entries with synthetic
 evidence rows. They found 95 distinct Core call edges in the optimized
 image and 122 in the checked image. Both readers see `payload::get_prefix`
 as the callee of `collections::next_entry` in those images. The historical
-`package_closed.py --mutations` control expects `payload::get_span` and fails
+`package_closed.py --mutations` control, now `core_closed.sh mutations`, expects `payload::get_span` and fails
 that assertion on both. Repeating its seven identity and dependency
 mutations using the observed callee gave seven refusals per image.
 The historical image gate is unchanged. This checks the inventory
@@ -2436,7 +2882,7 @@ a=formal/lean/audit/NativeProof
 s=formal/lean/audit/S1
 sh "$r/lean_schedule/test.sh"
 sh "$r/study_reports/test.sh"
-python3.12 -BS "$r/qualify_collected.py" --controls
+sh "$r/qualify_collected.sh" --controls
 bash "$a/object_layout/test.sh"
 bash "$a/table_syntax/test.sh"
 bash "$a/local_guard_capture.sh" --sites --history "$history"
@@ -2701,7 +3147,7 @@ for package in signed_abi release/writer_trace release/span_paths saniwa/span_ch
 do
   sh "formal/native/$package/test.sh"
 done
-python3 -B formal/native/core_verify.py --signed-abi --compiler "$makotoc"
+bash formal/native/core_verify.sh --signed-abi --compiler "$makotoc"
 sh formal/native/saniwa/verify.sh --span-replay "$public" "$writer" "$evidence" "$out/callers"
 sh formal/native/saniwa/verify.sh --span-transfer-replay \
   "$public" "$ofuda" "$artifact" "$out/transfer" --package "$package_dir" --kamotsu "$verifier" \
@@ -2756,9 +3202,9 @@ for p in frame_obligations binding_controls copy_loop image_controls core_contro
 do
   sh "formal/native/$p/test.sh"
 done
-python3 -B formal/native/core_binding.py --controls
-python3 -B formal/native/core_verify.py --mutations --proof-only --core "$core" --object "$image"
-python3 -B formal/native/core_verify.py --mutations --core "$core" --object "$image"
+sh formal/native/binding_controls/run.sh
+bash formal/native/core_verify.sh --mutations --proof-only --core "$core" --object "$image"
+bash formal/native/core_verify.sh --mutations --core "$core" --object "$image"
 ```
 
 The [frame generator](../formal/native/frame_obligations/src/main.mkt)
@@ -2771,7 +3217,7 @@ checked 27 requests, five invalid package requests and three dependency
 files in a staged build. A changed package must identify the changed
 field. An extra top-level table must trigger the separate schema error.
 Swapping the two messages fails the control. Run
-`python3 -B formal/native/core_binding.py --controls` and
+`sh formal/native/binding_controls/run.sh` and
 `sh formal/native/binding_controls/test.sh` with `KAMOTSU` set to
 `target/makoto/bin/kamotsu`. The [copy rule](../formal/native/copy_loop/src/main.mkt)
 matched 459 acceptances and 342 refusals. For 36 malformed inputs the
@@ -2957,7 +3403,7 @@ for p in slot_paths slot_claims term_projection module_identity
 do
   sh "formal/native/release/$p/test.sh"
 done
-"$py" -OB "$d/vector_segmented.py" --controls
+sh "$d/vector_segmented.sh" --controls
 tmp=$(mktemp -d)
 cp "$d/RetailDraw.lean" "$tmp/"
 (cd "$tmp" && "$leanbin/lean" -j1 -o RetailDraw.olean RetailDraw.lean)
@@ -3023,7 +3469,7 @@ do
 done
 bash formal/lean/audit/NativeProof/evidence_read.sh
 sh "$d/branch_readback/test.sh"
-"$py" -OB "$d/regenerated_tokens.py" --controls
+sh "$d/regenerated_controls.sh" --controls
 sh "$d/column_tests.sh" --imports "$imports" --lean-bin "$leanbin" --output "$new_directory"
 sh "$d/count_trace_tests.sh" --proof "$checked" --lean-bin "$leanbin"
 sh "$d/retail_kernel.sh" --bundle "$bundle/retail-kernel.json" --lean-bin "$leanbin" --jobs 3
@@ -3568,9 +4014,11 @@ Both implementations produced the same 428,769 report bytes, including
 the refusals for 85 proof edits and 38 changed generators. All 1,888
 generated files and 554 changed files agreed.
 
-The call snapshots use `99ee3e40` and the plan from `64e4720f`. With
-`--snapshot` the driver of the calls takes the programs of `99ee3e40` and
-has to reach the digest of that report. Each
+The call snapshots use `99ee3e40` and the plan from `64e4720f`. A Rust
+generator wrote their programs. On 2027-01-01 the
+[Makoto generator](../formal/native/raw_runs/generate) reached the four
+report digests, and its [digest test](../formal/native/raw_runs/generate/test.sh)
+keeps those of the generated files. Each
 native report matched the independent validator on the same traces.
 The last column counts rejected proof, validator and observation edits
 in that order.
@@ -4294,7 +4742,7 @@ d=formal/native/reconciliation
 sh "$d/decoder_controls/test.sh"
 sh "$d/trajectory_checks/test.sh"
 sh "$d/regenerated_branches/test.sh"
-python3.12 -OB "$d/regenerated_run.py" --controls
+sh "$d/regenerated_run.sh" --controls
 LEAN_BIN="$leanbin" sh "$d/trajectory.sh" --controls
 MAKOTO_TEST_SAIL_SOURCE="$sail" MAKOTO_TEST_SAIL_SNAPSHOT="$work/armv9.c.gz" \
   sh "$d/sail_correspondence.sh" --controls
@@ -4509,7 +4957,7 @@ historical pins. The original hardware qualification remains open here.
 Run `sh formal/native/reconciliation/vector_replay/test.sh` to check the
 ordered selector, frame and trace tables and 25 changes to those inputs.
 The [full vector comparison](../formal/native/reconciliation/concrete-vector.md)
-uses `integrated_float_trials.py --run-vectors` for all three packets.
+uses `integrated_float_trials.sh --run-vectors` for all three packets.
 On the reconstructed dispatch fixture the two readers agreed on all
 13 files, including the 7,825 trace hashes. Both refused the original
 report pin for that fixture. The host observed 180 successful BF16 and
@@ -4745,7 +5193,7 @@ and stand-ins for Core and release inputs. Twelve controls exercised
 changed targets, hashes, PE identities, graphs, theorem logs, output
 lengths and exit status. These checks use synthetic PE images and graph
 proposals. Replay on actual linked releases still requires the Windows
-exports and the [Lean process host](../formal/native/windows/refine.py).
+exports and the [Lean process host](../formal/native/windows/refine.sh).
 
 The [module reader](../formal/native/windows/report_checks/src/module_set.mkt)
 matched the original in 466 comparisons. Expected module names for the
@@ -5093,7 +5541,7 @@ sh "$d/register_body.sh" --sail "$src/instrs64.sail" --snapshot "$snapshot" \
     --lean-bin "$LEAN_BIN" --out "$out/body" --controls --runtime "$runtime/lib" --gmp "$gmp"
 sh "$d/carry_body.sh" --sail "$src/instrs64.sail" --snapshot "$snapshot" \
     --lean-bin "$LEAN_BIN" --out "$out/carry" --controls --jobs 2
-"${PYTHON:-python3}" -OB "$d/vector_sail.py" --controls
+sh "$d/vector_sail.sh" --controls
 sh "$d/model_storage/test.sh"
 sh "$d/vector_storage.sh" --controls
 sh formal/native/s1_validator/test.sh
@@ -5293,7 +5741,7 @@ from register 13 to 14 no longer passes via the default case.
 
 For the exception analysis, set `p` to the prepared parent directory
 and `lean` to the pinned binary directory, then run
-`python3 -B "$d/semantics_link.py" --ir "$p/ir" --pending "$p/flow" --lean-bin "$lean" --out "$p/pending"`.
+`sh "$d/semantics_link.sh" --ir "$p/ir" --pending "$p/flow" --lean-bin "$lean" --out "$p/pending"`.
 The [pending writes reader](../formal/native/reconciliation/pending_writes/README.md)
 matched 937,553 bytes for 9,412 functions, 59,946 starts and 24 caller
 buffers. The local LLVM listing `242398a7` contained 48,688 stores. The
@@ -5317,7 +5765,7 @@ and a changed permission. The controlled C input adjusted source
 locations, equality helper spelling and three ALU temporaries. The
 unissued body failed its separate digest check.
 
-For the policy receipt use `integrated_build.py --run-policy`, with
+For the policy receipt use `integrated_build.sh --run-policy`, with
 `--constraints` for the proof. The [reproduction commands](../formal/native/reconciliation/constraint_guards/README.md)
 cover the native fixture and sealed archives. Both hosts matched the
 eleven files on a private translation with 245 aligned source locations
@@ -5863,8 +6311,8 @@ remains open.
 ```sh
 d=formal/native/reconciliation
 sh "$d/regenerated_branches/test.sh"
-"$py" -OB "$d/regenerated_run.py" --controls
-"$py" -OB "$d/regenerated_run.py" --compare --evidence "$e" --archive "$work" \
+sh "$d/regenerated_run.sh" --controls
+sh "$d/regenerated_run.sh" --compare --evidence "$e" --archive "$work" \
   --check "$work/comparison.json"
 ```
 
@@ -6133,9 +6581,9 @@ for package in suffix_results grouped_project sail_packets segment_replay \
 done
 sh "$d/proof_series/test.sh" "$LEAN_BIN"
 sh formal/native/release/entry_archive/test.sh
-python3.12 -OB "$d/vector_segmented.py" --controls
-python3.12 -OB "$d/vector_segmented.py" --continuous --controls
-python3.12 -OB "$d/regenerated_run.py" --controls
+sh "$d/vector_segmented.sh" --controls
+sh "$d/vector_segmented.sh" --continuous --controls
+sh "$d/regenerated_run.sh" --controls
 sh "$d/step_replay.sh" --controls
 ```
 
@@ -6317,8 +6765,8 @@ d=formal/native/reconciliation
 sh "$d/sail_archive/test.sh"
 sh "$d/reader_checks/test.sh"
 sh "$d/packets/test.sh"
-LEAN_BIN="$leanbin" "$py" -OB "$d/decode_bodies.py" --reader-controls
-"$py" -OB "$d/decode_bodies.py" --primitive-controls
+LEAN_BIN="$leanbin" sh "$d/decode_bodies.sh" --reader-controls
+sh "$d/decode_bodies.sh" --primitive-controls
 ```
 
 The [archive reader](../formal/native/reconciliation/sail_archive/README.md)
@@ -6329,6 +6777,89 @@ three file controls and nested no-fold scopes. Private fixture pins were
 used only for the modeled positive cases. Replaying the historical packet
 and original no-fold model still requires those inputs. All eight packet
 schedules and three 2,573-row inventories passed after the launcher changes.
+
+### LLVM readers for the instruction bodies and flag decoders
+
+```sh
+d=formal/native/reconciliation
+sh "$d/semantics_images/test.sh"
+sh "$d/semantics_records/test.sh"
+rg --files formal -g '*.py' | wc -l
+```
+
+At this checkpoint 89 Python files remained under `formal/`. The
+[LLVM reader](../formal/native/reconciliation/semantics_images/README.md)
+replaced `semantics_image.py` and `semantics_flags_image.py`. Both tables
+and summaries matched the originals byte for byte on extracted listings.
+Both readers agreed on 4,246 changed listings for each image, 5,671
+translations and 2,744 refusals with the same text. In the other 77 cases
+the original stopped with an exception and the native reader refuses. The
+flag tables also matched on a retained 325 MB listing of the whole model,
+without the two calls that neither reader accepts.
+Release, independent verification and the locked rebuild accepted 4,016
+obligations, without a signed specification review. All 762 examples,
+including those of the library modules, passed under the address and
+thread sanitizers.
+The [body](../formal/native/reconciliation/semantics_bodies.md) and
+[flag](../formal/native/reconciliation/semantics_flags.md) drivers matched on
+all 22 malformed listings and 18 changed images. Lean was not run.
+
+**Open.** The pinned listings in `qualification-semantics-20261222` were not
+available. Repeat the archive checks of the body, flag and threaded drivers
+there before citing this reader in a new receipt. The self-hosted package
+driver does not compile this package yet, because it refuses an owned buffer
+in a record with two or more vectors. Three postconditions of
+`std::source_text::find_marker` stayed open with the verifier used here, so
+`semantics_records` was checked with the previous version of that module.
+
+### Verification drivers without Python on 2026-12-31
+
+The last 89 Python files under `formal/` are retired. Makoto readers make
+the decisions and POSIX shell starts the programs. Each driver takes the
+options of the Python program it replaced, unless its guide says otherwise.
+A run fails when a program ends with status 0 but prints nothing where an
+answer is required. Python remains in the benchmarks under `crates/`, in
+`scripts/` and in the libraries.
+
+```sh
+git ls-files 'formal/*.py' | wc -l
+sh formal/native/binding_controls/run.sh
+sh formal/native/core_equivalence/test.sh
+sh formal/native/core_observer/verify.sh
+bash formal/native/closed_fixtures/verify.sh
+d=formal/native/reconciliation
+sh "$d/step_control/drivers.sh"
+sh "$d/isa_checks/test.sh"
+sh "$d/vector_caller.sh" --controls
+sh formal/native/windows/host/test.sh
+```
+
+The comparisons ran the unmodified Python programs beside the new ones on
+the same inputs, with random changes that both had to judge alike. Most
+archived packets, images and models named below are not in this checkout.
+Those comparisons used synthetic or modeled inputs and establish equal
+behavior of the two versions. They do not reproduce an issued digest.
+
+| Drivers | Compared | Open |
+| --- | --- | --- |
+| Core and ARM64 model: `core_verify.sh`, `core_observe.sh`, `core_closed.sh`, `fixture_trace.sh`, `encoder_frame.sh` | The same 50 theorems and 98 refusals on two linked libraries | Five entries whose term graphs exceed 20 seconds, the issued service images, a timed String benchmark and `core_closed.sh edits` on a library with the three changed routines |
+| Instruction bodies: `decode_bodies.sh`, `memory_sources.sh`, `body_scratch.sh` | The same bytes for an inventory of 971 sites and 808 requests from the pinned model | The retail evidence bundle and its digests |
+| Translation and security: `security_replay.sh`, `register_projection.sh` | The same twelve modules, axiom reports and records on controlled inputs | The issued packet and its model |
+| Operand proofs: `operand_proofs.sh` | All 44 stages on a substitute model. The `--interaction` report has its recorded digest with Lean | The recorded digests of the other 43 stages |
+| Compiled bodies and flags: `semantics_ir.sh`, `semantics_bits.sh`, `semantics_link.sh`, `semantics_bodies.sh`, `semantics_flags.sh`, `semantics_threaded.sh` | Listings, tables and reports on extracted listings and changed images. Complete runs of the bodies and the flags with Lean 4.30.0, the flags without `SemanticsFlagDecoder` | The pinned listings and archives of 22 December. The composed closure of 293 modules and `SemanticsFlagDecoder` were not compiled |
+| Step wrappers: `top_control.sh`, `top_variant.sh`, `thumb_reset.sh`, `thumb_condition.sh` | Complete packets on two small models and 47 refused edits | The two pinned Arm emissions |
+| Regenerated model: `regenerated_run.sh`, `regenerated_projection.sh`, `regenerated_handlers.sh`, `regenerated_controls.sh`, `branch_helpers.sh`, `memory_calls.sh` | Four fresh recordings and 2,108 changed helper pairs | The issued branch and memory archives |
+| Joint builds and effects: `effect_graph.sh`, `effect_vector.sh`, `integrated_build.sh`, `integrated_float_trials.sh`, `integrated_proof.sh` | Archives and streams on substitute translations | The issued archives, and complete comparisons of `--run-vectors --vector`, `--bits`, `--run-fixed` and `--run-decoder` |
+| Runtime replay: `runtime_replay.sh`, `runtime_repair.sh`, `concrete_replay.sh`, `closure_execution.sh` | Recorded sets on modeled packets | The issued packets, a complete comparison of the two vector sets, and a sweep of the seven new sets with programs that print nothing |
+| Archives: `semantics_packet.sh`, `dispatch_archive.sh`, `dispatch_audit.sh`, `terminal_boot.sh`, `assurance_packet.sh` | Modeled packets and changed archives | Every issued packet, and most Lean replays with the real programs |
+| Adaptive batches: `batch_paths.sh`, `vector_scalar.sh`, `lifetime_archive.sh`, `batch_image.sh` | Reports on synthetic inputs | The measured images and their certificates |
+| Instruction audits: [`isa_checks`](../formal/native/reconciliation/isa_checks/README.md) | All 210 recorded observations and complete reports on modeled images | The linked image and its certificates. A silent RUP reader, `leanchecker` or `lean_schedule proof` is still accepted in `path_evidence.sh` and `projection/compile.sh` |
+| Vector batches: `vector_sail.sh`, `vector_segmented.sh`, `vector_caller.sh`, `qualify_collected.sh` | 401,281 instruction words, proof questions and reports with changed inputs | The measured links. `--objects` and the grouped archives were only checked with stand-ins. The second disassembler is no longer an independent observation |
+| Windows hosts: `approval.sh`, `compare_targets.sh`, `receipt.sh`, `refine.sh`, `release_bundle.sh`, `scheduler.sh` | Modeled Windows inputs, schedule enumerators and archives of local releases | A first run on x86-64 and ARM64 Windows |
+
+The reader digests in `security_packet/readers.json` and
+`wrapper_records/readers.json` belong to this checkout. Renew them after a
+change to one of the listed readers. Digests of issued reports are kept.
 
 ### Relocated sites and counter continuation
 
@@ -6343,15 +6874,15 @@ instructions remain necessary to qualify the archived linked image.
 The twenty counter instructions gave the same 77 and 21 p-code steps
 and the same 81,604-byte CNF. Fresh production and independent replay
 agreed. This covers the sequential continuation through the first
-increment. Concurrent execution remains open.
+increment. Concurrent execution remains open. The commands below use the
+readers and the engine of the [instruction audits](../formal/native/reconciliation/isa_checks/README.md).
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/relocation/test.sh"
-"$py" -OB "$d/isa_crosscheck.py" --controls relocated
-"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --sail "$sail" \
-    --proof "$work/run/counter-proof" --mutations --output "$work/slide" \
-    --lean-bin "$LEAN_BIN"
+sh "$d/isa_checks/controls.sh" relocated "$Z3" "$work/tools" "$work/engine"
+sh "$d/isa_checks/relocated.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+    "$work/run/counter-proof" "$work/slide" "$LEAN_BIN" --mutations
 ```
 
 ### Memory safety and linked object layout
@@ -6364,9 +6895,9 @@ d=formal/native/reconciliation
 sh "$d/suffix_results/test.sh"
 sh "$d/isa_checks/test.sh"
 sh "$d/object_layout/test.sh"
-"$py" -OB "$d/isa_crosscheck.py" --controls safety
-"$py" -OB "$d/isa_crosscheck.py" --controls architecture
-"$py" -OB "$d/isa_crosscheck.py" --controls relocated
+sh "$d/isa_checks/controls.sh" safety "$Z3" "$work/tools"
+sh "$d/isa_checks/controls.sh" architecture "$Z3" "$work/tools" "$work/engine"
+sh "$d/isa_checks/controls.sh" relocated "$Z3" "$work/tools" "$work/engine"
 rg --files formal -g '*.py' | wc -l
 ```
 
@@ -6393,7 +6924,7 @@ changed runtime parameters. The safety controls matched all 38 answers.
 The original 989-word batch and enclosing image are still missing.
 The modeled batch exercised the eight remaining edit sites and the
 layout inventory. Reproduce the actual access check with
-`"$py" -OB "$d/isa_crosscheck.py" --safety --image "$image" --mutations`
+`sh "$d/isa_checks/access.sh" "$Z3" "$work/tools" "$image" --mutations`
 and the full architecture command in the reconciliation guide.
 
 ### Grouped callers and assertion handler
@@ -6406,15 +6937,15 @@ verification and locked reproduction with Lean off the tool path.
 d=formal/native/reconciliation
 sh "$d/vector_checks/test.sh"
 sh "$d/handler_checks/test.sh"
-"$py" -OB "$d/isa_runtime.py" --handler-controls
-"$py" -OB "$d/vector_caller.py" --controls
+sh "$d/isa_checks/handler.sh" "$Z3" "$work/tools"
+sh "$d/vector_caller.sh" --controls
 rg --files formal -g '*.py' | wc -l
 ```
 
 At this checkpoint 107 Python files remained, 85 under reconciliation,
 ten under Windows and twelve directly under `formal/native`. The ledger
 reproduced all 42 entries. See the [full caller replay](../formal/native/reconciliation/grouped-arm64.md#reproduction)
-for `vector_caller.py --isa` and the external tools it drives.
+for `vector_caller.sh --isa` and the external tools it drives.
 
 The native caller reader checked 479 distinct instruction addresses,
 32 Sail tags, one overlap, all 17 proof jobs and 27 altered inputs.
@@ -6726,7 +7257,7 @@ with the seven machine proof bundles and all effect stages remains open.
 sh formal/native/reconciliation/decoder_edges/test.sh
 sh formal/native/release/prepared_adapter/test.sh
 sh formal/native/release/slot_claims/test.sh
-python3.12 -B formal/native/reconciliation/terminal_boot.py --edges \
+sh formal/native/reconciliation/terminal_boot.sh --edges \
   --packet "$prior" --model "$c/fixed/arm-v9.4-a/c/armv9.c" \
   --formals "$c/formals/formals.json" --lean-bin "$leanbin" --out "$work/edges"
 sh formal/native/release/scalar_equivalence.sh "$image" "$core" "$reference" "$out"
@@ -6847,8 +7378,8 @@ for tool in build_identity receipt_checks tls_cases qualification reader_plans
 do
     sh "$w/$tool/test.sh"
 done
-"$py" -B -m unittest discover -s "$w" -p '*_tests.py'
-python3 -B "$w/compare_targets.py" --qualify --inputs "$inputs" --proofs "$proofs" --unsigned
+sh "$w/host/test.sh"
+sh "$w/compare_targets.sh" --qualify --inputs "$inputs" --proofs "$proofs" --unsigned
 ```
 
 Use a checkout-built Kamotsu and the [Windows test environment](../formal/native/windows/README.md).
@@ -11069,14 +11600,7 @@ cp toolchain/Kotowari.toml "$port/locale/"
 a="$port/locale/target/release/niue_locale"
 "$KAMOTSU" --package "$port/locale" verify --unreviewed "$a.ofuda" "$a" --policy "$port/locale/Kotowari.toml"
 "$KAMOTSU" --package "$port/locale" build --release --locked --unreviewed
-mkdir -p "$port/serde_urlencoded/conformance/target/debug"
-cp libraries/serde_urlencoded/conformance/compare.py "$port/serde_urlencoded/conformance/"
-cp -R libraries/language_tags/conformance "$port/language_tags/"
-for mode in seed checked
-do
-    cp "$port/conformance-$mode" "$port/serde_urlencoded/conformance/target/debug/serde_urlencoded_vectors"
-    python3 -IB "$port/serde_urlencoded/conformance/compare.py"
-done
+BIN="$BIN" SANITIZE=1 sh libraries/serde_urlencoded/conformance/compare.sh
 ```
 
 A later compiler candidate saved scalar fields for proof use without
@@ -21057,9 +21581,11 @@ KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=4 "$KAMOTSU" \
 
 The S1 production observer exceeded the optional declaration index.
 Its constant, import, alias and record lookups fell back to scanning
-the whole source. The function and module prefix still has a limit of
-16,384 cells. The full table now has 32,768 cells. If a complete index
-will not fit, lookup still uses the original source.
+the whole source. The compiler measured here kept the 16,384-cell
+function and module prefix and expanded the full table to 32,768 cells.
+The current [qualified compiler](../toolchain/seed.qualification) uses
+16,384 cells in total. The [larger index](../toolchain/maintainer/declaration-index/compiler.patch)
+can be tested separately with the [compiler instructions](../toolchain/README.md#large-declaration-index).
 
 ```sh
 PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
@@ -22661,7 +23187,7 @@ and the following proofs do not yet establish either goal for all inputs.
 | [Return paths](../formal/native/reconciliation/semantics_link.md) | The kernel checks 872 indexed roots and 65 transitive helpers. All 398 unchecked call sites get a clear return flag from an actual returning path in the projected model | Derive path existence from real C execution. Establish divergence and external behavior |
 | [Exception writes](../formal/native/reconciliation/pending_writes/README.md) | 59,946 possible starts, six explicit catches outside the decoder closures. All 17 writes to hidden results traced through all 24 callers of the six affected functions | Prove actual ownership of the pointees released by destructors and the full allocation history |
 | [Flag, tag and cleanup](../formal/native/reconciliation/SemanticsABI.lean) | 8 tag stores and 128 payload transfers. The combined wrapper proof derives clear entry and preservation from the byte write bounds, disjoint layout and initial readback | Prove the concrete register, memory, string and exception regions satisfy those premises, including rollback and allocation failures |
-| [Runtime operations](../formal/native/reconciliation/semantics_bits.py) | 7,787 sites across six primitives. 120 functions checked for result-pointer forwarding. 37,632 long-bitvector calls matched on each build | Establish every incoming caller pointer, width, GMP operation and canonical operand representation |
+| [Runtime operations](../formal/native/reconciliation/semantics_ir.md#bit-operations-and-pointer-forwarding) | 7,787 sites across six primitives. 120 functions checked for result-pointer forwarding. 37,632 long-bitvector calls matched on each build | Establish every incoming caller pointer, width, GMP operation and canonical operand representation |
 
 [The reached-call proof](../formal/native/reconciliation/SemanticsReached.lean)
 restricts the body obligations to ordered selections with an actual
@@ -22693,7 +23219,7 @@ It runs no archived program or compiler.
 ```sh
 e=target/services-02
 p="$e/qualification-semantics-20261222"
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py "$p" --jobs 3
+sh formal/native/reconciliation/semantics_packet.sh "$p" --jobs 3
 ```
 
 ### S1 control, ownership and interleavings on 2026-12-22
@@ -22713,7 +23239,7 @@ mutable parameters and deliberately false postconditions.
 | [Executable aggregate data](../formal/lean/audit/S1/RAW-DATA.md) | 27 returns and 17 faults at matching sites over 4,984 Rust ticks. 68 invalid cases rejected or faulted. All eight stale ownership diagnostics removed. Conservation proved for supported state transitions without an inventory comparison at every step | Extend the supported data language, calls, projected loans, generic intrinsics, indexed destruction and return contracts |
 | [Local verification conditions](../formal/lean/audit/S1/DATA-INVARIANTS.md) | A necessary and sufficient invariant rule for safety of arbitrary decoded control under a response relation. Covers every live cut, including the cut before rejection. A two-box program satisfies the concrete rule for all distinct identities and Boolean contents. 25 modules, 105 theorem declarations and three rejected changes | Prove the actual Ukehi obligations imply the local rule and establish every Rust primitive response, including task and host effects |
 | [Cooperative tasks](../formal/lean/audit/S1/COOPERATIVE-TASKS.md) | The two control representations agree for arbitrary finite scheduler prefixes under the shared primitive interface. 9,363 observations matched before and after the repair | Derive dynamic values, shared ownership transfer, host synchronization and liveness from the implementation |
-| [Regression checks](../formal/native/reconciliation/semantics_packet.py) | 111 interpreter tests passed, one benchmark ignored. All 40 native proof tests passed. Seven fixtures replayed 317/317 goals. Signed revisions replayed 2,747 and 2,804 goals with empty ledgers. All 2,804 pinned Norito rows matched by ID | Derive validator and source proof soundness from the actual Rust algorithms for arbitrary programs |
+| [Regression checks](../formal/native/reconciliation/semantics_packet.sh) | 111 interpreter tests passed, one benchmark ignored. All 40 native proof tests passed. Seven fixtures replayed 317/317 goals. Signed revisions replayed 2,747 and 2,804 goals with empty ledgers. All 2,804 pinned Norito rows matched by ID | Derive validator and source proof soundness from the actual Rust algorithms for arbitrary programs |
 
 The linked guides include the fresh runs. The packet binds the sources
 at `75826d8b`. Run its portable Core checks from a checkout of that
@@ -23047,12 +23573,12 @@ conversions and S1 results. For a packet matching this checkout run
 ```sh
 q=target/services-02
 p="$q/qualification-closure-20261222"
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage closure "$p" --jobs 3
+sh formal/native/reconciliation/semantics_packet.sh --stage closure "$p" --jobs 3
 ```
 
 | Check | Result | First remaining boundary |
 | --- | --- | --- |
-| [All generated register declarations](../formal/native/reconciliation/closure_execution.py) | 5,146 individual calls and 341 two-call programs. All 8,106,748 register comparisons matched, including 180 modeled exceptions | 47 functions only exited exceptionally. Prove all states and histories and correctness of the register observation |
+| [All generated register declarations](../formal/native/reconciliation/closure_execution.sh) | 5,146 individual calls and 341 two-call programs. All 8,106,748 register comparisons matched, including 180 modeled exceptions | 47 functions only exited exceptionally. Prove all states and histories and correctness of the register observation |
 | [Memory and tags](../formal/native/reconciliation/ClosureEffects.lean) | 27,818 matching byte accesses, 5,100 nonzero reads and 3,552 reads of another call's changed byte. All 341 pairs observed stores. 41 declarations checked | Establish allocator success or failure behavior, pointer validity and separation of the actual payloads |
 | [Atomic operations](../formal/native/reconciliation/closure_atomic_proof.md) | Projected arithmetic, exact conditional write and sparse RAM result for all 11 named normal alternatives. 49 audited declarations including shared memory proofs | Establish helper and endian contracts, translation, exceptional paths, monitors and atomicity |
 | [Atomic decoding](../formal/native/reconciliation/atomic_trials/src/main.mkt) | 264 words via the top-level A64 decoder, two states, 26 slots, 528 normal returns and 4,352 ordered byte accesses | Prove the remaining decoder paths and exception and concurrent memory behavior |
@@ -23117,7 +23643,7 @@ The linked guides include fresh interpreter, binary and kernel checks.
 ```sh
 q=target/services-02
 packet="$q/qualification-concrete-20261222"
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage concrete \
+sh formal/native/reconciliation/semantics_packet.sh --stage concrete \
   "$packet" --jobs 3
 ```
 
@@ -23225,7 +23751,7 @@ The last argument points to the optional unpacked recordings.
 ```sh
 q=target/services-02
 packet="$q/qualification-integrated-20261222"
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage integrated \
+sh formal/native/reconciliation/semantics_packet.sh --stage integrated \
   "$packet" --jobs 2 --records "$packet-recordings"
 ```
 
@@ -23329,13 +23855,13 @@ older optimized translation still fails the reachable MOVS case.
   does the same for the 25 computed DUPQ and XAR calls. All 120
   single-loop calls now have the required operand proof.
 * [Word checks](../formal/native/reconciliation/word_checks/src/main.mkt)
-  cover 353 arithmetic and complement masks. The [width reader](../formal/native/reconciliation/effect_graph.py)
+  cover 353 arithmetic and complement masks. The [width reader](../formal/native/reconciliation/effect_graph.sh)
   invoked with `--run-widths`
   checks 4,582 explicit fixed-bit conversions in 1,610 targets. It uses
   local producer and primitive type contracts. Dynamic representations,
   reaching writes and runtime semantics still need proofs.
 * [Signed conversions](../formal/native/reconciliation/effect-ranges.md)
-  use `effect_graph.py --run-ranges` and `effect_graph.py --conversion`
+  use `effect_graph.sh --run-ranges` and `effect_graph.sh --conversion`
   with the [pinned parents](../formal/native/reconciliation/execution-programs.md#reproduction).
   They account for 16,850 narrowing expressions in 2,146 targets. The
   reader checks 16,854 visits against 502 interval trees. The [caller
@@ -23349,11 +23875,11 @@ older optimized translation still fails the reachable MOVS case.
   [predicate](../formal/native/reconciliation/effect-predicate.md),
   [remaining single-loop](../formal/native/reconciliation/effect-remaining.md),
   [PNEXT](../formal/native/reconciliation/effect-search.md) via
-  `effect_vector.py --run-search`,
+  `effect_vector.sh --run-search`,
   [A32](../formal/native/reconciliation/effect-a32.md) via
-  `integrated_proof.py --run-a32` and
+  `integrated_proof.sh --run-a32` and
   [instrumented MOPS](../formal/native/reconciliation/effect-mops.md) via
-  `integrated_build.py --run-mops`
+  `integrated_build.sh --run-mops`
   results add 418 disjoint targets at 2,201 calls and 12,390 positions.
   The four SVE groups passed 44,900 enabled and 346 disabled native comparisons. Including the
   earlier count group gives 482 targets with additional family evidence.
@@ -23416,7 +23942,7 @@ reports without executing the archived programs.
 
 ```sh
 review="$PWD/target/services-02/qualification-effects-20261221"
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage effects "$review" --jobs 2
+sh formal/native/reconciliation/semantics_packet.sh --stage effects "$review" --jobs 2
 ```
 
 ### ARM64 inner paths and effects on 2026-12-21
@@ -23514,7 +24040,7 @@ To use the [current checker](../formal/native/reconciliation/packets/README.md)
 set `root` to the unpacked directory of a packet matching this checkout.
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage inner "$root" --jobs 2
+sh formal/native/reconciliation/semantics_packet.sh --stage inner "$root" --jobs 2
 ```
 
 This command does not invoke Lean or a native model executable. For fresh
@@ -23613,7 +24139,7 @@ set `root` to a packet matching the local sources. The linked guides give
 fresh build commands.
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage operands "$root" --jobs 2
+sh formal/native/reconciliation/semantics_packet.sh --stage operands "$root" --jobs 2
 ```
 
 ### ARM64 barrier and register proofs on 2026-12-21
@@ -23729,7 +24255,7 @@ reader](../formal/native/reconciliation/packets/README.md), set `root` to
 an extracted packet whose source list matches this checkout.
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage retry "$root" --jobs 2
+sh formal/native/reconciliation/semantics_packet.sh --stage retry "$root" --jobs 2
 ```
 
 The reader checks files and regenerates proof inputs. The individual
@@ -23829,7 +24355,7 @@ fresh builds and kernel replay.
 ```sh
 d=formal/native/reconciliation
 export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
-python3.12 -OBS "$d/dispatch_archive.py" "$packet" --recordings "$recordings"
+sh "$d/dispatch_archive.sh" "$packet" --recordings "$recordings"
 ```
 
 ### S1 control and loans on 2026-12-21
@@ -23973,7 +24499,7 @@ C file is in `toolchain/arm-v9.4-a/armv9.c` in the packet. Its SHA-256
 is `ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748`.
 The build used an empty solver cache. Six staging checks passed.
 
-The [inventory](../formal/native/reconciliation/compiler_views/src/inventory.mkt)
+The [inventory](../formal/native/reconciliation/compiler_views/README.md)
 indexed 14,632 archived and 15,373 fresh definitions with `z` names.
 Of 14,630 shared names, 4,300 had differences beyond presentation and
 temporary renaming. The [two handler checks](../formal/native/reconciliation/sail_handlers/README.md)
@@ -23982,7 +24508,7 @@ execution routines. These cover 1,036 numbered clauses, 971 sites,
 808 distinct requests and 1,455 symbolic paths. The audit checked
 2,072 dispatch scratch cells in addition to the 1,683 managed cells
 in the 97 routines. Both models reproduced the same 288 alignment
-cases and 2,560 symbolic transfers. The [helper comparison](../formal/native/reconciliation/regenerated_binding.py)
+cases and 2,560 symbolic transfers. The [helper comparison](../formal/native/reconciliation/helper_bindings/README.md)
 checked 56 definitions and rejected 15 changes.
 
 The [branch proof](../formal/native/reconciliation/BranchInterpreter.lean)
@@ -24038,10 +24564,10 @@ sh "$d/regenerate_sail.sh" --arm "$new" \
   --plugins "$op/share/libsail/plugins" --z3 "$solver" --out "$build"
 c="$build/arm-v9.4-a/c/armv9.c"
 cmp "$c" "$packet/toolchain/arm-v9.4-a/armv9.c"
-"$py" -OB "$d/regenerated_projection.py" --handlers --bundle "$bundle" --new "$new" \
+sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --model "$c" --out "$work/handler-new.json"
 export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
-"$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
+sh "$d/regenerated_projection.sh" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \
   --step-inputs "$packet/arm64/replay" --out "$work/projection" --complete
 sh "$d/regenerated_replay.sh" --bundle "$bundle" \
@@ -24049,7 +24575,7 @@ sh "$d/regenerated_replay.sh" --bundle "$bundle" \
   --out "$work/replay" --jobs 4
 sh "$d/branch_readback/test.sh"
 MAKOTO_TEST_REGENERATED="$work/replay" MAKOTO_TEST_SAIL_C="$c" \
-  "$py" -OB "$d/regenerated_tokens.py" --controls
+  sh "$d/regenerated_controls.sh" --controls
 sh "$d/regenerated_archive.sh" --packet "$packet"
 ```
 
@@ -24220,7 +24746,7 @@ from the Makoto root in the shared checkout.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -B libraries/conformance/driver-proofs/survey.py \
+sh libraries/conformance/driver-proofs/survey.sh \
     "$work/makoto" --prepare-from "$PWD" --kamotsu "$KAMOTSU" \
     --slot target/services-build/slot/run.sh
 ```
@@ -24310,7 +24836,7 @@ run reused the checked dependency cache. Run the following from the
 root to rebuild all 827 modules from the archived sources.
 
 ```sh
-python3.12 -OB formal/native/reconciliation/branch_helpers.py --replay \
+sh formal/native/reconciliation/branch_helpers.sh --replay \
   --bundle "$bundle" --lean-bin "$LEAN_BIN" --jobs 6
 ```
 
@@ -24855,19 +25381,19 @@ oracles and a checked build.
 
 The original comparison used the Kasumi literal writer at `ec0e5db0` with
 its vendored serde_json 1.0.151 and the receipt and audit functions from
-Niue Payments at `d3111b81`. The [self-hosted comparison](../scripts/check-services-json.py)
+Niue Payments at `d3111b81`. The [self-hosted comparison](../scripts/check-services-json.sh)
 now checks the library against an [independent Makoto model](../scripts/services-json/reference.mkt).
-Use Python 3.12, a C11 compiler and a [bootstrapped seed](../toolchain/README.md#start-without-rust).
+Use a C11 compiler and a [bootstrapped seed](../toolchain/README.md#start-without-rust).
 
 ```sh
 work=$(mktemp -d)
-python3.12 -IB scripts/services-json/test_reference.py
-python3.12 -IB scripts/check-services-json.py --report "$work/writers.json"
+sh scripts/services-json/test.sh
+sh scripts/check-services-json.sh --report "$work/writers.json"
 ```
 
 The direct comparisons on Apple ARM64 use the same 1,259 documents
 for each operation. The parser decision matched for 806 acceptances
-and 453 refusals. Every jointly emitted byte sequence agreed. Four
+and 453 refusals. Every jointly emitted byte sequence agreed. The
 reader tests check valid replies, difference attribution, missing and
 extra lines, changed output, canonical input flags and error codes.
 An allocation failure cannot count as agreement on malformed JSON.
@@ -24897,7 +25423,7 @@ The self-hosted comparisons exercise serialization only.
 Neither signature verification nor business validation is covered here.
 
 ```sh
-python3.12 -IB scripts/check-services-json-receipt.py \
+sh scripts/check-services-json-receipt.sh \
   --niue-payments ../niue-payments --report "$work/typed.json"
 ```
 
@@ -24946,7 +25472,7 @@ and `C0712`. Its linked TLS calls require OpenSSL. The static Linux
 
 For the [supplementary application tests](../scripts/check-services-glibc.py)
 use a Linux glibc host with Clang, LLD, OpenSSL 3 development headers
-and curl.
+and curl. The self-hosted tools in `target/toolchain` build the HTTP client.
 
 ```sh
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
@@ -25986,15 +26512,15 @@ sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays pr
     proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
     proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
     proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples
-python3 -B -m unittest discover -s libraries/studies/host-callers/contracts
+sh libraries/studies/host-callers/contracts/equations.sh --test
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/host-callers/contracts/symbolic-test.sh "$work/proofs"
 for name in iroha_config iroha iroha_p2p
 do
-    python3 -B scripts/check-services-libraries.py \
-        --kamotsu "$work/makoto/bin/kamotsu" --package "$name" --native
+    KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
-    python3 -B libraries/studies/host-callers/contracts/symbolic.py \
-        "$work/$name" "$name" --kamotsu "$work/makoto/bin/kamotsu" \
-        --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
+    sh libraries/studies/host-callers/contracts/symbolic.sh "$work/makoto/bin/kamotsu" "$work/proofs" \
+        "$work/$name" "$name" --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
 done
 ```
 
@@ -26033,11 +26559,9 @@ work=$(mktemp -d)
 sh toolchain/driver/build.sh target/toolchain/makoto-seed "$work/makoto"
 for name in iroha_config iroha iroha_p2p
 do
-    python3 -B scripts/check-services-libraries.py \
-        --kamotsu "$work/makoto/bin/kamotsu" --package "$name" --native
+    KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
 done
-python3 -B scripts/check-services-libraries.py \
-    --kamotsu "$work/makoto/bin/kamotsu" --standalone --native
+KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --standalone --native
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
     proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
     proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
@@ -26050,7 +26574,7 @@ On Apple ARM64 the cold reports retain every previous ordered obligation
 ID and class. Each of the 472 former finite proofs now uses a model.
 An additional 83 assertions that used the base profile also use models.
 Those 83 are the only goals whose digests changed relative to the earlier
-strengthened catalog. The [receipt check](../libraries/studies/host-callers/contracts/receipt.py)
+strengthened catalog. The [linked check](../libraries/studies/host-callers/contracts/linked.sh)
 pins the ordered IDs of the model proofs and rejects finite selectors
 and closed-test reductions.
 
@@ -26119,7 +26643,7 @@ cp -R target/makoto "$work/makoto"
 for name in iroha_config iroha iroha_p2p
 do
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
-    python3 -B scripts/check-services-libraries.py --kamotsu "$work/makoto/bin/kamotsu" --package "$name"
+    KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --package "$name"
 done
 ```
 
@@ -26138,8 +26662,8 @@ changed closure before publishing the directory. All nine source trees
 from the catalog, original and closed-test exports reproduced their
 respective archives. All three versions of the study remain available.
 
-The [ledger](../libraries/studies/host-callers/contracts/ledger_reference.py)
-and [framing](../libraries/studies/host-callers/contracts/frame_reference.py)
+The [ledger](../libraries/studies/host-callers/contracts/ledger_equations.mkt)
+and [framing](../libraries/studies/host-callers/contracts/frame_equations.mkt)
 references now reconstruct 195 equations on 23 functions. The full union
 is byte-identical. Generators produce 3,720 equations and 375 are explicit
 regression vectors. All are guarantees at the stated inputs. These changes
@@ -26160,9 +26684,9 @@ client or peer connection was part of this run.
 Every coverage report matched the previous strengthened run byte for byte,
 including the ordered IDs, classes, goal digests and evidence profiles.
 The finite counts include assertions that were already proved. The
-[diagnostic](../libraries/studies/host-callers/diagnostics/check.py)
+[diagnostic](../libraries/studies/host-callers/diagnostics/check.sh)
 found paired examples for all 417, 439 and 171 public functions respectively.
-The [configuration controls](../libraries/studies/host-callers/contracts/controls.py)
+The [configuration controls](../libraries/studies/host-callers/contracts/linked.sh)
 reopened exactly four assertions on deleting the initial settings equation
 and one on changing the expected timeout. The wrong buffer was refused at
 the declaration with `U0009`.
@@ -26197,7 +26721,7 @@ The checked native comparison is an S0 execution test. See the
 The [strengthened trial exports](../libraries/studies/host-callers/README.md#modular-contract-verification)
 use `makoto-linear/4` and Ukehi rules 2. Reproduce the linked check from
 the workspace root with the commands there, using `export.py --modular-contracts`
-(the default), cold `proof-coverage`, `diagnostics/check.py --modular-contracts
+(the default), cold `proof-coverage`, `diagnostics/check.sh --modular-contracts
 --require-complete`, release, independent verification and a locked
 rebuild. Use `export.py --original` for the earlier rules-2 baseline.
 The [catalog export](#linked-services-catalog-on-2026-12-17) reproduces these sources.
@@ -26425,11 +26949,11 @@ correspondence evidence directory and use the pinned Lean 4.30.0 binaries.
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OB "$d/decode_bodies.py" --bundle "$bundle/trajectory.json" \
+sh "$d/decode_bodies.sh" --bundle "$bundle/trajectory.json" \
   --bodies "$bundle/bodies.json" --effects "$bundle/effects.json" \
   --lean-bin "$LEAN_BIN" --jobs 3
 LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_CORRESPONDENCE="$bundle" \
-  python3.12 -OB "$d/decode_tests.py" -v
+  sh "$d/decode_bodies.sh" --reader-controls
 ```
 
 A staged clean run checked 809 Lean modules and 4,726 assumption
@@ -26764,7 +27288,7 @@ and the limits of archive replay. Use a fresh output directory per command.
 d=formal/native/reconciliation
 e=target/services-02
 whole="$e/niuepay-machine/continuous"
-"$py" -OB "$d/vector_segmented.py" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --runtime "$work/runtime/lib" \
   --gmp "$(brew --prefix gmp)" --output "$work/continuous"
 cmp "$whole/checked.json" "$work/continuous/checked.json"
@@ -26774,7 +27298,7 @@ PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN"
   --jobs 5 --output "$work/certified"
 cmp "$work/continuous/checked.json" "$work/certified/checked.json"
 cmp "$whole/certified/report.json" "$work/certified/report.json"
-"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/replicas"
+sh "$d/qualify_collected.sh" --replicas --evidence "$e" --output "$work/replicas"
 ```
 
 One Sail process ran all 20,069,979 instructions from the seeded entry
@@ -26849,15 +27373,15 @@ The retained files are under `target/services-02/niuepay-machine/segmented`.
 d=formal/native/reconciliation
 e=target/services-02
 saved="$e/niuepay-machine/segmented"
-"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --runtime "$work/runtime/lib" \
   --gmp "$(brew --prefix gmp)" --jobs 16 --output "$work/segmented"
-"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$saved/segments" --output "$work/from-archive"
 cmp "$saved/checked.json" "$work/from-archive/checked.json"
-MAKOTO_SAIL_SEGMENTS="$saved/segments" "$py" -OB "$d/vector_segmented.py" --controls
+MAKOTO_SAIL_SEGMENTS="$saved/segments" sh "$d/vector_segmented.sh" --controls
 RETAIL_ARCHIVES="$e" sh "$d/retail_schedule/test.sh"
-"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/strict-timing"
+sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/strict-timing"
 ```
 
 All 20,069,979 successful-path instructions ran in Sail across 33
@@ -26906,8 +27430,8 @@ b=crates/makoto-cgen/benchmarks/reconciliation
 work=$(mktemp -d)
 PYTHON="$py" sh "$d/vector_verify.sh" --evidence "$e" --output "$work/linked" \
   --lean-bin "$LEAN_BIN" --sail "$sail" --proofs "$e/niuepay-machine/vector/proofs"
-"$py" -OB "$d/qualify_collected.py" --relink --evidence "$e"
-"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/timing"
+sh "$d/qualify_collected.sh" --objects --evidence "$e"
+sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/timing"
 "$py" -OB "$b/blocked.py" --evidence "$e" --sanitize
 ```
 
@@ -26948,7 +27472,7 @@ to run the independent Sail machine. Set `snapshot` to the compressed
 C snapshot and `runtime` to the Sail 0.17.1 `lib` directory.
 
 ```sh
-"$py" -OB "$d/vector_sail.py" --evidence "$e" --snapshot "$snapshot" \
+sh "$d/vector_sail.sh" --evidence "$e" --snapshot "$snapshot" \
   --runtime "$runtime" --gmp "$(brew --prefix gmp)" --extended-steps --retail
 ```
 
@@ -26992,7 +27516,7 @@ cross-study result with the following command. Exit 2 reports an
 observed miss and preserves the failed block names.
 
 ```sh
-python3.12 -OB formal/native/reconciliation/qualify_collected.py --consistency --evidence target/services-02
+sh formal/native/reconciliation/qualify_collected.sh --consistency --evidence target/services-02
 ```
 
 Use the [external replay environment](../formal/native/reconciliation/README.md#reproduce-the-independent-checks).
@@ -27007,10 +27531,10 @@ a="$e/niuepay-machine/collected"
 image="$e/niuepay-collected/chain/measure"
 sail="$a/architecture/instrs64.sail"
 work=$(mktemp -d)
-"$py" -OB "$d/isa_sleigh.py" --image "$image" --mutations --sail "$sail" \
-  --proof "$a/architecture/arch-proofs"
-"$py" -OB "$d/isa_sleigh.py" --relocated --image "$image" --mutations --sail "$sail" \
-  --lean-bin "$LEAN_BIN" --proof "$a/relocated/counter-proof" --output "$work/lean"
+sh "$d/isa_checks/regions.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+  "$a/architecture/arch-proofs" --mutations
+sh "$d/isa_checks/relocated.sh" "$Z3" "$work/tools" "$work/engine" "$sail" "$image" \
+  "$a/relocated/counter-proof" "$work/lean" "$LEAN_BIN" --mutations
 ```
 
 The [extension](../formal/native/reconciliation/README.md#relocation-and-the-first-shared-access)
@@ -27050,16 +27574,16 @@ caller, release, path and timing checks.
 
 ```sh
 work=$(mktemp -d)
-"$py" -OB formal/native/reconciliation/qualify_collected.py \
+sh formal/native/reconciliation/qualify_collected.sh \
   --evidence target/services-02 --tools "$TOOLS" --lean-bin "$LEAN_BIN" \
   --sail "$sail" --output "$work/run"
 ```
 
-The [SLEIGH comparison](../formal/native/reconciliation/isa_sleigh.py)
+The [SLEIGH comparison](../formal/native/reconciliation/pcode_effects/README.md)
 checks 1,448 distinct instruction addresses, 9,023 p-code operations,
 1,575 local paths and 47 grouped RUP proofs. The [Sail comparison](../formal/native/reconciliation/sail_masks/README.md)
 checks the encoding patterns and fields, including the 16 EXT operations
-that require an explicit definition. The [runtime check](../formal/native/reconciliation/isa_runtime.py)
+that require an explicit definition. The [runtime check](../formal/native/reconciliation/runtime_analysis/README.md)
 adds ten caller instructions and 91 instructions of the assertion path.
 The [layout](../formal/native/reconciliation/object_layout/README.md) accounts for
 912 stack bytes, all 16 calls and the 23 required object separations.
@@ -27075,9 +27599,8 @@ directly from the repository root with the solver environment above.
 ```sh
 e=target/services-02
 a="$e/niuepay-machine/collected/architecture"
-"$py" -OB formal/native/reconciliation/isa_sleigh.py \
-  --image "$e/niuepay-collected/chain/measure" --mutations \
-  --sail "$a/instrs64.sail" --proof "$a/arch-proofs"
+sh formal/native/reconciliation/isa_checks/regions.sh "$Z3" "$work/tools" "$work/engine" \
+  "$a/instrs64.sail" "$e/niuepay-collected/chain/measure" "$a/arch-proofs" --mutations
 ```
 
 **First open proof families.** Mechanize the mapping from the complete
@@ -27105,7 +27628,7 @@ all eight builds under `target/services-02` and requires a new output path.
 
 ```sh
 work=$(mktemp -d)
-"$py" -OB formal/native/reconciliation/qualify_collected.py \
+sh formal/native/reconciliation/qualify_collected.sh \
   --evidence target/services-02 --tools "$TOOLS" --lean-bin "$LEAN_BIN" \
   --output "$work/run"
 ```
@@ -27428,9 +27951,9 @@ machine="$e/niuepay-machine"
 run="$e/niuepay-payment-first"
 "$py" -OB crates/makoto-cgen/benchmarks/reconciliation/payment_first.py \
   --replay "$run" --repeat-archive "$run-rebuild"
-"$py" -OB "$d/adaptive_proof.py" --image "$run/chain/measure" --mutations \
+bash "$d/batch_paths.sh" --image "$run/chain/measure" --mutations \
   --replay "$machine/payment-first/lrat"
-"$py" -OB "$d/adaptive_proof.py" --machine "$machine" --payment-first --mutations \
+bash "$d/batch_paths.sh" --machine "$machine" --payment-first --mutations \
   --replay "$machine/payment-first/core-rows"
 PYTHON="$py" bash "$d/payment_verify.sh" --machine "$machine" --study "$e/niuepay-range-checks" \
   --previous "$e/niuepay-valid-first-rust" --candidate "$run" \
@@ -27513,7 +28036,7 @@ also give the independent LRAT generation and replay commands.
 e=target/services-02
 d=formal/native/reconciliation
 sh "$d/adaptive_checks/test.sh"
-python3.12 -OB "$d/adaptive_circuit.py" --controls
+bash "$d/batch_paths.sh" --circuit-controls
 python3.12 -OB crates/makoto-cgen/benchmarks/reconciliation/valid_first_rust.py \
   --replay "$e/niuepay-valid-first-rust"
 PYTHON=python3.12 bash "$d/adaptive_verify.sh" --machine "$e/niuepay-machine" \
@@ -27604,15 +28127,19 @@ outside the tool path and the evidence cache disabled.
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 study=libraries/studies/host-callers
 export KAMOTSU_EVIDENCE_CACHE=off
-python3 -B "$study/diagnostics/check.py" --all-regressions \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions \
     --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/check_primitives.py" "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" "$work/iroha_config"
-python3 -B "$study/rs16/check.py" --controls --sanitize
-python3 -B "$study/fields/check.py" --package curve25519_dalek --controls
-python3 -B "$study/fields/check.py" --package blake2 --controls --sanitize
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh "$study/rs16/check.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha_config" --sanitize --controls
+python3 -B libraries/checkout.py --export-release curve25519_dalek "$work/curve25519_dalek"
+sh "$study/fields/check.sh" target/makoto/bin/kamotsu "$work/proofs" curve25519_dalek "$work/curve25519_dalek" "$work/iroha" --controls
+python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
+sh "$study/fields/check.sh" target/makoto/bin/kamotsu "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
 ```
 
 Repeat the first diagnostic with `--require-complete` and a fresh
@@ -27685,16 +28212,18 @@ Reproduce the [three reports](../libraries/studies/host-callers/README.md#reprod
 and run the [committee checks](../libraries/studies/host-callers/diagnostics/README.md#signers-account-membership-and-row-selection).
 The [interpreter comparison](../libraries/studies/host-callers/diagnostics/README.md#committee-and-epoch-readers)
 checked 615 certificate shapes and 1,131 timeouts in **each** linked
-program. The [compiled comparison](../libraries/studies/host-callers/diagnostics/certificate_compare.c)
+program. The [compiled comparison](../libraries/studies/host-callers/diagnostics/committee.mkt)
 checked 4,688 certificate inputs and 979,776 timeout inputs. From the workspace
 root, with the trial exports in `$work`, run
 
 ```sh
 study=libraries/studies/host-callers
-python3 -B "$study/diagnostics/signer_compare.py" --certificates \
-    --makotoc target/makoto/bin/makotoc --kamotsu target/makoto/bin/kamotsu --sanitize
-python3 -B "$study/check_records.py" --kamotsu target/makoto/bin/kamotsu --controls --sanitize
-python3 -B "$study/diagnostics/controls.py" --committee --kamotsu target/makoto/bin/kamotsu "$work/iroha"
+sh "$study/diagnostics/compare.sh" committee "$work/iroha"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/diagnostics/release.sh" certificates target/makoto/bin/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh "$study/check_records.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/committee.tsv"
 ```
 
 These local unreviewed releases used separate frozen source trees and
@@ -27746,7 +28275,7 @@ Reproduce the [three reports](../libraries/studies/host-callers/README.md#reprod
 and run the [client checks](../libraries/studies/host-callers/diagnostics/README.md#client-requests-and-header-boundaries).
 The interpreter checked 700 single-row requests, 831 batches, 480
 signed messages and headers, 363 subscription frames, 318 height paths,
-685 delimiter windows and 338 HTTP responses. The [source controls](../libraries/studies/host-callers/diagnostics/controls.py)
+685 delimiter windows and 338 HTTP responses. The [source controls](../libraries/studies/host-callers/diagnostics/controls/requests.tsv)
 change 21 expressions and reopen 29 distinct obligations.
 
 The isolated row comparison checked 35,834 cases against independent
@@ -27770,7 +28299,7 @@ count, minimum digest and exact option span. The client also proves two
 HTTP assertions. The executable test assertions are unchanged. The
 count loop gained invariants. The four peer tests gained proof steps,
 so their final assertion numbers moved. Keep those moves separate from
-the [comparison by ID](../libraries/studies/host-callers/report.py).
+the [comparison by ID](../libraries/studies/host-callers/report.sh).
 
 | Module | Previous replay | Current replay | First open proofs |
 | --- | ---: | ---: | --- |
@@ -27827,22 +28356,23 @@ the pinned Lean tools to check the independent byte models.
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 diag=libraries/studies/host-callers/diagnostics
 bin=$PWD/target/makoto/bin
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
+sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-for root in iroha iroha_p2p
+for probe in blocks boundaries
 do
-    python3 -B "$diag/blocks.py" "$work/$root"
-    python3 -B "$diag/boundaries.py" "$work/$root"
+    sh "$diag/compare.sh" "$probe" "$work/iroha"
 done
 python3 -B "$diag/shared.py" "$work/iroha"
-python3 -B "$diag/controls.py" --framing --kamotsu "$bin/kamotsu" "$work/iroha"
-python3 -B "$diag/block_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
-python3 -B "$diag/peer_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
-python3 -B "$diag/version_compare.py" "$work/iroha" \
-    --makotoc "$bin/makotoc" --kamotsu "$bin/kamotsu" --sanitize
-python3 -B "$diag/wire_models.py" --controls
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/framing.tsv"
+sh "$diag/compare.sh" block_compare "$work/iroha_p2p"
+sh "$diag/compare.sh" peer_compare "$work/iroha_p2p"
+sh "$diag/compare.sh" version "$work/iroha"
+sh "$diag/release.sh" version "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
+sh "$diag/wire_models.sh" --controls
 ```
 
 ### Committee signers, lookup ranges and relay copies on 2026-12-16
@@ -27892,24 +28422,27 @@ sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 study=libraries/studies/host-callers
 diag=$study/diagnostics
 bin=$PWD/target/makoto/bin
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
+sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for root in iroha iroha_p2p
 do
-    for suite in consensus transactions membership selection
+    for suite in consensus transactions membership
     do
-        python3 -B "$diag/$suite.py" "$work/$root"
+        sh "$diag/compare.sh" "$suite" "$work/$root"
     done
-    python3 -B "$diag/controls.py" --selectors --kamotsu "$bin/kamotsu" "$work/$root"
+    sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+        "$work/$root/$root" "$work/$root/coverage.json" "$diag/controls/selectors.tsv"
 done
+sh "$diag/compare.sh" selection "$work/iroha"
 python3 -B "$diag/relay.py" "$work/iroha_p2p"
 python3 -B "$diag/shared.py" "$work/iroha_p2p"
-python3 -B "$study/check_records.py" --kamotsu "$bin/kamotsu" --controls --sanitize
-python3 -B "$diag/signer_compare.py" "$work/iroha" \
-    --makotoc "$bin/makotoc" --kamotsu "$bin/kamotsu" --sanitize
-python3 -B "$diag/wire_models.py" --controls
+sh "$study/check_records.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
+sh "$diag/compare.sh" committee "$work/iroha"
+sh "$diag/release.sh" signers "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
+sh "$diag/wire_models.sh" --controls
 ```
 
 **Independent checks.** The [linked probes](../libraries/studies/host-callers/diagnostics/README.md#signers-account-membership-and-row-selection)
@@ -27978,30 +28511,34 @@ uses the pinned Lean tools for the separate mathematical models.
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 diag=libraries/studies/host-callers/diagnostics
 bin=$PWD/target/makoto/bin
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
+sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p
 do
-    for suite in boundaries transactions signature nonce
+    for suite in transactions signature nonce
     do
-        python3 -B "$diag/$suite.py" "$work/$root"
+        sh "$diag/compare.sh" "$suite" "$work/$root"
     done
 done
+sh "$diag/compare.sh" boundaries "$work/iroha"
 python3 -B "$diag/authority.py" "$work/iroha_p2p"
 python3 -B "$diag/shared.py" "$work/iroha_p2p"
-python3 -B "$diag/controls.py" --boundaries --kamotsu "$bin/kamotsu" "$work/iroha"
-python3 -B "$diag/controls.py" --shared --kamotsu "$bin/kamotsu" "$work/iroha_p2p"
-python3 -B "$diag/wire_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
-    --kamotsu "$bin/kamotsu" --sanitize
-python3 -B "$diag/wire_models.py" --controls
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/boundaries.tsv"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/shared.tsv"
+sh "$diag/compare.sh" wire "$work/iroha"
+sh "$diag/release.sh" wire "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
+sh "$diag/wire_models.sh" --controls
 ```
 
 **Execution and verification.** The interpreter compared 67 contiguous
 and 349 split World writes, 480 requests and headers, 112 peer authority
 calls, and 491 signature and 3,318 transaction option calls per linked
-reader. The [changed sources](../libraries/studies/host-callers/diagnostics/controls.py)
+reader. The [changed sources](../libraries/studies/host-callers/diagnostics/controls)
 reopened the expected IDs in 29 client and seven peer edits. Two client
 edits had to preserve eight other open assertions in the same test.
 
@@ -28057,26 +28594,25 @@ Use Python 3.11 or later and run from the repository root.
 ```sh
 study=libraries/studies/host-callers
 bin=target/makoto/bin
-python3 -B "$study/diagnostics/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-for name in iroha_config iroha iroha_p2p
-do
-    python3 -B "$study/diagnostics/numeric_frame.py" "$work/$name"
-done
-python3 -B "$study/diagnostics/controls.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
-for name in iroha iroha_p2p
-do
-    python3 -B "$study/diagnostics/streams.py" "$work/$name"
-    python3 -B "$study/diagnostics/controls.py" --streams --kamotsu "$bin/kamotsu" "$work/$name"
-done
-python3 -B "$study/check_primitives.py" "$work/iroha_config" --kamotsu "$bin/kamotsu"
-python3 -B "$study/writers/check.py" --makotoc "$bin/makotoc"
-python3 -B "$study/rs16/check.py" --controls --sanitize --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
-python3 -B "$study/fields/check.py" --package blake2 --controls --sanitize \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
-python3 -B scripts/check-services-libraries.py --package subtle --sanitize --kamotsu "$bin/kamotsu"
+sh "$study/diagnostics/compare.sh" numeric_frame "$work/iroha"
+sh "$study/diagnostics/compare.sh" streams "$work/iroha"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/digests.tsv"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$study/diagnostics/controls/primitives.tsv"
+sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
+sh "$study/diagnostics/compare.sh" writers "$work/iroha_config"
+sh "$study/rs16/check.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
+python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
+sh "$study/fields/check.sh" "$bin/kamotsu" "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
+KAMOTSU="$bin/kamotsu" sh scripts/check-services-libraries.sh --package subtle --sanitize
 ```
 
 **Wire checks.** Each program matched 3,288 numeric inputs with 1,488,239
@@ -28130,18 +28666,19 @@ compiler build on Apple ARM64, run
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 study=libraries/studies/host-callers
 bin=target/makoto/bin
-python3 -B "$study/diagnostics/check.py" --all-regressions \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions \
     --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/quantity.py" "$work/iroha_config"
-python3 -B "$study/diagnostics/decimal.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
-python3 -B "$study/diagnostics/blake3.py" --controls --kamotsu "$bin/kamotsu"
-python3 -B "$study/fields/check.py" --package curve25519_dalek --controls \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
-python3 -B "$study/rs16/check.py" --sanitize --controls \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
+sh "$study/diagnostics/compare.sh" quantity "$work/iroha"
+sh "$study/diagnostics/compare.sh" decimal "$work/iroha_config"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh "$study/diagnostics/blake3.sh" "$work/iroha" --controls "$bin/kamotsu" "$work/proofs"
+python3 -B libraries/checkout.py --export-release curve25519_dalek "$work/curve25519_dalek"
+sh "$study/fields/check.sh" "$bin/kamotsu" "$work/proofs" curve25519_dalek "$work/curve25519_dalek" "$work/iroha" --controls
+sh "$study/rs16/check.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 ```
 
 **Quantity.** The contracts cover scale alignment, addition, subtraction,
@@ -28257,10 +28794,11 @@ example in the linked dependencies.
 kamotsu="$PWD/target/makoto/bin/kamotsu"
 for name in sm3 keccak
 do
-    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$name" --sanitize
+    KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$name" --sanitize
 done
-python3 -B libraries/studies/host-callers/fields/check.py --package blake2 --controls --sanitize \
-    --kamotsu "$kamotsu" --makotoc "$PWD/target/makoto/bin/makotoc"
+sh libraries/studies/proofs.sh "$work/proofs"
+python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
+sh libraries/studies/host-callers/fields/check.sh "$kamotsu" "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
 ```
 
 This milestone changes library code and contracts, with no new proof
@@ -28294,7 +28832,7 @@ tracks machine-code qualification separately.
 kamotsu="$PWD/target/makoto/bin/kamotsu"
 for name in hex http chacha20 sm4
 do
-    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$name" --sanitize
+    KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$name" --sanitize
 done
 ```
 
@@ -28371,13 +28909,13 @@ outside the signed coefficient range.
 
 ```sh
 kamotsu="$PWD/target/makoto/bin/kamotsu"
-python3 -B scripts/check-services-libraries.py --package itoa --kamotsu "$kamotsu" --sanitize
+KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package itoa --sanitize
 work=$(mktemp -d)
 python3 -B libraries/checkout.py --export-release itoa "$work/export"
-python3 -B libraries/studies/host-callers/diagnostics/arithmetic.py "$work/export"
+sh libraries/studies/host-callers/diagnostics/arithmetic.sh "$work/export"
 ```
 
-The [six negative controls](../libraries/conformance/itoa/check.py)
+The [six negative controls](../libraries/conformance/itoa/controls.tsv)
 reopened the expected goals for a wrong digit, a misplaced write, a
 wrong sign, a missing carry, a nondecreasing recursive limit and a
 false short-buffer assertion. Altering the weights of a bounds witness
@@ -28385,7 +28923,7 @@ and recomputing its address reached K0207. The two typed readers agreed
 on 616 controls and accepted all 420 certificates. Both execution modes
 matched all 364 Rust records. At the time `conformance/compare.py` of the
 exported library built the Rust program for these records. The
-[linked comparison](../libraries/studies/host-callers/diagnostics/boundaries.py)
+[linked comparison](../libraries/studies/host-callers/diagnostics/boundaries.mkt)
 checked 1,408 additional writes. The final command uses Lean 4.30.0 and
 `leanchecker` to check a [separate model](../libraries/studies/host-callers/diagnostics/Decimal.lean).
 Its correspondence to the pinned sources is manually reviewed.
@@ -28413,14 +28951,16 @@ four execution modes and refused readdressed zero-weight evidence.
 Run the following on Apple ARM64 with a matching compiler build.
 
 ```sh
+sh libraries/studies/proofs.sh "$work/proofs"
 for package in blst blake2
 do
-    python3 -B libraries/studies/host-callers/fields/check.py --package "$package" \
-        --kamotsu "$kamotsu" --makotoc "$PWD/target/makoto/bin/makotoc" --controls --sanitize
+    python3 -B libraries/checkout.py --export-release "$package" "$work/$package"
+    sh libraries/studies/host-callers/fields/check.sh "$kamotsu" "$work/proofs" "$package" \
+        "$work/$package" "$work/iroha" --controls --sanitize
 done
 ```
 
-The [deployment comparison](../libraries/studies/host-callers/diagnostics/domain.py)
+The [deployment comparison](../libraries/studies/host-callers/diagnostics/domain.mkt)
 checked 1,463 calls, including every initial length byte under three
 deployment modes. The [peer comparison](../libraries/studies/host-callers/diagnostics/peer_bytes.py)
 checked 392 calls for credit prefixes, shared-secret destinations and
@@ -28457,10 +28997,11 @@ omit `--sanitize` to retain interpreter, release and verifier checks.
 kamotsu="$PWD/target/makoto/bin/kamotsu"
 for package in arrayvec ctr ed25519 subtle
 do
-    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$package" --sanitize
+    KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$package" --sanitize
 done
 study=libraries/studies/host-callers
-python3 -B "$study/check_field_hashes.py" --kamotsu "$kamotsu" --sanitize
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/check_field_hashes.sh" "$kamotsu" "$work/proofs" "$work/iroha" --sanitize
 python3 -B libraries/test_checkout.py
 python3 -B "$study/test_report.py"
 ```
@@ -28565,17 +29106,19 @@ the [interpreter comparisons and mutation checks](../libraries/studies/host-call
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
-    for probe in boundaries blocks transactions
-    do
-        python3 -B "$diag/$probe.py" "$work/$name"
-    done
-    python3 -B "$diag/controls.py" --boundaries --kamotsu target/makoto/bin/kamotsu "$work/$name"
+    sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+        "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/boundaries.tsv"
 done
-python3 -B "$diag/formation.py" "$work/iroha_p2p"
+for probe in boundaries blocks transactions
+do
+    sh "$diag/compare.sh" "$probe" "$work/iroha"
+done
+sh "$diag/compare.sh" formation "$work/iroha_p2p"
 ```
 
 The client passed 50 original tests, 96 examples and 3,793 reference
@@ -28630,16 +29173,18 @@ then run the [linked interpreter and source checks](../libraries/studies/host-ca
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/check.py" --stream-regressions --open-goals "$work/streams.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --stream-regressions --open-goals "$work/streams.tsv" \
     "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
-    python3 -B "$diag/streams.py" "$work/$name"
-    python3 -B "$diag/controls.py" --streams --kamotsu target/makoto/bin/kamotsu "$work/$name"
+    sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+        "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/streams.tsv"
 done
+sh "$diag/compare.sh" streams "$work/iroha"
 for probe in indices ciphers lattice
 do
-    python3 -B "$diag/$probe.py" "$work/iroha_p2p"
+    sh "$diag/compare.sh" "$probe" "$work/iroha_p2p"
 done
 ```
 
@@ -28689,11 +29234,13 @@ Use one frozen compiler and its library build for the [interpreter and mutation 
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/check.py" --shared-regressions "$work/iroha" "$work/iroha_p2p"
+sh "$diag/check.sh" "$work/trials" "$work/core" --shared-regressions "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
     python3 -B "$diag/shared.py" "$work/$name"
-    python3 -B "$diag/controls.py" --shared --kamotsu target/makoto/bin/kamotsu "$work/$name"
+    sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+        "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/shared.tsv"
 done
 ```
 
@@ -28744,18 +29291,18 @@ run the following from the workspace root.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/check.py" --consensus-regressions --open-goals "$work/callers.tsv" \
+sh "$study/check.sh" "$work/trials" "$work/core" --consensus-regressions --open-goals "$work/callers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/check.py" --config-regressions --open-goals "$work/config.tsv" "$work/iroha_config"
-python3 -B "$study/controls.py" --consensus --kamotsu target/makoto/bin/kamotsu "$work/iroha"
-python3 -B "$study/blake3.py" --controls --kamotsu target/makoto/bin/kamotsu
-for name in iroha iroha_p2p
+sh "$study/check.sh" "$work/trials" "$work/core" --config-regressions --open-goals "$work/config.tsv" "$work/iroha_config"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
+sh "$study/blake3.sh" "$work/iroha" --controls target/makoto/bin/kamotsu "$work/proofs"
+for probe in consensus epoch transfer
 do
-    for probe in consensus epoch genesis transfer
-    do
-        python3 -B "$study/$probe.py" "$work/$name"
-    done
+    sh "$study/compare.sh" "$probe" "$work/iroha"
 done
+python3 -B "$study/genesis.py" "$work/iroha"
 ```
 
 The [linked probes](../libraries/studies/host-callers/diagnostics/README.md#consensus-and-transfer-regressions)
@@ -28797,7 +29344,7 @@ results against these inventories.
 | `numeric_frame` | 144/149 | 192/196 | Nominal types and integer round trips |
 | `edwards` | 316/325 | 444/452 | Field, point, scalar and encoding vectors |
 
-The [reader check](../libraries/studies/host-callers/check_records.py)
+The [reader check](../libraries/studies/host-callers/check_records.sh)
 assembles the complete `version_wire` and `compact_record` modules with
 their original tests in a library targeting Makoto 0.2. In a local
 unreviewed release, the verifier regenerated the Core and accepted
@@ -28814,15 +29361,16 @@ run the following on Apple ARM64.
 
 ```sh
 study=libraries/studies/host-callers
-python3 -B "$study/check_records.py" "$work/iroha" --kamotsu target/makoto/bin/kamotsu --sanitize --controls
-python3 -B "$study/diagnostics/check.py" --record-regressions "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/controls.py" --kamotsu target/makoto/bin/kamotsu "$work/iroha"
-python3 -B "$study/diagnostics/check.py" --config-regressions "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" --kamotsu target/makoto/bin/kamotsu "$work/iroha_config"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/check_records.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --record-regressions "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/records.tsv"
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 ```
 
-Omit the export argument to `check_records.py` to use just the five
-[pinned checkouts](../libraries/studies/host-callers/README.md#version-dispatch-records-and-keyed-directories).
 For an archived reader release, set `package` to its `record_reader`
 directory with the three dependency directories beside it. With the
 Lean audit modules built, run these independent maintainer checks.
@@ -28921,17 +29469,11 @@ and base digests. For each release run `bash evidence_read.sh` and
 `bash statement_syntax.sh --package PATH --ofuda FILE` in
 `formal/lean/audit/NativeProof`.
 
-After [building both tools](#library-host-effects), run the following
-from the workspace root. The [study instructions](../libraries/studies/host-callers/fields/)
-give the Lean commands and optional Rust comparison. Repeat the
+After [building the prover](#library-host-effects), run the
+[commands of the study](../libraries/studies/host-callers/fields/README.md)
+from the workspace root. The same page gives the Lean commands. Repeat the
 [complete exports](../libraries/studies/host-callers/README.md#reproduce-the-trials)
 for the [package release gates](#remaining-library-migrations).
-
-```sh
-bin=target/makoto/bin
-python3 -B libraries/studies/host-callers/fields/check.py --controls --sanitize \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
-```
 
 [Source audit scope](native-proof-soundness.md) ·
 [ARM64 qualification](arm64-qualification-inventory.md)
@@ -28964,7 +29506,7 @@ needs 8.25 MiB, beyond the interpreter's 2 MiB default. The
 tracks every open assertion and every missing pair. Eight source
 controls each reopened the expected postcondition with K0201.
 
-The separate [arithmetic probe](../libraries/studies/host-callers/check_primitives.py)
+The separate [arithmetic probe](../libraries/studies/host-callers/check_primitives.sh)
 replayed 4,545/4,545 goals on profile 4. It ran 14 upstream tests with
 47 assertion sites as executable conditions. Altering the polynomial,
 frame length or monetary byte failed the expected test. This binary
@@ -28987,14 +29529,13 @@ Use the same source revision for the compiler and diagnostic.
 
 ```sh
 study=libraries/studies/host-callers
-python3 -B "$study/diagnostics/check.py" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/check.py" --config-regressions "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" --kamotsu target/makoto/bin/kamotsu \
-    "$work/iroha_config"
-python3 -B "$study/check_primitives.py" --kamotsu target/makoto/bin/kamotsu \
-    "$work/iroha_config"
-python3 -B "$study/operator/check.py" --kamotsu target/makoto/bin/kamotsu \
-    "$work/iroha_config"
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "target/makoto/bin/kamotsu" "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
+sh "$study/diagnostics/compare.sh" operator "$work/iroha_config"
 ```
 
 ### Signed lengths and erasure coding on 2026-12-13
@@ -29028,7 +29569,7 @@ length without touching the output. Both profiles now replay the same
 531 IDs and classes. The linked harness generates proofs without executing
 a clock read.
 
-The [wide slice regression](../libraries/conformance/num_bigint/check.py)
+The [wide slice regression](../libraries/conformance/num_bigint/check.sh)
 checks two false edits. Assuming every slice is shorter than the maximum
 and removing the writer's zero check both pass under the old bound.
 Each reopens its expected obligation in the 0.2 consumer. The separate
@@ -29058,10 +29599,10 @@ for the [remaining library migrations](#remaining-library-migrations).
 
 ```sh
 bin=target/makoto/bin
-python3 -B scripts/check-services-libraries.py --kamotsu "$bin/kamotsu" --package num_bigint --sanitize
-python3 -B libraries/studies/host-callers/writers/check.py --makotoc "$bin/makotoc"
-python3 -B libraries/studies/host-callers/rs16/check.py --controls --sanitize \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
+KAMOTSU="$bin/kamotsu" sh scripts/check-services-libraries.sh --package num_bigint --sanitize
+sh libraries/studies/host-callers/diagnostics/compare.sh writers "$work/iroha_config"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/host-callers/rs16/check.sh "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 ```
 
 [Source audit scope](native-proof-soundness.md) ·
@@ -29251,11 +29792,11 @@ of this run was a Rust build with its front end at a lower optimization level.
 
 ```bash
 python3 -B libraries/test_checkout.py
-python3 -B scripts/check-services-libraries.py --kamotsu target/makoto/bin/kamotsu --standalone --sanitize
-python3 -B libraries/conformance/base64/compare.py --kamotsu target/makoto/bin/kamotsu
+KAMOTSU="target/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --standalone --sanitize
+python3 -B libraries/conformance/base64/compare.py --kamotsu "target/makoto/bin/kamotsu"
 ```
 
-The [script](../scripts/check-services-libraries.py) checks the ordered
+The [script](../scripts/check-services-libraries.sh) checks the ordered
 obligation IDs, classes and goal hashes in each Ofuda against fresh
 coverage. It requires every expected case in every requested execution
 mode. On Apple ARM64 all 650 cases across the original eleven exports passed in
@@ -29407,11 +29948,12 @@ same five pinned repositories and patches as `--export-services iroha_config_bas
 To repeat it with Lean hidden, run
 
 ```bash
-python3 -B libraries/studies/configuration/check.py --kamotsu target/makoto/bin/kamotsu --require-complete --controls
+sh libraries/studies/proofs.sh target/proofs
+sh libraries/studies/configuration/check.sh prove target/makoto/bin/kamotsu target/proofs
 python3 -B libraries/studies/configuration/vectors.py --kamotsu target/makoto/bin/kamotsu
 bash libraries/studies/configuration/diagnostics.sh
-python3 -B scripts/check-services-libraries.py --package toml --sanitize
-python3 -B scripts/check-services-libraries.py --package iroha_config_base --sanitize
+sh scripts/check-services-libraries.sh --package toml --sanitize
+sh scripts/check-services-libraries.sh --package iroha_config_base --sanitize
 ```
 
 The checker compares the ordered IDs, classes and goal hashes as well
@@ -29539,8 +30081,7 @@ trial still has 13 open operator assertions. To reproduce the probe
 against a fresh [configuration export](../libraries/studies/host-callers/README.md#reproduce-the-trials), run
 
 ```sh
-python3 -B libraries/studies/host-callers/operator/check.py \
-    --kamotsu target/makoto/bin/kamotsu "$work/iroha_config"
+sh libraries/studies/host-callers/diagnostics/compare.sh operator "$work/iroha_config"
 ```
 
 **Public examples.** The [specification diagnostic](../libraries/studies/host-callers/diagnostics/)
@@ -29553,7 +30094,7 @@ examples.
 The [client](../libraries/studies/host-callers/diagnostics/linked-iroha.json)
 and [peer](../libraries/studies/host-callers/diagnostics/linked-iroha_p2p.json)
 inventories extend the scoped regressions to every linked module.
-Run `check.py --all-regressions` on all three exports to check the
+Run `check.sh --all-regressions` on all three exports to check the
 ordered ID and class inventories and reject any new proof or example
 gap. Use `--require-complete` to reject the remaining ones.
 
@@ -37653,7 +38194,7 @@ and fresh output paths.
 audit=formal/native/reconciliation
 prior="$v/bridge"
 base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
+bash "$audit/lifetime_archive.sh" --archive "$v"
 sh "$audit/lifetime_events/test.sh"
 bash "$audit/lifetime_probe.sh" --archive "$v"
 sh "$audit/boundary_words/test.sh"
@@ -37672,7 +38213,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage lifetime --archive 
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
-python3.12 -OB "$audit/lifetime_archive.py" --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json --drops fresh-drops.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
@@ -37727,9 +38268,9 @@ fresh output paths.
 audit=formal/native/reconciliation
 prior="$v/push"
 base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v"
 sh "$audit/bridge_calls/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
@@ -37741,7 +38282,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage bridge --archive "$
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
-python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --stage bridge --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
@@ -37796,9 +38337,9 @@ The original toolchain is still needed to rebuild the bounded caller.
 audit=formal/native/reconciliation
 prior="$v/refill"
 base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v"
 sh "$audit/refill_words/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
   --output fresh-generator.json --controls
@@ -37809,7 +38350,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage push --archive "$pr
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage push --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --rebuilt fresh-proof \
+bash "$audit/lifetime_archive.sh" --stage push --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -37861,9 +38402,9 @@ against their respective pins.
 audit=formal/native/reconciliation
 prior="$v/boundary"
 base="$prior/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v"
 sh "$audit/refill_words/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 bash "$audit/refill_image.sh" --image fresh-observed/project --controls
 bash "$audit/refill_probe.sh" --image fresh-observed/project \
@@ -37872,7 +38413,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage refill --archive "$
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed --replay fresh-replay.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -37923,15 +38464,15 @@ compiler and verifier in `TOOLS`.
 audit=formal/native/reconciliation
 prior="$v/projection"
 base="$prior/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v"
 sh "$audit/boundary_bindings/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage boundary --archive "$prior" --image fresh-observed/project \
   --output fresh-proof --lean-bin "$LEAN_BIN" --jobs 4
 bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -37983,7 +38524,7 @@ tools in `TOOLS` for native replay.
 audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 base="$v/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage projection --archive "$v"
 python3.12 -OB "$bench/projection_stats_test.py"
 python3.12 -OB "$bench/projection_cases.py" --run "$base/delta-run" --study "$v/study"
 python3.12 -OB "$bench/projection.py" --run "$base/delta-run" --observe fresh-observation.json
@@ -37991,7 +38532,7 @@ PYTHON=python3.12 bash "$audit/projection_verify.sh" --archive "$v/seeded" \
   --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
 bash "$audit/lifetime_controls.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v" \
+bash "$audit/lifetime_archive.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --observed fresh-observation.json
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -38044,14 +38585,14 @@ all one million rows against the independent model and records the Makoto source
 ```sh
 audit=formal/native/reconciliation
 run="$v/capture/stack/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v"
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v"
 sh "$audit/seed_words/test.sh"
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v" --controls
 bash "$audit/seed_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/seed_probe.sh" --run "$run" --output new-seed.json
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
-python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
+bash "$audit/lifetime_archive.sh" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
 bash "$audit/lifetime_controls.sh" --stage seed --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
 ```
 
@@ -38107,13 +38648,13 @@ use new output paths for the fresh builds. The proof needs Lean 4.30.0,
 ```sh
 audit=formal/native/reconciliation
 run="$v/stack/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --controls
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v" --controls
 sh "$audit/capture_rows/test.sh"
 bash "$audit/capture_probe.sh" --run "$run" --report "$v/probe.json" --independent --controls
 bash "$audit/capture_probe.sh" --run "$run" --output new-probe.json
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
-python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
+bash "$audit/lifetime_archive.sh" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
 bash "$audit/lifetime_controls.sh" --stage capture --archive "$v" --rebuilt fresh-capture --lean-bin "$LEAN_BIN"
 ```
 
@@ -38941,7 +39482,7 @@ bash crates/makoto-cgen/tests/runtime/linux-musl.sh
 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-gate service-gate-files service-gate-world
 python3 -B scripts/check-services-linux.py
 # With the eight pinned libraries from the host effects table available
-python3 -B scripts/check-services-libraries.py --native
+sh scripts/check-services-libraries.sh --native
 python3 -B libraries/conformance/base64/compare.py
 ```
 
@@ -39148,7 +39689,7 @@ entry proofs also passed. Their 68 archived modules per architecture
 reproduced the counts in the table above and both status sequences
 matched the local sweep.
 
-With `--core-runner`, `refine.py pair-sweep` uses `makotoc emit-core` to
+With `--core-runner`, `refine.sh pair-sweep` uses `makotoc emit-core` to
 export all ten programs afresh. The
 [Makoto interpreter audit](../formal/native/windows/pair_audit/main.mkt)
 checks each Core digest against the refinement report before running the
@@ -39156,17 +39697,7 @@ program. On each target the frozen exporter replayed 428 obligations and
 the interpreter ran 131,858 cases. All 65,793 `pair` status bytes matched
 the archived sequence.
 
-To repeat just the interpreter check, use the report and Core files saved
-by the refinement step. The full sweep compares these status bytes with
-the compiled Lean model and saves the agreed sequence in `pair.status`
-under the proof directory.
-
-```sh
-proofs=target/windows-proofs/x86_64
-target/windows-tools/pair-audit --suite "$proofs/results.json" "$proofs/core" > pair.status
-```
-
-The [comparison](../formal/native/windows/compare_targets.py) checks
+The [comparison](../formal/native/windows/compare_targets.sh) checks
 648 Lean source files per target, including 68 entry modules, 309 stdout
 modules and 271 diagnostic modules. It reconstructs the generated proofs
 from each archived Core, the PE literals and the frame and successor
@@ -39201,7 +39732,7 @@ for arch in x86_64 aarch64; do
     gh run download "$run" --repo soramitsu/makoto --name "windows-proofs-$part-1-attested" --dir "$out/proofs"
   done
 done
-python3 -B formal/native/windows/compare_targets.py "$out/proofs" --inputs "$out/inputs" \
+sh formal/native/windows/compare_targets.sh "$out/proofs" --inputs "$out/inputs" \
   --run-id "$run" --attempt 1 --commit "$revision"
 ```
 
@@ -39234,17 +39765,17 @@ set -eu
 for arch in x86_64 aarch64; do
   inputs="target/windows-inputs/$arch"
   proofs="target/windows-proofs/$arch"
-  python3 -B formal/native/windows/refine.py "$arch" --unsigned --mutations \
+  sh formal/native/windows/refine.sh "$arch" --unsigned --mutations \
     --kamotsu "$KAMOTSU" --makotoc "$MAKOTOC" --inputs "$inputs" --output "$proofs"
-  python3 -B formal/native/windows/refine.py pair-sweep "$arch" "$inputs/pair.exe" \
+  sh formal/native/windows/refine.sh pair-sweep "$arch" "$inputs/pair.exe" \
     --makotoc "$MAKOTOC" --core-runner target/windows-tools/pair-audit \
     --statuses "$proofs/pair.status" --report "$proofs/results.json"
   for schedule in writes diagnostics; do
-    python3 -B formal/native/windows/refine.py "$schedule" "$arch" --inputs "$inputs" \
+    sh formal/native/windows/refine.sh "$schedule" "$arch" --inputs "$inputs" \
       --report "$proofs/results.json" --output "$proofs/$schedule"
   done
 done
-python3 -B formal/native/windows/compare_targets.py target/windows-proofs \
+sh formal/native/windows/compare_targets.sh target/windows-proofs \
   --inputs target/windows-inputs --unsigned
 cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status
 ```
@@ -39274,7 +39805,7 @@ linked PE entry for the same canonical Core. The schedule jobs require
 all ten results per architecture and reject five contract mutations.
 
 Keep `KAMOTSU` set to the same executable used for entry refinement. Run
-`python3 -B formal/native/windows/refine.py contracts x86_64 --unsigned --mutations --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64`
+`sh formal/native/windows/refine.sh contracts x86_64 --unsigned --mutations --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64`
 and repeat for `aarch64`. The schedule and comparison commands above
 check the combined results. Hosted exports require the run identity
 arguments in [the replay instructions](../formal/native/windows/Compiler.md#public-function-correctness).
@@ -39298,7 +39829,7 @@ $bin = "C:\makoto\bin"
 python -B scripts/check-windows-services.py --kamotsu $bin/kamotsu.exe --architecture $arch --observer $bin/makotoc.exe
 python -B scripts/check-windows-release.py $bin/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch --pair-statuses target/$arch.status
 $env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
-python -B formal/native/windows/scheduler.py native-io --architecture $arch --inputs target/windows-inputs/$arch
+sh formal/native/windows/scheduler.sh native-io --architecture $arch --inputs target/windows-inputs/$arch
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
 & "$env:ProgramFiles/Git/bin/bash.exe" formal/native/windows/byte_order.sh --windows $arch
 ```
@@ -39307,7 +39838,7 @@ The earlier gate on the frozen x86-64 console compiler replayed 339/339
 obligations. Both engines passed all 45 declared cases across seven packages.
 The remaining three declare no test or example. Each package rejected a
 changed PE, target and witness and a release without review or an explicit
-waiver. All ten locked rebuilds matched. The [native I/O checks](../formal/native/windows/scheduler.py)
+waiver. All ten locked rebuilds matched. The [native I/O checks](../formal/native/windows/scheduler.sh)
 passed 17 Windows handle and pipe probes. The full native `pair` sweep
 launches 65,793 processes per target. Compare the resulting bytes with
 `pair.status` from the corresponding Lean and interpreter run above. The
@@ -39376,7 +39907,7 @@ and equivalence of the compiled TLS state machine to its protocol contracts.
 
 Use a fresh Windows checkout and one compiler for the complete sequence.
 Set `$arch` to `aarch64` on ARM64. Install the [build prerequisites](windows-services.md)
-and Python's `cryptography` package before starting.
+and jq 1.7 or later before starting. The audit hosts need Git's `sh` on PATH.
 
 ```powershell
 $arch = "x86_64"
@@ -39384,7 +39915,7 @@ $bin = "C:\makoto\bin"   # a Windows build of Kamotsu
 $tool = "$bin/kamotsu.exe"
 $env:KAMOTSU = (Resolve-Path $tool).Path
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
-python -B formal/native/windows/scheduler.py --architecture $arch
+sh formal/native/windows/scheduler.sh --architecture $arch
 python -B scripts/check-windows-signed-services.py --architecture $arch --kamotsu $tool --observer $bin/makotoc.exe
 python -B scripts/check-services-cache.py --tool $tool --jobs 2
 python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
@@ -39429,7 +39960,7 @@ responses. The [crypto audit](../formal/native/windows/Crypto.md) passed
 The [Argon2 checks](../formal/native/windows/provider_cases/run.ps1) compare the pinned
 implementation with 144 parameter cases and 36 permutation inputs.
 
-On the Linux audit host use the pinned Lean, Python's `cryptography`,
+On the Linux audit host use the pinned Lean, jq 1.7 or later, OpenSSL 3,
 `xxd`, a C compiler and Kamotsu from this checkout. Run
 `sh formal/native/windows/provider_cases/test.sh` and
 `sh formal/native/windows/comparison/test.sh`.
@@ -39470,11 +40001,11 @@ $arch = "x86_64"
 $bin = "C:\makoto\bin"   # a Windows build of Kamotsu
 $env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
-python -B formal/native/windows/scheduler.py clocks --architecture $arch
-python -B formal/native/windows/scheduler.py --architecture $arch
-python -B formal/native/windows/scheduler.py machine --architecture $arch
+sh formal/native/windows/scheduler.sh clocks --architecture $arch
+sh formal/native/windows/scheduler.sh --architecture $arch
+sh formal/native/windows/scheduler.sh machine --architecture $arch
 python -B scripts/check-windows-release.py $bin/kamotsu.exe $arch --proof-inputs target/windows-inputs --reader-inputs target/windows-reader
-python -B formal/native/windows/scheduler.py native-io --architecture $arch --inputs target/windows-inputs
+sh formal/native/windows/scheduler.sh native-io --architecture $arch --inputs target/windows-inputs
 python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
 ```
 
@@ -39488,7 +40019,7 @@ sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/windows/core_links/test.sh
 sh formal/native/windows/reader_plans/test.sh
-python3 -B formal/native/windows/refine.py reader x86_64 --inputs target/windows-reader --makotoc target/makoto/bin/makotoc --bound 2 --jobs 3 --unsigned --output target/windows-proofs/x86_64/reader
+sh formal/native/windows/refine.sh reader x86_64 --inputs target/windows-reader --makotoc target/makoto/bin/makotoc --bound 2 --jobs 3 --unsigned --output target/windows-proofs/x86_64/reader
 ```
 
 The [reader validator](../formal/native/windows/Reader.lean) requires the

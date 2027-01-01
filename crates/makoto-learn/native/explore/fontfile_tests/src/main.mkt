@@ -1,0 +1,260 @@
+mod embedding;
+mod hostile;
+mod ml_bits;
+mod ml_buffer;
+mod ml_check;
+mod ml_codes;
+mod ml_crc;
+mod ml_decode;
+mod ml_deflate;
+mod ml_error;
+mod ml_files;
+mod ml_float_bits;
+mod ml_float_digits;
+mod ml_float_format;
+mod ml_float_powers;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_fontfile;
+mod ml_fontfile_bytes;
+mod ml_fontfile_cff;
+mod ml_fontfile_characters;
+mod ml_fontfile_charstring;
+mod ml_fontfile_container;
+mod ml_fontfile_cubic;
+mod ml_fontfile_glyf;
+mod ml_fontfile_metrics;
+mod ml_fontfile_names;
+mod ml_fontfile_outline;
+mod ml_fontfile_pairs;
+mod ml_fontfile_pdf;
+mod ml_fontfile_quadratic;
+mod ml_fontfile_stack;
+mod ml_fontfile_strokes;
+mod ml_fontfile_subset;
+mod ml_fontfile_svg;
+mod ml_fontfile_type1;
+mod ml_fontfile_used;
+mod ml_fontfile_whole;
+mod ml_fontfile_write;
+mod ml_geometry;
+mod ml_huffman;
+mod ml_inflate;
+mod ml_match;
+mod ml_path;
+mod ml_pdf_file;
+mod ml_random;
+mod ml_reader;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_symbols;
+mod ml_text;
+mod ml_trig;
+mod ml_vec;
+mod ml_zlib;
+mod outlines;
+mod reading;
+mod requests;
+
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file};
+use ml_fontfile::open;
+use ml_text::{Span, equal, parse_uint, split};
+use ml_vec::{copied, push};
+
+/// Without a font at hand, check what needs none. `verify.py` finds fonts and starts the program
+/// again with `serve` as argument 2, to carry out the lines of `requests.txt` in the directory of
+/// argument 1. Each line is a command and its operands, with tabs between them.
+fn main() -> u8
+    uses io, env, fs, alloc, time
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc, time
+{
+    if asked()? {
+        print_str("requests for fonts");
+        println();
+        let d = argument(1)?;
+        return serve(&d);
+    }
+    print_str("checks without a font");
+    println();
+    check_refusals(&mut r)
+}
+
+/// Whether argument 2 asks for requests. Only a missing argument means no.
+fn asked() -> Result<bool, Error>
+    uses env, alloc
+{
+    match argument(2) {
+        Ok(mode) => if equal(&mode, "serve") { Ok(true) } else { Err(Error::Domain) },
+        Err(e) => {
+            match e {
+                Error::Io(n) => if n == -2 { Ok(false) } else { Err(Error::Io(n)) },
+                _ => Err(e),
+            }
+        }
+    }
+}
+
+// Without a font
+
+/// Whether `open` refuses the bytes with a fault at `at`.
+fn refuses(data: &[u8], at: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let own = copied(&data)?;
+    match open(own, 0) {
+        Ok(_) => Ok(false),
+        Err(e) => {
+            match e {
+                Error::Format(p) => Ok(p == at),
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
+fn check_refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let none: [u8; 0] = [];
+    let a = refuses(&none, 0)?;
+    r.expect("no bytes", a);
+    let b = refuses("this is not a font file", 0)?;
+    r.expect("text", b);
+    let empty: [u8; 12] = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let c = refuses(&empty, 0)?;
+    r.expect("no table", c);
+    let short: [u8; 12] = [0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0];
+    let e = refuses(&short, 4)?;
+    r.expect("more tables than bytes", e);
+    let far: [u8; 28] = [
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        104,
+        101,
+        97,
+        100,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        28,
+        0,
+        0,
+        0,
+        1,
+    ];
+    let f = refuses(&far, 12)?;
+    r.expect("a table beyond the end", f);
+    Ok(())
+}
+
+// With fonts
+
+/// Carry out each line of `requests.txt`.
+fn serve(directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc, time
+{
+    let mut path = copied(&directory)?;
+    ml_vec::extend(&mut path, "/requests.txt")?;
+    let text = read_file(&path)?;
+    let lines = split(&text, 10)?;
+    obey_all(&directory, &text, &lines)
+}
+
+fn obey_all(directory: &[u8], text: &[u8], lines: &[Span]) -> Result<(), Error>
+    uses io, fs, alloc, time
+{
+    for i in 0..lines.len() {
+        let line = lines[i];
+        if line.start < line.end && line.end <= text.len() {
+            obey(&directory, &text[line.start..line.end])?;
+        }
+    }
+    Ok(())
+}
+
+/// Carry out one request. Its words are a command, a name for the output, a font file, the number
+/// of the font in it, and an operand.
+fn obey(directory: &[u8], line: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc, time
+{
+    let words = words_of(&line)?;
+    if words.len() < 5 {
+        return Err(Error::Shape);
+    }
+    let index = parse_uint(&words[3])? as% usize;
+    let data = read_file(&words[2])?;
+    if reading::run(&directory, &words, &data, index)? {
+        return Ok(());
+    }
+    if outlines::run(&directory, &words, &data, index)? {
+        return Ok(());
+    }
+    if embedding::run(&directory, &words, &data, index)? {
+        return Ok(());
+    }
+    if hostile::run(&directory, &words, &data, index)? {
+        return Ok(());
+    }
+    Err(Error::Domain)
+}
+
+/// The words of a line, which has tabs between them.
+fn words_of(line: &[u8]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let parts = split(&line, 9)?;
+    cut(&line, &parts)
+}
+
+fn cut(s: &[u8], parts: &[Span]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut words: Vec<Vec<u8>> = vec_new();
+    for i in 0..parts.len() {
+        let w = word(&s, parts[i])?;
+        push(&mut words, w)?;
+    }
+    Ok(words)
+}
+
+fn word(s: &[u8], at: Span) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if at.start > at.end || at.end > s.len() {
+        return Err(Error::Shape);
+    }
+    copied::<u8>(&s[at.start..at.end])
+}

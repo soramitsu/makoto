@@ -1,0 +1,582 @@
+use cmd_items::{put_name, put_wide, size};
+use cmd_json::member;
+use cmd_pool::{Mode, Pool};
+use cmd_row::put_integer;
+use cmd_table::{greatest, least, put_type};
+use cmd_value::{after, count, signed, tag};
+use learn_failure::{closed, cloned, described, join, plain, put, refuse};
+use learn_sample::Bounds;
+use ml_vec::pop;
+
+/// The most features.
+const LIMIT: usize = 16;
+/// More than the nodes that a row can have, because each has a feature.
+const FUEL: usize = 20;
+
+/// Whether the node at the end of a path can be absent.
+fn optional(kind: Kind, path: &[usize]) -> bool {
+    path.len() > 0 || kind == Kind::Optional
+}
+
+/// The number of scalar fields.
+fn scalars(form: &Form) -> usize {
+    let mut n: usize = 0;
+    for i in 0..form.fields.len() {
+        if !form.fields[i].link {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Refuse more nodes than the features allow. Every optional node has a bit besides its fields,
+/// so that a record of links alone has a limit as well.
+fn room(form: &Form, nodes: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let width = scalars(&form) +% 1;
+    let limit: usize = if form.kind == Kind::Optional { LIMIT } else { LIMIT + 1 };
+    if width == 0 || nodes > limit / width {
+        let e = refuse(
+            Error::Limit,
+            "recursive records exceed 16 coordinates across their observed paths",
+        );
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Whether two paths are equal.
+fn alike(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len()
+        invariant a.len() == b.len()
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether path `a` comes before path `b`. A node comes before the nodes below it.
+fn earlier(a: &[usize], b: &[usize]) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() || a[i] > b[i] {
+            return false;
+        }
+        if a[i] < b[i] {
+            return true;
+        }
+    }
+    a.len() < b.len()
+}
+
+fn place(routes: &[Vec<usize>], path: &[usize]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < routes.len(),
+        None => true,
+    }
+{
+    for i in 0..routes.len() {
+        if alike(&routes[i], &path) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The nodes of one row in the order of their paths, and its arguments.
+struct Walk {
+    routes: Vec<Vec<usize>>,
+    values: Vec<Vec<i64>>,
+    bytes: Buffer,
+}
+
+/// A refusal that names a field.
+fn about(s: &[u8], name: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&s);
+    b.text(&name);
+    described(Error::Shape, b)
+}
+
+pub fn scalar(v: &Value, k: usize, t: Type, name: &[u8]) -> Result<i64, Failure> {
+    if t == Type::Bool {
+        if tag(&v, k) == 1 {
+            return Ok(0);
+        }
+        if tag(&v, k) == 2 {
+            return Ok(1);
+        }
+        let e = about("expected bool for field ", &name);
+        return Err(e);
+    }
+    match signed(&v, k) {
+        Some(x) => if least(t) <= x && x <= greatest(t) {
+            return Ok(x);
+        },
+        None => {}
+    }
+    let mut b = Buffer::new();
+    b.text("expected ");
+    put_type(t, &mut b);
+    b.text(" for field ");
+    b.text(&name);
+    let e = described(Error::Shape, b);
+    Err(e)
+}
+
+/// Read the value at node `k`, which stands at the end of `path`.
+fn node(
+    v: &Value,
+    k: usize,
+    form: &Form,
+    path: &mut Vec<usize>,
+    fuel: usize,
+    w: &mut Walk,
+) -> Result<(), Failure>
+    uses alloc
+    decreases fuel
+{
+    let open = optional(form.kind, &path);
+    if open && tag(&v, k) == 0 {
+        w.bytes.byte(0);
+        return Ok(());
+    }
+    room(&form, w.routes.len() +% 1)?;
+    if fuel == 0 {
+        return Err(plain(Error::Limit));
+    }
+    if tag(&v, k) != 8 {
+        let e = refuse(Error::Shape, "expected a node object");
+        return Err(e);
+    }
+    let n = form.fields.len();
+    let own = if n < 100000 { cmd_items::keys(&v, k, n)? } else { 0 };
+    if own != n {
+        let e = refuse(Error::Shape, "wrong number of node fields");
+        return Err(e);
+    }
+    // The node counts before those below it.
+    let at = w.routes.len();
+    let route = cloned::<usize>(&path)?;
+    put(&mut w.routes, route)?;
+    put(&mut w.values, vec_new())?;
+    let mut values: Vec<i64> = vec_new();
+    if open {
+        put(&mut values, 1)?;
+        w.bytes.byte(1);
+    }
+    for i in 0..n
+        invariant n == form.fields.len()
+    {
+        let entry: usize = match member(&v, k, &form.fields[i].name) {
+            Some(x) => x,
+            None => {
+                let e = about("missing field ", &form.fields[i].name);
+                return Err(e);
+            }
+        };
+        if form.fields[i].link {
+            put(&mut path, i)?;
+            node(&v, entry, &form, &mut path, fuel - 1, &mut w)?;
+            let gone = pop(&mut path);
+        } else {
+            match form.fields[i].kind {
+                Some(t) => {
+                    let x = scalar(&v, entry, t, &form.fields[i].name)?;
+                    put(&mut values, x)?;
+                    put_integer(&mut w.bytes, x, size(t));
+                }
+                None => {
+                    return Err(plain(Error::Shape));
+                }
+            }
+        }
+    }
+    if at < w.values.len() {
+        w.values[at] = values;
+    }
+    Ok(())
+}
+
+/// Read row `i`.
+fn row(v: &Value, k: usize, form: &Form, i: usize) -> Result<Walk, Failure>
+    uses alloc
+{
+    let mut w = Walk { routes: vec_new(), values: vec_new(), bytes: Buffer::new() };
+    let mut path: Vec<usize> = vec_new();
+    let done = node(&v, k, &form, &mut path, FUEL, &mut w);
+    match done {
+        Ok(_) => Ok(w),
+        Err(f) => {
+            if f.kind == Error::Memory {
+                return Err(plain(Error::Memory));
+            }
+            let mut b = Buffer::new();
+            b.text("recursive input row ");
+            b.uint(i as u64);
+            b.text(": ");
+            b.text(&f.text);
+            let e = described(f.kind, b);
+            Err(e)
+        }
+    }
+}
+
+/// Put a path into the sorted list, unless it is there.
+fn add(routes: &mut Vec<Vec<usize>>, path: &[usize]) -> Result<(), Failure>
+    uses alloc
+{
+    match place(&routes, &path) {
+        Some(_) => {
+            return Ok(());
+        }
+        None => {}
+    }
+    let mut own = cloned::<usize>(&path)?;
+    let n = routes.len();
+    for i in 0..n {
+        if i < routes.len() && earlier(&own, &routes[i]) {
+            own = mem_replace(&mut routes[i], own);
+        }
+    }
+    put(&mut routes, own)
+}
+
+/// Append the names and ranges of the features of the node at the end of `route`.
+fn describe(
+    form: &Form,
+    route: &[usize],
+    names: &mut Vec<Vec<u8>>,
+    bounds: &mut Vec<Bounds>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut path = Buffer::new();
+    path.text("root");
+    for i in 0..route.len() {
+        let field = route[i];
+        if field < form.fields.len() {
+            path.byte(46);
+            path.text(&form.fields[field].name);
+        }
+    }
+    let path = closed(path)?;
+    if optional(form.kind, &route) {
+        let mut b = Buffer::new();
+        b.text(&path);
+        b.byte(63);
+        let bit = closed(b)?;
+        put(&mut names, bit)?;
+        put(&mut bounds, Bounds { min: 0, max: 1 })?;
+    }
+    for i in 0..form.fields.len() {
+        match form.fields[i].kind {
+            Some(t) => {
+                let mut b = Buffer::new();
+                b.text(&path);
+                b.byte(46);
+                b.text(&form.fields[i].name);
+                let field = closed(b)?;
+                put(&mut names, field)?;
+                put(&mut bounds, Bounds { min: least(t), max: greatest(t) })?;
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Append the features of a row: the values of each node, or zeros for one that it lacks.
+fn put_features(form: &Form, routes: &[Vec<usize>], w: &Walk, cells: &mut Vec<i64>) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let fields = scalars(&form);
+    for i in 0..routes.len() {
+        let wanted = fields +% (if optional(form.kind, &routes[i]) { 1usize } else { 0usize });
+        let mut there = false;
+        match place(&w.routes, &routes[i]) {
+            Some(k) => if k < w.values.len() {
+                join(&mut cells, &w.values[k])?;
+                there = true;
+            },
+            None => {}
+        }
+        if !there {
+            for k in 0..wanted {
+                put(&mut cells, 0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a field that no model reads.
+fn readable(form: &Form) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..form.fields.len() {
+        if !form.fields[i].link && form.fields[i].kind == None {
+            let mut b = Buffer::new();
+            b.text("recursive field ");
+            b.text(&form.fields[i].name);
+            b.text(" must be bool or an 8/16/32-bit integer");
+            let e = described(Error::Domain, b);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn read(v: &Value, form: Form) -> Result<Encoded, Failure>
+    uses alloc
+{
+    readable(&form)?;
+    let mut routes: Vec<Vec<usize>> = vec_new();
+    let mut walks: Vec<Walk> = vec_new();
+    let mut at: usize = 1;
+    let rows = count(&v, 0);
+    for i in 0..rows {
+        let w = row(&v, at, &form, i)?;
+        let nodes = w.routes.len();
+        for k in 0..nodes
+            invariant nodes == w.routes.len()
+        {
+            add(&mut routes, &w.routes[k])?;
+        }
+        room(&form, routes.len())?;
+        put(&mut walks, w)?;
+        at = after(&v, at);
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut bounds: Vec<Bounds> = vec_new();
+    let paths = routes.len();
+    for i in 0..paths
+        invariant paths == routes.len()
+    {
+        describe(&form, &routes[i], &mut names, &mut bounds)?;
+    }
+    if names.len() == 0 {
+        let e = refuse(Error::Domain, "recursive samples expose no fields");
+        return Err(e);
+    }
+    let mut cells: Vec<i64> = vec_new();
+    let mut arguments: Vec<Vec<u8>> = vec_new();
+    let count = walks.len();
+    for i in 0..count
+        invariant count == walks.len()
+    {
+        put_features(&form, &routes, &walks[i], &mut cells)?;
+        let bytes = mem_replace(&mut walks[i].bytes, Buffer::new());
+        let bytes = closed(bytes)?;
+        put(&mut arguments, bytes)?;
+    }
+    let mut name = Buffer::new();
+    put_name(&v, &mut name);
+    let name = closed(name)?;
+    let own = Features { form: form, bounds: bounds, names: names, routes: routes };
+    let pool = Pool { cells: cells, count: rows, mode: Mode::Provided, exhaustive: false };
+    Ok(Encoded { features: own, digest: name, pool: pool, arguments: arguments })
+}
+
+pub fn paths(v: &Value, form: Option<Form>) -> Result<Encoded, Failure> {
+    match form {
+        Some(f) => read(&v, f),
+        None => Err(Failure { kind: Error::Shape, text: vec_new() }),
+    }
+}
+
+/// The texts under construction.
+struct Text {
+    setup: Buffer,
+    body: Buffer,
+    columns: Vec<Vec<u8>>,
+}
+
+/// What stays the same in all nodes.
+struct Plan {
+    /// The parameter.
+    x: Vec<u8>,
+    prefix: Vec<u8>,
+    teacher: Vec<u8>,
+    direct: bool,
+}
+
+/// Add the next feature, whose value in a node is `value`. In an optional node a variable takes it
+/// out of the `match`.
+fn column(p: &Plan, open: bool, value: Vec<u8>, used: &[bool], out: &mut Text) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    if !open {
+        return put(&mut out.columns, value);
+    }
+    let j = out.columns.len();
+    let mut name = Buffer::new();
+    name.text(&p.prefix);
+    name.text("column");
+    name.uint(j as u64);
+    let name = closed(name)?;
+    if j < used.len() && used[j] {
+        out.setup.text("let mut ");
+        out.setup.text(&name);
+        out.setup.text(" = 0i64;\n");
+        out.body.text(&name);
+        out.body.text(" = ");
+        out.body.text(&value);
+        out.body.text(";\n");
+    }
+    put(&mut out.columns, name)
+}
+
+/// Read the node at the end of `path`, whose place in the source is `link`.
+fn put_node(
+    f: &Features,
+    p: &Plan,
+    used: &[bool],
+    path: &mut Vec<usize>,
+    link: &[u8],
+    fuel: usize,
+    out: &mut Text,
+) -> Result<(), Failure>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 {
+        return Err(plain(Error::Limit));
+    }
+    if place(&f.routes, &path) == None {
+        if !p.direct {
+            out.body.text("match ");
+            out.body.text(&link);
+            out.body.text(" { Some(_) => { return ");
+            out.body.text(&p.teacher);
+            out.body.text("(&");
+            out.body.text(&p.x);
+            out.body.text("); } None => {} }\n");
+        }
+        return Ok(());
+    }
+    let open = optional(f.form.kind, &path);
+    let mut own = Buffer::new();
+    if open {
+        let mut name = Buffer::new();
+        name.text(&p.prefix);
+        name.text("node");
+        name.uint(out.columns.len() as u64);
+        let name = closed(name)?;
+        out.body.text("match ");
+        out.body.text(&link);
+        out.body.text(" { Some(");
+        out.body.text(&name);
+        out.body.text(") => {\n");
+        let one = cloned::<u8>("1i64")?;
+        column(&p, true, one, &used, &mut out)?;
+        own.text("(*");
+        own.text(&name);
+        own.byte(41);
+    } else {
+        own.text(&link);
+    }
+    let own = closed(own)?;
+    let n = f.form.fields.len();
+    for i in 0..n
+        invariant n == f.form.fields.len()
+    {
+        match f.form.fields[i].kind {
+            Some(t) => {
+                let mut read = Buffer::new();
+                read.text(&own);
+                read.byte(46);
+                read.text(&f.form.fields[i].name);
+                let read = closed(read)?;
+                let mut value = Buffer::new();
+                put_wide(&read, t, &mut value);
+                let value = closed(value)?;
+                column(&p, open, value, &used, &mut out)?;
+            }
+            None => {}
+        }
+    }
+    for i in 0..n
+        invariant n == f.form.fields.len()
+    {
+        if f.form.fields[i].link {
+            let mut next = Buffer::new();
+            next.text(&own);
+            next.byte(46);
+            next.text(&f.form.fields[i].name);
+            let next = closed(next)?;
+            put(&mut path, i)?;
+            put_node(&f, &p, &used, &mut path, &next, fuel - 1, &mut out)?;
+            let gone = pop(&mut path);
+        }
+    }
+    if open {
+        out.body.text("} None => {} }\n");
+    }
+    Ok(())
+}
+
+fn built(
+    f: &Features,
+    x: &[u8],
+    prefix: &[u8],
+    used: &[bool],
+    teacher: &[u8],
+    direct: bool,
+    code: &mut Buffer,
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let own = cloned::<u8>(&x)?;
+    let start = cloned::<u8>(&prefix)?;
+    let name = cloned::<u8>(&teacher)?;
+    let p = Plan { x: own, prefix: start, teacher: name, direct: direct };
+    let mut root = Buffer::new();
+    if f.form.kind == Kind::Boxed {
+        root.text("(*");
+        root.text(&x);
+        root.byte(41);
+    } else {
+        root.text(&x);
+    }
+    let root = closed(root)?;
+    let mut path: Vec<usize> = vec_new();
+    let mut out = Text { setup: Buffer::new(), body: Buffer::new(), columns: vec_new() };
+    put_node(&f, &p, &used, &mut path, &root, FUEL, &mut out)?;
+    let columns = mem_replace(&mut out.columns, vec_new());
+    code.text(&out.setup.data);
+    code.text(&out.body.data);
+    code.full = code.full || out.setup.full || out.body.full;
+    Ok(columns)
+}
+
+pub fn put_paths(
+    f: &Option<Features>,
+    x: &[u8],
+    prefix: &[u8],
+    used: &[bool],
+    teacher: &[u8],
+    direct: bool,
+    code: &mut Buffer,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    if used.len() == 0 {
+        return Err(Failure { kind: Error::Shape, text: vec_new() });
+    }
+    match f {
+        Some(own) => built(&own, &x, &prefix, &used, &teacher, direct, &mut code),
+        None => Err(Failure { kind: Error::Shape, text: vec_new() }),
+    }
+}

@@ -1,0 +1,580 @@
+use learn_failure::{described, hushed, made, plain, put, refuse};
+use learn_geometry::{Always, validate};
+use learn_model_int::{abs_diff, clamp, max, min};
+use learn_oblique_axes::{directions, separators};
+use ml_error::Error;
+use ml_sort::argsort;
+
+impl Stop {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Stop::Budget => out.text("budget"),
+            Stop::Agreement => out.text("agreement"),
+            Stop::Interpolation => out.text("interpolation"),
+        }
+    }
+}
+
+/// A half-open range of thresholds.
+#[derive(Copy)]
+struct Range {
+    start: usize,
+    end: usize,
+}
+
+impl Range {
+    fn count(&self) -> usize {
+        if self.start < self.end { self.end - self.start } else { 0 }
+    }
+
+    /// The thresholds below `r`.
+    fn below(&self, r: usize) -> usize {
+        let end: usize = if self.end < r { self.end } else { r };
+        if self.start < end { end - self.start } else { 0 }
+    }
+}
+
+/// The order of the pool along one coordinate and the thresholds that are still possible. A
+/// column without any stays in the list. It has no vote, so nothing depends on it.
+struct Cuts {
+    rank: Vec<u16>,
+    // A threshold k means rank <= k. The first label may be on either side.
+    first_low: Range,
+    first_high: Range,
+}
+
+impl Cuts {
+    fn restrict(&mut self, i: usize, same: bool) {
+        if i >= self.rank.len() {
+            return;
+        }
+        let r: usize = self.rank[i] as usize;
+        let mut low = if same { self.first_low } else { self.first_high };
+        let mut high = if same { self.first_high } else { self.first_low };
+        low.start = if low.start > r { low.start } else { r };
+        high.end = if high.end < r { high.end } else { r };
+        self.first_low = if same { low } else { high };
+        self.first_high = if same { high } else { low };
+    }
+
+    fn count(&self) -> usize {
+        self.first_low.count() +% self.first_high.count()
+    }
+
+    // Count cuts predicting a response different from the first one.
+    fn vote(&self, votes: &mut [usize]) {
+        for i in 0..votes.len() {
+            if i < self.rank.len() {
+                let r: usize = self.rank[i] as usize;
+                let changed: usize = self.first_low.below(r)
+                    +% self.first_high.count()
+                    -% self.first_high.below(r);
+                votes[i] = votes[i] +% changed;
+            }
+        }
+    }
+}
+
+/// The rank of every row along one coordinate, from 0 up.
+fn ranked(values: &[i64]) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let order = match argsort(&values) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut rank = made(values.len(), 0u16)?;
+    let mut k: u16 = 0;
+    for i in 0..order.len() {
+        if i >= order.len() {
+            break;
+        }
+        let row: usize = order[i];
+        if row >= values.len() || row >= rank.len() {
+            return Err(plain(Error::Shape));
+        }
+        if i > 0 {
+            let before: usize = order[i - 1];
+            if before < values.len() {
+                // A pool has at most 65536 rows, so the ranks fit.
+                k = k +% (if values[before] != values[row] { 1 } else { 0 });
+            }
+        }
+        rank[row] = k;
+    }
+    Ok(rank)
+}
+
+fn greatest(rank: &[u16]) -> u16 {
+    let mut k: u16 = 0;
+    for i in 0..rank.len() {
+        if rank[i] > k {
+            k = rank[i];
+        }
+    }
+    k
+}
+
+fn equal(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a column with the same order is there already. For example |x| and x give identical
+/// orders on unsigned inputs.
+fn known(columns: &[Cuts], rank: &[u16]) -> bool {
+    for i in 0..columns.len() {
+        if equal(&columns[i].rank, &rank) {
+            return true;
+        }
+    }
+    false
+}
+
+/// One column per distinct order. The Rust library sorts them to find duplicates. Here they stay
+/// in the order of the coordinates. The searches only add up over all columns, so the order has
+/// no effect.
+fn columns(rows: &[Vec<i64>]) -> Result<Vec<Cuts>, Failure>
+    uses alloc
+{
+    let mut all: Vec<Cuts> = vec_new();
+    if rows.len() == 0 {
+        return Ok(all);
+    }
+    let axes = directions(rows[0].len())?;
+    for c in 0..axes.len() {
+        let mut values: Vec<i64> = vec_new();
+        for i in 0..rows.len() {
+            if c < axes.len() {
+                match axes[c].value(&rows[i]) {
+                    Some(v) => {
+                        put(&mut values, v)?;
+                    }
+                    None => {
+                        return Err(refuse(Error::Limit, "geometry coordinate overflow"));
+                    }
+                }
+            }
+        }
+        let rank = ranked(&values)?;
+        let k = greatest(&rank);
+        if k > 0 && !known(&all, &rank) {
+            let whole = Range { start: 0, end: k as usize };
+            put(&mut all, Cuts { rank: rank, first_low: whole, first_high: whole })?;
+        }
+    }
+    Ok(all)
+}
+
+enum Decision {
+    Query(usize),
+    Agreement,
+    NoCut,
+}
+
+/// The rows whose label equals the first one, or the others.
+fn side(rows: &[Vec<i64>], indices: &[usize], labels: &[Vec<i64>], first: bool) -> Result<
+    Vec<[i64; 2]>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<[i64; 2]> = vec_new();
+    for k in 0..indices.len() {
+        if k < labels.len() && indices[k] < rows.len() {
+            if (same_label(&labels[k], &labels[0])) == first {
+                put(&mut out, point(&rows[indices[k]]))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn same_label(a: &[i64], b: &[i64]) -> bool {
+    learn_sample::equal(&a, &b)
+}
+
+fn point(row: &[i64]) -> [i64; 2] {
+    if row.len() == 2 { [row[0], row[1]] } else { [0, 0] }
+}
+
+// The simple cuts may agree while other slopes could still separate the
+// observations. Sum their votes without materializing all thresholds. Each
+// integer offset between the two classes contributes one vote. The largest
+// total fits in u64 even for (129^2 + 33^2) directions spanning the full
+// 32-bit input range with coefficients up to 64.
+fn refine(
+    rows: &[Vec<i64>],
+    indices: &[usize],
+    labels: &[Vec<i64>],
+    seed_votes: &[usize],
+    seed_total: usize,
+) -> Result<Decision, Failure>
+    uses alloc
+{
+    let low = side(&rows, &indices, &labels, true)?;
+    let high = side(&rows, &indices, &labels, false)?;
+    let mut votes = made(rows.len(), 0u64)?;
+    let mut total: u64 = 0;
+    let fits = separators(&low, &high)?;
+    for k in 0..fits.len() {
+        let s = fits[k];
+        let lo = min(s.first, s.second);
+        let hi = max(s.first, s.second);
+        total = total +% abs_diff(s.first, s.second);
+        for i in 0..rows.len() {
+            if i < votes.len() && lo <= hi {
+                let z = clamp(s.project(point(&rows[i])), lo, hi);
+                votes[i] = votes[i] +% abs_diff(z, s.first);
+            }
+        }
+    }
+    if total == 0 && seed_total == 0 {
+        return Ok(Decision::NoCut);
+    }
+    // At this point any surviving seed cuts are unanimous on each row.
+    // Keep their verdict in the vote in case it differs from all new slopes.
+    let mut best: u64 = 0;
+    let mut next: Option<usize> = None;
+    for i in 0..votes.len() {
+        if i < seed_votes.len() {
+            let yes: u64 = votes[i] +% (seed_votes[i] as u64);
+            let no: u64 = total +% (seed_total as u64) -% yes;
+            let score: u64 = if yes < no { yes } else { no };
+            if score > best {
+                best = score;
+                next = Some(i);
+            }
+        }
+    }
+    match next {
+        Some(i) => Ok(Decision::Query(i)),
+        None => Ok(Decision::Agreement),
+    }
+}
+
+/// Whether a row comes before another in lexicographic order.
+fn before(a: &[i64], b: &[i64]) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() {
+            return false;
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    a.len() < b.len()
+}
+
+/// The first of the least rows.
+fn least(rows: &[Vec<i64>]) -> usize {
+    let mut best: usize = 0;
+    for i in 0..rows.len() {
+        if best < rows.len() && before(&rows[i], &rows[best]) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// Whether all cells are 32-bit values.
+fn narrow(rows: &[Vec<i64>]) -> bool {
+    for i in 0..rows.len() {
+        for j in 0..rows[i].len() {
+            if rows[i][j] < -2147483648 || rows[i][j] > 4294967295 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The state of a search between two queries.
+struct Run {
+    columns: Vec<Cuts>,
+    seen: Vec<bool>,
+    votes: Vec<usize>,
+    indices: Vec<usize>,
+    labels: Vec<Vec<i64>>,
+    remaining: Vec<usize>,
+    /// The first query with another label than query 0.
+    other: Option<usize>,
+    refinements: usize,
+    stop: Stop,
+}
+
+impl Run {
+    /// Record a response. False when it is a third one.
+    fn record(&mut self, index: usize, label: Vec<i64>) -> Result<bool, Failure>
+        uses alloc
+    {
+        let width: usize = label.len();
+        if width == 0 || width > 8 {
+            return Err(uneven(index));
+        }
+        if self.labels.len() > 0 {
+            if self.labels[0].len() != width {
+                return Err(uneven(index));
+            }
+        }
+        if index >= self.seen.len() {
+            return Err(plain(Error::Shape));
+        }
+        self.seen[index] = true;
+        put(&mut self.indices, index)?;
+        put(&mut self.labels, label)?;
+        let slot: usize = self.labels.len();
+        if slot == 0 {
+            return Err(plain(Error::Shape));
+        }
+        let same = same_label(&self.labels[slot - 1], &self.labels[0]);
+        let mut binary = true;
+        if !same {
+            binary = self.second(slot - 1);
+        }
+        for k in 0..self.columns.len() {
+            if k < self.columns.len() {
+                if !binary {
+                    self.columns[k].first_low = Range { start: 0, end: 0 };
+                    self.columns[k].first_high = Range { start: 0, end: 0 };
+                }
+                self.columns[k].restrict(index, same);
+            }
+        }
+        Ok(binary)
+    }
+
+    /// Whether the label of a query is the second response. The first call decides which it is.
+    fn second(&mut self, slot: usize) -> bool {
+        match self.other {
+            Some(k) => {
+                if k < self.labels.len() && slot < self.labels.len() {
+                    return same_label(&self.labels[slot], &self.labels[k]);
+                }
+                false
+            }
+            None => {
+                self.other = Some(slot);
+                true
+            }
+        }
+    }
+
+    /// Let all columns vote, and return the number of cuts.
+    fn poll(&mut self) -> usize {
+        for i in 0..self.votes.len() {
+            if i < self.votes.len() {
+                self.votes[i] = 0;
+            }
+        }
+        let mut total: usize = 0;
+        for k in 0..self.columns.len() {
+            if k < self.columns.len() {
+                let n = self.columns[k].count();
+                if n > 0 {
+                    total = total +% n;
+                    self.columns[k].vote(&mut self.votes);
+                }
+            }
+        }
+        total
+    }
+
+    // Before observing the other label, probe where most cuts would
+    // change. Afterwards split the possible explanations as evenly as possible.
+    fn divisive(&self, total: usize) -> Option<usize> {
+        let both = match self.other {
+            Some(_) => true,
+            None => false,
+        };
+        let mut best: usize = 0;
+        let mut next: Option<usize> = None;
+        for i in 0..self.votes.len() {
+            let n: usize = self.votes[i];
+            let rest: usize = total -% n;
+            let score: usize = if both && rest < n { rest } else { n };
+            if i < self.seen.len() && score > best {
+                if !self.seen[i] {
+                    best = score;
+                    next = Some(i);
+                }
+            }
+        }
+        next
+    }
+
+    fn decide(&self, rows: &[Vec<i64>], binary: bool, total: usize) -> Result<Decision, Failure>
+        uses alloc
+    {
+        let both = match self.other {
+            Some(_) => true,
+            None => false,
+        };
+        if binary && both && rows.len() > 0 {
+            if rows[0].len() == 2 {
+                return refine(&rows, &self.indices, &self.labels, &self.votes, total);
+            }
+        }
+        if total == 0 {
+            return Ok(Decision::NoCut);
+        }
+        Ok(Decision::Agreement)
+    }
+}
+
+fn uneven(index: usize) -> Failure
+    uses alloc
+{
+    let mut text = Buffer::new();
+    text.text("expected consistent 1..=8 outputs at pool row ");
+    text.uint(index as u64);
+    described(Error::Shape, text)
+}
+
+pub fn cut_phase<T: Teacher>(rows: &[Vec<i64>], budget: usize, teacher: &mut T) -> Result<
+    Trace,
+    Failure,
+> {
+    let done = probed(&rows, budget, &mut teacher);
+    quiet(done)
+}
+
+fn quiet(r: Result<Trace, Failure>) -> Result<Trace, Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match r {
+        Ok(t) => Ok(t),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn probed<T: Teacher>(rows: &[Vec<i64>], budget: usize, teacher: &mut T) -> Result<Trace, Failure>
+    uses io, alloc
+{
+    validate(&rows, budget)?;
+    if !narrow(&rows) {
+        return Err(refuse(Error::Domain, "geometry requires 32-bit input coordinates"));
+    }
+    let mut run = Run {
+        columns: columns(&rows)?,
+        seen: made(rows.len(), false)?,
+        votes: made(rows.len(), 0usize)?,
+        indices: vec_new(),
+        labels: vec_new(),
+        remaining: vec_new(),
+        other: None,
+        refinements: 0,
+        stop: Stop::Budget,
+    };
+    let mut index = least(&rows);
+    for slot in 0..budget {
+        let label = teacher.measure(index)?;
+        let binary = run.record(index, label)?;
+        let total = run.poll();
+        put(&mut run.remaining, total)?;
+        match run.divisive(total) {
+            Some(i) => {
+                index = i;
+                continue;
+            }
+            None => {}
+        }
+        match run.decide(&rows, binary, total)? {
+            Decision::Query(i) => {
+                if slot + 1 < budget {
+                    run.refinements = run.refinements +% 1;
+                }
+                index = i;
+            }
+            Decision::NoCut => {
+                run.stop = Stop::Interpolation;
+                break;
+            }
+            Decision::Agreement => {
+                run.stop = Stop::Agreement;
+                break;
+            }
+        }
+    }
+    Ok(finished(run))
+}
+
+fn finished(run: Run) -> Trace {
+    let mut last = run;
+    let indices = mem_replace(&mut last.indices, vec_new());
+    let labels = mem_replace(&mut last.labels, vec_new());
+    let remaining = mem_replace(&mut last.remaining, vec_new());
+    let samples = learn_geometry::Trace { indices: indices, labels: labels };
+    Trace { samples: samples, remaining: remaining, refinements: last.refinements, stop: last.stop }
+}
+
+example cut_phase([], 2, Always { answer: 5 } => Always { answer: 5 }) == Err(
+    Failure {
+        kind: Error::Shape,
+        text: [
+            103,
+            101,
+            111,
+            109,
+            101,
+            116,
+            114,
+            121,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            50,
+            46,
+            46,
+            61,
+            54,
+            53,
+            53,
+            51,
+            54,
+            32,
+            114,
+            111,
+            119,
+            115,
+            32,
+            111,
+            102,
+            32,
+            49,
+            46,
+            46,
+            61,
+            49,
+            54,
+            32,
+            102,
+            101,
+            97,
+            116,
+            117,
+            114,
+            101,
+            115,
+        ],
+    },
+);
+example cut_phase([], 2, Always { answer: 5 } => Always { answer: 5 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);

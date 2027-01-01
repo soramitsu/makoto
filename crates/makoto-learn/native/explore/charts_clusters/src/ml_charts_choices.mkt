@@ -1,0 +1,315 @@
+use ml_buffer::Buffer;
+use ml_charts_arrows::no_series;
+use ml_charts_page::{blank, tell_all, title_from, x_named, y_named};
+use ml_charts_text::{count, counted, number};
+use ml_plot::Place;
+use ml_plot_theme::{Pattern, hue};
+use ml_real::{is_finite, max};
+use ml_shapes::Marker;
+use ml_vec::push;
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn code(labels: &[usize], i: usize) -> usize {
+    if i < labels.len() { labels[i] } else { 0 }
+}
+
+/// Whole numbers between the least and the largest one, at most twelve of them and at equal steps.
+fn whole_ticks(counts: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut least: f64 = 1.0 / 0.0;
+    let mut most: f64 = 0.0;
+    for i in 0..counts.len() {
+        let c = counts[i] as% f64;
+        least = if c < least { c } else { least };
+        most = max(most, c);
+    }
+    let mut out: Vec<f64> = vec_new();
+    let step = f64_ceil((most - least + 1.0) / 12.0);
+    for i in 0..12usize {
+        let t = least + i as% f64 * step;
+        if t <= most {
+            push(&mut out, t)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn choice_on(f: &mut Figure, c: &Choice, o: PartOptions) -> Result<(), Error> {
+    let n = c.counts.len();
+    if c.scores.len() != n || (c.errors.len() > 0 && c.errors.len() != n) {
+        return Err(Error::Shape);
+    }
+    x_named(&mut f, "Number of clusters");
+    y_named(&mut f, &c.name);
+    let mut xs: Vec<f64> = vec_new();
+    let mut ys: Vec<f64> = vec_new();
+    let mut es: Vec<f64> = vec_new();
+    let mut best: f64 = 0.0 / 0.0;
+    for i in 0..n {
+        let y = at(&c.scores, i);
+        if i < c.counts.len() && is_finite(y) {
+            push(&mut xs, c.counts[i] as% f64)?;
+            push(&mut ys, y)?;
+            push(&mut es, at(&c.errors, i))?;
+            if c.counts[i] == c.chosen {
+                best = y;
+            }
+        }
+    }
+    if xs.len() == 0 {
+        blank(&mut f, "No scores");
+        return Ok(());
+    }
+    let t = f.theme;
+    let ticks = whole_ticks(&c.counts)?;
+    f.x_ticks(&ticks);
+    if is_finite(best) {
+        f.upright(c.chosen as% f64);
+        f.dash(Pattern::Dashed);
+    }
+    f.line(&xs, &ys);
+    f.color(hue(&t, 0));
+    if c.errors.len() > 0 {
+        f.errors(&xs, &ys, &es);
+        f.color(hue(&t, 0));
+    }
+    f.scatter(&xs, &ys);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    f.size(t.marker);
+    if is_finite(best) {
+        let place = [c.chosen as% f64];
+        let height = [best];
+        f.scatter(&place, &height);
+        f.color(hue(&t, 1));
+        f.marker(Marker::Circle);
+        f.size(1.7 * t.marker);
+    }
+    say_choice(&mut f, &c, n -% xs.len(), best, o);
+    Ok(())
+}
+
+fn say_choice(f: &mut Figure, c: &Choice, without: usize, best: f64, o: PartOptions)
+    uses alloc
+{
+    let marked = is_finite(best);
+    if o.stated && (marked || without > 0) {
+        let mut b = Buffer::new();
+        if marked {
+            counted(&mut b, c.chosen, "cluster");
+            b.text(" chosen");
+        }
+        if without > 0 {
+            if marked {
+                b.text(", ");
+            }
+            count(&mut b, without);
+            b.text(" without a score");
+        }
+        title_from(&mut f, b);
+    }
+    let mut b = Buffer::new();
+    b.text("A score for each of ");
+    counted(&mut b, c.counts.len(), "number");
+    b.text(" of clusters");
+    if without > 0 {
+        b.text(", of which ");
+        count(&mut b, without);
+        b.text(" have none");
+    }
+    b.text(".");
+    if marked {
+        b.text(" The large point marks the chosen number, ");
+        count(&mut b, c.chosen);
+        b.text(", with the score ");
+        number(&mut b, best, 3);
+        b.text(".");
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn choice(c: &Choice, o: PartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    choice_on(&mut f, &c, o)?;
+    Ok(f)
+}
+
+/// The most steps of a reachability plot, and the most clusters with a name in the legend.
+const STEPS: usize = 600;
+const NAMED: usize = 12;
+
+struct Outline {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    rows: usize,
+}
+
+/// The steps of the rows whose label is `level`, or, from `level` on if `beyond` holds, from the first to the last one
+/// that has any. Rows that were not reached stand at `top`.
+fn outline(w: &Walk, level: usize, beyond: bool, group: usize, top: f64) -> Result<Outline, Error>
+    uses alloc
+{
+    let mut out = Outline { x: vec_new(), y: vec_new(), rows: 0 };
+    let n = w.reachability.len();
+    let mut high: f64 = 0.0;
+    let mut waiting: usize = 0;
+    let mut from: f64 = 0.0;
+    let mut place: usize = 0;
+    for i in 0..n {
+        let c = code(&w.labels, i);
+        if c == level || beyond && c > level {
+            let r = at(&w.reachability, i);
+            high = max(high, if is_finite(r) { r } else { top });
+            out.rows = out.rows +% 1;
+        }
+        place = place +% 1;
+        if place >= group || n - i == 1 {
+            let to = (i as% f64) + 1.0;
+            if high > 0.0 {
+                // Steps without such a row are drawn when another one follows.
+                if waiting > 0 && out.x.len() > 0 {
+                    push(&mut out.x, from)?;
+                    push(&mut out.y, 0.0)?;
+                }
+                if waiting > 0 || out.x.len() == 0 {
+                    push(&mut out.x, to - place as% f64)?;
+                    push(&mut out.y, 0.0)?;
+                }
+                push(&mut out.x, to - place as% f64)?;
+                push(&mut out.y, high)?;
+                push(&mut out.x, to)?;
+                push(&mut out.y, high)?;
+                from = to;
+                waiting = 0;
+            } else {
+                waiting = waiting +% 1;
+            }
+            place = 0;
+            high = 0.0;
+        }
+    }
+    Ok(out)
+}
+
+/// One colour for the rows of a cluster, whose name has their number.
+fn valley(f: &mut Figure, s: &Outline, name: &[u8], k: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    if k > 0 {
+        b.byte(32);
+        count(&mut b, k);
+    }
+    b.text(" (");
+    count(&mut b, s.rows);
+    b.byte(41);
+    let full = b.finish();
+    if let Ok(label) = full {
+        f.series(&label);
+    }
+    f.area(&s.x, &s.y);
+    f.fade(0.75);
+}
+
+pub fn reachability_on(f: &mut Figure, w: &Walk, o: PartOptions) -> Result<(), Error> {
+    let n = w.reachability.len();
+    if w.labels.len() != n && w.labels.len() > 0 {
+        return Err(Error::Shape);
+    }
+    f.x_label("Rows in the order of the walk");
+    f.y_label("Reachability");
+    if n == 0 {
+        blank(&mut f, "No rows");
+        return Ok(());
+    }
+    let mut most: f64 = if is_finite(w.radius) { w.radius } else { 0.0 };
+    let mut lost: usize = 0;
+    for i in 0..n {
+        let r = at(&w.reachability, i);
+        if is_finite(r) {
+            most = max(most, r);
+        } else {
+            lost = lost +% 1;
+        }
+    }
+    let top = if most > 0.0 { 1.08 * most } else { 1.0 };
+    let group: usize = (n - 1) / STEPS + 1;
+    let t = f.theme;
+    if w.labels.len() == 0 {
+        let s = outline(&w, 0, false, group, top)?;
+        f.area(&s.x, &s.y);
+        f.color(hue(&t, 0));
+        f.fade(0.75);
+    } else {
+        for k in 0..w.count {
+            let s = outline(&w, k, false, group, top)?;
+            if s.rows > 0 {
+                valley(&mut f, &s, "Cluster", k +% 1);
+            }
+        }
+        let s = outline(&w, w.count, true, group, top)?;
+        if s.rows > 0 {
+            valley(&mut f, &s, "Noise", 0);
+            f.color(t.quiet);
+        }
+    }
+    no_series(&mut f);
+    if is_finite(w.radius) {
+        f.level(w.radius);
+        f.color(t.ink);
+        f.dash(Pattern::Dashed);
+    }
+    f.x_range(0.0, n as% f64);
+    f.y_range(0.0, top);
+    f.legend(if w.count > NAMED { Place::Hidden } else { Place::Above });
+    say_walk(&mut f, &w, lost, group, o);
+    Ok(())
+}
+
+fn say_walk(f: &mut Figure, w: &Walk, lost: usize, group: usize, o: PartOptions)
+    uses alloc
+{
+    let n = w.reachability.len();
+    if o.stated {
+        let mut b = Buffer::new();
+        b.text("\\it{n} = ");
+        count(&mut b, n);
+        if w.labels.len() > 0 && w.count > NAMED {
+            b.text(", ");
+            counted(&mut b, w.count, "cluster");
+        }
+        if group > 1 {
+            b.text(", largest of each ");
+            count(&mut b, group);
+        }
+        title_from(&mut f, b);
+    }
+    let mut b = Buffer::new();
+    b.text("The reachability of ");
+    counted(&mut b, n, "row");
+    b.text(" in the order of the walk. Clusters are valleys. ");
+    counted(&mut b, lost, "row");
+    b.text(" could not be reached and fill the height of the panel.");
+    if group > 1 {
+        b.text(" A step stands for ");
+        count(&mut b, group);
+        b.text(" rows in turn and shows the largest reachability of each cluster among them.");
+    }
+    if is_finite(w.radius) {
+        b.text(" The dashed line is the radius of the clusters, ");
+        number(&mut b, w.radius, 3);
+        b.text(".");
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn reachability(w: &Walk, o: PartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    reachability_on(&mut f, &w, o)?;
+    Ok(f)
+}

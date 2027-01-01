@@ -1,0 +1,845 @@
+use learn_extrema_features::{Predictors, describe, local_length};
+use learn_extrema_key::{Key, number, unsigned};
+use learn_extrema_multiscale::RowModel;
+use learn_extrema_pilot::{Group, PilotModel, PilotRun, candidate, next, tell, wanted};
+use learn_extrema_points::{Point, Signals, distance};
+use learn_extrema_sampling::{
+    LAGS,
+    Sampling,
+    anchors,
+    begin_fixed,
+    estimate,
+    lag,
+    positions,
+    search_fixed,
+};
+use learn_extrema_series::{Found, Rows, finish};
+use learn_extrema_switch::{Decision, SwitchModel, SwitchRun};
+use learn_extrema_types::{Direction, StopReason};
+use learn_failure::{cloned, hushed, put, refuse};
+use ml_exp::exp;
+use ml_text::equal;
+use ml_trig::sin;
+use unit_probe::{Shape, agree, alike, item, probe, probe_numbers, proper};
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+/// A recording of up to four values and one for all later reads. The projection is the value or
+/// not a number.
+struct Few {
+    first: [f64; 4],
+    later: f64,
+    blind: bool,
+    broken: bool,
+    value: f64,
+    reads: usize,
+}
+
+fn few(first: [f64; 4], later: f64) -> Few {
+    Few { first: first, later: later, blind: false, broken: false, value: 0.0, reads: 0 }
+}
+
+impl Signals for Few {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        self.value = if self.reads < 4 { self.first[self.reads] } else { self.later };
+        self.reads = self.reads +% 1;
+        if self.broken {
+            return Err(hushed(refuse(Error::Domain, "bad sensor")));
+        }
+        Ok(number(self.value))
+    }
+    fn project(&mut self) -> f64 {
+        if self.blind { 0.0 / 0.0 } else { self.value }
+    }
+}
+
+fn near(a: f64, b: f64) -> bool {
+    f64_abs(a - b) < 0.000000000001
+}
+
+fn known(length: Option<f64>) -> bool {
+    match length {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn same_length(a: Option<f64>, b: Option<f64>) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => x == y,
+                None => false,
+            }
+        }
+        None => !known(b),
+    }
+}
+
+fn or_none(length: Option<f64>) -> f64 {
+    match length {
+        Some(x) => x,
+        None => -1.0,
+    }
+}
+
+fn way(d: usize) -> Direction {
+    if d == 0 { Direction::Min } else { Direction::Max }
+}
+
+fn design(i: usize) -> Sampling {
+    if i == 0 {
+        return Sampling::Uniform;
+    }
+    if i == 1 {
+        return Sampling::UniformLags;
+    }
+    if i == 2 { Sampling::Paired } else { Sampling::Sparse }
+}
+
+fn wave(backward: bool) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..4096usize {
+        let k: usize = if backward { 4095 - i } else { i };
+        put(&mut v, f64_abs(((k * 11 % 173) as% f64) - 90.0))?;
+    }
+    Ok(v)
+}
+
+fn one(values: &[f64]) -> Result<Vec<Vec<f64>>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Vec<f64>> = vec_new();
+    let row = cloned(&values)?;
+    put(&mut v, row)?;
+    Ok(v)
+}
+
+fn single(g: Group) -> Result<Vec<Group>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Group> = vec_new();
+    put(&mut v, g)?;
+    Ok(v)
+}
+
+fn pair(a: Group, b: Group) -> Result<Vec<Group>, Failure>
+    uses alloc
+{
+    let mut v = single(a)?;
+    put(&mut v, b)?;
+    Ok(v)
+}
+
+fn domains_of(first: Vec<Group>) -> Result<Vec<Vec<Group>>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Vec<Group>> = vec_new();
+    put(&mut v, first)?;
+    Ok(v)
+}
+
+fn quarter(n: usize) -> usize {
+    n / 4 +% (if n % 4 == 0 { 0 } else { 1 })
+}
+
+/// The products of the first feature with the costs: two of their own and six others.
+fn products(first: f64, second: f64, rest: f64) -> [f64; 88] {
+    let mut v = [0.0f64; 88];
+    for i in 0..8usize {
+        v[i] = if i == 0 { first } else if i == 1 { second } else { rest };
+    }
+    v
+}
+
+/// The value at a row of a recording of large integers.
+fn large(row: usize) -> Key {
+    unsigned(u128::MAX - 4096 +% (row as u128))
+}
+
+/// The stride that a model chooses, which may not depend on what was not read yet.
+fn chosen(model: &PilotModel, first: [f64; 4], later: f64) -> Result<usize, Failure>
+    uses io, alloc
+{
+    let mut t = few(first, later);
+    let got = learn_extrema_pilot::search(&model, 4096, Some(9), &mut t)?;
+    Ok(got.stride)
+}
+
+fn different_prefixes_change_stride_before_any_refinement_read(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // Two equally weighted training examples with opposite costs. The
+    // winner/runner-up gap is the only varying feature.
+    let mut g = Group::empty(Direction::Max, 16);
+    g.x[0] = 0.5;
+    g.xx[0] = 0.5;
+    g.y = [1.0f64; 8];
+    g.y[0] = 0.5;
+    g.y[1] = 0.5;
+    g.xy = products(0.5, 0.0, 0.5);
+    let groups = single(g)?;
+    let model = PilotModel::fit(&groups)?;
+    r.expect("the static stride", model.static_stride() == 16);
+    r.expect("the slope", near(model.slopes[0], 1.0 / 3.0));
+    let a = chosen(&model, [1.0, 1.0, 0.0, 0.0], 1000.0)?;
+    r.expect("no gap", a == 16);
+    let b = chosen(&model, [1.0, 0.0, 0.0, 0.0], 1000.0)?;
+    r.expect("a gap", b == 32);
+    let c = chosen(&model, [1.0, 0.0, 0.0, 0.0], -1000.0)?;
+    r.expect("a gap and other later values", c == 32);
+    Ok(())
+}
+
+/// Finish the search of a pilot and append its rows.
+fn piloted(
+    run: &mut PilotRun,
+    model: &PilotModel,
+    values: &[f64],
+    times: &mut Vec<usize>,
+) -> Result<Found, Failure>
+    uses alloc
+{
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(i) => {
+                put(&mut times, i)?;
+                let x: f64 = value_at(&values, i);
+                let better = tell(&mut run, &model, number(x), x)?;
+            }
+        }
+    }
+    finish(&run.run)
+}
+
+fn value_at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 / 0.0 }
+}
+
+fn selected(r: &mut Report, d: Direction, budget: usize, x: &[f64], g: Group) -> Result<(), Failure>
+    uses io, alloc
+{
+    let groups = single(g)?;
+    let model = PilotModel::fit(&groups)?;
+    for k in 0..3usize {
+        let len: usize = if k == 2 { x.len() } else { [1usize, 5, 0][k] };
+        let mut visited: Vec<usize> = vec_new();
+        let mut run = model.begin(len, Some(4))?;
+        let report = piloted(&mut run, &model, &x, &mut visited)?;
+        let cap: usize = if budget < len { budget } else { len };
+        r.expect("the pilot", report.uniform_calls == quarter(cap));
+        r.expect("the calls", report.calls == cap && visited.len() == cap);
+        r.expect("rows once", proper(&visited, len));
+        if len <= budget {
+            r.expect("exhausted", report.stop == StopReason::Exhausted);
+        }
+        let mut fixed: Vec<usize> = vec_new();
+        let control = RowModel::fixed_stride(d, budget, run.stride)?;
+        let mut other = control.begin(len, report.seed)?;
+        let replay = probe_numbers(&mut other, &x, &mut fixed)?;
+        r.expect("the same rows", agree(&fixed, &visited, cap) && fixed.len() == cap);
+        r.expect("the same report", alike(&report, &replay));
+    }
+    Ok(())
+}
+
+fn selected_stride_replays_the_entire_fixed_search_including_the_prefix(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let x = wave(false)?;
+    let rows = one(&x)?;
+    let seeds = [29u64, 30];
+    let budgets = [1usize, 2, 9, 64, 107];
+    for d in 0..2usize {
+        for i in 0..5usize {
+            let g = Group::measure(way(d), budgets[i], &rows, &seeds)?;
+            selected(&mut r, way(d), budgets[i], &x, g)?;
+        }
+    }
+    Ok(())
+}
+
+fn pilot_projection_preserves_native_order_and_only_sees_uniform_values(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let x = wave(false)?;
+    let rows = one(&x)?;
+    let seeds = [3u64, 4];
+    let g = Group::measure(Direction::Max, 32, &rows, &seeds)?;
+    let groups = single(g)?;
+    let model = PilotModel::fit(&groups)?;
+    let mut run = model.begin(4096, Some(10))?;
+    let mut projections: usize = 0;
+    let mut best: usize = 0;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(i) => {
+                if i > best {
+                    best = i;
+                }
+                if wanted(&run) {
+                    projections = projections +% 1;
+                }
+                // The projected values all tie.
+                let better = tell(&mut run, &model, Some(large(i)), 3.402823669209385e38)?;
+            }
+        }
+    }
+    let found = finish(&run.run)?;
+    r.expect("eight projections", projections == 8);
+    r.expect("the last row", found.index == best);
+    r.expect("its value", found.key == large(best));
+    Ok(())
+}
+
+/// The mean relative loss of a fixed stride.
+fn loss_of(x: &[f64], seeds: &[u64], stride: usize, s: Sampling) -> Result<f64, Failure>
+    uses alloc
+{
+    let mut total: f64 = -0.0;
+    for i in 0..seeds.len() {
+        let mut run = begin_fixed(s, Direction::Max, 64, stride, x.len(), Some(seeds[i]))?;
+        let mut times: Vec<usize> = vec_new();
+        let got = probe_numbers(&mut run, &x, &mut times)?;
+        total = total + (90.0 - value_at(&x, got.index)) / 90.0;
+    }
+    Ok(total / (seeds.len() as% f64))
+}
+
+fn check_losses(r: &mut Report, x: &[f64], s: Sampling) -> Result<(), Failure>
+    uses io, alloc
+{
+    let seeds = [1u64, 2, 3, 4];
+    let rows = one(&x)?;
+    let mut twice = one(&x)?;
+    let again = cloned(&x)?;
+    put(&mut twice, again)?;
+    let group = Group::measure_with(Direction::Max, 64, &rows, &seeds, s)?;
+    let doubled = Group::measure_with(Direction::Max, 64, &twice, &seeds, s)?;
+    for i in 0..8usize {
+        let loss = loss_of(&x, &seeds, candidate(i), s)?;
+        r.expect("the loss", near(loss, group.y[i]));
+        r.expect("the loss of both", near(loss, doubled.y[i]));
+    }
+    let level = [1.0f64; 100];
+    let flat = one(&level)?;
+    let constant = Group::measure_with(Direction::Max, 64, &flat, &seeds, s)?;
+    let mut three = pair(group, group)?;
+    put(&mut three, group)?;
+    let domain = Group::mean(&three)?;
+    let both = pair(domain, constant)?;
+    let pooled = PilotModel::fit(&both)?;
+    for i in 0..8usize {
+        r.expect("equal weights", near(pooled.intercept[i], group.y[i] / 2.0));
+    }
+    Ok(())
+}
+
+fn matched_losses_and_equal_domain_weights(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let x = wave(false)?;
+    check_losses(&mut r, &x, Sampling::Uniform)?;
+    check_losses(&mut r, &x, Sampling::Paired)?;
+    check_losses(&mut r, &x, Sampling::Sparse)
+}
+
+fn finite(v: &[f64]) -> bool {
+    for i in 0..v.len() {
+        if !(f64_abs(v[i]) <= 1.7976931348623157e308) {
+            return false;
+        }
+    }
+    true
+}
+
+fn point(row: usize, value: f64) -> Point {
+    Point { row: row, value: value }
+}
+
+fn features_tolerate_extreme_units_and_follow_the_target_direction(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let prefix = [point(0, 0.0), point(2, 4.0), point(6, 1.0), point(7, -2.0)];
+    let turned = [point(0, 16.0), point(2, 8.0), point(6, 14.0), point(7, 20.0)];
+    let basic = Predictors::Basic;
+    let plain = Sampling::Uniform;
+    let expected = describe(&prefix, 8, Direction::Max, basic, plain)?;
+    let got = describe(&turned, 8, Direction::Min, basic, plain)?;
+    for i in 0..11usize {
+        r.expect("the same features", expected.x[i] == got.x[i]);
+    }
+    let most: f64 = 1.7976931348623157e308;
+    let values = [-most, most, 0.0, 1.0, 2.0, 0.0, -1.0, -2.0];
+    let ends = [point(0, -most), point(1, most)];
+    let wide = describe(&ends, 8, Direction::Min, basic, plain)?;
+    r.expect("finite features", finite(&wide.x));
+    let rows = one(&values)?;
+    let seeds = [1u64, 2, 3];
+    let g = Group::measure(Direction::Min, 5, &rows, &seeds)?;
+    let groups = single(g)?;
+    let model = PilotModel::fit(&groups)?;
+    r.expect("finite slopes", finite(&model.slopes));
+    Ok(())
+}
+
+fn refused_groups(r: &mut Report, x: &[f64]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let max = Direction::Max;
+    let rows = one(&x)?;
+    let seeds = [1u64];
+    let no_seeds: Vec<u64> = vec_new();
+    let a = Group::measure(max, 0, &rows, &seeds);
+    r.expect("no budget", failed(&a));
+    let b = Group::measure(max, 2, &rows, &no_seeds);
+    r.expect("no seed", failed(&b));
+    let mut none: Vec<Vec<f64>> = vec_new();
+    let c = Group::measure(max, 2, &none, &seeds);
+    r.expect("no recording", failed(&c));
+    put(&mut none, vec_new())?;
+    let d = Group::measure(max, 2, &none, &seeds);
+    r.expect("an empty recording", failed(&d));
+    let odd = [0.0f64 / 0.0];
+    let nan = one(&odd)?;
+    let e = Group::measure(max, 2, &nan, &seeds);
+    r.expect("a NaN", failed(&e));
+    Ok(())
+}
+
+fn invalid_settings_and_failed_reads_are_rejected(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let max = Direction::Max;
+    let x = [1.0f64, 2.0, 3.0];
+    refused_groups(&mut r, &x)?;
+    let rows = one(&x)?;
+    let seeds = [1u64];
+    let g = Group::measure(max, 2, &rows, &seeds)?;
+    let none: Vec<Group> = vec_new();
+    let a = PilotModel::fit(&none);
+    r.expect("no group", failed(&a));
+    let turned = pair(g, Group::empty(Direction::Min, 2))?;
+    let b = PilotModel::fit(&turned);
+    r.expect("two directions", failed(&b));
+    let budgets = pair(g, Group::empty(max, 3))?;
+    let c = Group::mean(&budgets);
+    r.expect("two budgets", failed(&c));
+    let groups = single(g)?;
+    let model = PilotModel::fit(&groups)?;
+    let zeros = [0.0f64; 4];
+    let mut t = few(zeros, 0.0);
+    let d = learn_extrema_pilot::search(&model, 0, None, &mut t);
+    r.expect("nothing to read", failed(&d) && t.reads == 0);
+    t.broken = true;
+    let e = learn_extrema_pilot::search(&model, 12, None, &mut t);
+    r.expect("the message", says(&e, "bad sensor"));
+    let mut far = few([1.0 / 0.0; 4], 1.0 / 0.0);
+    let f = learn_extrema_pilot::search(&model, 12, None, &mut far);
+    r.expect("an infinite value", failed(&f));
+    let mut blind = few([1.0; 4], 1.0);
+    blind.blind = true;
+    let h = learn_extrema_pilot::search(&model, 12, None, &mut blind);
+    r.expect("one read", failed(&h) && blind.reads == 1);
+    Ok(())
+}
+
+/// The first `count` readings of a square wave: those from row 8 on are 0 if `half`, and all are
+/// stretched to four rows and turned if `apart`.
+fn square(half: bool, apart: bool, count: usize) -> Result<Vec<Point>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Point> = vec_new();
+    for i in 0..count {
+        let x: f64 = if half && i >= 8 { 0.0 } else { (i % 2) as% f64 };
+        let next = if apart { point(i *% 4, 1.0 - x) } else { point(i, x) };
+        put(&mut v, next)?;
+    }
+    Ok(v)
+}
+
+fn lag_estimate_uses_actual_distances_and_only_the_local_window(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let pilot = square(false, false, 16)?;
+    let first: f64 = or_none(local_length(&pilot, 0));
+    // Seven adjacent pairs have semivariance 1/2, sample variance is 2/7.
+    r.expect("the length", near(first, (1.0 - exp(-1.0)) * 4.0 / 7.0));
+    let half = square(true, false, 16)?;
+    r.expect("only the window", same_length(local_length(&half, 0), Some(first)));
+    r.expect("a level window", !known(local_length(&half, 15)));
+    let short = square(true, false, 7)?;
+    r.expect("too few", !known(local_length(&short, 0)));
+    let apart = square(true, true, 16)?;
+    r.expect("four times", same_length(local_length(&apart, 0), Some(4.0 * first)));
+    let mut smooth: Vec<Point> = vec_new();
+    for i in 0..8usize {
+        put(&mut smooth, point(i, (i as% f64) / 7.0))?;
+    }
+    r.expect("a longer one", or_none(local_length(&smooth, 7)) > first);
+    let rows = [0usize, 2, 5, 9, 20, 33, 44, 78];
+    let values = [0.0f64, 0.5, 0.0, 1.0, 0.1, 0.0, 0.2, 0.0];
+    let mut irregular: Vec<Point> = vec_new();
+    let mut turned: Vec<Point> = vec_new();
+    for i in 0..8usize {
+        put(&mut irregular, point(rows[i], values[i]))?;
+        put(&mut turned, point(rows[i], -values[i] * 2.0))?;
+    }
+    let with = Predictors::Correlation;
+    let normal = describe(&irregular, 80, Direction::Max, with, Sampling::Uniform)?;
+    let reversed = describe(&turned, 80, Direction::Min, with, Sampling::Uniform)?;
+    r.expect("both lengths", known(normal.length) && same_length(normal.length, reversed.length));
+    Ok(())
+}
+
+fn decided(model: &SwitchModel, guarded: bool) -> Result<Decision, Failure>
+    uses io, alloc
+{
+    let mut t = few([1.0, 0.0, 0.0, 0.0], 0.0);
+    let got = learn_extrema_switch::search(&model, 4000, Some(9), guarded, &mut t)?;
+    Ok(got.decision)
+}
+
+fn jackknife_blocks_an_unstable_gain_and_keeps_a_stable_one(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The static means favor 16 in both groups. Only group A has a
+    // strong interaction between the winner's gap and the preferred stride.
+    let mut a = Group::empty(Direction::Max, 64);
+    a.x[0] = 0.5;
+    a.xx[0] = 0.5;
+    a.y = [1.0f64; 8];
+    a.y[0] = 0.4;
+    a.y[1] = 0.5;
+    a.xy = products(0.4, 0.05, 0.5);
+    let mut b = a;
+    b.xy = products(0.2, 0.25, 0.5);
+    let basic = Predictors::Basic;
+    let ab = pair(a, b)?;
+    let one_domain = domains_of(ab)?;
+    let mixed = SwitchModel::fit(&one_domain, basic)?;
+    r.expect("the static stride", mixed.static_stride() == 16);
+    let uncertain = decided(&mixed, true)?;
+    r.expect("blocked", uncertain.proposed == 32 && uncertain.stride == 16);
+    r.expect("a gain", uncertain.gain > 0.0 && uncertain.gain < 2.0 * uncertain.uncertainty);
+    // Two replicates give half the absolute difference of the gains.
+    // Group A's opposing slopes are ±0.4/1.5. Both are zero in B.
+    r.expect("the uncertainty", near(uncertain.uncertainty, 0.4 / 1.5));
+    let free = decided(&mixed, false)?;
+    r.expect("not guarded", free.stride == 32);
+    let aa = pair(a, a)?;
+    let even = domains_of(aa)?;
+    let steady = SwitchModel::fit(&even, basic)?;
+    r.expect("the static stride again", steady.static_stride() == 16);
+    let stable = decided(&steady, true)?;
+    r.expect("kept", stable.uncertainty == 0.0 && stable.stride == 32);
+    // A second, larger domain with zero variation has half the weight.
+    let first = pair(a, b)?;
+    let mut two = domains_of(first)?;
+    let mut three = pair(a, a)?;
+    put(&mut three, a)?;
+    put(&mut two, three)?;
+    let model = SwitchModel::fit(&two, basic)?;
+    r.expect("the static stride of both", model.static_stride() == 16);
+    let balanced = decided(&model, true)?;
+    r.expect("half", near(balanced.uncertainty, uncertain.uncertainty / 2.0));
+    r.expect("the mean gain", near(balanced.gain, (uncertain.gain + stable.gain) / 2.0));
+    Ok(())
+}
+
+/// Finish a switching search. The rows are appended, the number of wanted projections is returned
+/// with the report. `hidden` gives every row outside the pilot the greatest value.
+fn switched(
+    run: &mut SwitchRun,
+    model: &SwitchModel,
+    x: &[f64],
+    hidden: bool,
+    times: &mut Vec<usize>,
+) -> Result<usize, Failure>
+    uses alloc
+{
+    let mut projections: usize = 0;
+    for _ in 0..usize::MAX {
+        let row = learn_extrema_switch::next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(i) => {
+                put(&mut times, i)?;
+                let mut value: f64 = value_at(&x, i);
+                if hidden && times.len() > 16 {
+                    value = 9223372036854775807.0;
+                }
+                if learn_extrema_switch::wanted(&run) {
+                    projections = projections +% 1;
+                }
+                let better = learn_extrema_switch::tell(&mut run, &model, number(value), value)?;
+            }
+        }
+    }
+    Ok(projections)
+}
+
+fn same_decision(a: Decision, b: Decision) -> bool {
+    a.stride == b.stride
+        && a.proposed == b.proposed
+        && a.gain == b.gain
+        && a.uncertainty == b.uncertainty
+        && same_length(a.length, b.length)
+}
+
+fn replayed(r: &mut Report, model: &SwitchModel, d: Direction, s: Sampling, x: &[f64]) -> Result<
+    Decision,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    let mut run = model.begin(x.len(), Some(5), true)?;
+    let seen = switched(&mut run, &model, &x, false, &mut rows)?;
+    let report = finish(&run.pilot.run)?;
+    r.expect("the anchors", report.uniform_calls == anchors(s, 16) && report.calls == 64);
+    let first = positions(s, x.len(), 16, 5)?;
+    r.expect("the paid prefix", agree(&rows, &first, 16));
+    r.expect("rows once", proper(&rows, x.len()) && rows.len() == 64);
+    let decision = run.decision;
+    r.expect("a length", known(decision.length) == (model.predictors == Predictors::Correlation));
+    let mut fixed: Vec<usize> = vec_new();
+    let mut control = begin_fixed(s, d, 64, decision.stride, x.len(), Some(5))?;
+    let replay = probe_numbers(&mut control, &x, &mut fixed)?;
+    r.expect("the same report", alike(&report, &replay));
+    r.expect("the same rows", agree(&rows, &fixed, 64) && fixed.len() == 64);
+    let mut others: Vec<usize> = vec_new();
+    let mut changed = model.begin(x.len(), Some(5), true)?;
+    let projections = switched(&mut changed, &model, &x, true, &mut others)?;
+    r.expect("16 projections", projections == 16 && seen == 16);
+    r.expect("the same decision", same_decision(changed.decision, decision));
+    Ok(decision)
+}
+
+fn check_replay(r: &mut Report, s: Sampling) -> Result<(), Failure>
+    uses io, alloc
+{
+    let x = wave(false)?;
+    let y = wave(true)?;
+    let rows = one(&x)?;
+    let others = one(&y)?;
+    let seeds = [31u64, 32, 33];
+    for k in 0..2usize {
+        let d = way(k);
+        let a = Group::measure_with(d, 64, &rows, &seeds, s)?;
+        let b = Group::measure_with(d, 64, &others, &seeds, s)?;
+        let both = pair(a, b)?;
+        let original = PilotModel::fit(&both)?;
+        let domains = domains_of(both)?;
+        let basic = SwitchModel::fit(&domains, Predictors::Basic)?;
+        let first = replayed(&mut r, &basic, d, s, &x)?;
+        let plain = learn_extrema_pilot::search_numbers(&original, &x, Some(5))?;
+        r.expect("the stride of the plain pilot", first.proposed == plain.stride);
+        let wide = SwitchModel::fit(&domains, Predictors::Correlation)?;
+        let second = replayed(&mut r, &wide, d, s, &x)?;
+    }
+    Ok(())
+}
+
+fn confidence_and_length_use_the_paid_prefix_and_replay_the_selected_policy(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..4usize {
+        check_replay(&mut r, design(i))?;
+    }
+    Ok(())
+}
+
+fn unfit(domains: &[Vec<Group>]) -> bool
+    uses alloc
+{
+    let r = SwitchModel::fit(&domains, Predictors::Correlation);
+    failed(&r)
+}
+
+fn jackknife_needs_compatible_independent_groups_in_each_domain(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let a = Group::empty(Direction::Max, 8);
+    let b = Group::empty(Direction::Min, 8);
+    let none: Vec<Vec<Group>> = vec_new();
+    r.expect("no domain", unfit(&none));
+    let lone = single(a)?;
+    let lonely = domains_of(lone)?;
+    r.expect("one group", unfit(&lonely));
+    let first = pair(a, a)?;
+    let mut uneven = domains_of(first)?;
+    let last = single(a)?;
+    put(&mut uneven, last)?;
+    r.expect("one group in the second", unfit(&uneven));
+    let second = pair(a, a)?;
+    let mut turned = domains_of(second)?;
+    let down = pair(b, b)?;
+    put(&mut turned, down)?;
+    r.expect("two directions", unfit(&turned));
+    let mut other = a;
+    other.sampling = Sampling::Sparse;
+    let designs = pair(a, other)?;
+    let mean = Group::mean(&designs);
+    r.expect("a mean of two designs", failed(&mean));
+    let third = pair(a, a)?;
+    let mut mixed = domains_of(third)?;
+    let sparse = pair(other, other)?;
+    put(&mut mixed, sparse)?;
+    r.expect("two designs", unfit(&mixed));
+    let fourth = pair(a, a)?;
+    let good = domains_of(fourth)?;
+    let tiny = SwitchModel::fit(&good, Predictors::Correlation)?;
+    let mut t = few([0.0; 4], 0.0);
+    let got = learn_extrema_switch::search(&tiny, 1, Some(0), true, &mut t)?;
+    r.expect("one call", got.found.calls == 1 && !known(got.decision.length));
+    r.expect("the static stride", got.decision.stride == tiny.static_stride());
+    Ok(())
+}
+
+/// Boundary, collision and shortened-lag cases on tiny records.
+fn tiny(r: &mut Report, s: Sampling, len: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    for seed in 0..8u64 {
+        let draws = positions(s, len, len, seed)?;
+        let again = positions(s, len, len, seed)?;
+        r.expect("replay", agree(&draws, &again, len) && again.len() == len);
+        r.expect("rows once", draws.len() == len && proper(&draws, len));
+    }
+    let mut run = begin_fixed(s, Direction::Min, 64, 512, len, Some(9))?;
+    let mut times: Vec<usize> = vec_new();
+    let got = probe(&mut run, Shape::Rising, &mut times)?;
+    r.expect("all rows", got.calls == len && got.index == 0);
+    r.expect("the anchors", got.uniform_calls == anchors(s, quarter(len)));
+    Ok(())
+}
+
+fn paired_draws_preserve_anchors_and_visit_each_requested_lag(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let len: usize = 1048576;
+    for i in 0..2usize {
+        let s = design(i + 2);
+        let n: usize = anchors(s, 128);
+        let draws = positions(s, len, 128, 42)?;
+        let plain = positions(Sampling::Uniform, len, n, 42)?;
+        r.expect("the anchors", agree(&draws, &plain, n) && plain.len() == n);
+        for k in 0..draws.len() {
+            if k < 128 -% n {
+                let apart: usize = distance(item(&draws, n +% k), item(&draws, k));
+                r.expect("the lag", apart == lag(k % LAGS));
+            }
+        }
+        for len in 0..32usize {
+            tiny(&mut r, s, len + 1)?;
+        }
+        let mut t = Never { value: 0.0, reads: 0 };
+        let bad = search_fixed(s, Direction::Min, 16, 0, len, Some(2), &mut t);
+        r.expect("no stride", failed(&bad) && t.reads == 0);
+    }
+    Ok(())
+}
+
+struct Never {
+    value: f64,
+    reads: usize,
+}
+
+impl Rows for Never {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        self.reads = self.reads +% 1;
+        Ok(number(self.value))
+    }
+}
+
+fn exponential_length_uses_row_distances_and_is_invariant_to_amplitude(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let fast = square(false, false, 32)?;
+    let mut smooth: Vec<Point> = vec_new();
+    let mut stretched: Vec<Point> = vec_new();
+    for i in 0..32usize {
+        let x: f64 = sin((i as% f64) / 3.0);
+        put(&mut smooth, point(i, x))?;
+        put(&mut stretched, point(4 *% i, 2.0 - 3.0 * x))?;
+    }
+    let level = [point(1, 2.0), point(4, 2.0)];
+    r.expect("a level window", !known(estimate(&level)));
+    r.expect("the shortest", same_length(estimate(&fast), Some(1.0)));
+    let length: f64 = or_none(estimate(&smooth));
+    r.expect("a longer one", length > 1.0);
+    r.expect("four times", same_length(estimate(&stretched), Some(4.0 * length)));
+    Ok(())
+}
+
+pub fn pilot_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    different_prefixes_change_stride_before_any_refinement_read(&mut r)?;
+    selected_stride_replays_the_entire_fixed_search_including_the_prefix(&mut r)?;
+    pilot_projection_preserves_native_order_and_only_sees_uniform_values(&mut r)?;
+    matched_losses_and_equal_domain_weights(&mut r)?;
+    features_tolerate_extreme_units_and_follow_the_target_direction(&mut r)?;
+    invalid_settings_and_failed_reads_are_rejected(&mut r)?;
+    lag_estimate_uses_actual_distances_and_only_the_local_window(&mut r)?;
+    jackknife_blocks_an_unstable_gain_and_keeps_a_stable_one(&mut r)?;
+    confidence_and_length_use_the_paid_prefix_and_replay_the_selected_policy(&mut r)?;
+    jackknife_needs_compatible_independent_groups_in_each_domain(&mut r)?;
+    paired_draws_preserve_anchors_and_visit_each_requested_lag(&mut r)?;
+    exponential_length_uses_row_distances_and_is_invariant_to_amplitude(&mut r)
+}

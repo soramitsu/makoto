@@ -6,6 +6,7 @@ use emit::choice_loan;
 use emit::optional_resource;
 use symbols::shared_subject;
 use symbols::byte_outcome;
+use symbols::message_result;
 use symbols::byte_fields;
 use symbols::mutex_record;
 use symbols::owned_option;
@@ -495,6 +496,8 @@ fn sequence_shape(s: &[u8], first: usize) -> usize {
 // Actual access and effect checks belong to the expression checker.
 fn call_shape(catalog: &[u64], s: &[u8], callee: usize, q: usize) -> usize {
     let ret: usize = result_type_in(&catalog, &s, callee);
+    // Storage for the literal return carrier requires an explicit annotation.
+    if ret == 16777510 { return 0; }
     if fixed_element(ret) != 0 && at(&s, next(&s, closing(&s, q)), b"[") {
         return fixed_element(ret);
     }
@@ -586,6 +589,9 @@ fn binding_shape(catalog: &[u64], s: &[u8], owner: usize, decl: usize, p: usize,
         && ghost_rows_type(&catalog, &s, owner, decl) != 0 { return 19000029; }
     if t == 8 && (at(&s, q, b";") || at(&s, q, b"@")) && ghost_name(&catalog, &s, owner, decl) { return 53; }
     if t == 15 && at(&s, q, b"@") && at(&s, next(&s, q), b";") && ghost_name(&catalog, &s, owner, decl) { return 53; }
+    // A direct scalar snapshot uses the same proof-only encoding as a
+    // field snapshot. Inference must never expose the executable type.
+    if t == 18 && p == next(&s, sep) && at(&s, q, b";") { return field_hint(&catalog, &s, owner, decl, p, t); }
     if (t == 56 || t == 57 || t == 90) && at(&s, q, b"@") && ghost_name(&catalog, &s, owner, decl) { return 34; }
     if (t == 54 || t == 55) && at(&s, q, b"@") && ghost_name(&catalog, &s, owner, decl) { return 87; }
     if (t == 17 || t == 31) && (at(&s, q, b";") || at(&s, q, b"@")) && ghost_name(&catalog, &s, owner, decl) { return 53; }
@@ -802,6 +808,46 @@ fn record_binding_type(catalog: &[u64], s: &[u8], kind: usize, decl: usize) -> u
     return type_code_in(&catalog, &s, param_annotation(&s, field));
 }
 
+// Grouping must not hide the result type of a comparison or logical
+// operator in a local initializer. Only strip complete outer groups.
+// Keep the original expression for validation and short-circuiting.
+fn grouped_test(s: &[u8], first: usize, stop: usize) -> bool {
+    let mut inner: usize = first;
+    let mut limit: usize = stop;
+    let mut depth: usize = 32;
+    while inner < limit && at(&s, inner, b"(") && depth != 0
+        decreases depth
+    {
+        let close: usize = closing(&s, inner);
+        if close >= limit || next(&s, close) != limit { break; }
+        inner = next(&s, inner);
+        limit = close;
+        depth -= 1;
+    }
+    if limit >= stop || inner >= limit { return false; }
+    let op: usize = pivot(&s, inner, limit);
+    return op < limit && precedence(&s, op) >= 4 && precedence(&s, op) <= 6;
+}
+
+// The type of a comparison or logical initializer, or zero.
+fn initializer_test(catalog: &[u64], s: &[u8], owner: usize, decl: usize, first: usize, stop: usize, direct: bool) -> usize {
+    let lead: usize = pivot(&s, first, stop);
+    if lead < stop && precedence(&s, lead) >= 4 && precedence(&s, lead) <= 6 {
+        return predicate_storage(&catalog, &s, owner, decl, first, 2);
+    }
+    if direct && at(&s, stop, b";") && grouped_test(&s, first, stop)
+        && !ghost_name(&catalog, &s, owner, decl) { return 2; }
+    return 0;
+}
+
+// An owned vector in a borrowed arm has the view of its elements.
+fn payload_view(payload: usize) -> usize {
+    if payload == 15 { return 7; }
+    if payload == 56 { return 11; }
+    if payload == 91 { return 69; }
+    return payload;
+}
+
 pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) -> usize {
     if decl >= s.len() || fuel == 0 { return 0; }
     let sep: usize = next(&s, decl);
@@ -932,10 +978,9 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
                 if payload < 100 || payload > 16777316 { return 0; }
                 return 100000000 + payload;
             }
-            if byte_outcome(&catalog, &s, kind) && result_payload(kind, true) == 1 && payload >= 100 && payload <= 16777316 { return 100000000 + payload; }
-            if payload == 15 { return 7; }
-            if payload == 56 { return 11; }
-            return payload;
+            if payload >= 100 && payload <= 16777316 && ((byte_outcome(&catalog, &s, kind) && result_payload(kind, true) == 1)
+                || message_result(&catalog, &s, kind)) { return 100000000 + payload; }
+            return payload_view(payload);
         }
     }
     if at(&s, p, b"match") {
@@ -1057,10 +1102,8 @@ pub fn infer(catalog: &[u64], s: &[u8], owner: usize, decl: usize, fuel: usize) 
         }
     }
     let end_init: usize = boundary(&s, p, arm_limit);
-    let lead: usize = pivot(&s, p, end_init);
-    if lead < end_init && precedence(&s, lead) >= 4 && precedence(&s, lead) <= 6 {
-        return predicate_storage(&catalog, &s, owner, decl, p, 2);
-    }
+    let tested: usize = initializer_test(&catalog, &s, owner, decl, p, end_init, !capture && p == next(&s, sep));
+    if tested != 0 { return tested; }
     let cast_op = initializer_cast(&s, p, end_init);
     if cast_op < s.len() { return cast_hint(&catalog, &s, owner, decl, cast_op); }
     // The literal itself has static storage. A direct mutable binding
@@ -1586,6 +1629,18 @@ fn static_width(catalog: &[u64], s: &[u8], owner: usize, first: usize, kind: usi
         p = value;
     }
     return 65536;
+}
+
+// Do not advertise this carrier through general inference. Record equality
+// and other consumers of local_type must never treat it as a user record.
+pub fn floating_local(catalog: &[u64], s: &[u8], owner: usize, name: usize) -> bool {
+    if name >= s.len() || !ident(&s, name) { return false; }
+    let decl = lookup_in(&catalog, &s, owner, name, name);
+    if decl >= name || decl <= body_start_in(&catalog, &s, owner) { return false; }
+    let colon = next(&s, decl);
+    let form = next(&s, colon);
+    return at(&s, colon, b":") && at(&s, form, b"f64") && at(&s, next(&s, form), b"=")
+        && !ghost_name(&catalog, &s, owner, decl);
 }
 
 pub fn local_type(catalog: &[u64], s: &[u8], owner: usize, name: usize) -> usize {

@@ -1,0 +1,152 @@
+// The name rules of rustls-webpki 0.103.16 (subject_name/dns_name.rs) and the
+// strict text forms of IP addresses, written without any code of tokio.
+
+fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// is_valid_dns_id. `presented` allows a wildcard as the whole first label.
+pub fn valid_dns_id(name: &[u8], presented: bool) -> bool {
+    if name.len() > 253 { return false; }
+    let mut i = 0usize;
+    let mut dots = 0usize;
+    let mut label = 0usize;
+    let mut numeric = false;
+    let mut hyphen = false;
+    let wild = presented && name.len() > 0 && name[0] == 42;
+    if wild {
+        if name.len() < 2 || name[1] != 46 { return false; }
+        i = 2;
+        dots = 1;
+    }
+    if i >= name.len() { return false; }
+    while i < name.len()
+        decreases name.len() - i
+    {
+        let c = name[i];
+        if c == 46 {
+            dots += 1;
+            if label == 0 || hyphen { return false; }
+            label = 0;
+        } else {
+            let digit = c >= 48 && c <= 57;
+            let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+            if !digit && !letter && c != 45 { return false; }
+            if c == 45 && label == 0 { return false; }
+            if digit {
+                if label == 0 { numeric = true; }
+            } else {
+                numeric = false;
+            }
+            hyphen = c == 45;
+            label += 1;
+            if label > 63 { return false; }
+        }
+        i += 1;
+    }
+    if label == 0 && presented { return false; }
+    if hyphen || numeric { return false; }
+    if wild {
+        let labels = if label == 0 { dots } else { dots + 1 };
+        if labels < 3 { return false; }
+    }
+    true
+}
+
+/// presented_id_matches_reference_id. An invalid name matches nothing.
+pub fn matches(presented: &[u8], reference: &[u8]) -> bool {
+    if !valid_dns_id(&presented, true) || !valid_dns_id(&reference, false) { return false; }
+    let mut p = 0usize;
+    let mut r = 0usize;
+    if presented[0] == 42 {
+        // The wildcard stands for the whole first label.
+        p = 1;
+        r = 1;
+        while r < reference.len() && reference[r] != 46 { r += 1; }
+    }
+    while p < presented.len()
+        decreases presented.len() - p
+    {
+        if r >= reference.len() { return false; }
+        let a = lower(presented[p]);
+        let b = lower(reference[r]);
+        if a != b { return false; }
+        p += 1;
+        r += 1;
+    }
+    if presented[presented.len() - 1] == 46 { return false; }
+    // One final dot of the reference is left over at most.
+    r == reference.len() || (reference[r] == 46 && r + 1 == reference.len())
+}
+
+/// Four decimal numbers up to 255 without leading zeroes.
+fn ipv4(s: &[u8]) -> bool {
+    let mut parts = 1usize;
+    let mut digits = 0usize;
+    let mut value = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] == 46 {
+            if digits == 0 { return false; }
+            parts += 1;
+            digits = 0;
+            value = 0;
+        } else {
+            if s[i] < 48 || s[i] > 57 { return false; }
+            if digits > 0 && value == 0 { return false; }
+            digits += 1;
+            value = value * 10 + ((s[i] - 48) as usize);
+            if value > 255 { return false; }
+        }
+    }
+    parts == 4 && digits > 0
+}
+
+fn hexadecimal(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+/// The text form of RFC 4291: groups of one to four hexadecimal digits, one
+/// double colon for at least one group, and dotted decimal only at the end.
+fn ipv6(s: &[u8]) -> bool {
+    let mut groups = 0usize;
+    let mut gap = false;
+    let mut i = 0usize;
+    if s.len() >= 2 && s[0] == 58 {
+        if s[1] != 58 { return false; }
+        gap = true;
+        i = 2;
+        if s.len() == 2 { return true; }
+    }
+    while true {
+        let start = i;
+        while i < s.len() && s[i] != 58 { i += 1; }
+        let dotted = i == s.len() && ipv4(&s[start..i]);
+        if dotted {
+            groups += 2;
+        } else {
+            if i == start || i - start > 4 { return false; }
+            for k in start..i {
+                let hex = hexadecimal(s[k]);
+                if !hex { return false; }
+            }
+            groups += 1;
+        }
+        if i == s.len() { break; }
+        i += 1;
+        if i < s.len() && s[i] == 58 {
+            if gap { return false; }
+            gap = true;
+            i += 1;
+            if i == s.len() { break; }
+        }
+    }
+    if gap { groups <= 7 } else { groups == 8 }
+}
+
+/// 1 for a DNS name, 2 for an IPv4 and 3 for an IPv6 address, or 0.
+pub fn host_kind(s: &[u8]) -> i64 {
+    if ipv4(&s) { return 2; }
+    if ipv6(&s) { return 3; }
+    if valid_dns_id(&s, false) { return 1; }
+    0
+}

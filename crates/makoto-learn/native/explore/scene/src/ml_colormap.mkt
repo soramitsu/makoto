@@ -1,0 +1,189 @@
+use ml_color::{Oklab, encoded, from_oklab, light, oklab};
+use ml_geometry::{Turn, turn};
+use ml_vec::push;
+
+/// The pieces of a curve before it is divided into equal steps. The number is even, so that
+/// the middle of a diverging map is the end of a piece.
+const PIECES: usize = 256;
+
+/// A curve with lightness from `l0` to `l1` in equal parts, and polynomials for the other two
+/// coordinates, constant term first.
+#[derive(Copy)]
+struct Curve {
+    l0: f64,
+    l1: f64,
+    a: [f64; 5],
+    b: [f64; 5],
+}
+
+// The coefficients of the first three maps come from a search. It rewarded chroma and the
+// least step under each simulated dichromacy, and kept the curve within sRGB.
+const LAGOON: Curve = Curve {
+    l0: 0.24,
+    l1: 0.92,
+    a: [0.0282, 0.0035, -0.3479, -0.5498, 0.7562],
+    b: [-0.0735, -1.3584, 5.6191, -7.0226, 3.0082],
+};
+const EMBER: Curve = Curve {
+    l0: 0.14,
+    l1: 0.95,
+    a: [0.0119, -0.4184, 4.8954, -8.798, 4.2945],
+    b: [-0.0445, 0.3379, -3.3831, 7.4272, -4.2537],
+};
+const BLUE: Curve = Curve {
+    l0: 0.28,
+    l1: 0.97,
+    a: [-0.013, -0.0116, -0.1578, 0.1755, 0.0],
+    b: [-0.0893, -0.419, 0.8293, -0.3309, 0.0],
+};
+const GREY: Curve = Curve {
+    l0: 0.14,
+    l1: 0.97,
+    a: [0.0, 0.0, 0.0, 0.0, 0.0],
+    b: [0.0, 0.0, 0.0, 0.0, 0.0],
+};
+
+/// Two arms of constant hue from a light middle to dark ends. The chroma is one polynomial of
+/// the way from the middle without a constant term, so the arms mirror each other.
+#[derive(Copy)]
+struct Arms {
+    chroma: [f64; 5],
+    low: Turn,
+    high: Turn,
+}
+
+fn blue_red() -> Arms {
+    Arms { chroma: [0.0, 0.3754, 0.0014, -0.2628, -0.0042], low: turn(256.0), high: turn(27.0) }
+}
+
+fn purple_green() -> Arms {
+    Arms { chroma: [0.0, 0.642, -0.6892, 0.1487, 0.0003], low: turn(312.0), high: turn(146.0) }
+}
+
+/// The value of a polynomial.
+fn value(c: [f64; 5], u: f64) -> f64 {
+    c[0] + u * (c[1] + u * (c[2] + u * (c[3] + u * c[4])))
+}
+
+pub fn colors(map: Map, n: usize) -> Result<Vec<Rgba>, Error> {
+    let mut line: Vec<Oklab> = vec_new();
+    let mut round = false;
+    for i in 0..PIECES + 1 {
+        let u = i as% f64 / PIECES as% f64;
+        let p = match map {
+            Map::Lagoon => on_curve(LAGOON, u),
+            Map::Ember => on_curve(EMBER, u),
+            Map::Blue => on_curve(BLUE, u),
+            Map::Grey => on_curve(GREY, u),
+            Map::BlueRed => on_arms(blue_red(), u),
+            Map::PurpleGreen => on_arms(purple_green(), u),
+            Map::Cycle => {
+                round = true;
+                on_circle(u)
+            }
+        };
+        push(&mut line, p)?;
+    }
+    even(&line, n, round)
+}
+
+fn on_curve(c: Curve, u: f64) -> Oklab {
+    Oklab { l: c.l0 + (c.l1 - c.l0) * u, a: value(c.a, u), b: value(c.b, u) }
+}
+
+fn on_arms(m: Arms, u: f64) -> Oklab {
+    let v = f64_abs(2.0 * u - 1.0);
+    let h = if u < 0.5 { m.low } else { m.high };
+    let c = value(m.chroma, v);
+    Oklab { l: 0.965 - 0.585 * v, a: c * h.cos, b: c * h.sin }
+}
+
+/// A tilted circle around the grey axis. The tilt gives each phase its own lightness or its
+/// own colour under every dichromacy.
+fn on_circle(u: f64) -> Oklab {
+    let h = turn(360.0 * u);
+    let tilt = turn(360.0 * u - 150.0);
+    Oklab { l: 0.72 + 0.22 * tilt.cos, a: 0.0977 * h.cos, b: 0.0977 * h.sin }
+}
+
+pub fn blend(stops: &[Rgba], n: usize) -> Result<Vec<Rgba>, Error> {
+    let mut line: Vec<Oklab> = vec_new();
+    for i in 0..stops.len() {
+        push(&mut line, oklab(light(stops[i])))?;
+    }
+    even(&line, n, false)
+}
+
+fn apart(p: Oklab, q: Oklab) -> f64 {
+    let l = q.l - p.l;
+    let a = q.a - p.a;
+    let b = q.b - p.b;
+    f64_sqrt(l * l + a * a + b * b)
+}
+
+/// `n` colours that divide the length of a line into equal parts. If `round`, the end of the
+/// line is its beginning and is left out.
+fn even(line: &[Oklab], n: usize, round: bool) -> Result<Vec<Rgba>, Error>
+    uses alloc
+{
+    if line.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let mut whole: f64 = 0.0;
+    for i in 1..line.len() {
+        whole += apart(line[i - 1], line[i]);
+    }
+    let parts = if round || n < 2 { n } else { n - 1 };
+    let mut out: Vec<Rgba> = vec_new();
+    // The piece in hand begins at `k` and at the length `before`.
+    let mut k: usize = 0;
+    let mut before: f64 = 0.0;
+    for i in 0..n
+        invariant k < line.len()
+    {
+        let goal = whole * (i as% f64 / parts as% f64);
+        while line.len() - k > 2 && before + apart(line[k], line[k + 1]) < goal
+            invariant k < line.len()
+            decreases line.len() - k
+        {
+            before += apart(line[k], line[k + 1]);
+            k = k + 1;
+        }
+        let p = line[k];
+        let mut c = p;
+        if line.len() - k >= 2 {
+            let q = line[k + 1];
+            let long = apart(p, q);
+            let mut t: f64 = 0.0;
+            if long > 0.0 {
+                t = (goal - before) / long;
+            }
+            // Rounding of the sums must not pass the end.
+            if t > 1.0 {
+                t = 1.0;
+            }
+            c = Oklab {
+                l: p.l + t * (q.l - p.l),
+                a: p.a + t * (q.a - p.a),
+                b: p.b + t * (q.b - p.b),
+            };
+        }
+        push(&mut out, encoded(from_oklab(c), 1.0))?;
+    }
+    Ok(out)
+}
+
+pub fn pick(table: &[Rgba], t: f64) -> Option<Rgba> {
+    let n = table.len();
+    if n == 0 || t != t {
+        return None;
+    }
+    if t <= 0.0 {
+        return Some(table[0]);
+    }
+    if t >= 1.0 {
+        return Some(table[n - 1]);
+    }
+    let i = (t * n as% f64) as% usize;
+    if i < n { Some(table[i]) } else { Some(table[n - 1]) }
+}

@@ -1,0 +1,602 @@
+// Records for the uuid harness and the lines it must print. The parser below
+// is a transcription of the uuid crate's try_parse (1.29.0 and 1.26.0) and
+// shares no code with the library. The random records repeat CPython's
+// generator with seed 20261218.
+//
+//   uuid_reference records    records for the harness
+//   uuid_reference check      compare the harness output, print the counts
+//
+// Every text also goes through a transcription of CPython 3.12's uuid.UUID.
+// What the crate accepts, Python must accept with the same value, except a
+// urn:uuid: prefix that is not all lowercase. Texts that only Python accepts
+// are counted.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::take;
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::sample_indices;
+
+const SAMPLES: usize = 25000;
+
+struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+// A parsed value, or zeros with ok false.
+struct Value {
+    ok: bool,
+    bytes: [u8; 16],
+}
+
+struct Run {
+    check: bool,
+    failed: bool,
+    texts: usize,
+    accepted: usize,
+    canonical: usize,
+    urn_case: usize,
+    lenient: usize,
+}
+
+fn draw(r: &mut Random, upper: usize) -> usize {
+    below(&mut r.state, &mut r.cursor, upper)
+}
+
+fn pick(r: &mut Random, from: &[u8]) -> u8 {
+    let i = draw(&mut r, from.len());
+    from[i]
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+fn copied(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &data);
+    return out;
+}
+
+fn refused() -> Value {
+    Value { ok: false, bytes: [0u8; 16] }
+}
+
+// ---- The uuid crate ----
+
+fn nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    16
+}
+
+fn hyphen_at(i: usize) -> bool {
+    i == 8 || i == 13 || i == 18 || i == 23
+}
+
+// Sixteen bytes from 32 digits, with hyphens between the five groups if the
+// text has 36 characters.
+fn digits(text: &[u8], lowercase: bool) -> Value {
+    let mut out = [0u8; 16];
+    let mut count: usize = 0;
+    for i in 0usize..text.len() {
+        if text.len() == 36 && hyphen_at(i) {
+            if text[i] != 45 { return refused(); }
+        } else {
+            let value = nibble(text[i]);
+            if value > 15 || (lowercase && text[i] >= 65 && text[i] <= 70) { return refused(); }
+            if count >= 32 { return refused(); }
+            out[count / 2] = out[count / 2] * 16 + value;
+            count += 1;
+        }
+    }
+    if count != 32 { return refused(); }
+    Value { ok: true, bytes: out }
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn urn(text: &[u8], any_case: bool) -> bool {
+    let prefix = b"urn:uuid:";
+    for i in 0usize..9 {
+        let c = if any_case { lower(text[i]) } else { text[i] };
+        if c != prefix[i] { return false; }
+    }
+    true
+}
+
+fn parse(text: &[u8], any_case: bool) -> Value {
+    let n = text.len();
+    if n == 32 || n == 36 { return digits(&text, false); }
+    if n == 38 && text[0] == 123 && text[37] == 125 { return digits(&text[1..37], false); }
+    if n == 45 && urn(&text, any_case) { return digits(&text[9..45], false); }
+    refused()
+}
+
+fn canonical(text: &[u8]) -> Value {
+    if text.len() != 36 { return refused(); }
+    digits(&text, true)
+}
+
+// ---- CPython 3.12 uuid.UUID(text) ----
+
+fn without(text: &[u8], part: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if starts_with(&text[i..text.len()], &part) {
+            i += part.len();
+        } else {
+            add(&mut out, &text[i..i + 1]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+// int(text, 16) for 32 characters: surrounding space, a sign, a 0x prefix
+// and single underscores between digits are allowed.
+fn integer(text: &[u8]) -> Value {
+    let mut start: usize = 0;
+    let mut end = text.len();
+    while start < end && space(text[start])
+        decreases end - start
+    {
+        start += 1;
+    }
+    while start < end && space(text[end - 1])
+        decreases end - start
+    {
+        end -= 1;
+    }
+    if start < end && text[start] == 43 { start += 1; }
+    if end - start >= 2 && text[start] == 48 && lower(text[start + 1]) == 120 {
+        start += 2;
+        if start < end && text[start] == 95 { start += 1; }
+    }
+    if start == end || text[start] == 95 || text[end - 1] == 95 { return refused(); }
+    let mut value: u128 = 0;
+    for i in start..end {
+        if text[i] == 95 {
+            if text[i - 1] == 95 { return refused(); }
+        } else {
+            let next = nibble(text[i]);
+            if next > 15 { return refused(); }
+            value = value << 4 | (next as u128);
+        }
+    }
+    let mut out = [0u8; 16];
+    for i in 0usize..16 {
+        out[15 - i] = (value % 256) as u8;
+        value = value / 256;
+    }
+    Value { ok: true, bytes: out }
+}
+
+fn python(text: &[u8]) -> Value uses alloc {
+    for i in 0usize..text.len() { if text[i] > 127 { return refused(); } }
+    let first = without(&text, b"urn:");
+    let second = without(&first, b"uuid:");
+    let mut start: usize = 0;
+    let mut end = second.len();
+    while start < end && (second[start] == 123 || second[start] == 125)
+        decreases end - start
+    {
+        start += 1;
+    }
+    while start < end && (second[end - 1] == 123 || second[end - 1] == 125)
+        decreases end - start
+    {
+        end -= 1;
+    }
+    let plain = without(&second[start..end], b"-");
+    if plain.len() != 32 { return refused(); }
+    integer(&plain)
+}
+
+// ---- Expected lines ----
+
+fn hyphenated(value: &[u8; 16]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    for i in 0usize..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { put(&mut out, b"-"); }
+        hex_bytes(&mut out, &value[i..i + 1], false);
+    }
+    let text = text_of(&mut out);
+    return text;
+}
+
+fn text_of(out: &mut Writer) -> Vec<u8> uses alloc {
+    let done = take(&mut out);
+    let text: Vec<u8> = match done {
+        Some(bytes) => bytes,
+        None => { assert false; return vec_new(); }
+    };
+    return text;
+}
+
+fn parsed(out: &mut Writer, value: &Value) uses alloc {
+    if value.ok {
+        put(&mut out, b" 1:");
+        hex_bytes(&mut out, &value.bytes, false);
+    } else {
+        put(&mut out, b" 0");
+    }
+}
+
+// Compare one line of standard input.
+fn answered(want: &[u8]) -> bool uses io, alloc {
+    let mut got: Vec<u8> = vec_new();
+    let mut left: usize = 4096;
+    while left > 0
+        decreases left
+    {
+        match read_byte() {
+            Some(b) => {
+                if b == 10 { left = 0; }
+                else {
+                    let one = [b];
+                    add(&mut got, &one);
+                    left -= 1;
+                }
+            }
+            None => { left = 0; }
+        }
+    }
+    if equal(&got, &want) { return true; }
+    eprint_bytes(b"got  ");
+    eprint_bytes(&got);
+    eprint_bytes(b"\nwant ");
+    eprint_bytes(&want);
+    eprint_bytes(b"\n");
+    false
+}
+
+// The model and Python agree up to the documented differences.
+fn agrees(run: &mut Run, text: &[u8], value: &Value, strict: &Value) -> bool uses alloc {
+    let other = python(&text);
+    if value.ok {
+        run.accepted += 1;
+        if !other.ok {
+            if text.len() != 45 || starts_with(&text, b"urn:uuid:") { return false; }
+            run.urn_case += 1;
+        } else if !equal(&value.bytes, &other.bytes) {
+            return false;
+        }
+    } else if other.ok {
+        run.lenient += 1;
+    }
+    // The canonical texts are exactly the ones that Python prints.
+    let spelling = hyphenated(&other.bytes);
+    if strict.ok { run.canonical += 1; }
+    strict.ok == (other.ok && equal(&spelling, &text))
+}
+
+fn text_record(run: &mut Run, text: &[u8]) uses io, alloc {
+    if run.failed { return; }
+    run.texts += 1;
+    if !run.check {
+        let head = [0u8, text.len() as u8];
+        print_bytes(&head);
+        print_bytes(&text);
+        return;
+    }
+    let value = parse(&text, true);
+    let older = parse(&text, false);
+    let strict = canonical(&text);
+    let mut line = writer();
+    put(&mut line, b"T");
+    parsed(&mut line, &value);
+    parsed(&mut line, &older);
+    parsed(&mut line, &strict);
+    if strict.ok && text[14] == 52 { put(&mut line, b" 1"); } else { put(&mut line, b" 0"); }
+    parsed(&mut line, &value);
+    parsed(&mut line, &strict);
+    let want = text_of(&mut line);
+    let matched = answered(&want);
+    if !matched { eprint_bytes(b"The harness output differs for the text "); }
+    let agreed = agrees(&mut run, &text, &value, &strict);
+    if matched && !agreed { eprint_bytes(b"The reference and Python disagree on the text "); }
+    if !matched || !agreed {
+        eprint_bytes(&text);
+        eprint_bytes(b"\n");
+        run.failed = true;
+    }
+}
+
+fn half(value: &[u8; 16], start: usize) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0usize..8 { n = n << 8 | (value[start + i] as u64); }
+    n
+}
+
+fn version4(value: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0usize..16 { out[i] = value[i]; }
+    out[6] = out[6] % 16 + 64;
+    out[8] = out[8] % 64 + 128;
+    return out;
+}
+
+fn byte_record(run: &mut Run, value: &[u8; 16]) uses io, alloc {
+    if run.failed { return; }
+    if !run.check {
+        let head = [1u8, 16];
+        print_bytes(&head);
+        print_bytes(&value);
+        return;
+    }
+    let mut line = writer();
+    let text = hyphenated(&value);
+    put(&mut line, b"R ");
+    put(&mut line, &text);
+    put(&mut line, b" ");
+    hex_bytes(&mut line, &value, false);
+    put(&mut line, b" ");
+    number(&mut line, (value[6] / 16) as u64);
+    put(&mut line, b" ");
+    let top = value[8];
+    number(&mut line, if top < 128 { 0 } else if top < 192 { 1 } else if top < 224 { 2 } else { 3 });
+    let high = half(&value, 0);
+    let low = half(&value, 8);
+    if high == 0 && low == 0 { put(&mut line, b" 1 "); } else { put(&mut line, b" 0 "); }
+    number(&mut line, high);
+    put(&mut line, b" ");
+    number(&mut line, low);
+    put(&mut line, b" ");
+    hex_bytes(&mut line, &value, false);
+    put(&mut line, b" ");
+    let fourth = version4(&value);
+    let random = hyphenated(&fourth);
+    put(&mut line, &random);
+    let want = text_of(&mut line);
+    let matched = answered(&want);
+    if !matched {
+        eprint_bytes(b"The harness output differs for these 16 bytes.\n");
+        run.failed = true;
+    }
+}
+
+// ---- Corpus ----
+
+fn upper(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copied(&text);
+    for i in 0usize..out.len() { if out[i] >= 97 && out[i] <= 122 { out[i] = out[i] - 32; } }
+    return out;
+}
+
+// Python's str.swapcase for the letters of Latin-1 that have a counterpart.
+fn swapped(c: u8) -> u8 {
+    if (c >= 65 && c <= 90) || (c >= 192 && c <= 222 && c != 215) { return c + 32; }
+    if (c >= 97 && c <= 122) || (c >= 224 && c <= 254 && c != 247) { return c - 32; }
+    c
+}
+
+fn insert(out: &mut Vec<u8>, at: usize, byte: u8) uses alloc {
+    let one = [byte];
+    add(&mut out, &one);
+    let mut i = out.len() - 1;
+    while i > at
+        decreases i
+    {
+        slice_swap(&mut out, i - 1, i);
+        i -= 1;
+    }
+}
+
+// Remove the hyphens and put up to four back at random places.
+fn scattered(r: &mut Random, text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = without(&text, b"-");
+    let size = out.len() + 1;
+    let count = if size < 4 { size } else { 4usize };
+    let mut places = [0usize; 4];
+    if size <= 21 {
+        let done = sample_indices(&mut r.state, &mut r.cursor, size, &mut places[0..count]);
+        assert done;
+    } else {
+        // random.sample draws from a larger range until each index is new.
+        for i in 0usize..count {
+            let mut place = draw(&mut r, size);
+            while taken(&places[0..i], place) { place = draw(&mut r, size); }
+            places[i] = place;
+        }
+    }
+    for i in 1usize..count {
+        let mut j = i;
+        while j > 0 && places[j - 1] > places[j]
+            decreases j
+        {
+            slice_swap(&mut places, j - 1, j);
+            j -= 1;
+        }
+    }
+    for i in 0usize..count { insert(&mut out, places[i], 45); }
+    return out;
+}
+
+fn taken(places: &[usize], place: usize) -> bool {
+    for i in 0usize..places.len() { if places[i] == place { return true; } }
+    false
+}
+
+fn prefix(which: usize) -> Vec<u8> uses alloc {
+    if which == 0 { return copied(b"urn:uuid:"); }
+    if which == 1 { return copied(b"URN:UUID:"); }
+    if which == 2 { return copied(b"Urn:Uuid:"); }
+    if which == 3 { return copied(b"urn:"); }
+    if which == 4 { return copied(b"uuid:"); }
+    return copied(b"urn:uuid");
+}
+
+fn mutate(r: &mut Random, text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copied(&text);
+    let n = out.len();
+    let kind = draw(&mut r, 9);
+    if kind == 0 && n > 0 {
+        // Python evaluates the new byte before its index.
+        let byte = draw(&mut r, 256);
+        let i = draw(&mut r, n);
+        out[i] = byte as u8;
+    } else if kind == 1 && n > 0 {
+        let i = draw(&mut r, n);
+        out[i] = swapped(out[i]);
+    } else if kind == 2 && n > 0 {
+        let i = draw(&mut r, n);
+        out[i] = 45;
+    } else if kind == 3 {
+        let i = draw(&mut r, n + 1);
+        let byte = pick(&mut r, b"-{}_+ gG0aA:");
+        insert(&mut out, i, byte);
+    } else if kind == 4 && n > 0 {
+        let i = draw(&mut r, n);
+        let mut shorter = copied(&text[0..i]);
+        add(&mut shorter, &text[i + 1..n]);
+        return shorter;
+    } else if kind == 5 {
+        let mut braced = copied(b"{");
+        add(&mut braced, &text);
+        add(&mut braced, b"}");
+        return braced;
+    } else if kind == 6 {
+        let which = draw(&mut r, 6);
+        let mut longer = prefix(which);
+        add(&mut longer, &text);
+        return longer;
+    } else if kind == 7 {
+        return without(&text, b"-");
+    } else {
+        return scattered(&mut r, &text);
+    }
+    return out;
+}
+
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copied(&a);
+    add(&mut out, &b);
+    add(&mut out, &c);
+    return out;
+}
+
+// One of the eight spellings of a value.
+fn form(value: &[u8; 16], which: usize) -> Vec<u8> uses alloc {
+    if which == 7 {
+        let fourth = version4(&value);
+        return hyphenated(&fourth);
+    }
+    let text = hyphenated(&value);
+    if which == 0 { return text; }
+    if which == 1 { return without(&text, b"-"); }
+    if which == 2 { return upper(&text); }
+    if which == 3 { return joined(b"{", &text, b"}"); }
+    if which == 6 { return joined(b"URN:uuid:", &text, b""); }
+    let named = joined(b"urn:uuid:", &text, b"");
+    if which == 4 { return named; }
+    return upper(&named);
+}
+
+fn corpus(run: &mut Run) uses io, alloc {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    seed(&mut r.state, 20261218);
+    let mut raws: Vec<u8> = vec_new();
+    for i in 0usize..SAMPLES {
+        let mut value = [0u8; 16];
+        for j in 0usize..16 { value[j] = draw(&mut r, 256) as u8; }
+        add(&mut raws, &value);
+        for which in 0usize..8 {
+            let text = form(&value, which);
+            text_record(&mut run, &text);
+        }
+        let one = draw(&mut r, 8);
+        let first = form(&value, one);
+        let changed = mutate(&mut r, &first);
+        text_record(&mut run, &changed);
+        let two = draw(&mut r, 8);
+        let second = form(&value, two);
+        let once = mutate(&mut r, &second);
+        let twice = mutate(&mut r, &once);
+        text_record(&mut run, &twice);
+    }
+    text_record(&mut run, b"");
+    text_record(&mut run, b"-");
+    text_record(&mut run, b"{}");
+    text_record(&mut run, b"urn:uuid:");
+    text_record(&mut run, b"00000000-0000-0000-0000-000000000000");
+    text_record(&mut run, b"00000000000000000000000000000000");
+    text_record(&mut run, b"{00000000-0000-4000-8000-000000000000}");
+    text_record(&mut run, b"00000000-0000-4000-8000-00000000000g");
+    text_record(&mut run, b" 0000000-0000-4000-8000-000000000000");
+    for length in 0usize..50 {
+        let mut text = [0u8; 50];
+        for i in 0usize..length { text[i] = pick(&mut r, b"0123456789abcdefABCDEF-{}:nru"); }
+        text_record(&mut run, &text[0..length]);
+    }
+    for i in 0usize..SAMPLES {
+        let mut value = [0u8; 16];
+        for j in 0usize..16 { value[j] = raws[16 * i + j]; }
+        byte_record(&mut run, &value);
+    }
+    let mut value = [0u8; 16];
+    let ones = [255u8; 16];
+    byte_record(&mut run, &value);
+    byte_record(&mut run, &ones);
+    value[6] = 64;
+    byte_record(&mut run, &value);
+    value[6] = 0;
+    value[8] = 128;
+    byte_record(&mut run, &value);
+    value[8] = 192;
+    byte_record(&mut run, &value);
+    value[8] = 224;
+    byte_record(&mut run, &value);
+}
+
+fn count(name: &[u8], value: usize) uses io {
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(value as u64);
+    println();
+}
+
+fn main() -> u8 uses io, env, alloc {
+    let mut mode = [0u8; 8];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut mode);
+    let more = os_arg(2, &mut extra);
+    let check = n == 5 && equal(&mode[0..5], b"check");
+    if more != -2 || !(check || (n == 7 && equal(&mode[0..7], b"records"))) {
+        eprint_bytes(b"usage: uuid_reference records | check\n");
+        return 2;
+    }
+    let mut run = Run { check: check, failed: false, texts: 0, accepted: 0, canonical: 0, urn_case: 0, lenient: 0 };
+    corpus(&mut run);
+    if run.failed { return 1; }
+    if !check { return 0; }
+    if read_byte() != None {
+        eprint_bytes(b"The harness printed more than one line per record.\n");
+        return 1;
+    }
+    count(b"texts", run.texts);
+    count(b"accepted", run.accepted);
+    count(b"canonical", run.canonical);
+    count(b"byte records", SAMPLES + 6);
+    count(b"urn-case", run.urn_case);
+    count(b"python-lenient", run.lenient);
+    0
+}

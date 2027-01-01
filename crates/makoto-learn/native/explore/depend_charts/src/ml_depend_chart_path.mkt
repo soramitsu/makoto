@@ -1,0 +1,258 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{blank, tell_all};
+use ml_charts_text::{count, counted, number};
+use ml_depend_chart_parts::{LONGEST, pair_name};
+use ml_depend_graph::{Edge, edges};
+use ml_depend_path::Path;
+use ml_plot::{Place, Share};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Pattern, Theme, hue};
+use ml_real::NAN;
+use ml_vec::{filled, push};
+
+fn at(x: &[usize], i: usize) -> usize {
+    if i < x.len() { x[i] } else { 0 }
+}
+
+/// The course of the coefficient of each pair with an edge anywhere: `penalties.len()` numbers for each, 0 where there is none.
+struct Courses {
+    first: Vec<usize>,
+    second: Vec<usize>,
+    values: Vec<f64>,
+    steps: usize,
+}
+
+/// The place of each pair `(i, j)` in the courses, or `none`.
+fn add_pairs(c: &mut Courses, p: &Path, place: &mut Vec<usize>, cols: usize, none: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for k in 0..p.edges.len() {
+        if k < p.edges.len() {
+            let e = p.edges[k];
+            let own = e.first *% cols +% e.second;
+            if own < place.len() && place[own] == none {
+                place[own] = c.first.len();
+                push(&mut c.first, e.first)?;
+                push(&mut c.second, e.second)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn put(v: &mut Vec<f64>, k: usize, x: f64) {
+    if k < v.len() {
+        v[k] = x;
+    }
+}
+
+fn courses(p: &Path, cols: usize) -> Result<Courses, Error>
+    uses alloc
+{
+    let none = cols *% cols;
+    let steps = p.penalties.len();
+    let mut place = filled(none, none)?;
+    let mut c = Courses { first: vec_new(), second: vec_new(), values: vec_new(), steps: steps };
+    add_pairs(&mut c, &p, &mut place, cols, none)?;
+    let mut v = filled(c.first.len() *% steps, 0.0)?;
+    for s in 0..steps {
+        let (from, to) = (at(&p.starts, s), at(&p.starts, s +% 1));
+        for k in 0..p.edges.len() {
+            if k >= from && k < to && k < p.edges.len() {
+                let e = p.edges[k];
+                let own = at(&place, e.first *% cols +% e.second);
+                put(&mut v, own *% steps +% s, e.coefficient);
+            }
+        }
+    }
+    c.values = v;
+    Ok(c)
+}
+
+/// The strongest edges of the chosen graph.
+fn strongest(e: &[Edge], most: usize) -> Result<Vec<Edge>, Error>
+    uses alloc
+{
+    let mut keys: Vec<f64> = vec_new();
+    for k in 0..e.len() {
+        push(&mut keys, -f64_abs(e[k].coefficient))?;
+    }
+    let places = ml_stats_order::order(&keys)?;
+    let mut out: Vec<Edge> = vec_new();
+    for k in 0..places.len() {
+        let own = at(&places, k);
+        if k < most && own < e.len() {
+            push(&mut out, e[own])?;
+        }
+    }
+    Ok(out)
+}
+
+fn is_among(e: &[Edge], i: usize, j: usize) -> bool {
+    for k in 0..e.len() {
+        if e[k].first == i && e[k].second == j {
+            return true;
+        }
+    }
+    false
+}
+
+/// The line of course `k`.
+fn course(c: &Courses, k: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut y: Vec<f64> = vec_new();
+    for s in 0..c.steps {
+        let own = k *% c.steps +% s;
+        push(&mut y, if own < c.values.len() { c.values[own] } else { NAN })?;
+    }
+    Ok(y)
+}
+
+fn lines(f: &mut Figure, c: &Courses, x: &[f64], named: &[Edge], names: &[Vec<u8>]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let quiet = f.theme.quiet;
+    for k in 0..c.first.len() {
+        let (i, j) = (at(&c.first, k), at(&c.second, k));
+        if !is_among(&named, i, j) {
+            let y = course(&c, k)?;
+            f.line(&x, &y);
+            f.color(quiet);
+            f.dash(Pattern::Solid);
+            f.width(0.5);
+            f.fade(0.7);
+        }
+    }
+    for n in 0..named.len() {
+        for k in 0..c.first.len() {
+            if at(&c.first, k) == named[n].first && at(&c.second, k) == named[n].second {
+                let y = course(&c, k)?;
+                let name = pair_name(&names, named[n].first, named[n].second, LONGEST)?;
+                f.series(&name);
+                f.line(&x, &y);
+                // The grey lines before it have used up the first colours.
+                let own = hue(&f.theme, n);
+                f.color(own);
+                f.dash(Pattern::Solid);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The axis of penalties, and the line at the chosen one.
+fn penalty_axis(f: &mut Figure, x: &[f64], chosen: f64)
+    uses alloc
+{
+    let n = x.len();
+    f.x_label("Penalty");
+    f.x_scale(Scale::Log);
+    if n > 1 {
+        f.x_range(x[0], x[n - 1]);
+    }
+    let quiet = f.theme.quiet;
+    f.upright(chosen);
+    f.color(quiet);
+    f.dash(Pattern::Dashed);
+}
+
+fn sizes(p: &Path) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for s in 0..p.penalties.len() {
+        push(&mut out, (at(&p.starts, s +% 1) -% at(&p.starts, s)) as% f64)?;
+    }
+    Ok(out)
+}
+
+fn sized(o: DependOptions) -> Theme {
+    let mut t = o.theme;
+    if o.grow {
+        t.height = 62.0 * t.small;
+    }
+    t
+}
+
+fn say(f: &mut Figure, c: &Chosen, named: usize, all: usize, stated: bool)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("\\it{n} = ");
+    count(&mut b, c.used);
+    b.text(", ");
+    counted(&mut b, c.graph.edges, "edge");
+    b.text(" at the chosen penalty ");
+    number(&mut b, c.graph.penalty, 2);
+    match b.finish() {
+        Ok(text) => if stated {
+            f.heading(&text);
+        },
+        Err(e) => f.failed(e),
+    }
+    let mut d = Buffer::new();
+    d.text("The partial correlations of a sparse graph from ");
+    counted(&mut d, c.used, "row");
+    d.text(" as the penalty falls. ");
+    counted(&mut d, all, "pair");
+    d.text(" of columns had an edge at one of the ");
+    counted(&mut d, c.path.penalties.len(), "penalty value");
+    d.text(". The strongest ");
+    count(&mut d, named);
+    d.text(
+        " of the chosen graph are named. Below are the number of edges and the criterion, whose lowest value chose the penalty.",
+    );
+    if !c.path.converged {
+        d.text(" Not every search reached its tolerance.");
+    }
+    tell_all(&mut f, d);
+}
+
+pub fn path_chart(c: &Chosen, names: &[Vec<u8>], what: &[u8], o: DependOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let cols = c.graph.precision.cols;
+    if names.len() != cols {
+        return Err(Error::Shape);
+    }
+    let own = courses(&c.path, cols)?;
+    let e = edges(&c.graph)?;
+    let named = strongest(&e, o.named)?;
+    let mut f = Figure::new(sized(o));
+    f.panels(4, 1);
+    f.share_x(Share::All);
+    say(&mut f, &c, named.len(), own.first.len(), o.stated);
+    f.panel(0, 0);
+    f.spanning(2, 1);
+    if own.first.len() == 0 || c.path.penalties.len() < 2 {
+        blank(&mut f, "No edges on this path");
+        return Ok(f);
+    }
+    let chosen = c.graph.penalty;
+    let x = ml_vec::copied(&c.path.penalties)?;
+    f.level(0.0);
+    let quiet = f.theme.quiet;
+    f.color(quiet);
+    penalty_axis(&mut f, &x, chosen);
+    lines(&mut f, &own, &x, &named, &names)?;
+    f.y_label("Partial correlation");
+    f.legend(Place::Auto);
+    f.panel(2, 0);
+    penalty_axis(&mut f, &x, chosen);
+    let n = sizes(&c.path)?;
+    f.scatter(&x, &n);
+    f.y_label("Edges");
+    f.panel(3, 0);
+    penalty_axis(&mut f, &x, chosen);
+    f.scatter(&x, &c.scores);
+    f.y_label(&what);
+    Ok(f)
+}

@@ -2,9 +2,11 @@
 # From the repository root, pass the absolute Lean bin directory for a
 # real dependency audit and the eight original false claims.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 if [ "${1:-}" = --checker ]; then
     checker=$(CDPATH='' cd -- "$(dirname "$2")" && pwd)/$(basename "$2")
     shift 2
@@ -127,14 +129,53 @@ for slot in 81 233 117 54; do
 done
 echo 'Matched extension, selector and feature checks, including 15 changed inputs.'
 echo 'Matched 3,909 lookup rows and checked parent ownership and call counts.'
-[ "$#" -eq 1 ] || exit 0
-host=$here/../operand_proofs.py
-python3.12 -OBS "$host" --interaction --out "$tmp/proof" --lean-bin "$1"
-python3.12 -OBS "$host" --interaction --archive "$tmp/proof"
+if [ "$#" -ne 1 ]; then finished=yes; exit 0; fi
+host=$here/../operand_proofs.sh
+sh "$host" --interaction --out "$tmp/proof" --lean-bin "$1"
+sh "$host" --interaction --archive "$tmp/proof"
+# Replace each program by one that ends with status 0 and prints nothing.
+# No such run may succeed or leave an archive.
+printf '#!/bin/sh\nexit 0\n' > silent
+chmod +x silent
+mkdir readers lean
+for name in "${PROOF_READERS:-$tmp/none}"/*; do [ ! -x "$name" ] || ln -s "$name" readers/; done
+for name in "$1"/*; do ln -s "$name" lean/; done
+silenced() {
+    shell=$1
+    program=$2
+    shift 2
+    if PROOF_READERS=$tmp/readers "$shell" "$host" --interaction "$@" > out 2> error; then
+        echo "Accepted a silent $program" >&2
+        exit 1
+    fi
+    [ -s error ] && [ ! -e fresh ] || { echo "Silent $program left an archive or no reason" >&2; exit 1; }
+}
+quiet=0
+for program in operand_stages proof_archive operand_audit kernel_bundle; do
+    rm -f "readers/$program"
+    cp silent "readers/$program"
+    for shell in sh bash; do
+        silenced "$shell" "$program" --out "$tmp/fresh" --lean-bin "$tmp/lean"
+        # A replay of an archive has no modules to order.
+        [ "$program" = kernel_bundle ] || silenced "$shell" "$program" --archive "$tmp/proof"
+    done
+    quiet=$((quiet + 1))
+    rm "readers/$program"
+    [ ! -x "${PROOF_READERS:-$tmp/none}/$program" ] || ln -s "$PROOF_READERS/$program" readers/
+done
+# Lean must name its version and refuse the false claims. The second stub
+# compiles nothing and says nothing.
+rm lean/lean
+cp silent lean/lean
+for shell in sh bash; do silenced "$shell" lean --out "$tmp/fresh" --lean-bin "$tmp/lean"; done
+printf '#!/bin/sh\n[ "$1" != --version ] || exec "%s" --version\n' "$1/lean" > lean/lean
+for shell in sh bash; do silenced "$shell" lean --out "$tmp/fresh" --lean-bin "$tmp/lean"; done
+echo "Refused $quiet silent readers and a silent Lean."
 echo '-- altered' >> proof/ConcreteContexts.lean
-if python3.12 -OBS "$host" --interaction --archive "$tmp/proof" > out 2> error; then
+if sh "$host" --interaction --archive "$tmp/proof" > out 2> error; then
     echo 'Altered archive accepted' >&2
     exit 1
 fi
 grep -q 'changed ConcreteContexts.lean' error
 echo 'Reproduced interaction report and rejected altered source.'
+finished=yes

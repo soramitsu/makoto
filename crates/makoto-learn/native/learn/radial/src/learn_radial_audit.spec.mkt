@@ -1,0 +1,112 @@
+use learn_failure::{Failure, silent};
+use learn_radial_axis::{Axis, Class, Frame, Reading};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Learn where a more complex coordinate could invalidate a simple fit. This only chooses
+// measurements. It cannot certify a threshold or stop the minimum-cut search on the basis of a
+// sampled vote.
+//
+// The weights are binary64 numbers. Only their comparisons leave this module, as the points
+// that a search measures next.
+
+/// The reason for a check. The Rust field is one of the strings that `name` appends.
+#[derive(Copy)]
+pub enum Kind {
+    /// A step of the learned cover, while all responses are equal.
+    Cover,
+    /// A point where fits with more cuts mostly expect another answer.
+    Challenge,
+    /// The center of the only hypothesis.
+    Center,
+    /// A point inside the only disk, where a band could hide.
+    Interior,
+}
+
+impl Kind {
+    /// Append `cover`, `challenge`, `center` or `interior`.
+    pub fn name(&self, out: &mut Buffer)
+        uses alloc
+        ensures out.data.len() >= old(out).data.len();
+}
+
+example Kind::name(
+    Kind::Cover,
+    Buffer { data: [], full: false } => Buffer { data: [99, 111, 118, 101, 114], full: false },
+);
+example Kind::name(
+    Kind::Cover,
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// A point that an audit wants to measure next, with the class that the current fit predicts.
+#[derive(Copy)]
+pub struct Finding {
+    pub index: usize,
+    pub kind: Kind,
+    pub class: Class,
+    pub alternatives: usize,
+}
+
+/// Starts a fresh audit whenever a measurement raises the cut minimum. It spends at most one
+/// challenge on the first unique coordinate and one more at agreement. A disk gets a final
+/// check even at low odds, as a thin patch of a band can have a very convincing one-cut fit.
+pub struct Audit {
+    /// The number of thresholds of the fit under audit.
+    pub cuts: usize,
+    /// 1 after the early challenge, 2 after the late one.
+    pub rounds: usize,
+    /// The choices that explain the readings with one or two more cuts.
+    pub candidates: Vec<Axis>,
+}
+
+impl Audit {
+    pub fn new() -> Audit
+        ensures result.rounds == 0;
+
+    /// The next point to measure, if an audit wants one. The search asks once the readings leave
+    /// a single hypothesis (`early`), and again when all hypotheses agree on the pool. `pool`
+    /// and `seen` go together, `points` are the readings in order, `axis` is the first remaining
+    /// hypothesis and `cuts` its number of thresholds.
+    pub fn choose(
+        &mut self,
+        frame: Frame,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        axis: Axis,
+        cuts: usize,
+        early: bool,
+    ) -> Result<Option<Finding>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+example Audit::new() == Audit { cuts: 0, rounds: 0, candidates: [] };
+example Audit::new() != Audit { cuts: 0, rounds: 1, candidates: [] };
+example Audit::choose(
+    Audit { cuts: 0, rounds: 0, candidates: [] } => Audit { cuts: 6, rounds: 0, candidates: [] },
+    Frame { low: [0, 0], width: 1, height: 1, middle: [0, 0] },
+    [[0, 0]],
+    [false],
+    [],
+    Axis { center: [0, 0], degree: 2 },
+    6,
+    true,
+) == Ok(Some(Finding { index: 0, kind: Kind::Center, class: 0, alternatives: 0 }));
+example Audit::choose(
+    Audit { cuts: 0, rounds: 0, candidates: [] } => Audit { cuts: 6, rounds: 0, candidates: [] },
+    Frame { low: [0, 0], width: 1, height: 1, middle: [0, 0] },
+    [[0, 0]],
+    [false],
+    [],
+    Axis { center: [0, 0], degree: 2 },
+    6,
+    true,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The distance from the center that a score of `axis` stands for: `score^(1 / degree)`.
+pub fn radius(axis: Axis, score: i64) -> f64;

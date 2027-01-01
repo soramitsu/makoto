@@ -1,0 +1,255 @@
+use ml_buffer::Buffer;
+use ml_geometry::Rect;
+use ml_html_axes::{put_axis, put_font, spoken, spoken_of};
+use ml_html_columns::{Columns, columns};
+use ml_html_dark::put_swaps;
+use ml_html_json::{Json, json};
+use ml_html_marks::{put_mark, put_pen};
+use ml_html_parts::{Act, Part};
+use ml_paint::pen;
+use ml_plot_plan::{Cell, Role};
+use ml_plot_reach::Need;
+use ml_plot_scale::place;
+use ml_plot_stages::color_of_series;
+use ml_plot_theme::{Frame, Grid, Theme, tint};
+use ml_vec::push;
+
+pub fn data_of(f: &Figure, c: &Composed, swaps: &[Swap], rows: &[Rows]) -> Result<Vec<u8>, Error> {
+    let mut j = json();
+    let mut all = columns();
+    j.open(123);
+    j.name("width");
+    j.number(f.theme.width);
+    j.name("height");
+    j.number(f.theme.height);
+    j.name("title");
+    let title = title_of(&f, &c)?;
+    j.text(&title);
+    j.name("about");
+    j.text(&f.about);
+    j.name("theme");
+    put_theme(&mut j, &f.theme);
+    j.name("font");
+    put_font(&mut j, &f);
+    j.name("series");
+    j.open(91);
+    for i in 0..f.series.len() {
+        j.open(123);
+        j.name("name");
+        let name = spoken_of(&f, &f.series[i].name)?;
+        j.text(&name);
+        j.name("color");
+        j.color(color_of_series(&f, i));
+        j.close(125);
+    }
+    j.close(93);
+    j.name("panels");
+    j.open(91);
+    for i in 0..c.cells.len() {
+        if i < c.need.len() && i < f.panels.len() {
+            put_panel(&mut j, &f, &c.cells[i], &c.need[i], i)?;
+        }
+    }
+    j.close(93);
+    j.name("marks");
+    j.open(91);
+    for i in 0..f.marks.len() {
+        let p = f.marks[i].panel;
+        if p >= c.cells.len() || p >= c.need.len() {
+            return Err(Error::Shape);
+        }
+        put_mark(&mut j, &mut all, &f, i, &c.cells[p], &c.need[p])?;
+    }
+    j.close(93);
+    j.name("rows");
+    j.open(91);
+    for i in 0..rows.len() {
+        put_rows(&mut j, &mut all, &rows[i])?;
+    }
+    j.close(93);
+    j.name("parts");
+    j.open(91);
+    for i in 0..c.parts.len() {
+        put_part(&mut j, c.parts[i]);
+    }
+    j.close(93);
+    j.name("dark");
+    put_swaps(&mut j, &swaps);
+    j.name("columns");
+    all.put(&mut j);
+    j.close(125);
+    let out = mem_replace(&mut j.out, Buffer::new());
+    out.finish()
+}
+
+/// What to call a figure: its title for readers, or the one that is drawn, or that of the first panel.
+fn title_of(f: &Figure, c: &Composed) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if f.title.len() > 0 {
+        return ml_vec::copied(&f.title);
+    }
+    if f.heading.len() > 0 {
+        return spoken_of(&f, &f.heading);
+    }
+    if f.panels.len() > 0 && f.panels[0].title.len() > 0 {
+        return spoken_of(&f, &f.panels[0].title);
+    }
+    Ok(vec_new())
+}
+
+fn put_theme(j: &mut Json, t: &Theme)
+    uses alloc
+{
+    j.open(123);
+    j.name("small");
+    j.number(t.small);
+    j.name("size");
+    j.number(t.size);
+    j.name("axis");
+    j.number(t.axis);
+    j.name("tick");
+    j.number(t.tick);
+    j.name("line");
+    j.number(t.line);
+    j.name("marker");
+    j.number(t.marker);
+    j.name("ink");
+    j.color(t.ink);
+    j.name("paper");
+    j.color(t.paper);
+    j.name("painted");
+    j.truth(t.painted);
+    j.name("minor");
+    j.truth(t.minor);
+    j.name("boxed");
+    let boxed = match t.frame {
+        Frame::Open => false,
+        Frame::Box => true,
+    };
+    j.truth(boxed);
+    j.name("grid");
+    let lines: usize = match t.grid {
+        Grid::Off => 0,
+        Grid::Level => 1,
+        Grid::Both => 2,
+    };
+    j.whole(lines);
+    let faint = pen(tint(&t, t.quiet, 0.35), 0.8 * t.axis);
+    put_pen(&mut j, "gridPen", &faint);
+    j.name("widest");
+    j.number(ml_real::max(0.3 * t.width, 8.0 * t.small));
+    j.close(125);
+}
+
+fn put_rect(j: &mut Json, r: Rect)
+    uses alloc
+{
+    j.open(91);
+    j.number(r.left);
+    j.number(r.bottom);
+    j.number(r.right);
+    j.number(r.top);
+    j.close(93);
+}
+
+fn put_panel(j: &mut Json, f: &Figure, c: &Cell, need: &Need, i: usize) -> Result<(), Error>
+    uses alloc
+{
+    if i >= f.panels.len() {
+        return Err(Error::Shape);
+    }
+    j.open(123);
+    j.name("title");
+    let title = spoken_of(&f, &f.panels[i].title)?;
+    j.text(&title);
+    if f.letters {
+        j.name("letter");
+        let sign = [97u8 +% (i % 26) as% u8];
+        j.text(&sign);
+    }
+    j.name("plot");
+    put_rect(&mut j, c.plot);
+    j.name("turned");
+    j.truth(f.panels[i].turned);
+    j.name("equal");
+    j.truth(f.panels[i].equal);
+    // Whether bars stand on a line at 0 when it is in sight.
+    let based = need.y_tight && (!need.x_tight || need.lanes > 0);
+    let zero = place(&c.y.map, 0.0);
+    j.name("based");
+    j.truth(based && zero == zero);
+    j.name("framed");
+    j.truth(need.x_tight && need.y_tight);
+    j.name("lines");
+    j.truth(f.panels[i].lines);
+    j.name("values");
+    let values = spoken_of(&f, &f.panels[i].values)?;
+    j.text(&values);
+    j.name("x");
+    put_axis(&mut j, &f, &c, false, &need)?;
+    j.name("y");
+    put_axis(&mut j, &f, &c, true, &need)?;
+    j.close(125);
+    Ok(())
+}
+
+fn put_rows(j: &mut Json, all: &mut Columns, r: &Rows) -> Result<(), Error>
+    uses alloc
+{
+    let mut numbers: Vec<f64> = vec_new();
+    for i in 0..r.rows.len() {
+        push(&mut numbers, r.rows[i] as% f64)?;
+    }
+    let k = all.add(&numbers)?;
+    j.open(123);
+    j.name("mark");
+    j.whole(r.mark);
+    j.name("table");
+    j.whole(r.table);
+    j.name("rows");
+    j.whole(k);
+    j.close(125);
+    Ok(())
+}
+
+/// Write what a part is: its act, its panel, and which one of its kind.
+fn put_part(j: &mut Json, p: Part)
+    uses alloc
+{
+    j.open(91);
+    match p.act {
+        Act::Grid => j.text("grid"),
+        Act::Mark => j.text("mark"),
+        Act::Pointers => j.text("pointers"),
+        Act::Frame => j.text("frame"),
+        Act::Zero => j.text("zero"),
+        Act::Axis => j.text("axis"),
+        Act::Bar => j.text("bar"),
+        Act::Scale => j.text("scale"),
+        Act::Sample => j.text("sample"),
+        Act::Text(role) => put_role(&mut j, role),
+    }
+    j.whole(p.panel);
+    j.whole(p.which);
+    j.close(93);
+}
+
+fn put_role(j: &mut Json, role: Role)
+    uses alloc
+{
+    match role {
+        Role::Below => j.text("below"),
+        Role::Beside => j.text("beside"),
+        Role::Bar => j.text("barlabel"),
+        Role::NameBelow => j.text("namebelow"),
+        Role::NameBeside => j.text("namebeside"),
+        Role::NameBar => j.text("namebar"),
+        Role::Power => j.text("power"),
+        Role::Title => j.text("title"),
+        Role::Letter => j.text("letter"),
+        Role::Heading => j.text("heading"),
+        Role::Key => j.text("key"),
+        Role::Note => j.text("note"),
+    }
+}

@@ -1,0 +1,270 @@
+use cmd_draft::{join, put};
+use cmd_path::{Part, ending, halves, operands, pick, placed, saved};
+use cmd_rule::{At, Write, bind, branch, finish, give, negated, when};
+use cmd_site::Pair;
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// `a` if `first` holds, or `z`.
+fn either(first: bool, a: At, z: At) -> At {
+    if first { a } else { z }
+}
+
+/// Bind the test of the last exit.
+fn tested(d: &mut Draft, s: Site) -> usize
+    uses alloc
+{
+    bind(&mut d, "learn_test", s.condition)
+}
+
+/// Return `value` when the bound test holds, or the last value.
+fn decided(d: &mut Draft, s: Site, value: usize) -> usize
+    uses alloc
+{
+    let name = put(&mut d, "learn_test");
+    let yes = give(&mut d, value);
+    branch(&mut d, name, yes, s.no)
+}
+
+/// One choice of the operand that crosses the match.
+#[derive(Copy)]
+struct Offset {
+    early: usize,
+    save: usize,
+    /// The reads of the first arm: the other operand and the second argument.
+    other: usize,
+    tag: usize,
+    fill: usize,
+    yes: usize,
+    right: usize,
+}
+
+/// Read the operand at the start of the second arm, or behind its first statement.
+fn schedule(d: &mut Draft, s: Site, x: Offset, family: &[u8], left: usize, right: usize)
+    uses alloc
+{
+    let ends = Pair { first: left, second: right };
+    placed(&mut d, Some(s), &family, x.save, ends, x.fill, 0);
+    placed(&mut d, Some(s), &family, x.save, ends, 0, x.fill);
+}
+
+pub fn offset_cached(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    offset(&mut d, s, false);
+}
+
+pub fn offset_deferred(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    offset(&mut d, s, true);
+}
+
+fn offset(d: &mut Draft, s: Site, deferred: bool)
+    uses alloc
+{
+    let site = Some(s);
+    for early in 0usize..2 {
+        let list = halves(
+            site,
+            [either(early == 0, At::Match, At::After), either(early == 1, At::Match, At::After)],
+            [
+                either(early == 0, At::Return, At::Before),
+                either(early == 1, At::Return, At::Before),
+            ],
+        );
+        let all = [list[0], list[1], pick(site, Part::Second, At::Before, At::After)];
+        let pair = saved(&mut d, site, &all, "learn_payload");
+        let yes = give(&mut d, pair.returns[0]);
+        let second = ending(&mut d, site, Write::After, s.condition, s.store, pair.returns[1]);
+        let right = cat(&mut d, [s.read, s.call, pair.after[1], second]);
+        let x = Offset {
+            early: early,
+            save: pair.shared,
+            other: pair.after[0],
+            tag: pair.before[0],
+            fill: pair.before[1],
+            yes: yes,
+            right: right,
+        };
+        if deferred {
+            let late = saved(&mut d, site, &list, "learn_payload");
+            let results = Pair { first: late.returns[0], second: late.returns[1] };
+            if s.copies {
+                defer(&mut d, s, x, "defer-input", results, [s.copy, s.guard, s.store]);
+            }
+            if s.step.plain && s.step.binary {
+                let parts = [s.step.next, s.condition, s.step.commit];
+                defer(&mut d, s, x, "defer-update", results, parts);
+            }
+        } else {
+            tests(&mut d, s, x);
+            hits(&mut d, s, x);
+        }
+    }
+}
+
+/// The first argument computed from an operand that is read on success.
+fn computed(d: &mut Draft, s: Site, early: usize) -> usize
+    uses alloc
+{
+    let list = halves(
+        Some(s),
+        [either(early == 0, At::Match, At::Return), either(early == 1, At::Match, At::Return)],
+        [At::Return; 2],
+    );
+    let expr = operands(&mut d, Some(s), &list, "learn_payload");
+    bind(&mut d, "learn_arg0", expr.returns[0])
+}
+
+/// `parts` are a text that the first arm keeps, the test and the assignment.
+fn defer(d: &mut Draft, s: Site, x: Offset, family: &[u8], results: Pair, parts: [usize; 3])
+    uses alloc
+{
+    let site = Some(s);
+    let kept = parts[0];
+    let guard = parts[1];
+    let commit = parts[2];
+    let own = finish(&mut d, Write::Branches, s.condition, s.store, x.yes, s.no);
+    let left = cat(&mut d, [s.read, s.call, x.other, x.tag, own]);
+    let end = ending(&mut d, site, Write::Branches, guard, commit, results.first);
+    let a = cat(&mut d, [s.read, kept, s.call, x.other, end]);
+    schedule(&mut d, s, x, &family, a, x.right);
+    let b = cat(&mut d, [s.read, s.call, kept, x.other, end]);
+    schedule(&mut d, s, x, &family, b, x.right);
+    let c = cat(&mut d, [s.read, s.call, x.other, kept, end]);
+    schedule(&mut d, s, x, &family, c, x.right);
+    let calc = computed(&mut d, s, x.early);
+    let one = [pick(site, Part::First, At::After, At::Return)];
+    let shown = saved(&mut d, site, &one, "learn_arg");
+    let last = give(&mut d, shown.returns[0]);
+    let hit = cat(&mut d, [calc, commit, last]);
+    let miss = cat(&mut d, [commit, s.no]);
+    let on_hit = branch(&mut d, guard, hit, miss);
+    let second = ending(&mut d, site, Write::After, guard, commit, results.second);
+    for i in 0usize..2 {
+        let order = cat(
+            &mut d,
+            if i == 0 { [s.read, kept, s.call] } else { [s.read, s.call, kept] },
+        );
+        let first = cat(&mut d, [order, on_hit]);
+        schedule(&mut d, s, x, "defer-hit", first, x.right);
+        let other = cat(&mut d, [order, second]);
+        schedule(&mut d, s, x, "defer-fill", left, other);
+    }
+}
+
+/// Bind the test, the next value or the field of the test between the reads.
+fn tests(d: &mut Draft, s: Site, x: Offset)
+    uses alloc
+{
+    let other = x.other;
+    let tag = x.tag;
+    let test = tested(&mut d, s);
+    let name = put(&mut d, "learn_test");
+    let shared = branch(&mut d, name, x.yes, s.no);
+    let split = finish(&mut d, Write::Branches, name, s.store, x.yes, s.no);
+    let mut orders: [usize; 4] = [0; 4];
+    orders[0] = cat(&mut d, [other, tag, test]);
+    orders[1] = cat(&mut d, [other, test, tag]);
+    orders[2] = cat(&mut d, [tag, test, other]);
+    orders[3] = cat(&mut d, [test, other, tag]);
+    for i in 0usize..4 {
+        let a = cat(&mut d, [s.read, s.call, orders[i], s.store, shared]);
+        schedule(&mut d, s, x, "cached-test", a, x.right);
+        let z = cat(&mut d, [s.read, s.call, orders[i], split]);
+        schedule(&mut d, s, x, "cached-test", z, x.right);
+    }
+    if s.step.plain && s.step.binary {
+        let next = s.step.next;
+        let commit = s.step.commit;
+        let end = finish(&mut d, Write::Branches, s.condition, commit, x.yes, s.no);
+        around(&mut d, s, x, "cached-next", next, end);
+        let a = cat(&mut d, [s.read, s.call, other, test, next, tag, commit, shared]);
+        schedule(&mut d, s, x, "cached-next", a, x.right);
+    }
+    if s.copies {
+        let end = finish(&mut d, Write::Branches, s.guard, s.store, x.yes, s.no);
+        around(&mut d, s, x, "cached-input", s.copy, end);
+    }
+}
+
+/// Put `kept` before the call, after it, between the reads, and after them.
+fn around(d: &mut Draft, s: Site, x: Offset, family: &[u8], kept: usize, end: usize)
+    uses alloc
+{
+    for at in 0usize..4 {
+        let mut slots: [usize; 4] = [0; 4];
+        slots[at] = kept;
+        let start = cat(&mut d, [s.read, slots[0], s.call, slots[1], x.other, slots[2], x.tag]);
+        let left = cat(&mut d, [start, slots[3], end]);
+        schedule(&mut d, s, x, &family, left, x.right);
+    }
+}
+
+/// Read on success only, or leave on a failed test first.
+fn hits(d: &mut Draft, s: Site, x: Offset)
+    uses alloc
+{
+    let site = Some(s);
+    let other = x.other;
+    let tag = x.tag;
+    let test = tested(&mut d, s);
+    let name = put(&mut d, "learn_test");
+    let fail = cat(&mut d, [s.store, s.no]);
+    let both = cat(&mut d, [other, tag]);
+    let befores = [other, tag, 0];
+    let insides = [tag, other, both];
+    for i in 0usize..3 {
+        let yes = cat(&mut d, [insides[i], s.store, x.yes]);
+        let end = branch(&mut d, name, yes, fail);
+        let left = cat(&mut d, [s.read, s.call, befores[i], test, end]);
+        schedule(&mut d, s, x, "cached-hit", left, x.right);
+    }
+    let calc = computed(&mut d, s, x.early);
+    let two = [
+        pick(site, Part::First, At::After, At::Return),
+        pick(site, Part::Second, At::Before, At::Return),
+    ];
+    let value = saved(&mut d, site, &two, "learn_arg");
+    let load = value.before[0];
+    let last = give(&mut d, value.returns[0]);
+    for i in 0usize..2 {
+        let steps = cat(
+            &mut d,
+            if i == 0 { [calc, load, s.store, last] } else { [calc, s.store, load, last] },
+        );
+        let end = branch(&mut d, name, steps, fail);
+        let left = cat(&mut d, [s.read, s.call, test, end]);
+        schedule(&mut d, s, x, "cached-hit", left, x.right);
+    }
+    let not = negated(&mut d, s.condition);
+    let reject = when(&mut d, not, fail);
+    let mut orders: [usize; 3] = [0; 3];
+    orders[0] = cat(&mut d, [other, tag, reject]);
+    orders[1] = cat(&mut d, [other, reject, tag]);
+    orders[2] = cat(&mut d, [reject, other, tag]);
+    for i in 0usize..3 {
+        let left = cat(&mut d, [s.read, s.call, orders[i], s.store, x.yes]);
+        schedule(&mut d, s, x, "cached-miss", left, x.right);
+    }
+}

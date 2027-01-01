@@ -13,7 +13,7 @@
   `std::string::…`. No function signature changed. A contract that states
   `std::string::utf8_span` about a prost result no longer follows from prost's contract
   (the definitions are equal by text, not by proof); no package in `makoto/libraries` or
-  `niue-makoto` does that (searched 2026-12-19). `conformance/std_utf8_drift.py` fails when
+  `niue-makoto` does that (searched 2026-12-19). `conformance/std_utf8_drift.sh` fails when
   the copy and std's definitions differ.
 
 New library (plain directory, untracked). No dependencies, and no carried std module. Wire rules
@@ -31,12 +31,9 @@ other file open in an editor.
 | --- | --- | --- |
 | Proofs | `$K --package . check` | passed: 1585 obligations accepted (makoto-linear/4); 70 functions, 27 spec functions, 36 lemmas, 133 examples; 179 s on a loaded machine (`target/check5.log`) |
 | Tests | `$K --package . test --native` | 134 of 134 tests and examples passed in the interpreter; 134 agree natively, 0 disagree (`target/test2.log`) |
-| Conformance, full | `python3.12 -B conformance/compare.py --kamotsu $K` | PASS, 0 failures, 98 738 cases (`target/conf_full.log`, 601 s) |
-| Conformance, quick | `python3.12 -B conformance/compare.py --kamotsu $K --quick` | PASS, 0 failures, 21 889 cases (`target/conf_quick2.log`) |
+| Conformance | `sh conformance/compare.sh` | 85,008 cases in each build and 13,730 answers of the C++ parser, 0 mismatches |
 
-The full conformance run was made before the last contract-only change (the span
-clauses of `read_field`, see below); no executable line changed after it, and the quick
-run was repeated on the final files.
+The conformance run is from 31 December 2026 with the self-hosted tools.
 
 ## Modules and API
 
@@ -120,21 +117,42 @@ writes nothing, as prost does. Payload lengths are limited to 2^62 - 1 (`MAX_LEN
 
 ## Conformance
 
-`conformance/`: a Kamotsu binary driver (`src/main.mkt`) that runs every reader and
-encoder on records from standard input; `pbref.py`, an independent proto3 codec
-(standard library only) whose varint reader is cross-checked against a literal
-transcription of prost's `decode_varint_slow`; and `compare.py`, which compares the
-driver with pbref exactly and uses `protoc --decode_raw` as an acceptance oracle.
+```sh
+sh libraries/prost/conformance/compare.sh          # from the repository root
+sh libraries/prost/conformance/std_utf8_drift.sh   # the copied spec functions
+```
+
+`BIN` names the directory of the [self-hosted tools](../../toolchain/README.md) and
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer.
+
+[compare.sh](conformance/compare.sh) runs every reader and encoder in the
+[driver](conformance/src/main.mkt), built with and without the companion contracts,
+and compares the answers with a [reference](conformance/reference). The reference is
+a proto3 codec written in Makoto from the encoding specification and shares no code
+with the library. It first checks its varint reader against a literal transcription of
+prost's `decode_varint_slow` on 3,026 inputs.
+
+[cases/protoc.gz](conformance/cases/protoc.gz) holds the answers of the C++ parser of
+protobuf 37.0 for the same inputs: whether it accepts each text, and the top-level
+field numbers and varint values it shows for 200 encoded messages. They were recorded
+with a small C++ program that makes the library calls of `protoc --decode_raw`, and
+`protoc` itself gave the same answer for every 338th text and every fifth message. The
+reference must agree with all of them.
+
+The digests in the script are those of the Python reference that this one replaced
+(`pbref.py` and `compare.py` in this directory at revision `924fb0a69`, seed
+20261218, Python 3.12). Its UTF-8 answers came from Python's decoder.
+`pbref.py` stays in this directory because `kasumi_proto/conformance` imports it.
 
 Coverage: varints (all ten widths, both modes, overflow, padding, truncation),
 `read_field` and `count_fields` on encoded messages, 30 mutations of each, random
 bytes and edge keys (tag 0, wire types 3, 4, 6, 7, keys of 2^32 and above, the
 largest field number); the encoders on random field lists, with the `*_len`, `put_*`
-and `push_*` results compared with each other byte for byte and with pbref; protoc
-parsing the encoder output; packed varint counting; UTF-8 validation against Python's
+and `push_*` results compared with each other byte for byte and with the reference;
+the C++ parser reading the encoder output; packed varint counting; UTF-8 validation against Python's
 decoder (including surrogates, overlongs and code points above U+10FFFF); zigzag.
 
-Full run (`target/conf_full.log`):
+Cases. Those of the driver run in both builds.
 
 | Comparison | Cases | Mismatches |
 | --- | ---: | ---: |
@@ -142,9 +160,9 @@ Full run (`target/conf_full.log`):
 | push_varint | 2504 | 0 |
 | read_field | 30416 | 0 |
 | count_fields | 30416 | 0 |
-| protoc acceptance (`--decode_raw`) | 13530 | 0 |
-| encode (`*_len` / `put_*` / `push_*` vs pbref) | 300 | 0 |
-| protoc parses encoder output | 200 | 0 |
+| acceptance by the C++ parser | 13530 | 0 |
+| encode (`*_len` / `put_*` / `push_*` vs the reference) | 300 | 0 |
+| encoder output read by the C++ parser | 200 | 0 |
 | count_packed_varints | 3798 | 0 |
 | utf8_valid | 4017 | 0 |
 | zigzag | 1505 | 0 |
@@ -159,7 +177,7 @@ Full run (`target/conf_full.log`):
   vector's length or contents after `vec_push`/`vec_extend_from_slice`, and
   "unsupported sequence operation" for `subrange` of a vector view. What remains is
   `is_err(result) ==> v@ == old(v)@`. The bytes are checked by conformance instead
-  (every appender is compared with its `put_*` writer and with pbref).
+  (every appender is compared with its `put_*` writer and with the reference).
 * `seek_field` used to return a number-0 field at the end of the message; it now
   returns `Err(Missing)` with `pos` unchanged, which states the same thing without a
   disjunction over the result.

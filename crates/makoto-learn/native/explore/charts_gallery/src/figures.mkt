@@ -1,0 +1,211 @@
+use ml_charts::{
+    correlations,
+    missing_pairs,
+    missing_values,
+    overview,
+    overview_by,
+    parallel_axes_by,
+    relation,
+    relation_by,
+    ridge_lines,
+    scatter_matrix_by,
+    view_options,
+};
+use ml_charts_clustering::cluster_silhouettes;
+use ml_charts_columns::{levels_of, numbers_of};
+use ml_charts_correlations::correlation_options;
+use ml_charts_data::{Levels, Numbers};
+use ml_charts_ecdf::{ecdf, ecdf_options};
+use ml_charts_effects::effect_options;
+use ml_charts_fits::fit_options;
+use ml_charts_linear::{linear_coefficients, linear_diagnostics, linear_fit};
+use ml_charts_loadings::loading_options;
+use ml_charts_missing::missing_options;
+use ml_charts_multiples::{Parts, Small, multiple_options, multiples};
+use ml_charts_parallel::parallel_options;
+use ml_charts_parts::part_options;
+use ml_charts_quantiles::{quantile_options, quantiles};
+use ml_charts_ridges::ridge_options;
+use ml_charts_scatters::scatters_options;
+use ml_charts_structure::{clustered, components, components_by, loading_map, shares};
+use ml_charts_trees::tree_options;
+use ml_matrix::{Matrix, from_vec};
+use ml_model_linear::{Linear, defaults, fit};
+use ml_neighbors_metric::Metric;
+use ml_vec::{copied, push};
+
+fn number_at(t: &Table, i: usize) -> Result<Numbers, Error>
+    uses alloc
+{
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    numbers_of(&t.columns[i])
+}
+
+fn levels_at(t: &Table, i: usize) -> Result<Levels, Error>
+    uses alloc
+{
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    levels_of(&t.columns[i])
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn one_table(t: &Table, n: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let o = view_options();
+    match n {
+        0 => overview(&t, 7, o),
+        1 => overview(&t, 1, o),
+        2 => overview(&t, 3, o),
+        3 => overview_by(&t, 6, 0, o),
+        4 => relation(&t, 6, 7, o),
+        5 => relation_by(&t, 6, 7, 0, o),
+        6 => relation(&t, 0, 7, o),
+        7 => relation(&t, 0, 1, o),
+        8 => relation(&t, 3, 7, o),
+        9 => relation_by(&t, 2, 7, 0, o),
+        10 => scatter_matrix_by(&t, 0, scatters_options()),
+        11 => correlations(&t, correlation_options()),
+        12 => parallel_axes_by(&t, 0, parallel_options()),
+        13 => missing_values(&t, missing_options()),
+        14 => missing_pairs(&t, missing_options()),
+        _ => ridge_lines(&t, 7, 0, ridge_options()),
+    }
+}
+
+/// The columns 1, flipper, male, and species 1 and 2, for the rows that have all, with the mass as the response.
+struct Design {
+    x: Matrix,
+    y: Vec<f64>,
+}
+
+fn design(t: &Table) -> Result<Design, Error>
+    uses alloc
+{
+    let flipper = number_at(&t, 6)?;
+    let bill = number_at(&t, 4)?;
+    let mass = number_at(&t, 7)?;
+    let sex = levels_at(&t, 2)?;
+    let kind = levels_at(&t, 0)?;
+    let mut data: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..t.rows {
+        let a = at(&flipper.values, i);
+        let b = at(&bill.values, i);
+        let m = at(&mass.values, i);
+        let s = if i < sex.codes.len() { sex.codes[i] } else { 9 };
+        let k = if i < kind.codes.len() { kind.codes[i] } else { 9 };
+        if a == a && b == b && m == m && s < 2 && k < 3 {
+            push(&mut data, 1.0)?;
+            push(&mut data, (a - 200.0) / 10.0)?;
+            push(&mut data, (b - 44.0) / 10.0)?;
+            push(&mut data, if s == 1 { 1.0 } else { 0.0 })?;
+            push(&mut data, if k == 1 { 1.0 } else { 0.0 })?;
+            push(&mut data, if k == 2 { 1.0 } else { 0.0 })?;
+            push(&mut y, m)?;
+        }
+    }
+    let rows = y.len();
+    Ok(Design { x: from_vec(data, rows, 6)?, y: y })
+}
+
+fn mass_model(t: &Table) -> Result<Linear, Error>
+    uses alloc
+{
+    let d = design(&t)?;
+    let o = defaults();
+    fit(&d.x, &d.y, &o)
+}
+
+fn name(names: &mut Vec<Vec<u8>>, s: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let own = copied::<u8>(&s)?;
+    push(&mut names, own)
+}
+
+fn silhouettes_of(t: &Table) -> Result<Figure, Error>
+    uses alloc
+{
+    // The species as clusters of the flippers and the bills.
+    let a = number_at(&t, 6)?;
+    let b = number_at(&t, 4)?;
+    let kind = levels_at(&t, 0)?;
+    let mut data: Vec<f64> = vec_new();
+    let mut labels: Vec<usize> = vec_new();
+    for i in 0..t.rows {
+        let x = at(&a.values, i);
+        let y = at(&b.values, i);
+        if x == x && y == y && i < kind.codes.len() {
+            push(&mut data, x / 14.0)?;
+            push(&mut data, y / 5.4)?;
+            push(&mut labels, kind.codes[i])?;
+        }
+    }
+    let points = from_vec(data, labels.len(), 2)?;
+    let metric = Metric::Euclidean;
+    cluster_silhouettes(&points, &metric, &labels, 3, part_options())
+}
+
+fn ecdfs(t: &Table) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut p = Parts { numbers: vec_new(), levels: vec_new() };
+    push(&mut p.numbers, number_at(&t, 7)?)?;
+    let l = levels_at(&t, 0)?;
+    multiples(&p, &l, Small::Ecdf(ecdf_options()), multiple_options())
+}
+
+fn more(t: &Table, n: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let mass = number_at(&t, 7)?;
+    let flipper = number_at(&t, 6)?;
+    match n {
+        16 => ecdf(&mass, ecdf_options()),
+        17 => quantiles(&mass, quantile_options()),
+        18 => ecdfs(&t),
+        19 => components(&t, part_options()),
+        20 => components_by(&t, 0, part_options()),
+        21 => shares(&t, part_options()),
+        22 => clustered(&t, tree_options()),
+        28 => loading_map(&t, loading_options()),
+        23 => silhouettes_of(&t),
+        24 => linear_fit(&flipper, &mass, 0.95, fit_options()),
+        _ => modelled(&t, n),
+    }
+}
+
+fn modelled(t: &Table, n: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    let f = mass_model(&t)?;
+    if n == 25 {
+        return linear_diagnostics(&f, fit_options());
+    }
+    if n == 26 {
+        let mut names: Vec<Vec<u8>> = vec_new();
+        name(&mut names, "Intercept")?;
+        name(&mut names, "Flipper (cm)")?;
+        name(&mut names, "Bill length (cm)")?;
+        name(&mut names, "Male")?;
+        name(&mut names, "Chinstrap")?;
+        name(&mut names, "Gentoo")?;
+        let mut o = effect_options();
+        o.ordered = false;
+        return linear_coefficients(&f, &names, 0.95, o);
+    }
+    // The hours since the last meal over many powers of two.
+    overview(&t, 9, view_options())
+}
+
+pub fn figure(t: &Table, n: usize) -> Result<Figure, Error> {
+    if n < 16 { one_table(&t, n) } else { more(&t, n) }
+}

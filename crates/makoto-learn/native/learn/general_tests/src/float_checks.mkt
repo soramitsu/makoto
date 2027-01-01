@@ -1,0 +1,358 @@
+use cases_draw::contains;
+use cases_search::search_text;
+use learn_config::{Architecture, Config, Objective};
+use learn_emit::emit;
+use learn_failure::{closed, made, plain, put};
+use learn_general::{Search, search};
+use learn_model::Model;
+use learn_model_int::{max, min};
+use learn_sample::{Bounds, Sample};
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    architecture_and_objective_control_the_integer_predictions(&mut r)?;
+    auto_discovers_a_genuine_second_layer_and_generalizes(&mut r)?;
+    depth_tracks_the_number_of_nonlinear_comparisons(&mut r)?;
+    adaptive_bias_fits_an_unseen_turn_on_a_folded_coordinate(&mut r)?;
+    Ok(())
+}
+
+fn byte() -> Bounds {
+    Bounds { min: 0, max: 255 }
+}
+
+fn exact(architecture: Architecture) -> Config {
+    Config { architecture: architecture, objective: Objective::Latency, max_error: 0 }
+}
+
+/// Whether two searches report the same trials and models.
+fn repeats(rows: &[Sample], inputs: &[Bounds], config: Config) -> bool
+    uses alloc
+{
+    let mut first = Buffer::new();
+    let mut second = Buffer::new();
+    search_text(&mut first, &rows, &inputs, byte(), config);
+    search_text(&mut second, &rows, &inputs, byte(), config);
+    !first.full && !second.full && equal(&first.data, &second.data)
+}
+
+fn constant(found: &Search) -> Option<i64> {
+    if found.ranked.len() == 0 {
+        return None;
+    }
+    match found.ranked[0].model {
+        Model::Constant(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn architecture_and_objective_control_the_integer_predictions(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for x in 0..256i64 {
+        put(&mut rows, Sample { x: made(1, x)?, y: if x < 100 { 5 } else { 7 } })?;
+    }
+    let inputs: [Bounds; 1] = [byte()];
+    let fast = Config {
+        architecture: Architecture::Auto,
+        objective: Objective::Latency,
+        max_error: 1,
+    };
+    r.expect("auto: a search repeats itself", repeats(&rows, &inputs, fast));
+    let quick = search(&rows, &inputs, byte(), fast)?;
+    r.expect("auto: a constant is fastest", constant(&quick) == Some(6));
+    let small = Config {
+        architecture: Architecture::Auto,
+        objective: Objective::Size,
+        max_error: 1,
+    };
+    let short = search(&rows, &inputs, byte(), small)?;
+    r.expect("auto: a constant is shortest", constant(&short) == Some(6));
+    let sharp = Config {
+        architecture: Architecture::Auto,
+        objective: Objective::Accuracy,
+        max_error: 1,
+    };
+    let found = search(&rows, &inputs, byte(), sharp)?;
+    let mut right = false;
+    let mut held = false;
+    if found.ranked.len() > 0 {
+        let k: usize = found.ranked[0].trial;
+        if k < found.trials.len() {
+            right = match found.trials[k].score {
+                Some(s) => s.exact == 256,
+                None => false,
+            };
+            held = match found.trials[k].validation {
+                Some(_) => true,
+                None => false,
+            };
+        }
+    }
+    r.expect("auto: the most accurate model is exact", right);
+    r.expect("auto: the best model was scored on held-out rows", held);
+    r.expect("auto: the split has all rows", found.training_rows +% found.validation_rows == 256);
+    let mut tree = false;
+    for k in 0..found.trials.len() {
+        let t = found.trials[k];
+        match t.score {
+            Some(s) => {
+                if t.architecture == Architecture::Tree && s.max_error == 0 {
+                    tree = true;
+                }
+            }
+            None => {}
+        }
+    }
+    r.expect("auto: a tree is exact", tree);
+    Ok(())
+}
+
+fn extreme(x: &[i64], minimum: bool) -> i64 {
+    if x.len() == 0 {
+        return 0;
+    }
+    let mut y: i64 = x[0];
+    for i in 0..x.len() {
+        y = if minimum { min(y, x[i]) } else { max(y, x[i]) };
+    }
+    y
+}
+
+fn extrema(dim: usize, minimum: bool) -> Result<Vec<Sample>, Failure>
+    uses alloc
+{
+    let mut state: u64 = 42;
+    let mut rows: Vec<Sample> = vec_new();
+    for k in 0..1024u32 {
+        let mut x: Vec<i64> = vec_new();
+        for j in 0..dim {
+            // Shifts by 13 and 17 that drop the high bits.
+            state = state ^ (state *% 8192);
+            state = state ^ (state >> 7);
+            state = state ^ (state *% 131072);
+            put(&mut x, (state >> 56) as% i64)?;
+        }
+        let y = extreme(&x, minimum);
+        put(&mut rows, Sample { x: x, y: y })?;
+    }
+    Ok(rows)
+}
+
+fn bytes(dim: usize) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    made(dim, byte())
+}
+
+/// Whether the network has two layers, and the second one uses the first and is used itself.
+fn two_layers(m: &Model) -> bool {
+    match m {
+        Model::Deep { layers, readout, divisor } => {
+            if layers.len() != 2 || readout.weights.len() != 5 {
+                return false;
+            }
+            if layers[1].len() == 0 {
+                return false;
+            }
+            layers[1][0].weights.len() == 4
+                && layers[1][0].weights[3] != 0
+                && readout.weights[4] != 0
+        }
+        _ => false,
+    }
+}
+
+/// Whether a model gives the maximum of three bytes.
+fn takes_the_greatest(m: &Model) -> Result<bool, Failure>
+    uses alloc
+{
+    for a in 0..256i64 {
+        for step in 0..16i64 {
+            let b: i64 = 17 *% step;
+            let third: [i64; 9] = [0, 1, a, b, 64, 127, 128, 254, 255];
+            for k in 0..9usize {
+                let x: [i64; 3] = [a, b, third[k]];
+                let y = m.predict(&x, byte())?;
+                if y != Some(max(max(a, b), third[k])) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn auto_discovers_a_genuine_second_layer_and_generalizes(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = extrema(3, false)?;
+    let inputs = bytes(3)?;
+    let found = search(&rows, &inputs, byte(), exact(Architecture::Auto))?;
+    if found.ranked.len() == 0 {
+        r.expect("auto: the maximum of three has a model", false);
+        return Ok(());
+    }
+    let k: usize = found.ranked[0].trial;
+    let deep = k < found.trials.len() && family(&found, k) == Architecture::Deep;
+    r.expect("auto: a layered network wins", deep);
+    let mut refused = true;
+    for i in 0..found.trials.len() {
+        let t = found.trials[i];
+        let kept = match t.rejection {
+            Some(_) => false,
+            None => true,
+        };
+        if t.architecture == Architecture::Relu && kept {
+            refused = false;
+        }
+    }
+    r.expect("auto: no network with one layer is good enough", refused);
+    r.expect("auto: the second layer uses the first", two_layers(&found.ranked[0].model));
+    r.expect(
+        "auto: the layered search repeats itself",
+        repeats(&rows, &inputs, exact(Architecture::Auto)),
+    );
+    let general = takes_the_greatest(&found.ranked[0].model)?;
+    r.expect("auto: the maximum holds on unseen bytes", general);
+    Ok(())
+}
+
+fn family(found: &Search, k: usize) -> Architecture {
+    if k < found.trials.len() { found.trials[k].architecture } else { Architecture::Constant }
+}
+
+/// How often `part` occurs in `source`. Occurrences do not overlap.
+fn occurrences(source: &[u8], part: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let mut skip: usize = 0;
+    for i in 0..source.len() {
+        if skip > 0 {
+            skip = skip - 1;
+        } else if part.len() > 0 && part.len() <= source.len() - i {
+            if equal(&source[i..i + part.len()], &part) {
+                n = n +% 1;
+                skip = part.len() - 1;
+            }
+        }
+    }
+    n
+}
+
+/// Check that the source of the best model has one test for each comparison and no clamp.
+fn lowered(
+    r: &mut Report,
+    found: &Search,
+    names: &[Vec<u8>],
+    inputs: &[Bounds],
+    minimum: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    if found.ranked.len() == 0 {
+        return Ok(());
+    }
+    match emit(&found.ranked[0].model, &names, &inputs, byte(), "m")? {
+        Some(code) => {
+            let times = if minimum {
+                occurrences(&code.statements, " <= ")
+            } else {
+                occurrences(&code.statements, " >= ")
+            };
+            r.expect("deep: one test for each comparison", times +% 1 == inputs.len());
+            r.expect("deep: no clamp is left", !contains(&code.statements, "raw"));
+        }
+        None => r.expect("deep: an extremum has source", false),
+    }
+    Ok(())
+}
+
+fn depth_tracks_the_number_of_nonlinear_comparisons(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for case in 0..3u32 {
+        let dim: usize = if case == 0 { 3 } else if case == 1 { 4 } else { 5 };
+        let minimum: bool = case == 0;
+        let rows = extrema(dim, minimum)?;
+        let inputs = bytes(dim)?;
+        let found = search(&rows, &inputs, byte(), exact(Architecture::Deep))?;
+        if found.ranked.len() == 0 {
+            r.expect("deep: an extremum has a model", false);
+            continue;
+        }
+        let k: usize = found.ranked[0].trial;
+        let mut depth: usize = 0;
+        if k < found.trials.len() {
+            depth = found.trials[k].capacity;
+        }
+        r.expect("deep: one layer for each comparison", depth == dim - 1);
+        let mut names: Vec<Vec<u8>> = vec_new();
+        for j in 0..dim {
+            let mut name = Buffer::new();
+            name.text("x");
+            name.uint(j as u64);
+            put(&mut names, closed(name)?)?;
+        }
+        lowered(&mut r, &found, &names, &inputs, minimum)?;
+    }
+    Ok(())
+}
+
+fn wave(x: i64) -> i64 {
+    let first: i64 = if x < 128 { 128 -% x } else { x -% 128 };
+    if first < 51 { 51 -% first } else { first -% 51 }
+}
+
+/// Whether a model gives the wave on all bytes.
+fn waves(m: &Model) -> Result<bool, Failure>
+    uses alloc
+{
+    for x in 0..256i64 {
+        let cells: [i64; 1] = [x];
+        let y = m.predict(&cells, byte())?;
+        if y != Some(wave(x)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn adaptive_bias_fits_an_unseen_turn_on_a_folded_coordinate(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for k in 0..128i64 {
+        let x: i64 = 2 *% k;
+        put(&mut rows, Sample { x: made(1, x)?, y: wave(x) })?;
+    }
+    let inputs: [Bounds; 1] = [byte()];
+    let found = search(&rows, &inputs, byte(), exact(Architecture::Deep))?;
+    if found.ranked.len() == 0 {
+        r.expect("deep: a folded wave has a model", false);
+        return Ok(());
+    }
+    let turned = match found.ranked[0].model {
+        Model::Deep { layers, readout, divisor } => folded_at(&layers) == Some(77),
+        _ => false,
+    };
+    r.expect("deep: the second layer turns at the unseen point", turned);
+    let right = waves(&found.ranked[0].model)?;
+    r.expect("deep: the wave holds on unseen bytes", right);
+    Ok(())
+}
+
+/// The bias of the first unit in the second layer.
+fn folded_at(layers: &[Vec<learn_sample::Linear>]) -> Option<i64> {
+    if layers.len() < 2 {
+        return None;
+    }
+    if layers[1].len() == 0 {
+        return None;
+    }
+    Some(layers[1][0].bias)
+}

@@ -1,0 +1,203 @@
+use learn_failure::Failure;
+use learn_induction_program::{Round, Step};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Bottom-up enumeration modulo typed observational equivalence. The representation is rebuilt
+// from the current distinguishing examples. The hash table is only for membership. Vector order
+// determines all ties.
+
+/// A program that matches every example, and the work that it took.
+pub struct Found {
+    pub code: Vec<Step>,
+    pub round: Round,
+}
+
+/// The first program in the order of the enumeration that gives `answers[i]` on row `i` of
+/// `cells`. The rows follow one another, each with one field of width `types[j]` for every
+/// type. The answer has `output` bits.
+///
+/// `fuel` bounds the work: every instruction tried costs one unit for each example. What is
+/// left of it is written back.
+pub fn solve(
+    types: &[u32],
+    output: u32,
+    cells: &[u64],
+    answers: &[u64],
+    fuel: &mut usize,
+) -> Result<Found, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.round.witnesses == answers.len(),
+        Err(_) => true,
+    };
+
+example solve([8], 8, [7], [9], 0 => 0) == Err(
+    Failure {
+        kind: Error::Limit,
+        text: [
+            112,
+            114,
+            111,
+            103,
+            114,
+            97,
+            109,
+            32,
+            105,
+            110,
+            100,
+            117,
+            99,
+            116,
+            105,
+            111,
+            110,
+            32,
+            101,
+            120,
+            104,
+            97,
+            117,
+            115,
+            116,
+            101,
+            100,
+            32,
+            105,
+            116,
+            115,
+            32,
+            119,
+            111,
+            114,
+            107,
+            32,
+            98,
+            117,
+            100,
+            103,
+            101,
+            116,
+        ],
+    },
+);
+example solve([8], 8, [7], [9], 0 => 0) != Ok(
+    Found { code: [], round: Round { witnesses: 5, candidates: 0, classes: 0, instructions: 0 } },
+);
+
+/// Amount of work spent by one attempt, including attempts stopped by a limit.
+#[derive(Copy)]
+pub struct Meter {
+    pub remaining: usize,
+    pub candidates: usize,
+    pub classes: usize,
+    pub exhausted: bool,
+}
+
+/// Search with the specified root costs and optional final inverse lookup.
+pub fn attempt(
+    types: &[u32],
+    output: u32,
+    cells: &[u64],
+    answers: &[u64],
+    learned: bool,
+    residuals: bool,
+    shifts: &[u32],
+    meter: &mut Meter,
+) -> Result<Found, Failure>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.round.witnesses == answers.len(),
+        Err(_) => true,
+    };
+
+example attempt(
+    [8],
+    8,
+    [7],
+    [9],
+    true,
+    false,
+    [],
+    Meter { remaining: 0, candidates: 0, classes: 0, exhausted: false } => Meter {
+        remaining: 0,
+        candidates: 0,
+        classes: 0,
+        exhausted: true,
+    },
+) == Err(
+    Failure {
+        kind: Error::Limit,
+        text: [
+            112,
+            114,
+            111,
+            103,
+            114,
+            97,
+            109,
+            32,
+            105,
+            110,
+            100,
+            117,
+            99,
+            116,
+            105,
+            111,
+            110,
+            32,
+            101,
+            120,
+            104,
+            97,
+            117,
+            115,
+            116,
+            101,
+            100,
+            32,
+            105,
+            116,
+            115,
+            32,
+            119,
+            111,
+            114,
+            107,
+            32,
+            98,
+            117,
+            100,
+            103,
+            101,
+            116,
+        ],
+    },
+);
+example attempt(
+    [8],
+    8,
+    [7],
+    [9],
+    true,
+    false,
+    [],
+    Meter { remaining: 0, candidates: 0, classes: 0, exhausted: false } => Meter {
+        remaining: 0,
+        candidates: 0,
+        classes: 0,
+        exhausted: true,
+    },
+) != Ok(
+    Found { code: [], round: Round { witnesses: 5, candidates: 0, classes: 0, instructions: 0 } },
+);
+
+/// Append the canonical, typed primitive cost table used by learned search.
+pub fn put_costs(out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example put_costs(Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_costs(Buffer { data: [1], full: true } => Buffer { data: [], full: true }) forbids ();

@@ -1,0 +1,434 @@
+// Turn a list of checks into solver questions, and the solver output into
+// results. Both passes replay every check from the code. The second pass
+// cannot take over a claim from the first.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_fields::column;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::canonical_u64;
+use std::json_string::encode;
+use answers::Outcome;
+use answers::settle;
+use cuts::layout;
+use entry::Trace;
+use entry::trace;
+use entry::spans;
+use entry::frame;
+use script::Script;
+use script::script;
+use script::define;
+use script::gather;
+use script::test;
+
+struct Session {
+    script: Script,
+    trace: Trace,
+    inputs: [u64;26],
+}
+
+// What a finished check reports. 0 text, 1 the names of its claims, 2 the
+// entry report, 3 paths, 4 an edit.
+struct Work {
+    kind: u8,
+    text: Vec<u8>,
+    blind: bool,
+}
+
+fn field(text: &[u8], k: usize) -> Option<Vec<u8>> uses alloc {
+    let at = column(&text,k,32)?;
+    copy(&text[at.start..at.end])
+}
+
+fn value(text: &[u8], k: usize) -> Option<u64> uses alloc {
+    let word = field(&text,k)?;
+    canonical_u64(&word)
+}
+
+// Everything after the name of the check.
+fn rest(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = column(&text,0,32)?;
+    copy(&text[at.next..text.len()])
+}
+
+fn session() -> Option<Session> uses alloc {
+    let empty = script(false,60)?;
+    Some(Session { script: empty, trace: trace(), inputs: [0u64;26] })
+}
+
+fn text(data: &[u8]) -> Option<Work> uses alloc {
+    let out = copy(&data)?;
+    Some(Work { kind: 0, text: out, blind: false })
+}
+
+fn report(kind: u8) -> Work uses alloc { Work { kind: kind, text: vec_new(), blind: false } }
+
+fn spliced(code: &[u8], at: usize, word: u32) -> Option<Vec<u8>> uses alloc {
+    if at > code.len() || code.len()-at < 4 { return None; }
+    let mut out = copy(&code)?;
+    if out.len() != code.len() { return None; }
+    let mut rest = word;
+    for i in 0usize..4 {
+        if at+i >= out.len() { return None; }
+        out[at+i] = (rest & 255) as u8;
+        rest = rest >> 8;
+    }
+    Some(out)
+}
+
+fn fragment(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() == 1688 { copy(&code[288..1120]) } else { copy(&code) }
+}
+
+fn ledger(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() == 1688 { copy(&code[1120..1648]) } else { copy(b"") }
+}
+
+// A replay may stop only for a reason that it recorded.
+fn settled(x: &Session, done: bool) -> Option<()> {
+    if done != (x.script.refusal.len() == 0) { None } else { Some(()) }
+}
+
+fn walk(x: &mut Session, code: &[u8], long: bool) -> Option<Work> uses alloc {
+    x.script = script(false,60)?;
+    let done = step::replay(&mut x.script,&code);
+    let ok = match done { Some(_) => true, None => false, };
+    settled(&x,ok)?;
+    let mut out = writer();
+    match done {
+        Some(c) => {
+            if long { put(&mut out,b"{\"words\":208,\"inner_words\":156,\"group_rows\":256,\"step_rows\":8,\"iterations\":32,\"step_loads\":"); }
+            else { put(&mut out,b"[208,156,256,8,32,"); }
+            number(&mut out,c.loads as u64);
+            if long { put(&mut out,b",\"step_register_reads\":"); } else { put(&mut out,b","); }
+            number(&mut out,c.reads as u64);
+            if long { put(&mut out,b",\"step_bytes\":"); } else { put(&mut out,b","); }
+            number(&mut out,c.bytes as u64);
+            if long { put(&mut out,b",\"accumulators\":11}"); } else { put(&mut out,b",11]"); }
+        },
+        None => put(&mut out,b"null"),
+    }
+    let summary = finish(out)?;
+    text(&summary)
+}
+
+// Fill the layout at word 72 with the sample inputs, change one place by
+// one and evaluate the predicate on the result. Place 1000 changes none.
+fn accepted(inputs: &[u64;26], stack: bool, changed: usize) -> bool {
+    let mut x = [0u64;32];
+    let mut slots = [0u64;64];
+    for k in 0usize..32 {
+        match layout(true,k) {
+            Some(p) => {
+                if p.value >= 26 { return false; }
+                let v = if p.stack == stack && p.at == changed { inputs[p.value] +% 1 } else { inputs[p.value] };
+                if p.stack { if p.at/8 < 64 { slots[p.at/8] = v; } } else if p.at < 32 { x[p.at] = v; }
+            },
+            None => (),
+        }
+    }
+    for k in 0usize..32 {
+        match layout(true,k) {
+            Some(p) => {
+                if p.value >= 26 { return false; }
+                if p.stack && p.at/8 >= 64 || !p.stack && p.at >= 32 { return false; }
+                let v = if p.stack { slots[p.at/8] } else { x[p.at] };
+                if v != inputs[p.value] { return false; }
+            },
+            None => (),
+        }
+    }
+    true
+}
+
+fn sample(x: &mut Session, line: &[u8]) -> Option<Work> uses alloc {
+    let descriptors = value(&line,1)?;
+    let totals = value(&line,2)?;
+    let length = value(&line,3)?;
+    let output = value(&line,4)?;
+    for i in 0usize..8 { x.inputs[i] = descriptors +% (i as u64); }
+    for i in 0usize..12 { x.inputs[8+i] = totals +% (i as u64); }
+    x.inputs[20] = length;
+    x.inputs[21] = output;
+    x.inputs[25] = 0;
+    if accepted(&x.inputs,false,1000) { text(b"true") } else { text(b"false") }
+}
+
+fn step_job(x: &mut Session, name: &[u8], line: &[u8], code: &[u8]) -> Option<Work> uses alloc {
+    let body = fragment(&code)?;
+    if equal(&name,b"prove") { let w = walk(&mut x,&body,true)?; return Some(w); }
+    if equal(&name,b"coverage") { let w = walk(&mut x,&body,false)?; return Some(w); }
+    if equal(&name,b"unknown") {
+        let mut w = walk(&mut x,&body,false)?;
+        w.blind = true;
+        return Some(w);
+    }
+    if equal(&name,b"handoff") { let w = sample(&mut x,&line)?; return Some(w); }
+    if equal(&name,b"register") || equal(&name,b"slot") {
+        let at = value(&line,1)?;
+        if at >= 512 { return None; }
+        if accepted(&x.inputs,equal(&name,b"slot"),at as usize) { return text(b"true"); }
+        return text(b"false");
+    }
+    let mut changed = copy(&body)?;
+    if equal(&name,b"short") {
+        let n = value(&line,1)?;
+        if n > body.len() as u64 { return None; }
+        changed = copy(&body[0..body.len()-n as usize])?;
+    } else if equal(&name,b"long") {
+        let n = value(&line,1)?;
+        if n > 65536 { return None; }
+        for i in 0usize..n as usize {
+            let ok = append(&mut changed,b"\0");
+            if !ok { return None; }
+        }
+    } else if equal(&name,b"word") {
+        let word = value(&line,1)?;
+        if word > 4294967295 { return None; }
+        changed = spliced(&body,0,word as u32)?;
+    } else { return None; }
+    let w = walk(&mut x,&changed,false)?;
+    Some(w)
+}
+
+fn entry_base(kind: &[u8]) -> Option<u64> {
+    if equal(&kind,b"chain") { return Some(0x1000449d0); }
+    if equal(&kind,b"slices") { return Some(0x1000355b0); }
+    None
+}
+
+fn whole(x: &mut Session, code: &[u8], base: u64) -> Option<()> uses alloc {
+    x.script = script(false,15)?;
+    x.trace = trace();
+    spans(&mut x.script)?;
+    let done = entry::replay(&mut x.script,&code,base,0,500,&mut x.trace);
+    let ok = match done { Some(_) => true, None => false, };
+    settled(&x,ok)
+}
+
+fn paths(x: &mut Session, line: &[u8]) -> Option<Work> uses alloc {
+    if x.trace.short.len() == 0 || x.trace.vector.len() == 0 || x.trace.lengths.len() != 8 { return None; }
+    x.script.text = vec_new();
+    x.script.notes = vec_new();
+    let mut facts = [0usize;8];
+    for i in 0usize..8 {
+        if i >= x.trace.lengths.len() { return None; }
+        let n = value(&line,i+1)?;
+        let ids = [x.trace.lengths[i]];
+        let numbers = [n];
+        facts[i] = define(&mut x.script,0,b"(= % (_ bv# 64))",&ids,&numbers)?;
+    }
+    let short = gather(&mut x.script,0,b"and",&x.trace.short)?;
+    let vector = gather(&mut x.script,0,b"and",&x.trace.vector)?;
+    test(&mut x.script,&facts,short)?;
+    test(&mut x.script,&facts,vector)?;
+    Some(report(3))
+}
+
+fn entry_job(x: &mut Session, name: &[u8], line: &[u8], code: &[u8], base: u64) -> Option<Work> uses alloc {
+    if equal(&name,b"prove") { whole(&mut x,&code,base)?; return Some(report(2)); }
+    if equal(&name,b"link") {
+        let kind = field(&line,1)?;
+        let linked = entry_base(&kind)?;
+        whole(&mut x,&code,linked)?;
+        return text(b"[82,448,8]");
+    }
+    if equal(&name,b"lengths") { let w = paths(&mut x,&line)?; return Some(w); }
+    x.script = script(false,15)?;
+    let at = value(&line,1)?;
+    if equal(&name,b"erase") || equal(&name,b"damage") {
+        let other = value(&line,2)?;
+        if at >= 448 || other > 1000 { return None; }
+        let done = if equal(&name,b"erase") { frame(&mut x.script,&code,base,false,at as usize,other as usize,0) }
+            else { frame(&mut x.script,&code,base,true,at as usize,51,other) };
+        let ok = match done { Some(_) => true, None => false, };
+        settled(&x,ok)?;
+        return text(b"null");
+    }
+    if equal(&name,b"short") {
+        if at > code.len() as u64 { return None; }
+        let mut t = trace();
+        let done = entry::replay(&mut x.script,&code[0..code.len()-at as usize],base,0,500,&mut t);
+        let ok = match done { Some(_) => true, None => false, };
+        settled(&x,ok)?;
+        return text(b"null");
+    }
+    None
+}
+
+fn commit_job(x: &mut Session, name: &[u8], line: &[u8], code: &[u8], base: u64, target: u64) -> Option<Work> uses alloc {
+    if equal(&name,b"swap") {
+        let left = value(&line,1)?;
+        let right = value(&line,2)?;
+        if left >= 512 || right >= 512 { return None; }
+        x.script = script(true,60)?;
+        let done = commit::swap(&mut x.script,left as usize,right as usize);
+        let ok = match done { Some(_) => true, None => false, };
+        settled(&x,ok)?;
+        return Some(report(1));
+    }
+    let part = if equal(&name,b"merge") { 0u8 } else if equal(&name,b"suffix") { 1 } else if equal(&name,b"head") { 2 } else { 3 };
+    if part == 3 { return None; }
+    let body = ledger(&code)?;
+    x.script = script(true,60)?;
+    let done = commit::check(&mut x.script,&body,base,target,part);
+    let ok = match done { Some(_) => true, None => false, };
+    settled(&x,ok)?;
+    Some(report(1))
+}
+
+fn edit(x: &mut Session, suite: u8, line: &[u8], code: &[u8], base: u64, target: u64) -> Option<Work> uses alloc {
+    let key = field(&line,1)?;
+    let word = value(&line,3)?;
+    let new = value(&line,4)?;
+    if word >= 422 || new > 4294967295 { return None; }
+    let pc = word as usize;
+    let mut reached = true;
+    let mut ok = false;
+    x.script = script(suite == 2,if suite == 1 { 15 } else { 60 })?;
+    if suite == 0 {
+        if pc < 72 || pc >= 280 { return None; }
+        let body = fragment(&code)?;
+        let changed = spliced(&body,4*(pc-72),new as u32)?;
+        let done = step::replay(&mut x.script,&changed);
+        match done { Some(_) => { ok = true; }, None => (), }
+    } else if suite == 1 {
+        let changed = spliced(&code,4*pc,new as u32)?;
+        let part = if pc >= 414 { 3u8 } else if pc >= 412 { 4 } else if pc >= 49 && pc <= 62 { 2 } else { 1 };
+        x.trace = trace();
+        let done = entry::replay(&mut x.script,&changed,base,part,pc,&mut x.trace);
+        match done { Some(_) => { ok = true; }, None => (), }
+        reached = x.trace.reached;
+    } else {
+        if pc < 280 || pc >= 412 { return None; }
+        let body = ledger(&code)?;
+        let changed = spliced(&body,4*(pc-280),new as u32)?;
+        let part = if pc < 368 { 0u8 } else if pc < 411 { 1 } else { 0 };
+        let done = commit::check(&mut x.script,&changed,base,target,part);
+        match done { Some(_) => { ok = true; }, None => (), }
+    }
+    settled(&x,ok)?;
+    let name = encode(&key)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&name);
+    if reached { put(&mut out,b",true,"); } else { put(&mut out,b",false,"); }
+    let head = finish(out)?;
+    Some(Work { kind: 4, text: head, blind: false })
+}
+
+fn perform(x: &mut Session, suite: u8, line: &[u8], code: &[u8], base: u64, target: u64) -> Option<Work> uses alloc {
+    let name = field(&line,0)?;
+    if equal(&name,b"said") || equal(&name,b"json") {
+        x.script = script(false,1)?;
+        let words = rest(&line)?;
+        if equal(&name,b"json") { return text(&words); }
+        let quoted = encode(&words)?;
+        return text(&quoted);
+    }
+    if equal(&name,b"edit") { let w = edit(&mut x,suite,&line,&code,base,target)?; return Some(w); }
+    if suite == 0 {
+        x.script = script(false,60)?;
+        let w = step_job(&mut x,&name,&line,&code)?;
+        return Some(w);
+    }
+    if suite == 1 { let w = entry_job(&mut x,&name,&line,&code,base)?; return Some(w); }
+    let w = commit_job(&mut x,&name,&line,&code,base,target)?;
+    Some(w)
+}
+
+pub fn questions(suite: u8, jobs: &[u8], code: &[u8], base: u64, target: u64) -> Option<Vec<u8>> {
+    if suite >= 3 { return None; }
+    let mut x = session()?;
+    let mut out: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    for _round in 0usize..jobs.len() {
+        if p >= jobs.len() { break; }
+        let at = line(&jobs,p)?;
+        let item = copy(&jobs[at.start..at.end])?;
+        let work = perform(&mut x,suite,&item,&code,base,target)?;
+        let body = append(&mut out,&x.script.text);
+        let last = append(&mut out,b"(echo \"end\")\n");
+        if !body || !last { return None; }
+        p = at.next;
+    }
+    Some(out)
+}
+
+// The names of all claims, without the kind of question before each.
+fn claims(notes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut p = 0usize;
+    let mut first = true;
+    for _round in 0usize..notes.len() {
+        if p >= notes.len() { break; }
+        let at = line(&notes,p)?;
+        if at.start >= at.end { return None; }
+        if notes[at.start] == 45 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            let name = encode(&notes[at.start+1..at.end])?;
+            put(&mut out,&name);
+        }
+        p = at.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn verdict(x: &Session, w: &Work, found: &Outcome) -> Option<Vec<u8>> uses alloc {
+    let refused = found.reason.len() != 0 || x.script.refusal.len() != 0;
+    let mut out = writer();
+    if w.kind == 4 { put(&mut out,&w.text); }
+    if refused {
+        // An earlier question outranks the place where the replay stopped.
+        let reason = if found.reason.len() != 0 { encode(&found.reason)? } else { encode(&x.script.refusal)? };
+        put(&mut out,&reason);
+    } else if w.kind == 0 { put(&mut out,&w.text); }
+    else if w.kind == 1 { let names = claims(&x.script.notes)?; put(&mut out,&names); }
+    else if w.kind == 2 {
+        put(&mut out,b"{\"words\":82,\"ranges\":[[0,71],[412,421]],\"frame\":448,\"obligations\":");
+        number(&mut out,x.trace.questions as u64);
+        put(&mut out,b",\"unsat\":");
+        number(&mut out,found.solved as u64);
+        put(&mut out,b",\"rejections\":[15,18,21,24,27,30,33,37],\"handoffs\":{\"381\":[0,255],\"72\":[256,65535]},\"returns\":[49,412,414]}");
+    } else if w.kind == 3 {
+        if found.holds.len() != 2 { return None; }
+        let few = found.holds[0] == 1;
+        let many = found.holds[1] == 1;
+        if few && many { put(&mut out,b"[false,true]"); } else if few { put(&mut out,b"[false]"); }
+        else if many { put(&mut out,b"[true]"); } else { put(&mut out,b"[]"); }
+    } else { put(&mut out,b"null"); }
+    if w.kind == 4 { put(&mut out,b"]"); }
+    finish(out)
+}
+
+pub fn results(suite: u8, jobs: &[u8], code: &[u8], base: u64, target: u64, output: &[u8]) -> Option<Vec<u8>> {
+    if suite >= 3 { return None; }
+    let mut x = session()?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut p = 0usize;
+    let mut q = 0usize;
+    for _round in 0usize..jobs.len() {
+        if p >= jobs.len() { break; }
+        let at = line(&jobs,p)?;
+        let item = copy(&jobs[at.start..at.end])?;
+        let work = perform(&mut x,suite,&item,&code,base,target)?;
+        let found = settle(&x.script.notes,&output,&mut q,suite,work.blind)?;
+        let row = verdict(&x,&work,&found)?;
+        if p > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+        p = at.next;
+    }
+    if q != output.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}

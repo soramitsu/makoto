@@ -88,7 +88,7 @@ done
 "$reader" ranges "$work/image" "$work/program" >"$work/ranges"
 "$tables" select "$work/program" "$native/checked_calls/span.json" >"$work/selection"
 "$calls" bind "$work/selection" >"$work/ids"
-"$suite" writer-bind "$work" "$validator" >/dev/null
+confirm "$suite" writer-bind "$work" "$validator"
 
 if [[ $mode = callee ]]; then
     # Saniwa checks the transferred archive at the exact relative path callee.

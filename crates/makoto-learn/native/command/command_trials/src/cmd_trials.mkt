@@ -1,0 +1,383 @@
+use cmd_host::{broken, Class, Tried, attempt, finish, publish, refuse, status};
+use cmd_steps::{fail, put_count};
+use cmd_teach::{Proved, Timed, Timing, prove, time};
+use cmd_value::{put_bool, put_key, put_list, put_map, put_text};
+use ml_vec::extend;
+
+impl Fitted for Nothing {
+    fn count(&self) -> usize {
+        0
+    }
+
+    fn propose(&self, i: usize) -> Result<Proposal, Error>
+        uses io, alloc
+    {
+        Err(Error::Io(-5))
+    }
+
+    fn measure(&self, i: usize, number: u64) -> Result<Compared, Error>
+        uses io, alloc
+    {
+        Err(Error::Io(-5))
+    }
+
+    fn cases(&self) -> Result<Option<Cases>, Error>
+        uses io, alloc
+    {
+        Ok(None)
+    }
+
+    fn put_choice(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {}
+
+    fn put_model(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {}
+
+    fn put_family(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {}
+}
+
+/// What became of the candidates so far.
+struct Trials {
+    /// The encoded attempts, one after another.
+    attempts: Vec<u8>,
+    count: usize,
+    verified: bool,
+    best: Option<Winner>,
+}
+
+/// The candidate that is ahead.
+struct Winner {
+    index: usize,
+    number: u64,
+    score: Measured,
+    /// What was proved, or empty.
+    claim: Vec<u8>,
+    /// Absent without native selection.
+    time: Option<Timing>,
+}
+
+/// How one candidate ended.
+enum End {
+    /// It passed. The next one can still be faster.
+    Passed,
+    /// The host or a comparison turned it down.
+    Rejected,
+    /// The command ends.
+    Over(Class),
+}
+
+/// Append one attempt.
+fn kept<T: Fitted>(
+    t: &mut Trials,
+    fit: &T,
+    i: usize,
+    native: &Option<Timing>,
+    accepted: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match native {
+        Some(x) => {
+            put_map(&mut b, 4);
+            put_key(&mut b, "accepted");
+            put_bool(&mut b, accepted);
+            put_key(&mut b, "native");
+            b.text(&x.report);
+        }
+        None => {
+            put_map(&mut b, 3);
+            put_key(&mut b, "accepted");
+            put_bool(&mut b, accepted);
+        }
+    }
+    fit.put_choice(i, &mut b);
+    let bytes = b.finish()?;
+    extend(&mut t.attempts, &bytes)?;
+    t.count = t.count +% 1;
+    Ok(())
+}
+
+/// Whether `t` is faster than the candidate that is ahead.
+fn faster(t: &Timing, best: &Option<Winner>) -> bool {
+    match best {
+        Some(w) => match w.time {
+            Some(x) => t.nanoseconds < x.nanoseconds,
+            None => false,
+        },
+        None => true,
+    }
+}
+
+/// Measure, prove and time a candidate that the host accepted.
+fn accepted<T: Fitted>(
+    task: &Task,
+    fit: &T,
+    i: usize,
+    number: u64,
+    report: bool,
+    t: &mut Trials,
+) -> Result<End, Error>
+    uses io, alloc
+{
+    let compared = fit.measure(i, number)?;
+    let score = match compared {
+        Compared::Fine(x) => x,
+        Compared::Bad(f) => {
+            if f.kind == Error::Memory {
+                return Err(Error::Memory);
+            }
+            if report {
+                refuse(&f.text)?;
+                return Ok(End::Over(Class::Failure));
+            }
+            return Ok(End::Rejected);
+        }
+    };
+    let mut claim: Vec<u8> = vec_new();
+    if task.proved {
+        let proved = prove(number, report)?;
+        match proved {
+            Proved::Claim(text) => {
+                claim = text;
+            }
+            Proved::Stopped(class) => {
+                return Ok(if report { End::Over(class) } else { End::Rejected });
+            }
+        }
+    }
+    t.verified = true;
+    if !task.native {
+        let none: Option<Timing> = None;
+        kept(&mut t, &fit, i, &none, true)?;
+        let w = Winner { index: i, number: number, score: score, claim: claim, time: None };
+        t.best = Some(w);
+        return Ok(End::Passed);
+    }
+    let rows = fit.cases()?;
+    let rows = match rows {
+        Some(x) => x,
+        None => {
+            refuse("native selection failed: wide records use static selection")?;
+            return Ok(End::Over(Class::Infrastructure));
+        }
+    };
+    let timed = time(number, rows.count, &rows.rows)?;
+    match timed {
+        Timed::Stopped(class) => Ok(End::Over(class)),
+        Timed::Time(x) => {
+            let ahead = faster(&x, &t.best);
+            let own = Some(x);
+            kept(&mut t, &fit, i, &own, true)?;
+            if ahead {
+                let w = Winner { index: i, number: number, score: score, claim: claim, time: own };
+                t.best = Some(w);
+            }
+            Ok(End::Passed)
+        }
+    }
+}
+
+/// Offer one body to the host.
+fn tried<T: Fitted>(task: &Task, fit: &T, i: usize, last: bool, t: &mut Trials) -> Result<
+    End,
+    Error,
+>
+    uses io, alloc
+{
+    let report = last && !t.verified;
+    let made = fit.propose(i)?;
+    let (body, helper) = match made {
+        Proposal::Text { body, helper } => (body, helper),
+        Proposal::Bad(f) => {
+            if f.kind == Error::Memory {
+                return Err(Error::Memory);
+            }
+            if report {
+                refuse(&f.text)?;
+                return Ok(End::Over(Class::Failure));
+            }
+            return Ok(End::Rejected);
+        }
+    };
+    let answer = attempt(&body, &helper, report)?;
+    match answer {
+        Tried::Candidate(n) => accepted(&task, &fit, i, n, report, &mut t),
+        Tried::Stopped(class) => {
+            if report {
+                return Ok(End::Over(class));
+            }
+            if class == Class::Failure {
+                return Ok(End::Rejected);
+            }
+            // The tools failed. Once more, so that the host reports it.
+            let again = attempt(&body, &helper, true)?;
+            Ok(
+                match again {
+                    Tried::Candidate(_) => End::Over(class),
+                    Tried::Stopped(other) => End::Over(other),
+                },
+            )
+        }
+    }
+}
+
+pub fn settle<T: Fitted>(task: &Task, path: &[u8], fit: &T) -> Result<(), Error> {
+    let done = settled(&task, &path, &fit);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+fn settled<T: Fitted>(task: &Task, path: &[u8], fit: &T) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Trials { attempts: vec_new(), count: 0, verified: false, best: None };
+    let n = fit.count();
+    for i in 0..n {
+        let end = tried(&task, &fit, i, n - i == 1, &mut t)?;
+        match end {
+            End::Over(class) => {
+                return finish(class);
+            }
+            End::Rejected => {
+                let none: Option<Timing> = None;
+                kept(&mut t, &fit, i, &none, false)?;
+                status("candidate rejected during verification")?;
+            }
+            End::Passed => if !task.native {
+                break;
+            },
+        }
+    }
+    let best = mem_replace(&mut t.best, None);
+    match best {
+        Some(w) => published(&task, &path, &fit, &t, &w),
+        None => fail("no feasible architecture"),
+    }
+}
+
+/// Append the report, an encoded map with ascending keys.
+fn put_report<T: Fitted>(task: &Task, fit: &T, t: &Trials, w: &Winner, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, if task.declared { 6 } else { 7 });
+    put_key(&mut b, "attempts");
+    put_list(&mut b, t.count);
+    b.text(&t.attempts);
+    if !task.declared {
+        put_key(&mut b, "generated_target");
+        put_map(&mut b, 1);
+        put_key(&mut b, "contract");
+        match task.contract {
+            Contract::Teacher => put_text(&mut b, "teacher"),
+            Contract::Formula => put_text(&mut b, "bounded-formula"),
+            Contract::Observations => put_text(&mut b, "observations"),
+        }
+    }
+    put_key(&mut b, "model");
+    fit.put_model(w.index, &mut b);
+    put_key(&mut b, "optimize");
+    let mut goal = Buffer::new();
+    task.objective.name(&mut goal);
+    put_text(&mut b, &goal.data);
+    put_count(&mut b, "selected_attempt", w.index as u64);
+    put_key(&mut b, "selection");
+    if task.native {
+        put_text(&mut b, "native");
+    } else {
+        put_text(&mut b, "static");
+    }
+    put_key(&mut b, "validation");
+    b.text(&w.score.validation);
+}
+
+/// Append what a person reads. `cases` is the number of timed inputs.
+fn put_summary<T: Fitted>(task: &Task, path: &[u8], fit: &T, w: &Winner, cases: u64, b: &mut Buffer)
+    uses alloc
+{
+    b.text(&task.teacher);
+    b.text(" → ");
+    b.text(&task.target);
+    b.text(" using ");
+    fit.put_family(w.index, &mut b);
+    b.byte(10);
+    b.text(&w.score.text);
+    if task.proved {
+        b.text(&w.claim);
+        b.byte(10);
+    }
+    b.text("Interpreter steps on validation inputs: ");
+    b.uint(w.score.teacher_steps);
+    b.text(" → ");
+    b.uint(w.score.steps);
+    b.text(".\n");
+    match w.time {
+        Some(x) => {
+            b.text("Selected candidate ");
+            b.uint(w.index as u64 +% 1);
+            b.text(" at ");
+            b.text(&x.shown);
+            b.text(" ns per call in batches (");
+            b.text(&x.speedup);
+            b.text("× relative to teacher, ");
+            b.uint(cases);
+            b.text(" cases).\n");
+        }
+        None => {}
+    }
+    b.text("Checked package and learn.json written to ");
+    b.text(&path);
+    b.byte(10);
+}
+
+fn published<T: Fitted>(task: &Task, path: &[u8], fit: &T, t: &Trials, w: &Winner) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_report(&task, &fit, &t, &w, &mut b);
+    let report = b.finish()?;
+    let mut cases: u64 = 0;
+    if task.native {
+        let rows = fit.cases()?;
+        match rows {
+            Some(x) => {
+                cases = x.count;
+            }
+            None => {}
+        }
+    }
+    let mut b = Buffer::new();
+    put_summary(&task, &path, &fit, &w, cases, &mut b);
+    let text = b.finish()?;
+    let stopped = publish(w.number, &report, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}
+
+pub fn put_score(b: &mut Buffer, exact: u64, rows: u64, worst: u64, whole: bool, proved: bool) {
+    b.uint(exact);
+    b.text(" exact out of ");
+    b.uint(rows);
+    b.text(" inputs, maximum error ");
+    b.uint(worst);
+    b.text(". ");
+    if proved {
+        b.text("Training validation.");
+    } else if whole {
+        b.text("Exhaustive comparison.");
+    } else {
+        b.text("Measured on samples only. The proof covers the declared contract.");
+    }
+    b.byte(10);
+}

@@ -1,0 +1,73 @@
+use arena::get;
+use arena::global;
+
+// A refusal is one line on standard error: file, line, reason and the text of
+// the token. The line is counted from the section marker before the token.
+
+fn marker_before(m: &[usize], offset: usize) -> usize {
+    let table: usize = global(&m, arena::TOKENS);
+    let count: usize = global(&m, arena::TOKEN_COUNT);
+    let mut i: usize = 0;
+    let mut found: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let token: usize = table +% i *% 4;
+        if get(&m, token, scanner::START) > offset { return found; }
+        if get(&m, token, scanner::KIND) == scanner::MARK { found = token; }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn lines(s: &[u8], from: usize, to: usize) -> usize {
+    let mut p: usize = from;
+    let mut count: usize = 0;
+    while p < to && p < s.len()
+        invariant count <= p
+        decreases s.len() - p
+    {
+        if s[p] == 10 { count = count + 1; }
+        p = p + 1;
+    }
+    return count;
+}
+
+// The ASCII bytes of a token on one line, at most sixty of them.
+fn excerpt(s: &[u8], from: usize, to: usize, out: &mut Vec<u8>) uses alloc {
+    let mut stop: usize = from;
+    while stop < to && stop < s.len() && stop - from < 60 && s[stop] >= 32 && s[stop] < 127
+        invariant from <= stop
+        decreases s.len() - stop
+    {
+        stop = stop + 1;
+    }
+    output::part(&mut out, &s, from, stop);
+}
+
+fn file(s: &[u8], m: &[usize], marker: usize, out: &mut Vec<u8>) uses alloc {
+    let name: usize = marker +% scanner::TOKEN_SIZE;
+    output::text(&mut out, b"src/");
+    excerpt(&s, get(&m, name, scanner::START), get(&m, name, scanner::END), &mut out);
+    let kind: u8 = scanner::byte(&s, get(&m, marker, scanner::START) +% 1);
+    if kind == 115 { output::text(&mut out, b".spec"); }
+    if kind == 112 { output::text(&mut out, b".proof"); }
+    output::text(&mut out, b".mkt:");
+}
+
+pub fn line(s: &[u8], m: &[usize], out: &mut Vec<u8>) {
+    let token: usize = global(&m, arena::FAULT_AT);
+    // A fault of the whole program is shown at its beginning.
+    let start: usize = if token == 0 { global(&m, arena::PROGRAM_AT) } else { get(&m, token, scanner::START) };
+    let marker: usize = marker_before(&m, start);
+    file(&s, &m, marker, &mut out);
+    let body: usize = get(&m, marker +% scanner::TOKEN_SIZE, scanner::END);
+    let mut number: usize = lines(&s, body, start);
+    if number == 0 { number = 1; }
+    output::number(&mut out, number);
+    output::text(&mut out, b": ");
+    faults::text(global(&m, arena::FAULT), &mut out);
+    output::text(&mut out, b" near `");
+    excerpt(&s, start, get(&m, token, scanner::END), &mut out);
+    output::text(&mut out, b"`\n");
+}

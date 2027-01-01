@@ -1,0 +1,118 @@
+use ml_buffer::Buffer;
+
+/// Strings and numbers of JSON at a place in a text.
+
+/// What is wrong with a JSON text. The position is that of the first byte that does not fit,
+/// unless stated otherwise here.
+#[derive(Copy)]
+pub enum Wrong {
+    Nothing,
+    /// The text ends where a value has to stand, or before an array or object is closed.
+    Ends,
+    /// Something else stands where a value has to.
+    Value,
+    /// A word that is not `true`, `false` or `null`. The position is that of its first letter.
+    Word,
+    /// A number that JSON does not write so, as in `01`, `1.`, `.5` or `+1`.
+    Number,
+    /// A string is never closed. The position is that of its opening quote.
+    OpenString,
+    /// A byte below 32 in a string, such as a line feed. It has to be escaped.
+    Control,
+    /// An escape that JSON does not have. The position is that of the backslash, here and below.
+    Escape,
+    /// Half of a surrogate pair in `\u` escapes without the other half.
+    Surrogate,
+    /// Bytes that are not UTF-8. The position is that of the first byte of the character.
+    Utf8,
+    /// The text is UTF-16 or UTF-32.
+    Utf16,
+    /// Neither a comma nor the closing bracket follows a value.
+    Comma,
+    /// No string in quotes stands where a key has to.
+    Key,
+    /// No colon follows a key.
+    Colon,
+    /// Something follows the end of the text.
+    After,
+    /// Arrays and objects lie deeper in one another than the limit allows.
+    Deep,
+    /// An object has the same key twice. The position is that of the second one.
+    Repeated,
+    // What is wrong with a table in a text that is JSON.
+    /// The value is no table of the stated shape.
+    Table,
+    /// Something else stands where a record in braces has to.
+    Record,
+    /// Something else stands where an array of cells has to.
+    Array,
+    /// The columns, or the rows, have different lengths.
+    Uneven,
+    /// Nothing is at the path that was asked for.
+    Absent,
+}
+
+/// Where a string or number ends, or what is wrong with it and where.
+#[derive(Copy)]
+pub struct Scan {
+    pub end: usize,
+    /// Whether a string has escapes.
+    pub escaped: bool,
+    pub wrong: Wrong,
+    pub place: usize,
+}
+
+/// The string whose first byte behind the opening quote is at `from`. `end` is the position of the
+/// closing quote.
+pub fn string_at(s: &[u8], from: usize) -> Scan
+    requires from <= s.len()
+    ensures result.end <= s.len();
+
+example string_at([65, 34], 0) == Scan { end: 1, escaped: false, wrong: Wrong::Nothing, place: 1 };
+example string_at([65, 34], 0) != Scan { end: 3, escaped: false, wrong: Wrong::Nothing, place: 1 };
+
+/// The number that starts at `from`. `end` is the position behind it.
+pub fn number_at(s: &[u8], from: usize) -> Scan
+    requires from <= s.len()
+    ensures from <= result.end && result.end <= s.len();
+
+example number_at([49, 44], 0) == Scan { end: 1, escaped: false, wrong: Wrong::Nothing, place: 1 };
+example number_at([49, 44], 0) != Scan { end: 3, escaped: false, wrong: Wrong::Nothing, place: 1 };
+
+/// Append the string between the quotes at `from` and `to` with its escapes replaced. The text has
+/// to be one that `string_at` accepts, or some of it is lost.
+pub fn put_plain(b: &mut Buffer, s: &[u8], from: usize, to: usize)
+    uses alloc
+    requires from <= to && to <= s.len()
+    ensures b.data.len() >= old(b).data.len();
+
+example put_plain(
+    Buffer { data: [], full: false } => Buffer { data: [65, 10], full: false },
+    [65, 92, 110],
+    0,
+    3,
+);
+example put_plain(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [65, 92, 110],
+    0,
+    3,
+) forbids ();
+
+/// Append `s` in quotes with the escapes that JSON needs: quotes, backslashes and bytes below 32.
+/// With `ascii` every other character beyond ASCII becomes a `\u` escape too. Bytes that are not
+/// UTF-8 become U+FFFD, so test them before where that matters.
+pub fn put_quoted(b: &mut Buffer, s: &[u8], ascii: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_quoted(
+    Buffer { data: [], full: false } => Buffer { data: [34, 34], full: false },
+    [],
+    false,
+);
+example put_quoted(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    [],
+    false,
+) forbids ();

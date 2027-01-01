@@ -1,0 +1,385 @@
+use ml_infer::{Kind, Reference, blank, options};
+use ml_infer_chi::independence;
+use ml_infer_tail::{next_to_one, put, put_rest};
+use ml_extended::Tail;
+use ml_log::ln;
+use ml_real::{NAN, power_of_two};
+use ml_stats_sums::{ZERO, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+use ml_vec::{filled, push};
+
+/// The weight that the search starts with, so that the least probability keeps all its bits.
+const START: f64 = 8.452712498170644e270;
+
+/// `2^-70`.
+const SAME: f64 = 8.470329472543003e-22;
+
+/// A bound for the error of the logarithms in the bounds, which are at most 7000.
+const DOUBT: f64 = 1e-9;
+
+fn read(v: &[usize], i: usize) -> usize {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn write(v: &mut [usize], i: usize, x: usize)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn pair_at(v: &[Pair], i: usize) -> Pair {
+    if i < v.len() { v[i] } else { ZERO }
+}
+
+fn number_at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+fn put_pair(v: &mut [Pair], i: usize, x: Pair)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// The totals that are not 0, the greatest first.
+fn sorted(totals: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..totals.len() {
+        if totals[i] > 0 {
+            push(&mut v, totals[i])?;
+        }
+    }
+    for i in 0..v.len() {
+        for step in 0..i {
+            let j = i -% step;
+            let x = read(&v, j);
+            let y = read(&v, j -% 1);
+            if y < x {
+                write(&mut v, j, y);
+                write(&mut v, j -% 1, x);
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// What stays the same during the search. `rows` are the fewer totals.
+struct Totals {
+    rows: Vec<usize>,
+    columns: Vec<usize>,
+    /// The numbers of choices of `k` among `n`, at `n (n + 1) / 2 + k`.
+    choices: Vec<Pair>,
+    /// The logarithms of the factorials.
+    logs: Vec<f64>,
+    /// For each column the number of ways to choose its observations among those left.
+    ways: Vec<Pair>,
+    /// For the columns from one on: the sum of the logarithms of the factorials of their totals.
+    most: Vec<f64>,
+    /// The same with each total spread evenly over the rows, which is the least sum possible.
+    least: Vec<f64>,
+}
+
+fn choice(t: &Totals, n: usize, k: usize) -> Pair {
+    pair_at(&t.choices, n *% (n +% 1) / 2 +% k)
+}
+
+/// The least sum of `ln x!` over `parts` whole numbers with this total. The function is convex, so
+/// they differ by at most 1.
+fn between(logs: &[f64], total: usize, parts: usize) -> f64 {
+    if parts == 0 {
+        return 0.0;
+    }
+    let low = total / parts;
+    let more = total % parts;
+    number_at(&logs, low +% 1) * (more as% f64) + number_at(&logs, low) * ((parts -% more) as% f64)
+}
+
+fn prepared(rows: Vec<usize>, columns: Vec<usize>, n: usize) -> Result<Totals, Error>
+    uses alloc
+{
+    let largest = read(&rows, 0);
+    let mut choices: Vec<Pair> = vec_new();
+    for i in 0..largest +% 1 {
+        for k in 0..i +% 1 {
+            if k == 0 || k == i {
+                push(&mut choices, plain(1.0))?;
+            } else {
+                let above = (i -% 1) *% i / 2 +% k;
+                let x = pair_add(pair_at(&choices, above -% 1), pair_at(&choices, above));
+                push(&mut choices, x)?;
+            }
+        }
+    }
+    let mut logs: Vec<f64> = vec_new();
+    let mut sum = 0.0;
+    push(&mut logs, 0.0)?;
+    for i in 0..n +% 1 {
+        sum = sum + ln((i +% 1) as% f64);
+        push(&mut logs, sum)?;
+    }
+    let c = columns.len();
+    let mut ways = filled(c, plain(1.0))?;
+    let mut most = filled(c, 0.0)?;
+    let mut least = filled(c, 0.0)?;
+    let mut left = n;
+    for j in 0..c {
+        // The product of `(left - i) / (i + 1)`.
+        let mut w = plain(1.0);
+        for i in 0..columns[j] {
+            let up = pair_mul(w, plain((left -% i) as% f64));
+            w = pair_div(up, plain((i +% 1) as% f64));
+        }
+        put_pair(&mut ways, j, w);
+        left = left -% columns[j];
+    }
+    let mut high = 0.0;
+    let mut low = 0.0;
+    for back in 0..c {
+        let j = c -% 1 -% back;
+        let total = read(&columns, j);
+        high = high + number_at(&logs, total);
+        low = low + between(&logs, total, rows.len());
+        if j < most.len() && j < least.len() {
+            most[j] = high;
+            least[j] = low;
+        }
+    }
+    Ok(
+        Totals {
+            rows: rows,
+            columns: columns,
+            choices: choices,
+            logs: logs,
+            ways: ways,
+            most: most,
+            least: least,
+        },
+    )
+}
+
+/// The sums of the weights of the tables that count and of the others.
+struct Found {
+    rare: Pair,
+    others: Pair,
+}
+
+/// Whether all tables with this beginning are at most as probable as the observed one (1), or none
+/// is (2). 0 when that is not clear.
+fn verdict(t: &Totals, left: &[usize], column: usize, weight: Pair, seen: f64) -> u8 {
+    let parts = t.columns.len() -% column;
+    let mut factorials = 0.0;
+    let mut spread = 0.0;
+    for i in 0..t.rows.len() {
+        let n = read(&left, column *% t.rows.len() +% i);
+        factorials = factorials + number_at(&t.logs, n);
+        spread = spread + between(&t.logs, n, parts);
+    }
+    let mut most = number_at(&t.most, column);
+    let mut least = number_at(&t.least, column);
+    // The logarithm of the product of `ways` for the open columns, by which they are divided.
+    let mut open: usize = 0;
+    for j in 0..t.columns.len() {
+        if j >= column {
+            open = open +% t.columns[j];
+        }
+    }
+    let divided = number_at(&t.logs, open) - most;
+    if factorials < most {
+        most = factorials;
+    }
+    if spread > least {
+        least = spread;
+    }
+    let now = ln(weight.hi) + factorials - divided;
+    if now - least < seen - DOUBT {
+        return 1;
+    }
+    if now - most > seen + DOUBT { 2 } else { 0 }
+}
+
+fn quotient(a: usize, b: usize) -> usize {
+    if b == 0 { 0 } else { a / b }
+}
+
+fn remainder(a: usize, b: usize) -> usize {
+    if b == 0 { 0 } else { a % b }
+}
+
+/// Go through the tables. A table is given by its free cells: those of all columns but the last and
+/// all rows but the last. `seen` is the weight of the observed table.
+fn search(t: &Totals, seen: Pair) -> Result<Found, Error>
+    uses alloc
+{
+    let r = t.rows.len();
+    let c = t.columns.len();
+    let free = r -% 1;
+    let cells = free *% (c -% 1);
+    // What each row has left before each column, and what the column has left before each cell.
+    let mut left = filled(r *% c, 0usize)?;
+    let mut open = filled(cells +% 1, 0usize)?;
+    let mut x = filled(cells +% 1, 0usize)?;
+    let mut last = filled(cells +% 1, 0usize)?;
+    let mut weights = filled(cells +% 1, plain(START))?;
+    for i in 0..r {
+        write(&mut left, i, read(&t.rows, i));
+    }
+    let limit = ln(seen.hi);
+    let border = pair_mul(seen, Pair { hi: 1.0, lo: SAME });
+    let mut found = Found { rare: ZERO, others: ZERO };
+    let mut q: usize = 0;
+    let mut forward = true;
+    for step in 0..u64::MAX {
+        if step >= STEPS {
+            return Err(Error::Limit);
+        }
+        if forward {
+            // Give the cell its least value. The rows below it cannot take more than they have.
+            let j = quotient(q, free);
+            let i = remainder(q, free);
+            if i == 0 {
+                write(&mut open, q, read(&t.columns, j));
+            }
+            let mut below: usize = 0;
+            for k in 0..r {
+                if k > i {
+                    below = below +% read(&left, j *% r +% k);
+                }
+            }
+            let want = read(&open, q);
+            let have = read(&left, j *% r +% i);
+            write(&mut x, q, if want > below { want -% below } else { 0 });
+            write(&mut last, q, if want < have { want } else { have });
+        } else {
+            // Go back to a cell that can grow.
+            let mut done = true;
+            for _back in 0..cells {
+                if q == 0 {
+                    break;
+                }
+                q = q -% 1;
+                let now = read(&x, q);
+                if now < read(&last, q) {
+                    write(&mut x, q, now +% 1);
+                    done = false;
+                    break;
+                }
+            }
+            if done {
+                return Ok(found);
+            }
+        }
+        let j = quotient(q, free);
+        let i = remainder(q, free);
+        let have = read(&left, j *% r +% i);
+        let value = read(&x, q);
+        let rest = read(&open, q) -% value;
+        write(&mut left, (j +% 1) *% r +% i, have -% value);
+        let mut w = pair_mul(pair_at(&weights, q), choice(&t, have, value));
+        forward = true;
+        q = q +% 1;
+        if i +% 1 < free {
+            write(&mut open, q, rest);
+            put_pair(&mut weights, q, w);
+        } else {
+            // The last row takes the rest of the column.
+            let end = read(&left, j *% r +% free);
+            write(&mut left, (j +% 1) *% r +% free, end -% rest);
+            w = pair_div(pair_mul(w, choice(&t, end, rest)), pair_at(&t.ways, j));
+            put_pair(&mut weights, q, w);
+            let mut v: u8 = 0;
+            if j +% 2 >= c {
+                v = if w.hi < border.hi || w.hi == border.hi && w.lo <= border.lo { 1 } else { 2 };
+            } else {
+                v = verdict(&t, &left, j +% 1, w, limit);
+            }
+            if v == 1 {
+                found.rare = pair_add(found.rare, w);
+            }
+            if v == 2 {
+                found.others = pair_add(found.others, w);
+            }
+            forward = v == 0;
+        }
+    }
+    Ok(found)
+}
+
+/// The weight of the observed table: `START` times its probability.
+fn observed(t: &Contingency) -> Pair {
+    let mut w = plain(START);
+    let mut left = t.used;
+    for j in 0..t.cols {
+        // The column takes its counts from the rows one after another. For each the number of choices
+        // from what the row has left, over the number from all that is left.
+        let mut taken: usize = 0;
+        for i in 0..t.rows {
+            let n = read(&t.counts, i *% t.cols +% j);
+            let mut before: usize = 0;
+            for k in 0..j {
+                before = before +% read(&t.counts, i *% t.cols +% k);
+            }
+            let have = read(&t.row_totals, i) -% before;
+            for k in 0..n {
+                // (have - k) / (k + 1) * (taken + k + 1) / (left - taken - k)
+                let up = pair_mul(plain((have -% k) as% f64), plain((taken +% k +% 1) as% f64));
+                let down = pair_mul(plain((k +% 1) as% f64), plain((left -% taken -% k) as% f64));
+                w = pair_mul(w, pair_div(up, down));
+            }
+            taken = taken +% n;
+        }
+        left = left -% taken;
+    }
+    w
+}
+
+pub fn freeman_halton(t: &Contingency) -> Result<Test, Error> {
+    let mut r = blank(Kind::FreemanHalton, options());
+    r.level = NAN;
+    r.reference = Reference::Exact;
+    r.p_value = 1.0;
+    r.ln_p = 0.0;
+    r.statistic = 1.0;
+    r.first = t.used;
+    r.missing = t.missing;
+    let rows = sorted(&t.row_totals)?;
+    let columns = sorted(&t.col_totals)?;
+    r.groups = rows.len();
+    r.second = columns.len();
+    if t.used == 0 {
+        return Err(Error::Domain);
+    }
+    if t.used > 1000 {
+        return Err(Error::Limit);
+    }
+    if rows.len() < 2 || columns.len() < 2 {
+        return Ok(r);
+    }
+    let chi = independence(&t, false)?;
+    r.effect = chi.effect;
+    r.effect_kind = chi.effect_kind;
+    let turned: bool = columns.len() < rows.len();
+    let totals = if turned {
+        prepared(columns, rows, t.used)?
+    } else {
+        prepared(rows, columns, t.used)?
+    };
+    // The logarithm of the number of ways to divide the observations into the columns.
+    if number_at(&totals.logs, t.used) - number_at(&totals.most, 0) > 693.0 {
+        return Err(Error::Limit);
+    }
+    let seen = observed(&t);
+    let f = search(&totals, seen)?;
+    r.statistic = (seen.hi + seen.lo) / START;
+    let all = pair_add(f.rare, f.others);
+    put(&mut r, Tail { log: ZERO, factor: pair_div(f.rare, all) });
+    if next_to_one(&r) {
+        put_rest(&mut r, Tail { log: ZERO, factor: pair_div(f.others, all) });
+    }
+    Ok(r)
+}

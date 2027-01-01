@@ -1,0 +1,212 @@
+use learn_extrema_heap::Above;
+use learn_extrema_key::Key;
+use learn_extrema_places::Places;
+use learn_failure::Failure;
+
+/// A measured row whose neighbors may still be unread. The better score comes first, then the
+/// earlier measurement.
+#[derive(Copy)]
+pub struct Edge {
+    pub score: Key,
+    /// The number of the measurement, from 1.
+    pub order: usize,
+    pub row: usize,
+}
+
+example Edge::above(
+    Edge { score: Key { high: 0, low: 5 }, order: 1, row: 8 },
+    Edge { score: Key { high: 0, low: 5 }, order: 2, row: 9 },
+) == true;
+example Edge::above(
+    Edge { score: Key { high: 0, low: 5 }, order: 1, row: 8 },
+    Edge { score: Key { high: 0, low: 5 }, order: 2, row: 9 },
+) != false;
+
+/// The rows that a refinement can read next.
+///
+/// A measured row remains a candidate until both its neighbors have been read. Score ties go to
+/// the earlier measurement, and the left neighbor comes before the right one. With at least one
+/// measured and one unread row there is always an edge between the two sets, even if the best peak
+/// has been fully explored.
+pub struct Neighbors {
+    pub pending: Vec<Edge>,
+    pub seen: Places,
+    /// Candidates without an unread row at the present stride. They return at the next one.
+    pub deferred: Vec<Edge>,
+    pub stride: usize,
+    /// The number of remaining calls at which the present stride ends.
+    pub boundary: usize,
+}
+
+/// No candidates, and a stride of one row.
+pub fn alone() -> Neighbors
+    ensures result.stride == 1 && result.boundary == 0;
+
+example alone() == Neighbors {
+    pending: [],
+    seen: Places { keys: [], values: [], count: 0 },
+    deferred: [],
+    stride: 1,
+    boundary: 0,
+};
+example alone() != Neighbors {
+    pending: [],
+    seen: Places { keys: [], values: [], count: 0 },
+    deferred: [],
+    stride: 2,
+    boundary: 0,
+};
+
+/// The number of remaining calls at which a stage ends. The remaining calls are divided evenly
+/// over successively finer strides. A short budget skips coarse stages and always ends at stride
+/// one.
+pub fn boundary(stride: usize, remaining: usize) -> usize
+    ensures result <= remaining;
+
+example boundary(16, 9) == 6;
+example boundary(16, 9) != 10;
+
+/// Begin a stage with `remaining` calls to go.
+pub fn start_stage(n: &mut Neighbors, stride: usize, remaining: usize)
+    ensures n.stride == stride;
+
+example start_stage(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    } => Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 2,
+        boundary: 5,
+    },
+    2,
+    9,
+);
+example start_stage(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    } => Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    },
+    2,
+    9,
+) forbids ();
+
+/// Whether the present stage is over. A coarse stride may exhaust a residue class while other
+/// classes still contain unread rows. The unused calls go to the next stage.
+pub fn spent(n: &Neighbors, remaining: usize) -> bool
+    ensures n.stride <= 1 ==> !result;
+
+example spent(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    },
+    5,
+) == false;
+example spent(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    },
+    5,
+) != true;
+
+/// Begin a finer stage with all candidates.
+pub fn narrow(n: &mut Neighbors, stride: usize, remaining: usize) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> n.stride == stride;
+
+example narrow(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 4,
+        boundary: 9,
+    } => Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    },
+    1,
+    9,
+) == Ok(());
+example narrow(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 4,
+        boundary: 9,
+    } => Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 2,
+        boundary: 0,
+    },
+    1,
+    9,
+) forbids Ok(());
+
+/// The unread row next to the best candidate, or `None` after setting that candidate aside
+/// because it has none. Ask again then, as long as there are candidates.
+pub fn look(n: &mut Neighbors, len: usize) -> Result<Option<usize>, Failure>
+    uses alloc
+    ensures n.stride == old(n).stride
+    ensures old(n).pending.len() == 0 ==> result == Ok(None);
+
+example look(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    } => Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    },
+    9,
+) == Ok(None);
+example look(
+    Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    } => Neighbors {
+        pending: [],
+        seen: Places { keys: [], values: [], count: 0 },
+        deferred: [],
+        stride: 1,
+        boundary: 0,
+    },
+    9,
+) != Ok(Some(2));

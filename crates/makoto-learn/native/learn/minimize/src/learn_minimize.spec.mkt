@@ -1,0 +1,212 @@
+use learn_failure::{Failure, silent};
+use learn_minimize_big_shared::Stop;
+use learn_minimize_block_model::Surrogate;
+use ml_error::Error;
+
+// Budgeted black-box minimization on integer boxes and finite feature pools: the machine-integer
+// half of Rust `makoto_learn::minimize`.
+//
+// All integers are ordered offsets from their type minima. In particular, a full-width axis has
+// maximum offset `u128::MAX`, not a representable length. Models choose queries. Only measured
+// values can win or stop the search.
+
+/// The function to minimize over coordinates: the closure `measure` of Rust `minimize`.
+pub trait Objective {
+    /// The cost at `x`, which has one coordinate for each axis. A failure ends the search.
+    fn measure(&mut self, x: &[u128]) -> Result<u128, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// The function to minimize over a list of rows: the closure `measure` of Rust `minimize_pool`.
+pub trait IndexObjective {
+    /// The cost of row `index`. A failure ends the search.
+    fn measure(&mut self, index: usize) -> Result<u128, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// The result of a search: Rust `minimize::Minimum`.
+pub struct Minimum {
+    pub input: Vec<u128>,
+    pub value: u128,
+    /// Original row number for a finite pool, even if feature vectors coincide.
+    pub index: Option<usize>,
+    pub evaluations: usize,
+    pub stop: Stop,
+    /// Every measurement in order. `learn_minimize_neighbor::predict` estimates others from it.
+    pub model: Surrogate,
+}
+
+/// Minimize a deterministic function over `[0, maxes[0]] x ...` without forming the product.
+/// Queries are distinct and a smaller budget gives a prefix of the same search. A failed
+/// evaluation aborts the run.
+///
+/// The search stops at the first cost of at most `at_most`, at a cost of 0, after `budget`
+/// measurements, or when it has measured the whole box. The first of equal costs wins. It refuses
+/// a budget of 0 and a box without coordinates.
+pub fn minimize<O: Objective>(
+    maxes: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut O,
+) -> Result<Minimum, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(m) => m.input.len() == maxes.len(),
+        Err(e) => silent(e),
+    };
+
+/// Choose among supplied data. Each distinct index is queried at most once, the first row first.
+/// Retain the best neighbor of each unused row incrementally, so the cost is linear in both pool
+/// size and the number of evaluations.
+///
+/// It refuses an empty list, rows of different lengths, rows without features and a budget of 0.
+pub fn minimize_pool<O: IndexObjective>(
+    rows: &[Vec<u128>],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut O,
+) -> Result<Minimum, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+/// The function with the same cost everywhere, for examples.
+pub struct Constant {
+    pub value: u128,
+}
+
+/// `Constant` for a list of rows. A type that implemented both traits would have two methods of
+/// one name.
+pub struct Level {
+    pub value: u128,
+}
+
+example Constant::measure(Constant { value: 5 } => Constant { value: 5 }, [1]) == Ok(5);
+example Constant::measure(Constant { value: 5 } => Constant { value: 5 }, [1]) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Level::measure(Level { value: 5 } => Level { value: 5 }, 1) == Ok(5);
+example Level::measure(Level { value: 5 } => Level { value: 5 }, 1) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+// The text is "minimization needs a positive budget and at least one coordinate".
+example minimize([], 1, None, Constant { value: 5 } => Constant { value: 5 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            109,
+            105,
+            110,
+            105,
+            109,
+            105,
+            122,
+            97,
+            116,
+            105,
+            111,
+            110,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            97,
+            32,
+            112,
+            111,
+            115,
+            105,
+            116,
+            105,
+            118,
+            101,
+            32,
+            98,
+            117,
+            100,
+            103,
+            101,
+            116,
+            32,
+            97,
+            110,
+            100,
+            32,
+            97,
+            116,
+            32,
+            108,
+            101,
+            97,
+            115,
+            116,
+            32,
+            111,
+            110,
+            101,
+            32,
+            99,
+            111,
+            111,
+            114,
+            100,
+            105,
+            110,
+            97,
+            116,
+            101,
+        ],
+    },
+);
+example minimize([], 1, None, Constant { value: 5 } => Constant { value: 5 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+// The text is "empty minimization pool".
+example minimize_pool([], 1, None, Level { value: 5 } => Level { value: 5 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            109,
+            112,
+            116,
+            121,
+            32,
+            109,
+            105,
+            110,
+            105,
+            109,
+            105,
+            122,
+            97,
+            116,
+            105,
+            111,
+            110,
+            32,
+            112,
+            111,
+            111,
+            108,
+        ],
+    },
+);
+example minimize_pool([], 1, None, Level { value: 5 } => Level { value: 5 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);

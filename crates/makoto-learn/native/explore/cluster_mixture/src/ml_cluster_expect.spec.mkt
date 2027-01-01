@@ -1,0 +1,48 @@
+use ml_error::Error;
+
+// The density of normal distributions for many rows, and the shares of the components in each.
+
+/// Rows in panels of eight. Panel `p` holds coordinate `j` of its rows at `8 * j`. The places after
+/// the last row hold zeros.
+pub struct Panels {
+    pub rows: usize,
+    pub cols: usize,
+    pub count: usize,
+    pub data: Vec<f64>,
+}
+
+/// The lengths agree.
+pub spec fn panelled(p: Panels) -> bool {
+    p.data.len() == p.count * (8 * p.cols)
+}
+
+pub fn panels(data: &[f64], rows: usize, cols: usize) -> Result<Panels, Error>
+    uses alloc
+    requires data.len() == rows * cols;
+
+/// Normal distributions that are ready for use. With `full`, a component has a lower Cholesky
+/// factor of its covariance, `cols * cols` numbers, and otherwise `cols` standard deviations.
+pub struct Ready {
+    pub full: bool,
+    pub means: Vec<f64>,
+    pub factors: Vec<f64>,
+    /// The logarithm of the weight of each component plus that of its density at the mean.
+    /// -infinity for a component without weight.
+    pub peaks: Vec<f64>,
+}
+
+/// Write the share of every component in every row into `shares` and return the sum over the
+/// rows of the logarithm of the density. Shares lie in panels as the rows do, that of component
+/// `c` for the eight rows of a panel at `8 * c`, with zeros after the last row. The logarithm of the
+/// density of each row goes to `logs`, eight places for each panel.
+///
+/// The logarithm for a component is its peak less half the squared length of `L^-1 (x - mean)`, by
+/// forward substitution. They are added by `ml_log_sum::log_sum_exp`, so nothing is lost when all
+/// densities are too small for a number.
+///
+/// `Error::Domain` when the density of a row is 0, infinite or NaN even as a logarithm.
+/// `Error::Shape` when the lengths do not agree.
+pub fn expect(p: &Panels, m: &Ready, shares: &mut [f64], logs: &mut [f64]) -> Result<f64, Error>
+    uses alloc
+    ensures shares.len() == old(shares).len()
+    ensures logs.len() == old(logs).len();

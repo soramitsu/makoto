@@ -1,0 +1,183 @@
+// Unicode 17.0.0 from cases/unicode.txt: rows "PROPERTY first last" for the
+// codes from U+0080, and rows "TO_LOWER code image" with a second code when the
+// image has two. All numbers are in hex.
+use lists::add;
+use lists::same;
+
+const CODES: usize = 0x110000;
+
+// The properties of a code are the sum of these.
+const IGNORABLE: u8 = 1;
+const CASED: u8 = 2;
+const WHITE: u8 = 4;
+const EXTENDING: u8 = 8;
+const INVISIBLE: u8 = 16;
+const FORMAT: u8 = 32;
+const UNASSIGNED: u8 = 64;
+
+pub struct Unicode {
+    pub properties: Vec<u8>,
+    /// The image of a code, or 0 for the code itself.
+    pub small: Vec<usize>,
+    pub second: Vec<usize>,
+    /// The rows of the ranges: the property and both ends.
+    pub row: Vec<u8>,
+    pub first: Vec<usize>,
+    pub last: Vec<usize>,
+}
+
+fn property(name: &[u8]) -> u8 {
+    if same(&name, b"CASE_IGNORABLE") { return IGNORABLE; }
+    if same(&name, b"LOWERCASE") || same(&name, b"UPPERCASE") || same(&name, b"LT") { return CASED; }
+    if same(&name, b"WHITE_SPACE") { return WHITE; }
+    if same(&name, b"GRAPHEME_EXTEND") { return EXTENDING; }
+    if same(&name, b"DEFAULT_IGNORABLE_CODE_POINT") { return INVISIBLE; }
+    if same(&name, b"CF") { return FORMAT; }
+    if same(&name, b"CN") { return UNASSIGNED; }
+    assert false;
+    0
+}
+
+/// The number in hex, or 0 for no text.
+fn number(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        assert (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        let digit = if c < 58 { c - 48 } else { c - 87 };
+        n = n * 16 + digit as usize;
+        assert n < CODES;
+    }
+    n
+}
+
+fn add_range(u: &mut Unicode, bit: u8, first: usize, last: usize) uses alloc {
+    assert first <= last;
+    let mut ready = vec_try_reserve(&mut u.row, 1);
+    assert ready;
+    vec_push(&mut u.row, bit);
+    ready = vec_try_reserve(&mut u.first, 1);
+    assert ready;
+    vec_push(&mut u.first, first);
+    ready = vec_try_reserve(&mut u.last, 1);
+    assert ready;
+    vec_push(&mut u.last, last);
+    for code in first..last + 1 { u.properties[code] = u.properties[code] | bit; }
+}
+
+/// Read one row: a name and up to three numbers.
+fn add_row(u: &mut Unicode, line: &[u8]) uses alloc {
+    let mut ends = [0usize; 4];
+    let mut fields = 0usize;
+    for i in 0usize..line.len() + 1 {
+        if i == line.len() || line[i] == 32 {
+            assert fields < 4;
+            ends[fields] = i;
+            fields += 1;
+        }
+    }
+    assert fields >= 3;
+    let a = number(&line[ends[0] + 1..ends[1]]);
+    let b = number(&line[ends[1] + 1..ends[2]]);
+    if same(&line[0..ends[0]], b"TO_LOWER") {
+        u.small[a] = b;
+        if fields == 4 { u.second[a] = number(&line[ends[2] + 1..ends[3]]); }
+        return;
+    }
+    assert fields == 3;
+    let bit = property(&line[0..ends[0]]);
+    // Rust lists the unassigned codes of the planes 0 to 3 only. It spells out
+    // the others.
+    let mut last = b;
+    if bit == UNASSIGNED {
+        if a > 0x3fffd { return; }
+        if b > 0x3fffd { last = 0x3fffd; }
+    }
+    add_range(&mut u, bit, a, last);
+}
+
+fn no_codes() -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let ready = vec_try_reserve(&mut out, CODES);
+    assert ready;
+    for i in 0usize..CODES { vec_push(&mut out, 0); }
+    out
+}
+
+pub fn unicode(rows: &[u8]) -> Unicode uses alloc {
+    let mut properties: Vec<u8> = vec_new();
+    let ready = vec_try_reserve(&mut properties, CODES);
+    assert ready;
+    for i in 0usize..CODES { vec_push(&mut properties, 0); }
+    let small = no_codes();
+    let second = no_codes();
+    let row: Vec<u8> = vec_new();
+    let first: Vec<usize> = vec_new();
+    let last: Vec<usize> = vec_new();
+    let mut u = Unicode { properties: properties, small: small, second: second, row: row, first: first, last: last };
+    let mut start = 0usize;
+    for i in 0usize..rows.len() {
+        if rows[i] == 10 {
+            add_row(&mut u, &rows[start..i]);
+            start = i + 1;
+        }
+    }
+    assert start == rows.len() && u.row.len() > 0;
+    return u;
+}
+
+// The predicates of core/src/char/methods.rs. It spells out the ASCII codes.
+
+fn has(u: &Unicode, code: usize, bit: u8) -> bool {
+    u.properties[code] & bit != 0
+}
+
+pub fn white_space(u: &Unicode, code: usize) -> bool {
+    code == 0x20 || (code >= 0x09 && code <= 0x0d) || has(&u, code, WHITE)
+}
+
+pub fn case_ignorable(u: &Unicode, code: usize) -> bool {
+    code == 0x27 || code == 0x2e || code == 0x3a || code == 0x5e || code == 0x60 || has(&u, code, IGNORABLE)
+}
+
+pub fn cased(u: &Unicode, code: usize) -> bool {
+    (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || has(&u, code, CASED)
+}
+
+fn assigned(u: &Unicode, code: usize) -> bool {
+    if code <= 0x3fffd { return !has(&u, code, UNASSIGNED); }
+    code == 0xe0001 || (code >= 0xe0020 && code <= 0xe007f) || (code >= 0xe0100 && code <= 0xe01ef) || private_use(code)
+}
+
+fn private_use(code: usize) -> bool {
+    (code >= 0xe000 && code <= 0xf8ff) || (code >= 0xf0000 && code <= 0xffffd) || (code >= 0x100000 && code <= 0x10fffd)
+}
+
+/// Whether escape_debug_ext writes the code as \u{...}. It keeps the halfwidth
+/// Katakana marks, and marks that extend a character unless `extending`.
+pub fn escaped(u: &Unicode, code: usize, extending: bool) -> bool {
+    if (code >= 0x20 && code <= 0x7e) || code == 0xff9e || code == 0xff9f { return false; }
+    let control = code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+    control || private_use(code) || white_space(&u, code) || (extending && code > 0x2ff && has(&u, code, EXTENDING))
+        || (code > 0xac && (has(&u, code, INVISIBLE) || has(&u, code, FORMAT))) || !assigned(&u, code)
+}
+
+/// The code in small letters. A second code follows for one capital letter.
+pub fn small(u: &Unicode, code: usize) -> usize {
+    if code >= 0x41 && code <= 0x5a { return code + 32; }
+    if u.small[code] == 0 { code } else { u.small[code] }
+}
+
+pub fn small_second(u: &Unicode, code: usize) -> usize {
+    u.second[code]
+}
+
+pub fn has_small(u: &Unicode, code: usize) -> bool {
+    u.small[code] != 0
+}
+
+/// The ranges at whose ends the escapes of a string may change, in the order of
+/// the cases.
+pub fn escape_property(index: usize) -> u8 {
+    match index { 0 => EXTENDING, 1 => FORMAT, 2 => INVISIBLE, 3 => UNASSIGNED, _ => WHITE }
+}

@@ -1,0 +1,248 @@
+use ml_extended::{Tail, complement, exactly, ln_extended, negated, over, rounded, times};
+use ml_ibeta::share;
+use ml_noncentral_mixture::{Law, Weights, mixed, mixed_density};
+use ml_noncentral_root::{Curve, score, sides, solved};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{pair_add, pair_div, pair_mul, two_product, two_square};
+
+/// Beyond this ratio of `u` and `v` the smaller tail is a power.
+const FAR: f64 = 1e80;
+
+const MOST: f64 = 1e8;
+
+fn degrees(d: f64) -> bool {
+    d >= 1.0 && d <= 1e15
+}
+
+fn valid(d1: f64, d2: f64, lambda: f64) -> bool {
+    degrees(d1) && (degrees(d2) || d2 == INFINITY) && lambda >= 0.0 && lambda <= MOST
+}
+
+fn law(u: Pair, v: Pair, d1: f64, d2: f64) -> Law {
+    let s = share(u, v);
+    Law { beta: true, a: 0.5 * d1, b: 0.5 * d2, x: s.x, y: s.y }
+}
+
+/// `t` times `(a / b)^c` for `a` and `b` of any size.
+fn power(t: Tail, a: Pair, b: Pair, c: f64) -> Tail {
+    let l = pair_add(ln_extended(a), negated(ln_extended(b)));
+    Tail { log: pair_add(t.log, pair_mul(exactly(c), l)), factor: t.factor }
+}
+
+fn halved(r: Tail) -> Tail {
+    Tail { log: r.log, factor: times(r.factor, 0.5) }
+}
+
+pub fn reading(u: Pair, v: Pair, d1: f64, d2: f64, lambda: Pair, upper: bool) -> Reading {
+    let w = Weights { mu: times(lambda, 0.5), c: 0.0 };
+    let one = exactly(1.0);
+    let far = exactly(FAR);
+    let ratio = u.hi / v.hi;
+    if ratio < 1.0 / FAR {
+        let m = mixed(w, law(one, far, d1, d2), false);
+        // u / v in units of 1 / FAR.
+        let t = power(m.sum, scaled(u), v, 0.5 * d1);
+        let s = power(m.slope, scaled(u), v, 0.5 * d1);
+        return Reading { tail: if upper { complement(t) } else { t }, slope: halved(s) };
+    }
+    if ratio > FAR {
+        let m = mixed(w, law(far, one, d1, d2), true);
+        let t = power(m.sum, scaled(v), u, 0.5 * d2);
+        let s = power(m.slope, scaled(v), u, 0.5 * d2);
+        return Reading { tail: if upper { t } else { complement(t) }, slope: halved(s) };
+    }
+    let m = mixed(w, law(u, v, d1, d2), upper);
+    Reading { tail: m.sum, slope: halved(m.slope) }
+}
+
+/// A number that is far below the other one, in units of `1 / FAR`.
+fn scaled(p: Pair) -> Pair {
+    times(p, FAR)
+}
+
+/// `d1 f`, for which `f` may have any size: the power of two leaves the ratio to `d2` as it is
+/// when the product would leave the range.
+struct Ratio {
+    u: Pair,
+    v: Pair,
+}
+
+fn ratio(f: f64, d1: f64, d2: f64) -> Ratio {
+    if f > 1e200 {
+        return Ratio {
+            u: two_product(f * 7.458340731200207e-155, d1),
+            v: exactly(d2 * 7.458340731200207e-155),
+        };
+    }
+    if f < 1e-200 {
+        return Ratio {
+            u: two_product(f * 1.3407807929942597e154, d1),
+            v: exactly(d2 * 1.3407807929942597e154),
+        };
+    }
+    Ratio { u: two_product(f, d1), v: exactly(d2) }
+}
+
+fn tail(f: f64, d1: f64, d2: f64, lambda: f64, upper: bool) -> f64 {
+    if f != f || !valid(d1, d2, lambda) {
+        return NAN;
+    }
+    if f <= 0.0 || f == INFINITY {
+        return if (f <= 0.0) == upper { 1.0 } else { 0.0 };
+    }
+    if d2 == INFINITY {
+        if f > 1e200 {
+            return if upper { 0.0 } else { 1.0 };
+        }
+        let x = two_product(f, d1);
+        return rounded(ml_noncentral_chi_squared::reading(x, d1, exactly(lambda), upper).tail);
+    }
+    let r = ratio(f, d1, d2);
+    rounded(reading(r.u, r.v, d1, d2, exactly(lambda), upper).tail)
+}
+
+pub fn cdf(f: f64, d1: f64, d2: f64, lambda: f64) -> f64 {
+    tail(f, d1, d2, lambda, false)
+}
+
+pub fn sf(f: f64, d1: f64, d2: f64, lambda: f64) -> f64 {
+    tail(f, d1, d2, lambda, true)
+}
+
+/// `f` times the density.
+fn density(u: Pair, v: Pair, d1: f64, d2: f64, lambda: f64) -> Tail {
+    let w = Weights { mu: exactly(0.5 * lambda), c: 0.0 };
+    let one = exactly(1.0);
+    let far = exactly(FAR);
+    let q = u.hi / v.hi;
+    if q < 1.0 / FAR {
+        return power(mixed_density(w, law(one, far, d1, d2)), scaled(u), v, 0.5 * d1);
+    }
+    if q > FAR {
+        return power(mixed_density(w, law(far, one, d1, d2)), scaled(v), u, 0.5 * d2);
+    }
+    mixed_density(w, law(u, v, d1, d2))
+}
+
+pub fn pdf(f: f64, d1: f64, d2: f64, lambda: f64) -> f64 {
+    if f != f || !valid(d1, d2, lambda) {
+        return NAN;
+    }
+    if f < 0.0 || f == INFINITY {
+        return 0.0;
+    }
+    if f == 0.0 {
+        if d1 == 2.0 {
+            return rounded(Tail { log: exactly(-0.5 * lambda), factor: exactly(1.0) });
+        }
+        return if d1 < 2.0 { INFINITY } else { 0.0 };
+    }
+    if d2 == INFINITY {
+        if f > 1e200 {
+            return 0.0;
+        }
+        let x = two_product(f, d1);
+        return rounded(over(ml_noncentral_chi_squared::density(x, d1, lambda), f));
+    }
+    let r = ratio(f, d1, d2);
+    rounded(over(density(r.u, r.v, d1, d2, lambda), f))
+}
+
+/// The probability as a function of `r`, where `lambda = r^2 - shift`.
+struct Rooted {
+    u: Pair,
+    v: Pair,
+    d1: f64,
+    d2: f64,
+    shift: f64,
+    upper: bool,
+}
+
+impl Curve for Rooted {
+    fn read(&self, place: f64) -> Reading {
+        let l = pair_add(two_square(place), exactly(-self.shift));
+        let r = reading(
+            self.u,
+            self.v,
+            self.d1,
+            self.d2,
+            if l.hi > 0.0 { l } else { exactly(0.0) },
+            self.upper,
+        );
+        let slope = Tail {
+            log: r.slope.log,
+            factor: pair_mul(r.slope.factor, exactly(2.0 * place)),
+        };
+        Reading { tail: r.tail, slope: slope }
+    }
+}
+
+/// `lambda` from the normal approximation of the root of `d1 f`.
+fn start(z: f64, x: f64, d1: f64, d2: f64) -> f64 {
+    let mut l = 0.0;
+    for _k in 0..3u32 {
+        let variance = (d1 + 2.0 * l) / (2.0 * (d1 + l)) + (d1 + l) / (2.0 * d2);
+        let m = f64_sqrt(x) - z * f64_sqrt(variance);
+        l = if m > 0.0 { m * m - d1 + 0.5 } else { 0.0 };
+        if !(l > 0.0) {
+            l = 0.0;
+        }
+        if l > MOST {
+            l = MOST;
+        }
+    }
+    l
+}
+
+/// The logarithm of a tail, and a very small number for 0.
+fn ln_or_less(t: Tail) -> Pair {
+    if t.factor.hi > 0.0 { pair_add(t.log, ln_extended(t.factor)) } else { exactly(-1e300) }
+}
+
+pub fn noncentrality_pair(p: Pair, u: Pair, v: Pair, d1: f64, d2: f64, upper: bool) -> Pair {
+    let s = sides(p);
+    // At the median either tail gives the same equation. Use the upper tail for
+    // both calls so the sum starts with the small indices near zero noncentrality.
+    let side: bool = upper == s.first || p.hi == 0.5 && p.lo == 0.0;
+    let none = reading(u, v, d1, d2, exactly(0.0), side).tail;
+    let at_none = pair_add(ln_extended(s.small), negated(ln_or_less(none)));
+    if (at_none.hi > 0.0) != side || at_none.hi == 0.0 {
+        return exactly(0.0);
+    }
+    let z = if side { score(s.small) } else { -score(s.small) };
+    let shift = 0.5 * d1;
+    let curve = Rooted { u: u, v: v, d1: d1, d2: d2, shift: shift, upper: side };
+    let x = pair_div(u, v).hi * d2;
+    let first = f64_sqrt(start(z, x, d1, d2) + shift);
+    let r = solved(&curve, s.small, first, side, f64_sqrt(shift), f64_sqrt(MOST + shift));
+    let l = pair_add(pair_mul(r, r), exactly(-shift));
+    if l.hi < 0.0 { exactly(0.0) } else { l }
+}
+
+fn inverse(p: f64, f: f64, d1: f64, d2: f64, upper: bool) -> f64 {
+    if !(p > 0.0 && p < 1.0 && f >= 0.0 && f < INFINITY && valid(d1, d2, 0.0)) {
+        return NAN;
+    }
+    if f == 0.0 {
+        return 0.0;
+    }
+    if d2 == INFINITY {
+        if f > 1e200 {
+            return NAN;
+        }
+        let x = two_product(f, d1);
+        let l = ml_noncentral_chi_squared::noncentrality_pair(exactly(p), x, d1, upper);
+        return l.hi + l.lo;
+    }
+    let r = ratio(f, d1, d2);
+    let l = noncentrality_pair(exactly(p), r.u, r.v, d1, d2, upper);
+    l.hi + l.lo
+}
+
+pub fn noncentrality(p: f64, f: f64, d1: f64, d2: f64) -> f64 {
+    inverse(p, f, d1, d2, false)
+}
+
+pub fn sf_noncentrality(q: f64, f: f64, d1: f64, d2: f64) -> f64 {
+    inverse(q, f, d1, d2, true)
+}

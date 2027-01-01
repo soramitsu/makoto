@@ -1,0 +1,338 @@
+use ml_cluster::renumbered;
+use ml_cluster_linkage::check;
+use ml_real::INFINITY;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, pop, push};
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { usize::MAX }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn set(xs: &mut [usize], i: usize, x: usize)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// The number of rows in cluster `v` of the linkage.
+fn size_of(l: &Linkage, v: usize) -> usize {
+    if v < l.rows { 1 } else { get(&l.sizes, v - l.rows) }
+}
+
+fn height_of(l: &Linkage, v: usize) -> f64 {
+    if v < l.rows { -1.0 } else { number(&l.heights, v - l.rows) }
+}
+
+/// The density of a height.
+fn density(h: f64) -> f64 {
+    if h > 0.0 { 1.0 / h } else { INFINITY }
+}
+
+/// Take the last number off a list, or `usize::MAX` when there is none.
+fn take(v: &mut Vec<usize>) -> usize {
+    let x = pop(&mut v);
+    match x {
+        Some(y) => y,
+        None => usize::MAX,
+    }
+}
+
+/// The parts of cluster `v` that merges below its height hold together.
+fn parts_of(l: &Linkage, v: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let h = height_of(&l, v);
+    let mut stack: Vec<usize> = vec_new();
+    let mut parts: Vec<usize> = vec_new();
+    push(&mut stack, v)?;
+    for _s in 0..2 *% l.rows {
+        if stack.len() == 0 {
+            break;
+        }
+        let u = take(&mut stack);
+        if u >= l.rows && height_of(&l, u) == h {
+            push(&mut stack, get(&l.first, u - l.rows))?;
+            push(&mut stack, get(&l.second, u - l.rows))?;
+        } else {
+            push(&mut parts, u)?;
+        }
+    }
+    Ok(parts)
+}
+
+/// The lowest row of every cluster of the linkage.
+fn lowest_rows(l: &Linkage) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut low = ml_vec::identity(l.rows)?;
+    for t in 0..l.first.len() {
+        let a = get(&low, get(&l.first, t));
+        let b = get(&low, get(&l.second, t));
+        push(&mut low, if a < b { a } else { b })?;
+    }
+    Ok(low)
+}
+
+/// Let all rows of cluster `v` of the linkage leave cluster `c` at the density `at`.
+fn leave(l: &Linkage, v: usize, c: usize, at: f64, t: &mut Condensed) -> Result<(), Error>
+    uses alloc
+{
+    let mut stack: Vec<usize> = vec_new();
+    push(&mut stack, v)?;
+    for _s in 0..2 *% l.rows {
+        if stack.len() == 0 {
+            break;
+        }
+        let u = take(&mut stack);
+        if u < l.rows {
+            set(&mut t.last, u, c);
+            put(&mut t.leaves, u, at);
+        } else {
+            push(&mut stack, get(&l.first, u - l.rows))?;
+            push(&mut stack, get(&l.second, u - l.rows))?;
+        }
+    }
+    Ok(())
+}
+
+/// Begin a cluster of `size` rows.
+fn found(t: &mut Condensed, parent: usize, at: f64, size: usize) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut t.parents, parent)?;
+    push(&mut t.begins, at)?;
+    push(&mut t.ends, at)?;
+    push(&mut t.sizes, size)?;
+    push(&mut t.stabilities, 0.0)
+}
+
+/// Order the parts by their lowest rows.
+fn in_order(parts: &[usize], low: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<usize> = vec_new();
+    for i in 0..parts.len() {
+        push(&mut keys, get(&low, parts[i]))?;
+    }
+    let order = ml_sort::argsort(&keys)?;
+    let mut sorted: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        push(&mut sorted, get(&parts, get(&order, i)))?;
+    }
+    Ok(sorted)
+}
+
+/// The parts with at least `least` rows.
+fn large_parts(l: &Linkage, parts: &[usize], least: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut large: Vec<usize> = vec_new();
+    for i in 0..parts.len() {
+        if size_of(&l, parts[i]) >= least {
+            push(&mut large, parts[i])?;
+        }
+    }
+    Ok(large)
+}
+
+/// Follow cluster `c` from cluster `start` of the linkage to its end, and append where its children
+/// start.
+fn follow(
+    l: &Linkage,
+    low: &[usize],
+    least: usize,
+    c: usize,
+    start: usize,
+    t: &mut Condensed,
+    starts: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+{
+    let begin = number(&t.begins, c);
+    let mut sum = Pair { hi: 0.0, lo: 0.0 };
+    let mut endless: bool = false;
+    let mut end = begin;
+    let mut v = start;
+    for _s in 0..l.rows {
+        if v < l.rows {
+            break;
+        }
+        let parts = parts_of(&l, v)?;
+        let at = density(height_of(&l, v));
+        let sorted = in_order(&parts, &low)?;
+        let large = large_parts(&l, &sorted, least)?;
+        let goes_on = large.len() == 1;
+        let mut gone: usize = 0;
+        for i in 0..sorted.len() {
+            let part = get(&sorted, i);
+            let size = size_of(&l, part);
+            if size < least {
+                leave(&l, part, c, at, &mut t)?;
+            }
+            if size < least || !goes_on {
+                gone = gone +% size;
+            }
+        }
+        if at == INFINITY {
+            endless = endless || gone > 0;
+        } else {
+            accumulate(&mut sum, gone as% f64 * (at - begin));
+        }
+        end = at;
+        if goes_on {
+            v = get(&large, 0);
+        } else {
+            for i in 0..large.len() {
+                let part = get(&large, i);
+                found(&mut t, c, at, size_of(&l, part))?;
+                push(&mut starts, part)?;
+            }
+            break;
+        }
+    }
+    put(&mut t.ends, c, end);
+    put(&mut t.stabilities, c, if endless { INFINITY } else { total(sum) });
+    Ok(())
+}
+
+pub fn condensed(l: &Linkage, least: usize) -> Result<Condensed, Error> {
+    if least < 2 {
+        return Err(Error::Domain);
+    }
+    check(&l)?;
+    let last = filled(l.rows, 0usize)?;
+    let leaves = filled(l.rows, 0.0)?;
+    let mut t = Condensed {
+        parents: vec_new(),
+        begins: vec_new(),
+        ends: vec_new(),
+        sizes: vec_new(),
+        stabilities: vec_new(),
+        last: last,
+        leaves: leaves,
+    };
+    let low = lowest_rows(&l)?;
+    let mut starts: Vec<usize> = vec_new();
+    // The last merge makes the cluster of all rows. A single row is a cluster itself.
+    push(&mut starts, l.rows -% 1 +% l.first.len())?;
+    found(&mut t, usize::MAX, 0.0, l.rows)?;
+    for c in 0..2 *% l.rows {
+        if c >= starts.len() {
+            break;
+        }
+        let start = get(&starts, c);
+        follow(&l, &low, least, c, start, &mut t, &mut starts)?;
+    }
+    Ok(t)
+}
+
+/// What a choice below a cluster must exceed its stability by: 2^-40 of it.
+const MARGIN: f64 = 9.094947017729282e-13;
+
+pub fn chosen(t: &Condensed, whole: bool) -> Result<Vec<bool>, Error> {
+    let count = t.parents.len();
+    // The best sums below each cluster, and whether it has children.
+    let mut below = filled(count, 0.0)?;
+    let mut inner = filled(count, false)?;
+    let mut choice = filled(count, false)?;
+    decide(&t, whole, &mut below, &mut inner, &mut choice);
+    keep_highest(&t.parents, &mut inner, &mut choice);
+    Ok(choice)
+}
+
+/// Mark every cluster that is better than the best choice below it, from the last to the first.
+fn decide(t: &Condensed, whole: bool, below: &mut [f64], inner: &mut [bool], choice: &mut [bool])
+    requires inner.len() == below.len() && choice.len() == below.len()
+    ensures inner.len() == old(inner).len()
+    ensures choice.len() == old(choice).len()
+{
+    let count = below.len();
+    for s in 0..count
+        invariant below.len() == count && inner.len() == count && choice.len() == count
+    {
+        let c = count - 1 - s;
+        let own = number(&t.stabilities, c);
+        let better = inner[c] && below[c] > own * (1.0 + MARGIN);
+        choice[c] = !better && (c > 0 || whole);
+        let best = if better { below[c] } else { own };
+        let p = get(&t.parents, c);
+        if p < count {
+            below[p] = below[p] + best;
+            inner[p] = true;
+        }
+    }
+}
+
+/// Take the mark from clusters inside a marked one. `inside` is work space.
+fn keep_highest(parents: &[usize], inside: &mut [bool], choice: &mut [bool])
+    requires inside.len() == choice.len()
+    ensures choice.len() == old(choice).len()
+{
+    let count = choice.len();
+    for c in 0..count
+        invariant inside.len() == count && choice.len() == count
+    {
+        let p = get(&parents, c);
+        let within = p < count && (inside[p] || choice[p]);
+        inside[c] = within;
+        if within {
+            choice[c] = false;
+        }
+    }
+}
+
+/// The marked cluster that each cluster is or is in, or `usize::MAX`.
+fn homes(t: &Condensed, choice: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut home: Vec<usize> = vec_new();
+    for c in 0..choice.len() {
+        let above = get(&home, get(&t.parents, c));
+        push(&mut home, if choice[c] { c } else { above })?;
+    }
+    Ok(home)
+}
+
+/// The strength of a row that leaves at `at` a cluster that ends at `end`.
+fn strength(at: f64, end: f64) -> f64 {
+    if at >= end { 1.0 } else { at / end }
+}
+
+pub fn belonging(t: &Condensed, choice: &[bool]) -> Result<Belonging, Error> {
+    let rows = t.last.len();
+    let count = choice.len();
+    if t.leaves.len() != rows || t.parents.len() != count || t.ends.len() != count {
+        return Err(Error::Shape);
+    }
+    let home = homes(&t, &choice)?;
+    let mut names: Vec<usize> = vec_new();
+    let mut strengths: Vec<f64> = vec_new();
+    for i in 0..rows {
+        let last = get(&t.last, i);
+        let h = get(&home, last);
+        push(&mut names, if h < count { h } else { count })?;
+        let end = number(&t.ends, h);
+        let at = if last == h { number(&t.leaves, i) } else { end };
+        push(&mut strengths, if h < count { strength(at, end) } else { 0.0 })?;
+    }
+    let clusters = renumbered(&names, count)?;
+    let mut numbers = filled(clusters.count, 0usize)?;
+    for i in 0..rows {
+        set(&mut numbers, get(&clusters.labels, i), get(&names, i));
+    }
+    Ok(Belonging { clusters: clusters, strengths: strengths, numbers: numbers })
+}

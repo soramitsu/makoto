@@ -1,0 +1,108 @@
+use core_value::Model;
+use core_value::Value;
+use core_value::blank_model;
+use core_value::no_value;
+use core_value::no_word;
+use core_layout::Program;
+use core_state::State;
+use core_state::empty_state;
+use word_terms::Word;
+
+/// A certified payload function whose calls are replaced by arbitrary
+/// but deterministic results. kind selects read_word, get_prefix,
+/// put_prefix or write_wide in this order.
+pub struct Callee {
+    pub id: usize,
+    kind: u8,
+    address: u64,
+    pub source_used: bool,
+    pub target_used: bool,
+}
+
+#[derive(Copy)]
+struct Reply {
+    callee: usize,
+    memory: Value,
+    at: Word,
+    two: Word,
+    three: Word,
+    present: Word,
+    value: Word,
+    next: Word,
+    after: Value,
+}
+
+/// The abstracted callees and one reply per distinct argument tuple.
+pub struct Calls {
+    pub callees: Vec<Callee>,
+    replies: Vec<Reply>,
+    pub invocations: u64,
+}
+
+pub spec fn no_calls() -> Calls { Calls { callees:[],replies:[],invocations:0 } }
+
+pub fn calls() -> Calls uses alloc
+    ensures result.callees.len() == 0 && result.replies.len() == 0 && result.invocations == 0;
+example calls() admits no_calls();
+example calls() forbids Calls { callees:[],replies:[],invocations:1 };
+
+/// Index of a function declared in the payload module.
+pub fn payload_function(p: &Program, name: &[u8]) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < p.fns.len(), None => true, };
+example payload_function(Program { doc:[],fns:[],types:[] },b"read_word") admits None;
+example payload_function(Program { doc:[],fns:[],types:[] },b"read_word") forbids Some(0);
+
+/// Abstract one function after checking its signature. address is the
+/// linked entry of this function in the image.
+pub fn certify(m: &mut Model, c: &mut Calls, p: &Program, name: &[u8], address: u64) -> Option<()> uses alloc
+    ensures match result { Some(_) => p.fns.len() > 0, None => true, };
+example certify(blank_model() => blank_model(),no_calls()
+    => no_calls(),Program { doc:[],fns:[],types:[] },b"read_word",0) admits None;
+example certify(blank_model() => blank_model(),no_calls()
+    => no_calls(),Program { doc:[],fns:[],types:[] },b"read_word",0) forbids Some(());
+
+/// Position of a Core function among the callees.
+pub fn abstracted(c: &Calls, id: usize) -> Option<usize>
+    ensures match result { Some(k) => k < c.callees.len(), None => true, };
+example abstracted(no_calls(),0) admits None;
+example abstracted(no_calls(),0) forbids Some(0);
+
+/// Whether the callee returns a changed buffer.
+pub fn is_writer(c: &Calls, k: usize) -> bool
+    ensures result ==> k < c.callees.len();
+example is_writer(no_calls(),0) admits false;
+example is_writer(no_calls(),0) forbids true;
+
+/// The two outcomes of a call in Core. The returned word tells whether
+/// the call succeeded, and refused holds its negation.
+pub struct Outcomes {
+    pub succeeded: Word,
+    pub refused: Word,
+    pub answer: Value,
+    pub writes: bool,
+    pub after: Value,
+}
+
+/// Apply a callee to its four Core arguments, starting with the buffer.
+pub fn source_call(m: &mut Model, c: &mut Calls, k: usize, arguments: &[Value]) -> Option<Outcomes> uses alloc
+    ensures match result { Some(_) => arguments.len() == 4, None => true, };
+example source_call(blank_model() => blank_model(),no_calls()
+    => no_calls(),0,[]) admits None;
+example source_call(blank_model() => blank_model(),no_calls()
+    => no_calls(),0,[])
+    forbids Some(Outcomes { succeeded:no_word(),refused:no_word(),answer:no_value(),writes:false,after:no_value() });
+
+/// Execute a linked call to an abstracted function. The result states
+/// that the machine passes the arguments of a call made in Core.
+pub fn invoke(m: &mut Model, c: &mut Calls, s: &mut State, destination: u64) -> Option<Word> uses alloc
+    ensures match result { Some(w) => w.width == 0 && old(c).callees.len() > 0, None => true, };
+example invoke(blank_model() => blank_model(),no_calls()
+    => no_calls(),empty_state() => empty_state(),0) admits None;
+example invoke(blank_model() => blank_model(),no_calls()
+    => no_calls(),empty_state() => empty_state(),0) forbids Some(no_word());
+
+/// Whether both programs called every abstracted function.
+pub fn covered(c: &Calls) -> bool
+    ensures c.callees.len() == 0 ==> result;
+example covered(no_calls()) admits true;
+example covered(no_calls()) forbids false;

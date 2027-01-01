@@ -132,7 +132,7 @@ echo other > "$p/src/out.mkt"
 refuses 'generator stopped: undeclared generator write: "src/out.mkt"' generate "$p"
 [ "$(cat "$p/src/allowed.mkt" "$p/src/out.mkt")" = "allowed
 other" ] || fail "a refused generator wrote"
-sed 's|src/out.mkt|../sentinel|' "$fixture" > "$tmp/parent.wasm"
+LC_ALL=C sed 's|src/out.mkt|../sentinel|' "$fixture" > "$tmp/parent.wasm"
 p=$tmp/parent
 package "$p" "$tmp/parent.wasm" input.txt "$input_pin" '"src/out.mkt"'
 echo original > "$tmp/sentinel"
@@ -142,7 +142,7 @@ p=$tmp/missing
 package "$p" "$fixture" input.txt "$input_pin" '"src/out.mkt", "src/two.mkt"'
 refuses 'generator did not write declared output "src/two.mkt"' generate "$p"
 [ ! -e "$p/src" ] || fail "some of the outputs were written"
-sed 's/read/open/' "$fixture" > "$tmp/open.wasm"
+LC_ALL=C sed 's/read/open/' "$fixture" > "$tmp/open.wasm"
 p=$tmp/open
 package "$p" "$tmp/open.wasm" input.txt "$input_pin" '"src/out.mkt"'
 refuses 'cannot instantiate generator: ' generate "$p"
@@ -237,8 +237,7 @@ refuses 'not a WebAssembly 1 module' check "$tmp/two.wasm"
 mkdir "$tmp/run"
 "$tool" run "$fixture" "$tmp/package" "$tmp/run" src/out.mkt input.txt > "$tmp/out"
 same "$tmp/run/src/out.mkt" "$tmp/source" "run wrote something else"
-# cases.txt has the exact amounts of fuel.
-grep -qx "fuel [1-9][0-9]*" "$tmp/out" || fail "run did not print the fuel"
+grep -qx "fuel 5" "$tmp/out" || fail "unexpected fuel for copy.wasm"
 status=0
 "$tool" generate 2> /dev/null || status=$?
 [ "$status" = 2 ] || fail "missing arguments were accepted"

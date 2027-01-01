@@ -1,0 +1,254 @@
+use learn_failure::put;
+use learn_model::Model;
+use learn_model_int::{max, min};
+use learn_regression::affine;
+use learn_regression_relu::relu_path;
+use learn_sample::{Bounds, Sample};
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    integer_refit_handles_signed_division_and_redundant_features(&mut r)?;
+    one_unit_generalizes_to_every_byte_pair(&mut r)?;
+    close_knots_are_resolved_at_machine_boundaries(&mut r)?;
+    extra_units_improve_a_held_out_curve(&mut r)?;
+    constant_or_dependent_columns_do_not_create_spurious_units(&mut r)?;
+    Ok(())
+}
+
+fn byte() -> Bounds {
+    Bounds { min: 0, max: 255 }
+}
+
+fn magnitude(x: i64) -> i64 {
+    if x < 0 { 0i64 -% x } else { x }
+}
+
+fn row(x: &[i64], y: i64) -> Result<Sample, Failure>
+    uses alloc
+{
+    Ok(Sample { x: learn_failure::cloned::<i64>(&x)?, y: y })
+}
+
+/// Whether the model gives exactly `y`.
+fn gives(m: &Model, x: &[i64], output: Bounds, y: i64) -> Result<bool, Failure>
+    uses alloc
+{
+    match m.predict(&x, output)? {
+        Some(v) => Ok(v == y),
+        None => Ok(false),
+    }
+}
+
+fn by_divisor(n: i64, k: usize) -> i64 {
+    match k {
+        0 => n,
+        1 => n / 3,
+        _ => n / 17,
+    }
+}
+
+fn integer_refit_handles_signed_division_and_redundant_features(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let output = Bounds { min: -32768, max: 32767 };
+    for k in 0..3usize {
+        let mut rows: Vec<Sample> = vec_new();
+        for a in -12..13i64 {
+            for b in -12..13i64 {
+                let x: [i64; 4] = [a, b, a +% b, 42];
+                put(&mut rows, row(&x, by_divisor(3 *% a +% 5 *% b +% 7, k))?)?;
+            }
+        }
+        let mut good = false;
+        match affine(&rows, output)? {
+            Some(m) => {
+                good = true;
+                for a in -128..128i64 {
+                    for b in -128..128i64 {
+                        let x: [i64; 4] = [a, b, a +% b, 42];
+                        if !gives(&m, &x, output, by_divisor(3 *% a +% 5 *% b +% 7, k))? {
+                            good = false;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        r.expect("regression: a refit gives the exact rational plane", good);
+    }
+    Ok(())
+}
+
+fn target(k: usize, a: i64, b: i64) -> i64 {
+    match k {
+        0 => magnitude(a -% b),
+        1 => min(a, b),
+        _ => max(a, b),
+    }
+}
+
+/// Whether the model gives the target on all pairs of bytes.
+fn every_pair(m: &Model, k: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    for a in 0..256i64 {
+        for b in 0..256i64 {
+            let x: [i64; 2] = [a, b];
+            if !gives(&m, &x, byte(), target(k, a, b))? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn one_unit_generalizes_to_every_byte_pair(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let widths: [usize; 2] = [1, 2];
+    for k in 0..3usize {
+        // No equal training pairs. The optimal knot lies in a gap.
+        let mut rows: Vec<Sample> = vec_new();
+        for i in 0..19i64 {
+            for j in 0..26i64 {
+                let a: i64 = 14 *% i;
+                let b: i64 = 1 +% 10 *% j;
+                let x: [i64; 2] = [a, b];
+                put(&mut rows, row(&x, target(k, a, b))?)?;
+            }
+        }
+        let path = relu_path(&rows, byte(), &widths)?;
+        r.expect("regression: a fit after one unit serves both widths", path.len() == 2);
+        if path.len() != 2 {
+            continue;
+        }
+        r.expect("regression: both widths have the same model", path[0].model.same(&path[1].model));
+        let good = every_pair(&path[0].model, k)?;
+        r.expect("regression: one unit gives every byte pair", good);
+    }
+    Ok(())
+}
+
+/// Whether the model gives |a - b - 7| near the knots and at the ends of the range.
+fn at_the_ends(m: &Model, output: Bounds) -> Result<bool, Failure>
+    uses alloc
+{
+    let first: [i64; 7] = [0, 6, 7, 8, 65, 4294967294, 4294967295];
+    let second: [i64; 5] = [0, 5, 7, 65536, 4294967295];
+    for i in 0..7usize {
+        for j in 0..5usize {
+            let x: [i64; 2] = [first[i], second[j]];
+            let y = min(magnitude(first[i] -% second[j] -% 7), 4294967295);
+            if !gives(&m, &x, output, y)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn close_knots_are_resolved_at_machine_boundaries(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let most: i64 = 4294967295;
+    let output = Bounds { min: 0, max: most };
+    let first: [i64; 8] = [0, 1, 99, 4096, 1431655765, 2147483647, 4294967294, 4294967295];
+    let second: [i64; 5] = [0, 2000, 1073741823, 2147483647, 4294967195];
+    let mut rows: Vec<Sample> = vec_new();
+    for i in 0..8usize {
+        for j in 0..5usize {
+            let x: [i64; 2] = [first[i], second[j]];
+            put(&mut rows, row(&x, magnitude(first[i] -% second[j] -% 7))?)?;
+        }
+    }
+    let widths: [usize; 1] = [1];
+    let path = relu_path(&rows, output, &widths)?;
+    let good = if path.len() > 0 { at_the_ends(&path[0].model, output)? } else { false };
+    r.expect("regression: adjacent knots at the ends of the range", good);
+    Ok(())
+}
+
+/// The largest error on the rows that were held out, or a negative number for a refusal.
+fn held_out(m: &Model) -> Result<i64, Failure>
+    uses alloc
+{
+    let mut worst: i64 = 0;
+    for k in 0..52i64 {
+        let a: i64 = 5 *% k;
+        let x: [i64; 1] = [a];
+        match m.predict(&x, byte())? {
+            Some(v) => {
+                worst = max(worst, magnitude(v -% a *% a / 255));
+            }
+            None => {
+                return Ok(-1);
+            }
+        }
+    }
+    Ok(worst)
+}
+
+fn extra_units_improve_a_held_out_curve(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for a in 0..256i64 {
+        if a % 5 != 0 {
+            let x: [i64; 1] = [a];
+            put(&mut rows, row(&x, a *% a / 255)?)?;
+        }
+    }
+    let widths: [usize; 4] = [1, 2, 4, 8];
+    let path = relu_path(&rows, byte(), &widths)?;
+    let again = relu_path(&rows, byte(), &widths)?;
+    let mut same = path.len() == again.len();
+    for k in 0..path.len() {
+        if k < again.len() {
+            same = same && path[k].width == again[k].width && path[k].model.same(&again[k].model);
+        }
+    }
+    r.expect("regression: a path repeats itself", same);
+    r.expect("regression: every width has a model", path.len() == 4);
+    if path.len() != 4 {
+        return Ok(());
+    }
+    let one = held_out(&path[0].model)?;
+    let eight = held_out(&path[3].model)?;
+    let straight = match affine(&rows, byte())? {
+        Some(m) => held_out(&m)?,
+        None => -1,
+    };
+    r.expect("regression: one unit beats a straight line", 0 <= one && one < straight);
+    r.expect("regression: eight units beat one", 0 <= eight && eight < one);
+    r.expect("regression: eight units stay within 2", 0 <= eight && eight <= 2);
+    Ok(())
+}
+
+fn constant_or_dependent_columns_do_not_create_spurious_units(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    let nothing = match affine(&rows, byte())? {
+        Some(_) => false,
+        None => true,
+    };
+    r.expect("regression: no rows have no fit", nothing);
+    let x: [i64; 2] = [1, 2];
+    for k in 0..4u32 {
+        put(&mut rows, row(&x, 82)?)?;
+    }
+    let flat = match affine(&rows, byte())? {
+        Some(m) => gives(&m, &x, byte(), 82)?,
+        None => false,
+    };
+    r.expect("regression: equal rows give their label", flat);
+    let widths: [usize; 3] = [1, 2, 4];
+    let path = relu_path(&rows, byte(), &widths)?;
+    r.expect("regression: equal rows get no unit", path.len() == 0);
+    Ok(())
+}

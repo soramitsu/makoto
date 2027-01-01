@@ -123,11 +123,11 @@ pub fn machine(fuel: u64) -> Machine uses alloc {
 }
 
 fn grow_memory(memory: &mut Vec<u8>, pages: usize) uses alloc {
-    let mut zeros: Vec<u8> = vec_new();
-    for i in 0usize..PAGE { put8(&mut zeros,0u8); }
+    if pages == 0 { return; }
     let room = vec_try_reserve(&mut memory,pages*PAGE);
     assert room;
-    for i in 0usize..pages { vec_extend_from_slice(&mut memory,&zeros); }
+    let zeros = [0u8;4096];
+    for i in 0usize..pages*(PAGE/zeros.len()) { vec_extend_from_slice(&mut memory,&zeros); }
 }
 
 pub fn instantiate(d: &[u8], m: &Module, x: &mut Machine) -> u64 uses alloc {
@@ -618,4 +618,22 @@ pub fn invoke(d: &[u8], m: &Module, b: &Body, x: &mut Machine, inputs: &Files, o
         if bad != 0 { x.steps = step; return bad; }
     }
     STEPS
+}
+
+#[test]
+fn growth_zeros_only_the_new_pages() uses alloc {
+    let mut memory: Vec<u8> = vec_new();
+    grow_memory(&mut memory,0);
+    assert memory.len() == 0;
+    grow_memory(&mut memory,1);
+    assert memory.len() == PAGE;
+    for i in 0usize..PAGE {
+        assert memory[i] == 0;
+        memory[i] = 173;
+    }
+    grow_memory(&mut memory,0);
+    grow_memory(&mut memory,2);
+    assert memory.len() == 3*PAGE;
+    for i in 0usize..PAGE { assert memory[i] == 173; }
+    for i in PAGE..3*PAGE { assert memory[i] == 0; }
 }

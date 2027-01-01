@@ -1,0 +1,135 @@
+use records::fields;
+use records::keep;
+use records::refused;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+
+fn add(list: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+fn row(t: &mut Tables, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let parts = fields(&doc,pos,4)?;
+    let tag = unsigned(&doc,parts[0])?;
+    let mask = unsigned(&doc,parts[1])?;
+    let value = unsigned(&doc,parts[2])?;
+    let list = array_offsets(&doc,parts[3])?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let field = fields(&doc,list[i],2)?;
+        let low = unsigned(&doc,field[0])?;
+        let size = unsigned(&doc,field[1])?;
+        if low > 31 || size == 0 || size > 32-low { return None; }
+        add(&mut t.lows,low)?;
+        add(&mut t.sizes,size)?;
+    }
+    add(&mut t.tags,tag)?;
+    add(&mut t.masks,mask)?;
+    add(&mut t.values,value)?;
+    let stop = t.lows.len();
+    keep(&mut t.stops,stop)
+}
+
+pub fn tables(found: &[u8]) -> Option<Tables> {
+    let doc = compact(&found)?;
+    let top = fields(&doc,0,3)?;
+    let parts = fields(&doc,top[1],3)?;
+    let groups = member_offsets(&doc,parts[0])?;
+    let mut t = Tables { tags: vec_new(), masks: vec_new(), values: vec_new(), stops: vec_new(),
+                         lows: vec_new(), sizes: vec_new() };
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let rows = array_offsets(&doc,groups[i].value)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            row(&mut t,&doc,rows[j])?;
+        }
+    }
+    let n = t.tags.len();
+    if t.masks.len() != n || t.values.len() != n || t.stops.len() != n || t.sizes.len() != t.lows.len() { return None; }
+    Some(t)
+}
+
+pub fn decoder(t: &Tables, word: u64) -> Option<usize> {
+    for i in 0usize..t.tags.len()
+        invariant i <= t.masks.len() && i <= t.values.len()
+        invariant passed(t,word,i as int)
+    {
+        if i >= t.masks.len() || i >= t.values.len() { return None; }
+        if (word & t.masks[i]) == t.values[i] { return Some(i); }
+    }
+    None
+}
+
+// Both ends of the fields of one row in the lists of all rows.
+fn span(t: &Tables, i: usize) -> Option<[usize;2]>
+    ensures match result { Some(s) => i < t.stops.len() && s[0] <= s[1] && s[1] <= t.lows.len() && s[1] <= t.sizes.len(), None => true, }
+{
+    if i >= t.stops.len() { return None; }
+    let mut start = 0usize;
+    if i > 0 { start = t.stops[i-1]; }
+    let stop = t.stops[i];
+    if start > stop || stop > t.lows.len() || stop > t.sizes.len() { return None; }
+    Some([start,stop])
+}
+
+pub fn field(word: u64, low: u64, size: u64) -> u64 {
+    if low > 63 || size == 0 || size > 64 { return 0; }
+    (word >> (low as u32)) & (u64::MAX >> ((64-size) as u32))
+}
+
+pub fn arguments(t: &Tables, i: usize, word: u64) -> Option<Vec<u8>> {
+    let s = span(&t,i)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in s[0]..s[1] {
+        if j != s[0] { put(&mut out,b","); }
+        number(&mut out,field(word,t.lows[j],t.sizes[j]));
+    }
+    put(&mut out,b"]");
+    let text = take(&mut out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn positions(t: &Tables, i: usize) -> Option<Vec<u8>> {
+    let s = span(&t,i)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for j in s[0]..s[1] {
+        if j != s[0] { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,t.lows[j]);
+        put(&mut out,b",");
+        number(&mut out,t.sizes[j]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let text = take(&mut out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn agreed(t: &Tables, word: u64, tag: u64, args: &[u8]) -> Option<usize> {
+    match decoder(&t,word) {
+        Some(i) => {
+            if word <= 4294967295 && t.tags[i] == tag {
+                let own = arguments(&t,i,word)?;
+                if equal(&own,&args) { return Some(i); }
+            }
+        },
+        None => {},
+    }
+    refused(b"different decoder inputs",b"")?;
+    None
+}

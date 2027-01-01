@@ -1,0 +1,399 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+
+// The type table. Equal types are one record, so equality is a comparison of
+// two numbers. A list of types is itself an entry: a CONS of a type and the
+// rest, or zero. Inference variables are records of their own and are never
+// shared. A variable that has a value stands for that value everywhere.
+
+pub const TAG: usize = 0;
+pub const A: usize = 1;
+pub const B: usize = 2;
+pub const LINK: usize = 3;
+pub const FACTS: usize = 4;
+pub const NUMBER: usize = 5;
+pub const NEXT: usize = 6;
+// For the back end: the type without refinements, what has been asked for,
+// and the next type in the list of types that need C text.
+pub const PLAIN: usize = 7;
+pub const STATE: usize = 8;
+pub const AFTER: usize = 9;
+pub const TYPE_SIZE: usize = 10;
+
+// Machine integers come first, unsigned before signed, in order of width.
+pub const U8: usize = 1;
+pub const U16: usize = 2;
+pub const U32: usize = 3;
+pub const U64: usize = 4;
+pub const U128: usize = 5;
+pub const USIZE: usize = 6;
+pub const I8: usize = 7;
+pub const I16: usize = 8;
+pub const I32: usize = 9;
+pub const I64: usize = 10;
+pub const I128: usize = 11;
+pub const BIGINT: usize = 12;
+pub const BIGUINT: usize = 13;
+pub const INT: usize = 14;
+pub const NAT: usize = 15;
+pub const F64: usize = 16;
+pub const BOOL: usize = 17;
+pub const UNIT: usize = 18;
+pub const NEVER: usize = 19;
+pub const STR: usize = 20;
+// With parts.
+pub const CONS: usize = 21;
+pub const TUPLE: usize = 22;
+pub const ARRAY: usize = 23;
+pub const SLICE: usize = 24;
+pub const VEC: usize = 25;
+pub const SEQ: usize = 26;
+pub const BOX: usize = 27;
+pub const DATA: usize = 28;
+pub const REFINED: usize = 29;
+pub const REF: usize = 30;
+pub const PARAM: usize = 31;
+pub const SIZE: usize = 32;
+// Never interned.
+pub const VAR: usize = 33;
+// A function with its type arguments. A is the item, and B a CONS of the
+// type behind `Self` and the arguments.
+pub const INSTANCE: usize = 34;
+
+// Facts about a type, computed once.
+pub const KNOWN: usize = 1;
+pub const COPY: usize = 2;
+pub const OWNS: usize = 4;
+pub const OPEN: usize = 8;
+pub const GHOST: usize = 16;
+pub const COUNTED: usize = 32;
+pub const UNSIZED: usize = 64;
+pub const BUSY: usize = 128;
+
+fn mix(tag: usize, a: usize, b: usize) -> usize {
+    let h: usize = (tag *% 1000003 +% a) *% 11400714819323198485 +% b;
+    return (h ^ (h >> 32)) *% 11400714819323198485;
+}
+
+pub fn start(m: &mut Vec<usize>) {
+    let table: usize = take(&mut m, 65536);
+    set_global(&mut m, arena::TYPE_BUCKETS, table);
+    set_global(&mut m, arena::TYPE_BUCKET_COUNT, 65536);
+}
+
+// The one record for a tag with two parts.
+pub fn make(m: &mut Vec<usize>, tag: usize, a: usize, b: usize) -> usize {
+    let count: usize = global(&m, arena::TYPE_BUCKET_COUNT);
+    if count == 0 { return 0; }
+    let bucket: usize = (mix(tag, a, b) >> 20) % count;
+    let table: usize = global(&m, arena::TYPE_BUCKETS);
+    let mut t: usize = get(&m, table, bucket);
+    let mut fuel: usize = m.len();
+    while t != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, t, TAG) == tag && get(&m, t, A) == a && get(&m, t, B) == b { return t; }
+        t = get(&m, t, LINK);
+    }
+    let made: usize = take(&mut m, TYPE_SIZE);
+    let first: usize = get(&m, table, bucket);
+    let number: usize = global(&m, arena::TYPE_COUNT) +% 1;
+    put(&mut m, made, TAG, tag);
+    put(&mut m, made, A, a);
+    put(&mut m, made, B, b);
+    put(&mut m, made, LINK, first);
+    put(&mut m, made, NUMBER, number);
+    put(&mut m, table, bucket, made);
+    set_global(&mut m, arena::TYPE_COUNT, number);
+    return made;
+}
+
+pub fn scalar(m: &mut Vec<usize>, tag: usize) -> usize {
+    return make(&mut m, tag, 0, 0);
+}
+
+// Follow the values of variables to the type that this one stands for.
+pub fn resolve(m: &[usize], t: usize) -> usize {
+    let mut at: usize = t;
+    let mut fuel: usize = 4096;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, at, TAG) != VAR || get(&m, at, A) == 0 { return at; }
+        at = get(&m, at, A);
+    }
+    return 0;
+}
+
+pub fn tag(m: &[usize], t: usize) -> usize {
+    return get(&m, resolve(&m, t), TAG);
+}
+
+pub fn first(m: &[usize], t: usize) -> usize {
+    return get(&m, resolve(&m, t), A);
+}
+
+pub fn second(m: &[usize], t: usize) -> usize {
+    return get(&m, resolve(&m, t), B);
+}
+
+// A refinement behaves as its base except where identity matters.
+pub fn base(m: &[usize], t: usize) -> usize {
+    let mut at: usize = resolve(&m, t);
+    let mut fuel: usize = 64;
+    while fuel > 0 && get(&m, at, TAG) == REFINED
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        at = resolve(&m, get(&m, at, B));
+    }
+    return at;
+}
+
+// The type that is `steps` refinements nearer to the base.
+pub fn inward(m: &[usize], t: usize, steps: usize) -> usize {
+    let mut at: usize = resolve(&m, t);
+    let mut left: usize = steps;
+    while left > 0
+        decreases left
+    {
+        left = left - 1;
+        at = resolve(&m, get(&m, at, B));
+    }
+    return at;
+}
+
+pub fn base_tag(m: &[usize], t: usize) -> usize {
+    return get(&m, base(&m, t), TAG);
+}
+
+// The tag of a built-in scalar type by its word number, or zero.
+pub fn named(word: usize) -> usize {
+    if word == words::U8 { return U8; }
+    if word == words::U16 { return U16; }
+    if word == words::U32 { return U32; }
+    if word == words::U64 { return U64; }
+    if word == words::U128 { return U128; }
+    if word == words::USIZE { return USIZE; }
+    if word == words::I8 { return I8; }
+    if word == words::I16 { return I16; }
+    if word == words::I32 { return I32; }
+    if word == words::I64 { return I64; }
+    if word == words::I128 { return I128; }
+    if word == words::BIGINT { return BIGINT; }
+    if word == words::BIGUINT { return BIGUINT; }
+    if word == words::INT { return INT; }
+    if word == words::NAT { return NAT; }
+    if word == words::F64 { return F64; }
+    if word == words::BOOL { return BOOL; }
+    if word == words::STR { return STR; }
+    return 0;
+}
+
+pub fn machine(tag: usize) -> bool { return tag >= U8 && tag <= I128; }
+
+pub fn integer(tag: usize) -> bool { return tag >= U8 && tag <= NAT; }
+
+pub fn signed(tag: usize) -> bool { return tag >= I8 && tag <= BIGINT; }
+
+pub fn width(tag: usize) -> usize {
+    if tag == U8 || tag == I8 { return 8; }
+    if tag == U16 || tag == I16 { return 16; }
+    if tag == U32 || tag == I32 { return 32; }
+    if tag == U128 || tag == I128 { return 128; }
+    if machine(tag) { return 64; }
+    return 0;
+}
+
+// The largest value of a machine integer type.
+pub fn limit(tag: usize) -> u128 {
+    if tag == U8 { return 255; }
+    if tag == U16 { return 65535; }
+    if tag == U32 { return 4294967295; }
+    if tag == U128 { return 340282366920938463463374607431768211455; }
+    if tag == I8 { return 127; }
+    if tag == I16 { return 32767; }
+    if tag == I32 { return 2147483647; }
+    if tag == I64 { return 9223372036854775807; }
+    if tag == I128 { return 170141183460469231731687303715884105727; }
+    return 18446744073709551615;
+}
+
+// The kinds of inference variable. They stand in word B.
+pub const ANY: usize = 0;
+pub const WHOLE: usize = 1;
+pub const LIST: usize = 2;
+// An integer in a specification. Left open it is `int` and not `i32`.
+pub const EXACT: usize = 3;
+
+fn numeric(kind: usize) -> bool { return kind == WHOLE || kind == EXACT; }
+
+// A new variable. Variables form a list, so that the end of a statement can
+// find those that the statement has left open.
+pub fn variable(m: &mut Vec<usize>, kind: usize, token: usize) -> usize {
+    let made: usize = take(&mut m, TYPE_SIZE);
+    let last: usize = global(&m, arena::VARIABLES);
+    put(&mut m, made, TAG, VAR);
+    put(&mut m, made, B, kind);
+    put(&mut m, made, NEXT, last);
+    put(&mut m, made, NUMBER, token);
+    set_global(&mut m, arena::VARIABLES, made);
+    return made;
+}
+
+// Whether the type is still an open variable.
+pub fn open(m: &[usize], t: usize) -> bool { return tag(&m, t) == VAR; }
+
+// Whether it is an integer type or can only become one.
+pub fn whole(m: &[usize], t: usize) -> bool {
+    let at: usize = base(&m, t);
+    let kind: usize = get(&m, at, TAG);
+    return integer(kind) || (kind == VAR && numeric(get(&m, at, B)));
+}
+
+// End the inference of a statement: the variables made since `mark` get their
+// default. The result is the token of one that has none, or zero.
+pub fn close(m: &mut Vec<usize>, mark: usize) -> usize {
+    let mut v: usize = global(&m, arena::VARIABLES);
+    let mut lost: usize = 0;
+    let mut fuel: usize = m.len();
+    while v != mark && v != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, v, A) == 0 {
+            let kind: usize = get(&m, v, B);
+            if numeric(kind) {
+                let value: usize = scalar(&mut m, if kind == WHOLE { I32 } else { INT });
+                put(&mut m, v, A, value);
+            } else {
+                lost = get(&m, v, NUMBER);
+            }
+        }
+        v = get(&m, v, NEXT);
+    }
+    set_global(&mut m, arena::VARIABLES, mark);
+    return lost;
+}
+
+// Whether a type contains the variable `v`. Binding `v` to such a type would
+// make it infinite.
+fn contains(m: &[usize], t: usize, v: usize, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return true; }
+    let at: usize = resolve(&m, t);
+    if at == v { return true; }
+    let kind: usize = get(&m, at, TAG);
+    if kind < CONS || kind == VAR || kind == PARAM || kind == SIZE { return false; }
+    if kind != DATA && kind != REFINED && at != 0 {
+        let left: bool = contains(&m, get(&m, at, A), v, fuel - 1);
+        if left { return true; }
+    }
+    if get(&m, at, B) == 0 || kind == REF { return false; }
+    let right: bool = contains(&m, get(&m, at, B), v, fuel - 1);
+    return right;
+}
+
+fn bind(m: &mut [usize], v: usize, t: usize) -> bool {
+    let kind: usize = get(&m, v, B);
+    let given: usize = get(&m, t, TAG);
+    if given == VAR {
+        let other: usize = get(&m, t, B);
+        if kind != ANY && other == ANY { put(&mut m, t, A, v); return true; }
+        if kind != ANY && other != kind && !(numeric(kind) && numeric(other)) { return false; }
+        put(&mut m, v, A, t);
+        return true;
+    }
+    if numeric(kind) && !integer(base_tag(&m, t)) { return false; }
+    if kind == LIST && given != ARRAY && given != VEC && given != SEQ && given != SLICE { return false; }
+    let cycle: bool = contains(&m, t, v, 4096);
+    if cycle { return false; }
+    put(&mut m, v, A, t);
+    return true;
+}
+
+// Make two types equal by giving values to variables. A refinement is not
+// equal to its base here: that conversion belongs to the caller.
+pub fn unify(m: &mut [usize], left: usize, right: usize, fuel: usize) -> bool {
+    if fuel == 0 { return false; }
+    let a: usize = resolve(&m, left);
+    let b: usize = resolve(&m, right);
+    if a == b { return a != 0; }
+    if a == 0 || b == 0 { return false; }
+    let kind: usize = get(&m, a, TAG);
+    if kind == VAR { let done: bool = bind(&mut m, a, b); return done; }
+    if get(&m, b, TAG) == VAR { let done: bool = bind(&mut m, b, a); return done; }
+    if get(&m, b, TAG) != kind || kind < CONS || kind == PARAM || kind == SIZE || kind == REFINED { return false; }
+    let a_first: usize = get(&m, a, A);
+    let b_first: usize = get(&m, b, A);
+    if kind == DATA {
+        if a_first != b_first { return false; }
+    } else {
+        let same: bool = unify(&mut m, a_first, b_first, fuel - 1);
+        if !same { return false; }
+    }
+    let a_rest: usize = get(&m, a, B);
+    let b_rest: usize = get(&m, b, B);
+    if kind == REF || (a_rest == 0 && b_rest == 0) { return a_rest == b_rest; }
+    let rest: bool = unify(&mut m, a_rest, b_rest, fuel - 1);
+    return rest;
+}
+
+// Replace the parameters of a type. `list` holds pairs: a CONS of the
+// parameter and a CONS of its value and the next pair.
+fn value_of(m: &[usize], list: usize, param: usize) -> usize {
+    let mut at: usize = list;
+    let mut fuel: usize = 4096;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let pair: usize = get(&m, at, B);
+        if get(&m, at, A) == param { return get(&m, pair, A); }
+        at = get(&m, pair, B);
+    }
+    return param;
+}
+
+pub fn substitute(m: &mut Vec<usize>, t: usize, list: usize, fuel: usize) -> usize {
+    if fuel == 0 || t == 0 { return 0; }
+    let at: usize = resolve(&m, t);
+    let kind: usize = get(&m, at, TAG);
+    if kind == PARAM { return resolve(&m, value_of(&m, list, at)); }
+    if kind < CONS || kind == VAR || kind == SIZE { return at; }
+    let mut a: usize = get(&m, at, A);
+    let mut b: usize = get(&m, at, B);
+    if kind != DATA && kind != REFINED { a = substitute(&mut m, a, list, fuel - 1); }
+    if kind != REF && b != 0 { b = substitute(&mut m, b, list, fuel - 1); }
+    return make(&mut m, kind, a, b);
+}
+
+// The type with every variable replaced by its value.
+pub fn settle(m: &mut Vec<usize>, t: usize) -> usize {
+    return substitute(&mut m, t, 0, 4096);
+}
+
+pub fn reverse(m: &mut Vec<usize>, list: usize) -> usize {
+    let mut at: usize = list;
+    let mut turned: usize = 0;
+    let mut fuel: usize = 65536;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let head: usize = get(&m, at, A);
+        turned = make(&mut m, CONS, head, turned);
+        at = get(&m, at, B);
+    }
+    return turned;
+}
+
+// Append a pair to a substitution.
+pub fn assign(m: &mut Vec<usize>, list: usize, param: usize, value: usize) -> usize {
+    let pair: usize = make(&mut m, CONS, value, list);
+    return make(&mut m, CONS, param, pair);
+}

@@ -1,0 +1,194 @@
+// Control frames: PING, RST_STREAM, GOAWAY and the limits on new streams.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use report::Report;
+use report::check;
+use headers::Coder;
+use client::capacity;
+use client::flush;
+use talk::Talk;
+use talk::answer;
+use talk::events_of;
+use talk::expect;
+use talk::frame;
+use talk::fresh;
+use talk::open;
+use talk::respond;
+use talk::words;
+use lists::add;
+use lists::built;
+
+fn wrote(t: &Talk, bytes: &[u8]) -> bool {
+    let found = std::bytes::find(&t.client.output, &bytes, 0);
+    found < t.client.output.len()
+}
+
+/// The code of a request that nothing answers.
+fn attempt(r: &mut Report, k: &Coder, t: &mut Talk, fields: &[u8]) -> u32 uses io, alloc {
+    let reply = client::request(&mut r, &k, &mut t.client, &fields, false, client::ROOM);
+    reply.code
+}
+
+fn pings(r: &mut Report, k: &Coder, t: &mut Talk) uses io, alloc {
+    let first = client::ping(&mut r, &mut t.client, b"abcdefgh");
+    check(&mut r, t.kind, first, b"a PING was refused");
+    let second = client::ping(&mut r, &mut t.client, b"zzzzzzzz");
+    check(&mut r, t.kind, !second, b"a second PING was accepted");
+    flush(&mut r, &k, &mut t.client);
+    let sent = frame(frames::PING, 0, 0, b"abcdefgh");
+    check(&mut r, t.kind, wrote(&t, &sent), b"no PING");
+    let mut text = writer();
+    frames::write(&mut text, frames::PING, 1, 0, b"zzzzzzzz");
+    frames::write(&mut text, frames::PING, 1, 0, b"abcdefgh");
+    let data = built(&mut text);
+    let got = events_of(&mut r, &k, &mut t, &data);
+    let mut wanted = writer();
+    events::quiet(&mut wanted, 1);
+    events::note(&mut wanted, events::PONG, 0, 0);
+    let want = built(&mut wanted);
+    expect(&mut r, &t, &got, &want, b"the answers to a PING");
+    let theirs = frame(frames::PING, 0, 0, b"srvping!");
+    let read = events_of(&mut r, &k, &mut t, &theirs);
+    flush(&mut r, &k, &mut t.client);
+    let answer = frame(frames::PING, 1, 0, b"srvping!");
+    check(&mut r, t.kind, equal(&t.client.output, &answer), b"the server's PING");
+}
+
+fn resets(r: &mut Report, k: &Coder, t: &mut Talk) uses io, alloc {
+    let first = open(&mut r, &k, &mut t, false);
+    let cancel = words(8, b"");
+    let theirs = frame(frames::RESET, 0, first, &cancel);
+    let got = events_of(&mut r, &k, &mut t, &theirs);
+    let want = events::one(events::RESET, first, 8);
+    expect(&mut r, &t, &got, &want, b"the server's RST_STREAM");
+    let five = words(5, b"");
+    let late = frame(frames::WINDOW, 0, first, &five);
+    let got_late = events_of(&mut r, &k, &mut t, &late);
+    let none = events::one(events::NONE, 0, 0);
+    expect(&mut r, &t, &got_late, &none, b"a frame for a stream after its reset");
+    let second = open(&mut r, &k, &mut t, false);
+    let done = client::reset(&mut r, &mut t.client, second, 8);
+    check(&mut r, t.kind, done, b"a reset was refused");
+    let again = client::reset(&mut r, &mut t.client, second, 8);
+    check(&mut r, t.kind, !again, b"a second reset was accepted");
+    flush(&mut r, &k, &mut t.client);
+    let ours = frame(frames::RESET, 0, second, &cancel);
+    check(&mut r, t.kind, wrote(&t, &ours), b"no RST_STREAM");
+    // DATA for the stream still counts for the connection's window.
+    let mut text = writer();
+    let whole = talk::copies(0, 16384);
+    frames::write(&mut text, frames::DATA, 0, second, &whole);
+    frames::write(&mut text, frames::DATA, 0, second, &whole);
+    frames::write(&mut text, frames::DATA, 0, second, &whole[0..1000]);
+    let data = built(&mut text);
+    let got_data = events_of(&mut r, &k, &mut t, &data);
+    let mut wanted = writer();
+    events::quiet(&mut wanted, 3);
+    let three = built(&mut wanted);
+    expect(&mut r, &t, &got_data, &three, b"DATA after a reset");
+    flush(&mut r, &k, &mut t.client);
+    let f = frames::read(&t.client.output, 0);
+    check(&mut r, t.kind, f.ok && f.kind == frames::WINDOW && f.stream == 0 && f.end == t.client.output.len(),
+        b"the window after a reset");
+}
+
+/// Two streams at most, then a GOAWAY that keeps the first.
+fn server_leaves(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = talk::talk(&mut r, report::CONTROL, talk::WINDOW, talk::WINDOW);
+    talk::greet(&mut r, &k, &mut t, talk::WINDOW, b"\0\x03\0\0\0\x02");
+    let first = open(&mut r, &k, &mut t, false);
+    let second = open(&mut r, &k, &mut t, false);
+    let fields = talk::request();
+    let third = attempt(&mut r, &k, &mut t, &fields);
+    check(&mut r, t.kind, third == conn::SEND_LIMIT, b"a stream above the server's limit");
+    let payload = words(first, b"\0\0\0\0bye");
+    let leave = frame(frames::GOAWAY, 0, 0, &payload);
+    let got = events_of(&mut r, &k, &mut t, &leave);
+    let want = events::full(events::GOAWAY, first, false, b"bye");
+    expect(&mut r, &t, &got, &want, b"the GOAWAY");
+    check(&mut r, t.kind, capacity(&t.client, second) == 0 && capacity(&t.client, first) == 65535,
+        b"the windows after GOAWAY");
+    let late = attempt(&mut r, &k, &mut t, &fields);
+    check(&mut r, t.kind, late == conn::SEND_CLOSED, b"a request after GOAWAY");
+    let reply = answer();
+    let head = respond(&k, &mut t, first, &reply, true);
+    let got_head = events_of(&mut r, &k, &mut t, &head);
+    let want_head = events::full(events::HEADERS, first, true, &reply);
+    expect(&mut r, &t, &got_head, &want_head, b"a response after GOAWAY");
+}
+
+fn client_leaves(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::CONTROL);
+    client::goaway(&mut r, &mut t.client, 0);
+    flush(&mut r, &k, &mut t.client);
+    let want = frame(frames::GOAWAY, 0, 0, b"\0\0\0\0\0\0\0\0");
+    check(&mut r, t.kind, equal(&t.client.output, &want), b"no GOAWAY");
+    let fields = talk::request();
+    let late = attempt(&mut r, &k, &mut t, &fields);
+    check(&mut r, t.kind, late == conn::SEND_CLOSED, b"a request after the client's GOAWAY");
+}
+
+/// The engine holds 32 streams.
+fn all_streams(r: &mut Report, k: &Coder, t: &mut Talk) uses io, alloc {
+    let fields = talk::request();
+    let small = client::request(&mut r, &k, &mut t.client, &fields, false, 20);
+    check(&mut r, t.kind, small.code == conn::SEND_BLOCKED && t.client.output.len() == 0, b"a request without room");
+    let mut ordered = true;
+    for i in 0u32..32 {
+        let stream = open(&mut r, &k, &mut t, true);
+        if stream != 2 * i + 1 { ordered = false; }
+    }
+    let more = attempt(&mut r, &k, &mut t, &fields);
+    check(&mut r, t.kind, ordered && more == conn::SEND_LIMIT, b"33 streams");
+    let mut list = writer();
+    let first = answer();
+    let last = talk::trailer();
+    put(&mut list, &first);
+    put(&mut list, &last);
+    let reply = built(&mut list);
+    let head = respond(&k, &mut t, 1, &reply, true);
+    let got = events_of(&mut r, &k, &mut t, &head);
+    let next = client::request(&mut r, &k, &mut t.client, &fields, false, client::ROOM);
+    check(&mut r, t.kind, next.code == conn::SENT && next.stream == 65, b"a stream in the place of another");
+}
+
+fn invalid(r: &mut Report, k: &Coder, t: &mut Talk, fields: &[u8]) uses io, alloc {
+    let code = attempt(&mut r, &k, &mut t, &fields);
+    check(&mut r, t.kind, code == conn::SEND_INVALID, b"an invalid request was not refused");
+}
+
+fn invalid_requests(r: &mut Report, k: &Coder, t: &mut Talk) uses io, alloc {
+    let fields = talk::request();
+    let method = lists::at(&fields, 0);
+    let scheme = lists::at(&fields, method.end);
+    invalid(&mut r, &k, &mut t, &fields[method.end..fields.len()]);
+    let upper = talk::with(&fields, b"X-A", b"1");
+    invalid(&mut r, &k, &mut t, &upper);
+    let mut moved = writer();
+    put(&mut moved, &fields[scheme.end..fields.len()]);
+    put(&mut moved, &fields[0..scheme.end]);
+    let late = built(&mut moved);
+    invalid(&mut r, &k, &mut t, &late);
+    let connection = talk::with(&fields, b"connection", b"x");
+    invalid(&mut r, &k, &mut t, &connection);
+    let mut list = writer();
+    add(&mut list, b":method", b"GET");
+    add(&mut list, b":scheme", b"https");
+    add(&mut list, b":path", b"");
+    let empty = built(&mut list);
+    invalid(&mut r, &k, &mut t, &empty);
+}
+
+pub fn control(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::CONTROL);
+    pings(&mut r, &k, &mut t);
+    resets(&mut r, &k, &mut t);
+    server_leaves(&mut r, &k);
+    client_leaves(&mut r, &k);
+    let mut full = fresh(&mut r, &k, report::CONTROL);
+    all_streams(&mut r, &k, &mut full);
+    invalid_requests(&mut r, &k, &mut full);
+    flush(&mut r, &k, &mut full.client);
+    talk::faultless(&mut r, &full);
+}

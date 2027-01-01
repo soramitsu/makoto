@@ -199,21 +199,23 @@ default `target/toolchain`.
 
 ```sh
 cd formal/lean/audit/S1
-sh data_call.sh --snapshot --family vectors --work /path/to/new/folder --jobs 1
-sh data_call.sh --snapshot --family vectors --archive /path/to/new/folder
+sh data_call.sh --family vectors --work /path/to/new/folder --jobs 1
+sh data_call.sh --family vectors --archive /path/to/new/folder
 ```
 
 The [native replay](../../../native/raw_runs/src/packets.mkt) checks
-the original logs and constructs the complete report. `--snapshot`
-takes the proofs and the measured Rust sources from `99ee3e40` and the plan of the
-report from `64e4720f`. The programs, runs and changed validators come from the
-Makoto generator, interpreter and validator of this checkout. The report has a
-digest of each generated file, so it can only be reached with the bytes that the
-Rust generator wrote.
-The vectors report has SHA-256
-`27a345a526bf002082f4b322d36028586682f162dd18f802e0e42cebe45e4618`.
-For the published archive omit `--snapshot` and supply its matching
-source tree with `--sources ROOT`. The two digests are checked separately.
+the original logs and constructs the complete report. The digests of the
+generator, the interpreter and the validator stand beside the report.
+
+A Rust generator wrote these programs first. Its report on the proofs of
+`99ee3e40` with the plan of `64e4720f` has SHA-256
+`27a345a526bf002082f4b322d36028586682f162dd18f802e0e42cebe45e4618`
+and contains a digest of each generated file. On 2027-01-01 the files of the
+Makoto generator gave the same report. That comparison took over the lines on
+the rejected proofs, which were not run again, and did not run `leanchecker`.
+[counts.txt](../../../native/raw_runs/generate/counts.txt) and
+[controls.txt](../../../native/raw_runs/generate/controls.txt) keep digests of
+these files, and [the test](../../../native/raw_runs/generate/test.sh) compares them.
 
 `--work` replays all modules, also those of the earlier packets, and runs the
 comparisons and all controls. `--archive` needs no Lean.

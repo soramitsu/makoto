@@ -1,0 +1,1017 @@
+// Whether a candidate is at least as good as an original, on every input.
+//
+// THE CALLER has validated the program and discharged all of its proof
+// obligations, as for `equivalence`. A certificate is relative to the
+// relation that was given: predicates on the results and on the mutable
+// parameters, counts of Core statements that must not grow, a deadline in
+// such statements, and costs of a target. State that is not mentioned is
+// compared exactly. Costs are those of the given model, and nothing here
+// says anything about the time on a clock.
+//
+// The arguments of a predicate are the result of the original and that of
+// the candidate, optionally after all inputs. A predicate says that the
+// candidate is at least as good.
+use image::Image;
+use image::tag;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ONE;
+use eq_bdd::ZERO;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_frame::Frames;
+use eq_relation::Relation;
+use eq_relation::COUNTERS;
+use eq_report::Report;
+use eq_report::Answer;
+use eq_report::refused;
+use cm_work::Work;
+use core_types::append;
+use core_types::append_byte;
+use core_types::append_index;
+use core_types::put;
+use core_types::put_number;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::TY_BOOL;
+
+// ---- Requests --------------------------------------------------------------
+
+// BEHAVIORAL and STRICT take one predicate, the two forms for states none.
+// COST takes one metric. TIMED takes `deadline` and at most one predicate.
+// PARETO takes any predicates and metrics.
+pub const BEHAVIORAL: u64 = 0;
+pub const BEHAVIORAL_STATE: u64 = 1;
+pub const STRICT: u64 = 2;
+pub const STRICT_STATE: u64 = 3;
+pub const COST: u64 = 4;
+pub const TIMED: u64 = 5;
+pub const PARETO: u64 = 6;
+
+pub const NONE: u64 = 0;
+pub const PREORDER: u64 = 1;
+pub const PARTIAL_ORDER: u64 = 2;
+pub const TOTAL_PREORDER: u64 = 3;
+pub const TOTAL_ORDER: u64 = 4;
+
+pub struct Goal {
+    pub mode: u64,
+    pub predicates: Vec<u64>,
+    // Counters of `eq_relation`: STEPS, BRANCHES, WRITES, NANOSECONDS, ...
+    pub metrics: Vec<usize>,
+    pub deadline: u64,
+}
+
+#[derive(Copy)]
+pub struct Resources { pub nanoseconds: u64, pub memory_bytes: u64, pub allocations: u64, pub io_bytes: u64 }
+
+#[derive(Copy)]
+pub struct Limits { pub nanoseconds: Option<u64>, pub memory_bytes: Option<u64>, pub allocations: Option<u64>, pub io_bytes: Option<u64> }
+
+// The cost of every executed statement, and more for each call by the name
+// of the function. Memory counts all bytes, not the largest amount at once.
+pub struct ResourceModel {
+    pub target: Vec<u8>,
+    pub statement: Resources,
+    pub limits: Limits,
+    // Names one after another, the end of each, and four numbers for each.
+    // Later ones replace earlier ones with the same name. Use `add_call`.
+    pub names: Vec<u8>,
+    pub ends: Vec<usize>,
+    pub costs: Vec<u64>,
+}
+
+pub struct Options {
+    // Pairs of a parameter and the predicate for its final value.
+    pub states: Vec<u64>,
+    pub laws: u64,
+    pub deadline: Option<u64>,
+    // The candidate has to meet a deadline that the original misses.
+    pub improve: bool,
+    pub has_resources: bool,
+    pub resources: ResourceModel,
+    pub use_contracts: bool,
+    // Functions between the original and the candidate, in this order.
+    pub via: Vec<u64>,
+    // The digest of a policy that was reviewed before, in hexadecimal.
+    pub pinned: bool,
+    pub expected_policy: Vec<u8>,
+}
+
+pub fn add_call(m: &mut ResourceModel, name: &[u8], cost: Resources) uses alloc {
+    put(&mut m.names,&name);
+    let end = m.names.len();
+    append_index(&mut m.ends,end);
+    append(&mut m.costs,cost.nanoseconds);
+    append(&mut m.costs,cost.memory_bytes);
+    append(&mut m.costs,cost.allocations);
+    append(&mut m.costs,cost.io_bytes);
+}
+
+pub fn no_model() -> ResourceModel uses alloc {
+    let target: Vec<u8> = vec_new();
+    let names: Vec<u8> = vec_new();
+    let ends: Vec<usize> = vec_new();
+    let costs: Vec<u64> = vec_new();
+    let statement = Resources { nanoseconds: 0, memory_bytes: 0, allocations: 0, io_bytes: 0 };
+    let limits = Limits { nanoseconds: None, memory_bytes: None, allocations: None, io_bytes: None };
+    ResourceModel { target: target, statement: statement, limits: limits, names: names, ends: ends, costs: costs }
+}
+
+pub fn defaults() -> Options uses alloc {
+    let states: Vec<u64> = vec_new();
+    let resources = no_model();
+    let via: Vec<u64> = vec_new();
+    let policy: Vec<u8> = vec_new();
+    Options { states: states, laws: NONE, deadline: None, improve: false, has_resources: false, resources: resources, use_contracts: false,
+        via: via, pinned: false, expected_policy: policy }
+}
+
+// ---- Texts -----------------------------------------------------------------
+
+// The first reason counts. Every function here that answers None leaves one.
+fn fail(why: &mut Vec<u8>, text: &[u8]) uses alloc { if why.len() == 0 { put(&mut why,&text); } }
+
+fn name_of(p: &Image, id: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_name(&p,get(&p,eq_predicate::function(&p,id),FUNC_NAME),&mut out);
+    out
+}
+
+fn put_quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let json = eq_report::quoted(&text);
+    put(&mut out,&json);
+}
+
+// The digest of a policy is one of canonical JSON, which holds signed numbers
+// of 64 bits. Every number in `text` is written without a sign or a fraction.
+fn representable(text: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut inside = false;
+    let mut skip = false;
+    let mut size = 0u128;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if skip { skip = false; continue; }
+        if inside {
+            if c == 92 { skip = true; }
+            if c == 34 { inside = false; }
+            continue;
+        }
+        if c == 34 { inside = true; }
+        if c < 48 || c > 57 { continue; }
+        size = size*10+((c-48) as u128);
+        if i+1 < text.len() && text[i+1] >= 48 && text[i+1] <= 57 { continue; }
+        if size > 9223372036854775807 {
+            let mut reason: Vec<u8> = vec_new();
+            put(&mut reason,b"number `");
+            put_number(size as u64,&mut reason);
+            put(&mut reason,b"` is not a signed 64-bit integer; canonical JSON has no floats");
+            fail(&mut why,&reason);
+            return None;
+        }
+        size = 0;
+    }
+    Some(())
+}
+
+// Whether the text has only characters that Unicode calls white space.
+fn is_blank(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let c = text[at];
+        if c == 32 || (c >= 9 && c <= 13) { at += 1; continue; }
+        if at+1 >= text.len() { return false; }
+        let x = text[at+1];
+        if c == 194 && (x == 133 || x == 160) { at += 2; continue; }
+        if at+2 >= text.len() { return false; }
+        let y = text[at+2];
+        let ogham = c == 225 && x == 154 && y == 128;
+        let general = c == 226 && x == 128 && ((y >= 128 && y <= 138) || y == 168 || y == 169 || y == 175);
+        let medium = c == 226 && x == 129 && y == 159;
+        let ideographic = c == 227 && x == 128 && y == 128;
+        if !ogham && !general && !medium && !ideographic { return false; }
+        at += 3;
+    }
+    true
+}
+
+fn put_mode(mode: u64, out: &mut Vec<u8>) uses alloc {
+    if mode <= BEHAVIORAL_STATE { put(&mut out,b"behavioral"); return; }
+    if mode <= STRICT_STATE { put(&mut out,b"strict"); return; }
+    if mode == COST { put(&mut out,b"cost"); return; }
+    if mode == TIMED { put(&mut out,b"timed"); return; }
+    put(&mut out,b"pareto");
+}
+
+fn put_scope(mode: u64, out: &mut Vec<u8>) uses alloc {
+    if mode == BEHAVIORAL { put(&mut out,b"the specified outcome relation on every input"); return; }
+    if mode == STRICT { put(&mut out,b"the specified relation on every input and a strict improvement on at least one input"); return; }
+    if mode == STRICT_STATE { put(&mut out,b"equal results with a strict state improvement on at least one input"); return; }
+    if mode == BEHAVIORAL_STATE { put(&mut out,b"equal results on every input"); return; }
+    if mode == COST { put(&mut out,b"equal results with no increase in the selected cost on any input"); return; }
+    if mode == TIMED { put(&mut out,b"candidate completion within the Core step deadline and the required outcome relation on every input"); return; }
+    put(&mut out,b"no regression on any objective and a strict improvement on at least one input");
+}
+
+// ---- Plans -----------------------------------------------------------------
+
+// What has to hold between the two sides of every link, in the form of
+// `eq_relation`.
+struct Plan {
+    strict: bool,
+    improve: bool,
+    contracts: bool,
+    metrics: Vec<usize>,
+    has_deadline: bool,
+    deadline: u64,
+    predicates: Vec<u64>,
+    states: Vec<u64>,
+    resources: bool,
+    statement: Vec<u64>,
+    known: Vec<u8>,
+    charges: Vec<u64>,
+    limited: Vec<u8>,
+    limits: Vec<u64>,
+}
+
+fn copy_numbers(items: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..items.len() { append(&mut out,items[i]); }
+    out
+}
+
+fn copy_sizes(items: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..items.len() { append_index(&mut out,items[i]); }
+    out
+}
+
+fn copy_marks(items: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&items);
+    out
+}
+
+fn relation(plan: &Plan, left: u64, right: u64) -> Relation uses alloc {
+    let metrics = copy_sizes(&plan.metrics);
+    let predicates = copy_numbers(&plan.predicates);
+    let states = copy_numbers(&plan.states);
+    let statement = copy_numbers(&plan.statement);
+    let known = copy_marks(&plan.known);
+    let charges = copy_numbers(&plan.charges);
+    let limited = copy_marks(&plan.limited);
+    let limits = copy_numbers(&plan.limits);
+    let mut maximum: Vec<u64> = vec_new();
+    for _i in 0usize..2*COUNTERS { append(&mut maximum,0); }
+    let violation: Vec<u8> = vec_new();
+    Relation { active: true, strict: plan.strict, contracts: plan.contracts, metrics: metrics, has_deadline: plan.has_deadline, deadline: plan.deadline,
+        predicates: predicates, states: states, resources: plan.resources, statement: statement, known: known, charges: charges, limited: limited,
+        limits: limits, left: left, right: right, inputs: 0, covered: ZERO, improved: ZERO, recovered: ZERO, maximum: maximum, violated: false,
+        violation: violation }
+}
+
+fn param_type(p: &Image, func: u64, i: usize) -> u64 {
+    let local = get(&p,item(&p,get(&p,func,FUNC_PARAMS),i),PARAM_LOCAL) as usize;
+    get(&p,item(&p,get(&p,func,FUNC_LOCALS),local),LOCALDECL_TY)
+}
+
+// The marks of `eq_closure` for everything that a function calls.
+fn closure(p: &Image, id: u64, otherwise: &[u8], why: &mut Vec<u8>) -> Option<Vec<u64>> uses alloc {
+    let mut marks: Vec<u64> = vec_new();
+    let _found = add_marks(&p,id,&mut marks);
+    if marks.len() == 0 { fail(&mut why,&otherwise); return None; }
+    Some(marks)
+}
+
+fn add_marks(p: &Image, id: u64, out: &mut Vec<u64>) -> Option<()> uses alloc {
+    let marks = eq_closure::functions(&p,id)?;
+    for i in 0usize..marks.len() { append(&mut out,marks[i]); }
+    Some(())
+}
+
+// Twice the identity, plus one when the predicate takes the inputs first.
+// `opaque` marks everything that the compared functions call.
+fn predicate(p: &Image, entry: u64, id: u64, opaque: &[u64], ty: u64, why: &mut Vec<u8>) -> Option<u64> uses alloc {
+    let f = eq_predicate::function(&p,id);
+    if f == 0 { fail(&mut why,b"unknown refinement predicate"); return None; }
+    let params = get(&p,f,FUNC_PARAMS);
+    let inputs = len(&p,get(&p,entry,FUNC_PARAMS));
+    let wanted = len(&p,params) == inputs+2;
+    let mut fits = tag(&p,get(&p,f,FUNC_RET)) == TY_BOOL && len(&p,get(&p,f,FUNC_REQUIRES)) == 0 && (wanted || len(&p,params) == 2);
+    for i in 0usize..len(&p,params) {
+        let mode = get(&p,item(&p,params,i),PARAM_MODE);
+        if mode != PARAMMODE_VALUE && mode != PARAMMODE_REF { fits = false; }
+        let mut expected = ty;
+        if wanted && i < inputs { expected = param_type(&p,entry,i); }
+        if !core_types::same_type(&p,param_type(&p,f,i),expected) { fits = false; }
+    }
+    if !fits {
+        let mut text = name_of(&p,id);
+        put(&mut text,b" must accept read-only (original, candidate) results, optionally preceded by the shared inputs, and return bool without preconditions");
+        fail(&mut why,&text);
+        return None;
+    }
+    let called = closure(&p,id,b"refinement predicates must be pure and total",&mut why)?;
+    for i in 0usize..called.len() {
+        if called[i] == 1 && opaque[i] == 1 {
+            fail(&mut why,b"a predicate cannot call the compared entries or their opaque dependencies");
+            return None;
+        }
+    }
+    Some(2*id+(if wanted { 1u64 } else { 0u64 }))
+}
+
+// Whether one of the numbers at 0, `step`, 2 times `step` ... is there twice.
+fn has_twice(items: &[u64], step: usize) -> bool {
+    let count = items.len()/step;
+    for i in 0usize..count {
+        for j in 0usize..i { if items[i*step] == items[j*step] { return true; } }
+    }
+    false
+}
+
+fn put_limit(plan: &mut Plan, metric: usize, most: Option<u64>) {
+    match most {
+        Some(n) => {
+            plan.limited[metric] = 1;
+            plan.limits[metric] = n;
+        },
+        None => {},
+    }
+}
+
+fn is_limit(most: Option<u64>) -> bool { match most { Some(_) => true, None => false, } }
+
+fn has_limit(l: Limits) -> bool {
+    is_limit(l.nanoseconds) || is_limit(l.memory_bytes) || is_limit(l.allocations) || is_limit(l.io_bytes)
+}
+
+// The last call with the name of a function, or the number of calls.
+fn call_named(m: &ResourceModel, name: &[u8]) -> usize {
+    let mut found = m.ends.len();
+    let mut start = 0usize;
+    for i in 0usize..m.ends.len() {
+        let end = m.ends[i];
+        if end-start == name.len() && std::byte_index::compare(&m.names[start..end],&name) == 0 { found = i; }
+        start = end;
+    }
+    found
+}
+
+fn put_costs(plan: &mut Plan, p: &Image, m: &ResourceModel) uses alloc {
+    append(&mut plan.statement,m.statement.nanoseconds);
+    append(&mut plan.statement,m.statement.memory_bytes);
+    append(&mut plan.statement,m.statement.allocations);
+    append(&mut plan.statement,m.statement.io_bytes);
+    for id in 0usize..len(&p,get(&p,p.root,PROGRAM_FNS)) {
+        let name = name_of(&p,id as u64);
+        let found = call_named(&m,&name);
+        let named = found < m.ends.len();
+        append_byte(&mut plan.known,if named { 1u8 } else { 0u8 });
+        for i in 0usize..4 {
+            let mut cost = 0u64;
+            if named { cost = m.costs[4*found+i]; }
+            append(&mut plan.charges,cost);
+        }
+    }
+    put_limit(&mut plan,eq_relation::NANOSECONDS,m.limits.nanoseconds);
+    put_limit(&mut plan,eq_relation::MEMORY_BYTES,m.limits.memory_bytes);
+    put_limit(&mut plan,eq_relation::ALLOCATIONS,m.limits.allocations);
+    put_limit(&mut plan,eq_relation::IO_BYTES,m.limits.io_bytes);
+}
+
+// The parts of a goal that belong to its mode. The reference has a type for
+// this. Here it is a check with the text of its command.
+fn well_formed(goal: &Goal) -> bool {
+    let predicates = goal.predicates.len();
+    let metrics = goal.metrics.len();
+    for i in 0usize..metrics { if goal.metrics[i] >= COUNTERS { return false; } }
+    if goal.mode == BEHAVIORAL || goal.mode == STRICT { return predicates == 1 && metrics == 0; }
+    if goal.mode == BEHAVIORAL_STATE || goal.mode == STRICT_STATE { return predicates == 0 && metrics == 0; }
+    if goal.mode == COST { return predicates == 0 && metrics == 1; }
+    if goal.mode == TIMED { return predicates <= 1 && metrics == 0; }
+    goal.mode == PARETO
+}
+
+fn plan_for(p: &Image, original: u64, goal: &Goal, options: &Options, opaque: &[u64], why: &mut Vec<u8>) -> Option<Plan> uses alloc {
+    let entry = eq_predicate::function(&p,original);
+    let states = options.states.len()/2;
+    if (goal.mode == BEHAVIORAL_STATE || goal.mode == STRICT_STATE) && states == 0 {
+        fail(&mut why,b"a state comparison needs a mutable predicate");
+        return None;
+    }
+    if goal.mode == PARETO && goal.predicates.len()+goal.metrics.len()+states < 2 {
+        fail(&mut why,b"Pareto refinement needs at least two distinct objectives");
+        return None;
+    }
+    let mut has_deadline = goal.mode == TIMED;
+    let mut deadline = goal.deadline;
+    match options.deadline {
+        Some(n) => {
+            if has_deadline { fail(&mut why,b"duplicate deadline"); return None; }
+            has_deadline = true;
+            deadline = n;
+        },
+        None => {},
+    }
+    if (has_deadline && deadline == 0) || (options.improve && !has_deadline) {
+        fail(&mut why,b"the deadline must be positive");
+        return None;
+    }
+    let mut kinds: Vec<u64> = vec_new();
+    let mut priced = false;
+    for i in 0usize..goal.metrics.len() {
+        append(&mut kinds,goal.metrics[i] as u64);
+        if goal.metrics[i] >= eq_relation::NANOSECONDS { priced = true; }
+    }
+    if has_twice(&goal.predicates,1) || has_twice(&kinds,1) || has_twice(&options.states,2) {
+        fail(&mut why,b"duplicate refinement objective");
+        return None;
+    }
+    if options.has_resources {
+        if is_blank(&options.resources.target) || options.resources.statement.nanoseconds == 0
+            || (!priced && !has_limit(options.resources.limits)) {
+            fail(&mut why,b"resource model needs a target, positive statement time and a resource metric or limit");
+            return None;
+        }
+    } else if priced {
+        fail(&mut why,b"resource metrics require a target resource model");
+        return None;
+    }
+    let metrics = copy_sizes(&goal.metrics);
+    let predicates: Vec<u64> = vec_new();
+    let by_parameter: Vec<u64> = vec_new();
+    let statement: Vec<u64> = vec_new();
+    let known: Vec<u8> = vec_new();
+    let charges: Vec<u64> = vec_new();
+    let limited: Vec<u8> = vec_new();
+    let limits: Vec<u64> = vec_new();
+    let strict = goal.mode == STRICT || goal.mode == STRICT_STATE || goal.mode == PARETO;
+    let mut plan = Plan { strict: strict, improve: options.improve, contracts: options.use_contracts, metrics: metrics, has_deadline: has_deadline,
+        deadline: deadline, predicates: predicates, states: by_parameter, resources: options.has_resources, statement: statement, known: known,
+        charges: charges, limited: limited, limits: limits };
+    for _i in 0usize..COUNTERS {
+        append_byte(&mut plan.limited,0);
+        append(&mut plan.limits,0);
+    }
+    let params = get(&p,entry,FUNC_PARAMS);
+    for _i in 0usize..len(&p,params) { append(&mut plan.states,0); }
+    for i in 0usize..states {
+        let at = options.states[2*i] as usize;
+        let mut mutable = false;
+        if at < len(&p,params) { mutable = get(&p,item(&p,params,at),PARAM_MODE) == PARAMMODE_REFMUT; }
+        if !mutable {
+            let mut text: Vec<u8> = vec_new();
+            put(&mut text,b"parameter ");
+            put_number(at as u64,&mut text);
+            put(&mut text,b" is not mutable");
+            fail(&mut why,&text);
+            return None;
+        }
+        let one = predicate(&p,entry,options.states[2*i+1],&opaque,param_type(&p,entry,at),&mut why)?;
+        plan.states[at] = one+1;
+    }
+    for i in 0usize..goal.predicates.len() {
+        let one = predicate(&p,entry,goal.predicates[i],&opaque,get(&p,entry,FUNC_RET),&mut why)?;
+        append(&mut plan.predicates,one);
+    }
+    if options.has_resources { put_costs(&mut plan,&p,&options.resources); }
+    Some(plan)
+}
+
+// ---- Laws ------------------------------------------------------------------
+
+// Three arbitrary values, the list of the inputs, and the list of all.
+#[derive(Copy)]
+struct Triple { inputs: u64, x: Value, y: Value, z: Value, all: u64 }
+
+// Where a predicate holds for a pair of values.
+fn holds(cx: &mut Checker, fs: &mut Frames, p: &Image, code: u64, inputs: u64, a: Value, b: Value) -> Option<usize> uses alloc {
+    let args = eq_relation::arguments(&mut cx,inputs,code%2 == 1,a,b)?;
+    eq_predicate::evaluate(&mut cx,&mut fs,&p,code/2,ONE,args)
+}
+
+fn broken(cx: &mut Checker, p: &Image, code: u64, t: Triple, bad: usize, law: &[u8], why: &mut Vec<u8>) uses alloc {
+    let mut text = name_of(&p,code/2);
+    put(&mut text,b" fails ");
+    put(&mut text,&law);
+    put(&mut text,b" (shared inputs followed by x, y, z)");
+    eq_relation::explain(&mut cx,&p,bad,t.all,&mut text);
+    fail(&mut why,&text);
+}
+
+// Check the laws of one predicate. `xy` is where it holds for x and y.
+fn lawful(cx: &mut Checker, fs: &mut Frames, p: &Image, code: u64, t: Triple, xy: usize, laws: u64, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let xx = holds(&mut cx,&mut fs,&p,code,t.inputs,t.x,t.x)?;
+    if xx != ONE {
+        let bad = eq_bdd::not(&mut cx.bdd,xx)?;
+        broken(&mut cx,&p,code,t,bad,b"reflexivity",&mut why);
+        return None;
+    }
+    let yz = holds(&mut cx,&mut fs,&p,code,t.inputs,t.y,t.z)?;
+    let xz = holds(&mut cx,&mut fs,&p,code,t.inputs,t.x,t.z)?;
+    let premise = eq_bdd::and(&mut cx.bdd,xy,yz)?;
+    let no = eq_bdd::not(&mut cx.bdd,xz)?;
+    let gap = eq_bdd::and(&mut cx.bdd,premise,no)?;
+    if gap != ZERO {
+        broken(&mut cx,&p,code,t,gap,b"transitivity",&mut why);
+        return None;
+    }
+    if laws == PREORDER { return Some(()); }
+    let yx = holds(&mut cx,&mut fs,&p,code,t.inputs,t.y,t.x)?;
+    if laws == PARTIAL_ORDER || laws == TOTAL_ORDER {
+        let tied = eq_bdd::and(&mut cx.bdd,xy,yx)?;
+        let same = eq_value::equal_guard(&mut cx,&p,tied,t.x,t.y)?;
+        let bad = eq_bdd::xor(&mut cx.bdd,tied,same)?;
+        if bad != ZERO {
+            broken(&mut cx,&p,code,t,bad,b"antisymmetry",&mut why);
+            return None;
+        }
+    }
+    if laws == TOTAL_ORDER || laws == TOTAL_PREORDER {
+        let comparable = eq_bdd::or(&mut cx.bdd,xy,yx)?;
+        if comparable != ONE {
+            let bad = eq_bdd::not(&mut cx.bdd,comparable)?;
+            broken(&mut cx,&p,code,t,bad,b"totality",&mut why);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn duplicate(p: &Image, one: u64, other: u64, why: &mut Vec<u8>) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"duplicate Pareto objectives ");
+    let first = name_of(&p,one/2);
+    put(&mut text,&first);
+    put(&mut text,b" and ");
+    let second = name_of(&p,other/2);
+    put(&mut text,&second);
+    put(&mut text,b" agree on every input and outcome pair");
+    fail(&mut why,&text);
+}
+
+// Check predicates on all values of one type, also on those that no
+// function returns. Two that agree everywhere are one objective: equal
+// conditions have equal numbers in a diagram, whatever the bodies are.
+fn domain(cx: &mut Checker, fs: &mut Frames, p: &Image, before: &[u64], ty: u64, codes: &[u64], laws: u64, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let x = eq_value::fresh(&mut cx,&p,ty)?;
+    let y = eq_value::fresh(&mut cx,&p,ty)?;
+    let z = eq_value::fresh(&mut cx,&p,ty)?;
+    let inputs = eq_value::list(&mut cx,&before)?;
+    let mut all = copy_numbers(&before);
+    eq_value::put(&mut all,x);
+    eq_value::put(&mut all,y);
+    eq_value::put(&mut all,z);
+    let shown = eq_value::list(&mut cx,&all)?;
+    let t = Triple { inputs: inputs, x: x, y: y, z: z, all: shown };
+    cx.coordinates = cx.inputs;
+    let mut roots: Vec<usize> = vec_new();
+    for i in 0usize..codes.len() {
+        let xy = holds(&mut cx,&mut fs,&p,codes[i],t.inputs,t.x,t.y)?;
+        for j in 0usize..i {
+            if roots[j] == xy { duplicate(&p,codes[j],codes[i],&mut why); return None; }
+        }
+        append_index(&mut roots,xy);
+        if laws != NONE { lawful(&mut cx,&mut fs,&p,codes[i],t,xy,laws,&mut why)?; }
+    }
+    Some(())
+}
+
+// All predicates share one diagram. The answer is its number of nodes.
+fn check_laws(p: &Image, entry: u64, plan: &Plan, options: &Options, laws: u64, why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let mut cx = eq_value::open()?;
+    let mut fs = eq_frame::open();
+    let mut before: Vec<u64> = vec_new();
+    let params = len(&p,get(&p,entry,FUNC_PARAMS));
+    for i in 0usize..params {
+        let v = eq_value::fresh(&mut cx,&p,param_type(&p,entry,i))?;
+        eq_value::put(&mut before,v);
+    }
+    if plan.predicates.len() > 0 {
+        domain(&mut cx,&mut fs,&p,&before,get(&p,entry,FUNC_RET),&plan.predicates,laws,&mut why)?;
+    }
+    if laws != NONE {
+        for i in 0usize..options.states.len()/2 {
+            let at = options.states[2*i] as usize;
+            let one = [plan.states[at]-1];
+            domain(&mut cx,&mut fs,&p,&before,param_type(&p,entry,at),&one,laws,&mut why)?;
+        }
+    }
+    Some(eq_bdd::nodes(&cx.bdd))
+}
+
+// The member about the laws. It is null when nothing had to be checked.
+fn law_evidence(p: &Image, entry: u64, plan: &Plan, options: &Options, laws: u64, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if laws == NONE && plan.predicates.len() < 2 { put(&mut out,b"null"); return Some(out); }
+    let checked = check_laws(&p,entry,&plan,&options,laws,&mut why);
+    match checked {
+        Some(nodes) => {
+            let mut r = eq_report::open();
+            eq_report::string(&mut r,b"domain",b"all");
+            eq_report::number(&mut r,b"distinct_result_relations",plan.predicates.len());
+            eq_report::number(&mut r,b"decision_nodes",nodes);
+            let text = eq_report::object(&r);
+            return Some(text);
+        },
+        None => {},
+    }
+    fail(&mut why,b"unable to check relation laws or distinguish objectives on the full domain");
+    None
+}
+
+// ---- Links -----------------------------------------------------------------
+
+fn put_counters(costs: &[u64], from: usize, resources: bool) -> Vec<u8> uses alloc {
+    let mut r = eq_report::open();
+    eq_report::number(&mut r,b"steps",costs[from+eq_relation::STEPS] as usize);
+    eq_report::number(&mut r,b"writes",costs[from+eq_relation::WRITES] as usize);
+    eq_report::number(&mut r,b"branches",costs[from+eq_relation::BRANCHES] as usize);
+    if resources {
+        eq_report::number(&mut r,b"nanoseconds",costs[from+eq_relation::NANOSECONDS] as usize);
+        eq_report::number(&mut r,b"memory_bytes",costs[from+eq_relation::MEMORY_BYTES] as usize);
+        eq_report::number(&mut r,b"allocations",costs[from+eq_relation::ALLOCATIONS] as usize);
+        eq_report::number(&mut r,b"io_bytes",costs[from+eq_relation::IO_BYTES] as usize);
+    }
+    eq_report::object(&r)
+}
+
+// Add an input that lies in `guard` for every reply of an opaque helper.
+// None when there is no such input. One link of a chain is enough, so
+// `decide` judges that.
+fn put_witness(r: &mut Report, cx: &mut Checker, p: &Image, guard: usize, inputs: u64, key: &[u8]) -> Option<()> uses alloc {
+    let coordinates = cx.coordinates;
+    let bits = eq_bdd::entry_witness(&mut cx.bdd,guard,coordinates)?;
+    let mut w = eq_report::open();
+    eq_report::string(&mut w,b"encoding",b"core-input-bits-v1");
+    eq_report::member(&mut w,b"inputs",b"null");
+    let shown = eq_relation::values(&cx,&p,inputs,&bits);
+    match shown { Some(text) => { eq_report::member(&mut w,b"inputs",&text); }, None => {}, }
+    let mut list: Vec<u8> = vec_new();
+    append_byte(&mut list,91);
+    for i in 0usize..bits.len() {
+        if i > 0 { append_byte(&mut list,44); }
+        append_byte(&mut list,91);
+        put_number(bits[i].slot,&mut list);
+        append_byte(&mut list,44);
+        put_number(bits[i].bit as u64,&mut list);
+        append_byte(&mut list,93);
+    }
+    append_byte(&mut list,93);
+    eq_report::member(&mut w,b"set_bits",&list);
+    let text = eq_report::object(&w);
+    eq_report::member(&mut r,&key,&text);
+    Some(())
+}
+
+fn unproved(p: &Image, a: u64, b: u64, r: &Relation, why: &mut Vec<u8>) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"refinement unproved (");
+    let first = name_of(&p,a);
+    put(&mut text,&first);
+    // An arrow, U+2192, between spaces.
+    let arrow = [32u8,226u8,134u8,146u8,32u8];
+    put(&mut text,&arrow);
+    let second = name_of(&p,b);
+    put(&mut text,&second);
+    put(&mut text,b"): ");
+    if r.violated { put(&mut text,&r.violation); } else { put(&mut text,b"unsupported execution or the proof budget was exhausted"); }
+    fail(&mut why,&text);
+}
+
+fn executed(cx: &mut Checker, r: &mut Relation, p: &Image, a: u64, b: u64) -> bool uses alloc {
+    let nothing: Vec<u8> = vec_new();
+    let done = eq_semantic::execute(&mut cx,&mut r,&p,a,b,eq_semantic::FULL,&nothing);
+    match done { Some(_) => true, None => false, }
+}
+
+// Prove one link and report it. `contracts` collects the digests of the
+// contracts that took the place of a helper.
+fn link(w: &mut Work, p: &Image, a: u64, b: u64, plan: &Plan, contracts: &mut Report, why: &mut Vec<u8>) -> Option<Report> uses alloc {
+    let mut cx = eq_value::open()?;
+    let mut r = relation(&plan,a,b);
+    let done = executed(&mut cx,&mut r,&p,a,b);
+    if !done { unproved(&p,a,b,&r,&mut why); return None; }
+    if r.covered != ONE { fail(&mut why,b"refinement unproved: incomplete return coverage"); return None; }
+    let mut out = eq_report::open();
+    if plan.contracts {
+        let mut own = eq_report::open();
+        for i in 0usize..cx.contract_count {
+            let hash = eq_contract::digest(&w.s,&p,eq_predicate::function(&p,cx.contracts[i]))?;
+            let name = name_of(&p,cx.contracts[i]);
+            eq_report::string(&mut own,&name,&hash);
+        }
+        let text = eq_report::object(&own);
+        eq_report::member(&mut out,b"contract_digests",&text);
+        eq_report::extend(&mut contracts,&own);
+    }
+    if plan.strict {
+        let _found = put_witness(&mut out,&mut cx,&p,r.improved,r.inputs,b"strict_witness");
+    }
+    if plan.improve {
+        let _found = put_witness(&mut out,&mut cx,&p,r.recovered,r.inputs,b"deadline_witness");
+    }
+    if plan.metrics.len() > 0 || plan.has_deadline || plan.resources {
+        if plan.resources { eq_report::string(&mut out,b"cost_model",b"conditional-target-costs-v1"); }
+        else { eq_report::string(&mut out,b"cost_model",b"core-entry-statements-v1"); }
+        // After a summarized loop the counters are not those of a run.
+        if cx.loops == 0 {
+            let old_costs = put_counters(&r.maximum,0,plan.resources);
+            eq_report::member(&mut out,b"teacher_maximum",&old_costs);
+            let new_costs = put_counters(&r.maximum,COUNTERS,plan.resources);
+            eq_report::member(&mut out,b"candidate_maximum",&new_costs);
+        }
+    }
+    equivalence::put_execution(&mut out,&cx,&p);
+    let from = name_of(&p,a);
+    eq_report::string(&mut out,b"from",&from);
+    let to = name_of(&p,b);
+    eq_report::string(&mut out,b"to",&to);
+    Some(out)
+}
+
+// ---- Policies --------------------------------------------------------------
+
+fn put_digest(out: &mut Vec<u8>, w: &mut Work, p: &Image, id: u64) -> Option<()> uses alloc {
+    let bytes = cm_model::contract(&mut w,&p,id)?;
+    let hash = image::core_digest(&bytes)?;
+    put(&mut out,&hash);
+    Some(())
+}
+
+// The digest of the executable closure of a function, in hexadecimal.
+fn model(w: &mut Work, p: &Image, id: u64, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let _found = put_digest(&mut out,&mut w,&p,id);
+    if out.len() == 0 { fail(&mut why,b"missing rooted Core model"); return None; }
+    Some(out)
+}
+
+fn put_resources(cost: Resources) -> Vec<u8> uses alloc {
+    let mut r = eq_report::open();
+    eq_report::number(&mut r,b"nanoseconds",cost.nanoseconds as usize);
+    eq_report::number(&mut r,b"memory_bytes",cost.memory_bytes as usize);
+    eq_report::number(&mut r,b"allocations",cost.allocations as usize);
+    eq_report::number(&mut r,b"io_bytes",cost.io_bytes as usize);
+    eq_report::object(&r)
+}
+
+fn put_most(r: &mut Report, name: &[u8], most: Option<u64>) uses alloc {
+    match most {
+        Some(n) => { eq_report::number(&mut r,&name,n as usize); },
+        None => { eq_report::member(&mut r,&name,b"null"); },
+    }
+}
+
+fn model_text(m: &ResourceModel) -> Vec<u8> uses alloc {
+    let mut r = eq_report::open();
+    eq_report::string(&mut r,b"target",&m.target);
+    let statement = put_resources(m.statement);
+    eq_report::member(&mut r,b"statement",&statement);
+    let mut calls = eq_report::open();
+    let mut start = 0usize;
+    for i in 0usize..m.ends.len() {
+        let end = m.ends[i];
+        let one = Resources { nanoseconds: m.costs[4*i], memory_bytes: m.costs[4*i+1], allocations: m.costs[4*i+2], io_bytes: m.costs[4*i+3] };
+        let cost = put_resources(one);
+        eq_report::member(&mut calls,&m.names[start..end],&cost);
+        start = end;
+    }
+    let all = eq_report::object(&calls);
+    eq_report::member(&mut r,b"calls",&all);
+    let mut limits = eq_report::open();
+    put_most(&mut limits,b"nanoseconds",m.limits.nanoseconds);
+    put_most(&mut limits,b"memory_bytes",m.limits.memory_bytes);
+    put_most(&mut limits,b"allocations",m.limits.allocations);
+    put_most(&mut limits,b"io_bytes",m.limits.io_bytes);
+    let most = eq_report::object(&limits);
+    eq_report::member(&mut r,b"limits",&most);
+    eq_report::object(&r)
+}
+
+fn put_metrics(r: &mut Report, metrics: &[usize]) uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,91);
+    for i in 0usize..metrics.len() {
+        if i > 0 { append_byte(&mut out,44); }
+        append_byte(&mut out,34);
+        core_types::put_word(b"steps branches writes nanoseconds memory_bytes allocations io_bytes",metrics[i] as u64,&mut out);
+        append_byte(&mut out,34);
+    }
+    append_byte(&mut out,93);
+    eq_report::member(&mut r,b"metrics",&out);
+}
+
+// The members about the predicates and the functions between the ends, with
+// the digest of each.
+fn put_parts(r: &mut Report, w: &mut Work, p: &Image, goal: &Goal, options: &Options, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let mut digests: Vec<u8> = vec_new();
+    append_byte(&mut names,91);
+    append_byte(&mut digests,91);
+    for i in 0usize..goal.predicates.len() {
+        if i > 0 {
+            append_byte(&mut names,44);
+            append_byte(&mut digests,44);
+        }
+        let name = name_of(&p,goal.predicates[i]);
+        put_quoted(&mut names,&name);
+        let hash = model(&mut w,&p,goal.predicates[i],&mut why)?;
+        put_quoted(&mut digests,&hash);
+    }
+    append_byte(&mut names,93);
+    append_byte(&mut digests,93);
+    eq_report::member(&mut r,b"predicates",&names);
+    eq_report::member(&mut r,b"predicate_digests",&digests);
+    let mut states: Vec<u8> = vec_new();
+    append_byte(&mut states,91);
+    for i in 0usize..options.states.len()/2 {
+        if i > 0 { append_byte(&mut states,44); }
+        let mut one = eq_report::open();
+        let hash = model(&mut w,&p,options.states[2*i+1],&mut why)?;
+        eq_report::string(&mut one,b"digest",&hash);
+        eq_report::number(&mut one,b"parameter",options.states[2*i] as usize);
+        let name = name_of(&p,options.states[2*i+1]);
+        eq_report::string(&mut one,b"predicate",&name);
+        let text = eq_report::object(&one);
+        put(&mut states,&text);
+    }
+    append_byte(&mut states,93);
+    eq_report::member(&mut r,b"state_predicates",&states);
+    let mut via: Vec<u8> = vec_new();
+    append_byte(&mut via,91);
+    for i in 0usize..options.via.len() {
+        if i > 0 { append_byte(&mut via,44); }
+        let mut one = eq_report::open();
+        let hash = model(&mut w,&p,options.via[i],&mut why)?;
+        eq_report::string(&mut one,b"digest",&hash);
+        let name = name_of(&p,options.via[i]);
+        eq_report::string(&mut one,b"entry",&name);
+        let text = eq_report::object(&one);
+        put(&mut via,&text);
+    }
+    append_byte(&mut via,93);
+    eq_report::member(&mut r,b"via",&via);
+    Some(())
+}
+
+// The other members of a policy. It names everything that the caller asked
+// for, and the original, but only the name of the candidate.
+fn put_request(r: &mut Report, w: &mut Work, p: &Image, original: u64, candidate: u64, goal: &Goal, options: &Options, plan: &Plan, laws: u64, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut method: Vec<u8> = vec_new();
+    put(&mut method,b"core-");
+    put_mode(goal.mode,&mut method);
+    put(&mut method,b"-refinement-v2");
+    eq_report::string(&mut r,b"method",&method);
+    let first = name_of(&p,original);
+    eq_report::string(&mut r,b"original",&first);
+    let hash = model(&mut w,&p,original,&mut why)?;
+    eq_report::string(&mut r,b"original_digest",&hash);
+    let last = name_of(&p,candidate);
+    eq_report::string(&mut r,b"candidate",&last);
+    put_metrics(&mut r,&goal.metrics);
+    if plan.has_deadline { eq_report::number(&mut r,b"deadline",plan.deadline as usize); }
+    else { eq_report::member(&mut r,b"deadline",b"null"); }
+    if options.improve { eq_report::string(&mut r,b"deadline_policy",b"improve"); }
+    else { eq_report::string(&mut r,b"deadline_policy",b"meet"); }
+    if options.has_resources {
+        let text = model_text(&options.resources);
+        eq_report::member(&mut r,b"resources",&text);
+    } else { eq_report::member(&mut r,b"resources",b"null"); }
+    if options.use_contracts { eq_report::member(&mut r,b"use_contracts",b"true"); }
+    else { eq_report::member(&mut r,b"use_contracts",b"false"); }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(b"none preorder partial-order total-preorder total-order",laws,&mut name);
+    eq_report::string(&mut r,b"laws",&name);
+    Some(())
+}
+
+// Whether the policy is the one that was reviewed.
+fn is_expected(pin: &[u8], hash: &[u8]) -> bool {
+    let mut start = 0usize;
+    if pin.len() >= 7 { if std::byte_index::compare(&pin[0..7],b"sha256:") == 0 { start = 7; } }
+    pin.len()-start == hash.len() && std::byte_index::compare(&pin[start..pin.len()],&hash) == 0
+}
+
+// ---- Proofs ----------------------------------------------------------------
+
+fn keep_first(out: &mut Report, one: &Report, key: &[u8]) uses alloc {
+    if eq_report::has(&out,&key) || !eq_report::has(&one,&key) { return; }
+    let mut value: Vec<u8> = vec_new();
+    eq_report::put_value(&one,&key,&mut value);
+    eq_report::member(&mut out,&key,&value);
+}
+
+// The report of a refinement after every link was proved, or None and the
+// reason in `why`.
+fn decide(p: &Image, original: u64, candidate: u64, goal: &Goal, options: &Options, why: &mut Vec<u8>) -> Option<Report> uses alloc {
+    if !well_formed(&goal) { fail(&mut why,b"invalid refinement request"); return None; }
+    let mut chain: Vec<u64> = vec_new();
+    append(&mut chain,original);
+    for i in 0usize..options.via.len() { append(&mut chain,options.via[i]); }
+    append(&mut chain,candidate);
+    let mut opaque: Vec<u64> = vec_new();
+    for i in 0usize..chain.len() {
+        for j in 0usize..i {
+            if chain[i] == chain[j] { fail(&mut why,b"refinement needs distinct entries"); return None; }
+        }
+        let signature = equivalence::matching_signature(&p,original,chain[i]);
+        if !signature.ok { fail(&mut why,&signature.text); return None; }
+        let called = closure(&p,chain[i],b"refinement requires pure, total entry closures",&mut why)?;
+        for j in 0usize..called.len() {
+            if i == 0 { append(&mut opaque,0); }
+            if called[j] == 1 { opaque[j] = 1u64; }
+        }
+    }
+    let plan = plan_for(&p,original,&goal,&options,&opaque,&mut why)?;
+    let entry = eq_predicate::function(&p,original);
+    let related = plan.predicates.len() > 0 || options.states.len() > 0;
+    let laws = if options.laws == NONE && chain.len() > 2 && related { PREORDER } else { options.laws };
+    if laws != NONE && !related { fail(&mut why,b"order laws require a predicate"); return None; }
+    let evidence = law_evidence(&p,entry,&plan,&options,laws,&mut why)?;
+    let mut w = cm_work::open()?;
+    let mut policy = eq_report::open();
+    put_parts(&mut policy,&mut w,&p,&goal,&options,&mut why)?;
+
+    // Every link uses the same plan and the same inputs. Preorders are
+    // transitive for fixed inputs, so a gain in one link stays one. Only the
+    // original can miss a deadline.
+    let mut out = eq_report::open();
+    let mut links: Vec<u8> = vec_new();
+    let mut contracts = eq_report::open();
+    append_byte(&mut links,91);
+    for i in 1usize..chain.len() {
+        let one = link(&mut w,&p,chain[i-1],chain[i],&plan,&mut contracts,&mut why)?;
+        if chain.len() == 2 { eq_report::extend(&mut out,&one); continue; }
+        if i > 1 { append_byte(&mut links,44); }
+        let text = eq_report::object(&one);
+        put(&mut links,&text);
+        keep_first(&mut out,&one,b"strict_witness");
+        keep_first(&mut out,&one,b"deadline_witness");
+    }
+    append_byte(&mut links,93);
+    if chain.len() > 2 { eq_report::member(&mut out,b"composition",&links); }
+    if plan.strict && !eq_report::has(&out,b"strict_witness") {
+        fail(&mut why,b"strict_witness unproved: no input was certified to improve independently of opaque replies");
+        return None;
+    }
+    if plan.improve && !eq_report::has(&out,b"deadline_witness") {
+        fail(&mut why,b"deadline_witness unproved: no input was certified to improve independently of opaque replies");
+        return None;
+    }
+
+    put_request(&mut policy,&mut w,&p,original,candidate,&goal,&options,&plan,laws,&mut why)?;
+    let used = eq_report::object(&contracts);
+    eq_report::member(&mut policy,b"contract_digests",&used);
+    let policy_text = eq_report::object(&policy);
+    representable(&policy_text,&mut why)?;
+    let hash = image::core_digest(&policy_text)?;
+    if options.pinned && !is_expected(&options.expected_policy,&hash) {
+        fail(&mut why,b"refinement policy digest differs from the trusted policy");
+        return None;
+    }
+
+    eq_report::extend(&mut out,&policy);
+    eq_report::string(&mut out,b"policy_digest",&hash);
+    eq_report::member(&mut out,b"law_evidence",&evidence);
+    eq_report::string(&mut out,b"domain",b"all");
+    let mut kind: Vec<u8> = vec_new();
+    put_mode(goal.mode,&mut kind);
+    eq_report::string(&mut out,b"mode",&kind);
+    let mut scope: Vec<u8> = vec_new();
+    put_scope(goal.mode,&mut scope);
+    if options.states.len() == 0 { put(&mut scope,b", preserving all mutable post-states"); }
+    else { put(&mut scope,b", checking the specified mutable predicates and preserving every other mutable post-state"); }
+    eq_report::string(&mut out,b"scope",&scope);
+    let mutable = equivalence::mutable_parameters(&p,entry);
+    eq_report::member(&mut out,b"mutable_parameters",&mutable);
+    if goal.predicates.len() == 0 { eq_report::string(&mut out,b"result_comparison",b"equal"); }
+    else { eq_report::string(&mut out,b"result_comparison",b"predicates"); }
+    Some(out)
+}
+
+// Compare the functions with the identities `original` and `candidate`. The
+// answer is a certificate or the text of a refusal.
+pub fn prove(p: &Image, original: u64, candidate: u64, goal: &Goal, options: &Options) -> Answer uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    // The only certificates of this module, each from a report that exists
+    // because every link and every law was decided.
+    let decided = decide(&p,original,candidate,&goal,&options,&mut why);
+    match decided { Some(r) => { return eq_report::proved(&r); }, None => {}, }
+    fail(&mut why,b"refinement unproved: out of memory");
+    refused(&why)
+}

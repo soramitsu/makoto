@@ -1,0 +1,226 @@
+use learn_extrema_features::describe;
+use learn_extrema_key::number;
+use learn_extrema_pilot::{candidate, gather, lowest, regress, settle};
+use learn_extrema_series::finish;
+use learn_extrema_types::lost;
+use learn_failure::{put, refuse};
+use ml_error::Error;
+use ml_real::max;
+
+/// The means of the domains.
+fn domain_means(domains: &[Vec<Group>]) -> Result<Vec<Group>, Failure>
+    uses alloc
+{
+    let mut means: Vec<Group> = vec_new();
+    for d in 0..domains.len() {
+        let g = Group::mean(&domains[d])?;
+        put(&mut means, g)?;
+    }
+    Ok(means)
+}
+
+fn exchange(means: &mut [Group], d: usize, g: Group) {
+    if d < means.len() {
+        means[d] = g;
+    }
+}
+
+/// The models without each group of domain `d`.
+fn replicates(groups: &[Group], means: &mut [Group], d: usize, predictors: Predictors) -> Result<
+    Vec<PilotModel>,
+    Failure,
+>
+    uses alloc
+{
+    let mut models: Vec<PilotModel> = vec_new();
+    if d >= means.len() {
+        return Err(lost());
+    }
+    let whole: Group = means[d];
+    for i in 0..groups.len() {
+        let reduced = Group::mean_without(&groups, i)?;
+        exchange(&mut means, d, reduced);
+        let pooled = Group::mean(&means)?;
+        put(&mut models, regress(&pooled, predictors))?;
+    }
+    exchange(&mut means, d, whole);
+    Ok(models)
+}
+
+/// The jackknife variance of a predicted gain in one domain. Compare the same pair in every
+/// replicate. Re-selecting either stride in a replicate would measure a different contrast.
+fn variance(models: &[PilotModel], x: &[f64; 11], baseline: usize, proposed: usize) -> f64
+    requires baseline < 8 && proposed < 8
+{
+    let mut mean: f64 = 0.0;
+    let mut sum: f64 = 0.0;
+    for i in 0..models.len() {
+        let cost = models[i].costs(&x);
+        let change: f64 = cost[baseline] - cost[proposed];
+        let delta: f64 = change - mean;
+        mean = mean + delta / ((i + 1) as% f64);
+        sum = sum + delta * (change - mean);
+    }
+    let n: f64 = models.len() as% f64;
+    sum * (n - 1.0) / n
+}
+
+impl SwitchModel {
+    pub fn fit(domains: &[Vec<Group>], predictors: Predictors) -> Result<SwitchModel, Failure> {
+        let mut enough: bool = domains.len() > 0;
+        for d in 0..domains.len() {
+            enough = enough && domains[d].len() >= 2;
+        }
+        if !enough {
+            return Err(
+                refuse(
+                    Error::Domain,
+                    "need at least one domain with at least two groups per domain",
+                ),
+            );
+        }
+        let mut means = domain_means(&domains)?;
+        let pooled = Group::mean(&means)?;
+        let full = regress(&pooled, predictors);
+        let mut omitted: Vec<Vec<PilotModel>> = vec_new();
+        for d in 0..domains.len() {
+            let models = replicates(&domains[d], &mut means, d, predictors)?;
+            put(&mut omitted, models)?;
+        }
+        Ok(SwitchModel { predictors: predictors, full: full, omitted: omitted })
+    }
+
+    pub fn static_stride(&self) -> usize {
+        self.full.static_stride()
+    }
+
+    pub fn decide(&self, x: &[f64; 11], length: Option<f64>, guarded: bool) -> Decision {
+        let baseline: usize = lowest(&self.full.intercept);
+        let costs = self.full.costs(&x);
+        let proposed: usize = lowest(&costs);
+        let gain: f64 = costs[baseline] - costs[proposed];
+        let mut total: f64 = 0.0;
+        if proposed != baseline {
+            for d in 0..self.omitted.len() {
+                total = total + variance(&self.omitted[d], &x, baseline, proposed);
+            }
+        }
+        let uncertainty: f64 = f64_sqrt(max(total, 0.0));
+        let change: bool = !guarded || gain > 2.0 * uncertainty;
+        Decision {
+            stride: candidate(if change { proposed } else { baseline }),
+            proposed: candidate(proposed),
+            gain: gain,
+            uncertainty: uncertainty,
+            length: length,
+        }
+    }
+
+    pub fn begin(&self, len: usize, seed: Option<u64>, guarded: bool) -> Result<
+        SwitchRun,
+        Failure,
+    > {
+        let run = self.full.begin(len, seed)?;
+        let first = Decision {
+            stride: run.stride,
+            proposed: run.stride,
+            gain: 0.0,
+            uncertainty: 0.0,
+            length: None,
+        };
+        Ok(SwitchRun { pilot: run, guarded: guarded, decision: first })
+    }
+}
+
+pub fn next(run: &mut SwitchRun) -> Result<Option<usize>, Failure> {
+    learn_extrema_pilot::next(&mut run.pilot)
+}
+
+pub fn wanted(run: &SwitchRun) -> bool {
+    learn_extrema_pilot::wanted(&run.pilot)
+}
+
+/// Decide from a complete pilot.
+fn choose(run: &SwitchRun, model: &SwitchModel) -> Result<Decision, Failure>
+    uses alloc
+{
+    let d = describe(
+        &run.pilot.prefix,
+        run.pilot.run.len,
+        model.full.direction,
+        model.predictors,
+        model.full.sampling,
+    )?;
+    Ok(model.decide(&d.x, d.length, run.guarded))
+}
+
+pub fn tell(run: &mut SwitchRun, model: &SwitchModel, key: Option<Key>, projection: f64) -> Result<
+    bool,
+    Failure,
+> {
+    if key != None {
+        let last = gather(&mut run.pilot, projection)?;
+        if last {
+            let d = choose(&run, &model)?;
+            run.decision = d;
+            settle(&mut run.pilot, d.stride);
+        }
+    }
+    learn_extrema_series::tell(&mut run.pilot.run, key)
+}
+
+fn outcome(run: &SwitchRun) -> Result<Switched, Failure> {
+    let found = finish(&run.pilot.run)?;
+    Ok(Switched { decision: run.decision, found: found })
+}
+
+pub fn search<T: Signals>(
+    model: &SwitchModel,
+    len: usize,
+    seed: Option<u64>,
+    guarded: bool,
+    signals: &mut T,
+) -> Result<Switched, Failure> {
+    let mut run = model.begin(len, seed, guarded)?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                let key = signals.read(r)?;
+                let mut projection: f64 = 0.0;
+                if key != None && wanted(&run) {
+                    projection = signals.project();
+                }
+                let better = tell(&mut run, &model, key, projection)?;
+            }
+        }
+    }
+    outcome(&run)
+}
+
+pub fn search_numbers(
+    model: &SwitchModel,
+    values: &[f64],
+    seed: Option<u64>,
+    guarded: bool,
+) -> Result<Switched, Failure> {
+    let mut run = model.begin(values.len(), seed, guarded)?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                if r >= values.len() {
+                    return Err(lost());
+                }
+                let better = tell(&mut run, &model, number(values[r]), values[r])?;
+            }
+        }
+    }
+    outcome(&run)
+}

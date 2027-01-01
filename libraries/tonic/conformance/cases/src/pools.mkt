@@ -1,0 +1,80 @@
+// Many calls at once from one driver.
+use run::BAD;
+use run::DONE;
+use run::FAILED;
+use run::FIRST_CODE;
+use run::FIRST_KIND;
+use run::GOOD;
+use run::Reply;
+use run::Run;
+use run::TOOK;
+use run::TURNED_AWAY;
+use run::append;
+use run::append_number;
+use run::check;
+use run::parallel;
+
+const TIMEOUT: i64 = 4;
+
+fn within(ms: i64, low: i64, high: i64) -> bool {
+    low <= ms && ms <= high
+}
+
+/// A full pool makes a call wait in line for room until its deadline, as the
+/// buffer of the Rust channel does. The first list has one connection and an
+/// empty queue.
+pub fn full(r: &mut Run) uses io, alloc {
+    let a = parallel(&mut r, b"slow.300", 8, 4, 5, 5000, 1024, 1000);
+    let turn = within(a.v[TOOK], 2300, 4900);
+    check(&mut r, b"full pool waits for room", a.v[DONE] == 8 && a.v[GOOD] == 8 && turn, &a);
+    let b = parallel(&mut r, b"slow.300", 4, 4, 5, 500, 1024, 1000);
+    let cut = within(b.v[TOOK], 450, 1500);
+    check(&mut r, b"full pool: the wait ends at the deadline",
+        b.v[DONE] == 4 && b.v[GOOD] == 1 && b.v[FAILED] == 3 && b.v[FIRST_KIND] == TIMEOUT && b.v[FIRST_CODE] == 4 && cut, &b);
+    let c = parallel(&mut r, b"slow.200", 4, 4, 5, 0, 1024, 1000);
+    let patient = within(c.v[TOOK], 750, 3000);
+    check(&mut r, b"full pool, no deadline: waits until room", c.v[DONE] == 4 && c.v[GOOD] == 4 && patient, &c);
+    // In arrival order: a task that finished a call must not take the slot
+    // again before the seven that wait. Without the line some task waits out
+    // its five seconds here.
+    let d = parallel(&mut r, b"slow.5", 200, 8, 5, 5000, 1024, 1000);
+    check(&mut r, b"full pool: nobody is starved", d.v[DONE] == 200 && d.v[GOOD] == 200, &d);
+}
+
+/// One connection and a queue of eight.
+pub fn queued(r: &mut Run) uses io, alloc {
+    let s = parallel(&mut r, b"slow.400", 4, 4, 5, 700, 1024, 1000);
+    check(&mut r, b"deadline while queued",
+        s.v[DONE] == 4 && s.v[FAILED] >= 1 && s.v[FIRST_KIND] == TIMEOUT && s.v[FIRST_CODE] == 4, &s);
+}
+
+/// Four connections and a queue of 64.
+pub fn many(r: &mut Run) uses io, alloc {
+    let s = parallel(&mut r, b"echo", 2000, 16, 1000, 10000, 4096, 1000);
+    check(&mut r, b"2000 calls on 16 tasks, 4 conns", s.v[GOOD] == 2000 && s.v[BAD] == 0, &s);
+}
+
+fn counted(n: u64, after: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_number(&mut out, n);
+    append(&mut out, &after);
+    return out;
+}
+
+pub fn churned(calls: u64) -> u64 {
+    if calls / 5 > 1000 { calls / 5 } else { 1000 }
+}
+
+/// The long run on eight connections: echoes, then connections that the server
+/// ends after 50 calls. A call may fail only when the server refused it.
+pub fn long(r: &mut Run, calls: u64) uses io, alloc {
+    let s = parallel(&mut r, b"echo", calls, 32, 256, 10000, 4096, calls / 20);
+    let name = counted(calls, b" echo calls all ok");
+    let all = calls as i64;
+    check(&mut r, &name, s.v[GOOD] == all && s.v[BAD] == 0 && s.v[FAILED] == 0, &s);
+    let n = churned(calls);
+    let c = parallel(&mut r, b"churn.50", n, 16, 256, 10000, 4096, n / 10);
+    let other = counted(n, b" churn calls");
+    let whole = n as i64;
+    check(&mut r, &other, c.v[DONE] == whole && c.v[BAD] == 0 && c.v[FAILED] == c.v[TURNED_AWAY], &c);
+}

@@ -36,10 +36,10 @@ Last results (frozen compiler `target/head-d5d61bd/kamotsu`):
 - `check`: proof replay accepted all 2,872 obligations (makoto-linear/4); 175 functions,
   25 spec functions, 0 lemmas, 172 examples (closure: url, language_tags, locale).
 - `test --native`: 174 agree with the interpreter, 0 disagree, 0 not run natively.
-- `conformance/compare.py` (full): 156,673 records (pairs 30,520, scalars 30,090, typed
+- Query, form and Accept-Language conformance: 156,673 records (pairs 30,520, scalars 30,090, typed
   decodes 66,043, Accept-Language 30,020), 0 mismatches; the reference agrees with all known
   answers; Python `parse_qsl` second opinion on 8,484 ASCII bodies: 0 differ.
-- `conformance/compare_text.py` (full): 267,636 records (lower 67,448, lower_fixed 133,152,
+- Text conformance: 267,636 records (lower 67,448, lower_fixed 133,152,
   debug_str 31,738, trim 35,298), 0 mismatches; the reference agrees with every Rust
   test-suite answer listed below; Python 3.12 (Unicode 15.0.0) `str.lower()` second opinion:
   0 of 20,000 random texts differ.
@@ -56,9 +56,9 @@ From `/Users/takemiyamakoto/soramitsudev/makoto/libraries/serde_urlencoded`, wit
 
 - check: `$K --package . check`
 - native tests: `$K --package . test --native`
-- build the conformance harness: `$K --package conformance build`
-- query/form/Accept-Language conformance: `/opt/homebrew/bin/python3.12 -I -B conformance/compare.py` (`--quick` for a tenth)
-- text conformance: `/opt/homebrew/bin/python3.12 -I -B conformance/compare_text.py` (`--quick` for a smaller corpus)
+- conformance, with `BIN` as the directory of the Makoto tools:
+  `sh conformance/compare.sh [SEED [quick]]` (`quick` runs about a tenth of the
+  random cases; `SANITIZE=1` adds the sanitizers)
 - regenerate / verify the Unicode tables: see [generators/unicode](../generators/unicode/README.md)
 
 `target/run.sh <log> <kamotsu args>` runs a kamotsu command detached and prints the PID; the
@@ -287,19 +287,24 @@ so check a later Rust version's `UNICODE_VERSION` before regenerating.
 
 Output: `src/ue_tables.mkt` (`PROPS`: 2,326 run starts with 3 flag bits; `LOWER` /
 `LOWER_DELTA`: the 184 `LOWERCASE_LUT` ranges of planes 0 and 1). The text conformance
-reference reads test_data.rs, so a table that differs from std's would show up as a
-mismatch. Python's `unicodedata` (Unicode 15.0.0) and
-`str.isprintable` are not used for the tables; `str.lower()` is only a second opinion.
+reference reads another source of Unicode 17.0.0 (see "Conformance"), so a table that
+differs from it shows up as a mismatch.
 
 ## Conformance
 
-No Rust is built. Each oracle is an independent Python transcription of the crate rules
-(sources above and in the scripts), first replayed against the crates' own test
-expectations, then run against the Makoto functions through the harness
-(`conformance/src/main.mkt`: records `[mode][u24 length][payload]`, one output line each;
-binary `conformance/target/debug/serde_urlencoded_vectors`).
+No Rust is built. `conformance/reference` transcribes the rules of the crates (sources
+above and in its modules). It shares no code with the library. `conformance/compare.sh`
+first checks it against the crates' own test expectations, then compares it with the
+Makoto functions through the harness (`conformance/src/main.mkt`: records
+`[mode][u24 length][payload]`, one output line each), with and without the contracts
+checked. The script pins the digests of the records and answers of the default seed. They
+are byte for byte those of `compare.py` and `compare_text.py` at revision 924fb0a69.
 
-`conformance/compare.py` (query, form, Accept-Language):
+The library needs the package `niue_locale`, which is not in this repository. The script
+builds the harness with this repository's own implementation of it in
+[`toolchain/maintainer/locale`](../../toolchain/maintainer/locale).
+
+Query, form and Accept-Language (156,673 records):
 - known answers replayed first: form_urlencoded's doc example (`%23first=%25try%25`),
   serde_urlencoded's doc test (`cheese=comt%C3%A9`) and `tests/test_deserialize.rs`
   (`""`, `"&"`, `"&&"`, `first=23&last=42` as fields and as options, `one=A&two=B&three=C`
@@ -314,14 +319,17 @@ binary `conformance/target/debug/serde_urlencoded_vectors`).
   and without `deny_unknown_fields`), random `Accept-Language` values (q-values including
   the f32 exceptions, wildcards, malformed items, invisible bytes) with and without a
   selected tag.
-- per-item Accept-Language parsing uses the language_tags lane's validated reference
-  (`libraries/language_tags/conformance/compare.py`, loaded by path); the gateway and FI
-  folds are transcribed here.
-- second opinion: Python `urllib.parse.parse_qsl(keep_blank_values=True,
+- the q-values of Accept-Language items are computed with exact f32 arithmetic, where the
+  language_tags library uses integers and a table.
+- second opinion for the archived digests: Python `urllib.parse.parse_qsl(keep_blank_values=True,
   errors="replace")` on ASCII bodies (the same WHATWG rule): it agrees on all. It is not
   used for raw non-ASCII bytes (it takes `str`) nor for typed decoding.
 
-`conformance/compare_text.py` (`ue_text`):
+Text rules of `ue_text` (267,636 records). `conformance/cases/unicode.txt.gz` has the
+properties and small letters of Unicode 17.0.0 as Node.js 22.24.0 (ICU 78.3) gives them
+for the regular expressions `\p{...}` and `toLowerCase`, for the codes from U+0080. With
+them the Python program gave the record counts that it gave with `test_data.rs` of Rust
+1.99.1:
 - Rust test-suite answers replayed first: `alloctests/tests/str.rs` `to_lowercase`
   (1864-1913: the sigma cases, 512 × U+0130, 511 × `A`), `test_escape_debug` (1140-1161,
   through a `str::escape_debug` transcription), `test_trim` (860-867);

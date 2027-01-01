@@ -1,0 +1,372 @@
+use learn_extrema_code::{feature, features};
+use learn_extrema_key::{above, bytes, oriented};
+use learn_extrema_lag::{Choice, Guidance, LagModel};
+use learn_extrema_phase::{draw_start, starts, uniform_calls};
+use learn_extrema_phase_weights::{draw_weighted, uneven, weighted_starts};
+use learn_extrema_region::{RegionFeature, same_marks};
+use learn_extrema_types::{Report, lost, seed_or};
+use learn_failure::put;
+
+pub fn fixed() -> Allocation {
+    Allocation { share: 8, bonus: 2 }
+}
+
+pub fn pilot_of(a: Allocation, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let parts: u128 = (cap as u128) * (a.share as u128);
+    let whole: u128 = parts / 16 + (if parts % 16 == 0 { 0u128 } else { 1u128 });
+    if whole >= cap as u128 { cap } else { whole as usize }
+}
+
+fn copied_region(m: &RegionModel) -> Result<RegionModel, Failure>
+    uses alloc
+{
+    let mask = same_marks(&m.preferred)?;
+    Ok(
+        RegionModel {
+            direction: m.direction,
+            feature: m.feature,
+            preferred: mask,
+            validation_gain: m.validation_gain,
+            preferred_eighths: m.preferred_eighths,
+        },
+    )
+}
+
+pub fn copied_model(m: &PackedModel) -> Result<PackedModel, Failure> {
+    let region = copied_region(&m.learned.region)?;
+    let sections = copied_region(&m.sections)?;
+    let mut ranked: Vec<Choice> = vec_new();
+    for i in 0..m.learned.lag.ranked.len() {
+        put(&mut ranked, m.learned.lag.ranked[i])?;
+    }
+    let lag = LagModel { direction: m.learned.lag.direction, ranked: ranked };
+    Ok(
+        PackedModel {
+            direction: m.direction,
+            learned: CombinedModel { region: region, lag: lag },
+            sections: sections,
+        },
+    )
+}
+
+impl PackedModel {
+    pub fn fit(direction: Direction, training: &[Vec<[u8; 32]>]) -> Result<PackedModel, Failure> {
+        let mut codes: Vec<Vec<u16>> = vec_new();
+        for i in 0..training.len() {
+            let row = features(direction, &training[i])?;
+            put(&mut codes, row)?;
+        }
+        PackedModel::from_features(direction, &codes)
+    }
+
+    pub fn from_features(direction: Direction, codes: &[Vec<u16>]) -> Result<PackedModel, Failure> {
+        let learned = CombinedModel::fit(Direction::Max, &codes)?;
+        let sections = RegionModel::fit_feature(
+            Direction::Max,
+            &codes,
+            RegionFeature::Position(16),
+        )?;
+        Ok(PackedModel { direction: direction, learned: learned, sections: sections })
+    }
+}
+
+fn weighted(strategy: Strategy) -> bool {
+    strategy == Strategy::Weighted || strategy == Strategy::HalfLag
+}
+
+fn running(strategy: Strategy, lag: LagRun) -> PackedRun {
+    PackedRun { strategy: strategy, lag: lag, best: 0, score: Key { high: 0, low: 0 }, reads: 0 }
+}
+
+pub fn begin(
+    model: &PackedModel,
+    strategy: Strategy,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+) -> Result<PackedRun, Failure> {
+    if weighted(strategy) {
+        let a = fixed();
+        let bonus: u16 = if strategy == Strategy::HalfLag { 0 } else { a.bonus };
+        let no_phases: Option<Phases> = None;
+        let mut run = begin_allocated(
+            &model,
+            len,
+            budget,
+            seed,
+            Allocation { share: a.share, bonus: bonus },
+            &no_phases,
+            false,
+        )?;
+        run.strategy = strategy;
+        return Ok(run);
+    }
+    if strategy == Strategy::Region {
+        let whole = model.learned.region.begin(len, budget, seed)?;
+        let mut lag = model.learned.lag.begin(
+            Guidance::RegionalPilot,
+            &model.learned.region,
+            1,
+            1,
+            seed,
+            0,
+            vec_new(),
+        )?;
+        lag.regional = whole;
+        return Ok(running(strategy, lag));
+    }
+    let guidance = if strategy == Strategy::Combined {
+        Guidance::RegionalPilot
+    } else if strategy == Strategy::Tiebreak {
+        Guidance::RegionalTies
+    } else {
+        Guidance::Uniform
+    };
+    let lag = model.learned.lag.begin(
+        guidance,
+        &model.learned.region,
+        len,
+        budget,
+        seed,
+        0,
+        vec_new(),
+    )?;
+    Ok(running(strategy, lag))
+}
+
+/// How many starts a pilot can use. The preferred times are all different, and so are the times
+/// that follow them, so this many hold `pilot` different ones.
+fn enough(pool: usize, pilot: usize) -> usize {
+    if pool >= pilot { pilot } else { pool +% pilot }
+}
+
+fn even_starts(p: &Phases, len: usize, seed: u64, pilot: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut s = starts(&p, len, seed);
+    for _ in 0..enough(s.first.left, pilot) {
+        let t = draw_start(&mut s, &p)?;
+        match t {
+            Some(x) => {
+                put(&mut out, x)?;
+            }
+            None => {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn uneven_starts(p: &Phases, len: usize, seed: u64, pilot: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut s = weighted_starts(&p, len, seed)?;
+    let mut pool: usize = 0;
+    for i in 0..s.pools.len() {
+        pool = pool +% s.pools[i].left;
+    }
+    for _ in 0..enough(pool, pilot) {
+        let t = draw_weighted(&mut s)?;
+        match t {
+            Some(x) => {
+                put(&mut out, x)?;
+            }
+            None => {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn listed_starts(
+    p: &Option<Phases>,
+    by_weight: bool,
+    len: usize,
+    seed: u64,
+    pilot: usize,
+) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    match p {
+        None => Ok(vec_new()),
+        Some(x) => if by_weight && uneven(&x) {
+            uneven_starts(&x, len, seed, pilot)
+        } else {
+            even_starts(&x, len, seed, pilot)
+        },
+    }
+}
+
+fn uniform_part(p: &Option<Phases>, pilot: usize) -> usize {
+    match p {
+        None => pilot,
+        Some(x) => uniform_calls(pilot, x.share),
+    }
+}
+
+pub fn begin_allocated(
+    model: &PackedModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    allocation: Allocation,
+    phases: &Option<Phases>,
+    by_weight: bool,
+) -> Result<PackedRun, Failure> {
+    let pilot: usize = pilot_of(allocation, if len < budget { len } else { budget });
+    let start: u64 = seed_or(seed);
+    let starts = listed_starts(&phases, by_weight, len, start, pilot)?;
+    let guidance = Guidance::Weighted {
+        pilot: uniform_part(&phases, pilot),
+        bonus_eighths: allocation.bonus,
+    };
+    let lag = model.learned.lag.begin(
+        guidance,
+        &model.sections,
+        len,
+        budget,
+        Some(start),
+        pilot,
+        starts,
+    )?;
+    Ok(running(Strategy::Weighted, lag))
+}
+
+pub fn next(run: &mut PackedRun, model: &PackedModel) -> Result<Option<usize>, Failure> {
+    if run.strategy == Strategy::Region {
+        return learn_extrema_region::next(&mut run.lag.regional, &model.learned.region);
+    }
+    if weighted(run.strategy) {
+        return learn_extrema_lag::next(&mut run.lag, &model.learned.lag, &model.sections);
+    }
+    learn_extrema_lag::next(&mut run.lag, &model.learned.lag, &model.learned.region)
+}
+
+/// The time that waits for its reading.
+fn asked(run: &PackedRun) -> Option<usize> {
+    if run.strategy == Strategy::Region { run.lag.regional.current } else { run.lag.current }
+}
+
+/// Pass on the feature of a reading.
+fn guide(run: &mut PackedRun, model: &PackedModel, code: u16) -> Result<bool, Failure>
+    uses alloc
+{
+    if run.strategy == Strategy::Region {
+        return learn_extrema_region::tell(&mut run.lag.regional, &model.learned.region, code);
+    }
+    if weighted(run.strategy) {
+        return learn_extrema_lag::tell(&mut run.lag, &model.learned.lag, &model.sections, code);
+    }
+    learn_extrema_lag::tell(&mut run.lag, &model.learned.lag, &model.learned.region, code)
+}
+
+pub fn tell(run: &mut PackedRun, model: &PackedModel, value: &[u8; 32]) -> Result<bool, Failure> {
+    let time: usize = match asked(&run) {
+        Some(t) => t,
+        None => {
+            return Err(lost());
+        }
+    };
+    let score: Key = oriented(model.direction, bytes(&value));
+    let better: bool = run.reads == 0 || above(score, run.score);
+    let coarse = guide(&mut run, &model, feature(model.direction, &value))?;
+    if better {
+        run.best = time;
+        run.score = score;
+    }
+    run.reads = run.reads +% 1;
+    Ok(better)
+}
+
+fn plan_report(run: &PackedRun) -> Result<Report, Failure> {
+    if run.strategy == Strategy::Region {
+        return learn_extrema_region::report(&run.lag.regional);
+    }
+    learn_extrema_lag::report(&run.lag)
+}
+
+pub fn report(run: &PackedRun, model: &PackedModel) -> Result<Found, Failure> {
+    let r = plan_report(&run)?;
+    Ok(
+        Found {
+            index: run.best,
+            key: oriented(model.direction, run.score),
+            calls: r.calls,
+            uniform_calls: r.uniform_calls,
+            stop: r.stop,
+            threshold_hit: None,
+            claim: r.claim,
+            seed: r.seed,
+        },
+    )
+}
+
+pub fn complete<T: Readings>(run: &mut PackedRun, model: &PackedModel, read: &mut T) -> Result<
+    Found,
+    Failure,
+> {
+    for _ in 0..usize::MAX {
+        let time = next(&mut run, &model)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(t) => {
+                let value = read.read(t)?;
+                let better = tell(&mut run, &model, &value)?;
+            }
+        }
+    }
+    report(&run, &model)
+}
+
+pub fn search<T: Readings>(
+    model: &PackedModel,
+    strategy: Strategy,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Found, Failure> {
+    let mut run = begin(&model, strategy, len, budget, seed)?;
+    complete(&mut run, &model, &mut read)
+}
+
+pub fn search_readings(
+    model: &PackedModel,
+    strategy: Strategy,
+    row: &[[u8; 32]],
+    budget: usize,
+    seed: Option<u64>,
+) -> Result<Found, Failure> {
+    let mut run = begin(&model, strategy, row.len(), budget, seed)?;
+    complete_readings(&mut run, &model, &row)
+}
+
+pub fn complete_readings(run: &mut PackedRun, model: &PackedModel, row: &[[u8; 32]]) -> Result<
+    Found,
+    Failure,
+> {
+    for _ in 0..usize::MAX {
+        let time = next(&mut run, &model)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(t) => {
+                if t >= row.len() {
+                    return Err(lost());
+                }
+                let better = tell(&mut run, &model, &row[t])?;
+            }
+        }
+    }
+    report(&run, &model)
+}

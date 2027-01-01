@@ -1,0 +1,599 @@
+use ml_cholesky::{factor, solve};
+use ml_exp::exp;
+use ml_log::ln;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_gram::fill_weighted_gram;
+use ml_matrix_triangular::Triangle;
+use ml_vec::{copied, filled, product, push, row_fits};
+use ml_vector::{add_scaled, dot};
+
+const BACKWARD: Triangle = Triangle { lower: true, transposed: true, unit: false };
+
+/// The most coefficients.
+const MOST: usize = 2000;
+
+/// `2^-52`, the square of the shortest step.
+const SHORT: f64 = 2.220446049250313e-16;
+
+/// The most steps.
+const STEPS: usize = 100;
+
+// The classes
+
+fn count(codes: &[f64], counts: &mut [usize]) -> bool
+    ensures counts.len() == old(counts).len()
+{
+    let n = counts.len() as% f64;
+    for i in 0..codes.len() {
+        let v = codes[i];
+        if !(v >= 0.0 && v < n && f64_floor(v) == v) {
+            return false;
+        }
+        let c = v as% usize;
+        if c < counts.len() {
+            counts[c] = counts[c] +% 1;
+        }
+    }
+    true
+}
+
+fn largest(counts: &[usize]) -> usize {
+    let mut best: usize = 0;
+    let mut most: usize = 0;
+    for c in 0..counts.len() {
+        if counts[c] > most {
+            most = counts[c];
+            best = c;
+        }
+    }
+    best
+}
+
+/// For each row the place of its class in `others`, or `others.len()` for the base.
+fn placed(codes: &[f64], others: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == codes.len(),
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..codes.len()
+        invariant out.len() == i
+    {
+        let c = codes[i] as% usize;
+        let mut at = others.len();
+        for k in 0..others.len() {
+            if others[k] == c {
+                at = k;
+            }
+        }
+        push(&mut out, at)?;
+    }
+    Ok(out)
+}
+
+// The posterior density
+
+/// The logarithms of the odds against the base for the classes of a row.
+fn score(b: &[f64], x: &[f64], c: usize, k: usize, out: &mut [f64])
+    requires b.len() == c * k && x.len() == k && out.len() == c
+    ensures out.len() == old(out).len()
+{
+    for a in 0..c {
+        proof {
+            row_fits(a as int, c as int, k as int);
+        }
+        out[a] = dot(&b[a * k..a * k + k], &x);
+    }
+}
+
+/// Turn the logarithms of odds into probabilities. The logarithm of the sum of `exp` over all classes with
+/// the base, whose own is 0.
+fn normalize(p: &mut [f64]) -> f64
+    ensures p.len() == old(p).len()
+{
+    let mut top = 0.0;
+    for a in 0..p.len() {
+        if p[a] > top {
+            top = p[a];
+        }
+    }
+    let mut s = exp(-top);
+    for a in 0..p.len() {
+        let e = exp(p[a] - top);
+        p[a] = e;
+        s = s + e;
+    }
+    for a in 0..p.len() {
+        p[a] = p[a] / s;
+    }
+    top + ln(s)
+}
+
+/// The probabilities of all rows, and the logarithm of the likelihood.
+fn likelihood(
+    x: &[f64],
+    n: usize,
+    k: usize,
+    b: &[f64],
+    c: usize,
+    at: &[usize],
+    chances: &mut [f64],
+) -> f64
+    requires x.len() == n * k && b.len() == c * k && at.len() == n && chances.len() == n * c
+    ensures chances.len() == old(chances).len()
+{
+    let mut s = 0.0;
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, k as int);
+            row_fits(i as int, n as int, c as int);
+        }
+        score(&b, &x[i * k..i * k + k], c, k, &mut chances[i * c..i * c + c]);
+        let own = at[i];
+        let mut v = 0.0;
+        if own < c {
+            proof {
+                cell_fits(i as int, own as int, n as int, c as int);
+            }
+            v = chances[i * c + own];
+        }
+        let total = normalize(&mut chances[i * c..i * c + c]);
+        s = s + (v - total);
+    }
+    s
+}
+
+/// The part of the prior: half of `PRIOR` times the squares of all coefficients but the first of each class.
+fn penalty(b: &[f64], c: usize, k: usize) -> f64
+    requires b.len() == c * k
+{
+    let mut s = 0.0;
+    for a in 0..c {
+        for j in 0..k {
+            proof {
+                cell_fits(a as int, j as int, c as int, k as int);
+            }
+            let own = if j > 0 { b[a * k + j] } else { 0.0 };
+            s = s + own * own;
+        }
+    }
+    0.5 * PRIOR * s
+}
+
+/// Add the difference of what is there and what is expected, times the row.
+fn add_row(x: &[f64], p: &[f64], own: usize, k: usize, c: usize, out: &mut [f64])
+    requires x.len() == k && p.len() == c && out.len() == c * k
+    ensures out.len() == old(out).len()
+{
+    for a in 0..c {
+        proof {
+            row_fits(a as int, c as int, k as int);
+        }
+        let there = if own == a { 1.0 } else { 0.0 };
+        add_scaled(there - p[a], &x, &mut out[a * k..a * k + k]);
+    }
+}
+
+/// The derivatives of the logarithm of the density.
+fn slope(
+    x: &[f64],
+    n: usize,
+    k: usize,
+    b: &[f64],
+    c: usize,
+    at: &[usize],
+    chances: &[f64],
+    out: &mut [f64],
+)
+    requires x.len() == n * k && b.len() == c * k && at.len() == n && chances.len() == n * c
+    requires out.len() == c * k
+    ensures out.len() == old(out).len()
+{
+    ml_vec::fill(&mut out, 0.0);
+    for i in 0..n
+        invariant out.len() == c * k
+    {
+        proof {
+            row_fits(i as int, n as int, k as int);
+            row_fits(i as int, n as int, c as int);
+        }
+        add_row(&x[i * k..i * k + k], &chances[i * c..i * c + c], at[i], k, c, &mut out);
+    }
+    for a in 0..c
+        invariant out.len() == c * k
+    {
+        for j in 0..k
+            invariant out.len() == c * k
+        {
+            proof {
+                cell_fits(a as int, j as int, c as int, k as int);
+            }
+            if j > 0 {
+                out[a * k + j] = out[a * k + j] - PRIOR * b[a * k + j];
+            }
+        }
+    }
+}
+
+/// The weights of the rows for the classes `a` and `d`.
+fn weigh(chances: &[f64], n: usize, c: usize, a: usize, d: usize, out: &mut [f64])
+    requires chances.len() == n * c && a < c && d < c && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n {
+        proof {
+            cell_fits(i as int, a as int, n as int, c as int);
+            cell_fits(i as int, d as int, n as int, c as int);
+        }
+        let p = chances[i * c + a];
+        let q = chances[i * c + d];
+        out[i] = if a == d { p * (1.0 - p) } else { -(p * q) };
+    }
+}
+
+/// Copy the products `g` to the block `(a, d)` of `h` and to its mirror image.
+fn put_block(g: &[f64], k: usize, a: usize, d: usize, h: &mut [f64], size: usize)
+    requires g.len() == k * k && h.len() == size * size
+    ensures h.len() == old(h).len()
+{
+    for i in 0..k {
+        for j in 0..k {
+            let r = a *% k +% i;
+            let s = d *% k +% j;
+            if r < size && s < size {
+                proof {
+                    cell_fits(i as int, j as int, k as int, k as int);
+                    cell_fits(r as int, s as int, size as int, size as int);
+                    cell_fits(s as int, r as int, size as int, size as int);
+                }
+                h[r * size + s] = g[i * k + j];
+                h[s * size + r] = g[i * k + j];
+            }
+        }
+    }
+}
+
+fn add_prior(h: &mut [f64], size: usize, k: usize)
+    requires h.len() == size * size && k > 0
+    ensures h.len() == old(h).len()
+{
+    for r in 0..size {
+        if r % k != 0 {
+            proof {
+                cell_fits(r as int, r as int, size as int, size as int);
+            }
+            h[r * size + r] = h[r * size + r] + PRIOR;
+        }
+    }
+}
+
+struct Work {
+    chances: Vec<f64>,
+    slope: Vec<f64>,
+    weights: Vec<f64>,
+    block: Vec<f64>,
+}
+
+/// One block of the second derivatives.
+fn curve_block(
+    x: &Matrix,
+    chances: &[f64],
+    c: usize,
+    a: usize,
+    d: usize,
+    weights: &mut [f64],
+    block: &mut [f64],
+    h: &mut Matrix,
+) -> Result<(), Error>
+    ensures weights.len() == old(weights).len()
+    ensures block.len() == old(block).len()
+    ensures h.rows == old(h).rows && h.cols == old(h).cols
+{
+    let n = x.rows;
+    let k = x.cols;
+    if !is_product(chances.len(), n, c) || !is_product(block.len(), k, k) || a >= c || d >= c {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&x) || !is_valid(&h) || h.rows != h.cols || weights.len() != n {
+        return Err(Error::Shape);
+    }
+    weigh(&chances, n, c, a, d, &mut weights);
+    fill_weighted_gram(&x.data, &weights, n, k, &mut block);
+    put_block(&block, k, a, d, &mut h.data, h.rows);
+    Ok(())
+}
+
+/// Whether `n` is `a b`.
+fn is_product(n: usize, a: usize, b: usize) -> bool
+    ensures result ==> n == a * b
+{
+    match product(a, b) {
+        Some(k) => n == k,
+        None => false,
+    }
+}
+
+/// The negative second derivatives.
+fn curvature(x: &Matrix, c: usize, w: &mut Work) -> Result<Matrix, Error>
+    uses alloc
+{
+    let k = x.cols;
+    let size = c *% k;
+    let mut h = zeros(size, size)?;
+    for a in 0..c {
+        for d in 0..a + 1 {
+            curve_block(&x, &w.chances, c, a, d, &mut w.weights, &mut w.block, &mut h)?;
+        }
+    }
+    if k == 0 || !is_valid(&h) || h.rows != size || h.cols != size {
+        return Err(Error::Shape);
+    }
+    add_prior(&mut h.data, size, k);
+    Ok(h)
+}
+
+fn density(x: &Matrix, b: &[f64], c: usize, at: &[usize], chances: &mut [f64]) -> Result<f64, Error>
+    ensures chances.len() == old(chances).len()
+{
+    let n = x.rows;
+    let k = x.cols;
+    if !is_valid(&x) || !is_product(b.len(), c, k) || !is_product(chances.len(), n, c) {
+        return Err(Error::Shape);
+    }
+    if at.len() != n {
+        return Err(Error::Shape);
+    }
+    let l = likelihood(&x.data, n, k, &b, c, &at, &mut chances);
+    Ok(l - penalty(&b, c, k))
+}
+
+fn slopes(x: &Matrix, b: &[f64], c: usize, at: &[usize], w: &mut Work) -> Result<(), Error> {
+    let n = x.rows;
+    let k = x.cols;
+    if !is_valid(&x) || !is_product(b.len(), c, k) || !is_product(w.chances.len(), n, c) {
+        return Err(Error::Shape);
+    }
+    if at.len() != n || !is_product(w.slope.len(), c, k) {
+        return Err(Error::Shape);
+    }
+    slope(&x.data, n, k, &b, c, &at, &w.chances, &mut w.slope);
+    Ok(())
+}
+
+// The fit
+
+/// `out = b + s d`.
+fn ahead(b: &[f64], s: f64, d: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < b.len() && i < d.len() {
+            out[i] = b[i] + s * d[i];
+        }
+    }
+}
+
+struct Found {
+    b: Vec<f64>,
+    lower: Matrix,
+    iterations: usize,
+}
+
+/// The intercepts that give each class its share, and 0 for the rest.
+fn start(counts: &[usize], base: usize, others: &[usize], k: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut b: Vec<f64> = vec_new();
+    for a in 0..others.len() {
+        let c = others[a];
+        let own: usize = if c < counts.len() { counts[c] } else { 1 };
+        let most: usize = if base < counts.len() { counts[base] } else { 1 };
+        let first = ln(own as% f64 / most as% f64);
+        for j in 0..k {
+            push(&mut b, if j == 0 { first } else { 0.0 })?;
+        }
+    }
+    Ok(b)
+}
+
+/// The share of a step along `d` from `b` that does not make the density smaller.
+fn step_along(
+    x: &Matrix,
+    c: usize,
+    at: &[usize],
+    b: &mut Vec<f64>,
+    d: &[f64],
+    before: f64,
+    chances: &mut [f64],
+) -> Result<f64, Error>
+    uses alloc
+    ensures chances.len() == old(chances).len()
+{
+    let from = copied(&b)?;
+    let mut s = 1.0;
+    let mut now = before;
+    // The value has an error of rounding, below which a fall says nothing.
+    let slack = 1e-13 * (f64_abs(before) + 1.0);
+    for _halving in 0..60usize {
+        ahead(&from, s, &d, &mut b);
+        now = density(&x, &b, c, &at, &mut chances)?;
+        if now >= before - slack {
+            return Ok(now);
+        }
+        s = s * 0.5;
+    }
+    Err(Error::Limit)
+}
+
+fn climb(x: &Matrix, c: usize, at: &[usize], begin: Vec<f64>, w: &mut Work) -> Result<Found, Error>
+    uses alloc
+{
+    let mut b = begin;
+    let mut value = density(&x, &b, c, &at, &mut w.chances)?;
+    for step in 0..STEPS {
+        slopes(&x, &b, c, &at, &mut w)?;
+        let h = curvature(&x, c, &mut w)?;
+        let l = factor(&h)?;
+        let d = solve(&l, &w.slope)?;
+        if d.len() != w.slope.len() {
+            return Err(Error::Shape);
+        }
+        let square = dot(&d, &w.slope);
+        value = step_along(&x, c, &at, &mut b, &d, value, &mut w.chances)?;
+        if square <= SHORT {
+            return Ok(Found { b: b, lower: l, iterations: step +% 1 });
+        }
+    }
+    Err(Error::Limit)
+}
+
+fn others_of(counts: &[usize], base: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for c in 0..counts.len() {
+        if c != base && counts[c] > 0 {
+            push(&mut out, c)?;
+        }
+    }
+    Ok(out)
+}
+
+fn work(n: usize, c: usize, k: usize) -> Result<Work, Error>
+    uses alloc
+{
+    let size = match product(n, c) {
+        Some(v) => v,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let chances = filled(size, 0.0)?;
+    let slope = filled(c *% k, 0.0)?;
+    let weights = filled(n, 0.0)?;
+    let block = filled(k *% k, 0.0)?;
+    Ok(Work { chances: chances, slope: slope, weights: weights, block: block })
+}
+
+pub fn fit_classes(x: &Matrix, codes: &[f64], levels: usize) -> Result<Classes, Error> {
+    if codes.len() != x.rows || x.cols == 0 {
+        return Err(Error::Shape);
+    }
+    let mut counts = filled(levels, 0usize)?;
+    let fine = count(&codes, &mut counts);
+    if !fine || codes.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let base = largest(&counts);
+    let others = others_of(&counts, base)?;
+    let c = others.len();
+    let k = x.cols;
+    if k > MOST || c > MOST / k {
+        return Err(Error::Limit);
+    }
+    if c == 0 {
+        let none = zeros(0, 0)?;
+        return Ok(
+            Classes {
+                levels: levels,
+                base: base,
+                others: others,
+                predictors: k,
+                estimates: vec_new(),
+                lower: none,
+                iterations: 0,
+            },
+        );
+    }
+    let at = placed(&codes, &others)?;
+    let begin = start(&counts, base, &others, k)?;
+    let mut w = work(x.rows, c, k)?;
+    let f = climb(&x, c, &at, begin, &mut w)?;
+    reported(f, levels, base, others, k)
+}
+
+fn reported(f: Found, levels: usize, base: usize, others: Vec<usize>, k: usize) -> Result<
+    Classes,
+    Error,
+>
+    uses alloc
+{
+    let mut f = f;
+    let none = zeros(0, 0)?;
+    let b = mem_replace(&mut f.b, vec_new());
+    let lower = mem_replace(&mut f.lower, none);
+    Ok(
+        Classes {
+            levels: levels,
+            base: base,
+            others: others,
+            predictors: k,
+            estimates: b,
+            lower: lower,
+            iterations: f.iterations,
+        },
+    )
+}
+
+// Draws
+
+fn first_of(x: &[f64], n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if n > x.len() {
+        return Err(Error::Shape);
+    }
+    ml_vec::copied(&x[0..n])
+}
+
+pub fn draw_classes(c: &Classes, normals: &[f64]) -> Result<Vec<f64>, Error> {
+    let z = first_of(&normals, c.estimates.len())?;
+    let e = ml_matrix_triangular::solve(&c.lower, BACKWARD, &z)?;
+    let mut b = filled(c.estimates.len(), 0.0)?;
+    ahead(&c.estimates, 1.0, &e, &mut b);
+    Ok(b)
+}
+
+fn chance_at(p: &[f64], others: &[usize], base: usize, rest: f64, c: usize) -> f64 {
+    if c == base {
+        return rest;
+    }
+    for a in 0..others.len() {
+        if others[a] == c && a < p.len() {
+            return p[a];
+        }
+    }
+    0.0
+}
+
+pub fn class_of(c: &Classes, coefficients: &[f64], x: &[f64], chance: f64) -> Result<usize, Error> {
+    let n = c.others.len();
+    let k = c.predictors;
+    if n == 0 {
+        return Ok(c.base);
+    }
+    if !is_product(coefficients.len(), n, k) || x.len() != k {
+        return Err(Error::Shape);
+    }
+    let mut p = filled(n, 0.0)?;
+    score(&coefficients, &x, n, k, &mut p);
+    let total = normalize(&mut p);
+    let rest = exp(-total);
+    let mut s = 0.0;
+    let mut last = c.base;
+    for class in 0..c.levels {
+        let own = chance_at(&p, &c.others, c.base, rest, class);
+        s = s + own;
+        if own > 0.0 {
+            last = class;
+            if chance < s {
+                return Ok(class);
+            }
+        }
+    }
+    // The probabilities can add up to a little less than 1.
+    Ok(last)
+}

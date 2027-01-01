@@ -1,0 +1,203 @@
+use ml_buffer::Buffer;
+use ml_delimited_cells::Notes;
+use ml_error::Error;
+use ml_table::{Table, sound};
+
+/// Whether the first row holds the names of the columns.
+#[derive(Copy)]
+pub enum Header {
+    Yes,
+    No,
+    /// It does when no cell of it is a number, a truth value or missing.
+    Detect,
+}
+
+/// How to read a file. Start from `options()` and change fields.
+pub struct Options {
+    /// The byte between cells, or 0 to detect it (`ml_delimited_layout::detect`).
+    pub delimiter: u8,
+    /// The byte around cells that may hold anything, or 0 for none.
+    pub quote: u8,
+    /// Whether spaces after a delimiter are skipped before a quote is looked for.
+    pub skip_spaces: bool,
+    pub header: Header,
+    /// The words for a missing value, separated by line feeds. An empty list stands for the
+    /// usual ones (`ml_delimited_look::words`), and one line feed for none. An empty cell is
+    /// missing in any case.
+    pub missing: Vec<u8>,
+    /// Whether to infer the kinds of the columns. Every column is text otherwise.
+    pub infer: bool,
+    /// Whether a quoted cell is a text whatever it holds. Files that quote every cell need
+    /// `false`. Files from `ml_delimited_write` read back exactly with `true`.
+    pub quoted_text: bool,
+    /// Whether a quoted cell that is empty or a missing word is missing in a text column.
+    pub quoted_missing: bool,
+    /// Whether to fill short rows with missing cells and drop empty cells beyond the last
+    /// column. `Report` counts both. Otherwise such rows are refused.
+    pub fill: bool,
+    /// A text column becomes a category when it has at most this many different texts and each
+    /// appears twice on average. 0 keeps every text column.
+    pub categories: usize,
+    /// The largest text that a gzip file may expand to, in bytes.
+    pub limit: usize,
+}
+
+/// Comma, tab, semicolon or bar as found, quotes, a header, the usual missing words, inferred
+/// kinds, no uneven rows, categories of up to 1000 labels and at most 4 GiB from a gzip file.
+pub fn options() -> Options
+    ensures result.missing.len() == 0 && result.infer && !result.fill;
+
+example options() == Options {
+    delimiter: 0,
+    quote: 34,
+    skip_spaces: false,
+    header: Header::Yes,
+    missing: [],
+    infer: true,
+    quoted_text: false,
+    quoted_missing: false,
+    fill: false,
+    categories: 1000,
+    limit: 4294967296,
+};
+example options() != Options {
+    delimiter: 0,
+    quote: 34,
+    skip_spaces: false,
+    header: Header::Yes,
+    missing: [],
+    infer: true,
+    quoted_text: false,
+    quoted_missing: false,
+    fill: true,
+    categories: 1000,
+    limit: 4294967296,
+};
+
+/// What is wrong with a file.
+#[derive(Copy)]
+pub enum Problem {
+    Nothing,
+    /// A quote is never closed.
+    OpenQuote,
+    /// Something follows a closing quote in the same cell.
+    AfterQuote,
+    /// A row has fewer cells than the file has columns.
+    ShortRow,
+    /// A row has more cells.
+    LongRow,
+    /// The file is UTF-16. It has to be converted to UTF-8 first.
+    Utf16,
+    /// The gzip file is damaged. `position` counts in the compressed file.
+    Gzip,
+}
+
+/// Where the first problem is. `line` counts line ends, also those inside quotes, and `row`
+/// counts rows of data. Both start at 1. `position` is the byte offset in the text, which for a
+/// row of the wrong length is where the row starts. `found` and `expected` are numbers of cells.
+#[derive(Copy)]
+pub struct Defect {
+    pub what: Problem,
+    pub position: usize,
+    pub line: usize,
+    pub row: usize,
+    pub found: usize,
+    pub expected: usize,
+}
+
+/// What `read` found out. It is filled in as far as the reading went, also on failure.
+pub struct Report {
+    pub delimiter: u8,
+    pub header: bool,
+    pub gzip: bool,
+    /// Whether the text began with a UTF-8 byte-order mark, which is no part of the first name.
+    pub mark: bool,
+    pub rows: usize,
+    /// Empty lines among and below the rows of data. They are no rows.
+    pub blank: usize,
+    /// Rows filled with missing cells, and rows that lost empty cells at the end.
+    pub filled: usize,
+    pub cut: usize,
+    pub defect: Defect,
+    /// What was seen in each column.
+    pub columns: Vec<Notes>,
+}
+
+/// A report of nothing, for `read` to fill in.
+pub fn report() -> Report
+    ensures result.delimiter == 0 && result.columns.len() == 0;
+
+example report() == Report {
+    delimiter: 0,
+    header: false,
+    gzip: false,
+    mark: false,
+    rows: 0,
+    blank: 0,
+    filled: 0,
+    cut: 0,
+    defect: Defect { what: Problem::Nothing, position: 0, line: 0, row: 0, found: 0, expected: 0 },
+    columns: [],
+};
+
+example report() != Report {
+    delimiter: 1,
+    header: false,
+    gzip: false,
+    mark: false,
+    rows: 0,
+    blank: 0,
+    filled: 0,
+    cut: 0,
+    defect: Defect { what: Problem::Nothing, position: 0, line: 0, row: 0, found: 0, expected: 0 },
+    columns: [],
+};
+
+/// Read delimited text, plain or in a gzip file.
+///
+/// Every cell of a column takes part in the choice of its kind:
+///
+/// - integer, when every cell is one and fits an `i64`
+/// - real, when every cell is a number and some have a point or an exponent. NaN is missing
+/// - boolean, when every cell is `true` or `false` in any mix of cases
+/// - text or category otherwise, and when nothing is present at all
+///
+/// Missing cells do not count. A number that would lose digits makes its column text: leading
+/// zeros as in postal codes, integers beyond an `i64` in a column of integers, a plus sign before
+/// more than seven digits, or a magnitude beyond an `f64`. `Notes` has the counts, so that a
+/// caller can say why a column is text. Texts keep their bytes, whether they are UTF-8 or not.
+///
+/// Malformed text is `Error::Format` with the byte position, and `r.defect` says more. Nothing
+/// is repaired, except by `fill`.
+///
+/// The file is read once. Columns that turn out to be text after a cell that looked like
+/// something else share one second pass.
+pub fn read(data: &[u8], o: &Options, r: &mut Report) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sound(t),
+        Err(_) => true,
+    };
+
+/// `read` with the usual options and no report.
+pub fn read_table(data: &[u8]) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sound(t),
+        Err(_) => true,
+    };
+
+/// Append a sentence about a defect, such as `line 17, byte 812: 5 cells where the file has 4
+/// columns`. Nothing is written when there is none.
+pub fn explain(out: &mut Buffer, d: &Defect)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example explain(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    Defect { what: Problem::Nothing, position: 0, line: 0, row: 0, found: 0, expected: 0 },
+);
+example explain(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Defect { what: Problem::Nothing, position: 0, line: 0, row: 0, found: 0, expected: 0 },
+) forbids ();

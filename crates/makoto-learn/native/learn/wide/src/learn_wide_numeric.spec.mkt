@@ -1,0 +1,96 @@
+//! Screen scalar coordinates for the ordinary numeric architecture search.
+
+use learn_config::Objective;
+use learn_failure::Failure;
+use learn_general::{Candidate, Search};
+use learn_model::Model;
+use learn_sample::Bounds;
+use ml_error::Error;
+
+/// The answer of the general search, with the features that it saw.
+pub struct Numeric {
+    /// The columns of the wide record that became features, best first.
+    pub columns: Vec<usize>,
+    /// The range of each feature.
+    pub inputs: Vec<Bounds>,
+    pub output: Bounds,
+    pub found: Search,
+}
+
+/// The values of a word of `width` bits, for the widths up to 32 that the general search takes.
+/// A larger width gives the range of 32 bits.
+pub fn bounds(width: u32) -> Bounds
+    ensures result.min == 0 && result.max >= 0;
+
+example bounds(8) == Bounds { min: 0, max: 255 };
+example bounds(8) != Bounds { min: 1, max: 255 };
+
+/// How well a column predicts the output, given `n sum(x y) - sum(x) sum(y)` without its sign
+/// and `n sum(x x) - sum(x)^2`: the squared Pearson correlation without the common output
+/// variance. The Rust library computes it with the same four roundings, so the bits agree.
+pub fn score(covariance: u128, variance: u128) -> f64;
+
+/// The at most 16 columns of 32 bits or fewer that predict the output best on the rows that
+/// `train` names, best first.
+///
+/// An exact copy of the output has maximal correlation. It comes before other perfect
+/// predictors, and all remaining ties keep the order of the columns. The centered sums are exact
+/// before the division, even for nearly constant 32-bit columns.
+///
+/// A position outside the rows, a row without some column, more than 65536 positions, and a value
+/// above 32 bits in the output or in a column that is not wider are `Error::Shape` without a
+/// message.
+pub fn screen(rows: &[Vec<u64>], widths: &[u32], outputs: &[u64], train: &[usize]) -> Result<
+    Vec<usize>,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= 16,
+        Err(_) => true,
+    };
+
+example screen([[1, 2, 3], [0, 2, 4]], [8, 8, 8], [9, 9], [0, 1]) == Ok([0, 1, 2]);
+example screen([[1], [0]], [8], [9, 9], [0, 1]) != Ok(
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+);
+
+/// Search for a numeric model of the screened columns that is exact on every row. `None` when
+/// the output or every column is wider than 32 bits.
+pub fn search(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    objective: Objective,
+    train: &[usize],
+) -> Result<Option<Numeric>, Failure>
+    uses alloc
+    ensures output_width > 32
+        ==> match result {
+            Ok(n) => match n {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example search([[7]], [8], [7], 64, Objective::Size, [0]) == Ok(None);
+example search([], [], [], 64, Objective::Size, []) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// A copy of the model that trial number `trial` proposed, or `None` when it is not ranked.
+pub fn ranked(found: &[Candidate], trial: usize) -> Result<Option<Model>, Failure>
+    uses alloc
+    ensures found.len() == 0
+        ==> match result {
+            Ok(m) => match m {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example ranked([], 3) == Ok(None);
+example ranked([], 3) != Err(Failure { kind: Error::Memory, text: [65] });

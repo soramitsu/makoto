@@ -11,9 +11,9 @@ must reach exactly two distinct destinations. The fixtures include
 malformed plans, truncated responses and changed observations.
 
 The [grouped audit](../grouped-arm64.md#reproduction) connects the
-driver to a running emulator. The Capstone and Z3 evaluator in
-[vector_isa](../vector_isa.py) derives concrete effects before any
-emulator replies are available. The host forwards each request to the
+driver to a running emulator. [sail_trials](../sail_trials) derives the
+concrete effects before any emulator replies are available. The
+[host](../sail_host) forwards each request to the
 C adapter. The checker reads the emulator's stdout directly.
 
 ## Protocol

@@ -1,0 +1,289 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// How to write the values that have no digits. `Short` is `nan` and `inf`, `Title` is
+/// `NaN` and `Inf`, `Long` is `NaN` and `Infinity`, and `Blank` writes nothing. A negative
+/// infinity has a `-` in front, except under `Blank`. For other spellings see `special`.
+#[derive(Copy)]
+pub enum Words {
+    Short,
+    Title,
+    Long,
+    Blank,
+}
+
+/// The choices that the writers below share. Start from `plain()` or `python()` and change
+/// fields.
+#[derive(Copy)]
+pub struct Style {
+    /// `shortest` writes a number whose first digit stands for `10^e` without an exponent
+    /// when `low <= e` and `e < high`.
+    pub low: i32,
+    pub high: i32,
+    /// Whether `fixed` and `scientific` drop trailing zeros after the point, and then a
+    /// trailing point.
+    pub trim: bool,
+    /// Whether `shortest` ends an integer without an exponent in `.0`.
+    pub point: bool,
+    /// Whether a negative number that prints as zero keeps its sign, as in `-0.00`.
+    pub zero_sign: bool,
+    /// Whether an exponent has a sign and two digits at least, as in `1e+05`. It is `1e5`
+    /// otherwise.
+    pub wide: bool,
+    pub words: Words,
+}
+
+/// Short output for figures, tables and data files: no trailing zeros, no negative zero,
+/// exponents like `1e21` outside `10^-6` to `10^21`, and `NaN` and `Inf`.
+pub fn plain() -> Style
+    ensures result == plain_style();
+
+pub spec fn plain_style() -> Style {
+    Style {
+        low: -6,
+        high: 21,
+        trim: true,
+        point: false,
+        zero_sign: false,
+        wide: false,
+        words: Words::Title,
+    }
+}
+
+example plain() == plain_style();
+example plain() != python_style();
+
+/// The output of Python: `shortest` is `repr(x)`, `fixed` is `format(x, '.3f')` and
+/// `scientific` with 4 digits is `format(x, '.3e')`.
+pub fn python() -> Style
+    ensures result == python_style();
+
+pub spec fn python_style() -> Style {
+    Style {
+        low: -4,
+        high: 16,
+        trim: false,
+        point: true,
+        zero_sign: true,
+        wide: true,
+        words: Words::Short,
+    }
+}
+
+example python() == python_style();
+example python() != plain_style();
+
+/// Append `x` with at most `places` decimals, without trailing zeros and never as `-0`. This
+/// is the writer for coordinates. It rounds the exact value to nearest, ties to even. A
+/// value that is not finite has no place in a figure. It gives `0`, so that the file stays
+/// well formed, and a caller that must not draw it tests `ml_float_bits::is_finite` first.
+pub fn coordinate(b: &mut Buffer, x: u64, places: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example coordinate(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 48, 46, 53], full: false },
+    0x3fe0000000000000,
+    3,
+);
+example coordinate(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x3fe0000000000000,
+    3,
+) forbids ();
+
+/// A line width or dash component. Use the coordinate precision up to 19 places.
+/// A positive finite length that rounds to zero is retried at 19 places.
+/// If it still vanishes, use one unit at 19 places. A real zero stays zero.
+pub fn line_length(b: &mut Buffer, x: u64, places: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example line_length(
+    Buffer { data: [65], full: false } => Buffer {
+        data: [65, 48, 46, 48, 51, 49, 50, 53],
+        full: false,
+    },
+    0x3fa0000000000000,
+    1,
+);
+example line_length(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x3fa0000000000000,
+    1,
+) forbids ();
+example line_length(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 48], full: false },
+    0,
+    1,
+);
+
+/// The number of units at 19 places that stands for `significand * 2^exponent`, a positive
+/// length that rounds to zero at the coordinate precision. Zero has a special meaning for
+/// strokes, so a length that vanishes at 19 places as well becomes one unit.
+fn visible_units(significand: u64, exponent: i32) -> u64
+    requires significand < 0x20000000000000
+    requires -1074 <= exponent && exponent <= 972
+    ensures result > 0;
+
+example visible_units(0x10000000000000, -57) == 312500000000000000;
+example visible_units(0x10000000000000, -57) forbids 0;
+example visible_units(1, -1074) == 1;
+
+/// Append `x` with `places` decimals and no exponent. The exact binary value is rounded to
+/// nearest with ties to even, so 0.125 gives `0.12` and 0.375 gives `0.38`. No number has a
+/// nonzero digit after its 1074th decimal, and more than 1100 are not written.
+pub fn fixed(b: &mut Buffer, x: u64, places: usize, s: &Style)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example fixed(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 50], full: false },
+    0x4004000000000000,
+    0,
+    plain_style(),
+);
+example fixed(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x4004000000000000,
+    0,
+    plain_style(),
+) forbids ();
+
+/// `fixed` of `x / 10^exponent`, rounded once from the exact value. Exponents beyond -400 and
+/// 400 count as those. Decimals past the 800th are zeros, and more than 1100 are not written.
+pub fn shifted(b: &mut Buffer, x: u64, exponent: i32, places: usize, s: &Style)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example shifted(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 49, 46, 53], full: false },
+    0x40cd4c0000000000,
+    4,
+    2,
+    plain_style(),
+);
+example shifted(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x40cd4c0000000000,
+    4,
+    2,
+    plain_style(),
+) forbids ();
+
+/// Append the shortest digits that `ml_float_parse::parse_float` reads back as the same bits,
+/// and the closest to `x` among those. `s` chooses between positional and scientific layout.
+pub fn shortest(b: &mut Buffer, x: u64, s: &Style)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example shortest(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 48, 46, 49], full: false },
+    0x3fb999999999999a,
+    plain_style(),
+);
+example shortest(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x3fb999999999999a,
+    plain_style(),
+) forbids ();
+
+/// Append `x` as a number from 1 to 10 with `digits` significant digits in all and a power
+/// of ten, rounded as in `fixed`. No digits count as one, and more than 1100 as 1100, here
+/// and in the next two functions.
+pub fn scientific(b: &mut Buffer, x: u64, digits: usize, s: &Style)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example scientific(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 50, 101, 48], full: false },
+    0x4004000000000000,
+    1,
+    plain_style(),
+);
+example scientific(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x4004000000000000,
+    1,
+    plain_style(),
+) forbids ();
+
+/// Append `x` rounded to `digits` significant digits, like `%g` in C: without an exponent
+/// when the first digit stands for `10^e` with `-4 <= e` and `e < digits`, and always
+/// without trailing zeros.
+pub fn general(b: &mut Buffer, x: u64, digits: usize, s: &Style)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example general(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 50, 46, 53], full: false },
+    0x4004000000000000,
+    6,
+    plain_style(),
+);
+example general(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x4004000000000000,
+    6,
+    plain_style(),
+) forbids ();
+
+/// `general` with the trailing zeros kept, so that a column of numbers shows equal
+/// precision: `1.50`, `0.0100`, `123`.
+pub fn significant(b: &mut Buffer, x: u64, digits: usize, s: &Style)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example significant(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 50, 46, 53, 48], full: false },
+    0x4004000000000000,
+    3,
+    plain_style(),
+);
+example significant(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x4004000000000000,
+    3,
+    plain_style(),
+) forbids ();
+
+/// Append the sign and the digits that `scientific` writes, without the exponent, and return
+/// the exponent. No digits here mean the shortest that read back as `x`. Markup for
+/// `1.5 × 10⁴` is up to the caller. A value that is not finite gives its word and 0.
+pub fn mantissa(b: &mut Buffer, x: u64, digits: usize, s: &Style) -> i32
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example mantissa(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 50, 46, 53], full: false },
+    0x4004000000000000,
+    3,
+    plain_style(),
+) == 0;
+example mantissa(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x4004000000000000,
+    3,
+    plain_style(),
+) != 0;
+
+/// Append the caller's word for a value that is not finite, with `-` before a negative
+/// infinity, and return whether there was one. Nothing is written for a finite `x`.
+pub fn special(b: &mut Buffer, x: u64, nan: &[u8], infinity: &[u8]) -> bool
+    uses alloc
+    ensures result == ((x & 0x7fffffffffffffff) >= 0x7ff0000000000000)
+    ensures !result ==> b.data.len() == old(b).data.len()
+    ensures b.data.len() >= old(b).data.len();
+
+example special(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 45, 73], full: false },
+    0xfff0000000000000,
+    "N",
+    "I",
+) == true;
+example special(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    0,
+    "N",
+    "I",
+) != true;

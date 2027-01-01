@@ -1,0 +1,84 @@
+// Bitwise operations and shifts of big integers. An integer stands for its
+// infinite expansion in two's complement.
+
+pub fn text(out: &mut Vec<u8>) {
+    bitwise(&mut out);
+    shifts(&mut out);
+}
+
+// The pattern of -m is ~m + 1, in both directions. One limb above the longer
+// operand holds only sign bits.
+fn bitwise(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+enum { M_AND, M_OR, M_XOR };
+M_FN m_u64 r_big_mix(int op, m_u64 x, m_u64 y) { return op == M_AND ? x & y : op == M_OR ? x | y : x ^ y; }
+M_FN m_big r_big_bitwise(m_big a, m_big b, int op) {
+    m_view x, y;
+    m_u64 n, as = a.small < 0 ? UINT64_MAX : 0, bs = b.small < 0 ? UINT64_MAX : 0, rs = r_big_mix(op, as, bs);
+    m_u64 ac = as & 1, bc = bs & 1, rc = rs & 1;
+    struct m_limbs *p;
+    r_big_view(&x, a);
+    r_big_view(&y, b);
+    n = (x.len > y.len ? x.len : y.len) + 1;
+    p = r_big_new(n);
+    for (m_u64 i = 0; i < n; ++i) {
+        m_u64 u = ((i < x.len ? x.at[i] : 0) ^ as) + ac;
+        m_u64 v = ((i < y.len ? y.at[i] : 0) ^ bs) + bc;
+        ac = u < ac;
+        bc = v < bc;
+        p->at[i] = (r_big_mix(op, u, v) ^ rs) + rc;
+        rc = p->at[i] < rc;
+    }
+    return r_big_finish(p, n, rs != 0);
+}
+M_FN m_big r_big_and(m_big a, m_big b) {
+    return !a.more && !b.more ? r_big_word(a.small & b.small) : r_big_bitwise(a, b, M_AND);
+}
+M_FN m_big r_big_or(m_big a, m_big b) {
+    return !a.more && !b.more ? r_big_word(a.small | b.small) : r_big_bitwise(a, b, M_OR);
+}
+M_FN m_big r_big_xor(m_big a, m_big b) {
+    return !a.more && !b.more ? r_big_word(a.small ^ b.small) : r_big_bitwise(a, b, M_XOR);
+}
+M_FN m_big r_big_not(m_big x) {
+    return !x.more ? r_big_word(-1 - x.small) : r_big_bitwise(x, r_big_word(-1), M_XOR);
+}
+");
+}
+
+// Rounding down means that a negative magnitude grows by one when a one bit
+// is shifted out.
+fn shifts(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN m_big r_big_shl(m_big a, m_u32 k) {
+    m_view x;
+    m_u64 skip = k / 64, n;
+    struct m_limbs *p;
+    r_big_view(&x, a);
+    if (!x.len) return r_big_word(0);
+    if (!a.more && k < 63 && x.word <= (m_u64)INT64_MAX >> k) return r_big_word(a.small * ((m_i64)1 << k));
+    n = x.len + skip + 1;
+    p = r_big_new(n);
+    p->at[n - 1] = r_mag_shl(p->at + skip, x.at, x.len, k % 64);
+    return r_big_finish(p, n, a.small < 0);
+}
+M_FN m_big r_big_shr(m_big a, m_u32 k) {
+    m_view x;
+    m_u64 skip = k / 64, n;
+    struct m_limbs *p;
+    if (!a.more) return r_big_word(r_shr_i64(a.small, k < 63 ? k : 63));
+    r_big_view(&x, a);
+    if (skip >= x.len) return r_big_word(a.small < 0 ? -1 : 0);
+    n = x.len - skip;
+    p = r_big_new(n + 1);
+    r_mag_shr(p->at, x.at + skip, n, k % 64);
+    if (a.small < 0) {
+        m_u64 lost = x.at[skip] & (((m_u64)1 << k % 64) - 1), one;
+        for (m_u64 i = 0; i < skip && !lost; ++i) lost = x.at[i];
+        one = lost != 0;
+        p->at[n] = r_mag_add(p->at, p->at, n, &one, 1);
+    }
+    return r_big_finish(p, n + 1, a.small < 0);
+}
+");
+}

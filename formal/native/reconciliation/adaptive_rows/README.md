@@ -14,7 +14,7 @@ where it executes. Return values and the updated ledger merge in
 reverse exit order. Independent syntax counts must match the distinct
 executed sites of every function.
 
-The [symbolic model](../adaptive_proof.py) supplies 12 ledger words, the
+The [symbolic model](../batch_machine/src/batch_model.mkt) supplies 12 ledger words, the
 eight row fields, the remaining count and the mixed-row flag. It exports
 the expected status and next ledger using 65- and 129-bit arithmetic.
 Both expressions share one input namespace. Under the five one-addition

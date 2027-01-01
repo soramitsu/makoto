@@ -1,0 +1,142 @@
+use ml_error::Error;
+
+/// A dense matrix stored by rows: element `(i, j)` is `data[i * cols + j]`. Observations are
+/// rows and variables are columns. A matrix may have no rows, no columns or neither.
+///
+/// The fields are public, so a value can break the rule `data.len() == rows * cols`. Every
+/// function here that returns a matrix keeps it, and every function that returns a `Result`
+/// checks it in its arguments and answers `Error::Shape`.
+pub struct Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub data: Vec<f64>,
+}
+
+/// `m` holds exactly `rows * cols` elements. The product is a mathematical integer, so a valid
+/// matrix also has a `rows * cols` that fits a `usize`.
+pub spec fn valid(m: Matrix) -> bool {
+    m.data.len() == m.rows * m.cols
+}
+
+/// `m` is valid and has this many rows and columns. It implies `valid(m)`.
+pub spec fn shaped(m: Matrix, rows: int, cols: int) -> bool {
+    m.rows == rows && m.cols == cols && m.data.len() == rows * cols
+}
+
+/// The smaller of two sizes.
+pub spec fn smaller(a: int, b: int) -> int {
+    if a < b { a } else { b }
+}
+
+/// Whether `m` is valid, for a matrix that arrives without a proof of it.
+pub fn is_valid(m: &Matrix) -> bool
+    ensures result == valid(m);
+
+/// The matrix over `data`, which holds the rows one after the other. This is the way to
+/// return a matrix whose elements were computed in a vector. `from_vec` checks the length
+/// instead of requiring it.
+pub fn assemble(data: Vec<f64>, rows: usize, cols: usize) -> Matrix
+    requires data.len() == rows * cols
+    ensures shaped(result, rows as int, cols as int);
+
+/// Take the elements out and leave a matrix of no rows and no columns. Use it to change the
+/// shape or to reuse the storage without a copy.
+pub fn take(m: &mut Matrix) -> Vec<f64>
+    ensures result.len() == old(m).data.len()
+    ensures shaped(m, 0, 0);
+
+/// The matrix over `data`, or `Error::Shape` when its length is not `rows * cols`.
+pub fn from_vec(data: Vec<f64>, rows: usize, cols: usize) -> Result<Matrix, Error>
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, cols as int),
+        Err(_) => true,
+    };
+
+/// A matrix of `rows * cols` copies of `x`. `Error::Limit` when that number does not fit.
+pub fn constant(rows: usize, cols: usize, x: f64) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, cols as int),
+        Err(_) => true,
+    };
+
+/// A matrix of zeros. `Error::Limit` when `rows * cols` does not fit.
+pub fn zeros(rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, cols as int),
+        Err(_) => true,
+    };
+
+/// The square matrix with `d` on its diagonal and zeros elsewhere.
+pub fn diagonal(d: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, d.len(), d.len()),
+        Err(_) => true,
+    };
+
+/// The square matrix of size `n` with ones on its diagonal and zeros elsewhere.
+pub fn identity(n: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, n as int, n as int),
+        Err(_) => true,
+    };
+
+/// A copy of `m`.
+pub fn copied(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.rows as int, m.cols as int),
+        Err(_) => true,
+    };
+
+/// Element `(i, j)`.
+pub fn at(m: &Matrix, i: usize, j: usize) -> f64
+    requires valid(m) && i < m.rows && j < m.cols
+    ensures result == m.data[i * m.cols + j];
+
+/// Element `(i, j)`, or `None` outside the matrix. An invalid matrix may also give `None`.
+pub fn get(m: &Matrix, i: usize, j: usize) -> Option<f64>
+    ensures match result {
+        Some(_) => i < m.rows && j < m.cols,
+        None => true,
+    };
+
+/// Set element `(i, j)` to `x`.
+pub fn put(m: &mut Matrix, i: usize, j: usize, x: f64)
+    requires valid(m) && i < m.rows && j < m.cols
+    ensures shaped(m, old(m).rows as int, old(m).cols as int);
+
+/// A copy of row `i`. `Error::Domain` when there is no such row.
+pub fn row(m: &Matrix, i: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == m.cols,
+        Err(_) => true,
+    };
+
+/// A copy of column `j`. `Error::Domain` when there is no such column.
+pub fn column(m: &Matrix, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == m.rows,
+        Err(_) => true,
+    };
+
+/// A copy of the elements `(i, i)`, as many as the smaller side has.
+pub fn diagonal_of(m: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == smaller(m.rows as int, m.cols as int),
+        Err(_) => true,
+    };
+
+/// The transpose: element `(i, j)` of the result is element `(j, i)` of `m`.
+pub fn transposed(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.cols as int, m.rows as int),
+        Err(_) => true,
+    };

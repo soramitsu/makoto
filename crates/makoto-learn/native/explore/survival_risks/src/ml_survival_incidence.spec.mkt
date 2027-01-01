@@ -1,0 +1,86 @@
+use ml_error::Error;
+use ml_survival_band::Scale;
+use ml_survival_causes::Risks;
+
+/// The cumulative incidence: the chance that an event of a cause has come by a time, when the other
+/// causes can come first (Aalen and Johansen).
+///
+/// At each distinct time let `n` be the weight under observation, `d` that of the events of all
+/// causes and `e` that of the events of this one. `S` is the product of `1 - d / n` over the times
+/// before. The incidence is the sum of `S e / n`. For all causes together and `S` they add up to 1.
+///
+/// The variance is that of a multinomial number of events at each time, given the numbers under
+/// observation, carried through the products (the form of Greenwood). When nothing is cut off and
+/// nobody enters late it is `F (1 - F) / n` for the incidence `F` of `n` observations. It is carried
+/// in pairs of numbers, whose rounding is about 2^-105 of its greatest value so far. So the standard
+/// error loses digits only where the variance has fallen by more than 2^50 from that, as when an
+/// incidence comes within 1e-10 of 1.
+
+#[derive(Copy)]
+pub struct IncidenceOptions {
+    /// The confidence at each time by itself, above 0 and below 1.
+    pub level: f64,
+    /// The scales of `ml_survival_band` with the incidence in place of the survival.
+    pub scale: Scale,
+}
+
+/// The level 0.95 and `LogLog`.
+pub fn incidence_options() -> IncidenceOptions;
+
+/// The incidence of one cause, a number for each time.
+pub struct Incidence {
+    pub cause: usize,
+    /// The weight of the events of the cause at the time.
+    pub events: Vec<f64>,
+    pub value: Vec<f64>,
+    pub error: Vec<f64>,
+    /// Both are 0 where the incidence is.
+    pub low: Vec<f64>,
+    pub high: Vec<f64>,
+}
+
+/// The curves of all causes, with a row for each distinct time at which an observation ended.
+pub struct Incidences {
+    pub times: Vec<f64>,
+    pub at_risk: Vec<f64>,
+    /// The weight that was cut off at the time.
+    pub cut: Vec<f64>,
+    /// The chance of no event of any cause by the time.
+    pub survival: Vec<f64>,
+    /// Cause `k` is `causes[k - 1]`.
+    pub causes: Vec<Incidence>,
+    pub level: f64,
+    pub scale: Scale,
+    /// The number of rows of positive weight.
+    pub observations: usize,
+}
+
+/// The curves of the causes from 1 to `count`. `Error::Domain` when a row has a greater one, for a
+/// sample against the rules, and for a level that is not between 0 and 1.
+pub fn incidences(r: &Risks, count: usize, o: IncidenceOptions) -> Result<Incidences, Error>
+    uses alloc;
+
+/// The curves of each of `levels` groups, where `codes[i]` is the group of row `i`. `Error::Domain`
+/// also for a group without observations.
+pub fn group_incidences(
+    r: &Risks,
+    codes: &[usize],
+    levels: usize,
+    count: usize,
+    o: IncidenceOptions,
+) -> Result<Vec<Incidences>, Error>
+    uses alloc;
+
+/// One curve at one time.
+#[derive(Copy)]
+pub struct IncidenceAt {
+    pub time: f64,
+    pub value: f64,
+    pub error: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
+/// The incidence of a cause at `t`. It is 0 before the first time. `Error::Domain` for a cause
+/// without a curve, for a NaN, and beyond the last time when the survival is above 0 there.
+pub fn incidence_at(c: &Incidences, cause: usize, t: f64) -> Result<IncidenceAt, Error>;

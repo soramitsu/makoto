@@ -1,0 +1,234 @@
+// Checks of `ml_infer_smirnov`. With an argument the program runs its own checks: what the
+// tests refuse, and how often they reject a true hypothesis. Without one it answers the requests
+// of `verify.py` from the standard input, as `ml_infer_requests` describes them.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_kolmogorov;
+mod ml_infer_requests;
+mod ml_infer_smirnov;
+mod ml_random;
+mod ml_real;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{fill_normal, uniform};
+use ml_error::Error;
+use ml_infer::{Alternative, Method, Test, options};
+use ml_infer_kolmogorov::{band_half_width, kolmogorov, kolmogorov_normal, kolmogorov_present};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_number,
+    show_test,
+    take_byte,
+    take_count,
+    take_number,
+    take_numbers,
+    take_options,
+};
+use ml_infer_smirnov::{smirnov, smirnov_present};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            of_samples(op, &mut i, &mut b)?;
+        } else {
+            if op == 10 {
+                let n = take_count(&mut i);
+                let level = take_number(&mut i);
+                show_number(&mut b, band_half_width(n, level));
+            } else {
+                repeated(op, &mut i, &mut b)?;
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn of_samples(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let o = take_options(&mut i);
+    let xs = take_numbers(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let r = match op {
+        0 => smirnov(&xs, &ys, o),
+        1 => smirnov_present(&xs, &ys, o),
+        2 => kolmogorov(&xs, o),
+        3 => kolmogorov_present(&xs, o),
+        _ => if ys.len() == 2 {
+            kolmogorov_normal(&xs, ys[0], ys[1], o)
+        } else {
+            Err(Error::Shape)
+        },
+    };
+    show_test(&mut b, &r);
+    Ok(())
+}
+
+fn fill_uniform(xs: &mut [f64], g: &mut Rng)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = uniform(&mut g);
+    }
+}
+
+/// Repeated work, for its processor time.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let m = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(3);
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(m, 0.0)?;
+    fill_uniform(&mut xs, &mut g);
+    fill_uniform(&mut ys, &mut g);
+    let mut o = options();
+    if op == 22 {
+        o.alternative = Alternative::Greater;
+    }
+    let mut s = 0.0;
+    for _k in 0..times {
+        if op == 20 {
+            s = s + smirnov(&xs, &ys, o)?.p_value;
+        } else {
+            s = s + kolmogorov(&xs, o)?.p_value;
+        }
+    }
+    show_number(&mut b, s);
+    Ok(())
+}
+
+fn is_domain(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_limit(t: Result<Test, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Limit => true,
+            _ => false,
+        },
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    levels(&mut r)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options();
+    let none: [f64; 0] = [];
+    let some = [0.1, 0.2, 0.4];
+    let hole = [0.5, NAN];
+    let wild = [0.5, INFINITY];
+    let outside = [0.5, 1.5];
+    let below = [0.5, -0.1];
+    r.expect("an empty sample", is_domain(smirnov(&none, &some, o)));
+    r.expect("another empty sample", is_domain(smirnov(&some, &none, o)));
+    r.expect("a missing value", is_domain(smirnov(&some, &hole, o)));
+    r.expect("an infinity among gaps", is_domain(smirnov_present(&some, &wild, o)));
+    r.expect("no values", is_domain(kolmogorov(&none, o)));
+    r.expect("a number above 1", is_domain(kolmogorov(&outside, o)));
+    r.expect("a number below 0", is_domain(kolmogorov(&below, o)));
+    r.expect("a missing number", is_domain(kolmogorov(&hole, o)));
+    r.expect("a standard deviation of 0", is_domain(kolmogorov_normal(&some, 0.0, 0.0, o)));
+    r.expect("an infinite mean", is_domain(kolmogorov_normal(&some, INFINITY, 1.0, o)));
+    let mut whole = options();
+    whole.method = Method::Exact;
+    let long = filled(1025, 0.5)?;
+    r.expect("too large for the exact test", is_limit(smirnov(&long, &long, whole)));
+    r.expect("the limit serves instead", !is_limit(smirnov(&long, &long, o)));
+    let mut g = seeded(5);
+    let mut many = filled(1001, 0.0)?;
+    fill_uniform(&mut many, &mut g);
+    r.expect("too many for the exact band", is_limit(kolmogorov(&many, whole)));
+    whole.alternative = Alternative::Less;
+    r.expect("one side is exact", !is_limit(kolmogorov(&many, whole)));
+    Ok(())
+}
+
+/// The share of the samples of a true hypothesis that a test at the level 0.1 rejects. For the
+/// continuous distribution of one sample that is 0.1, and at most 0.1 for two samples.
+fn levels(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut g = seeded(2030);
+    let mut xs = filled(20, 0.0)?;
+    let mut ys = filled(17, 0.0)?;
+    let mut one: usize = 0;
+    let mut two: usize = 0;
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        fill_normal(&mut ys, &mut g);
+        if kolmogorov_normal(&xs, 0.0, 1.0, options())?.p_value <= 0.1 {
+            one = one +% 1;
+        }
+        if smirnov(&xs, &ys, options())?.p_value <= 0.1 {
+            two = two +% 1;
+        }
+    }
+    let error = f64_sqrt(0.1 * 0.9 / (rounds as% f64));
+    let a = one as% f64 / (rounds as% f64);
+    let c = two as% f64 / (rounds as% f64);
+    r.expect("one sample keeps its level", f64_abs(a - 0.1) <= 4.0 * error);
+    r.expect("two samples keep their level", c <= 0.1 + 4.0 * error && c > 0.05);
+    let mut b = Buffer::new();
+    b.text("rejected at 0.1: one sample ");
+    b.fixed((a * 10000.0 + 0.5) as% i64, 4);
+    b.text(", two samples ");
+    b.fixed((c * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}

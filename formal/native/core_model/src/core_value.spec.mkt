@@ -1,0 +1,308 @@
+use word_terms::Terms;
+use word_terms::Word;
+use word_terms::blank;
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// What a register, a stack cell or a Core local holds.
+///
+/// | tag | meaning | word | at | len |
+/// | --- | --- | --- | --- | --- |
+/// | 0 | nothing stored | | | |
+/// | 1 | a term | the term | | |
+/// | 2 | a byte buffer | | buffer number | |
+/// | 3 | a tuple of Core fields | | first item | fields |
+/// | 4 | None | | | |
+/// | 5 | Some | | item number | |
+/// | 6 | an incoming Option | presence, a Bool | item number | |
+/// | 7 | a read-only aggregate | | first item | fields |
+/// | 8 | a pointer into the buffer | displacement | | |
+/// | 9 | the caller's return slot | | | |
+/// | 10 | a private stack address | | offset, two's complement | |
+/// | 11 | a saved register | | register, or MAX for a return address | |
+/// | 12 | one byte of a spilled pointer | | item number | byte |
+/// | 13 | an address in the image | | address | |
+/// | 14 | the stack guard cell | | | |
+///
+/// Tags from 32 are free for the caller. The model never creates them and
+/// treats them as opaque pointers.
+#[derive(Copy)]
+pub struct Value {
+    pub tag: u8,
+    pub word: Word,
+    pub at: u64,
+    pub len: usize,
+}
+
+/// One buffer state. A store refers to the state before it.
+#[derive(Copy)]
+pub struct Buffer {
+    pub length: Word,
+    pub mutable: bool,
+    source: usize,
+    prior: usize,
+    index: Word,
+    byte: Word,
+}
+
+/// A register split into consecutive little-endian stack bytes.
+#[derive(Copy)]
+pub struct Split {
+    pub first: usize,
+    pub count: usize,
+    pub whole: Word,
+}
+
+/// A scalar field of an indirect aggregate, by byte offset.
+#[derive(Copy)]
+pub struct Field {
+    pub at: usize,
+    pub size: usize,
+    pub bits: u32,
+}
+
+/// A copy of a function's Core locals, held by the model.
+#[derive(Copy)]
+pub struct Env {
+    at: usize,
+    pub len: usize,
+}
+
+/// The symbolic state shared by the source and the machine interpreter.
+///
+/// An operation returning None either refused an input outside the checked
+/// fragment, and then reason holds the refusal, or it failed otherwise and
+/// reason is empty. Only a refusal may close a machine path.
+pub struct Model {
+    pub terms: Terms,
+    pub reason: Vec<u8>,
+    /// Keep literal stack bytes, and rejoin a complete register split.
+    pub concrete: bool,
+    /// The condition under which the source left the supported fragment.
+    pub unfinished: Word,
+    pub items: Vec<Value>,
+    buffers: Vec<Buffer>,
+    names: Pool,
+    pub splits: Vec<Split>,
+    pub fields: Vec<Field>,
+    locals: Vec<Value>,
+}
+
+pub spec fn no_word() -> Word {
+    Word { kind:0,id:0,width:0,literal:0,high:0,sample:0 }
+}
+pub spec fn no_value() -> Value {
+    Value { tag:0,word:no_word(),at:0,len:0 }
+}
+/// The empty model, for examples of its consumers.
+pub spec fn blank_model() -> Model {
+    Model { terms:blank(),reason:[],concrete:false,unfinished:no_word(),items:[],
+            buffers:[],names:empty_pool(),splits:[],fields:[],locals:[] }
+}
+pub spec fn concrete_model() -> Model {
+    Model { terms:blank(),reason:[],concrete:true,unfinished:no_word(),items:[],
+            buffers:[],names:empty_pool(),splits:[],fields:[],locals:[] }
+}
+
+pub fn model(concrete: bool) -> Model uses alloc
+    ensures result.concrete == concrete && result.items.len() == 0 && result.reason.len() == 0;
+example model(false) admits blank_model();
+example model(true) forbids blank_model();
+
+/// Record why the input lies outside the checked fragment. The caller
+/// then returns None.
+pub fn refuse(m: &mut Model, text: &[u8]) uses alloc
+    ensures m.concrete == old(m).concrete;
+example refuse(blank_model() => blank_model(),b"");
+example refuse(blank_model() => concrete_model(),b"x") forbids ();
+
+/// Take the pending refusal, leaving the model ready to continue.
+pub fn refusal(m: &mut Model) -> Vec<u8> uses alloc
+    ensures m.reason.len() == 0 && result.len() == old(m).reason.len();
+example refusal(blank_model() => blank_model()) admits [];
+example refusal(blank_model() => blank_model()) forbids [1];
+
+pub spec fn no_env() -> Env { Env { at:0,len:0 } }
+
+/// Locals without values.
+pub fn locals(m: &mut Model, n: usize) -> Option<Env> uses alloc
+    ensures match result { Some(e) => e.len == n, None => true, };
+example locals(blank_model() => blank_model(),1) admits None;
+example locals(blank_model() => blank_model(),1) forbids Some(no_env());
+
+/// An independent copy of the locals.
+pub fn copied(m: &mut Model, e: Env) -> Option<Env> uses alloc
+    ensures match result { Some(o) => o.len == e.len, None => true, };
+example copied(blank_model() => blank_model(),Env { at:1,len:1 }) admits None;
+example copied(blank_model() => blank_model(),Env { at:1,len:1 }) forbids Some(no_env());
+
+/// The value of a local. None if it has not been set.
+pub fn known(m: &Model, e: Env, i: usize) -> Option<Value>
+    ensures match result { Some(v) => i < e.len && v.tag != 0, None => true, };
+example known(blank_model(),no_env(),0) admits None;
+example known(blank_model(),no_env(),0) forbids Some(no_value());
+
+/// Set a local. None for a number the function does not declare.
+pub fn set(m: &mut Model, e: Env, i: usize, v: Value) -> Option<()>
+    ensures match result { Some(_) => i < e.len, None => true, };
+example set(blank_model() => blank_model(),no_env(),0,no_value()) admits None;
+example set(blank_model() => blank_model(),no_env(),0,no_value()) forbids Some(());
+
+pub fn nothing() -> Value ensures result.tag == 0;
+example nothing() admits no_value();
+example nothing() forbids Value { tag:1,word:no_word(),at:0,len:0 };
+
+pub fn term(w: Word) -> Value ensures result.tag == 1 && result.word.width == w.width;
+example term(no_word()) admits Value { tag:1,word:no_word(),at:0,len:0 };
+example term(no_word()) forbids no_value();
+
+pub fn marked(tag: u8, at: u64) -> Value ensures result.tag == tag && result.at == at;
+example marked(9,0) admits Value { tag:9,word:no_word(),at:0,len:0 };
+example marked(10,8) forbids Value { tag:10,word:no_word(),at:16,len:0 };
+
+/// A pointer displaced from the start of the buffer.
+pub fn pointer(displacement: Word) -> Value
+    ensures result.tag == 8 && result.word.width == displacement.width;
+example pointer(no_word()) admits Value { tag:8,word:no_word(),at:0,len:0 };
+example pointer(no_word()) forbids Value { tag:9,word:no_word(),at:0,len:0 };
+
+pub fn is_literal(w: Word) -> bool ensures result ==> w.kind == 0;
+example is_literal(no_word()) admits true;
+example is_literal(Word { kind:1,id:0,width:0,literal:0,high:0,sample:0 }) forbids true;
+
+/// Whether w is this literal. Wide literals above 64 bits never match.
+pub fn is_number(w: Word, n: u64) -> bool ensures result ==> w.kind == 0 && w.literal == n;
+example is_number(no_word(),0) admits true;
+example is_number(no_word(),1) forbids true;
+
+/// Compare the stored values. Two bytes of a spilled pointer match when
+/// they come from equal pointers, even if these were stored separately.
+pub fn same_value(m: &Model, a: Value, b: Value) -> bool
+    ensures result ==> a.tag == b.tag;
+example same_value(blank_model(),no_value(),no_value()) admits true;
+example same_value(blank_model(),no_value(),Value { tag:4,word:no_word(),at:0,len:0 }) forbids true;
+
+/// The item with this number.
+pub fn item(m: &Model, at: u64) -> Option<Value>
+    ensures match result { Some(_) => at < m.items.len() as u64, None => true, };
+example item(blank_model(),0) admits None;
+example item(blank_model(),0) forbids Some(no_value());
+
+/// Store consecutive items and return the number of the first.
+pub fn keep(m: &mut Model, values: &[Value]) -> Option<u64> uses alloc
+    ensures match result { Some(at) => at == old(m).items.len() as u64, None => true, };
+example keep(blank_model() => blank_model(),[]) admits Some(0);
+example keep(blank_model() => blank_model(),[]) forbids Some(1);
+
+/// Store one item and return its number.
+pub fn keep_one(m: &mut Model, value: Value) -> Option<u64> uses alloc
+    ensures match result { Some(at) => at == old(m).items.len() as u64, None => true, };
+example keep_one(blank_model() => blank_model(),no_value()) admits None;
+example keep_one(blank_model() => blank_model(),no_value()) forbids Some(1);
+
+/// Collect fields into a tuple value.
+pub fn tuple(m: &mut Model, values: &[Value]) -> Option<Value> uses alloc
+    ensures match result { Some(v) => v.tag == 3 && v.len == values.len(), None => true, };
+example tuple(blank_model() => blank_model(),[]) admits Some(Value { tag:3,word:no_word(),at:0,len:0 });
+example tuple(blank_model() => blank_model(),[]) forbids Some(Value { tag:3,word:no_word(),at:0,len:1 });
+
+/// Bytes for a buffer that holds arbitrary contents under this name.
+/// The name initialBytes denotes the memory supplied by the caller.
+pub fn buffer(m: &mut Model, length: Word, mutable: bool, source: &[u8]) -> Option<Value> uses alloc
+    ensures match result { Some(v) => v.tag == 2, None => true, };
+example buffer(blank_model() => blank_model(),no_word(),false,b"") admits None;
+example buffer(blank_model() => blank_model(),no_word(),false,b"x") forbids Some(no_value());
+
+pub fn contents(m: &Model, v: Value) -> Option<Buffer>
+    ensures match result { Some(_) => v.tag == 2, None => true, };
+example contents(blank_model(),no_value()) admits None;
+example contents(blank_model(),no_value())
+    forbids Some(Buffer { length:no_word(),mutable:false,source:0,prior:0,index:no_word(),byte:no_word() });
+
+/// Read one byte through every prior store in order.
+pub fn load(m: &mut Model, v: Value, index: Word) -> Option<Word> uses alloc
+    ensures match result { Some(w) => v.tag == 2 && w.width == 8, None => true, };
+example load(blank_model() => blank_model(),no_value(),no_word()) admits None;
+example load(blank_model() => blank_model(),no_value(),no_word()) forbids Some(no_word());
+
+/// Store one byte. A shared buffer and a value of another width refuse.
+pub fn store(m: &mut Model, v: Value, index: Word, byte: Word) -> Option<Value> uses alloc
+    ensures match result { Some(next) => v.tag == 2 && next.tag == 2 && byte.width == 8, None => true, };
+example store(blank_model() => blank_model(),no_value(),no_word(),no_word()) admits None;
+example store(blank_model() => blank_model(),no_value(),no_word(),no_word()) forbids Some(no_value());
+
+/// A variable named by a prefix, a number and a suffix.
+pub fn fresh(m: &mut Model, prefix: &[u8], n: u64, suffix: &[u8], width: u32) -> Option<Word> uses alloc
+    ensures match result { Some(w) => w.width == width && w.kind == 1, None => true, };
+example fresh(blank_model() => blank_model(),b"",0,b"",0) admits None;
+example fresh(blank_model() => blank_model(),b"a",0,b"",8) forbids Some(no_word());
+
+/// Bind a Lean prefix applied to one operand, such as BitVec.msb.
+pub fn apply(m: &mut Model, prefix: &[u8], a: Word, width: u32) -> Option<Word> uses alloc
+    ensures match result { Some(w) => w.width == width && w.kind == 2, None => true, };
+example apply(blank_model() => blank_model(),b"~~~",Word { kind:3,id:0,width:0,literal:0,high:0,sample:0 },8) admits None;
+example apply(blank_model() => blank_model(),b"~~~",no_word(),8) forbids Some(no_word());
+
+/// Append the low part b to the high part a.
+pub fn concat(m: &mut Model, a: Word, b: Word) -> Option<Word> uses alloc
+    ensures match result { Some(w) => w.kind == 2, None => true, };
+example concat(blank_model() => blank_model(),Word { kind:3,id:0,width:0,literal:0,high:0,sample:0 },no_word()) admits None;
+example concat(blank_model() => blank_model(),no_word(),no_word()) forbids Some(no_word());
+
+/// Join parts from the most significant one.
+pub fn join(m: &mut Model, parts: &[Word]) -> Option<Word> uses alloc
+    ensures match result { Some(_) => parts.len() > 0, None => true, };
+example join(blank_model() => blank_model(),[]) admits None;
+example join(blank_model() => blank_model(),[]) forbids Some(no_word());
+
+/// Join bytes from the least significant one.
+pub fn join_bytes(m: &mut Model, bytes: &[Word]) -> Option<Word> uses alloc
+    ensures match result { Some(_) => bytes.len() > 0, None => true, };
+example join_bytes(blank_model() => blank_model(),[]) admits None;
+example join_bytes(blank_model() => blank_model(),[]) forbids Some(no_word());
+
+/// Bits start to start+width of a, without simplifying a literal.
+pub fn extract(m: &mut Model, a: Word, start: u32, width: u32) -> Option<Word> uses alloc
+    ensures match result { Some(w) => w.width == width && w.kind == 2, None => true, };
+example extract(blank_model() => blank_model(),Word { kind:3,id:0,width:0,literal:0,high:0,sample:0 },0,8) admits None;
+example extract(blank_model() => blank_model(),no_word(),0,8) forbids Some(no_word());
+
+/// The Bool stating that a bit vector is nonzero.
+pub fn truth(m: &mut Model, bit: Word) -> Option<Word> uses alloc
+    ensures match result { Some(_) => bit.kind <= 2, None => true, };
+example truth(blank_model() => blank_model(),Word { kind:3,id:0,width:8,literal:0,high:0,sample:0 }) admits None;
+example truth(blank_model() => blank_model(),Word { kind:3,id:0,width:8,literal:0,high:0,sample:0 }) forbids Some(no_word());
+
+/// The one-bit vector for a Bool.
+pub fn to_bit(m: &mut Model, guard: Word) -> Option<Word> uses alloc
+    ensures match result { Some(w) => guard.width == 0 && w.width == 1, None => true, };
+example to_bit(blank_model() => blank_model(),no_word())
+    admits Some(Word { kind:0,id:0,width:1,literal:0,high:0,sample:0 });
+example to_bit(blank_model() => blank_model(),no_word()) forbids Some(no_word());
+
+pub fn both(m: &mut Model, a: Word, b: Word) -> Option<Word> uses alloc
+    ensures match result { Some(_) => a.width == b.width, None => true, };
+example both(blank_model() => blank_model(),no_word(),no_word()) admits Some(no_word());
+example both(blank_model() => blank_model(),no_word(),Word { kind:0,id:0,width:8,literal:0,high:0,sample:0 })
+    forbids Some(no_word());
+
+pub fn either(m: &mut Model, a: Word, b: Word) -> Option<Word> uses alloc
+    ensures match result { Some(_) => a.width == b.width, None => true, };
+example either(blank_model() => blank_model(),no_word(),no_word()) admits Some(no_word());
+example either(blank_model() => blank_model(),no_word(),Word { kind:0,id:0,width:8,literal:0,high:0,sample:0 })
+    forbids Some(no_word());
+
+/// One guarded result.
+#[derive(Copy)]
+pub struct Outcome {
+    pub guard: Word,
+    pub value: Word,
+}
+
+/// Combine guarded results into [some path returned, the value returned].
+/// A later path takes precedence.
+pub fn outcomes(m: &mut Model, paths: &[Outcome], width: u32) -> Option<Outcome> uses alloc
+    ensures match result { Some(o) => o.guard.width == 0 && o.value.width == width, None => true, };
+example outcomes(blank_model() => blank_model(),[],8)
+    admits Some(Outcome { guard:no_word(),value:Word { kind:0,id:0,width:8,literal:0,high:0,sample:0 } });
+example outcomes(blank_model() => blank_model(),[],8) forbids Some(Outcome { guard:no_word(),value:no_word() });

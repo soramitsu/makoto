@@ -1,0 +1,44 @@
+use learn_failure::{Failure, silent};
+use learn_model::Model;
+use learn_sample::{Bounds, Sample};
+use ml_error::Error;
+
+// Fit an affine function or a shallow rectified network with an affine skip. Floating point is
+// used only to propose parameters. Selection within a fit scores the exact signed integer
+// division and clipping used at inference.
+
+/// Fit `(bias + weights . x) / divisor` with a small divisor. `None` without rows and for rows
+/// that `Fit::new` refuses. The result is a proposal: only its score on the rows is known.
+pub fn affine(train: &[Sample], output: Bounds) -> Result<Option<Model>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example affine([], Bounds { min: 0, max: 255 }) == Ok(None);
+example affine([], Bounds { min: 0, max: 255 }) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The squared residual after refitting the readout with one more feature. For graph layers,
+/// many different activations share the same prefix. Projecting off its QR basis avoids solving
+/// for each proposal separately.
+///
+/// This is what the closure of the Rust function captures.
+pub struct Incremental {
+    /// The squared residual without another feature.
+    pub base: f64,
+    pub residual: Vec<f64>,
+    /// The orthonormal columns of the prefix.
+    pub basis: Vec<Vec<f64>>,
+}
+
+/// Prepare the score of further features. `None` for rows that `affine` refuses, and when the
+/// features fit the labels already.
+pub fn incremental_loss(train: &[Sample], output: Bounds) -> Result<Option<Incremental>, Failure>
+    uses alloc;
+
+impl Incremental {
+    /// The squared residual with `column` as another feature, one value per row. `None` when it
+    /// depends on the features there are.
+    pub fn loss(&self, column: &[f64]) -> Option<f64>;
+}

@@ -1,0 +1,123 @@
+use std::byte_fields::Span;
+
+/// A position in one line. The first mismatch clears ok, and later reads
+/// then leave the position alone. Check complete after the last token.
+pub struct Scan {
+    pub at: usize,
+    pub ok: bool,
+}
+
+pub fn start(at: usize) -> Scan
+    ensures result.at == at && result.ok;
+example start(3) == Scan { at:3, ok:true };
+example start(3) != Scan { at:0, ok:true };
+
+/// Whether every read matched and nothing is left.
+pub fn complete(s: &[u8], c: &Scan) -> bool
+    ensures result ==> c.ok && c.at == s.len();
+example complete(b"ab",Scan { at:2, ok:true }) == true;
+example complete(b"ab",Scan { at:1, ok:true }) == false;
+example complete(b"ab",Scan { at:2, ok:false }) == false;
+example complete(b"ab",Scan { at:2, ok:false }) != true;
+
+/// Read text that has to be next. A miss makes the scan fail.
+pub fn literal(s: &[u8], c: &mut Scan, text: &[u8]) -> bool
+    ensures result == c.ok
+    ensures result ==> old(c).ok && c.at == old(c).at + text.len();
+example literal(b"a = b",Scan { at:1, ok:true } => Scan { at:4, ok:true },b" = ") == true;
+example literal(b"a = b",Scan { at:0, ok:true } => Scan { at:0, ok:false },b" = ") == false;
+example literal(b"a = b",Scan { at:0, ok:true } => Scan { at:0, ok:false },b" = ") != true;
+
+/// Skip text if it is next. A miss is not an error.
+pub fn optional(s: &[u8], c: &mut Scan, text: &[u8]) -> bool
+    ensures c.ok == old(c).ok
+    ensures result ==> c.ok && c.at == old(c).at + text.len() && c.at <= s.len()
+    ensures !result ==> c.at == old(c).at;
+example optional(b"ab",Scan { at:0, ok:true } => Scan { at:1, ok:true },b"a") == true;
+example optional(b"ab",Scan { at:0, ok:true } => Scan { at:0, ok:true },b"b") == false;
+example optional(b"ab",Scan { at:0, ok:true } => Scan { at:0, ok:true },b"a") != true;
+
+/// A nonempty run of ASCII digits.
+pub fn digits(s: &[u8], c: &mut Scan) -> Span
+    ensures result.start == old(c).at && result.end == c.at && result.next == c.at
+    ensures c.ok ==> old(c).ok && result.start < result.end && result.end <= s.len();
+example digits(b"%41,",Scan { at:1, ok:true } => Scan { at:3, ok:true }) == Span { start:1, end:3, next:3 };
+example digits(b"%x",Scan { at:1, ok:true } => Scan { at:1, ok:false }) == Span { start:1, end:1, next:1 };
+example digits(b"%41,",Scan { at:1, ok:true } => Scan { at:3, ok:true }) != Span { start:1, end:2, next:2 };
+
+/// A nonempty run of ASCII letters, digits, underscores and dots.
+pub fn name(s: &[u8], c: &mut Scan) -> Span
+    ensures result.start == old(c).at && result.end == c.at && result.next == c.at
+    ensures c.ok ==> old(c).ok && result.start < result.end && result.end <= s.len();
+example name(b"@.str.1(",Scan { at:1, ok:true } => Scan { at:7, ok:true }) == Span { start:1, end:7, next:7 };
+example name(b"@(",Scan { at:1, ok:true } => Scan { at:1, ok:false }) == Span { start:1, end:1, next:1 };
+example name(b"@a_1(",Scan { at:1, ok:true } => Scan { at:4, ok:true }) != Span { start:1, end:2, next:2 };
+
+/// Try the alternatives between bars from left to right. The result is
+/// the number of the first match, counting from one, or zero.
+pub fn one_of(s: &[u8], c: &mut Scan, words: &[u8]) -> usize
+    ensures c.ok == old(c).ok && result <= words.len()
+    ensures result > 0 ==> c.ok;
+example one_of(b"xor i1",Scan { at:0, ok:true } => Scan { at:4, ok:true },b"or |xor ") == 2;
+example one_of(b"sub i1",Scan { at:0, ok:true } => Scan { at:0, ok:true },b"or |xor ") == 0;
+example one_of(b"xor i1",Scan { at:0, ok:false } => Scan { at:0, ok:false },b"or |xor ") != 2;
+
+/// i1, i8, i32, i64 and ptr are types 0 to 4. The result is 9 on a miss.
+pub fn kind(s: &[u8], c: &mut Scan) -> u8
+    ensures c.ok ==> old(c).ok && result < 5
+    ensures !c.ok ==> result == 9;
+example kind(b"i32 ",Scan { at:0, ok:true } => Scan { at:3, ok:true }) == 2;
+example kind(b"ptr",Scan { at:0, ok:true } => Scan { at:3, ok:true }) == 4;
+example kind(b"i16",Scan { at:0, ok:true } => Scan { at:2, ok:true }) == 0;
+example kind(b"void",Scan { at:0, ok:true } => Scan { at:0, ok:false }) == 9;
+example kind(b"void",Scan { at:0, ok:true } => Scan { at:0, ok:false }) != 3;
+
+/// Form 1 is a local value, 2 an integer, 3 a Boolean word and 4 a private
+/// string. The span excludes the percent sign of a local value.
+pub struct Operand {
+    pub form: u8,
+    pub text: Span,
+}
+
+pub fn operand(s: &[u8], c: &mut Scan) -> Operand
+    ensures result.form <= 4
+    ensures c.ok ==> old(c).ok && result.form > 0;
+example operand(b"%12",Scan { at:0, ok:true } => Scan { at:3, ok:true })
+    == Operand { form:1, text:Span { start:1, end:3, next:3 } };
+example operand(b"-1",Scan { at:0, ok:true } => Scan { at:2, ok:true })
+    == Operand { form:2, text:Span { start:0, end:2, next:2 } };
+example operand(b"true",Scan { at:0, ok:true } => Scan { at:4, ok:true })
+    == Operand { form:3, text:Span { start:0, end:4, next:4 } };
+example operand(b"@.str.9)",Scan { at:0, ok:true } => Scan { at:7, ok:true })
+    == Operand { form:4, text:Span { start:0, end:7, next:7 } };
+example operand(b"null",Scan { at:0, ok:true } => Scan { at:0, ok:false })
+    == Operand { form:0, text:Span { start:0, end:0, next:0 } };
+example operand(b"-1",Scan { at:0, ok:true } => Scan { at:2, ok:true })
+    != Operand { form:0, text:Span { start:0, end:2, next:2 } };
+
+/// Form 1 is a local value, 2 a global and 3 a constant field address.
+/// The base is the local number, or the global without its sign. Only a
+/// field has an owner, which includes the percent sign, and an index.
+pub struct Place {
+    pub form: u8,
+    pub text: Span,
+    pub base: Span,
+    pub owner: Span,
+    pub index: Span,
+}
+
+pub fn place(s: &[u8], c: &mut Scan) -> Place
+    ensures result.form <= 3
+    ensures c.ok ==> old(c).ok && result.form > 0;
+example place(b"%3,",Scan { at:0, ok:true } => Scan { at:2, ok:true })
+    == Place { form:1, text:Span { start:0, end:2, next:2 }, base:Span { start:1, end:2, next:2 },
+               owner:Span { start:0, end:0, next:0 }, index:Span { start:0, end:0, next:0 } };
+example place(b"@z",Scan { at:0, ok:true } => Scan { at:2, ok:true })
+    == Place { form:2, text:Span { start:0, end:2, next:2 }, base:Span { start:1, end:2, next:2 },
+               owner:Span { start:0, end:0, next:0 }, index:Span { start:0, end:0, next:0 } };
+example place(b"null",Scan { at:0, ok:true } => Scan { at:0, ok:false })
+    == Place { form:0, text:Span { start:0, end:0, next:0 }, base:Span { start:0, end:0, next:0 },
+               owner:Span { start:0, end:0, next:0 }, index:Span { start:0, end:0, next:0 } };
+example place(b"@z",Scan { at:0, ok:true } => Scan { at:2, ok:true })
+    != Place { form:0, text:Span { start:0, end:2, next:2 }, base:Span { start:1, end:2, next:2 },
+               owner:Span { start:0, end:0, next:0 }, index:Span { start:0, end:0, next:0 } };

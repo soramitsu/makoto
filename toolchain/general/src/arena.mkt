@@ -1,0 +1,163 @@
+// Every table of the compiler lives in one growable vector of words. A record
+// is the index of its first word. Record zero is "none": its words stay zero,
+// and a write to it is ignored. A chain of missing parts therefore reads as
+// zeros, and no reader needs a bounds check of its own.
+//
+// Words 0 to 31 belong to record zero. Words 32 to 95 are the global slots.
+
+pub const GLOBAL: usize = 32;
+
+// Global slots, relative to GLOBAL.
+pub const FAULT: usize = 0;
+pub const FAULT_AT: usize = 1;
+pub const TOKENS: usize = 2;
+pub const TOKEN_COUNT: usize = 3;
+pub const BUCKETS: usize = 4;
+pub const BUCKET_COUNT: usize = 5;
+pub const NAME_COUNT: usize = 6;
+pub const CURSOR: usize = 7;
+pub const TYPE_BUCKETS: usize = 8;
+pub const TYPE_BUCKET_COUNT: usize = 9;
+pub const TYPE_COUNT: usize = 10;
+pub const TYPE_FIRST: usize = 11;
+pub const MODULES: usize = 12;
+pub const MODULE_LAST: usize = 13;
+pub const ITEM_BUCKETS: usize = 14;
+pub const ITEM_BUCKET_COUNT: usize = 15;
+pub const INPUT_START: usize = 16;
+pub const FAULT_NAME: usize = 17;
+pub const ITEMS: usize = 18;
+pub const ITEM_LAST: usize = 19;
+pub const WORD_NAMES: usize = 20;
+pub const VARIABLES: usize = 21;
+pub const ITEM_COUNT: usize = 22;
+pub const HOME: usize = 23;
+pub const PART: usize = 24;
+pub const WITHIN: usize = 25;
+pub const OWN: usize = 26;
+pub const PARAMETER: usize = 27;
+pub const SEGMENTS: usize = 28;
+pub const PENDING: usize = 29;
+pub const TRAITS: usize = 30;
+pub const TRAIT_LAST: usize = 31;
+pub const LOCALS: usize = 32;
+pub const LOCAL_COUNT: usize = 33;
+pub const FUNCTION: usize = 34;
+pub const TARGET: usize = 35;
+pub const TARGET_SORT: usize = 36;
+pub const TARGET_TYPE: usize = 37;
+// The back end: the stack of operands, the text behind them, the stack of
+// owners, and the lists of functions and types that the program needs.
+pub const HOLDS: usize = 38;
+pub const HOLD_COUNT: usize = 39;
+pub const HOLD_READY: usize = 40;
+pub const TEXT_END: usize = 41;
+pub const TEMPS: usize = 42;
+pub const OWNERS: usize = 43;
+pub const OWNER_COUNT: usize = 44;
+pub const PAIRS: usize = 45;
+pub const INSTANCES: usize = 46;
+pub const INSTANCE_LAST: usize = 47;
+pub const LAYOUTS: usize = 48;
+pub const LAYOUT_LAST: usize = 49;
+pub const NEEDS: usize = 50;
+pub const OUTCOME: usize = 51;
+pub const LATER: usize = 52;
+pub const LATER_COUNT: usize = 53;
+pub const CONSTANTS: usize = 54;
+// The flow pass: accesses so far, changes to variables, whether this point can
+// be reached, a counter, and the names that stand for places.
+pub const ACCESSES: usize = 55;
+pub const TRAIL: usize = 56;
+pub const DEAD: usize = 57;
+pub const STAMP: usize = 58;
+pub const ACTIVE: usize = 59;
+// The graph of the functions with their type arguments, and the one that is
+// being written.
+pub const CALLS: usize = 60;
+pub const CURRENT: usize = 61;
+// Where the program begins in the source, behind the text of the compiler.
+pub const PROGRAM_AT: usize = 62;
+// The expression that `self` stands for in the condition of a type.
+pub const SUBJECT: usize = 63;
+// The number of steps that the values of constants have taken.
+pub const STEPS: usize = 64;
+
+pub fn get(m: &[usize], record: usize, slot: usize) -> usize {
+    if record < m.len() && slot < m.len() - record { return m[record + slot]; }
+    return 0;
+}
+
+pub fn put(m: &mut [usize], record: usize, slot: usize, value: usize) {
+    if record >= 32 && record < m.len() && slot < m.len() - record { m[record + slot] = value; }
+}
+
+pub fn global(m: &[usize], slot: usize) -> usize {
+    return get(&m, 32, slot);
+}
+
+pub fn set_global(m: &mut [usize], slot: usize, value: usize) {
+    put(&mut m, 32, slot, value);
+}
+
+// The first fault wins. Later passes test it before they do any work, so a
+// message always describes the earliest problem in source order of the pass.
+pub fn fail(m: &mut [usize], reason: usize, token: usize) {
+    if global(&m, FAULT) == 0 {
+        set_global(&mut m, FAULT, reason);
+        set_global(&mut m, FAULT_AT, token);
+    }
+}
+
+pub fn failed(m: &[usize]) -> bool {
+    return global(&m, FAULT) != 0;
+}
+
+// Reserve twice the used length when the vector is full, so that a sequence
+// of small records costs a constant number of copies per word.
+fn widen(m: &mut Vec<usize>, count: usize) -> bool
+    uses alloc
+    ensures m.len() == old(m).len()
+{
+    let used: usize = m.len();
+    let room: usize = vec_capacity(&m);
+    if used <= room && count <= room - used { return true; }
+    let mut wanted: usize = count;
+    if used > count { wanted = used; }
+    let wide: bool = vec_try_reserve(&mut m, wanted);
+    if wide { return true; }
+    let exact: bool = vec_try_reserve(&mut m, count);
+    return exact;
+}
+
+// A new record of zeros, or zero when the host refuses the memory.
+pub fn take(m: &mut Vec<usize>, count: usize) -> usize {
+    let record: usize = m.len();
+    let ready: bool = widen(&mut m, count);
+    if !ready {
+        fail(&mut m, faults::MEMORY, 0);
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        invariant m.len() == record + i
+        decreases count - i
+    {
+        vec_push(&mut m, 0);
+        i = i + 1;
+    }
+    return record;
+}
+
+// Append to a list whose head and tail are two slots of an owner record.
+// Slot `link` of each element holds the next element.
+pub fn chain(m: &mut [usize], owner: usize, head: usize, tail: usize, link: usize, item: usize) {
+    let last: usize = get(&m, owner, tail);
+    if last == 0 {
+        put(&mut m, owner, head, item);
+    } else {
+        put(&mut m, last, link, item);
+    }
+    put(&mut m, owner, tail, item);
+}

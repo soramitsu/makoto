@@ -375,9 +375,10 @@ A 0.2.0 toolchain manifest can import items from `std::bytes`,
 use `std::statistics`, `std::bigint` and `std::uint`. The package driver follows imports in
 the original sources and binds implementations, contracts and proof
 companions to the source lock. The [carried files](tools/standard.mkt)
-are generated from the repository's standard library. No external copy
-is needed by an installed driver. To compare the table with a checkout,
-run the following command from the repository root.
+are generated from the standard library at qualification time. No external
+copy is needed by an installed driver. The [retirement inventory](../docs/rust-retirement.md)
+records which changes still need qualification. To compare the frozen
+table with a checkout, run the following command from the repository root.
 
 ```sh
 sh toolchain/maintainer/standard-source.sh target/toolchain/makoto-seed
@@ -399,7 +400,7 @@ client list. The [Makoto scanner](maintainer/standard-closure.mkt)
 counts example declarations in each locked input using the compiler
 lexer, including primitive trait calls such as `u64::cmp`. The list
 pins both the declared and emitted counts. The current 118 clients
-exercise all 27,910 linked examples, including all 290 in the
+exercise all 29,219 linked examples, including all 307 in the
 `byte_writer` client. The counts refer to the embedded source snapshot.
 Later edits to `std/` require a new source table and new package pins.
 
@@ -437,7 +438,7 @@ an import and item, the SHA-256 of its serialized evidence, and the
 independently checked source payload pin. The sweep validates the
 locked input, compares a fresh candidate with the reference, then
 issues and replays evidence against that reference. The full run checks
-3,252 proofs including shared dependencies once per import. Selecting
+3,572 proofs including shared dependencies once per import. Selecting
 an unpinned module fails. Use the module sweep above for executable
 examples from every carried module.
 
@@ -498,8 +499,12 @@ compiling it. The digest detects drift. Authenticate the checkout itself
 before trusting the starter or its digest.
 
 The bootstrap image is a generated translation of the Makoto compiler.
-The verified S0 compiler, its independently verified package driver and
-the self-compiled seed emitted identical bytes for this revision.
+The verified S0 compiler, the previous seed and the locked package build
+all reproduced the same C. The [compiler](seed.qualification) and
+[rule selector](source-pinned/share.binary) pins cover 10,273 and 1,075
+obligations respectively. Qualification replayed every original witness
+from both native releases.
+
 To inspect the starter and compare an independent regeneration from
 the repository, use
 
@@ -720,9 +725,242 @@ before compiling or installing any output.
 ## Verify a locked source package
 
 The [source checker](tools/source.mkt) implements the experimental
-`makoto-seed-affine/7` profile. The following commands use a previously
+`makoto-seed-affine/7-word/15-local/1` profile. The following commands use a previously
 built kit or a bootstrapped checkout. They require no graph export,
 production compiler or proof service.
+
+The experimental word extension admits a strict range on a `u32` count
+and a guarded, pure, two-argument word definition. The second parameter
+must be the middle name in the guard. Every application checks both
+argument domains, the original guard, and the domain of the return
+value. The original definition is checked independently at arbitrary
+typed arguments. The executable function still needs its own proof.
+
+For `u32` and `u64`, the [word translation](tools/affine.mkt) supports
+unsigned right shift, wrapping left shift and bitwise OR. It records
+each operand range as a separate obligation. A shift count must be
+strictly below the width even for wrapping left shift. The translation
+uses ordinary subtraction for a modular word difference only after
+checking operand bounds and nonnegative difference.
+
+A fresh, universally quantified word represents each distinct operation.
+A repeated use may reuse the word only if the operation, widths and
+the complete affine forms of both ordered operands agree. This uses
+determinism at equal inputs. The translation makes no additional
+assumptions about values of distinct operations. All domain checks
+are repeated on the current path. Unsupported expressions and resource
+limits leave obligations open. This rule cannot generally establish
+different bitwise formulations of the same computation.
+
+The new profile has distinct source and certificate identities. The
+previous verifier remains necessary to check older bundles. Never
+substitute the new status line or header in archived evidence. The
+[isolated rotation cases](word-cases) preserve the implementation
+and specification of the two pinned SHA2 helpers. These do not
+establish their callers or the SHA2 package.
+
+After the bounded proof pass and before reporting success or emitting
+any evidence, the checker runs the silent
+[frontend](tools/source_frontend.mkt) on the same resolved bytes.
+The build uses the existing [projector](tools/check_frontend.mkt) and
+the ordinary compilation mode. In a pure definition, ordinary addition
+returns a mathematical integer. A model that promises a machine word
+cannot return that integer, even when the addition is by zero.
+
+A cached result records the path after its two range facts were added.
+When that path is no longer an ancestor, the checker reinstates only
+those two facts. It never imports a condition from the other branch.
+Each occurrence must still establish its own operand domains.
+The u32 XOR parity cache uses the same range check.
+The [branch and type tests](word-cases/regress) include a repeated
+out-of-range shift, a false assertion after an early return, and an
+unused ill-typed model.
+
+In an inline postcondition the compiler lifts ordinary sums to
+mathematical integers. When comparing a sum of two named `usize`
+values with another named `usize` value, the checker proves that the
+intermediate lies between zero and twice the maximum word value. A
+signed 128-bit temporary therefore suffices. The original comparison
+is proved separately. The machine addition and subtraction checks
+in executable bodies are unchanged.
+
+The [fits](word-cases/fits) and [Unicode](word-cases/unicode) packages
+isolate original Norito declarations. The former includes a guarded
+subtraction. Both are independent of the remaining payload functions.
+
+The [membership test](word-cases/membership) checks the original Norito
+scalar width against its integer model. The only accepted new models
+are pure predicates on one mathematical integer with a disjunction of
+one to eight equalities to unsuffixed word-sized numerals. The supported
+call has a named usize parameter cast to int in a postcondition. The
+comparison uses the exact embedding of words in integers. Both the
+binder and the literal sequence come from the resolved declaration.
+The [combined package](word-cases/trio) checks all three helpers in
+the same module. These counts overlap the individual packages.
+
+The isolated [hexadecimal digit](word-cases/digit) rule checks a
+specific pair of complete declarations. It resolves the model and
+checks each binder and operation before translating the two shifts.
+The executable narrows before multiplication and the model after it.
+Both counts must be defined, less than 16 and equal. For the same
+unsigned 16-bit input, shifting right by these counts and masking
+with 15 yields the same value in 0 through 15. The translation checks
+the remaining claims for every integer in this range. It checks the
+machine additions separately and compares the result to both branches
+of the model under their own guards. No code point or digit table
+is assumed. The masked value argument belongs to the trusted
+translation. The arithmetic checker replays the generated claims.
+This rule does not expand a digit call in an arbitrary caller.
+
+The [base-128 example](word-cases/varint) uses the original Norito
+loop and its recursive model. Check any proof with the same source
+tool and lock that produced it. The checker regenerates 13 loop and
+21 model claims. This rule applies only to the two complete declarations
+with the specified tokens and consistent distinct binders. It does not
+summarize calls in general.
+
+
+For a private or public pure function that maps a fieldless local
+enum to a literal usize, the [stride example](word-cases/stride)
+uses exhaustive cases. The parameter type must identify a declaration
+in the same module. The body and inline postcondition each match on
+that parameter, contain every variant once, and return unsuffixed
+literals. The translator reads both tables independently, aligns
+entries by constructor and submits one equality for each variant.
+The frontend must also accept the program.
+
+In this rule the translator is trusted to enumerate the whole type
+and associate both matches with the parameter. The checker only
+replays the resulting equalities. Different constructors can have
+identical normalized arithmetic goals. Check every site identifier
+and occurrence, including the source identity and its order. The
+[limit fixture](word-cases/limit) exercises all 16 supported cases.
+A seventeenth constructor, payload, partial table or more general arm
+expression leaves this rule unavailable.
+
+The [cursor example](word-cases/advance) checks the original
+Norito `can_advance` against its private `final_position` definition.
+Its four obligations cover both outcomes of each of two tests. They
+are part of the 44 obligations in the example. A separate proof of
+the payload code supplies the other 40.
+
+The rule accepts two pure comparisons on each side, selected by a
+comparison of the same u64 field with 0, 1 or 2. It resolves the two
+parameters of each declaration separately. The selector field and
+the usize bound must identify the same declarations on both sides.
+The model must be the local target of the actual call, and its
+nonnegative test must still be present. The translator introduces
+independent words for the selector, bound and candidate position at
+their full ranges. Each path assumes only its own two guard outcomes
+in addition to those ranges. It checks the result against the
+conjunction of the nonnegative test and that path's model comparison.
+
+The trusted part includes name resolution, record layout and field
+selection, word ranges, widening the candidate to a mathematical
+integer, and enumeration of all four paths. The linear checker
+replays the arithmetic claims. This rule does not establish that a
+caller constructs a valid iterator or that a complete decode succeeds.
+
+The [shared field example](word-cases/read) checks Norito's
+`text::length` on a shared reference to a local record. The declaration
+can contain word fields and fixed byte arrays. The implementation
+returns one `usize` field or a literal. Its single postcondition compares
+the result with a field or a literal. Only 0, 1 and 65535 are supported
+as comparison or return literals.
+
+The translator checks both parameter bindings and resolves the record
+and fields in their module. Each distinct word field is an independent
+input over the full range of `usize`. Reading the same field twice uses
+the same input. The arithmetic checker replays the comparison. In
+particular, the size of the array does not imply that the stored count
+is at most 65535. The proof establishes the returned value alone.
+It gives no guarantee of valid UTF-8 or a safe slice of that length.
+
+Separate modules may each define the same public projection name in a
+library of shared projections with an empty entry point. For repeated
+names the checker requires one matching local companion per implementation
+and checks that module lookup resolves each declaration back to its
+implementation. Each record and projected field still needs its own local
+declaration. This restricted case excludes calls, imports, aliases and
+uses of the repeated name outside declarations. The ordinary scalar,
+cursor, layout and call rules keep their existing resolution checks.
+
+The [layout example](word-cases/length) takes a fieldless local enum
+and a u64 and has a separate public contract. A pure call passes a
+test for inequality with one constructor and the unchanged word to
+an earlier private prefix function. The prefix obligations must have
+succeeded in this module. The companion compares its own parameter
+with its own constructor. Its other branch calls the same mathematical
+declaration used in the prefix proof, on that same word. Bind the call
+in the companion, independently of the executable caller.
+
+For each constructor check the argument range, the domain of the
+model when selected, and both postconditions. Only the verified
+callee's bound and selected result equation enter the path. The
+constructor used by one selector cannot supply the other. The model
+induction remains required. The translation trusts the frontend,
+parameter and declaration resolution, and specialization of the two
+source predicates. Indirect selectors, unsupported argument changes
+or a forward call without a proven prefix leave the obligation open.
+
+The [prefix example](word-cases/prefix) adds a private function taking
+a Boolean selector and an unsigned word. The true branch calls the
+previously proved loop on that word. The proof checks the input range
+and model domain, then instantiates the checked postcondition at the
+same argument. Both calls must resolve to the declarations used by
+the loop in this module. The false branch returns eight. Its two
+claims use neither call nor any hypothesis from the true branch.
+
+There are 40 claims in this example. The 13 for the loop and 21 for
+its model are still mandatory. The six new claims belong to the two
+branches. The trusted translator checks the call sites, establishes
+which earlier postcondition applies, and generates the arithmetic
+obligations. The arithmetic checker alone cannot justify this step.
+A different order, different model declaration, additional effects
+or changed arguments fall outside this rule. Use the same profile,
+source and lock to build and verify an unsigned bundle.
+
+The trusted translation identifies unsigned right shift by seven and
+nonnegative division by 128 with the unique integer q satisfying
+128q ≤ x ≤ 128q + 127. It reconstructs the defining equation of the
+model on each side of the guard. Domain and strict descent use arbitrary
+mathematical integers. The range proof uses induction over ten nested
+domains starting at 0 through 127, growing each upper limit h to
+128h + 127 and capping the tenth at the maximum unsigned 64-bit word.
+Each step checks that the quotient belongs to the prior domain before
+using the preceding range. The loop checks all three entry and step
+invariants, the cast domains, shift, counter addition, decreasing
+operand and final postcondition. It restores the exit path without
+the hypotheses from the loop body. The source correspondence and
+induction rule belong to the translator. The independent arithmetic
+checker replays the resulting linear obligations.
+
+A private proof model can have the same spelling as the model imported
+by an exported contract. Lookup uses the declaration that contains the
+call, with a separate scope for an expanded model body. After expansion,
+lookup returns to the caller. The tests cover public, private and
+reversed versions of the digit, width predicate and base-128 functions.
+Earlier experimental word profiles must not be used to certify these
+programs. Preserve older signed receipts with their own verifiers.
+
+The word profile also handles a private literal `u64` constant,
+a pure two-word specification with one immutable local binding, and
+the `u64` operations XOR, AND, complement and wrapping addition. The
+compiler checks each constant and resolves the name in its module.
+A binding takes precedence over a constant of the same name. Each
+operation has a distinct identity. In particular a wrapping sum has
+no assumed relation to an ordinary unbounded sum. Verification checks
+the declared model independently, and also checks both arguments and
+the resulting value at each application.
+
+The [isolated mask case](word-cases/simdutf8) preserves the two constants,
+the equality helper and its original model from the pinned SIMD UTF-8
+library. The test in [lanes.mkt](word-cases/runtime/lanes.mkt) checks
+the complete byte in every lane, including the lower bits of an unequal
+result. Append the test to a disposable copy of `src/simdutf8.mkt` only
+for runtime testing. The certificate covers the helper and its model
+without this test. A matching error in both bodies can satisfy their
+agreement contract, so keep the independent comparison as well.
 
 ```sh
 set -eu
@@ -936,7 +1174,16 @@ exit. A failed runtime check exits with 101.
   same storage, and the usual bounds check still applies.
   The [numeric tests](number-test.sh) cover octal literals, separators,
   malformed digits and overflow. Expressions can infer `u128` for unsuffixed
-  literals above `u64::MAX`. Array lengths still require `usize` values. The [wide tests](wide-test.sh) cover high-bit comparisons,
+  literals above `u64::MAX`. Array lengths still require `usize` values.
+  Binary64 support covers typed `f64` locals with decimal literals, direct
+  returns and `f64_to_bits`. A typed local can also be divided by a literal
+  whose rounded magnitude is finite and at least one, or passed to `f64_abs`.
+  The compiler carries the bits and translates the arithmetic of
+  [std/binary64.mkt](../std/binary64.mkt) with the [two operations](runtime/finite.mkt)
+  before user code. It refuses other operators, variable divisors and `f64`
+  parameters. The [finite tests](finite-test.sh) reproduce the embedded
+  source and check rounding, signed zero, subnormal results and refusals.
+  The [wide tests](wide-test.sh) cover high-bit comparisons,
   checked and wrapping operators and narrowing. [Specification integers](model-integer-test.sh)
   grow beyond 128 bits using the [Makoto magnitude library](runtime/magnitude.mkt).
   The compiler translates this module before user code, with separate
@@ -1026,8 +1273,8 @@ snapshots and proof companions. The [HTTP/1 tests](http1-test.sh) exercise
 ten modules, option propagation, mutable index slices, range loops,
 `continue` and guarded proof assertions. All run in both modes.
 The optional `sh toolchain/maintainer/conformance.sh target/toolchain`
-command in a repository checkout also runs three original Python 3.12
-reference suites. With the pinned external exports, run
+command in a repository checkout also compares the three libraries with
+independent references written in Makoto. With the pinned external exports, run
 `sh toolchain/maintainer/linked.sh CATALOG` to check the source locks
 and run the original `adler2`, `memchr`, `unicode_ident`, `hex`, `base64`,
 `num_bigint`, `byteorder`, `subtle`, `http` and `httparse` tests in both
@@ -1115,13 +1362,11 @@ patterns, exclusive arguments and fields that own storage remain outside
 this form.
 The [record index checks](record-index-test.sh) exercise aliases and
 name resolution across modules with identically named records. The
-compiler keeps the 16,384-cell limit for function and module entries.
-The full table has 32,768 cells so large inputs such as the S1 observer
-can also index records, imports, aliases and constants. When the extra
-entries do not fit, the compiler discards the partial index and falls
-back to scanning the source. The test puts an import, an alias and a
+qualified compiler scans the source when the optional declaration index
+exceeds the 16,384-cell catalog. The test puts an import, an alias and a
 referenced constant after 8,192 other constants and checks successful
-lookup and four refusals.
+lookup and four refusals. The [larger index](#large-declaration-index)
+exercises the same cases with the declarations indexed.
 
 The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
 literals, signed division, bitwise operations, arithmetic right shift
@@ -1172,6 +1417,30 @@ and concatenation can require snapshots of mutable inputs at entry. A
 failed snapshot allocation traps. Runtime checks use machine arithmetic.
 The separate source verifier covers only the subset described above.
 
+### Large declaration index
+
+The [experimental patch](maintainer/declaration-index/compiler.patch)
+reserves 16,384 more cells for records, imports, aliases and constants
+without raising the function and module limit. Its earlier
+[qualification](../docs/native-proof-tasks.md#compiler-lookup-for-large-observers-on-2026-12-31)
+covers a different compiler revision. Test it in a private copy from the
+repository root.
+
+```sh
+set -eu
+work=$(mktemp -d)
+cp -R toolchain/src "$work/src"
+patch -s -f -F 0 -p1 -d "$work/src" < toolchain/maintainer/declaration-index/compiler.patch
+sh toolchain/input.sh "$work/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$work/index.input"
+sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
+    "$work/index.input" > "$work/index-checked.input"
+for variant in index index-checked; do
+    target/toolchain/makoto-seed < "$work/$variant.input" > "$work/$variant.c"
+    cc -std=c11 -O1 -Werror=return-type "$work/$variant.c" -o "$work/$variant"
+done
+sh toolchain/record-index-test.sh "$work/index" "$work/index-checked"
+```
+
 ## Audit an existing release
 
 The [HTTP/1 checks](http1-head-test.sh) use
@@ -1179,7 +1448,7 @@ The [HTTP/1 checks](http1-head-test.sh) use
 The pin authenticates the entire HTTP/1 source input. Obligations are
 regenerated and checked only through the named module. Run
 `makoto-derive inventory-through INPUT h1_bytes` for the first 46, or
-use `h1_head` for the first 208, including those 46. The other 2,624
+use `h1_head` for the first 216, including those 46. The other 2,653
 package statements remain outside the latter check. The bootstrap runs
 both scopes, including edited-source and import controls.
 
@@ -1187,22 +1456,22 @@ Under `makoto-qualified-statements/7`, the [request check](http1-request-test.sh
 uses `inventory-linked INPUT h1_request` through the request module.
 The [response check](http1-response-test.sh) uses
 `inventory-imports INPUT h1_response` for the response and its imports.
-They authenticate 364 and 355 statements with 208 in common, covering
-511 distinct statements. Revision 8 adds the [chunked](http1-chunked-test.sh)
+They authenticate 372 and 363 statements with 216 in common, covering
+519 distinct statements. Revision 8 adds the [chunked](http1-chunked-test.sh)
 and [target](http1-target-test.sh) scopes. Use `inventory-ranges INPUT`
 with `h1_chunked` or `h1_target` for 359 or 308 statements, each
-including 46 shared byte obligations. Together these checks cover 1,086
+including 46 shared byte obligations. Together these checks cover 1,094
 distinct statements. Revision 9 adds [fields](http1-fields-test.sh) and
 [framing](http1-framing-test.sh). Use `inventory-models INPUT` with
-`h1_fields` or `h1_framing` for 463 or 638 statements. Across all
-scopes this covers 1,678 distinct statements. Revision 10 checks those
+`h1_fields` or `h1_framing` for 483 or 663 statements. Across all
+scopes this covers 1,711 distinct statements. Revision 10 checks those
 same statements in [package order](http1-ordered-test.sh). Use
 `inventory-ordered INPUT h1_target` to reproduce the first eight modules
 as one stream. Revision 11 adds [the writer](http1-writer-test.sh).
-Its import closure has 1,299 statements, including 661 new ones. The
-first nine modules contain 2,339 distinct statements. Revision 12
-covers all 2,832 via [the package test](http1-package-test.sh), including
-493 CORS statements. Use `inventory-library INPUT h1_cors` to reproduce
+Its import closure has 1,324 statements, including 661 new ones. The
+first nine modules contain 2,372 distinct statements. Revision 12
+covers all 2,869 via [the package test](http1-package-test.sh), including
+497 CORS statements. Use `inventory-library INPUT h1_cors` to reproduce
 the complete ordered stream.
 
 The [SM4 safety check](sm4-proof-test.sh) uses

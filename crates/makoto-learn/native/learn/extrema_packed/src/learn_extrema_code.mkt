@@ -1,0 +1,66 @@
+use learn_failure::made;
+
+/// The first four bytes as a number that grows toward the favorable endpoint.
+fn prefix(direction: Direction, x: &[u8; 32]) -> u32 {
+    let p: u32 = (x[0] as u32) * 16777216
+        + (x[1] as u32) * 65536
+        + (x[2] as u32) * 256
+        + (x[3] as u32);
+    match direction {
+        Direction::Max => p,
+        Direction::Min => p ^ 0xffffffff,
+    }
+}
+
+/// The leading ones of `x`, counted up to 16.
+fn ones(x: u32) -> u32
+    ensures result <= 16
+{
+    let mut rest: u32 = x;
+    for n in 0..16u32 {
+        if rest < 0x80000000 {
+            return n;
+        }
+        rest = rest <<% 1;
+    }
+    16
+}
+
+fn code(x: u32) -> u16
+    ensures result <= 255
+{
+    let n: u32 = ones(x);
+    if n >= 16 {
+        return 255;
+    }
+    let fraction: u32 = (x >> (27 - n)) % 16;
+    (16 * n + fraction) as u16
+}
+
+pub fn feature(direction: Direction, value: &[u8; 32]) -> u16 {
+    code(prefix(direction, &value))
+}
+
+fn fill(out: &mut [u16], direction: Direction, row: &[[u8; 32]]) {
+    for i in 0..out.len() {
+        if i < row.len() {
+            out[i] = feature(direction, &row[i]);
+        }
+    }
+}
+
+pub fn features(direction: Direction, row: &[[u8; 32]]) -> Result<Vec<u16>, Failure> {
+    let mut out = made(row.len(), 0u16)?;
+    fill(&mut out, direction, &row);
+    Ok(out)
+}
+
+pub fn gap(direction: Direction, x: &[u8; 32]) -> f64 {
+    let mut low: f64 = 0.0;
+    for i in 0..32usize {
+        let byte: u8 = x[31 - i];
+        let b: u8 = if direction == Direction::Max { byte ^ 255 } else { byte };
+        low = (b as f64 + low) / 256.0;
+    }
+    low
+}

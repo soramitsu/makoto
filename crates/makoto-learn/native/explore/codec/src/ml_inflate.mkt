@@ -1,0 +1,419 @@
+use ml_codes::dynamic;
+use ml_decode::{Code, blank, prepare};
+use ml_reader::{Reader, bits, counted, left, near, place, sane, symbol};
+use ml_symbols::{
+    DISTANCES,
+    LENGTHS,
+    distance_base,
+    distance_extra,
+    fixed_length,
+    length_base,
+    length_extra,
+};
+use ml_vec::{extend, filled};
+
+/// The farthest distance of a match, and the bytes kept for it.
+const REACH: usize = 32768;
+/// The largest size of the window. New bytes go behind the ones kept.
+const ROOM: usize = 65536;
+/// The longest match.
+const FULL: usize = 258;
+
+/// The window holds `end` bytes, of which the first `sent` are in the result already. `rest`
+/// is what the result may still grow by.
+#[derive(Copy)]
+struct Window {
+    sent: usize,
+    end: usize,
+    rest: usize,
+}
+
+/// `len` bytes that repeat those `far` bytes earlier.
+#[derive(Copy)]
+struct Match {
+    len: usize,
+    far: usize,
+}
+
+/// The base and the extra bits of each symbol as `base * 16 + extra`, or 0 for no symbol.
+struct Steps {
+    length: [u32; 32],
+    distance: [u32; 32],
+}
+
+/// A window of `room` bytes with space for the longest match and more.
+spec fn open(w: Window, room: int) -> bool {
+    w.sent <= REACH && w.sent <= w.end && w.end + 2 * FULL <= room
+}
+
+pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if data.len() == 0 {
+        return Err(Error::Format(0));
+    }
+    let mut out: Vec<u8> = vec_new();
+    let end = append(&mut out, &data, 0, limit)?;
+    if end < data.len() {
+        return Err(Error::Format(end));
+    }
+    Ok(out)
+}
+
+pub fn append(out: &mut Vec<u8>, data: &[u8], start: usize, limit: usize) -> Result<usize, Error> {
+    let mut window = filled(room(data.len() - start, limit), 0u8)?;
+    let done = blocks(&mut out, &data[start..data.len()], limit, &mut window);
+    let n = match done {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(later(e, start));
+        }
+    };
+    behind(start, n, data.len())
+}
+
+/// The size of the window for `n` bytes of input. A short result does not need all of it.
+fn room(n: usize, limit: usize) -> usize
+    ensures result >= 2 * FULL
+{
+    // The densest stream has 258 bytes for every 2 bits.
+    let most: usize = if n < 4096 { n * 1032 } else { ROOM };
+    let least: usize = if limit < most { limit } else { most };
+    if least >= REACH { ROOM } else { least + 2 * FULL }
+}
+
+/// The position `n` bytes behind `start`. A stream has at least one byte and ends in the data,
+/// and testing that is cheaper than carrying the proof here.
+fn behind(start: usize, n: usize, end: usize) -> Result<usize, Error>
+    ensures match result {
+        Ok(at) => start < at && at <= end,
+        Err(_) => true,
+    }
+{
+    if start >= end || n == 0 || n > end - start {
+        return Err(Error::Format(start));
+    }
+    Ok(start + n)
+}
+
+/// Count the position of an error from `start` bytes earlier.
+fn later(e: Error, start: usize) -> Error {
+    match e {
+        Error::Format(at) => Error::Format(start +% at),
+        _ => e,
+    }
+}
+
+/// Decode the stream at the start of `data` and return its length.
+fn blocks(out: &mut Vec<u8>, data: &[u8], limit: usize, window: &mut [u8]) -> Result<usize, Error>
+    uses alloc
+    requires window.len() >= 2 * FULL
+    ensures out.len() >= old(out).len()
+    ensures out.len() <= old(out).len() + limit
+{
+    let steps = steps();
+    let mut literals = blank();
+    let mut distances = blank();
+    let mut r = Reader { at: 0, word: 0, count: 0 };
+    let mut w = Window { sent: 0, end: 0, rest: limit };
+    let mut last = false;
+    while !last
+        invariant window.len() == old(window).len()
+        invariant sane(r, data.len())
+        invariant open(w, window.len())
+        invariant out.len() >= old(out).len()
+        invariant out.len() + w.rest == old(out).len() + limit
+        decreases left(r, data.len())
+    {
+        let head = bits(&mut r, &data, 3)?;
+        last = head % 2 == 1;
+        block(
+            &mut out,
+            &data,
+            head / 2,
+            &mut r,
+            &mut window,
+            &mut w,
+            &mut literals,
+            &mut distances,
+            &steps,
+        )?;
+    }
+    send(&mut out, &mut window, &mut w)?;
+    Ok(place(r))
+}
+
+/// Decode the rest of a block whose header gave `kind`.
+fn block(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    kind: u32,
+    r: &mut Reader,
+    window: &mut [u8],
+    w: &mut Window,
+    literals: &mut Code,
+    distances: &mut Code,
+    steps: &Steps,
+) -> Result<(), Error>
+    uses alloc
+    requires sane(r, data.len()) && open(w, window.len())
+    ensures sane(r, data.len()) && open(w, window.len())
+    ensures window.len() == old(window).len()
+    ensures left(r, data.len()) <= left(old(r), data.len())
+    ensures out.len() >= old(out).len()
+    ensures out.len() + w.rest == old(out).len() + old(w).rest
+{
+    if kind == 0 {
+        return stored(&mut out, &data, &mut r, &mut window, &mut w);
+    }
+    if kind == 1 {
+        fixed(&mut literals, &mut distances);
+    } else if kind == 2 {
+        dynamic(&data, &mut r, &mut literals, &mut distances)?;
+    } else {
+        return Err(Error::Format(near(r)));
+    }
+    body(&mut out, &data, &mut r, &mut window, &mut w, &literals, &distances, &steps)
+}
+
+// Output
+
+/// Append the new bytes of the window to the result, and keep only those that a later match
+/// can reach. After an error the new bytes are dropped.
+fn send(out: &mut Vec<u8>, window: &mut [u8], w: &mut Window) -> Result<(), Error>
+    uses alloc
+    requires w.sent <= REACH && w.sent <= w.end && w.end <= window.len()
+    requires w.sent + 2 * FULL <= window.len()
+    ensures open(w, window.len()) && window.len() == old(window).len()
+    ensures out.len() >= old(out).len()
+    ensures out.len() + w.rest == old(out).len() + old(w).rest
+    ensures is_ok(result) ==> w.end <= REACH
+{
+    let from: usize = w.sent;
+    let end: usize = w.end;
+    w.end = from;
+    let n: usize = end - from;
+    let kept: usize = if end > REACH { REACH } else { end };
+    // A window smaller than `ROOM` holds every result within the limit.
+    if n > w.rest || kept + 2 * FULL > window.len() {
+        return Err(Error::Limit);
+    }
+    deliver(&mut out, &window[from..end], &mut w)?;
+    if end > REACH {
+        slide(&mut window, end - REACH);
+    }
+    w.sent = kept;
+    w.end = kept;
+    Ok(())
+}
+
+/// Append `bytes` and take them off the room that is left. After an error nothing changed.
+fn deliver(out: &mut Vec<u8>, bytes: &[u8], w: &mut Window) -> Result<(), Error>
+    uses alloc
+    requires bytes.len() <= w.rest
+    ensures out.len() >= old(out).len()
+    ensures out.len() + w.rest == old(out).len() + old(w).rest
+    ensures w.sent == old(w).sent && w.end == old(w).end
+{
+    let done = extend(&mut out, &bytes);
+    match done {
+        Ok(_) => {
+            w.rest = w.rest - bytes.len();
+            Ok(())
+        }
+        Err(e) => {
+            proof {
+                same_len(out@, old(out)@);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Move the bytes that a match can reach to the start.
+fn slide(window: &mut [u8], from: usize)
+    requires from + REACH <= window.len()
+    ensures window.len() == old(window).len()
+{
+    for k in 0..REACH
+        invariant window.len() == old(window).len()
+    {
+        window[k] = window[from + k];
+    }
+}
+
+/// Copy a stored block.
+fn stored(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    r: &mut Reader,
+    window: &mut [u8],
+    w: &mut Window,
+) -> Result<(), Error>
+    uses alloc
+    requires sane(r, data.len()) && open(w, window.len())
+    ensures sane(r, data.len()) && open(w, window.len())
+    ensures window.len() == old(window).len()
+    ensures left(r, data.len()) <= left(old(r), data.len())
+    ensures out.len() >= old(out).len()
+    ensures out.len() + w.rest == old(out).len() + old(w).rest
+{
+    // The block starts at a byte. Whole bytes that were read ahead are given back.
+    let mut at = place(r);
+    r = Reader { at: at, word: 0, count: 0 };
+    if data.len() - at < 4 {
+        return Err(Error::Format(data.len()));
+    }
+    let n: usize = (data[at] as usize) + (data[at + 1] as usize) * 256;
+    let check: usize = (data[at + 2] as usize) + (data[at + 3] as usize) * 256;
+    if n + check != 65535 {
+        return Err(Error::Format(at));
+    }
+    at = at + 4;
+    if data.len() - at < n {
+        return Err(Error::Format(data.len()));
+    }
+    let end: usize = at + n;
+    r.at = end;
+    while at < end
+        invariant at <= end && end <= data.len()
+        invariant open(w, window.len()) && window.len() == old(window).len()
+        invariant out.len() >= old(out).len()
+        invariant out.len() + w.rest == old(out).len() + old(w).rest
+        decreases end - at
+    {
+        if w.end + 2 * FULL == window.len() {
+            send(&mut out, &mut window, &mut w)?;
+        }
+        let space: usize = window.len() - 2 * FULL - w.end;
+        if space == 0 {
+            return Err(Error::Limit);
+        }
+        let n: usize = if end - at < space { end - at } else { space };
+        copy_to(&mut window, w.end, &data, at, n);
+        w.end = w.end + n;
+        at = at + n;
+    }
+    Ok(())
+}
+
+/// Copy `n` bytes of `from` to `out[at..]`.
+fn copy_to(out: &mut [u8], at: usize, from: &[u8], start: usize, n: usize)
+    requires at + n <= out.len() && start + n <= from.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        out[at + i] = from[start + i];
+    }
+}
+
+/// Decode symbols up to the end of the block.
+fn body(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    r: &mut Reader,
+    window: &mut [u8],
+    w: &mut Window,
+    literals: &Code,
+    distances: &Code,
+    steps: &Steps,
+) -> Result<(), Error>
+    uses alloc
+    requires sane(r, data.len()) && open(w, window.len())
+    ensures sane(r, data.len()) && open(w, window.len())
+    ensures window.len() == old(window).len()
+    ensures left(r, data.len()) <= left(old(r), data.len())
+    ensures out.len() >= old(out).len()
+    ensures out.len() + w.rest == old(out).len() + old(w).rest
+{
+    // Behind this position there may not be space for another match.
+    let mark: usize = window.len() - 2 * FULL;
+    while r.count > 0 || r.at < data.len()
+        invariant mark + 2 * FULL == window.len()
+        invariant sane(r, data.len())
+        invariant open(w, window.len())
+        invariant window.len() == old(window).len()
+        invariant left(r, data.len()) <= left(old(r), data.len())
+        invariant out.len() >= old(out).len()
+        invariant out.len() + w.rest == old(out).len() + old(w).rest
+        decreases left(r, data.len())
+    {
+        let s = symbol(&mut r, &data, &literals)?;
+        if s < 256 {
+            window[w.end] = s as u8;
+            w.end = w.end + 1;
+        } else if s == 256 {
+            return Ok(());
+        } else {
+            let m = pair(&data, &mut r, s - 257, &distances, &steps)?;
+            if m.far > w.end {
+                return Err(Error::Format(near(r)));
+            }
+            copy_within(&mut window, w.end, m.far, m.len);
+            w.end = w.end + m.len;
+        }
+        if w.end > mark {
+            send(&mut out, &mut window, &mut w)?;
+        }
+    }
+    Err(Error::Format(data.len()))
+}
+
+/// Read the rest of a match, which begins with the length symbol `257 + s`.
+fn pair(data: &[u8], r: &mut Reader, s: u32, distances: &Code, steps: &Steps) -> Result<
+    Match,
+    Error,
+>
+    requires sane(r, data.len())
+    ensures sane(r, data.len())
+    ensures left(r, data.len()) <= left(old(r), data.len())
+    ensures match result {
+        Ok(m) => m.len <= FULL && 1 <= m.far,
+        Err(_) => true,
+    }
+{
+    let len = counted(&mut r, &data, if s < 32 { steps.length[(s & 31) as usize] } else { 0 })?;
+    let d = symbol(&mut r, &data, &distances)?;
+    let far = counted(&mut r, &data, if d < 32 { steps.distance[(d & 31) as usize] } else { 0 })?;
+    if len > FULL || far == 0 {
+        return Err(Error::Format(near(r)));
+    }
+    Ok(Match { len: len, far: far })
+}
+
+/// Repeat the `n` bytes that lie `far` bytes back. They may overlap the copy.
+fn copy_within(window: &mut [u8], at: usize, far: usize, n: usize)
+    requires 1 <= far && far <= at && at + n <= window.len()
+    ensures window.len() == old(window).len()
+{
+    for k in 0..n
+        invariant window.len() == old(window).len()
+    {
+        window[at + k] = window[at + k - far];
+    }
+}
+
+// Codes
+
+fn steps() -> Steps {
+    let mut all = Steps { length: [0; 32], distance: [0; 32] };
+    for s in 0..LENGTHS {
+        all.length[s] = length_base(s) * 16 + length_extra(s);
+    }
+    for s in 0..DISTANCES {
+        all.distance[s] = distance_base(s) * 16 + distance_extra(s);
+    }
+    all
+}
+
+/// Prepare the fixed codes. The symbols that no block may use have codes too, and are refused
+/// when they occur.
+fn fixed(literals: &mut Code, distances: &mut Code) {
+    let mut lens: [u8; 288] = [0; 288];
+    for s in 0..288usize {
+        lens[s] = fixed_length(s);
+    }
+    let known = prepare(&mut literals, &lens, false);
+    let five: [u8; 32] = [5; 32];
+    let known = prepare(&mut distances, &five, false);
+}

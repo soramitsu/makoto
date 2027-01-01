@@ -1,0 +1,151 @@
+use arena::get;
+use arena::global;
+use tree::blame;
+
+// Implementations of traits: each has every member that the trait does not
+// define itself, and no other, with the types and effects of the trait.
+
+// The bounds of two parameters, one by one.
+fn bounds(m: &[usize], a: usize, b: usize) -> bool {
+    let copy: usize = scanner::word_name(&m, words::COPY);
+    let mut left: usize = tree::first(&m, a);
+    let mut right: usize = tree::first(&m, b);
+    let mut fuel: usize = 4096;
+    while (left != 0 || right != 0) && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if left == 0 || right == 0 || get(&m, left, tree::TYPE) != get(&m, right, tree::TYPE) { return false; }
+        if (get(&m, left, tree::A) == copy) != (get(&m, right, tree::A) == copy) { return false; }
+        left = tree::next(&m, left);
+        right = tree::next(&m, right);
+    }
+    return true;
+}
+
+// The parameters of the member of the trait become those of the one that
+// implements it. Zero when their number, kind or bounds differ.
+fn renamed(m: &mut Vec<usize>, promised: usize, given: usize, list: usize) -> usize uses alloc {
+    let mut a: usize = tree::first(&m, tree::part(&m, get(&m, promised, names::NODE), tree::GENERICS));
+    let mut b: usize = tree::first(&m, tree::part(&m, get(&m, given, names::NODE), tree::GENERICS));
+    let mut pairs: usize = list;
+    let mut fuel: usize = 4096;
+    while (a != 0 || b != 0) && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if a == 0 || b == 0 || get(&m, a, tree::A) != get(&m, b, tree::A) || !bounds(&m, a, b) { return 0; }
+        let part1: usize = get(&m, a, tree::B);
+        let part2: usize = get(&m, b, tree::B);
+        let from: usize = types::make(&mut m, types::PARAM, promised, part1);
+        let to: usize = types::make(&mut m, types::PARAM, given, part2);
+        pairs = types::assign(&mut m, pairs, from, to);
+        a = tree::next(&m, a);
+        b = tree::next(&m, b);
+    }
+    return pairs;
+}
+
+// Whether the parameters are ghost, or the receiver, in the same places.
+fn modes(m: &[usize], promised: usize, given: usize) -> bool {
+    let mut a: usize = tree::first(&m, tree::part(&m, get(&m, promised, names::NODE), tree::PARAMS));
+    let mut b: usize = tree::first(&m, tree::part(&m, get(&m, given, names::NODE), tree::PARAMS));
+    let mut fuel: usize = 4096;
+    while a != 0 && b != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, a, tree::A) != get(&m, b, tree::A) { return false; }
+        a = tree::next(&m, a);
+        b = tree::next(&m, b);
+    }
+    return a == 0 && b == 0;
+}
+
+fn alike(m: &mut Vec<usize>, item: usize, promised: usize, given: usize) -> bool uses alloc {
+    let of: usize = get(&m, item, names::TRAIT);
+    let own: usize = get(&m, of, names::TYPE);
+    let mine: usize = get(&m, item, names::TYPE);
+    if get(&m, promised, names::KIND) != get(&m, given, names::KIND) || !modes(&m, promised, given) { return false; }
+    let start: usize = types::assign(&mut m, 0, own, mine);
+    let pairs: usize = renamed(&mut m, promised, given, start);
+    if pairs == 0 { return false; }
+    let part1: usize = get(&m, promised, names::PARAMS);
+    let taken: usize = types::substitute(&mut m, part1, pairs, 4096);
+    if taken != get(&m, given, names::PARAMS) { return false; }
+    let part2: usize = get(&m, promised, names::RETURNS);
+    let returned: usize = types::substitute(&mut m, part2, pairs, 4096);
+    let allowed: usize = get(&m, promised, names::EFFECTS);
+    let used: usize = get(&m, given, names::EFFECTS);
+    return returned == get(&m, given, names::RETURNS) && (used | allowed) == allowed;
+}
+
+// The members that the implementation gives.
+fn given(m: &mut Vec<usize>, item: usize, first: usize) uses alloc {
+    let of: usize = get(&m, item, names::TRAIT);
+    let mut node: usize = first;
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let member: usize = get(&m, node, tree::C);
+        let promised: usize = names::find(&m, of, get(&m, member, names::NAME));
+        if promised == 0 { blame(&mut m, faults::EXTRA, node); return; }
+        let fine: bool = alike(&mut m, item, promised, member);
+        if !fine { blame(&mut m, faults::UNLIKE, node); }
+        node = tree::next(&m, node);
+    }
+}
+
+// The members that the trait asks for.
+fn wanted(m: &mut [usize], item: usize) {
+    let of: usize = get(&m, item, names::TRAIT);
+    let mut node: usize = tree::third(&m, get(&m, of, names::NODE));
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let name: usize = get(&m, get(&m, node, tree::C), names::NAME);
+        let bare: bool = tree::has(get(&m, node, tree::A), tree::CONTRACT_ONLY);
+        if bare && names::find(&m, item, name) == 0 { let at: usize = get(&m, item, names::NODE); blame(&mut m, faults::MISSING, at); }
+        node = tree::next(&m, node);
+    }
+}
+
+// The traits that the trait extends have to be implemented for the type too.
+fn extended(m: &mut Vec<usize>, item: usize) uses alloc {
+    let of: usize = get(&m, item, names::TRAIT);
+    let mine: usize = get(&m, item, names::TYPE);
+    let node: usize = get(&m, item, names::NODE);
+    let mut bound: usize = tree::first(&m, tree::second(&m, get(&m, of, names::NODE)));
+    let mut fuel: usize = 4096;
+    while bound != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, bound, tree::A) == scanner::word_name(&m, words::COPY) {
+            let plain: bool = facts::copy(&mut m, mine);
+            if !plain { blame(&mut m, faults::SUPER, node); }
+        } else if names::find(&m, get(&m, bound, tree::TYPE), mine) == 0 { blame(&mut m, faults::SUPER, node); }
+        bound = tree::next(&m, bound);
+    }
+}
+
+pub fn all(m: &mut Vec<usize>) {
+    let mut item: usize = global(&m, arena::ITEMS);
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, item, names::KIND) == tree::IMPL && get(&m, item, names::TRAIT) != 0 {
+            let first: usize = tree::next(&m, tree::third(&m, get(&m, item, names::NODE)));
+            given(&mut m, item, first);
+            wanted(&mut m, item);
+            extended(&mut m, item);
+        }
+        item = get(&m, item, names::NEXT);
+    }
+}

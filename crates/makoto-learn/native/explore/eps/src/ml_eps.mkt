@@ -1,0 +1,45 @@
+use ml_buffer::Buffer;
+use ml_eps_head::Choice;
+use ml_eps_page::writer;
+use ml_eps_press::press;
+use ml_eps_survey::survey;
+use ml_scene::play;
+use ml_typeface::Outcome;
+
+pub fn options() -> Options {
+    Options { places: 3, language: Language::Two, crop: false, level: Level::Default }
+}
+
+pub fn write(scene: &Scene, options: &Options) -> Result<Drawing, Error> {
+    let none: Vec<Loaded> = vec_new();
+    let mut e = write_in(&scene, &none, &options)?;
+    let bytes = mem_replace(&mut e.bytes, vec_new());
+    let lost = mem_replace(&mut e.outcome.lost, vec_new());
+    Ok(Drawing { bytes: bytes, lost: lost })
+}
+
+pub fn write_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Edition, Error> {
+    let page = scene.page();
+    let flate: Option<Level> = match options.language {
+        Language::Two => None,
+        Language::Three => Some(options.level),
+    };
+    // The head of the file states the fonts and the bounding box, and a group must know its
+    // extent before it begins. So the scene is played twice.
+    let mut seen = survey(&page);
+    seen.press = press(&scene, &fonts)?;
+    play(&scene, &mut seen)?;
+    let refused = seen.field.full;
+    let choice = Choice { places: options.places, flate: flate, crop: options.crop };
+    seen.press.rewind();
+    let mut w = writer(&page, seen, choice);
+    play(&scene, &mut w)?;
+    if refused || w.field.full {
+        return Err(Error::Memory);
+    }
+    let out = mem_replace(&mut w.canvas.out, Buffer::new());
+    let bytes = out.finish()?;
+    let lost = mem_replace(&mut w.lost, vec_new());
+    let named = w.named();
+    Ok(Edition { bytes: bytes, outcome: Outcome { lost: lost, named: named } })
+}

@@ -1,0 +1,367 @@
+use fixtures::{
+    is_none,
+    Table,
+    answered,
+    byte,
+    contains,
+    covers,
+    distinct,
+    grid,
+    magnitude,
+    names,
+    point,
+    prefix,
+    same_calls,
+    table,
+};
+use learn_config::{Architecture, Config, Objective};
+use learn_emit::emit;
+use learn_failure::{made, plain, put};
+use learn_model::{Coordinate, Model};
+use learn_oblique_axes::{Separator, directions, form, normals};
+use learn_sample::Bounds;
+use learn_tree::Tree;
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    check_surfaces(&mut r)?;
+    check_inferred(&mut r)?;
+    check_folded(&mut r)?;
+    check_normals(&mut r)?;
+    check_fallback(&mut r)?;
+    check_branches(&mut r)?;
+    check_exception(&mut r)?;
+    Ok(())
+}
+
+/// Whether a search ended for the reason that the Rust library writes this way.
+fn cut_ends(t: &learn_oblique_queries::Trace, word: &[u8]) -> bool
+    uses alloc
+{
+    let mut own = Buffer::new();
+    t.stop.name(&mut own);
+    equal(&own.data, &word)
+}
+
+/// One of the surfaces of the tests, as 0 or 1 at every point.
+fn surface(pool: &[Vec<i64>], a: i64, b: i64, folded: bool, cutoff: i64, invert: bool) -> Result<
+    Vec<i64>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..pool.len() {
+        if pool[i].len() == 2 {
+            let plain: i64 = a *% pool[i][0] +% b *% pool[i][1];
+            let z: i64 = if folded { magnitude(plain) } else { plain };
+            put(&mut out, if (z > cutoff) != invert { 1 } else { 0 })?;
+        }
+    }
+    Ok(out)
+}
+
+/// Query a pool, search on the answers, and test the best model on the whole pool.
+fn learned(r: &mut Report, name: &[u8], pool: &[Vec<i64>], cap: usize, labels: &[i64]) -> Result<
+    Model,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut teacher = table(&labels)?;
+    let run = learn_oblique_queries::cut_phase(&pool, cap, &mut teacher)?;
+    let calls = same_calls(&run.samples.indices, &teacher.called);
+    let once = distinct(&teacher.called) && teacher.called.len() <= cap;
+    let rows = answered(&pool, &run.samples)?;
+    let inputs: [Bounds; 2] = [byte(), byte()];
+    let config = Config {
+        architecture: Architecture::Geometry,
+        objective: Objective::Latency,
+        max_error: 0,
+    };
+    let found = learn_general::search(&rows, &inputs, byte(), config)?;
+    let mut model = Model::Constant(0);
+    if found.ranked.len() > 0 {
+        found.ranked[0].model.copy_to(&mut model)?;
+    }
+    let whole = covers(&model, &pool, &labels, byte())?;
+    r.expect(&name, calls && once && whole);
+    Ok(model)
+}
+
+fn check_surfaces(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let pool = grid(32)?;
+    let cutoffs: [i64; 6] = [0, 9, 29, 31, 52, 61];
+    for i in 0..6usize {
+        let labels = surface(&pool, 1, 1, false, cutoffs[i], false)?;
+        learned(&mut r, "geometry: a diagonal from 16 queries", &pool, 16, &labels)?;
+    }
+    // |2*x - y| <= 12
+    let labels = surface(&pool, 2, -1, true, 12, true)?;
+    let model = learned(&mut r, "geometry: a band from 16 queries", &pool, 16, &labels)?;
+    let words = names()?;
+    let inputs: [Bounds; 2] = [byte(), byte()];
+    match emit(&model, &words, &inputs, byte(), "q")? {
+        Some(code) => {
+            r.expect("geometry: a branch per side", contains(&code.statements, "if qp0a"));
+            r.expect("geometry: one comparison", contains(&code.value, "qp0 <= 12i64"));
+        }
+        None => r.expect("geometry: emission of a band", false),
+    }
+    one_axis(&mut r, "geometry: a single folded coordinate", &model, 2, -1);
+    match model {
+        Model::Geometry { coordinates, tree } => {
+            let root = tree.nodes.len() > 0;
+            r.expect("geometry: a split at the root", root);
+            if tree.nodes.len() > 0 {
+                let node = tree.nodes[0];
+                r.expect(
+                    "geometry: the threshold of the band",
+                    node.right != 0 && node.feature == 0 && node.value == 12,
+                );
+            }
+        }
+        _ => r.expect("geometry: a band is no other model", false),
+    }
+    Ok(())
+}
+
+/// Expect one coordinate, the magnitude of `a*x + b*y`.
+fn one_axis(r: &mut Report, name: &[u8], model: &Model, a: i64, b: i64)
+    uses io
+{
+    let mut right = false;
+    match model {
+        Model::Geometry { coordinates, tree } => {
+            if coordinates.len() == 1 {
+                right = weighs(&coordinates[0].first.weights, a, b);
+                match coordinates[0].second {
+                    Some(f) => {
+                        right = right && weighs(&f.weights, 0i64 -% a, 0i64 -% b);
+                    }
+                    None => {
+                        right = false;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    r.expect(&name, right);
+}
+
+fn weighs(weights: &[i64], a: i64, b: i64) -> bool {
+    weights.len() == 2 && weights[0] == a && weights[1] == b
+}
+
+fn check_inferred(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let pool = grid(32)?;
+    let seeds = directions(2)?;
+    let mut absent = true;
+    for i in 0..seeds.len() {
+        if weighs(&seeds[i].first.weights, 5, -3) {
+            absent = false;
+        }
+    }
+    r.expect("geometry: 5*x - 3*y is no seed", absent);
+    let labels = surface(&pool, 5, -3, false, 50, false)?;
+    let model = learned(&mut r, "geometry: an inferred direction", &pool, 24, &labels)?;
+    match model {
+        Model::Geometry { coordinates, tree } => {
+            let mut right = false;
+            if coordinates.len() > 0 {
+                right = weighs(&coordinates[0].first.weights, 5, -3);
+            }
+            r.expect("geometry: the inferred weights", right);
+        }
+        _ => r.expect("geometry: the inferred model", false),
+    }
+    Ok(())
+}
+
+fn check_folded(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let pool = grid(32)?;
+    for k in 0..2u32 {
+        let labels = surface(&pool, 7, -4, true, 29, k == 1)?;
+        let model = learned(&mut r, "geometry: an inferred band", &pool, 24, &labels)?;
+        one_axis(&mut r, "geometry: the weights of an inferred band", &model, 7, -4);
+    }
+    let outside: [[i64; 2]; 2] = [[-4, 0], [4, 0]];
+    let inside: [[i64; 2]; 2] = [[0, 0], [1, 0]];
+    match Separator::fit(1, 0, true, &outside, &inside) {
+        Some(s) => r.expect("geometry: order of a band", s.first == 4 && s.second == 1),
+        None => r.expect("geometry: a band", false),
+    }
+    Ok(())
+}
+
+/// Whether `a*x + b*y` is greater at every point of `high` than at every point of `low`.
+fn ahead(a: i64, b: i64, low: &[[i64; 2]], high: &[[i64; 2]]) -> bool {
+    for i in 0..high.len() {
+        for j in 0..low.len() {
+            let dx: i64 = high[i][0] -% low[j][0];
+            let dy: i64 = high[i][1] -% low[j][1];
+            if a *% dx +% b *% dy <= 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_normals(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let low: [[i64; 2]; 3] = [[-9, 1], [4, 6], [-2, -2]];
+    let high: [[i64; 2]; 3] = [[9, -4], [2, -1], [5, 2]];
+    let found = normals(&low, &high)?;
+    let mut next: usize = 0;
+    let mut right = true;
+    // Both enumerate in ascending order, so the lists must run in step.
+    for a in -64..65i64 {
+        for b in -64..65i64 {
+            let mut fits = true;
+            for k in 2..65i64 {
+                if a % k == 0 && b % k == 0 {
+                    fits = false;
+                }
+            }
+            if !ahead(a, b, &low, &high) {
+                fits = false;
+            }
+            if fits {
+                if next >= found.len() {
+                    right = false;
+                } else {
+                    if found[next].0 != a || found[next].1 != b {
+                        right = false;
+                    }
+                    next = next + 1;
+                }
+            }
+        }
+    }
+    r.expect("geometry: some normal separates", found.len() > 0);
+    r.expect("geometry: the normals of a brute force", right && next == found.len());
+    Ok(())
+}
+
+/// A third label ends the cut phase, which hands its labels over. The search with the
+/// interpolation is tested in `../geometry_views_tests`.
+fn check_fallback(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut pool: Vec<Vec<i64>> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..32i64 {
+        put(&mut pool, point(i, i)?)?;
+        put(&mut labels, i)?;
+        put(&mut labels, 0)?;
+    }
+    let mut teacher = Table { width: 2, cells: labels, called: vec_new() };
+    let done = learn_oblique_queries::cut_phase(&pool, 16, &mut teacher);
+    let open = match done {
+        Ok(t) => cut_ends(&t, "interpolation")
+            && t.samples.indices.len() == teacher.called.len()
+            && t.samples.labels.len() == teacher.called.len(),
+        Err(_) => false,
+    };
+    r.expect("geometry: a third label ends the cut phase with its labels", open);
+    r.expect("geometry: no query comes twice before it", distinct(&teacher.called));
+    Ok(())
+}
+
+fn check_branches(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut coordinates: Vec<Coordinate> = vec_new();
+    let first = form(1, 0, 1, 0, 1)?;
+    let second = form(1, 0, i64::MAX, 0, i64::MAX)?;
+    put(&mut coordinates, Coordinate { first: first, second: Some(second) })?;
+    let below = Tree::constant(0)?;
+    let above = Tree::constant(1)?;
+    let tree = Tree::split(0, 5, &below, &above)?;
+    let bare = Model::Geometry { coordinates: vec_new(), tree: tree.copied()? };
+    let model = Model::Geometry { coordinates: coordinates, tree: tree };
+    let inputs: [Bounds; 1] = [byte()];
+    let words = names()?;
+    if words.len() < 1 {
+        return Err(plain(Error::Shape));
+    }
+    let zero: [i64; 1] = [0];
+    let most: [i64; 1] = [255];
+    let mut y = model.predict(&zero, byte())?;
+    r.expect("geometry: a value within 64 bits", y == Some(0));
+    y = model.predict(&most, byte())?;
+    r.expect("geometry: the second branch overflows", y == None);
+    let mut code = emit(&model, &words[0..1], &inputs, byte(), "q")?;
+    r.expect("geometry: no source for the second branch", is_none(&code));
+    y = bare.predict(&zero, byte())?;
+    r.expect("geometry: a missing column has no value", y == None);
+    code = emit(&bare, &words[0..1], &inputs, byte(), "q")?;
+    r.expect("geometry: a missing column has no source", is_none(&code));
+    let mut pool: Vec<Vec<i64>> = vec_new();
+    put(&mut pool, made(1, 0i64)?)?;
+    put(&mut pool, made(1, i64::MAX)?)?;
+    let answers: [i64; 2] = [0, 1];
+    let mut teacher = table(&answers)?;
+    let done = learn_oblique_queries::cut_phase(&pool, 2, &mut teacher);
+    let refused = match done {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect(
+        "geometry: a cell past 32 bits, before any query",
+        refused && teacher.called.len() == 0,
+    );
+    Ok(())
+}
+
+fn check_exception(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut pool: Vec<Vec<i64>> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..256i64 {
+        put(&mut pool, made(1, i)?)?;
+        put(&mut labels, if i > 87 { 1 } else { 0 })?;
+    }
+    let mut one = table(&labels)?;
+    let reference = learn_oblique_queries::cut_phase(&pool, 32, &mut one)?;
+    r.expect("exception: agreement", cut_ends(&reference, "agreement"));
+    r.expect("exception: at most 10 queries", reference.samples.labels.len() <= 10);
+    let mut skipped: usize = 256;
+    for i in 0..256usize {
+        let mut asked = false;
+        for k in 0..one.called.len() {
+            if one.called[k] == i {
+                asked = true;
+            }
+        }
+        if !asked && skipped == 256 {
+            skipped = i;
+        }
+    }
+    r.expect("exception: some row is not asked for", skipped < 256);
+    if skipped < labels.len() {
+        labels[skipped] = 1 -% labels[skipped];
+    }
+    let mut two = table(&labels)?;
+    let different = learn_oblique_queries::cut_phase(&pool, 32, &mut two)?;
+    r.expect(
+        "exception: another label there goes unnoticed",
+        prefix(&reference.samples, &different.samples)
+            && different.samples.indices.len() == reference.samples.indices.len(),
+    );
+    Ok(())
+}

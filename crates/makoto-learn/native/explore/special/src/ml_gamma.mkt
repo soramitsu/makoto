@@ -1,0 +1,395 @@
+use ml_extended::{
+    Power,
+    Tail,
+    exactly,
+    exp_extended,
+    ln_extended,
+    log1p_extended,
+    negated,
+    polynomial,
+    rounded,
+    times,
+};
+use ml_real::{INFINITY, NAN, is_negative, round_even};
+use ml_special_tables::{
+    COSINE_PI,
+    DIGAMMA_LARGE,
+    DIGAMMA_ONE,
+    DIGAMMA_ZERO,
+    GAMMA_TWO,
+    HALF_LN_TAU,
+    LN_PI,
+    PI_PAIR,
+    SINE_PI,
+    STIRLING_A,
+    STIRLING_B,
+    STIRLING_C,
+    STIRLING_D,
+    STIRLING_E,
+    STIRLING_LARGE,
+    TRIGAMMA_LARGE,
+};
+use ml_sum::{horner, pair_add, pair_div, pair_mul, two_product, two_square, two_sum};
+
+/// `2^900`. Above it products of pairs could overflow.
+const HUGE: f64 = 8.452712498170644e270;
+
+/// `2^-900`.
+const SMALL: f64 = 1.183052186166774707e-271;
+
+/// `2^500`.
+const TWO_500: f64 = 3.273390607896142e150;
+
+/// `x - c`, which is exact when `x.hi` is near `c`.
+fn less(x: Pair, c: f64) -> Pair {
+    two_sum(x.hi - c, x.lo)
+}
+
+/// The remainder from 1 to 10.
+fn stirling_near(x: Pair) -> Pair {
+    if x.hi < 1.625 {
+        let c = STIRLING_A;
+        return polynomial(&c, less(x, 1.25));
+    }
+    if x.hi < 2.625 {
+        let c = STIRLING_B;
+        return polynomial(&c, less(x, 2.125));
+    }
+    if x.hi < 4.25 {
+        let c = STIRLING_C;
+        return polynomial(&c, less(x, 3.375));
+    }
+    if x.hi < 6.75 {
+        let c = STIRLING_D;
+        return polynomial(&c, less(x, 5.5));
+    }
+    let c = STIRLING_E;
+    polynomial(&c, less(x, 8.25))
+}
+
+pub fn stirling(x: Pair) -> Pair {
+    if x.hi >= 10.0 {
+        // At most 1/120, so its last bits do not matter.
+        let c = STIRLING_LARGE;
+        let t = 1.0 / x.hi;
+        return Pair { hi: t * horner(&c, t * t), lo: 0.0 };
+    }
+    if x.hi >= 1.0 {
+        return stirling_near(x);
+    }
+    // s(x) = s(x + 1) + (x + 1/2) ln((x + 1) / x) - 1.
+    let above = pair_add(two_sum(1.0, x.hi), Pair { hi: x.lo, lo: 0.0 });
+    let l = pair_add(ln_extended(above), negated(ln_extended(x)));
+    let p = pair_mul(pair_add(Pair { hi: 0.5, lo: 0.0 }, x), l);
+    pair_add(pair_add(p, Pair { hi: -1.0, lo: 0.0 }), stirling_near(above))
+}
+
+pub fn ln_gamma_one(z: Pair) -> Pair {
+    let c = GAMMA_TWO;
+    pair_add(pair_mul(z, polynomial(&c, z)), negated(log1p_extended(z)))
+}
+
+/// `(x - 1/2) ln x - x + ln(2 pi) / 2 + s(x)`.
+fn by_stirling(x: Pair) -> Pair {
+    let p = pair_mul(pair_add(x, Pair { hi: -0.5, lo: 0.0 }), ln_extended(x));
+    let q = pair_add(p, negated(x));
+    pair_add(q, pair_add(Pair { hi: HALF_LN_TAU[0], lo: HALF_LN_TAU[1] }, stirling(x)))
+}
+
+pub fn ln_gamma_pair(x: Pair) -> Pair {
+    if x.hi >= 2.5 {
+        return by_stirling(x);
+    }
+    if x.hi >= 1.5 {
+        let c = GAMMA_TWO;
+        let z = less(x, 2.0);
+        return pair_mul(z, polynomial(&c, z));
+    }
+    if x.hi >= 0.5 {
+        return ln_gamma_one(less(x, 1.0));
+    }
+    pair_add(ln_gamma_one(x), negated(ln_extended(x)))
+}
+
+/// `|sin(pi x)|` for any finite `x`, and the parity of the nearest integer.
+struct Turned {
+    size: Pair,
+    negative: bool,
+    // The distance from the nearest integer.
+    rest: f64,
+}
+
+/// `sin(pi r)` for `|r| <= 1/4`.
+fn sine_pi(r: Pair) -> Pair {
+    let c = SINE_PI;
+    pair_mul(r, polynomial(&c, pair_mul(r, r)))
+}
+
+fn cosine_pi(r: Pair) -> Pair {
+    let c = COSINE_PI;
+    polynomial(&c, pair_mul(r, r))
+}
+
+/// Whether a finite integer is odd.
+fn odd(n: f64) -> bool {
+    f64_trunc(0.5 * n) != 0.5 * n
+}
+
+fn turned(x: f64) -> Turned {
+    let n = round_even(x);
+    let r = x - n;
+    let a = f64_abs(r);
+    let size = if a <= 0.25 { sine_pi(exactly(a)) } else { cosine_pi(exactly(0.5 - a)) };
+    Turned { size: size, negative: (r < 0.0) != odd(n), rest: r }
+}
+
+/// Whether `gamma` has a pole at a finite `x`.
+fn pole(x: f64) -> bool {
+    x <= 0.0 && f64_trunc(x) == x
+}
+
+pub fn gamma_sign(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x == 0.0 {
+        return if is_negative(x) { -1.0 } else { 1.0 };
+    }
+    if x > 0.0 || x == -INFINITY || pole(x) {
+        return 1.0;
+    }
+    if odd(f64_floor(x)) { -1.0 } else { 1.0 }
+}
+
+pub fn ln_gamma(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if f64_abs(x) == INFINITY || pole(x) {
+        return INFINITY;
+    }
+    if x > HUGE {
+        // Half a logarithm and the constant are far below the last place.
+        let p = pair_mul(exactly(x * SMALL), pair_add(ln_extended(exactly(x)), exactly(-1.0)));
+        return (p.hi + p.lo) * HUGE;
+    }
+    if x >= 0.5 {
+        let p = ln_gamma_pair(exactly(x));
+        return p.hi + p.lo;
+    }
+    if x > -0.5 {
+        let p = pair_add(ln_gamma_one(exactly(x)), negated(ln_extended(exactly(f64_abs(x)))));
+        return p.hi + p.lo;
+    }
+    // ln(pi / |sin(pi x)|) - ln gamma(1 - x).
+    let s = ln_extended(turned(x).size);
+    let p = pair_add(
+        pair_add(Pair { hi: LN_PI[0], lo: LN_PI[1] }, negated(s)),
+        negated(ln_gamma_pair(two_sum(1.0, -x))),
+    );
+    p.hi + p.lo
+}
+
+pub fn gamma(x: f64) -> f64 {
+    if x != x || x == INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return 1.0 / x;
+    }
+    if pole(x) || x == -INFINITY {
+        return NAN;
+    }
+    let one = exactly(1.0);
+    if x >= 0.5 {
+        return if x > 172.0 {
+            INFINITY
+        } else {
+            rounded(Tail { log: ln_gamma_pair(exactly(x)), factor: one })
+        };
+    }
+    if x > -0.5 {
+        // gamma(1 + x) / x, where the quotient alone may overflow.
+        if f64_abs(x) < 1e-300 {
+            return 1.0 / x;
+        }
+        return rounded(Tail { log: ln_gamma_one(exactly(x)), factor: pair_div(one, exactly(x)) });
+    }
+    if x < -190.0 {
+        return 0.0 * gamma_sign(x);
+    }
+    let t = turned(x);
+    let size = rounded(
+        Tail {
+            log: negated(ln_gamma_pair(two_sum(1.0, -x))),
+            factor: pair_div(Pair { hi: PI_PAIR[0], lo: PI_PAIR[1] }, t.size),
+        },
+    );
+    if t.negative { -size } else { size }
+}
+
+/// `digamma x` for `x > 0`, by its polynomial between 1 and 2, the recurrence below 10 and the
+/// asymptotic series above.
+pub fn digamma_pair(x: Pair) -> Pair {
+    if x.hi >= 10.0 {
+        let c = DIGAMMA_LARGE;
+        let t = 1.0 / x.hi;
+        let l = pair_add(ln_extended(x), pair_div(exactly(-0.5), x));
+        return pair_add(l, exactly(-(t * t) * horner(&c, t * t)));
+    }
+    let mut y = x;
+    let mut s = exactly(0.0);
+    if y.hi < 1.0 {
+        s = pair_div(exactly(-1.0), y);
+        y = pair_add(two_sum(1.0, y.hi), exactly(y.lo));
+    }
+    for _k in 0..9u32 {
+        if y.hi >= 2.0 {
+            y = less(y, 1.0);
+            s = pair_add(s, pair_div(exactly(1.0), y));
+        }
+    }
+    let c = DIGAMMA_ONE;
+    // The distance from the zero, which is given in three parts.
+    let d = two_sum(y.hi - DIGAMMA_ZERO[0], -DIGAMMA_ZERO[1]);
+    let e = pair_add(d, two_sum(y.lo, -DIGAMMA_ZERO[2]));
+    pair_add(s, pair_mul(e, polynomial(&c, less(y, 1.5))))
+}
+
+pub fn digamma(x: f64) -> f64 {
+    if x != x || x == INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return -1.0 / x;
+    }
+    if pole(x) || x == -INFINITY {
+        return NAN;
+    }
+    if x > HUGE {
+        let l = ln_extended(exactly(x));
+        return l.hi + l.lo;
+    }
+    if f64_abs(x) < 1e-200 {
+        return -1.0 / x;
+    }
+    if x > 0.0 {
+        let p = digamma_pair(exactly(x));
+        return p.hi + p.lo;
+    }
+    // digamma(1 - x) - pi cot(pi x).
+    let r = turned(x).rest;
+    let a = f64_abs(r);
+    let q = if a <= 0.25 {
+        pair_div(cosine_pi(exactly(a)), sine_pi(exactly(a)))
+    } else {
+        pair_div(sine_pi(exactly(0.5 - a)), cosine_pi(exactly(0.5 - a)))
+    };
+    let turn = pair_mul(Pair { hi: PI_PAIR[0], lo: PI_PAIR[1] }, q);
+    let p = pair_add(digamma_pair(two_sum(1.0, -x)), if r > 0.0 { negated(turn) } else { turn });
+    p.hi + p.lo
+}
+
+pub fn trigamma_pair(x: Pair) -> Pair {
+    // trigamma(x) = 1 / x^2 + trigamma(x + 1).
+    let mut y = x;
+    let mut s = exactly(0.0);
+    for _k in 0..10u32 {
+        if y.hi < 10.0 {
+            let r = pair_div(exactly(1.0), y);
+            s = pair_add(s, pair_mul(r, r));
+            y = pair_add(y, exactly(1.0));
+        }
+    }
+    // 1 / y + 1 / (2 y^2) and a rest of at most 1/600 of that.
+    let c = TRIGAMMA_LARGE;
+    let t = pair_div(exactly(1.0), y);
+    let w = t.hi * t.hi;
+    let end = pair_add(times(pair_mul(t, t), 0.5), exactly(t.hi * w * horner(&c, w)));
+    pair_add(s, pair_add(t, end))
+}
+
+pub fn trigamma(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x == -INFINITY {
+        return NAN;
+    }
+    if pole(x) {
+        return INFINITY;
+    }
+    if x > HUGE {
+        return 1.0 / x;
+    }
+    let a = f64_abs(x);
+    if a < 1e-100 {
+        // 1 / x^2, whose pairs would leave their range.
+        if a < 1e-160 {
+            return INFINITY;
+        }
+        let r = pair_div(exactly(1.0), exactly(a * TWO_500));
+        let q = pair_mul(r, r);
+        return (q.hi + q.lo) * TWO_500 * TWO_500;
+    }
+    if x > 0.0 {
+        let p = trigamma_pair(exactly(x));
+        return p.hi + p.lo;
+    }
+    // (pi / sin(pi x))^2 - trigamma(1 - x), where the first is at least six times the second.
+    let r = pair_div(Pair { hi: PI_PAIR[0], lo: PI_PAIR[1] }, turned(x).size);
+    let p = pair_add(pair_mul(r, r), negated(trigamma_pair(two_sum(1.0, -x))));
+    p.hi + p.lo
+}
+
+pub fn ln_beta_pair(a: f64, b: f64) -> Pair {
+    let n = two_sum(a, b);
+    // a ln(n / a) and b ln(n / b), by the logarithm of the quotient that is accurate.
+    let l = pair_mul(exactly(a), log1p_extended(ratio(b, a)));
+    let m = pair_mul(exactly(b), log1p_extended(ratio(a, b)));
+    let logs = pair_add(
+        ln_extended(n),
+        negated(pair_add(ln_extended(exactly(a)), ln_extended(exactly(b)))),
+    );
+    let s = pair_add(pair_add(stirling(exactly(a)), stirling(exactly(b))), negated(stirling(n)));
+    let c = pair_add(Pair { hi: HALF_LN_TAU[0], lo: HALF_LN_TAU[1] }, s);
+    pair_add(pair_add(times(logs, 0.5), c), negated(pair_add(l, m)))
+}
+
+/// `a / b` as a pair, when that is in range.
+fn ratio(a: f64, b: f64) -> Pair {
+    let q = a / b;
+    if q > 1e-280 && q < 1e280 { pair_div(exactly(a), exactly(b)) } else { exactly(q) }
+}
+
+/// Whether both arguments are positive.
+fn positive(a: f64, b: f64) -> bool {
+    a > 0.0 && b > 0.0
+}
+
+pub fn ln_beta(a: f64, b: f64) -> f64 {
+    if !positive(a, b) {
+        return NAN;
+    }
+    // These include the only zero with a round argument.
+    if a == 1.0 || b == 1.0 {
+        let l = ln_extended(exactly(if a == 1.0 { b } else { a }));
+        // The difference keeps the zero at 1 positive.
+        return 0.0 - (l.hi + l.lo);
+    }
+    let p = ln_beta_pair(a, b);
+    p.hi + p.lo
+}
+
+pub fn beta(a: f64, b: f64) -> f64 {
+    if !positive(a, b) {
+        return NAN;
+    }
+    if a == 1.0 {
+        return 1.0 / b;
+    }
+    if b == 1.0 {
+        return 1.0 / a;
+    }
+    rounded(Tail { log: ln_beta_pair(a, b), factor: exactly(1.0) })
+}

@@ -1,0 +1,109 @@
+use ml_exp::exp;
+use ml_log::ln;
+use special_answers::{Arguments, answer};
+
+/// Whether the tail at the quantile of `q` is `q`. The rounding of the quantile `x` alone moves
+/// the tail by `x` times the density, in units of the last place.
+fn returns(law: u8, q: f64, b: f64, c: f64, upper: bool, e: f64) -> bool {
+    let first = 40 + 6 * (law % 11);
+    let x = answer(
+        if upper { first + 5 } else { first + 4 },
+        Arguments { a: q, b: b, c: c, d: 0.0 },
+    );
+    let at = Arguments { a: x, b: b, c: c, d: 0.0 };
+    let back = answer(if upper { first + 3 } else { first + 2 }, at);
+    // The density itself may be below the range of binary64.
+    let slope = exp(ln(f64_abs(x)) + answer(first + 1, at));
+    // There is no way back from beyond that range, or from a beta number that rounds to 1.
+    x == 0.0 || f64_abs(x) > 1e308 || (law == 5 && x == 1.0) || f64_abs(back - q) <= e * (q + slope)
+}
+
+fn continuous(r: &mut Report, law: u8, name: &[u8], shapes: &[(f64, f64)], e: f64)
+    uses io
+{
+    let chances: [f64; 12] = [
+        1e-300,
+        1e-200,
+        1e-100,
+        1e-30,
+        1e-12,
+        0.0001,
+        0.03,
+        0.25,
+        0.5,
+        0.75,
+        0.97,
+        0.9999999999,
+    ];
+    let mut ok: bool = true;
+    for i in 0..shapes.len() {
+        for j in 0..12usize {
+            let (b, c) = shapes[i];
+            ok = ok
+                && returns(law, chances[j], b, c, false, e)
+                && returns(law, chances[j], b, c, true, e);
+        }
+    }
+    r.expect(&name, ok);
+}
+
+/// Whether the quantiles of the tails at `k` are `k`, where they differ from those before it.
+fn count_returns(law: u8, k: f64, b: f64, c: f64) -> bool {
+    let first = 40 + 6 * (law % 11);
+    let mut ok: bool = true;
+    for i in 0..2u8 {
+        let t = answer(first + 2 + i, Arguments { a: k, b: b, c: c, d: 0.0 });
+        let before = answer(first + 2 + i, Arguments { a: k - 1.0, b: b, c: c, d: 0.0 });
+        if t != before && t > 0.0 && t < 1.0 {
+            ok = ok && answer(first + 4 + i, Arguments { a: t, b: b, c: c, d: 0.0 }) == k;
+        }
+    }
+    ok
+}
+
+fn counts(r: &mut Report, law: u8, name: &[u8], low: f64, step: f64, b: f64, c: f64)
+    uses io
+{
+    let mut ok: bool = true;
+    for i in 0..60u32 {
+        ok = ok && count_returns(law, low + step * (i as f64), b, c);
+    }
+    r.expect(&name, ok);
+}
+
+pub fn round_trips(r: &mut Report, epsilon: f64) {
+    let none: [(f64, f64); 1] = [(0.0, 0.0)];
+    let one: [(f64, f64); 7] = [
+        (0.01, 0.0),
+        (0.5, 0.0),
+        (1.0, 0.0),
+        (4.7, 0.0),
+        (60.0, 0.0),
+        (12345.6, 0.0),
+        (1e8, 0.0),
+    ];
+    let two: [(f64, f64); 8] = [
+        (0.1, 0.2),
+        (1.0, 1.0),
+        (1.0, 30.0),
+        (3.0, 7.5),
+        (250.0, 4.0),
+        (90.0, 2000.0),
+        (1e6, 0.7),
+        (1e8, 1e7),
+    ];
+    let places: [(f64, f64); 3] = [(-1.0, 3.0), (0.25, 0.5), (0.0, 1000.0)];
+    continuous(&mut r, 0, "normal round trip", &none, epsilon);
+    continuous(&mut r, 1, "Student t round trip", &one, epsilon);
+    continuous(&mut r, 2, "chi-squared round trip", &one, epsilon);
+    continuous(&mut r, 3, "F round trip", &two, epsilon);
+    continuous(&mut r, 4, "gamma round trip", &two, epsilon);
+    continuous(&mut r, 5, "beta round trip", &two, epsilon);
+    continuous(&mut r, 6, "exponential round trip", &one, epsilon);
+    continuous(&mut r, 7, "uniform round trip", &places, epsilon);
+    continuous(&mut r, 8, "log-normal round trip", &places, epsilon);
+    counts(&mut r, 9, "binomial round trip", 1.0, 1.0, 61.0, 0.3);
+    counts(&mut r, 9, "large binomial round trip", 299700000.0, 11000.0, 1e9, 0.3);
+    counts(&mut r, 10, "Poisson round trip", 1.0, 1.0, 20.5, 0.0);
+    counts(&mut r, 10, "large Poisson round trip", 990000.0, 350.0, 1e6, 0.0);
+}

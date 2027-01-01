@@ -1,0 +1,96 @@
+use ml_buffer::Buffer;
+use ml_draw::uniform;
+use ml_exp::exp;
+use ml_log::ln;
+use ml_random::{Rng, seeded};
+use ml_vec::{copied, filled, push};
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn put(xs: &mut Vec<f64>, i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+pub fn walked(p: &Plane, radius: f64) -> Result<Walk, Error> {
+    let n = p.x.len();
+    let mut out = Walk {
+        reachability: vec_new(),
+        labels: vec_new(),
+        count: p.count,
+        radius: radius,
+    };
+    let mut best = filled(n, 1.0 / 0.0)?;
+    let mut here: usize = 0;
+    for _ in 0..n {
+        push(&mut out.reachability, at(&best, here))?;
+        push(&mut out.labels, if here < p.labels.len() { p.labels[here] } else { p.count })?;
+        // A visited point has no distance any more.
+        put(&mut best, here, 0.0 / 0.0);
+        let mut next = n;
+        let mut least: f64 = 1.0 / 0.0;
+        for j in 0..n {
+            let b = at(&best, j);
+            if b == b {
+                let dx = at(&p.x, j) - at(&p.x, here);
+                let dy = at(&p.y, j) - at(&p.y, here);
+                let d = f64_sqrt(dx * dx + dy * dy);
+                let c = if d < b && d <= radius { d } else { b };
+                put(&mut best, j, c);
+                if next == n || c < least {
+                    next = j;
+                    least = c;
+                }
+            }
+        }
+        here = next;
+    }
+    Ok(out)
+}
+
+pub fn rising(name: &[u8], most: usize, first: bool, seed: u64) -> Result<Choice, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut out = Choice {
+        name: copied::<u8>(&name)?,
+        counts: vec_new(),
+        scores: vec_new(),
+        errors: vec_new(),
+        chosen: if most > 3 { 4 } else { 0 },
+    };
+    for i in 0..most {
+        let k = i as% f64 + 1.0;
+        let u = uniform(&mut g);
+        let y = 0.7 - 0.12 * f64_abs(k - 4.0) / f64_sqrt(k) + 0.03 * u;
+        push(&mut out.counts, i +% 1)?;
+        push(&mut out.scores, if i == 0 && !first { 0.0 / 0.0 } else { y })?;
+        push(&mut out.errors, 0.01 + 0.02 * u)?;
+    }
+    Ok(out)
+}
+
+pub fn ratios(n: usize, wide: f64, seed: u64) -> Result<Effects, Error> {
+    let mut g: Rng = seeded(seed);
+    let nan = 0.0 / 0.0;
+    let mut e = Effects { names: vec_new(), values: vec_new(), low: vec_new(), high: vec_new() };
+    for i in 0..n {
+        let u = uniform(&mut g);
+        let w = uniform(&mut g);
+        let y = exp((u - 0.5) * ln(wide));
+        let half = exp((0.05 + 0.3 * w) * ln(wide));
+        let mut b = Buffer::new();
+        b.text("Factor ");
+        b.uint(i as u64 +% 1);
+        push(&mut e.names, b.finish()?)?;
+        let which = i % 9;
+        push(&mut e.values, if which == 2 { 1.0 / 0.0 } else if which == 4 { 0.0 } else { y })?;
+        push(&mut e.low, if which == 5 { 0.0 } else if which == 7 { nan } else { y / half })?;
+        push(
+            &mut e.high,
+            if which == 6 { 1.0 / 0.0 } else if which == 7 { nan } else { y * half },
+        )?;
+    }
+    Ok(e)
+}

@@ -1,0 +1,651 @@
+use ml_buffer::Buffer;
+use ml_explore_fields::Field;
+use ml_explore_figures::{
+    Absent,
+    Strengths,
+    of_categories,
+    of_common_gaps,
+    of_gaps,
+    of_groups,
+    of_numbers,
+    of_strengths,
+    window_of,
+};
+use ml_explore_findings::{Kind, LEVEL, WEAKEST, explained};
+use ml_explore_grid::Grid;
+use ml_explore_pairs::{Pair, Sort};
+use ml_explore_record_pairs::strongest;
+use ml_explore_view::{levels_of, named, numbers_of, place};
+use ml_explore_words::{count, counted, decimals, percent, probability};
+use ml_real::is_nan;
+use ml_plot::Figure;
+use ml_vec::{copied, filled, push};
+
+pub fn pair_of(s: &Survey, f: &Finding) -> Option<usize> {
+    match f.kind {
+        Kind::Related => Some(f.at),
+        Kind::Gapped => Some(f.at),
+        Kind::Carried => if f.at < s.weighed.len() { Some(s.weighed[f.at].pair) } else { None },
+        _ => None,
+    }
+}
+
+fn is_gap(s: &Survey, field: usize) -> bool {
+    field < s.fields.fields.len() && s.fields.fields[field].gap
+}
+
+/// Whether a pair asks about gaps.
+fn asks(s: &Survey, p: &Pair) -> bool {
+    is_gap(&s, p.a) || is_gap(&s, p.b)
+}
+
+fn column_of(s: &Survey, field: usize) -> usize {
+    if field < s.fields.fields.len() { s.fields.fields[field].column } else { 0 }
+}
+
+pub fn associations(b: &mut Book, t: &Table, s: &Survey, shown: &[Finding]) -> Result<(), Error> {
+    b.chapter("Which columns go together", "together");
+    account(&mut b, &t, &s);
+    if s.pairs.tests == 0 {
+        return Ok(());
+    }
+    let order = strongest(&s)?;
+    map(&mut b, &t, &s, &order)?;
+    b.section("The strongest pairs", "pairs");
+    ranked(&mut b, &t, &s, &order, false)?;
+    for i in 0..shown.len() {
+        if shown[i].kind == Kind::Together && shown[i].at < s.blocks.len() {
+            group(&mut b, &t, &s, shown[i].at)?;
+        }
+    }
+    drawings(&mut b, &t, &s, &shown, false)
+}
+
+/// Columns that all go together, with a figure of the strongest pair.
+fn group(b: &mut Book, t: &Table, s: &Survey, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at >= s.blocks.len() || s.blocks[at].pair >= s.pairs.pairs.len() {
+        return Ok(());
+    }
+    let p = s.pairs.pairs[s.blocks[at].pair];
+    if p.a >= s.fields.fields.len() || p.b >= s.fields.fields.len() {
+        return Ok(());
+    }
+    let mut title = Buffer::new();
+    counted(&mut title, s.blocks[at].fields.len(), "column");
+    title.text(" that go together");
+    let name = title.finish()?;
+    let mut m = Buffer::new();
+    for i in 0..s.blocks[at].fields.len() {
+        if i < 60 {
+            if i > 0 {
+                m.text(", ");
+            }
+            let own = named(&t, column_of(&s, s.blocks[at].fields[i]))?;
+            m.text(&own);
+        }
+    }
+    if s.blocks[at].fields.len() > 60 {
+        m.text(" and others");
+    }
+    m.text(". Spearman's |ρ| is ");
+    decimals(&mut m, s.blocks[at].least, 2);
+    m.text(" to ");
+    decimals(&mut m, s.blocks[at].most, 2);
+    m.text(" between any two of them. The figure has the strongest pair.");
+    let x = numbers_of(&t, &s, &s.fields.fields[p.a])?;
+    let y = numbers_of(&t, &s, &s.fields.fields[p.b])?;
+    let drawing = of_numbers(&x, &y, true)?;
+    b.keep(drawing.theme.height + 110.0);
+    let anchor = place("about-block-", at)?;
+    b.section(&name, &anchor);
+    b.text_from(m);
+    let mut file = Buffer::new();
+    file.text("block-");
+    file.uint(at as u64 +% 1);
+    let own = file.finish()?;
+    let share = window_of(&drawing);
+    let mut words = Buffer::new();
+    words.text("The strongest pair.");
+    windowed(&mut words, share);
+    let caption = words.finish()?;
+    b.plot(&own, &drawing, &caption);
+    b.curved(share);
+    Ok(())
+}
+
+/// What was tested.
+fn account(b: &mut Book, t: &Table, s: &Survey)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    if s.pairs.tests == 0 {
+        m.text(
+            "No pair of columns has enough rows with two different values in each, so nothing was tested.",
+        );
+        b.text_from(m);
+        return;
+    }
+    counted(&mut m, s.pairs.tests, "pair");
+    if s.pairs.tests == 1 {
+        m.text(" of variables was tested in ");
+    } else {
+        m.text(" of variables were tested in ");
+    }
+    counted(&mut m, s.rows.len(), "row");
+    if s.rows.len() < t.rows {
+        m.text(" drawn at random");
+    }
+    m.text(
+        ". The probabilities are adjusted for this number by the method of Benjamini and Hochberg, which keeps the expected share of false ones among the findings at 5% or less. A pair is a finding when its adjusted probability is at most ",
+    );
+    decimals(&mut m, LEVEL, 2);
+    m.text(" and its strength at least ");
+    decimals(&mut m, WEAKEST, 1);
+    m.text(". An association does not say what causes what.");
+    b.text_from(m);
+    if s.pairs.untested > 0 || s.fields.skipped > 0 {
+        let mut n = Buffer::new();
+        if s.pairs.untested > 0 {
+            counted(&mut n, s.pairs.untested, "pair");
+            n.text(
+                " had too few rows with both values, or a value that does not vary in them, and no test. ",
+            );
+        }
+        if s.fields.skipped > 0 {
+            counted(&mut n, s.fields.skipped, "column");
+            n.text(" beyond the limit took no part.");
+        }
+        b.remark_from(n);
+    }
+}
+
+/// The fields for the map: those of the strongest pairs, in the order of the table.
+fn chosen(s: &Survey, order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut on: Vec<bool> = filled(s.fields.fields.len(), false)?;
+    let mut n: usize = 0;
+    for k in 0..order.len() {
+        if k < order.len() && order[k] < s.pairs.pairs.len() {
+            let p = s.pairs.pairs[order[k]];
+            if !asks(&s, &p) && !is_nan(p.strength) {
+                n = take(&mut on, p.a, n);
+                n = take(&mut on, p.b, n);
+            }
+        }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..on.len() {
+        if i < on.len() && on[i] {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Mark a field if it is new and there is room, and return how many are marked, of which there were `n`.
+fn take(on: &mut [bool], i: usize, n: usize) -> usize {
+    if n < MAPPED && i < on.len() && !on[i] {
+        on[i] = true;
+        return n + 1;
+    }
+    n
+}
+
+fn map(b: &mut Book, t: &Table, s: &Survey, order: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    let some = chosen(&s, &order)?;
+    if some.len() < 3 {
+        return Ok(());
+    }
+    let mut m = Strengths { names: vec_new(), values: vec_new() };
+    let mut at: Vec<usize> = filled(s.fields.fields.len(), some.len())?;
+    for i in 0..some.len() {
+        let field = if i < some.len() { some[i] } else { 0 };
+        let c = column_of(&s, field);
+        if c < t.columns.len() {
+            push(&mut m.names, copied(&t.columns[c].name)?)?;
+        }
+        if field < at.len() {
+            at[field] = i;
+        }
+    }
+    m.values = filled(some.len() *% some.len(), 0.0 / 0.0)?;
+    fill(&mut m.values, &s.pairs.pairs, &at, some.len());
+    let drawing = of_strengths(&m)?;
+    let mut c = Buffer::new();
+    c.text(
+        "The strength of each pair from 0 to 1. For two numbers it is the larger of |ρ| of Spearman and the distance correlation of the ranks, for a number and a category the corrected correlation ratio of the ranks, and for two categories the corrected V of Cramér. An empty cell has no test.",
+    );
+    let mut all: usize = 0;
+    for i in 0..s.fields.fields.len() {
+        if !s.fields.fields[i].gap {
+            all = all +% 1;
+        }
+    }
+    if all > some.len() {
+        c.text(" These ");
+        count(&mut c, some.len());
+        c.text(" of ");
+        count(&mut c, all);
+        c.text(" columns are in the strongest pairs.");
+    }
+    let text = c.finish()?;
+    b.plot("associations", &drawing, &text);
+    Ok(())
+}
+
+fn fill(values: &mut [f64], pairs: &[Pair], at: &[usize], n: usize) {
+    for i in 0..pairs.len() {
+        let p = pairs[i];
+        if p.a < at.len() && p.b < at.len() && at[p.a] < n && at[p.b] < n {
+            let x = at[p.a];
+            let y = at[p.b];
+            let low = if x < y { x } else { y };
+            let high = if x < y { y } else { x };
+            let place = high *% n +% low;
+            if place < values.len() {
+                values[place] = p.strength;
+            }
+        }
+    }
+}
+
+/// The name of a field in a table, with a word if it is about gaps.
+fn call(g: &mut Grid, t: &Table, s: &Survey, field: usize) -> Result<(), Error>
+    uses alloc
+{
+    let name = named(&t, column_of(&s, field))?;
+    let mut m = Buffer::new();
+    m.text(&name);
+    if is_gap(&s, field) {
+        m.text(" \\it{missing}");
+    }
+    g.cell_from(m);
+    Ok(())
+}
+
+/// The measure of a pair with its name.
+fn measure(g: &mut Grid, p: &Pair)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    match p.sort {
+        Sort::Numbers => {
+            m.text("ρ = ");
+            decimals(&mut m, p.spearman, 2);
+            if p.distance > 0.0 && f64_sqrt(p.distance) > f64_abs(p.spearman) {
+                m.text(", dCor = ");
+                decimals(&mut m, f64_sqrt(p.distance), 2);
+            }
+        }
+        Sort::Mixed => {
+            m.text("η = ");
+            decimals(&mut m, p.ratio, 2);
+        }
+        Sort::Categories => {
+            m.text("V = ");
+            decimals(&mut m, p.cramer, 2);
+        }
+    }
+    g.cell_from(m);
+}
+
+/// A table of the strongest pairs that ask about gaps, or of those that do not.
+fn ranked(b: &mut Book, t: &Table, s: &Survey, order: &[usize], gaps: bool) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = Grid::new();
+    g.column("Pair", false);
+    g.column("", false);
+    g.column("Strength", true);
+    g.column("Measure", false);
+    g.column("95% interval", false);
+    g.column("Adjusted p", false);
+    g.column("Rows", true);
+    g.column("Finding", false);
+    let mut n: usize = 0;
+    let mut all: usize = 0;
+    for k in 0..order.len() {
+        if k < order.len() && order[k] < s.pairs.pairs.len() {
+            let p = s.pairs.pairs[order[k]];
+            if asks(&s, &p) == gaps && !is_nan(p.chance) {
+                all = all +% 1;
+                if n < RANKED {
+                    n = n +% 1;
+                    line(&mut g, &t, &s, &p)?;
+                }
+            }
+        }
+    }
+    // Before the table, so that it cannot be left alone on the next page.
+    let mut m = Buffer::new();
+    if all > n {
+        m.text("The strongest ");
+        count(&mut m, n);
+        m.text(" of ");
+        counted(&mut m, all, "pair");
+        m.text(". ");
+    }
+    m.text(
+        "Pairs without a mark were looked at and are no findings. The strength compares ranks where it can and is corrected for chance, so it may differ a little from the measure beside it.",
+    );
+    b.remark_from(m);
+    b.table(&g);
+    Ok(())
+}
+
+fn line(g: &mut Grid, t: &Table, s: &Survey, p: &Pair) -> Result<(), Error>
+    uses alloc
+{
+    call(&mut g, &t, &s, p.a)?;
+    call(&mut g, &t, &s, p.b)?;
+    let mut x = Buffer::new();
+    decimals(&mut x, p.strength, 2);
+    g.cell_from(x);
+    measure(&mut g, &p);
+    let mut i = Buffer::new();
+    if !is_nan(p.low) && !is_nan(p.high) {
+        decimals(&mut i, p.low, 2);
+        i.text(" to ");
+        decimals(&mut i, p.high, 2);
+    }
+    g.cell_from(i);
+    let mut c = Buffer::new();
+    probability(&mut c, p.adjusted);
+    g.cell_from(c);
+    let mut r = Buffer::new();
+    count(&mut r, p.rows);
+    g.cell_from(r);
+    if p.adjusted <= LEVEL && p.strength >= WEAKEST {
+        if explained(&s.sums, column_of(&s, p.a), column_of(&s, p.b)) {
+            g.cell("sum or product");
+        } else {
+            g.cell("yes");
+        }
+    } else {
+        g.cell("");
+    }
+    Ok(())
+}
+
+/// The figures of the findings about pairs that ask about gaps, or of the others.
+fn drawings(b: &mut Book, t: &Table, s: &Survey, shown: &[Finding], gaps: bool) -> Result<(), Error>
+    uses alloc
+{
+    let mut done: Vec<usize> = vec_new();
+    for i in 0..shown.len() {
+        if let Some(k) = pair_of(&s, &shown[i]) {
+            if k < s.pairs.pairs.len() && asks(&s, &s.pairs.pairs[k]) == gaps && !within(&done, k) {
+                push(&mut done, k)?;
+                drawing(&mut b, &t, &s, k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn within(v: &[usize], x: usize) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true;
+        }
+    }
+    false
+}
+
+fn drawing(b: &mut Book, t: &Table, s: &Survey, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    if k >= s.pairs.pairs.len() {
+        return Ok(());
+    }
+    let p = s.pairs.pairs[k];
+    if p.a >= s.fields.fields.len() || p.b >= s.fields.fields.len() {
+        return Ok(());
+    }
+    let mut title = Buffer::new();
+    heading(&mut title, &t, &s, &s.fields.fields[p.a])?;
+    title.text(" and ");
+    heading(&mut title, &t, &s, &s.fields.fields[p.b])?;
+    let name = title.finish()?;
+    let anchor = place("about-pair-", k)?;
+    let mut file = Buffer::new();
+    file.text("pair-");
+    file.uint(p.a as u64 +% 1);
+    file.byte(45);
+    file.uint(p.b as u64 +% 1);
+    let own = file.finish()?;
+    match p.sort {
+        Sort::Numbers => {
+            let x = numbers_of(&t, &s, &s.fields.fields[p.a])?;
+            let y = numbers_of(&t, &s, &s.fields.fields[p.b])?;
+            let drawing = of_numbers(&x, &y, true)?;
+            let share = window_of(&drawing);
+            let mut words = Buffer::new();
+            words.text("Each row that has both values.");
+            windowed(&mut words, share);
+            words.text(
+                " Where there are too many rows for points, a cell is as dark as the number of rows in it.",
+            );
+            let caption = words.finish()?;
+            together(&mut b, &name, &anchor, &own, &drawing, &caption);
+            b.curved(share);
+        }
+        Sort::Mixed => {
+            let l = levels_of(&t, &s, &s.fields.fields[p.a])?;
+            let y = numbers_of(&t, &s, &s.fields.fields[p.b])?;
+            let drawing = of_groups(&y, &l)?;
+            together(
+                &mut b,
+                &name,
+                &anchor,
+                &own,
+                &drawing,
+                "The values in each level: boxes from quartile to quartile with a line at the median. The number of rows stands beside each level.",
+            );
+        }
+        Sort::Categories => {
+            let x = levels_of(&t, &s, &s.fields.fields[p.a])?;
+            let y = levels_of(&t, &s, &s.fields.fields[p.b])?;
+            let drawing = of_categories(&x, &y)?;
+            together(
+                &mut b,
+                &name,
+                &anchor,
+                &own,
+                &drawing,
+                "The levels of the first column as bars, as thick as they are common and divided by the shares of the second. Independent columns would have the same division in every bar.",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What the curve of a figure is, if it has one.
+fn windowed(b: &mut Buffer, share: f64)
+    uses alloc
+{
+    if is_nan(share) {
+        return;
+    }
+    b.text(" The curve comes from straight lines, each fitted to the nearest ");
+    decimals(&mut b, 100.0 * share, 1);
+    b.text("% of the rows. It is least certain at its ends.");
+}
+
+/// A section with a figure, on one page.
+fn together(b: &mut Book, title: &[u8], anchor: &[u8], file: &[u8], figure: &Figure, caption: &[u8])
+    uses alloc
+{
+    b.keep(figure.theme.height + 50.0);
+    b.section(&title, &anchor);
+    b.plot(&file, &figure, &caption);
+}
+
+fn heading(b: &mut Buffer, t: &Table, s: &Survey, f: &Field) -> Result<(), Error>
+    uses alloc
+{
+    let name = named(&t, f.column)?;
+    if f.gap {
+        b.text("Gaps of ");
+    }
+    b.text(&name);
+    Ok(())
+}
+
+pub fn missing(b: &mut Book, t: &Table, s: &Survey, shown: &[Finding]) -> Result<(), Error> {
+    b.chapter("Missing values", "gaps");
+    if s.gaps.cells == 0 {
+        b.text("No cell of the table is missing.");
+        return Ok(());
+    }
+    let mut m = Buffer::new();
+    counted(&mut m, s.gaps.cells, "cell");
+    m.text(" (");
+    percent(&mut m, s.gaps.cells, t.rows *% t.columns.len());
+    if s.gaps.cells == 1 {
+        m.text(") is missing. ");
+    } else {
+        m.text(") are missing. ");
+    }
+    count(&mut m, s.gaps.complete);
+    m.text(" of ");
+    counted(&mut m, t.rows, "row");
+    m.text(
+        " have all their values, so an analysis that leaves out every row with a gap would keep ",
+    );
+    percent(&mut m, s.gaps.complete, t.rows);
+    m.text(" of the table.");
+    b.text_from(m);
+    let a = absent(&t, &s)?;
+    let drawing = of_gaps(&a)?;
+    b.plot(
+        "missing",
+        &drawing,
+        "The rows from left to right in the order of the table, dark where a value is missing, for the columns with gaps.",
+    );
+    if a.names.len() > 1 {
+        let both = of_common_gaps(&a)?;
+        b.plot(
+            "missing-together",
+            &both,
+            "Of the rows that miss the column at the left, the share that also misses the column below.",
+        );
+    }
+    patterns(&mut b, &t, &s)?;
+    let order = strongest(&s)?;
+    let mut asked: usize = 0;
+    for i in 0..s.pairs.pairs.len() {
+        if asks(&s, &s.pairs.pairs[i]) {
+            asked = asked +% 1;
+        }
+    }
+    if asked > 0 {
+        b.section("What goes with the gaps", "with-gaps");
+        b.text(
+            "For each column with gaps the question whether its cell is missing takes part in the tests like a category. Where it goes with another column, the rows without the gap are not like the whole table. A gap that depends on the missing value itself cannot be seen in the data.",
+        );
+        ranked(&mut b, &t, &s, &order, true)?;
+        drawings(&mut b, &t, &s, &shown, true)?;
+    }
+    Ok(())
+}
+
+/// The columns with gaps, at most 60 of them.
+fn absent(t: &Table, s: &Survey) -> Result<Absent, Error>
+    uses alloc
+{
+    let mut a = Absent { names: vec_new(), rows: t.rows, missing: vec_new() };
+    let mut which: Vec<usize> = vec_new();
+    for c in 0..t.columns.len() {
+        if c < s.profile.facts.len() && s.profile.facts[c].missing > 0 && which.len() < 60 {
+            push(&mut which, c)?;
+            push(&mut a.names, copied(&t.columns[c].name)?)?;
+        }
+    }
+    for i in 0..t.rows {
+        absent_in(&mut a.missing, &t, i, &which)?;
+    }
+    Ok(a)
+}
+
+/// Append which cells of a row are missing in the given columns.
+fn absent_in(missing: &mut Vec<bool>, t: &Table, row: usize, which: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..which.len() {
+        let c = which[j];
+        let gone = c < t.columns.len()
+            && row < t.columns[c].valid.len()
+            && !t.columns[c].valid[row];
+        push(&mut missing, gone)?;
+    }
+    Ok(())
+}
+
+/// The commonest combinations of missing cells.
+fn patterns(b: &mut Book, t: &Table, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    b.section("Which cells are missing together", "patterns");
+    let mut g = Grid::new();
+    g.column("Rows", true);
+    g.column("Share", true);
+    g.column("Missing", false);
+    for i in 0..s.gaps.patterns.len() {
+        if i < 12 {
+            let p = s.gaps.patterns[i];
+            let mut n = Buffer::new();
+            count(&mut n, p.rows);
+            g.cell_from(n);
+            let mut x = Buffer::new();
+            percent(&mut x, p.rows, t.rows);
+            g.cell_from(x);
+            let mut m = Buffer::new();
+            holes(&mut m, &t, p.row, p.holes)?;
+            g.cell_from(m);
+        }
+    }
+    b.table(&g);
+    if s.gaps.different > 12 {
+        let mut m = Buffer::new();
+        m.text("The most common 12 of ");
+        count(&mut m, s.gaps.different);
+        m.text(" different combinations.");
+        b.remark_from(m);
+    }
+    Ok(())
+}
+
+/// The names of the columns that a row misses, at most eight.
+fn holes(b: &mut Buffer, t: &Table, row: usize, all: usize) -> Result<(), Error>
+    uses alloc
+{
+    if all == 0 {
+        b.text("nothing");
+        return Ok(());
+    }
+    let mut n: usize = 0;
+    for c in 0..t.columns.len() {
+        if row < t.columns[c].valid.len() && !t.columns[c].valid[row] {
+            if n < 8 {
+                if n > 0 {
+                    b.text(", ");
+                }
+                let name = named(&t, c)?;
+                b.text(&name);
+            }
+            n = n +% 1;
+        }
+    }
+    if n > 8 {
+        b.text(" and ");
+        count(&mut b, n -% 8);
+        b.text(" more");
+    }
+    Ok(())
+}

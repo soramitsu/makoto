@@ -1,0 +1,126 @@
+use cmd_tree::Tree;
+use ml_error::Error;
+use ml_text::Span;
+
+/// What a node of a syntax tree is, as far as a search for new bodies asks.
+#[derive(Copy)]
+pub enum Form {
+    /// A variable, a constant or an enum variant without values.
+    Name,
+    Field,
+    Call,
+    Match,
+    If,
+    Block,
+    /// Two operands.
+    Binary,
+    /// The literal of an integer.
+    Integer,
+    /// `true` or `false`.
+    Truth,
+    /// `None`.
+    Nothing,
+    /// `x = e`.
+    Assign,
+    /// `x += e` and its like.
+    Update,
+    Let,
+    /// An expression as a statement.
+    Expression,
+    Return,
+    /// `&e` as an argument.
+    Borrow,
+    Other,
+}
+
+/// The form of node `i`. Names and literals are atoms, and the rest are lists.
+pub fn form(t: &Tree, i: usize) -> Form
+    ensures i >= t.nodes.len() ==> result == Form::Other;
+
+example form(Tree { bytes: [], nodes: [] }, 0) == Form::Other;
+example form(Tree { bytes: [], nodes: [] }, 0) != Form::Name;
+
+/// The first part of node `i`, if it has one.
+pub fn first(t: &Tree, i: usize) -> Option<usize>
+    ensures match result {
+        Some(k) => k == i + 1 && k < t.nodes.len(),
+        None => true,
+    };
+
+example first(Tree { bytes: [], nodes: [] }, 0) == None;
+example first(Tree { bytes: [], nodes: [] }, 0) != Some(1);
+
+/// The part of node `i` after its part `k`, if there is one.
+pub fn following(t: &Tree, i: usize, k: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => k < n && n < t.nodes.len(),
+        None => true,
+    };
+
+example following(Tree { bytes: [], nodes: [] }, 0, 1) == None;
+example following(Tree { bytes: [], nodes: [] }, 0, 1) != Some(2);
+
+/// The text of node `i` in the source of the tree, or nothing when it has no place there.
+pub fn span(t: &Tree, i: usize, source: &[u8]) -> Span
+    ensures result.start <= result.end && result.end <= source.len()
+    ensures i >= t.nodes.len() ==> result.start == 0 && result.end == 0;
+
+example span(Tree { bytes: [], nodes: [] }, 0, "a") == Span { start: 0, end: 0 };
+example span(Tree { bytes: [], nodes: [] }, 0, "a") != Span { start: 0, end: 1 };
+
+/// The statements of the block at node `i`, and the expression without a semicolon at its end.
+pub struct Body {
+    pub statements: Vec<usize>,
+    pub tail: Option<usize>,
+}
+
+pub fn body(t: &Tree, i: usize) -> Result<Body, Error>
+    uses alloc
+    ensures match result {
+        Ok(b) => i >= t.nodes.len() ==> b.statements.len() == 0,
+        Err(e) => e == Error::Memory,
+    };
+
+example body(Tree { bytes: [], nodes: [] }, 0) == Ok(Body { statements: [], tail: None });
+example body(Tree { bytes: [], nodes: [] }, 0) != Ok(Body { statements: [0], tail: None });
+
+/// The block of the function at node `f`.
+pub fn definition(t: &Tree, f: usize) -> Option<usize>
+    ensures match result {
+        Some(k) => f < k && k < t.nodes.len(),
+        None => true,
+    };
+
+example definition(Tree { bytes: [], nodes: [] }, 0) == None;
+example definition(Tree { bytes: [], nodes: [] }, 0) != Some(1);
+
+/// The parts of an `if`. `otherwise` is a block or one more `if`.
+#[derive(Copy)]
+pub struct Branch {
+    /// Whether it is an `if let`.
+    pub pattern: bool,
+    pub condition: usize,
+    pub block: usize,
+    pub otherwise: Option<usize>,
+}
+
+pub fn branch(t: &Tree, i: usize) -> Option<Branch>
+    ensures i >= t.nodes.len() ==> result == None;
+
+example branch(Tree { bytes: [], nodes: [] }, 0) == None;
+example branch(Tree { bytes: [], nodes: [] }, 0) != Some(Branch {
+    pattern: false,
+    condition: 1,
+    block: 2,
+    otherwise: None,
+});
+
+/// The value of the statement `return e;` at node `i`.
+pub fn returned(t: &Tree, i: usize) -> Option<usize>
+    ensures match result {
+        Some(k) => k == i + 1 && k < t.nodes.len(),
+        None => true,
+    };
+
+example returned(Tree { bytes: [], nodes: [] }, 0) == None;
+example returned(Tree { bytes: [], nodes: [] }, 0) != Some(1);

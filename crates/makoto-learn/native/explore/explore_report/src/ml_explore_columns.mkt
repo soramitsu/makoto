@@ -1,0 +1,519 @@
+use ml_buffer::Buffer;
+use ml_explore_figures::{of_category, of_dates, of_number};
+use ml_explore_findings::LEVEL;
+use ml_explore_grid::Grid;
+use ml_explore_profile::{Facts, Role};
+use ml_explore_record_table::{put_cells, put_role};
+use ml_explore_summary::{Summary, disagree};
+use ml_explore_values::{levels, named, sampled};
+use ml_explore_view::{naming, place, reading};
+use ml_explore_words::{LONGEST, chance, cited, count, counted, day, number, percent, shown, slug};
+use ml_table::Column;
+use ml_texts::span;
+
+pub fn overview(b: &mut Book, t: &Table, s: &Survey, r: &ml_delimited_read::Report) -> Result<
+    (),
+    Error,
+> {
+    b.chapter("The table", "table");
+    size(&mut b, &t, &s);
+    reader(&mut b, &r);
+    b.section("Columns", "columns");
+    let mut g = Grid::new();
+    g.column("", true);
+    g.column("Column", false);
+    g.column("What it is", false);
+    g.column("Cells", false);
+    g.column("Missing", true);
+    g.column("Different", true);
+    let mut guessed = false;
+    for c in 0..s.profile.facts.len() {
+        if c < ROWS && looks(&s.profile.facts[c]) {
+            guessed = true;
+        }
+    }
+    if guessed {
+        g.column("Looks like", false);
+    }
+    for c in 0..t.columns.len() {
+        if c < ROWS && c < s.profile.facts.len() {
+            row(&mut g, c, &t.columns[c].name, &s.profile.facts[c], guessed)?;
+        }
+    }
+    b.table(&g);
+    if t.columns.len() > ROWS {
+        let mut m = Buffer::new();
+        m.text("The first ");
+        count(&mut m, ROWS);
+        m.text(" of ");
+        counted(&mut m, t.columns.len(), "column");
+        m.text(". The file summary.json has all of them.");
+        b.remark_from(m);
+    }
+    Ok(())
+}
+
+fn size(b: &mut Book, t: &Table, s: &Survey)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    m.text("The table has ");
+    counted(&mut m, t.rows, "row");
+    m.text(" and ");
+    counted(&mut m, t.columns.len(), "column");
+    m.text(". ");
+    let same = t.rows -% s.profile.distinct;
+    if same == 0 {
+        m.text("No row occurs twice. ");
+    } else {
+        counted(&mut m, same, "row");
+        if same == 1 {
+            m.text(" repeats an earlier one. ");
+        } else {
+            m.text(" repeat earlier ones. ");
+        }
+    }
+    if s.gaps.cells == 0 {
+        m.text("No cell is missing.");
+    } else {
+        counted(&mut m, s.gaps.cells, "cell");
+        m.text(" of ");
+        count(&mut m, t.rows *% t.columns.len());
+        m.text(" (");
+        percent(&mut m, s.gaps.cells, t.rows *% t.columns.len());
+        if s.gaps.cells == 1 {
+            m.text(") is missing, and ");
+        } else {
+            m.text(") are missing, and ");
+        }
+        counted(&mut m, s.gaps.complete, "row");
+        if s.gaps.complete == 1 {
+            m.text(" has a value in every column.");
+        } else {
+            m.text(" have a value in every column.");
+        }
+    }
+    b.text_from(m);
+}
+
+/// What the reader of the file did.
+fn reader(b: &mut Book, r: &ml_delimited_read::Report)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    m.text("The cells are divided by ");
+    if r.delimiter == 9 {
+        m.text("tabs");
+    } else if r.delimiter == 44 {
+        m.text("commas");
+    } else if r.delimiter == 59 {
+        m.text("semicolons");
+    } else if r.delimiter == 32 {
+        m.text("spaces");
+    } else {
+        let d = [r.delimiter];
+        cited(&mut m, &d);
+    }
+    if r.header {
+        m.text(", and the first line has the names of the columns.");
+    } else {
+        m.text(". There is no line of names, so the columns are numbered.");
+    }
+    if r.filled > 0 {
+        m.text(" ");
+        counted(&mut m, r.filled, "short row");
+        m.text(" got missing cells at the end.");
+    }
+    if r.cut > 0 {
+        m.text(" ");
+        counted(&mut m, r.cut, "long row");
+        m.text(" lost empty cells beyond the last column.");
+    }
+    if r.blank > 0 {
+        m.text(" ");
+        counted(&mut m, r.blank, "blank line");
+        m.text(" left out.");
+    }
+    b.text_from(m);
+}
+
+fn row(g: &mut Grid, c: usize, name: &[u8], f: &Facts, guessed: bool) -> Result<(), Error>
+    uses alloc
+{
+    let mut n = Buffer::new();
+    count(&mut n, c +% 1);
+    g.cell_from(n);
+    let own = shown(&name, LONGEST)?;
+    g.cell(&own);
+    let mut r = Buffer::new();
+    put_role(&mut r, f.role);
+    g.cell_from(r);
+    let mut k = Buffer::new();
+    put_cells(&mut k, f.kind);
+    g.cell_from(k);
+    let mut m = Buffer::new();
+    if f.missing > 0 {
+        percent(&mut m, f.missing, f.missing +% f.present);
+    } else {
+        m.text("0");
+    }
+    g.cell_from(m);
+    let mut d = Buffer::new();
+    count(&mut d, f.distinct);
+    g.cell_from(d);
+    if guessed {
+        let mut l = Buffer::new();
+        likeness(&mut l, &f);
+        g.cell_from(l);
+    }
+    Ok(())
+}
+
+/// Whether `likeness` has a word for the column.
+fn looks(f: &Facts) -> bool {
+    f.counter || f.days || f.years || f.coded && f.role == Role::Number
+}
+
+/// What a column may be without the file saying so.
+fn likeness(b: &mut Buffer, f: &Facts)
+    uses alloc
+{
+    if f.counter {
+        b.text("a row number");
+    } else if f.days {
+        b.text("days as numbers");
+    } else if f.years {
+        b.text("years");
+    } else if f.coded && f.role == Role::Number {
+        b.text("codes of a category");
+    }
+}
+
+pub fn columns(b: &mut Book, t: &Table, s: &Survey, notes: &[Notes], wanted: &[bool]) -> Result<
+    (),
+    Error,
+> {
+    b.chapter("Column by column", "variables");
+    for c in 0..t.columns.len() {
+        if c < wanted.len() && wanted[c] && c < s.profile.facts.len() && c < s.summaries.len() {
+            column(&mut b, &t, &s, c)?;
+            if c < notes.len() && notes[c].words > 0 && notes[c].numbers > notes[c].words {
+                mixture(&mut b, &t.columns[c], notes[c])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A remark on a column of numbers with some words in it.
+fn mixture(b: &mut Book, c: &Column, n: Notes) -> Result<(), Error>
+    uses alloc
+{
+    let mut m = Buffer::new();
+    counted(&mut m, n.numbers, "cell");
+    m.text(" hold numbers and ");
+    count(&mut m, n.words);
+    m.text(" other words, the first of them ");
+    if n.first_word > 0 {
+        let cell = named(&c, n.first_word - 1)?;
+        cited(&mut m, &cell);
+    }
+    m.text(" in row ");
+    count(&mut m, n.first_word);
+    m.text(". The column is treated as text because of them.");
+    b.remark_from(m);
+    Ok(())
+}
+
+fn column(b: &mut Book, t: &Table, s: &Survey, c: usize) -> Result<(), Error>
+    uses alloc
+{
+    if c >= t.columns.len() || c >= s.profile.facts.len() || c >= s.summaries.len() {
+        return Ok(());
+    }
+    let f = s.profile.facts[c];
+    let file = file_of(c, &t.columns[c].name)?;
+    match f.role {
+        Role::Number => {
+            let x = reading(&t, &s, c)?;
+            let drawing = of_number(&x)?;
+            // The heading, the line of facts, the table, its remark and the caption with the figure.
+            b.keep(drawing.theme.height + 230.0);
+            headed(&mut b, c, &t.columns[c].name, &f)?;
+            numeric(&mut b, &s.summaries[c]);
+            peaks(&mut b, &s, c);
+            b.plot(
+                &file,
+                &drawing,
+                "\\bf{a} Histogram with a density estimate and a box from quartile to quartile. \\bf{b} Share of the values up to each value, with a 95% band. \\bf{c} Values against those that a normal distribution would give. \\bf{d} Values in the order of the rows.",
+            );
+        }
+        Role::Date => {
+            let x = reading(&t, &s, c)?;
+            let drawing = of_dates(&x)?;
+            b.keep(drawing.theme.height + 160.0);
+            headed(&mut b, c, &t.columns[c].name, &f)?;
+            dated(&mut b, &s.summaries[c]);
+            b.plot(
+                &file,
+                &drawing,
+                "\\bf{a} How many values fall into each period. \\bf{b} Share of the values up to each day, with a 95% band.",
+            );
+        }
+        Role::Category => {
+            let l = naming(&t, c, 25)?;
+            let drawing = of_category(&l)?;
+            b.keep(drawing.theme.height + 85.0);
+            headed(&mut b, c, &t.columns[c].name, &f)?;
+            b.plot(&file, &drawing, "How many rows each level has, the most common one first.");
+        }
+        _ => {
+            headed(&mut b, c, &t.columns[c].name, &f)?;
+            plain_one(&mut b, &t.columns[c], &f)?;
+        }
+    }
+    Ok(())
+}
+
+/// The heading of a column and the line that every column has.
+fn headed(b: &mut Book, c: usize, name: &[u8], f: &Facts) -> Result<(), Error>
+    uses alloc
+{
+    let title = shown(&name, LONGEST)?;
+    let anchor = place("about-column-", c)?;
+    b.section(&title, &anchor);
+    let whole = shown(&name, 10 *% LONGEST)?;
+    if whole.len() > title.len() {
+        let mut m = Buffer::new();
+        m.text("The name in full: ");
+        m.text(&whole);
+        b.remark_from(m);
+    }
+    facts(&mut b, &f);
+    Ok(())
+}
+
+/// The name of the files of a figure: the number of the column and what of its name can stand in one.
+fn file_of(c: usize, name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("column-");
+    b.uint(c as u64 +% 1);
+    let mut end = Buffer::new();
+    slug(&mut end, &name);
+    if end.data.len() > 0 {
+        b.byte(45);
+        b.text(&end.data);
+    }
+    b.finish()
+}
+
+/// A column without a figure.
+fn plain_one(b: &mut Book, c: &Column, f: &Facts) -> Result<(), Error>
+    uses alloc
+{
+    match f.role {
+        Role::Constant => {
+            commonest(&mut b, &c, 1)?;
+        }
+        Role::Identifier => {
+            if f.given {
+                b.text("It is left out of the search for associations, as you asked.");
+            } else {
+                b.text(
+                    "Its values name the rows, so it is left out of the search for associations.",
+                );
+            }
+            commonest(&mut b, &c, 3)?;
+        }
+        Role::Text => {
+            b.text(
+                "Its values are texts that mostly differ. They are counted here and not looked into.",
+            );
+            commonest(&mut b, &c, 5)?;
+        }
+        Role::Empty => {
+            b.text("No cell of this column has a value.");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The line that every column has.
+fn facts(b: &mut Book, f: &Facts)
+    uses alloc
+{
+    let mut m = Buffer::new();
+    counted(&mut m, f.present, "value");
+    m.text(", ");
+    count(&mut m, f.missing);
+    m.text(" missing");
+    if f.missing > 0 {
+        m.text(" (");
+        percent(&mut m, f.missing, f.missing +% f.present);
+        m.text(")");
+    }
+    if f.infinite > 0 {
+        m.text(", ");
+        count(&mut m, f.infinite);
+        m.text(" infinite and left out");
+    }
+    m.text(", ");
+    count(&mut m, f.distinct);
+    m.text(" different");
+    if f.present > 0 && f.distinct > 0 && f.distinct < f.present {
+        m.text(", the most common one in ");
+        percent(&mut m, f.heaviest, f.present);
+        m.text(" of them");
+    }
+    m.text(".");
+    let mut l = Buffer::new();
+    likeness(&mut l, &f);
+    if l.data.len() > 0 {
+        m.text(" It looks like ");
+        m.text(&l.data);
+        m.text(".");
+    }
+    b.text_from(m);
+}
+
+/// A table with two summaries side by side: one row for each pair of names and numbers.
+fn side(g: &mut Grid, a: &[u8], x: f64, b: &[u8], y: f64)
+    uses alloc
+{
+    g.cell(&a);
+    let mut m = Buffer::new();
+    number(&mut m, x);
+    g.cell_from(m);
+    g.cell(&b);
+    let mut n = Buffer::new();
+    number(&mut n, y);
+    g.cell_from(n);
+}
+
+fn numeric(b: &mut Book, v: &Summary)
+    uses alloc
+{
+    let mut g = Grid::new();
+    g.column("Classical", false);
+    g.column("", true);
+    g.column("Robust", false);
+    g.column("", true);
+    side(&mut g, "Mean", v.mean, "Median", v.median);
+    side(&mut g, "Standard deviation", v.deviation, "1.4826 × median deviation", v.robust);
+    side(&mut g, "Least", v.least, "Lower quartile", v.lower);
+    side(&mut g, "Greatest", v.greatest, "Upper quartile", v.upper);
+    side(&mut g, "Skewness", v.skewness, "5% quantile", v.twentieth);
+    side(&mut g, "Excess kurtosis", v.kurtosis, "95% quantile", v.last_twentieth);
+    b.table(&g);
+    let mut m = Buffer::new();
+    if disagree(&v) {
+        m.text("\\bf{The two disagree.} ");
+    }
+    if v.outside == 0 {
+        m.text("No value lies more than 1.5 interquartile ranges beyond the quartiles.");
+    } else {
+        counted(&mut m, v.outside, "value");
+        if v.outside == 1 {
+            m.text(" lies");
+        } else {
+            m.text(" lie");
+        }
+        m.text(" more than 1.5 interquartile ranges beyond the quartiles, and ");
+        count(&mut m, v.far);
+        m.text(" more than 3.");
+    }
+    m.text(" The mean without the tenth at either end is ");
+    number(&mut m, v.trimmed);
+    m.text(".");
+    if v.zeros > 0 {
+        m.text(" ");
+        counted(&mut m, v.zeros, "value");
+        if v.zeros == 1 {
+            m.text(" is 0.");
+        } else {
+            m.text(" are 0.");
+        }
+    }
+    b.remark_from(m);
+}
+
+/// Whether the column has one peak, if it was asked.
+fn peaks(b: &mut Book, s: &Survey, c: usize)
+    uses alloc
+{
+    for i in 0..s.shape.peaks.len() {
+        let p = s.shape.peaks[i];
+        if p.field < s.fields.fields.len() && s.fields.fields[p.field].column == c {
+            let mut m = Buffer::new();
+            if p.adjusted <= LEVEL {
+                m.text("There is more than one peak: the dip is ");
+            } else {
+                m.text("Nothing speaks against a single peak: the dip is ");
+            }
+            number(&mut m, p.dip.value);
+            m.text(", adjusted p ");
+            chance(&mut m, p.adjusted);
+            m.text(".");
+            b.remark_from(m);
+        }
+    }
+}
+
+/// A day in a cell of a table.
+fn when(g: &mut Grid, name: &[u8], x: f64)
+    uses alloc
+{
+    g.cell(&name);
+    let mut m = Buffer::new();
+    day(&mut m, x);
+    g.cell_from(m);
+}
+
+fn dated(b: &mut Book, v: &Summary)
+    uses alloc
+{
+    let mut g = Grid::new();
+    g.column("Day", false);
+    g.column("", false);
+    when(&mut g, "First", v.least);
+    when(&mut g, "Lower quartile", v.lower);
+    when(&mut g, "Median", v.median);
+    when(&mut g, "Upper quartile", v.upper);
+    when(&mut g, "Last", v.greatest);
+    b.table(&g);
+}
+
+/// The most common values as a sentence.
+fn commonest(b: &mut Book, c: &Column, most: usize) -> Result<(), Error>
+    uses alloc
+{
+    let all = sampled(c.valid.len(), c.valid.len(), 0)?;
+    let l = levels(&c, &all, most +% 1, 1)?;
+    let mut m = Buffer::new();
+    if most > 1 {
+        m.text("The most common: ");
+    } else {
+        m.text("Its value is ");
+    }
+    for k in 0..l.counts.len() {
+        let x = span(&l.names, k);
+        let gathered = l.gathered > 0 && k +% 1 == l.counts.len();
+        if !gathered && k < most && x.start <= x.end && x.end <= l.names.bytes.len() {
+            if k > 0 {
+                m.text(", ");
+            }
+            cited(&mut m, &l.names.bytes[x.start..x.end]);
+            if most > 1 {
+                m.text(" (");
+                count(&mut m, l.counts[k]);
+                m.text(")");
+            }
+        }
+    }
+    m.text(".");
+    b.text_from(m);
+    Ok(())
+}

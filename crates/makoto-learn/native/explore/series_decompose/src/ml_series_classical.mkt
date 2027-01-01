@@ -1,0 +1,122 @@
+use ml_real::NAN;
+use ml_series::Measure;
+use ml_series_blocks::by_place;
+use ml_series_windows::{Side, Window, rolling};
+use ml_stats_moments::mean;
+use ml_vec::{filled, push};
+
+/// Each mean becomes that of itself and the next one.
+fn with_next(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    let n = xs.len();
+    for i in 0..n
+        invariant xs.len() == n
+    {
+        let next = if i +% 1 < n { xs[i +% 1] } else { NAN };
+        xs[i] = xs[i] / 2.0 + next / 2.0;
+    }
+}
+
+pub fn centred_means(xs: &[f64], period: usize) -> Result<Vec<f64>, Error> {
+    if period < 2 {
+        return Err(Error::Domain);
+    }
+    // An even width has one step more before the middle than after it, and the next window has one
+    // more after it.
+    let w = Window { width: period, side: Side::Middle, least: period };
+    let mut out = rolling(&xs, w, Measure::Mean)?;
+    if period % 2 == 0 {
+        with_next(&mut out);
+    }
+    Ok(out)
+}
+
+/// `out = a - b`, or `a / b`.
+fn without(out: &mut [f64], a: &[f64], b: &[f64], product: bool)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < a.len() && i < b.len() {
+            out[i] = if product { a[i] / b[i] } else { a[i] - b[i] };
+        }
+    }
+}
+
+/// Repeat the figures, less their mean or divided by it.
+fn repeat(out: &mut [f64], figures: &[f64], middle: f64, product: bool)
+    ensures out.len() == old(out).len()
+{
+    let p = figures.len();
+    if p == 0 {
+        return;
+    }
+    for i in 0..out.len()
+        invariant p == figures.len() && p > 0
+        invariant out.len() == old(out).len()
+    {
+        let f = figures[i % p];
+        out[i] = if product { f / middle } else { f - middle };
+    }
+}
+
+fn some_missing(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] != xs[i] {
+            return true;
+        }
+    }
+    false
+}
+
+fn some_not_positive(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] <= 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ones_at(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, if xs[i] == xs[i] { 1.0 } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+pub fn classical(xs: &[f64], period: usize, product: bool) -> Result<Parted, Error> {
+    let n = xs.len();
+    if period < 2 || n / 2 < period || (product && some_not_positive(&xs)) {
+        return Err(Error::Domain);
+    }
+    let trend = centred_means(&xs, period)?;
+    let mut other = filled(n, 0.0)?;
+    without(&mut other, &xs, &trend, product);
+    let figures = by_place(&other, period, 1, Measure::Mean)?;
+    if some_missing(&figures) {
+        return Err(Error::Domain);
+    }
+    let middle = mean(&figures)?;
+    let mut season = filled(n, 0.0)?;
+    repeat(&mut season, &figures, middle, product);
+    let mut rest = filled(n, 0.0)?;
+    without(&mut rest, &other, &season, product);
+    let mut seasons: Vec<Vec<f64>> = vec_new();
+    push(&mut seasons, season)?;
+    let mut periods: Vec<usize> = vec_new();
+    push(&mut periods, period)?;
+    Ok(
+        Parted {
+            trend: trend,
+            seasons: seasons,
+            rest: rest,
+            weights: ones_at(&xs)?,
+            periods: periods,
+            product: product,
+        },
+    )
+}

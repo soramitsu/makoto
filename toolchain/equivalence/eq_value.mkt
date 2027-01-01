@@ -1,0 +1,475 @@
+// The state of one symbolic comparison: the diagrams, the work budget, the
+// statistics of the certificate, and symbolic copy values.
+//
+// A value is three numbers. What is inside an aggregate stands in a block
+// of `cells`, and values share blocks. NO BLOCK IS EVER CHANGED: `seal` is
+// the only function that writes `cells`, and it only appends. A store makes
+// new blocks along its path with `replaced`. So an address stands for one
+// value for good, and two values with the same address are equal. The
+// comparison uses that as a shortcut, as the reference does with a shared
+// pointer. The shortcut decides which diagrams are built.
+//
+// Each scalar leaf of an input is a coordinate of its own. Its bits are made
+// when an operation needs them. `charge` bounds work and memory apart from
+// the limits of the diagrams. None is a refusal or a used up budget.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::Bdd;
+use eq_bdd::ZERO;
+use eq_bdd::ONE;
+use eq_word::Word;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_ids::STRUCTDEF_COPY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+
+pub const BUDGET: usize = 262144;
+
+#[derive(Copy)]
+pub struct Value { pub kind: u64, pub a: u64, pub b: u64 }
+
+pub const ABSENT: u64 = 0;    // no value: a local before its first assignment
+pub const UNIT: u64 = 1;
+pub const INPUT: u64 = 2;     // coordinate, address of its type
+pub const BITS: u64 = 3;      // start in `bits`, twice the width plus one if signed
+pub const PARTS: u64 = 4;     // list of the fields or elements
+pub const MAYBE: u64 = 5;     // guard of Some, list with the payload or 0 for none
+pub const VARIANT: u64 = 6;   // ordinal, list of the fields
+pub const CHOICE: u64 = 7;    // block of alternatives
+
+// Values of deeper nesting than this are refused. Types with this many
+// levels do not pass the parser.
+pub const LEVELS: usize = 1024;
+
+pub struct Checker {
+    pub bdd: Bdd,
+    pub inputs: u64,
+    pub remaining: usize,
+    // A list is its length and three cells for each value. A block of
+    // alternatives is their number, then a guard and a list for each.
+    cells: Vec<u64>,
+    bits: Vec<usize>,
+    // Statistics.
+    pub coordinates: u64,
+    pub paths: usize,
+    pub calls: usize,
+    pub loops: usize,
+    pub counted_loops: usize,
+    pub loop_depth: usize,
+    // Functions called at a synchronized call, and functions whose contract
+    // took the place of a call, each once in the order of the first use.
+    pub helpers: Vec<u64>,
+    pub helper_count: usize,
+    pub contracts: Vec<u64>,
+    pub contract_count: usize,
+}
+
+pub fn open() -> Option<Checker> uses alloc {
+    let bdd = eq_bdd::empty()?;
+    let mut cells: Vec<u64> = vec_new();
+    core_types::append(&mut cells,0);
+    let bits: Vec<usize> = vec_new();
+    let helpers: Vec<u64> = vec_new();
+    let contracts: Vec<u64> = vec_new();
+    let cx = Checker { bdd: bdd, inputs: 0, remaining: BUDGET, cells: cells, bits: bits, coordinates: 0, paths: 0, calls: 0,
+        loops: 0, counted_loops: 0, loop_depth: 0, helpers: helpers, helper_count: 0, contracts: contracts, contract_count: 0 };
+    Some(cx)
+}
+
+pub fn charge(cx: &mut Checker, count: usize) -> Option<()> {
+    if count > cx.remaining { return None; }
+    cx.remaining -= count;
+    Some(())
+}
+
+// Take the last element of a stack that is not empty.
+pub fn pop(items: &mut Vec<u64>) -> u64
+    requires items.len() > 0
+{
+    let last = items.len()-1;
+    let value = vec_remove(&mut items,last);
+    value
+}
+
+fn add_once(items: &mut Vec<u64>, used: usize, id: u64) -> usize uses alloc {
+    for i in 0usize..used { if items[i] == id { return used; } }
+    if used < items.len() { items[used] = id; } else { core_types::append(&mut items,id); }
+    used+1
+}
+
+pub fn use_helper(cx: &mut Checker, id: u64) uses alloc {
+    let used = cx.helper_count;
+    let now = add_once(&mut cx.helpers,used,id);
+    cx.helper_count = now;
+}
+
+pub fn use_contract(cx: &mut Checker, id: u64) uses alloc {
+    let used = cx.contract_count;
+    let now = add_once(&mut cx.contracts,used,id);
+    cx.contract_count = now;
+}
+
+// ---- Blocks ----------------------------------------------------------------
+
+// Put a block at the end. The contract is in the companion.
+fn grow(cells: &mut Vec<u64>, block: &[u64]) -> Option<u64> {
+    let at = cells.len();
+    let room = vec_try_reserve(&mut cells,block.len());
+    if !room { return None; }
+    vec_extend_from_slice(&mut cells,&block);
+    Some(at as u64)
+}
+
+// Append a finished block. This is the only place that writes `cells`.
+fn seal(cx: &mut Checker, block: &[u64]) -> Option<u64> uses alloc { grow(&mut cx.cells,&block) }
+
+pub fn put(out: &mut Vec<u64>, v: Value) uses alloc {
+    core_types::append(&mut out,v.kind);
+    core_types::append(&mut out,v.a);
+    core_types::append(&mut out,v.b);
+}
+
+// A list of the values that `put` wrote to `items`.
+pub fn list(cx: &mut Checker, items: &[u64]) -> Option<u64> uses alloc {
+    let mut block: Vec<u64> = vec_new();
+    core_types::append(&mut block,(items.len()/3) as u64);
+    for i in 0usize..items.len() { core_types::append(&mut block,items[i]); }
+    seal(&mut cx,&block)
+}
+
+pub fn one(cx: &mut Checker, v: Value) -> Option<u64> uses alloc {
+    let block = [1,v.kind,v.a,v.b];
+    seal(&mut cx,&block)
+}
+
+pub fn count(cx: &Checker, at: u64) -> usize { cx.cells[at as usize] as usize }
+
+// Element i of a list.
+pub fn at(cx: &Checker, list_at: u64, i: usize) -> Value {
+    let k = list_at as usize+1+3*i;
+    Value { kind: cx.cells[k], a: cx.cells[k+1], b: cx.cells[k+2] }
+}
+
+pub fn guard_at(cx: &Checker, block: u64, i: usize) -> usize { cx.cells[block as usize+1+2*i] as usize }
+pub fn fields_at(cx: &Checker, block: u64, i: usize) -> u64 { cx.cells[block as usize+2+2*i] }
+
+// A new list that differs from `old_list` in element i.
+pub fn replaced(cx: &mut Checker, old_list: u64, i: usize, v: Value) -> Option<u64> uses alloc {
+    let n = count(&cx,old_list);
+    if i >= n { return None; }
+    let mut block: Vec<u64> = vec_new();
+    core_types::append(&mut block,n as u64);
+    for k in 0usize..n { put(&mut block,if k == i { v } else { at(&cx,old_list,k) }); }
+    seal(&mut cx,&block)
+}
+
+// ---- Words -----------------------------------------------------------------
+
+pub fn absent() -> Value { Value { kind: ABSENT, a: 0, b: 0 } }
+pub fn unit() -> Value { Value { kind: UNIT, a: 0, b: 0 } }
+
+pub fn bits(cx: &mut Checker, w: &Word) -> Option<Value> uses alloc {
+    let start = cx.bits.len();
+    let room = vec_try_reserve(&mut cx.bits,w.bits.len());
+    if !room { return None; }
+    for i in 0usize..w.bits.len() { vec_push(&mut cx.bits,w.bits[i]); }
+    Some(Value { kind: BITS, a: start as u64, b: 2*(w.bits.len() as u64)+(if w.signed { 1u64 } else { 0u64 }) })
+}
+
+pub fn constant(cx: &mut Checker, p: &Image, c: u64) -> Option<Value> uses alloc {
+    let w = eq_word::constant(&p,c)?;
+    bits(&mut cx,&w)
+}
+
+pub fn number(cx: &mut Checker, n: usize) -> Option<Value> uses alloc {
+    let w = eq_word::index(n)?;
+    bits(&mut cx,&w)
+}
+
+pub fn is_scalar(v: Value) -> bool { v.kind == INPUT || v.kind == BITS }
+
+pub fn word(cx: &mut Checker, p: &Image, v: Value) -> Option<Word> uses alloc {
+    if v.kind == INPUT { return eq_word::input(&mut cx.bdd,&p,v.a,v.b); }
+    if v.kind != BITS { return None; }
+    let mut out: Vec<usize> = vec_new();
+    let start = v.a as usize;
+    for i in start..start+(v.b/2) as usize { core_types::append_index(&mut out,cx.bits[i]); }
+    Some(Word { bits: out, signed: v.b%2 == 1, fault: ZERO })
+}
+
+// The guard on which a one-bit value is true.
+pub fn boolean(cx: &mut Checker, p: &Image, v: Value) -> Option<usize> uses alloc {
+    let w = word(&mut cx,&p,v)?;
+    if w.bits.len() != 1 { return None; }
+    Some(w.bits[0])
+}
+
+// The number that a value is on every input. An input is never one, and
+// neither is a value that does not fit a usize.
+pub fn index(cx: &Checker, v: Value) -> Option<usize> {
+    if v.kind != BITS { return None; }
+    let start = v.a as usize;
+    let mut i = (v.b/2) as usize;
+    let mut n = 0usize;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let bit = cx.bits[start+i];
+        if bit > ONE || n > (usize::MAX-bit)/2 { return None; }
+        n = n*2+bit;
+    }
+    Some(n)
+}
+
+// ---- Inputs ----------------------------------------------------------------
+
+// What `fresh_at` makes: a value of one type, or the parts of a list of
+// types or of declared fields. The language has no functions that call each
+// other, so one function has all three forms.
+const TYPE: u64 = 0;
+const TYPES: u64 = 1;
+const FIELDS: u64 = 2;
+
+// `fuel` is twice the number of levels that are left. A list stands between
+// two levels, and one without members needs no level below it.
+fn fresh_at(cx: &mut Checker, p: &Image, form: u64, at: u64, fuel: usize) -> Option<Value> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || (form == TYPE && fuel < 2) { return None; }
+    let mut items: Vec<u64> = vec_new();
+    if form != TYPE {
+        for i in 0usize..len(&p,at) {
+            let mut ty = item(&p,at,i);
+            if form == FIELDS { ty = get(&p,ty,FIELDDEF_TY); }
+            let v = fresh_at(&mut cx,&p,TYPE,ty,fuel-1)?;
+            put(&mut items,v);
+        }
+        let all = list(&mut cx,&items)?;
+        return Some(Value { kind: PARTS, a: all, b: 0 });
+    }
+    charge(&mut cx,1)?;
+    let k = tag(&p,at);
+    if k == TY_UNIT { return Some(unit()); }
+    if k == TY_BOOL || k == TY_INT {
+        let slot = cx.inputs;
+        if slot >= 4294967295 { return None; }
+        cx.inputs += 1;
+        return Some(Value { kind: INPUT, a: slot, b: at });
+    }
+    if k == TY_ARRAY {
+        let pair = payload(&p,at);
+        for _i in 0u64..get(&p,pair,1) {
+            let v = fresh_at(&mut cx,&p,TYPE,get(&p,pair,0),fuel-2)?;
+            put(&mut items,v);
+        }
+        let all = list(&mut cx,&items)?;
+        return Some(Value { kind: PARTS, a: all, b: 0 });
+    }
+    if k == TY_OPTION {
+        // The flag has the first coordinate, but its bit is made last.
+        let flag = fresh_flag(&mut cx,fuel-2)?;
+        let v = fresh_at(&mut cx,&p,TYPE,payload(&p,at),fuel-2)?;
+        let guard = eq_bdd::variable(&mut cx.bdd,flag,0)?;
+        let some = one(&mut cx,v)?;
+        return Some(Value { kind: MAYBE, a: guard as u64, b: some });
+    }
+    if k != TY_STRUCT && k != TY_ENUM { return None; }
+    let def = core_types::type_def(&p,payload(&p,at));
+    let body = payload(&p,def);
+    if k == TY_STRUCT {
+        if tag(&p,def) != TYPEDEF_STRUCT || get(&p,body,STRUCTDEF_COPY) == 0 { return None; }
+        return fresh_at(&mut cx,&p,FIELDS,get(&p,body,STRUCTDEF_FIELDS),fuel-1);
+    }
+    // One flag for each variant but the last. The first flag that is set
+    // selects its variant.
+    if tag(&p,def) != TYPEDEF_ENUM { return None; }
+    let n = len(&p,get(&p,body,ENUMDEF_VARIANTS));
+    if n == 0 { return None; }
+    charge(&mut cx,n)?;
+    let mut block: Vec<u64> = vec_new();
+    core_types::append(&mut block,n as u64);
+    let mut rest = ONE;
+    for i in 0usize..n {
+        let mut guard = rest;
+        if i+1 < n {
+            let flag = fresh_flag(&mut cx,fuel-2)?;
+            let bit = eq_bdd::variable(&mut cx.bdd,flag,0)?;
+            guard = eq_bdd::and(&mut cx.bdd,rest,bit)?;
+            rest = eq_bdd::xor(&mut cx.bdd,rest,guard)?;
+        }
+        let fields = fresh_at(&mut cx,&p,TYPES,core_types::payload_list(&p,body,i as u64),fuel-1)?;
+        core_types::append(&mut block,guard as u64);
+        core_types::append(&mut block,fields.a);
+    }
+    let made = seal(&mut cx,&block)?;
+    Some(Value { kind: CHOICE, a: made, b: 0 })
+}
+
+// A coordinate of type bool.
+fn fresh_flag(cx: &mut Checker, fuel: usize) -> Option<u64> {
+    if fuel < 2 { return None; }
+    charge(&mut cx,1)?;
+    if cx.inputs >= 4294967295 { return None; }
+    cx.inputs += 1;
+    Some(cx.inputs-1)
+}
+
+// An arbitrary value of a type, with a new coordinate for every leaf. A type
+// has at most 33 levels.
+pub fn fresh(cx: &mut Checker, p: &Image, ty: u64) -> Option<Value> uses alloc { fresh_at(&mut cx,&p,TYPE,ty,66) }
+
+// ---- Equality --------------------------------------------------------------
+
+fn both_lists(x: Value, y: Value) -> bool { (x.kind == PARTS && y.kind == PARTS) || (x.kind == VARIANT && y.kind == VARIANT) }
+fn fields_of(v: Value) -> u64 { if v.kind == VARIANT { v.b } else { v.a } }
+fn parts(fields: u64) -> Value { Value { kind: PARTS, a: fields, b: 0 } }
+
+// The part of `live` on which two values are equal. What stands outside the
+// selected variant does not count.
+pub fn equal_guard(cx: &mut Checker, p: &Image, live: usize, x: Value, y: Value) -> Option<usize> uses alloc {
+    guard_at_level(&mut cx,&p,live,x,y,LEVELS)
+}
+
+fn guard_at_level(cx: &mut Checker, p: &Image, live: usize, x: Value, y: Value, fuel: usize) -> Option<usize> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    charge(&mut cx,1)?;
+    if live == ZERO { return Some(ZERO); }
+    if x.kind == UNIT && y.kind == UNIT { return Some(live); }
+    if x.kind == INPUT && y.kind == INPUT && x.a == y.a { return Some(live); }
+    if is_scalar(x) && is_scalar(y) {
+        let u = word(&mut cx,&p,x)?;
+        let v = word(&mut cx,&p,y)?;
+        if u.bits.len() != v.bits.len() { return None; }
+        let mut same = live;
+        for i in 0usize..u.bits.len() {
+            let diff = eq_bdd::xor(&mut cx.bdd,u.bits[i],v.bits[i])?;
+            let equal_bit = eq_bdd::not(&mut cx.bdd,diff)?;
+            same = eq_bdd::and(&mut cx.bdd,same,equal_bit)?;
+        }
+        return Some(same);
+    }
+    if x.kind == MAYBE && y.kind == MAYBE {
+        let present = eq_bdd::and(&mut cx.bdd,x.a as usize,y.a as usize)?;
+        let both = eq_bdd::and(&mut cx.bdd,live,present)?;
+        let either = eq_bdd::or(&mut cx.bdd,x.a as usize,y.a as usize)?;
+        let neither = eq_bdd::not(&mut cx.bdd,either)?;
+        let gone = eq_bdd::and(&mut cx.bdd,live,neither)?;
+        if both == ZERO { return Some(gone); }
+        if x.b == 0 || y.b == 0 { return None; }
+        let u = at(&cx,x.b,0);
+        let v = at(&cx,y.b,0);
+        let same = guard_at_level(&mut cx,&p,both,u,v,fuel-1)?;
+        return eq_bdd::or(&mut cx.bdd,gone,same);
+    }
+    if x.kind == VARIANT && y.kind == VARIANT && x.a != y.a { return Some(ZERO); }
+    if both_lists(x,y) {
+        let u = fields_of(x);
+        let v = fields_of(y);
+        let n = count(&cx,u);
+        if n != count(&cx,v) { return None; }
+        if u == v { return Some(live); }
+        let mut same = live;
+        for i in 0usize..n {
+            let left = at(&cx,u,i);
+            let right = at(&cx,v,i);
+            same = guard_at_level(&mut cx,&p,same,left,right,fuel-1)?;
+        }
+        return Some(same);
+    }
+    if x.kind == CHOICE && y.kind == CHOICE {
+        let n = count(&cx,x.a);
+        if n != count(&cx,y.a) { return None; }
+        if x.a == y.a { return Some(live); }
+        let mut same = ZERO;
+        for i in 0usize..n {
+            let u = parts(fields_at(&cx,x.a,i));
+            let v = parts(fields_at(&cx,y.a,i));
+            let first = guard_at(&cx,x.a,i);
+            let second = guard_at(&cx,y.a,i);
+            let pair = eq_bdd::and(&mut cx.bdd,first,second)?;
+            let hit = eq_bdd::and(&mut cx.bdd,live,pair)?;
+            let fields = guard_at_level(&mut cx,&p,hit,u,v,fuel-1)?;
+            same = eq_bdd::or(&mut cx.bdd,same,fields)?;
+        }
+        return Some(same);
+    }
+    if (x.kind == CHOICE && y.kind == VARIANT) || (x.kind == VARIANT && y.kind == CHOICE) {
+        let choice = if x.kind == CHOICE { x } else { y };
+        let variant = if x.kind == CHOICE { y } else { x };
+        if variant.a >= count(&cx,choice.a) as u64 { return None; }
+        let i = variant.a as usize;
+        let u = parts(fields_at(&cx,choice.a,i));
+        let guard = guard_at(&cx,choice.a,i);
+        let hit = eq_bdd::and(&mut cx.bdd,live,guard)?;
+        return guard_at_level(&mut cx,&p,hit,u,parts(variant.b),fuel-1);
+    }
+    None
+}
+
+fn same_bit(cx: &mut Checker, live: usize, x: usize, y: usize) -> Option<()> uses alloc {
+    let diff = eq_bdd::xor(&mut cx.bdd,x,y)?;
+    let bad = eq_bdd::and(&mut cx.bdd,live,diff)?;
+    if bad == ZERO { Some(()) } else { None }
+}
+
+// Some exactly when two values of one type are equal wherever `live` holds.
+pub fn equal(cx: &mut Checker, p: &Image, live: usize, x: Value, y: Value) -> Option<()> uses alloc {
+    equal_at_level(&mut cx,&p,live,x,y,LEVELS)
+}
+
+fn equal_at_level(cx: &mut Checker, p: &Image, live: usize, x: Value, y: Value, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    charge(&mut cx,1)?;
+    if x.kind == UNIT && y.kind == UNIT { return Some(()); }
+    if x.kind == INPUT && y.kind == INPUT && x.a == y.a { return Some(()); }
+    if is_scalar(x) && is_scalar(y) {
+        let u = word(&mut cx,&p,x)?;
+        let v = word(&mut cx,&p,y)?;
+        if u.bits.len() != v.bits.len() { return None; }
+        for i in 0usize..u.bits.len() { same_bit(&mut cx,live,u.bits[i],v.bits[i])?; }
+        return Some(());
+    }
+    if x.kind == MAYBE && y.kind == MAYBE {
+        same_bit(&mut cx,live,x.a as usize,y.a as usize)?;
+        let present = eq_bdd::and(&mut cx.bdd,live,x.a as usize)?;
+        if present == ZERO { return Some(()); }
+        if x.b == 0 || y.b == 0 { return None; }
+        let u = at(&cx,x.b,0);
+        let v = at(&cx,y.b,0);
+        return equal_at_level(&mut cx,&p,present,u,v,fuel-1);
+    }
+    if x.kind == CHOICE || y.kind == CHOICE {
+        let same = equal_guard(&mut cx,&p,live,x,y)?;
+        return if same == live { Some(()) } else { None };
+    }
+    if !both_lists(x,y) || (x.kind == VARIANT && x.a != y.a) { return None; }
+    let u = fields_of(x);
+    let v = fields_of(y);
+    let n = count(&cx,u);
+    if n != count(&cx,v) { return None; }
+    if u == v { return Some(()); }
+    for i in 0usize..n {
+        let left = at(&cx,u,i);
+        let right = at(&cx,v,i);
+        equal_at_level(&mut cx,&p,live,left,right,fuel-1)?;
+    }
+    Some(())
+}

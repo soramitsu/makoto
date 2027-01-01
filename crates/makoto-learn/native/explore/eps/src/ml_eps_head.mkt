@@ -1,0 +1,223 @@
+use ml_bounds::common;
+use ml_buffer::Buffer;
+use ml_eps_comment::{put_about, put_title};
+use ml_eps_press::Press;
+use ml_error::Error;
+use ml_float_format::coordinate;
+use ml_font_encoding::put_win_ansi;
+use ml_font_face::{Face, put_name};
+use ml_geometry::Rect;
+
+pub fn head(
+    c: &mut Canvas,
+    seen: &Survey,
+    choice: &Choice,
+    page: &Page,
+    title: &[u8],
+    about: &[u8],
+) {
+    let three = match choice.flate {
+        Some(_) => seen.images,
+        None => false,
+    };
+    c.out.text("%!PS-Adobe-3.0 EPSF-3.0\n");
+    let whole = Rect { left: 0.0, bottom: 0.0, right: page.width, top: page.height };
+    let mut frame = whole;
+    if choice.crop && seen.ink.some {
+        if let Some(r) = common(whole, seen.ink.area) {
+            frame = r;
+        }
+    }
+    // Both boxes, the clip and the background use the same thousandths of a point, rounded
+    // outward but for what is left of an error of rounding.
+    frame.left = f64_floor(frame.left * 1000.0 + 1e-6) / 1000.0;
+    frame.bottom = f64_floor(frame.bottom * 1000.0 + 1e-6) / 1000.0;
+    frame.right = f64_ceil(frame.right * 1000.0 - 1e-6) / 1000.0;
+    frame.top = f64_ceil(frame.top * 1000.0 - 1e-6) / 1000.0;
+    put_frame(&mut c.out, &frame);
+    c.out.text("%%Creator: Makoto Learn\n");
+    put_title(&mut c.out, &title);
+    if three {
+        c.out.text("%%LanguageLevel: 3\n");
+    } else {
+        c.out.text("%%LanguageLevel: 2\n");
+    }
+    c.out.text("%%DocumentData: Clean7Bit\n%%Pages: 1\n");
+    put_needs(&mut c.out, &seen.faces);
+    seen.press.put_names(&mut c.out);
+    c.out.text("%%EndComments\n");
+    put_about(&mut c.out, &about);
+    put_prolog(&mut c.out, &seen.faces, seen.images, three);
+    let done = put_fonts(&mut c.out, &seen.faces, &seen.press);
+    if let Err(_) = done {
+        c.out.full = true;
+    }
+    c.out.text("%%Page: 1 1\n0 g 1 w 0 J 0 j 4 M[]0 d\nq ");
+    put_area(&mut c.out, &frame);
+    c.out.text("rectclip\n");
+    if let Some(k) = page.background {
+        c.color(k);
+        put_area(&mut c.out, &frame);
+        c.out.text("rectfill\n");
+    }
+}
+
+pub fn foot(c: &mut Canvas) {
+    // The effect of all that the file has done ends with `restore`. An application that
+    // includes the file defines `showpage` to do nothing.
+    c.out.text("Q\nshowpage\n%%Trailer\nend restore\n%%EOF\n");
+}
+
+/// The comments that state the frame. The first has integers, rounded outward.
+fn put_frame(b: &mut Buffer, r: &Rect)
+    uses alloc
+{
+    b.text("%%BoundingBox: ");
+    b.sint(f64_floor(r.left) as% i64);
+    b.byte(32);
+    b.sint(f64_floor(r.bottom) as% i64);
+    b.byte(32);
+    b.sint(f64_ceil(r.right) as% i64);
+    b.byte(32);
+    b.sint(f64_ceil(r.top) as% i64);
+    b.text("\n%%HiResBoundingBox: ");
+    put_side(&mut b, r.left);
+    put_side(&mut b, r.bottom);
+    put_side(&mut b, r.right);
+    coordinate(&mut b, f64_to_bits(r.top), 3);
+    b.byte(10);
+}
+
+fn put_side(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    coordinate(&mut b, f64_to_bits(x), 3);
+    b.byte(32);
+}
+
+/// The operands of an operator for rectangles.
+fn put_area(b: &mut Buffer, r: &Rect)
+    uses alloc
+{
+    put_side(&mut b, r.left);
+    put_side(&mut b, r.bottom);
+    put_side(&mut b, r.right - r.left);
+    put_side(&mut b, r.top - r.bottom);
+}
+
+fn face_at(k: usize) -> Face {
+    match k {
+        0 => Face::Helvetica,
+        1 => Face::HelveticaBold,
+        2 => Face::HelveticaOblique,
+        3 => Face::HelveticaBoldOblique,
+        4 => Face::TimesRoman,
+        5 => Face::TimesBold,
+        6 => Face::TimesItalic,
+        7 => Face::TimesBoldItalic,
+        8 => Face::Courier,
+        9 => Face::CourierBold,
+        10 => Face::CourierOblique,
+        11 => Face::CourierBoldOblique,
+        _ => Face::Symbol,
+    }
+}
+
+/// The comments that name the fonts which a printer must have.
+fn put_needs(b: &mut Buffer, faces: &[bool; 13])
+    uses alloc
+{
+    let mut first = true;
+    for k in 0..13usize {
+        if faces[k] {
+            if first {
+                b.text("%%DocumentNeededResources: font ");
+            } else {
+                b.text("%%+ font ");
+            }
+            put_name(&mut b, face_at(k));
+            b.byte(10);
+            first = false;
+        }
+    }
+}
+
+/// Short names for the operators. They stand in a dictionary of their own, which has no name.
+fn put_prolog(b: &mut Buffer, faces: &[bool; 13], images: bool, three: bool)
+    uses alloc
+{
+    b.text("%%BeginProlog\nsave\n50 dict begin\n");
+    b.text("/b{bind def}bind def\n");
+    b.text("/m{moveto}b/l{lineto}b/c{curveto}b/h{closepath}b/n{newpath}b\n");
+    b.text("/r{3 index 3 index m 1 index 3 index l 2 copy l 3 index 1 index l h\n");
+    b.text("pop pop pop pop}b\n");
+    b.text("/f{fill}b/F{eofill}b/s{stroke}b/W{clip}b/Y{eoclip}b\n");
+    b.text("/q{gsave}b/Q{grestore}b/cm{concat}b/t{translate}b\n");
+    b.text("/g{setgray}b/k{setrgbcolor}b/w{setlinewidth}b/d{setdash}b\n");
+    b.text("/J{setlinecap}b/j{setlinejoin}b/M{setmiterlimit}b\n");
+    let mut text = faces[12];
+    let mut latin = false;
+    for k in 0..12usize {
+        latin = latin || faces[k];
+    }
+    text = text || latin;
+    if text {
+        b.text("/Z{selectfont}b/S{show}b\n");
+        b.text("/T{{dup type/stringtype eq{show}{0 rmoveto}ifelse}forall}b\n");
+    }
+    if latin {
+        // The encoding is that of Latin 1 in PostScript with other signs in 35 places.
+        b.text("/e ISOLatin1Encoding 256 array copy def\n");
+        b.text("e 39/quotesingle put e 45/hyphen put e 96/grave put e 128[\n");
+        put_win_ansi(&mut b, 128, 160);
+        b.text("]putinterval\n");
+        b.text("/R{findfont dup length dict begin\n");
+        b.text("{1 index/FID eq{pop pop}{def}ifelse}forall\n");
+        b.text("/Encoding e def currentdict end definefont pop}b\n");
+    }
+    if images {
+        // `flushfile` skips what `image` leaves of the data. It leaves the end mark.
+        b.text("/I{/i exch def/D exch def/H exch def/V exch def\n");
+        b.text("/a currentfile/ASCII85Decode filter def\n");
+        b.text("<</ImageType 1/Width V/Height H/BitsPerComponent 8/Decode D\n");
+        b.text("/ImageMatrix[1 0 0 1 0 0]/Interpolate i/DataSource a");
+        if three {
+            b.text("/FlateDecode");
+        } else {
+            b.text("/RunLengthDecode");
+        }
+        b.text(" filter>>\nimage a flushfile}b\n");
+    }
+    b.text("%%EndProlog\n");
+}
+
+/// Make the fonts with the encoding of the drawing. Symbol keeps its own.
+fn put_fonts(b: &mut Buffer, faces: &[bool; 13], press: &Press) -> Result<(), Error>
+    uses alloc
+{
+    let mut some = press.is_used();
+    for k in 0..13usize {
+        some = some || faces[k];
+    }
+    if !some {
+        return Ok(());
+    }
+    b.text("%%BeginSetup\n");
+    for k in 0..13usize {
+        if faces[k] {
+            b.text("%%IncludeResource: font ");
+            put_name(&mut b, face_at(k));
+            b.byte(10);
+            if k < 12 {
+                b.text("/f");
+                b.uint(k as u64);
+                b.byte(47);
+                put_name(&mut b, face_at(k));
+                b.text(" R\n");
+            }
+        }
+    }
+    press.put_programs(&mut b)?;
+    b.text("%%EndSetup\n");
+    Ok(())
+}

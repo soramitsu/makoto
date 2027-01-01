@@ -1,0 +1,320 @@
+use ml_cholesky::{factor, log_determinant};
+use ml_matrix::{diagonal_of, is_valid, valid, zeros};
+use ml_matrix_gram::fill_gram;
+use ml_real::{EPSILON, INFINITY};
+use ml_stats_order::select;
+use ml_vec::{copied, filled, push, row_fits};
+
+/// `to = to + from`.
+fn add(from: &[f64], to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    if from.len() != to.len() {
+        return;
+    }
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        to[j] = to[j] + from[j];
+    }
+}
+
+/// `to = from - centre`.
+fn subtract(from: &[f64], centre: &[f64], to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    if from.len() != to.len() || centre.len() != to.len() {
+        return;
+    }
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        to[j] = from[j] - centre[j];
+    }
+}
+
+/// The mean of the rows `rows` of a table.
+fn fill_mean(z: &[f64], n: usize, p: usize, rows: &[usize], out: &mut [f64])
+    requires z.len() == n * p && out.len() == p
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows.len()
+        invariant out.len() == p
+    {
+        let row = rows[i];
+        if row < n {
+            proof {
+                row_fits(row as int, n as int, p as int);
+            }
+            add(&z[row * p..row * p + p], &mut out);
+        }
+    }
+    let h = rows.len() as% f64;
+    for j in 0..p
+        invariant out.len() == p
+    {
+        out[j] = out[j] / h;
+    }
+}
+
+/// The rows `rows` less the centre.
+fn fill_centred(z: &[f64], n: usize, p: usize, rows: &[usize], centre: &[f64], out: &mut [f64])
+    requires z.len() == n * p && centre.len() == p && out.len() == rows.len() * p
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows.len()
+        invariant out.len() == rows.len() * p
+    {
+        let row = rows[i];
+        if row < n {
+            proof {
+                row_fits(row as int, n as int, p as int);
+                row_fits(i as int, rows.len(), p as int);
+            }
+            subtract(&z[row * p..row * p + p], &centre, &mut out[i * p..i * p + p]);
+        }
+    }
+}
+
+fn multiply(xs: &mut [f64], times: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[i] = xs[i] * times;
+    }
+}
+
+/// `X^T X` of a table with `h` rows, divided by `h`.
+fn covariance(d: &[f64], h: usize, p: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires d.len() == h * p
+{
+    let mut s = zeros(p, p)?;
+    fill_gram(&d, h, p, &mut s.data);
+    multiply(&mut s.data, 1.0 / (h as% f64));
+    Ok(s)
+}
+
+/// The covariance about `centre`, with divisor `rows.len()`.
+fn covariance_of(z: &Matrix, rows: &[usize], centre: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+    requires valid(z) && centre.len() == z.cols
+{
+    let mut d = zeros(rows.len(), z.cols)?;
+    fill_centred(&z.data, z.rows, z.cols, &rows, &centre, &mut d.data);
+    covariance(&d.data, rows.len(), z.cols)
+}
+
+/// Whether each pivot, the square of an element `d` of the diagonal of the factor, is more than
+/// the rounding errors of a sum over `h` rows can leave of the variance `v`.
+fn stands_out(d: &[f64], v: &[f64], h: usize) -> bool {
+    let p = v.len();
+    let terms = if h < p { p } else { h };
+    let limit = (terms as% f64) * EPSILON;
+    for j in 0..p {
+        if j >= d.len() || !(d[j] * d[j] > limit * v[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the factor `f` of the covariance `s` of `h` rows tells its columns apart.
+fn determined(f: &Matrix, s: &Matrix, h: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let d = diagonal_of(&f)?;
+    let v = diagonal_of(&s)?;
+    Ok(stands_out(&d, &v, h))
+}
+
+pub fn ellipsoid(z: &Matrix, rows: &[usize]) -> Result<Option<Ellipsoid>, Error> {
+    if !is_valid(&z) || rows.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let mut centre = filled(z.cols, 0.0)?;
+    fill_mean(&z.data, z.rows, z.cols, &rows, &mut centre);
+    let s = covariance_of(&z, &rows, &centre)?;
+    let l = factor(&s);
+    match l {
+        Ok(f) => {
+            let clear = determined(&f, &s, rows.len())?;
+            if !clear {
+                return Ok(None);
+            }
+            let v = log_determinant(&f)?;
+            Ok(Some(Ellipsoid { centre: centre, covariance: s, factor: f, log_determinant: v }))
+        }
+        Err(e) => match e {
+            Error::Domain => Ok(None),
+            Error::Memory => Err(e),
+            Error::Io(_) => Err(e),
+            Error::Format(_) => Err(e),
+            Error::Shape => Err(e),
+            Error::Limit => Err(e),
+        },
+    }
+}
+
+/// The sum of `l[k] * y[k]`.
+fn dot(l: &[f64], y: &[f64]) -> f64 {
+    if l.len() != y.len() {
+        return 0.0;
+    }
+    let mut s = 0.0;
+    for k in 0..l.len() {
+        s = s + l[k] * y[k];
+    }
+    s
+}
+
+/// `|L^-1 (x - centre)|^2`. `shares` has the reciprocals of the diagonal, and `y` is storage.
+fn reach(x: &[f64], centre: &[f64], l: &[f64], shares: &[f64], p: usize, y: &mut [f64]) -> f64
+    requires x.len() == p && centre.len() == p && shares.len() == p && l.len() == p * p
+    requires y.len() == p
+    ensures y.len() == old(y).len()
+{
+    let mut s = 0.0;
+    for j in 0..p
+        invariant y.len() == p
+    {
+        proof {
+            row_fits(j as int, p as int, p as int);
+        }
+        let known = dot(&l[j * p..j * p + j], &y[0..j]);
+        let v = ((x[j] - centre[j]) - known) * shares[j];
+        y[j] = v;
+        s = s + v * v;
+    }
+    if s == s { s } else { INFINITY }
+}
+
+fn fill_reach(
+    z: &[f64],
+    n: usize,
+    p: usize,
+    centre: &[f64],
+    l: &[f64],
+    shares: &[f64],
+    y: &mut [f64],
+    out: &mut [f64],
+)
+    requires z.len() == n * p && centre.len() == p && shares.len() == p && l.len() == p * p
+    requires y.len() == p && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n
+        invariant y.len() == p
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let d = reach(&z[i * p..i * p + p], &centre, &l, &shares, p, &mut y);
+        out[i] = d;
+    }
+}
+
+fn invert(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[i] = 1.0 / xs[i];
+    }
+}
+
+/// The squared distances of `n` rows, with the reciprocals of the diagonal of `l` in `shares`.
+fn measured(z: &[f64], n: usize, p: usize, centre: &[f64], l: &[f64], shares: &[f64]) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+    requires z.len() == n * p && centre.len() == p && shares.len() == p && l.len() == p * p
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    let mut y = filled(p, 0.0)?;
+    let mut out = filled(n, 0.0)?;
+    fill_reach(&z, n, p, &centre, &l, &shares, &mut y, &mut out);
+    Ok(out)
+}
+
+fn reciprocals(l: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut shares = diagonal_of(&l)?;
+    invert(&mut shares);
+    Ok(shares)
+}
+
+pub fn squared_distances(z: &Matrix, centre: &[f64], factor: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&z) || !is_valid(&factor) || centre.len() != z.cols {
+        return Err(Error::Shape);
+    }
+    if factor.rows != z.cols || factor.cols != z.cols {
+        return Err(Error::Shape);
+    }
+    match reciprocals(&factor) {
+        Ok(shares) => {
+            if shares.len() != z.cols {
+                return Err(Error::Shape);
+            }
+            measured(&z.data, z.rows, z.cols, &centre, &factor.data, &shares)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// How many numbers are below `t`.
+fn count_below(d: &[f64], t: f64) -> usize {
+    let mut n: usize = 0;
+    for i in 0..d.len() {
+        if d[i] < t {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Mark the numbers below `t` and the first `ties` that equal it.
+fn mark(d: &[f64], t: f64, ties: usize, out: &mut [bool])
+    ensures out.len() == old(out).len()
+{
+    let mut left = ties;
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < d.len() {
+            if d[i] < t {
+                out[i] = true;
+            } else {
+                if d[i] == t && left > 0 {
+                    out[i] = true;
+                    left = left - 1;
+                }
+            }
+        }
+    }
+}
+
+pub fn closest(d: &[f64], h: usize) -> Result<Vec<usize>, Error> {
+    if h == 0 || h > d.len() {
+        return Err(Error::Domain);
+    }
+    let mut own = copied(&d)?;
+    if own.len() != d.len() {
+        return Err(Error::Shape);
+    }
+    let t = select(&mut own, h - 1);
+    let below = count_below(&d, t);
+    let ties = if below < h { h - below } else { 0 };
+    let mut taken = filled(d.len(), false)?;
+    mark(&d, t, ties, &mut taken);
+    ml_outlier::listed(&taken)
+}

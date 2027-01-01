@@ -1,0 +1,616 @@
+mod eps_cells;
+mod ml_atrig;
+mod ml_base64;
+mod ml_bits;
+mod ml_bounds;
+mod ml_buffer;
+mod ml_check;
+mod ml_clip;
+mod ml_codes;
+mod ml_color;
+mod ml_colormap;
+mod ml_crc;
+mod ml_decode;
+mod ml_deflate;
+mod ml_draw;
+mod ml_eps;
+mod ml_eps_canvas;
+mod ml_eps_comment;
+mod ml_eps_data;
+mod ml_eps_field;
+mod ml_eps_head;
+mod ml_eps_image;
+mod ml_eps_ink;
+mod ml_eps_marks;
+mod ml_eps_page;
+mod ml_eps_reach;
+mod ml_eps_shape;
+mod ml_eps_survey;
+mod ml_error;
+mod ml_exp;
+mod ml_float_bits;
+mod ml_float_digits;
+mod ml_float_format;
+mod ml_float_parse;
+mod ml_float_powers;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_font_measure;
+mod ml_font_tables;
+mod ml_geometry;
+mod ml_gzip;
+mod ml_huffman;
+mod ml_hyper;
+mod ml_inflate;
+mod ml_label;
+mod ml_log;
+mod ml_markup;
+mod ml_match;
+mod ml_paint;
+mod ml_palette;
+mod ml_path;
+mod ml_pdf;
+mod ml_pdf_canvas;
+mod ml_pdf_file;
+mod ml_pdf_image;
+mod ml_pdf_page;
+mod ml_pdf_resource;
+mod ml_pdf_style;
+mod ml_png;
+mod ml_pow;
+mod ml_random;
+mod ml_reader;
+mod ml_real;
+mod ml_sample_data;
+mod ml_sample_figure;
+mod ml_sample_forms;
+mod ml_sample_marks;
+mod ml_sample_paint;
+mod ml_sample_rules;
+mod ml_sample_texts;
+mod ml_sample_type;
+mod ml_samples;
+mod ml_scene;
+mod ml_set;
+mod ml_shapes;
+mod ml_sign_names;
+mod ml_simplify;
+mod ml_sort;
+mod ml_sum;
+mod ml_svg;
+mod ml_svg_text;
+mod ml_swatches;
+mod ml_symbols;
+mod ml_text;
+mod ml_ticks;
+mod ml_trig;
+mod ml_vec;
+mod ml_zlib;
+
+use eps_cells::cells;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_eps_data::ascii85;
+use ml_eps::{Language, options, write};
+use ml_colormap::{Map, colors, pick};
+use ml_error::{Error, status};
+use ml_font_face::Face;
+use ml_geometry::{Point, compose, level, point, rect, shifted, turn, turned};
+use ml_label::{Anchor, Baseline, plain};
+use ml_paint::{Cap, Join, Rgba, Rule, Style, faded, fill, grey, hex, line, outlined, pen, stroke};
+use ml_path::Path;
+use ml_scene::{Drawing, Image, Lost, Pixels, Scene};
+use ml_shapes::circle;
+use ml_text::equal;
+use ml_vec::push;
+
+/// With an argument, or without input, write every scene in memory and check what the writer
+/// promises. Without an argument, the standard input asks for a file with `n form times`:
+///
+/// * `n` is the number of a sample, or 100 to 104 for a scene of this program. From 1000 on
+///   it is the seed of a page of random drawings.
+/// * `form` is 0 for the default, 1 for LanguageLevel 3, 2 for a box around the ink, 3 for the
+///   file of the SVG writer, 4 for that of the PDF writer, and 5 for nothing but the scene. 6
+///   writes the first item of each random drawing.
+/// * `times` is how often to write it, for a measurement of time.
+///
+/// The file follows a line `== number items` and, for each loss, the item and a letter: `o` for
+/// opacity, `g` for a glyph and `s` for smoothing.
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    // -2 stands for a missing argument. One that is longer than `text` gives another error.
+    if given == -2 {
+        if let Some(n) = request() {
+            let mut form: usize = 0;
+            if let Some(f) = request() {
+                form = f;
+            }
+            let mut times: usize = 1;
+            if let Some(k) = request() {
+                times = k;
+            }
+            return show(n, form, times);
+        }
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    if let Err(e) = done {
+        return stop(e);
+    }
+    r.finish()
+}
+
+/// The next number on the standard input, or `None`.
+fn request() -> Option<usize>
+    uses io
+{
+    let mut n: usize = 0;
+    let mut some = false;
+    for i in 0..9usize {
+        let b = read_byte();
+        let Some(d) = b else {
+            break;
+        };
+        if d < 48 || d > 57 {
+            break;
+        }
+        n = n *% 10 +% (d - 48) as usize;
+        some = true;
+    }
+    if some { Some(n) } else { None }
+}
+
+fn drawn(s: &Scene, form: usize) -> Result<Drawing, Error>
+    uses alloc
+{
+    if form == 3 {
+        let how = ml_svg::options();
+        return ml_svg::write(&s, &how);
+    }
+    if form == 4 {
+        let how = ml_pdf::options();
+        return ml_pdf::write(&s, &how);
+    }
+    if form > 4 {
+        return Ok(Drawing { bytes: vec_new(), lost: vec_new() });
+    }
+    let mut choice = options();
+    if form == 1 {
+        choice.language = Language::Three;
+    }
+    choice.crop = form == 2;
+    write(&s, &choice)
+}
+
+fn scene(n: usize) -> Result<Scene, Error>
+    uses alloc
+{
+    match n {
+        100 => solid_ground(),
+        101 => bare_ground(),
+        102 => long_texts(),
+        103 => sharp_ends(),
+        104 => heat_map(),
+        _ => {
+            if n < 1000 {
+                return ml_samples::build(n);
+            }
+            let mut starts: Vec<usize> = vec_new();
+            cells(n as u64, &mut starts)
+        }
+    }
+}
+
+fn show(n: usize, form: usize, times: usize) -> u8
+    uses io, alloc
+{
+    let built = scene(n);
+    let s = match built {
+        Ok(s) => s,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let mut left = times;
+    while left > 1
+        decreases left
+    {
+        let made = drawn(&s, form);
+        if let Err(e) = made {
+            return stop(e);
+        }
+        left = left - 1;
+    }
+    if form == 6 {
+        return starts_of(n);
+    }
+    match drawn(&s, form) {
+        Ok(d) => send(n, s.count(), &d),
+        Err(e) => stop(e),
+    }
+}
+
+fn starts_of(n: usize) -> u8
+    uses io, alloc
+{
+    let mut starts: Vec<usize> = vec_new();
+    let made = cells(n as u64, &mut starts);
+    if let Err(e) = made {
+        return stop(e);
+    }
+    print_str("==");
+    for i in 0..starts.len() {
+        print_str(" ");
+        print_uint(starts[i] as u64);
+    }
+    println();
+    0
+}
+
+fn send(n: usize, items: usize, d: &Drawing) -> u8
+    uses io
+{
+    print_str("== ");
+    print_uint(n as u64);
+    print_str(" ");
+    print_uint(items as u64);
+    for i in 0..d.lost.len() {
+        print_str(" ");
+        print_uint(d.lost[i].item as u64);
+        match d.lost[i].what {
+            Lost::Opacity => print_str("o"),
+            Lost::Glyph => print_str("g"),
+            Lost::Smoothing => print_str("s"),
+        }
+    }
+    println();
+    print_bytes(&d.bytes);
+    0
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("== error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut c = ml_eps_canvas::canvas(3);
+    let thin = pen(grey(0.0), 1.0 / 16777216.0);
+    c.line(&thin);
+    r.expect(
+        "a finite stroke must not become a device hairline",
+        !c.out.full && equal(&c.out.data, "0.0000000596046447754 w\n"),
+    );
+    for i in 0..ml_samples::COUNT {
+        promises(&mut r, i)?;
+    }
+    for i in 100..105usize {
+        promises(&mut r, i)?;
+    }
+    r.expect("base 85 line limit and initial percent signs", data_lines());
+    faults(&mut r)
+}
+
+/// The first line has a protective space, five digits, 234 zero groups and five digits.
+/// The end mark alone fits exactly. A partial group must start a new line.
+fn data_lines() -> bool
+    uses alloc
+{
+    let mut data: [u8; 947] = [0; 947];
+    data[0] = 13;
+    data[940] = 13;
+    data[944] = 13;
+    let mut exact = Buffer::new();
+    ascii85(&mut exact, &data[0..944]);
+    if exact.full || exact.data.len() != 247 || exact.data[245] != 126 || exact.data[246] != 62 {
+        return false;
+    }
+    let mut split = Buffer::new();
+    ascii85(&mut split, &data);
+    !split.full
+        && split.data.len() == 253
+        && split.data[0] == 32
+        && split.data[1] == 37
+        && split.data[245] == 10
+        && split.data[246] == 32
+        && split.data[247] == 37
+        && split.data[251] == 126
+        && split.data[252] == 62
+}
+
+/// The same scene and options give the same file, and options change what they name.
+fn promises(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let s = scene(n)?;
+    let mut choice = options();
+    let first = write(&s, &choice)?;
+    let again = write(&s, &choice)?;
+    r.expect("equal files", equal(&first.bytes, &again.bytes));
+    choice.places = 0;
+    let coarse = write(&s, &choice)?;
+    r.expect("a shorter file", coarse.bytes.len() <= first.bytes.len());
+    r.expect("the same losses", coarse.lost.len() == first.lost.len());
+    Ok(())
+}
+
+fn is_error(done: &Result<Drawing, Error>, e: Error) -> bool {
+    match done {
+        Ok(_) => false,
+        Err(x) => x == e,
+    }
+}
+
+/// A scene with a fault never becomes a file.
+fn faults(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let choice = options();
+    let wide = Scene::new(0.0 / 0.0, 10.0);
+    let a = write(&wide, &choice);
+    r.expect("a page without a width", is_error(&a, Error::Domain));
+    let mut open = Scene::new(10.0, 10.0);
+    open.begin(shifted(1.0, 1.0), 1.0);
+    let b = write(&open, &choice);
+    r.expect("a group without an end", is_error(&b, Error::Shape));
+    Ok(())
+}
+
+fn block(s: &mut Scene, left: f64, bottom: f64, right: f64, top: f64, how: Style)
+    uses alloc
+{
+    let mut p = Path::new();
+    p.rect(rect(left, bottom, right, top));
+    s.draw(&p, how);
+}
+
+/// Translucent things of every kind over one known colour each. Nothing is lost.
+fn solid_ground() -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(240.0, 160.0);
+    s.background(hex(0xEEF3F7));
+    let yellow = hex(0xF0E442);
+    let blue = hex(0x0072B2);
+    let red = hex(0xD55E00);
+    block(&mut s, 10.0, 90.0, 110.0, 150.0, fill(yellow));
+    // Marks that do not touch, some on the page and some on the area, in colours of their own.
+    let mut disc = Path::new();
+    circle(&mut disc, 0.0, 0.0, 3.0);
+    let k = s.symbol(&disc);
+    let mut at: Vec<Point> = vec_new();
+    let mut tints: Vec<Rgba> = vec_new();
+    let mut sizes: Vec<f64> = vec_new();
+    for i in 0..18usize {
+        push(&mut at, point(18.0 + 12.0 * i as% f64, 140.0))?;
+        push(&mut tints, faded(if i % 2 == 0 { red } else { blue }, 0.3 + 0.04 * i as% f64))?;
+        push(&mut sizes, 0.5 + 0.08 * i as% f64)?;
+    }
+    let none: [Rgba; 0] = [];
+    s.varied(k, &at, &sizes, &tints, fill(grey(0.0)));
+    // Lines that keep their width, translucent over the fill of their mark.
+    let rim = pen(faded(red, 0.5), 2.0);
+    let scales: [f64; 6] = [0.5, 0.7, 0.9, 1.1, 1.3, 1.5];
+    let inside: [Point; 6] = [
+        point(20.0, 120.0),
+        point(34.0, 120.0),
+        point(48.0, 120.0),
+        point(62.0, 120.0),
+        point(76.0, 120.0),
+        point(90.0, 120.0),
+    ];
+    s.varied(k, &inside, &scales, &none, outlined(faded(blue, 0.5), rim));
+    // A translucent group of overlapping areas, whose result is blended as a whole.
+    s.begin(compose(turned(turn(20.0)), shifted(24.0, 92.0)), 0.6);
+    block(&mut s, 0.0, 0.0, 14.0, 10.0, fill(blue));
+    block(&mut s, 7.0, 5.0, 21.0, 15.0, fill(red));
+    s.end();
+    let l = plain(Face::TimesBold, 11.0, "AVATAR", true)?;
+    s.label(&l, point(55.0, 96.0), Anchor::Left, Baseline::Base, level(), faded(blue, 0.7));
+    // Graded opacity over the page.
+    let mut cells: Vec<u8> = vec_new();
+    for i in 0..64usize {
+        push(&mut cells, 0)?;
+        push(&mut cells, 114)?;
+        push(&mut cells, 178)?;
+        push(&mut cells, (i * 4) as u8)?;
+    }
+    s.image(
+        Image {
+            width: 8,
+            height: 8,
+            pixels: Pixels::Rgba,
+            place: rect(10.0, 10.0, 80.0, 80.0),
+            smooth: false,
+        },
+        &cells,
+    );
+    // An area with a translucent line on the page, and a hole.
+    let mut ring = Path::new();
+    ring.rect(rect(110.0, 20.0, 160.0, 70.0));
+    ring.rect(rect(125.0, 35.0, 145.0, 55.0));
+    let mut edge = pen(faded(red, 0.5), 6.0);
+    edge.join = Join::Round;
+    let mut how = outlined(faded(yellow, 0.5), edge);
+    if let Some(f) = how.fill {
+        let mut g = f;
+        g.rule = Rule::EvenOdd;
+        how.fill = Some(g);
+    }
+    s.draw(&ring, how);
+    // Translucent paint of one colour on a translucent rectangle, whose own colour is known.
+    block(&mut s, 180.0, 20.0, 230.0, 70.0, fill(faded(blue, 0.5)));
+    block(&mut s, 190.0, 30.0, 220.0, 60.0, fill(faded(red, 0.5)));
+    Ok(s)
+}
+
+/// What can be exact without a page colour, and parts without an area.
+fn bare_ground() -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(200.0, 120.0);
+    for i in 0..8usize {
+        let x = 25.0 * i as% f64;
+        block(&mut s, x, 0.0, x + 12.0, 120.0, fill(hex(0x56B4E9)));
+    }
+    // Samples that are opaque or absent, turned, over what is not one colour.
+    let mut cells: Vec<u8> = vec_new();
+    for i in 0..100usize {
+        push(&mut cells, 213)?;
+        push(&mut cells, (i * 2) as u8)?;
+        push(&mut cells, 0)?;
+        push(&mut cells, if (i / 10) % 3 == 1 || i % 4 == 0 { 0 } else { 255 })?;
+    }
+    s.begin(compose(turned(turn(15.0)), shifted(30.0, 15.0)), 1.0);
+    s.image(
+        Image {
+            width: 10,
+            height: 10,
+            pixels: Pixels::Rgba,
+            place: rect(0.0, 0.0, 60.0, 60.0),
+            smooth: false,
+        },
+        &cells,
+    );
+    s.end();
+    // A square and a line without an area. Filled, only the square shows.
+    let mut mixed = Path::new();
+    mixed.rect(rect(-5.0, -5.0, 5.0, 5.0));
+    mixed.move_to(-10.0, 0.0);
+    mixed.line_to(10.0, 0.0);
+    let k = s.symbol(&mixed);
+    let at = [point(115.0, 100.0), point(145.0, 100.0)];
+    s.marks(k, &at, fill(grey(0.0)));
+    let below = [point(115.0, 75.0), point(145.0, 75.0)];
+    s.marks(k, &below, stroke(grey(0.0), 1.0));
+    let small: [f64; 2] = [0.5, 1.5];
+    let none: [Rgba; 0] = [];
+    let last = [point(115.0, 50.0), point(145.0, 50.0)];
+    s.varied(k, &last, &small, &none, outlined(hex(0xF0E442), pen(grey(0.0), 1.0)));
+    let mut thin = Path::new();
+    thin.rect(rect(170.0, 20.0, 170.0, 110.0));
+    thin.rect(rect(180.0, 20.0, 190.0, 110.0));
+    s.draw(&thin, fill(hex(0xD55E00)));
+    s.begin_clip(shifted(0.0, 0.0), 1.0, &thin, Rule::NonZero);
+    block(&mut s, 160.0, 60.0, 200.0, 80.0, fill(grey(1.0)));
+    s.end();
+    Ok(s)
+}
+
+/// Texts longer than a line of the file may be, and ink that ends inside the page.
+fn long_texts() -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(1200.0, 200.0);
+    let mut long: Vec<u8> = vec_new();
+    let mut about: Vec<u8> = vec_new();
+    // `AVAWA (To) 50% \Ty, `
+    let words: [u8; 20] = [
+        65,
+        86,
+        65,
+        87,
+        65,
+        32,
+        40,
+        84,
+        111,
+        41,
+        32,
+        53,
+        48,
+        37,
+        32,
+        92,
+        84,
+        121,
+        44,
+        32,
+    ];
+    for i in 0..20usize {
+        for j in 0..words.len() {
+            push(&mut long, words[j])?;
+            push(&mut about, if j == 3 && i % 4 == 0 { 10 } else { words[j] })?;
+        }
+    }
+    s.describe(&long, &about);
+    let kerned = plain(Face::TimesRoman, 5.0, &long, true)?;
+    s.label(&kerned, point(50.0, 100.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    let even = plain(Face::Courier, 4.0, &long, true)?;
+    s.label(&even, point(50.0, 80.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    Ok(s)
+}
+
+/// Ink that ends inside the page: a pointed corner at the left, a mark at the top, the end of a
+/// slanted line at the bottom and turned type at the right.
+fn sharp_ends() -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(300.0, 200.0);
+    let mut wedge = Path::new();
+    wedge.move_to(120.0, 80.0);
+    wedge.line_to(60.0, 100.0);
+    wedge.line_to(120.0, 120.0);
+    s.draw(&wedge, stroke(hex(0x0072B2), 12.0));
+    let mut star = Path::new();
+    circle(&mut star, 0.0, 0.0, 4.0);
+    let k = s.symbol(&star);
+    let at = [point(150.0, 150.0), point(170.0, 140.0)];
+    let sizes: [f64; 2] = [3.0, 1.0];
+    let none: [Rgba; 0] = [];
+    s.varied(k, &at, &sizes, &none, outlined(hex(0xE69F00), pen(grey(0.0), 2.0)));
+    let mut slant = Path::new();
+    slant.move_to(140.0, 60.0);
+    slant.line_to(170.0, 40.0);
+    let mut end = pen(grey(0.0), 10.0);
+    end.cap = Cap::Square;
+    s.draw(&slant, line(end));
+    let l = plain(Face::TimesItalic, 20.0, "Jaffa (g)", true)?;
+    s.label(&l, point(200.0, 60.0), Anchor::Left, Baseline::Base, turn(40.0), grey(0.0));
+    Ok(s)
+}
+
+/// A map of 128 by 128 values with two peaks, in 256 colours.
+fn heat_map() -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(150.0, 150.0);
+    s.background(grey(1.0));
+    let table = colors(Map::Lagoon, 256)?;
+    let mut cells: Vec<u8> = vec_new();
+    for y in 0..128usize {
+        for x in 0..128usize {
+            let far = (x as% f64 - 40.0) * (x as% f64 - 40.0)
+                + (y as% f64 - 60.0) * (y as% f64 - 60.0);
+            let near = (x as% f64 - 95.0) * (x as% f64 - 95.0)
+                + (y as% f64 - 85.0) * (y as% f64 - 85.0);
+            let value = 0.6 / (1.0 + far / 900.0) + 0.4 / (1.0 + near / 400.0);
+            if let Some(c) = pick(&table, value) {
+                push(&mut cells, (c.r * 255.0 + 0.5) as% u8)?;
+                push(&mut cells, (c.g * 255.0 + 0.5) as% u8)?;
+                push(&mut cells, (c.b * 255.0 + 0.5) as% u8)?;
+            }
+        }
+    }
+    s.image(
+        Image {
+            width: 128,
+            height: 128,
+            pixels: Pixels::Rgb,
+            place: rect(11.0, 11.0, 139.0, 139.0),
+            smooth: false,
+        },
+        &cells,
+    );
+    Ok(s)
+}

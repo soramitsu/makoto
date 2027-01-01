@@ -1,0 +1,108 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_explore_cloud::Cloud;
+use ml_explore_fields::Field;
+use ml_outlier_book::Outcome;
+
+/// Rows that stand out from the others, by the seven rules of `ml_outlier_survey`.
+///
+/// The rules 0 to 2 look at one column at a time and the rules 3 to 6 at whole rows. One flag says little:
+/// of 1,000 rows without an outlier about 40 have one. A row stands out when
+///
+/// - at least `AGREE` rules flag it, and one of them is a strict one, or
+/// - no rule on one column flags it, and a strict one and another one of those on whole rows do. Then its numbers are common one
+///   by one and rare together.
+///
+/// The strict rules are the extreme deviates and the two Mahalanobis distances. Each is set so that it flags
+/// anything in at most 5% of the tables of normal numbers, however many rows and columns they have. The others
+/// flag a share of the rows of any table.
+///
+/// The robust distance flags too many rows when there are few for each column. It is computed, but it has
+/// a vote only from `PLENTY` rows for each column on.
+
+pub const AGREE: usize = 4;
+pub const PLENTY: usize = 20;
+
+/// Whether rule `k`, counted from 0, is a strict one.
+pub fn strict(k: usize) -> bool
+    ensures k > 4 ==> !result;
+
+example strict(2) == true;
+example strict(5) != true;
+
+#[derive(Copy)]
+pub struct Odd {
+    /// The place of the row in the sample.
+    pub row: usize,
+    /// How many rules with a vote flag it, and which.
+    pub rules: usize,
+    pub marks: [bool; 7],
+    /// In how many columns a rule on one column flags it.
+    pub columns: usize,
+    /// The place among the fields of the column in which its score is the largest multiple of the threshold,
+    /// and its number there. Both mean nothing when `columns` is 0.
+    pub field: usize,
+    pub value: f64,
+}
+
+pub struct Strange {
+    /// The places of the columns that were looked at among the fields.
+    pub fields: Vec<usize>,
+    /// The rows that stand out, by falling number of rules, and by row for equal numbers.
+    pub rows: Vec<Odd>,
+    /// What became of each rule. `column` is a place in `fields`.
+    pub outcomes: Vec<Outcome>,
+    /// The level of the extreme deviates in each column: 0.05 over the number of columns.
+    pub level: f64,
+    /// How many rows each rule flags, and how many have a flag of a rule with a vote.
+    pub flagged: [usize; 7],
+    pub any: usize,
+    /// The places among the fields of the columns of the rules on whole rows: those of the last two rules,
+    /// of the classical distance, and of the robust one. How many rows have all of them.
+    pub whole: Vec<usize>,
+    pub free: Vec<usize>,
+    pub spread: Vec<usize>,
+    pub complete: usize,
+    /// Whether the robust distance had no vote because there are few rows.
+    pub few: bool,
+    /// How many numbers were left out because they are infinite.
+    pub infinite: usize,
+    /// The most rows for the local outlier factor, whose time grows with their square: as many as make
+    /// 4,000,000,000 differences.
+    pub near: usize,
+}
+
+/// Judge the rows by the first `most` fields of numbers that are not `out`, at most 60. `count` is the number
+/// of rows, and `firm` the columns and rows by which `few` is decided.
+pub fn strange(
+    f: &[Field],
+    out: &[bool],
+    firm: &Cloud,
+    count: usize,
+    most: usize,
+    seed: u64,
+) -> Result<Strange, Error>
+    uses alloc;
+
+/// How many of the rules had a vote.
+pub fn voters(s: &Strange) -> usize;
+
+/// What became of the rule `k`, over all columns that it looked at.
+#[derive(Copy)]
+pub struct Verdict {
+    /// The columns in which it ran, or 1 for a rule on whole rows, and those in which it did not.
+    pub ran: usize,
+    pub refused: usize,
+    /// The least and the greatest of its thresholds, or NaN.
+    pub least: f64,
+    pub most: f64,
+}
+
+pub fn verdict(s: &Strange, k: usize) -> Verdict;
+
+/// Write the name of the rule `k` with its definition, by `ml_outlier::describe`, and why it did not run,
+/// by `ml_outlier_book::describe_state`. Nothing if the survey did not have this rule.
+pub fn name_rule(b: &mut Buffer, s: &Strange, k: usize)
+    uses alloc;
+pub fn name_refusal(b: &mut Buffer, s: &Strange, k: usize)
+    uses alloc;

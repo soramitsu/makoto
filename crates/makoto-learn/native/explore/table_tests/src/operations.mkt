@@ -1,0 +1,522 @@
+use ml_buffer::Buffer;
+use ml_random::{Rng, below, seeded};
+use ml_table::{Column, Table, add, booleans, empty, integers, masked, reals, sealed, sound, texts};
+use ml_table_aggregate::{Aggregate, Wanted, group_by, value_counts};
+use ml_table_columns::copy;
+use ml_table_dense::{Dense, Gaps, imputed, matrix};
+use ml_table_encode::{codes, one_hot, ordinal, to_category, to_text};
+use ml_table_group::group;
+use ml_table_join::{Join, append_rows, join};
+use ml_table_order::{By, order};
+use ml_table_pivot::{longer, wider};
+use ml_table_rows::{filter, sample, slice, take_or_missing};
+use ml_texts::{Texts, append, none, readable};
+use ml_vec::{copied, push};
+use show::put_table;
+
+/// One of a few words. Some share a beginning, one is empty and one is not ASCII.
+fn put_random_word(t: &mut Texts, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+    requires readable(t)
+    ensures readable(t)
+{
+    let k: u64 = below(&mut r, 6);
+    if k == 0 {
+        return append(&mut t, "red");
+    }
+    if k == 1 {
+        return append(&mut t, "re");
+    }
+    if k == 2 {
+        return append(&mut t, "");
+    }
+    if k == 3 {
+        let accent: [u8; 3] = [0xc3, 0xa9, 116];
+        return append(&mut t, &accent);
+    }
+    append(&mut t, "blue")
+}
+
+fn random_texts(rows: usize, r: &mut Rng) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => readable(t),
+        Err(_) => true,
+    }
+{
+    let mut t = none();
+    for _i in 0..rows
+        invariant readable(t)
+    {
+        put_random_word(&mut t, &mut r)?;
+    }
+    Ok(t)
+}
+
+fn random_integers(rows: usize, r: &mut Rng) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut v: Vec<i64> = vec_new();
+    for _i in 0..rows {
+        let k: u64 = below(&mut r, 5);
+        push(&mut v, (k as% i64) -% 2)?;
+    }
+    Ok(v)
+}
+
+/// Numbers of very different sizes, with some repeated and both zeros.
+fn random_reals(rows: usize, r: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for _i in 0..rows {
+        let k: u64 = below(&mut r, 8);
+        let n: u64 = below(&mut r, 2000001);
+        let x = (n as% f64 - 1000000.0) / 997.0;
+        let y = if k == 0 {
+            0.0
+        } else if k == 1 {
+            -0.0
+        } else if k == 2 {
+            2.5
+        } else if k == 3 {
+            x * 1e12
+        } else {
+            x
+        };
+        push(&mut v, y)?;
+    }
+    Ok(v)
+}
+
+/// Truth values that are true `tenths` times in ten.
+fn random_flags(rows: usize, r: &mut Rng, tenths: u64) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut v: Vec<bool> = vec_new();
+    for _i in 0..rows {
+        let k: u64 = below(&mut r, 10);
+        push(&mut v, k < tenths)?;
+    }
+    Ok(v)
+}
+
+/// Take some cells of `c` out.
+fn thinned(c: Column, r: &mut Rng) -> Result<Column, Error>
+    uses alloc
+    requires ml_table::proper(c)
+    ensures match result {
+        Ok(d) => ml_table::proper(d),
+        Err(_) => true,
+    }
+{
+    let keep = random_flags(c.valid.len(), &mut r, 9)?;
+    masked(c, &keep)
+}
+
+/// A column of each kind: `colour`, `n`, `x`, `flag` and `word`.
+fn random_table(rows: usize, r: &mut Rng) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sound(t),
+        Err(_) => true,
+    }
+{
+    let columns = random_columns(rows, &mut r)?;
+    sealed(Table { rows: rows, columns: columns })
+}
+
+fn random_columns(rows: usize, r: &mut Rng) -> Result<Vec<Column>, Error>
+    uses alloc
+{
+    let mut out: Vec<Column> = vec_new();
+    let colours = random_texts(rows, &mut r)?;
+    let whole = texts("colour", colours)?;
+    let plain = thinned(whole, &mut r)?;
+    push(&mut out, to_category(&plain)?)?;
+    let n = random_integers(rows, &mut r)?;
+    let whole = integers("n", n)?;
+    let c = thinned(whole, &mut r)?;
+    push(&mut out, c)?;
+    let x = random_reals(rows, &mut r)?;
+    let whole = reals("x", x)?;
+    let c = thinned(whole, &mut r)?;
+    push(&mut out, c)?;
+    let flags = random_flags(rows, &mut r, 5)?;
+    let whole = booleans("flag", flags)?;
+    let c = thinned(whole, &mut r)?;
+    push(&mut out, c)?;
+    let words = random_texts(rows, &mut r)?;
+    let whole = texts("word", words)?;
+    let c = thinned(whole, &mut r)?;
+    push(&mut out, c)?;
+    Ok(out)
+}
+
+/// Start the record of an operation.
+fn begin(b: &mut Buffer, name: &[u8], arguments: &[usize])
+    uses alloc
+{
+    b.text("op ");
+    b.text(&name);
+    for i in 0..arguments.len() {
+        b.byte(32);
+        b.uint(arguments[i] as u64);
+    }
+    b.byte(10);
+}
+
+fn put_rows(b: &mut Buffer, rows: &[usize])
+    uses alloc
+{
+    b.text("rows");
+    for i in 0..rows.len() {
+        b.byte(32);
+        b.uint(rows[i] as u64);
+    }
+    b.byte(10);
+}
+
+fn put_result(b: &mut Buffer, t: Result<Table, Error>)
+    uses alloc
+{
+    match t {
+        Ok(u) => put_table(&mut b, &u),
+        Err(_) => b.text("error\n"),
+    }
+}
+
+fn put_column(b: &mut Buffer, c: Result<Column, Error>) -> Result<(), Error>
+    uses alloc
+{
+    match c {
+        Ok(d) => {
+            let mut one: Vec<Column> = vec_new();
+            let rows: usize = d.valid.len();
+            push(&mut one, d)?;
+            let t = Table { rows: rows, columns: one };
+            put_table(&mut b, &t);
+        }
+        Err(_) => b.text("error\n"),
+    }
+    Ok(())
+}
+
+fn wanted(column: usize, what: Aggregate) -> Wanted {
+    Wanted { column: column, what: what, name: vec_new() }
+}
+
+/// Every statistic of `x` and `n`, and those that texts have.
+fn all_statistics() -> Result<Vec<Wanted>, Error>
+    uses alloc
+{
+    let mut w: Vec<Wanted> = vec_new();
+    for c in 0..5usize {
+        push(&mut w, wanted(c, Aggregate::Count))?;
+        push(&mut w, wanted(c, Aggregate::Missing))?;
+        push(&mut w, wanted(c, Aggregate::Distinct))?;
+        push(&mut w, wanted(c, Aggregate::Least))?;
+        push(&mut w, wanted(c, Aggregate::Greatest))?;
+        push(&mut w, wanted(c, Aggregate::First))?;
+        push(&mut w, wanted(c, Aggregate::Last))?;
+        if 1 <= c && c <= 3 {
+            push(&mut w, wanted(c, Aggregate::Sum))?;
+            push(&mut w, wanted(c, Aggregate::Mean))?;
+            push(&mut w, wanted(c, Aggregate::Variance))?;
+            push(&mut w, wanted(c, Aggregate::Deviation))?;
+            push(&mut w, wanted(c, Aggregate::Median))?;
+            push(&mut w, wanted(c, Aggregate::Quantile(0.1)))?;
+        }
+    }
+    Ok(w)
+}
+
+/// Some columns in random order, none twice.
+fn some_columns(r: &mut Rng, width: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires width < 100
+{
+    let n: u64 = below(&mut r, width as u64 + 1);
+    let count: usize = n as usize;
+    if count > width {
+        return Err(Error::Shape);
+    }
+    ml_random::sample(width, count, &mut r)
+}
+
+/// Sort by each of `columns`, in a random direction.
+fn random_keys(columns: &[usize], r: &mut Rng) -> Result<Vec<By>, Error>
+    uses alloc
+{
+    let mut keys: Vec<By> = vec_new();
+    for i in 0..columns.len() {
+        let k: u64 = below(&mut r, 2);
+        push(&mut keys, By { column: columns[i], descending: k == 1 })?;
+    }
+    Ok(keys)
+}
+
+fn put_keys(b: &mut Buffer, keys: &[By])
+    uses alloc
+{
+    b.text("op order");
+    for i in 0..keys.len() {
+        b.byte(32);
+        b.uint(keys[i].column as u64);
+        b.byte(32);
+        b.uint(if keys[i].descending { 1 } else { 0 });
+    }
+    b.byte(10);
+}
+
+fn try_order(b: &mut Buffer, t: &Table, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let columns = some_columns(&mut r, 5)?;
+    let keys = random_keys(&columns, &mut r)?;
+    put_keys(&mut b, &keys);
+    put_table(&mut b, &t);
+    let rows = order(&t, &keys)?;
+    put_rows(&mut b, &rows);
+    Ok(())
+}
+
+fn try_group(b: &mut Buffer, t: &Table, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let columns = some_columns(&mut r, 4)?;
+    begin(&mut b, "group", &columns);
+    put_table(&mut b, &t);
+    let w = all_statistics()?;
+    put_result(&mut b, group_by(&t, &columns, &w));
+    let g = group(&t, &columns)?;
+    put_rows(&mut b, &g.codes);
+    let c: u64 = below(&mut r, 5);
+    let one: [usize; 1] = [c as usize];
+    begin(&mut b, "counts", &one);
+    put_table(&mut b, &t);
+    put_result(&mut b, value_counts(&t, c as usize));
+    Ok(())
+}
+
+/// The kind of a join and its pairs of key columns.
+fn join_arguments(left: usize, a: &[usize], c: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut arguments: Vec<usize> = vec_new();
+    push(&mut arguments, left)?;
+    for i in 0..a.len() {
+        push(&mut arguments, a[i])?;
+        if i < c.len() {
+            push(&mut arguments, c[i])?;
+        }
+    }
+    Ok(arguments)
+}
+
+fn try_join(b: &mut Buffer, t: &Table, u: &Table, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let k: u64 = below(&mut r, 4);
+    let left: u64 = below(&mut r, 2);
+    let how = if left == 1 { Join::Left } else { Join::Inner };
+    let mut a: Vec<usize> = vec_new();
+    let mut c: Vec<usize> = vec_new();
+    if k == 0 {
+        // A category against a text.
+        push(&mut a, 0)?;
+        push(&mut c, 4)?;
+    } else {
+        push(&mut a, k as usize)?;
+        push(&mut c, k as usize)?;
+        push(&mut a, 0)?;
+        push(&mut c, 0)?;
+    }
+    let arguments = join_arguments(left as usize, &a, &c)?;
+    begin(&mut b, "join", &arguments);
+    put_table(&mut b, &t);
+    put_table(&mut b, &u);
+    put_result(&mut b, join(&t, &u, &a, &c, how));
+    let nothing: [usize; 0] = [];
+    begin(&mut b, "append", &nothing);
+    put_table(&mut b, &t);
+    put_table(&mut b, &u);
+    put_result(&mut b, append_rows(&t, &u));
+    Ok(())
+}
+
+fn bits(keep: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..keep.len() {
+        push(&mut out, if keep[i] { 1 } else { 0 })?;
+    }
+    Ok(out)
+}
+
+fn try_rows(b: &mut Buffer, t: &Table, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let keep = random_flags(t.rows, &mut r, 6)?;
+    let arguments = bits(&keep)?;
+    begin(&mut b, "filter", &arguments);
+    put_table(&mut b, &t);
+    put_result(&mut b, filter(&t, &keep));
+    let from: u64 = below(&mut r, 12);
+    let count: u64 = below(&mut r, 12);
+    let part: [usize; 2] = [from as usize, count as usize];
+    begin(&mut b, "slice", &part);
+    put_table(&mut b, &t);
+    put_result(&mut b, slice(&t, part[0], part[1]));
+    let mut places: Vec<usize> = vec_new();
+    for _i in 0..8u32 {
+        let p: u64 = below(&mut r, 30);
+        push(&mut places, p as usize)?;
+    }
+    begin(&mut b, "gather", &places);
+    put_table(&mut b, &t);
+    put_result(&mut b, take_or_missing(&t, &places));
+    let some: [usize; 1] = [t.rows / 2];
+    begin(&mut b, "sample", &some);
+    put_table(&mut b, &t);
+    let drawn = sample(&t, t.rows / 2, &mut r);
+    put_result(&mut b, drawn);
+    Ok(())
+}
+
+/// The numbers of a matrix as a table of one column, and the rows they come from.
+fn put_dense(b: &mut Buffer, d: Result<Dense, Error>) -> Result<(), Error>
+    uses alloc
+{
+    match d {
+        Ok(m) => {
+            let size: [usize; 3] = [m.rows, m.cols, m.affected];
+            put_rows(&mut b, &size);
+            put_rows(&mut b, &m.kept);
+            let cells = copied(&m.data)?;
+            put_column(&mut b, reals("data", cells))
+        }
+        Err(_) => {
+            b.text("error\n");
+            Ok(())
+        }
+    }
+}
+
+/// A copy of one column.
+fn column(t: &Table, i: usize) -> Result<Column, Error>
+    uses alloc
+    requires sound(t)
+    ensures match result {
+        Ok(d) => ml_table::proper(d),
+        Err(_) => true,
+    }
+{
+    if i >= t.columns.len() {
+        return Err(Error::Shape);
+    }
+    copy(&t.columns[i])
+}
+
+fn try_encode(b: &mut Buffer, t: &Table, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+{
+    let colour = column(&t, 0)?;
+    let x = column(&t, 2)?;
+    let word = column(&t, 4)?;
+    let first: u64 = below(&mut r, 2);
+    let hot: [usize; 2] = [if first == 1 { 0 } else { 4 }, first as usize];
+    begin(&mut b, "one_hot", &hot);
+    put_table(&mut b, &t);
+    put_result(&mut b, one_hot(&t, hot[0], first == 1));
+    let mut labels = none();
+    append(&mut labels, "")?;
+    append(&mut labels, "red")?;
+    append(&mut labels, "blue")?;
+    append(&mut labels, "re")?;
+    if first == 1 {
+        let accent: [u8; 3] = [0xc3, 0xa9, 116];
+        append(&mut labels, &accent)?;
+    }
+    begin(&mut b, "ordinal", &hot);
+    put_table(&mut b, &t);
+    let ranks = ordinal(&word, &labels);
+    match ranks {
+        Ok(c) => put_column(&mut b, codes(&c))?,
+        Err(_) => b.text("error\n"),
+    }
+    begin(&mut b, "text", &hot);
+    put_table(&mut b, &t);
+    put_column(&mut b, to_text(&colour))?;
+    for k in 0..6usize {
+        let gaps = if k == 0 {
+            Gaps::Refuse
+        } else if k == 1 {
+            Gaps::Drop
+        } else if k == 2 {
+            Gaps::Mean
+        } else if k == 3 {
+            Gaps::Median
+        } else if k == 4 {
+            Gaps::Fixed(-1.5)
+        } else {
+            Gaps::Keep
+        };
+        let arguments: [usize; 1] = [k];
+        let columns: [usize; 3] = [2, 1, 3];
+        begin(&mut b, "matrix", &arguments);
+        put_table(&mut b, &t);
+        put_dense(&mut b, matrix(&t, &columns, gaps))?;
+        put_column(&mut b, imputed(&x, gaps))?;
+    }
+    Ok(())
+}
+
+fn try_pivot(b: &mut Buffer, t: &Table, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let kept: [usize; 2] = [4, 0];
+    let k: u64 = below(&mut r, 2);
+    let melted: [usize; 2] = [2, 1];
+    let nothing: [usize; 0] = [];
+    begin(&mut b, "longer", &nothing);
+    put_table(&mut b, &t);
+    let long = longer(&t, &kept, &melted, "variable", "value")?;
+    put_table(&mut b, &long);
+    // Rows that agree in the kept columns and the names collide, which has to be refused.
+    let few = slice(&t, 0, if k == 1 { 4 } else { t.rows })?;
+    let by_word: [usize; 1] = [1];
+    begin(&mut b, "wider", &nothing);
+    put_table(&mut b, &few);
+    put_result(&mut b, wider(&few, &by_word, 4, 2));
+    Ok(())
+}
+
+fn round(b: &mut Buffer, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let n: u64 = below(&mut r, 25);
+    let t = random_table(n as usize, &mut r)?;
+    let m: u64 = below(&mut r, 15);
+    let u = random_table(m as usize, &mut r)?;
+    try_order(&mut b, &t, &mut r)?;
+    try_group(&mut b, &t, &mut r)?;
+    try_join(&mut b, &t, &u, &mut r)?;
+    try_rows(&mut b, &t, &mut r)?;
+    try_encode(&mut b, &t, &mut r)?;
+    try_pivot(&mut b, &t, &mut r)
+}
+
+pub fn operations(seed: u64, count: usize) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    if count == 0 {
+        return Ok(vec_new());
+    }
+    let mut r = seeded(seed);
+    for _i in 0..count {
+        round(&mut b, &mut r)?;
+    }
+    b.finish()
+}

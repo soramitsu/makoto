@@ -1,0 +1,67 @@
+// The block readers of iroha_data_model 9df9eeff, before they were rewritten.
+// Only pub was added. The SHA-256 of each function without it is
+//   confidential   a76c401560306cc0092295ad6e0b451e128ed41a4edfc15d45ae2f4217030ac0
+//   option_matches 0c2435c2b60c980836b3caa57b186974bd10275480771062862f0d8cf77d1320
+use payload::Layout;
+
+pub fn confidential(data: &[u8], start: usize, end: usize) -> bool {
+    let mut at = start;
+    let mut i: usize = 0;
+    while i < 5
+        invariant i <= 5
+        decreases 5 - i
+    {
+        let field = match payload::read_field(&data, at, end, Layout::Compact) {
+            Some(f) => f,
+            None => {
+                return false;
+            }
+        };
+        let option = match payload::read_option(&data, field.start, field.end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if option.end != field.end {
+            return false;
+        }
+        if option.tag == 1 {
+            if i == 0 || i == 4 {
+                let mut bytes = [0u8; 32];
+                let next = payload::read_array(
+                    &data,
+                    option.start,
+                    option.end,
+                    Layout::Compact,
+                    &mut bytes,
+                );
+                if next != Some(option.end) {
+                    return false;
+                }
+            } else if option.end - option.start != 4 {
+                return false;
+            }
+        }
+        at = field.end;
+        i += 1;
+    }
+    at == end
+}
+
+pub fn option_matches(prefix: &[u8; 11], length: usize) -> bool {
+    if length == 0 {
+        return false;
+    }
+    if prefix[0] == 0 {
+        return length == 1;
+    }
+    if prefix[0] != 1 {
+        return false;
+    }
+    let end = if length < 11 { length } else { 11 };
+    match payload::read_length(&prefix, 1, end, Layout::Compact) {
+        Some(w) => w.value == (length - w.next) as u64,
+        None => false,
+    }
+}

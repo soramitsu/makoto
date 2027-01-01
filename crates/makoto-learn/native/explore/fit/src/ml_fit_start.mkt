@@ -1,0 +1,171 @@
+use ml_fit_drift::gap;
+use ml_log::ln;
+use ml_real::{INFINITY, clamp, max};
+use ml_stats_quantile::{Method, quantile};
+use ml_stats_weighted::weighted_quantile;
+use ml_sum::{Pair, accumulate_product, total};
+
+const EULER: f64 = 0.5772156649015329;
+
+pub fn starts(family: Family) -> usize {
+    match family {
+        Family::Student => 3,
+        Family::ExtremeValue => 3,
+        Family::Fisher => 3,
+        Family::NegativeBinomial => 3,
+        _ => 1,
+    }
+}
+
+pub fn is_closed(family: Family) -> bool {
+    match family {
+        Family::Normal => true,
+        Family::LogNormal => true,
+        Family::Exponential => true,
+        Family::Poisson => true,
+        Family::Binomial(_) => true,
+        Family::Geometric => true,
+        Family::InverseGaussian => true,
+        Family::Gamma => false,
+        _ => false,
+    }
+}
+
+fn weight(w: &[f64], i: usize) -> f64 {
+    if i < w.len() { w[i] } else { 1.0 }
+}
+
+/// The transformations of a number whose means are needed.
+#[derive(Copy)]
+enum Of {
+    Itself,
+    /// The square of the difference from the number.
+    Square(f64),
+    /// `r - 1 - ln r` for the quotient `r` by the number.
+    Surplus(f64),
+    /// `(x / m - 1)^2 / x`.
+    Inverse(f64),
+    Logarithm,
+    SquareOfLogarithm(f64),
+}
+
+fn changed(x: f64, of: Of) -> f64 {
+    match of {
+        Of::Itself => x,
+        Of::Square(m) => (x - m) * (x - m),
+        Of::Surplus(m) => {
+            let d = (x - m) / m;
+            if d > -0.5 { gap(d) } else { d - ln(x / m) }
+        }
+        Of::Inverse(m) => (x - m) / m * ((x - m) / m) / x,
+        Of::Logarithm => ln(x),
+        Of::SquareOfLogarithm(m) => (ln(x) - m) * (ln(x) - m),
+    }
+}
+
+fn mean(z: &[f64], w: &[f64], of: Of) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..z.len() {
+        let c = weight(&w, i);
+        accumulate_product(&mut s, c, changed(z[i], of));
+        accumulate_product(&mut all, c, 1.0);
+    }
+    total(s) / total(all)
+}
+
+fn quarter(z: &[f64], w: &[f64], p: f64) -> Result<f64, Error>
+    uses alloc
+{
+    if w.len() == z.len() { weighted_quantile(&z, &w, p) } else { quantile(&z, p, Method::Linear) }
+}
+
+/// The median and half of the distance between the quartiles, or a mean distance if that is 0.
+fn quartiles(z: &[f64], w: &[f64]) -> Result<[f64; 2], Error>
+    uses alloc
+{
+    let low = quarter(&z, &w, 0.25)?;
+    let middle = quarter(&z, &w, 0.5)?;
+    let high = quarter(&z, &w, 0.75)?;
+    let half = 0.5 * (high - low);
+    if half > 0.0 {
+        return Ok([middle, half]);
+    }
+    Ok([middle, 0.1 * f64_sqrt(mean(&z, &w, Of::Square(middle)))])
+}
+
+fn pick(which: usize, a: f64, b: f64, c: f64) -> f64 {
+    if which == 0 { a } else if which == 1 { b } else { c }
+}
+
+/// The start of the families with a location and a scale.
+fn located(family: Family, z: &[f64], w: &[f64], which: usize) -> Result<[f64; 3], Error>
+    uses alloc
+{
+    let m = mean(&z, &w, Of::Itself);
+    let s = f64_sqrt(mean(&z, &w, Of::Square(m)));
+    let g = 0.7796968012336761 * s;
+    match family {
+        Family::Cauchy => {
+            let q = quartiles(&z, &w)?;
+            Ok([q[0], q[1], 0.0])
+        }
+        Family::Student => {
+            let q = quartiles(&z, &w)?;
+            Ok([q[0], 1.4 * q[1], pick(which, 4.0, 1.0, 40.0)])
+        }
+        Family::Logistic => Ok([m, 0.5513288954217921 * s, 0.0]),
+        Family::Gumbel => Ok([m - EULER * g, g, 0.0]),
+        Family::GumbelSmallest => Ok([m + EULER * g, g, 0.0]),
+        Family::Weibull => Ok([m + EULER * g, g, 0.0]),
+        Family::ExtremeValue => Ok([m - EULER * g, g, pick(which, 0.0, -0.2, 0.2)]),
+        _ => Ok([m, s, 0.0]),
+    }
+}
+
+fn beta(m: f64, v: f64) -> [f64; 3] {
+    let t = clamp(m * (1.0 - m) / v - 1.0, 1e-2, 1e8);
+    [max(m * t, 1e-3), max((1.0 - m) * t, 1e-3), 0.0]
+}
+
+/// From the mean and the variance of the logarithm.
+fn fisher(z: &[f64], w: &[f64], which: usize) -> [f64; 3] {
+    let m = mean(&z, &w, Of::Logarithm);
+    let v = max(mean(&z, &w, Of::SquareOfLogarithm(m)), 1e-8);
+    if which > 0 {
+        return [pick(which, 4.0, 2.0, 20.0) / v, pick(which, 4.0, 20.0, 2.0) / v, 0.0];
+    }
+    let a = max(0.5 * v - m, 0.05 * v);
+    let b = max(0.5 * v + m, 0.05 * v);
+    [2.0 / a, 2.0 / b, 0.0]
+}
+
+fn gamma(z: &[f64], w: &[f64], m: f64) -> [f64; 3] {
+    let s = mean(&z, &w, Of::Surplus(m));
+    [clamp((3.0 - s + f64_sqrt((s - 3.0) * (s - 3.0) + 24.0 * s)) / (12.0 * s), 1e-8, 1e8), m, 0.0]
+}
+
+fn negative_binomial(m: f64, v: f64, which: usize) -> [f64; 3] {
+    let r = if v > m { m * m / (v - m) } else { 100.0 * m };
+    [clamp(r * pick(which, 1.0, 0.1, 10.0), 1e-6, 1e8), m, 0.0]
+}
+
+pub fn start(family: Family, z: &[f64], w: &[f64], which: usize) -> Result<[f64; 3], Error> {
+    if z.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let m = mean(&z, &w, Of::Itself);
+    match family {
+        Family::Exponential => Ok([m, 0.0, 0.0]),
+        Family::Poisson => Ok([m, 0.0, 0.0]),
+        Family::Geometric => Ok([m, 0.0, 0.0]),
+        Family::ChiSquared => Ok([clamp(m, 1e-3, 1e8), 0.0, 0.0]),
+        Family::Binomial(n) => Ok([m / (n as% f64 - m), 0.0, 0.0]),
+        Family::Gamma => Ok(gamma(&z, &w, m)),
+        Family::Beta => Ok(beta(m, mean(&z, &w, Of::Square(m)))),
+        Family::Fisher => Ok(fisher(&z, &w, which)),
+        Family::InverseGaussian => Ok([m, 1.0 / mean(&z, &w, Of::Inverse(m)), 0.0]),
+        Family::NegativeBinomial => Ok(negative_binomial(m, mean(&z, &w, Of::Square(m)), which)),
+        _ => located(family, &z, &w, which),
+    }
+}

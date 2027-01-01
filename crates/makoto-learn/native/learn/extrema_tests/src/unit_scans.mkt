@@ -1,0 +1,653 @@
+use learn_extrema_bounded::search;
+use learn_extrema_calibration::{Calibration, Histogram, calibrate, hit_probability};
+use learn_extrema_excursion::{ExcursionSink, excursions};
+use learn_extrema_lines::{listed, same_claim};
+use learn_extrema_types::{Claim, Reader, StopReason, score};
+use learn_extrema_window::{WindowSink, windows};
+use learn_failure::put;
+use ml_exp::exp;
+use ml_text::equal;
+use learn_extrema_tape::{Tape, flat, tape};
+
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+fn way(i: usize) -> Direction {
+    if i == 0 { Direction::Max } else { Direction::Min }
+}
+
+fn near(a: f64, b: f64, within: f64) -> bool {
+    a - b < within && b - a < within
+}
+
+fn in_order(times: &[usize], n: usize) -> bool {
+    if times.len() != n {
+        return false;
+    }
+    for i in 0..n {
+        if times[i] != i {
+            return false;
+        }
+    }
+    true
+}
+
+/// Digit `t` of a number in base 3.
+fn digit(code: usize, t: usize) -> usize
+    ensures result < 3
+{
+    let mut rest: usize = code;
+    for _ in 0..t {
+        rest = rest / 3;
+    }
+    rest % 3
+}
+
+// The file `window/tests.rs`.
+
+fn wide(code: usize, t: usize) -> u16 {
+    let d: usize = digit(code, t);
+    if d == 0 { 0 } else if d == 1 { 120 } else { 256 }
+}
+
+/// The extrema of a window by a scan, with the earliest of equal counts.
+fn scanned(code: usize, start: usize, width: usize) -> WindowExtrema {
+    let here = Observation { time: start, count: wide(code, start) };
+    let mut w = WindowExtrema { start: start, min: here, max: here };
+    for i in 0..width {
+        let t: usize = start +% i;
+        let x = Observation { time: t, count: wide(code, t) };
+        if x.count < w.min.count {
+            w.min = x;
+        }
+        if x.count > w.max.count {
+            w.max = x;
+        }
+    }
+    w
+}
+
+impl WindowSink for Windows {
+    fn window(&mut self, w: WindowExtrema) -> Result<(), Failure>
+        uses io, alloc
+    {
+        self.good = self.good && w == scanned(self.code, self.next, self.width);
+        self.next = self.next +% 1;
+        self.last = w.start;
+        Ok(())
+    }
+}
+
+fn watch(code: usize, len: usize, width: usize) -> Windows {
+    Windows { code: code, len: len, width: width, next: 0, last: 0, good: true }
+}
+
+fn all_windows(r: &mut Report, code: usize, len: usize, width: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for t in 0..len {
+        put(&mut row, wide(code, t))?;
+    }
+    let mut t = tape(&row)?;
+    let mut w = watch(code, len, width);
+    windows(len, width, &mut t, &mut w)?;
+    r.expect("each time once in order", in_order(&t.times, len));
+    r.expect("each window", w.next +% width == len +% 1);
+    r.expect("the extrema of a scan", w.good);
+    Ok(())
+}
+
+fn all_widths_match_scans_with_earliest_ties(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let codes = [1usize, 3, 9, 27, 81, 243, 729];
+    for len in 1..7usize {
+        for code in 0..codes[len] {
+            for width in 1..len + 1 {
+                all_windows(&mut r, code, len, width)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn no_window(r: &mut Report, len: usize, width: usize)
+    uses io, alloc
+{
+    let mut t = flat(1);
+    let mut w = watch(0, len, width);
+    let got = windows(len, width, &mut t, &mut w);
+    r.expect("refused dimensions", failed(&got) && t.times.len() == 0 && w.next == 0);
+}
+
+fn invalid_dimensions_fail_before_reading(r: &mut Report)
+    uses io, alloc
+{
+    no_window(&mut r, 0, 0);
+    no_window(&mut r, 0, 1);
+    no_window(&mut r, 3, 0);
+    no_window(&mut r, 3, 4);
+}
+
+/// Whether a text holds `257`.
+fn names_257(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if s.len() - i >= 3 && s[i] == 50 && s[i + 1] == 53 && s[i + 2] == 55 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a result is the failure that a fault of the tape causes.
+fn faulty(r: &Result<(), Failure>, fault: Option<u16>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => match fault {
+            Some(_) => names_257(&f.text),
+            None => equal(&f.text, "offline"),
+        },
+    }
+}
+
+fn broken_windows(r: &mut Report, fault: Option<u16>)
+    uses io, alloc
+{
+    let mut t = flat(100);
+    t.good = 3;
+    t.fault = fault;
+    let mut w = watch(0, 8, 2);
+    let got = windows(8, 2, &mut t, &mut w);
+    r.expect("the failure", faulty(&got, fault) && t.times.len() == 4);
+    r.expect("two complete windows", w.next == 2 && w.last == 1);
+}
+
+fn read_failure_preserves_only_completed_windows(r: &mut Report)
+    uses io, alloc
+{
+    broken_windows(&mut r, None);
+    broken_windows(&mut r, Some(257));
+}
+
+fn huge_width_does_not_preallocate(r: &mut Report)
+    uses io, alloc
+{
+    let mut t = flat(128);
+    t.good = 3;
+    let mut w = watch(0, 8, 2);
+    let got = windows(usize::MAX, usize::MAX, &mut t, &mut w);
+    r.expect("only the read fails", faulty(&got, None) && w.next == 0);
+}
+
+// The tests in `excursion.rs`.
+
+/// Run `i` of three with scores 256 256 100, 100 and 101 102, and the threshold 100.
+fn expected_run(direction: Direction, i: usize) -> Excursion {
+    if i == 0 {
+        let best = Observation { time: 0, count: score(direction, 256) };
+        return Excursion { start: 0, end: 3, best: best, excess: 312 };
+    }
+    if i == 1 {
+        let best = Observation { time: 4, count: score(direction, 100) };
+        return Excursion { start: 4, end: 5, best: best, excess: 0 };
+    }
+    let best = Observation { time: 8, count: score(direction, 102) };
+    Excursion { start: 7, end: 9, best: best, excess: 3 }
+}
+
+impl ExcursionSink for Runs {
+    fn excursion(&mut self, e: Excursion) -> Result<(), Failure>
+        uses io, alloc
+    {
+        self.good = self.good
+            && (if self.which < 2 {
+                e == expected_run(way(self.which), self.next)
+            } else {
+                self.which == 2 && e.start == 0 && e.end == 1
+            });
+        self.next = self.next +% 1;
+        Ok(())
+    }
+}
+
+fn reflected(direction: Direction, scores: &[u16]) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for i in 0..scores.len() {
+        put(&mut row, if scores[i] <= 256 { score(direction, scores[i]) } else { scores[i] })?;
+    }
+    Ok(row)
+}
+
+fn runs_touching_the_edges_include_ties_and_preserve_the_first_best(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let scores = listed("256 256 100 99 100 80 80 101 102")?;
+    for d in 0..2usize {
+        let direction = way(d);
+        let row = reflected(direction, &scores)?;
+        let mut t = tape(&row)?;
+        let mut w = Runs { which: d, next: 0, good: true };
+        excursions(9, direction, score(direction, 100), &mut t, &mut w)?;
+        r.expect("each time once in order", in_order(&t.times, 9));
+        r.expect("the three runs", w.next == 3 && w.good);
+    }
+    Ok(())
+}
+
+fn no_run(r: &mut Report, len: usize, threshold: u16)
+    uses io, alloc
+{
+    let mut t = flat(1);
+    let mut w = Runs { which: 2, next: 0, good: true };
+    let got = excursions(len, Direction::Max, threshold, &mut t, &mut w);
+    r.expect("refused settings", failed(&got) && t.times.len() == 0 && w.next == 0);
+}
+
+fn invalid_settings_and_read_errors_do_not_emit_partial_runs(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    no_run(&mut r, 0, 100);
+    no_run(&mut r, 100, 257);
+    let row = listed("80 120 80")?;
+    for i in 0..2usize {
+        let mut t = tape(&row)?;
+        t.good = 3;
+        t.fault = if i == 0 { None } else { Some(257) };
+        let mut w = Runs { which: 2, next: 0, good: true };
+        let got = excursions(6, Direction::Min, 100, &mut t, &mut w);
+        r.expect("the failure", failed(&got) && t.times.len() == 4);
+        r.expect("only the complete run", w.next == 1 && w.good);
+    }
+    Ok(())
+}
+
+// The file `calibration/tests.rs`.
+
+fn bins(a: usize, x: usize, b: usize, y: usize, c: usize, z: usize) -> Histogram {
+    let mut h: Histogram = [0usize; 257];
+    if a < 257 && b < 257 && c < 257 {
+        h[a] = x;
+        h[b] = y;
+        h[c] = z;
+    }
+    h
+}
+
+fn two(a: usize, x: usize, b: usize, y: usize) -> Histogram {
+    bins(a, x, b, y, b, y)
+}
+
+fn turned(h: &Histogram) -> Histogram {
+    let mut out: Histogram = [0usize; 257];
+    for i in 0..257usize {
+        out[i] = h[256 - i];
+    }
+    out
+}
+
+fn fit(d: Direction, h: Histogram, budget: usize, p: f64) -> Result<Calibration, Failure>
+    uses alloc
+{
+    let training = [h];
+    calibrate(d, &training, budget, p)
+}
+
+fn threshold_is(r: &mut Report, d: Direction, h: Histogram, budget: usize, p: f64, t: u16)
+    uses io, alloc
+{
+    let got = fit(d, h, budget, p);
+    let same: bool = match got {
+        Ok(rule) => rule.threshold == t,
+        Err(_) => false,
+    };
+    r.expect("the threshold", same);
+}
+
+fn a_short_recording_can_constrain_the_threshold_in_either_direction(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let short = bins(10, 1, 130, 3, 220, 1);
+    let long = two(256, 1000, 256, 1000);
+    let training = [short, long];
+    let rule = calibrate(Direction::Max, &training, 1, 0.8)?;
+    let other = [turned(&long), turned(&short)];
+    let min = calibrate(Direction::Min, &other, 1, 0.8)?;
+    r.expect("thresholds", rule.threshold == 130 && min.threshold == 126);
+    if rule.recordings.len() == 2 && min.recordings.len() == 2 {
+        let a = rule.recordings[0];
+        let b = rule.recordings[1];
+        r.expect("four of five", a.qualifying == 4 && a.hit_probability == 0.8);
+        r.expect("a certain hit", b.hit_probability == 1.0);
+        let x = min.recordings[1];
+        let y = min.recordings[0];
+        r.expect("the short one turned", x.length == a.length && x.qualifying == a.qualifying);
+        r.expect("the long one turned", y.length == b.length && y.qualifying == b.qualifying);
+        r.expect(
+            "equal numbers",
+            x.hit_probability == a.hit_probability
+                && x.expected_calls == a.expected_calls
+                && y.hit_probability == b.hit_probability
+                && y.expected_calls == b.expected_calls,
+        );
+    } else {
+        r.expect("two rows each", false);
+    }
+    Ok(())
+}
+
+fn accepts_an_inclusive_probability_boundary(r: &mut Report)
+    uses io, alloc
+{
+    // Four of twenty triples miss both high readings.
+    threshold_is(&mut r, Direction::Max, two(10, 4, 200, 2), 3, 0.8, 200);
+    threshold_is(&mut r, Direction::Max, two(10, 4, 200, 2), 3, 0.81, 10);
+}
+
+fn held_out_probabilities_and_calls_include_misses(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rule = fit(Direction::Max, two(100, 1, 100, 1), 2, 0.95)?;
+    r.expect("the threshold", rule.threshold == 100);
+    let new = two(99, 3, 100, 2);
+    let held_out = rule.evaluate(&new)?;
+    // Of ten pairs, three have no hit. Three out of five first calls miss.
+    r.expect("hits", near(held_out.hit_probability, 0.7, 1e-15));
+    r.expect("calls", near(held_out.expected_calls, 1.6, 1e-15));
+    let other = two(99, 10, 99, 10);
+    let missed = rule.evaluate(&other)?;
+    r.expect("no hit", missed.hit_probability == 0.0);
+    r.expect("the whole budget", missed.expected_calls == 2.0);
+    Ok(())
+}
+
+fn certainty_requires_a_forced_hit_even_when_misses_round_away(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let row = two(10, 100, 200, 100);
+    threshold_is(&mut r, Direction::Min, row, 100, 1.0, 200);
+    threshold_is(&mut r, Direction::Min, row, 101, 1.0, 10);
+    let full = fit(Direction::Max, two(0, 4, 256, 1), usize::MAX, 1.0)?;
+    r.expect("the whole row", full.threshold == 256 && full.recordings.len() == 1);
+    if full.recordings.len() == 1 {
+        r.expect("three calls", full.recordings[0].expected_calls == 3.0);
+    }
+    Ok(())
+}
+
+fn refused(r: &mut Report, training: &[Histogram], budget: usize, p: f64)
+    uses io, alloc
+{
+    let got = calibrate(Direction::Max, &training, budget, p);
+    r.expect("refused", failed(&got));
+}
+
+fn rejects_invalid_inputs(r: &mut Report)
+    uses io, alloc
+{
+    let row = two(0, 1, 0, 1);
+    let none: Vec<Histogram> = vec_new();
+    refused(&mut r, &none, 1, 0.5);
+    let empty: Histogram = [0usize; 257];
+    let mixed = [row, empty];
+    refused(&mut r, &mixed, 1, 0.5);
+    let huge = [two(0, usize::MAX, 1, 1)];
+    refused(&mut r, &huge, 1, 0.5);
+    let one = [row];
+    refused(&mut r, &one, 0, 0.5);
+    refused(&mut r, &one, 1, 0.0);
+    refused(&mut r, &one, 1, -1.0);
+    refused(&mut r, &one, 1, 1.1);
+    refused(&mut r, &one, 1, 0.0 / 0.0);
+}
+
+fn hits(n: usize, k: usize, budget: usize) -> f64 {
+    if k <= n { hit_probability(n, k, budget) } else { 2.0 }
+}
+
+fn direct(r: &mut Report, n: usize, k: usize, budget: usize)
+    uses io
+{
+    let mut miss: f64 = 1.0;
+    for i in 0..k {
+        miss = miss * (1.0 - (budget as% f64) / ((n -% i) as% f64));
+    }
+    r.expect("the product", near(hits(n, k, budget), 1.0 - miss, 1e-12));
+}
+
+fn large_histograms_agree_with_the_direct_product(r: &mut Report)
+    uses io
+{
+    direct(&mut r, 1000000, 3000, 1024);
+    direct(&mut r, 10000000000, 70000, 100000);
+    r.expect(
+        "a Poisson limit",
+        near(hits(usize::MAX, 4294967296, 4294967296), 1.0 - exp(-1.0), 1e-9),
+    );
+}
+
+// The file `bounded/tests.rs`.
+
+fn gap_between(a: usize, b: usize) -> usize {
+    if a > b { a - b } else { b - a }
+}
+
+/// The score of time `t` in the row of an envelope.
+fn scored(e: &Envelope, t: usize) -> u16
+    ensures result <= 256
+{
+    let count: u16 = 127 + (digit(e.code, t) as u16);
+    score(if e.largest { Direction::Max } else { Direction::Min }, count)
+}
+
+/// The best score that time `t` can have, after the readings so far.
+fn bound(e: &Envelope, t: usize) -> usize {
+    let mut least: usize = 256;
+    for s in 0..8usize {
+        if s < e.len && (e.seen >> (s as u32)) & 1 == 1 {
+            let b: usize = (scored(&e, s) as usize) +% e.change *% gap_between(s, t);
+            if b < least {
+                least = b;
+            }
+        }
+    }
+    least
+}
+
+fn highest(e: &Envelope) -> usize {
+    let mut top: usize = 0;
+    for t in 0..e.len {
+        let b: usize = bound(&e, t);
+        if b > top {
+            top = b;
+        }
+    }
+    top
+}
+
+fn visit(e: &mut Envelope, time: usize) -> u16 {
+    if time >= e.len || time >= 8 {
+        e.good = false;
+        return 0;
+    }
+    let bit: u64 = 1u64 <<% (time as u32);
+    e.good = e.good && bound(&e, time) == highest(&e) && e.seen & bit == 0;
+    let s: u16 = scored(&e, time);
+    if e.calls == 0 || s > scored(&e, e.best) {
+        e.best = time;
+    }
+    e.seen = e.seen | bit;
+    e.calls = e.calls +% 1;
+    127 + (digit(e.code, time) as u16)
+}
+
+impl Reader for Envelope {
+    fn read(&mut self, time: usize) -> Result<u16, Failure>
+        uses io, alloc
+    {
+        let count: u16 = visit(&mut self, time);
+        Ok(count)
+    }
+}
+
+fn check_envelope(r: &mut Report, fresh: Envelope, budget: usize, gap: u16) -> Result<(), Failure>
+    uses io, alloc
+{
+    let len: usize = fresh.len;
+    if len == 0 || fresh.change > 256 {
+        return Ok(());
+    }
+    let mut e = fresh;
+    let direction = if e.largest { Direction::Max } else { Direction::Min };
+    let change: u16 = fresh.change as u16;
+    let got = search(len, direction, budget, change, gap, &mut e)?;
+    r.expect("each probe at the highest bound", e.good);
+    let count: u16 = 127 + (digit(e.code, e.best) as u16);
+    r.expect("the best", got.best == Observation { time: e.best, count: count });
+    let left: usize = highest(&e) -% (scored(&e, e.best) as usize);
+    r.expect("calls", got.calls == e.calls && got.calls <= budget && got.uniform_calls == 0);
+    r.expect("the gap", same_claim(got.claim, Claim::Deterministic { gap: left as% u16 }));
+    let stop: StopReason = if got.calls == len {
+        StopReason::Exhausted
+    } else if left <= (gap as usize) {
+        StopReason::GapCertified
+    } else {
+        StopReason::BudgetReached
+    };
+    r.expect("the reason", got.stop == stop);
+    r.expect("a spent budget", stop != StopReason::BudgetReached || got.calls == budget);
+    Ok(())
+}
+
+/// The largest difference of neighbors in row `code`.
+fn largest_change(code: usize, len: usize) -> usize {
+    let mut most: usize = 0;
+    for i in 1..(if len > 1 { len } else { 1 }) {
+        let d: usize = gap_between(digit(code, i), digit(code, i - 1));
+        if d > most {
+            most = d;
+        }
+    }
+    most
+}
+
+fn heap_matches_the_full_envelope_on_small_recordings(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let codes = [1usize, 3, 9, 27, 81, 243];
+    for len in 1..6usize {
+        for code in 0..codes[len] {
+            let e = Envelope {
+                code: code,
+                len: len,
+                largest: true,
+                change: largest_change(code, len),
+                seen: 0,
+                calls: 0,
+                best: 0,
+                good: true,
+            };
+            for k in 0..len * 6 {
+                let mut fresh = e;
+                fresh.largest = k % 2 == 0;
+                check_envelope(&mut r, fresh, k / 6 + 1, (k / 2 % 3) as u16)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sparse_bounds_do_not_overflow_long_recordings(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut t = flat(100);
+    let still = search(usize::MAX, Direction::Min, 3, 0, 0, &mut t)?;
+    r.expect("one call", still.calls == 1 && still.stop == StopReason::GapCertified);
+    r.expect("certain", same_claim(still.claim, Claim::Deterministic { gap: 0 }));
+    let sparse = search(usize::MAX, Direction::Min, 3, 256, 0, &mut t)?;
+    r.expect("three calls", sparse.calls == 3 && sparse.stop == StopReason::BudgetReached);
+    r.expect("a gap", same_claim(sparse.claim, Claim::Deterministic { gap: 100 }));
+    Ok(())
+}
+
+/// Whether a text holds `per-tick change`.
+fn names_change(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if s.len() - i >= 15 && equal(&s[i..i + 15], "per-tick change") {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_inconsistent_changes_even_at_a_physical_limit(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for d in 0..2usize {
+        let direction = way(d);
+        for e in 0..2usize {
+            let extreme: u16 = if e == 0 { 0 } else { 256 };
+            let row = [extreme, 128, extreme];
+            let mut t = tape(&row)?;
+            let got = search(3, direction, 3, 1, 0, &mut t);
+            let named: bool = match got {
+                Ok(_) => false,
+                Err(f) => names_change(&f.text),
+            };
+            r.expect("an inconsistent change", named);
+        }
+        let mut t = flat(score(direction, 256));
+        let got = search(3, direction, 3, 1, 0, &mut t)?;
+        r.expect("one call", got.calls == 1 && got.stop == StopReason::PhysicalLimit);
+        r.expect("at the limit", same_claim(got.claim, Claim::Deterministic { gap: 0 }));
+    }
+    Ok(())
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    all_widths_match_scans_with_earliest_ties(&mut r)?;
+    invalid_dimensions_fail_before_reading(&mut r);
+    read_failure_preserves_only_completed_windows(&mut r);
+    huge_width_does_not_preallocate(&mut r);
+    runs_touching_the_edges_include_ties_and_preserve_the_first_best(&mut r)?;
+    invalid_settings_and_read_errors_do_not_emit_partial_runs(&mut r)?;
+    a_short_recording_can_constrain_the_threshold_in_either_direction(&mut r)?;
+    accepts_an_inclusive_probability_boundary(&mut r);
+    held_out_probabilities_and_calls_include_misses(&mut r)?;
+    certainty_requires_a_forced_hit_even_when_misses_round_away(&mut r)?;
+    rejects_invalid_inputs(&mut r);
+    large_histograms_agree_with_the_direct_product(&mut r);
+    heap_matches_the_full_envelope_on_small_recordings(&mut r)?;
+    sparse_bounds_do_not_overflow_long_recordings(&mut r)?;
+    reject_inconsistent_changes_even_at_a_physical_limit(&mut r)
+}
+
+pub fn scan_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        all(&mut r)?;
+    }
+    Ok(run)
+}

@@ -1,0 +1,371 @@
+use ml_matrix::{assemble, is_valid};
+use ml_sum::sum;
+use ml_vec::{filled, product, push, row_fits};
+
+pub fn is_even(t: &Tree) -> bool {
+    let n = t.feature.len();
+    n > 0
+        && t.threshold.len() == n
+        && t.missing_left.len() == n
+        && t.left.len() == n
+        && t.right.len() == n
+        && t.rows.len() == n
+        && t.weight.len() == n
+        && t.impurity.len() == n
+        && t.decrease.len() == n
+        && t.value.len() as u128 == (n as u128) * (t.outputs as u128)
+}
+
+pub fn nodes(t: &Tree) -> usize {
+    t.feature.len()
+}
+
+fn count_leaves(feature: &[usize]) -> usize
+    ensures result <= feature.len()
+{
+    let mut n: usize = 0;
+    for i in 0..feature.len()
+        invariant n <= i
+    {
+        if feature[i] == LEAF {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+pub fn leaves(t: &Tree) -> usize {
+    count_leaves(&t.feature)
+}
+
+/// Set the depth of the children of every node. They come after it.
+fn deepen(left: &[usize], right: &[usize], depths: &mut [usize]) -> usize
+    requires left.len() == depths.len() && right.len() == depths.len()
+{
+    let n = depths.len();
+    let mut most: usize = 0;
+    for i in 0..n {
+        let d = depths[i];
+        if d > most {
+            most = d;
+        }
+        if left[i] > i && left[i] < n {
+            depths[left[i]] = d +% 1;
+        }
+        if right[i] > i && right[i] < n {
+            depths[right[i]] = d +% 1;
+        }
+    }
+    most
+}
+
+pub fn depth(t: &Tree) -> Result<usize, Error> {
+    if !is_even(&t) {
+        return Err(Error::Shape);
+    }
+    let mut depths = filled(t.feature.len(), 0usize)?;
+    let most = deepest(&t.left, &t.right, &mut depths);
+    Ok(most)
+}
+
+fn deepest(left: &[usize], right: &[usize], depths: &mut [usize]) -> usize {
+    if left.len() != depths.len() || right.len() != depths.len() {
+        return 0;
+    }
+    deepen(&left, &right, &mut depths)
+}
+
+/// The leaf of a row, over the vectors of a tree. The lengths are compared once. After that the
+/// one test on the column covers a leaf and a short row.
+fn walk(
+    feature: &[usize],
+    threshold: &[f64],
+    missing_left: &[bool],
+    left: &[usize],
+    right: &[usize],
+    row: &[f64],
+) -> usize
+    ensures feature.len() > 0 ==> result < feature.len()
+{
+    let n = feature.len();
+    if n == 0 || threshold.len() != n || missing_left.len() != n {
+        return 0;
+    }
+    if left.len() != n || right.len() != n {
+        return 0;
+    }
+    let mut at: usize = 0;
+    while feature[at] < row.len()
+        invariant at < n
+        decreases n - at
+    {
+        let v = row[feature[at]];
+        let next = if v <= threshold[at] || (v != v && missing_left[at]) {
+            left[at]
+        } else {
+            right[at]
+        };
+        if next <= at || next >= n {
+            return at;
+        }
+        at = next;
+    }
+    at
+}
+
+pub fn leaf_of(t: &Tree, row: &[f64]) -> usize {
+    walk(&t.feature, &t.threshold, &t.missing_left, &t.left, &t.right, &row)
+}
+
+fn walk_rows(
+    feature: &[usize],
+    threshold: &[f64],
+    missing_left: &[bool],
+    left: &[usize],
+    right: &[usize],
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    out: &mut [usize],
+)
+    requires data.len() == rows * cols && out.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        out[i] = walk(
+            &feature,
+            &threshold,
+            &missing_left,
+            &left,
+            &right,
+            &data[i * cols..i * cols + cols],
+        );
+    }
+}
+
+fn fits(t: &Tree, x: &Matrix) -> bool
+    ensures result ==> x.data.len() == x.rows * x.cols
+    ensures result ==> t.value.len() == t.feature.len() * t.outputs
+    ensures result ==> t.feature.len() > 0
+{
+    is_valid(&x) && is_even(&t) && x.cols == t.features
+}
+
+pub fn reached(t: &Tree, x: &Matrix) -> Result<Vec<usize>, Error> {
+    if !fits(&t, &x) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(x.rows, 0usize)?;
+    walk_rows(
+        &t.feature,
+        &t.threshold,
+        &t.missing_left,
+        &t.left,
+        &t.right,
+        &x.data,
+        x.rows,
+        x.cols,
+        &mut out,
+    );
+    Ok(out)
+}
+
+/// `to = to + from`.
+fn add(from: &[f64], to: &mut [f64])
+    requires from.len() == to.len()
+{
+    for c in 0..to.len() {
+        to[c] = to[c] + from[c];
+    }
+}
+
+fn add_rows(
+    feature: &[usize],
+    threshold: &[f64],
+    missing_left: &[bool],
+    left: &[usize],
+    right: &[usize],
+    value: &[f64],
+    outputs: usize,
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    sums: &mut [f64],
+)
+    requires value.len() == feature.len() * outputs && feature.len() > 0
+    requires data.len() == rows * cols && sums.len() == rows * outputs
+{
+    let n = feature.len();
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+            row_fits(i as int, rows as int, outputs as int);
+        }
+        let at = walk(
+            &feature,
+            &threshold,
+            &missing_left,
+            &left,
+            &right,
+            &data[i * cols..i * cols + cols],
+        );
+        proof {
+            row_fits(at as int, n as int, outputs as int);
+        }
+        add(
+            &value[at * outputs..at * outputs + outputs],
+            &mut sums[i * outputs..i * outputs + outputs],
+        );
+    }
+}
+
+fn holds(length: usize, rows: usize, cols: usize) -> bool
+    ensures result == (length == rows * cols)
+{
+    length as u128 == (rows as u128) * (cols as u128)
+}
+
+pub fn add_values(t: &Tree, x: &Matrix, sums: &mut [f64]) -> Result<(), Error> {
+    if !fits(&t, &x) {
+        return Err(Error::Shape);
+    }
+    if !holds(sums.len(), x.rows, t.outputs) {
+        return Err(Error::Shape);
+    }
+    add_rows(
+        &t.feature,
+        &t.threshold,
+        &t.missing_left,
+        &t.left,
+        &t.right,
+        &t.value,
+        t.outputs,
+        &x.data,
+        x.rows,
+        x.cols,
+        &mut sums,
+    );
+    Ok(())
+}
+
+pub fn predict(t: &Tree, x: &Matrix) -> Result<Matrix, Error> {
+    match product(x.rows, t.outputs) {
+        Some(size) => {
+            let mut sums = filled(size, 0.0)?;
+            add_values(&t, &x, &mut sums)?;
+            Ok(assemble(sums, x.rows, t.outputs))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// The position of the largest element, the first among equals.
+fn position(p: &[f64]) -> usize {
+    let mut at: usize = 0;
+    let mut most = -1.0 / 0.0;
+    for c in 0..p.len() {
+        if p[c] > most {
+            most = p[c];
+            at = c;
+        }
+    }
+    at
+}
+
+fn largest_rows(p: &[f64], rows: usize, cols: usize, out: &mut [usize])
+    requires p.len() == rows * cols && out.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        out[i] = position(&p[i * cols..i * cols + cols]);
+    }
+}
+
+pub fn largest(p: &Matrix) -> Result<Vec<usize>, Error> {
+    if !is_valid(&p) {
+        return Err(Error::Shape);
+    }
+    if p.cols == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(p.rows, 0usize)?;
+    largest_rows(&p.data, p.rows, p.cols, &mut out);
+    Ok(out)
+}
+
+fn steps(
+    feature: &[usize],
+    threshold: &[f64],
+    missing_left: &[bool],
+    left: &[usize],
+    right: &[usize],
+    row: &[f64],
+) -> Result<Vec<Step>, Error>
+    uses alloc
+    requires threshold.len() == feature.len() && missing_left.len() == feature.len()
+    requires left.len() == feature.len() && right.len() == feature.len() && feature.len() > 0
+{
+    let n = feature.len();
+    let mut out: Vec<Step> = vec_new();
+    let mut at: usize = 0;
+    while feature[at] < row.len()
+        invariant at < n
+        decreases n - at
+    {
+        let v = row[feature[at]];
+        let goes = v <= threshold[at] || (v != v && missing_left[at]);
+        let step = Step {
+            node: at,
+            feature: feature[at],
+            value: v,
+            threshold: threshold[at],
+            left: goes,
+        };
+        push(&mut out, step)?;
+        let next = if goes { left[at] } else { right[at] };
+        if next <= at || next >= n {
+            return Err(Error::Shape);
+        }
+        at = next;
+    }
+    Ok(out)
+}
+
+pub fn path(t: &Tree, row: &[f64]) -> Result<Vec<Step>, Error> {
+    if !is_even(&t) || row.len() != t.features {
+        return Err(Error::Shape);
+    }
+    steps(&t.feature, &t.threshold, &t.missing_left, &t.left, &t.right, &row)
+}
+
+fn add_decreases(feature: &[usize], decrease: &[f64], out: &mut [f64])
+    requires feature.len() == decrease.len()
+{
+    for i in 0..feature.len() {
+        if feature[i] < out.len() {
+            out[feature[i]] = out[feature[i]] + decrease[i];
+        }
+    }
+}
+
+pub fn importance(t: &Tree) -> Result<Vec<f64>, Error> {
+    if !is_even(&t) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(t.features, 0.0)?;
+    add_decreases(&t.feature, &t.decrease, &mut out);
+    Ok(out)
+}
+
+pub fn normalize(x: &mut [f64]) {
+    let s = sum(&x);
+    if s > 0.0 {
+        for j in 0..x.len() {
+            x[j] = x[j] / s;
+        }
+    }
+}

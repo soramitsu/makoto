@@ -1,6 +1,6 @@
 # Linked Text memory calls
 
-The [Text observer](../../utf8.py) reads the three Text functions,
+The [driver](../utf8_progress.sh) in its `imports` mode reads the three Text functions,
 the public UTF-8 wrapper, and the SIMD validator, word scanner and block
 helper from the linked image. It also supplies the Flow stack depths.
 Makoto follows calls and external tail branches from the four roots,

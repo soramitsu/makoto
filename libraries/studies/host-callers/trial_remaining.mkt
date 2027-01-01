@@ -1,0 +1,582 @@
+// The open goals of several trials as Markdown, grouped by source file. The
+// rows come from diagnostics/check.sh --open-goals.
+use cert_text::List;
+use cert_value::NONE;
+use proof_rows::is;
+use trial_export::Trial;
+use trial_export::say;
+use trial_report::before;
+use trial_report::count;
+use trial_report::tally;
+
+/// The open goals of all trials in the order of the rows. trials has the number
+/// of the trial of each. A generated goal has the line 0 and no path.
+struct Rows {
+    names: List, trials: Vec<usize>, tests: Vec<usize>, roots: Vec<usize>, ids: List, classes: List, digests: List,
+    reasons: List, paths: List, lines: Vec<usize>,
+}
+
+// ---- Reading ----------------------------------------------------------------
+
+/// The TSV file and the place of the next row
+struct Table { text: Vec<u8>, at: usize }
+
+fn is_done(t: &Table) -> bool { t.at >= t.text.len() }
+
+fn field_ends(t: &Table) -> bool { is_done(&t) || t.text[t.at] == 9 || t.text[t.at] == 10 }
+
+/// Append the next field without its end. A quoted field has doubled quotes.
+fn read_field(t: &mut Table, word: &mut Vec<u8>) -> bool uses alloc {
+    if is_done(&t) || t.text[t.at] != 34 {
+        while !field_ends(&t) {
+            if t.text[t.at] == 13 { return false; }
+            cert_text::byte(&mut word, t.text[t.at]);
+            t.at += 1;
+        }
+        return true;
+    }
+    t.at += 1;
+    while !is_done(&t) {
+        let c = t.text[t.at];
+        t.at += 1;
+        if c == 34 {
+            if is_done(&t) || t.text[t.at] != 34 { return field_ends(&t); }
+            t.at += 1;
+        }
+        cert_text::byte(&mut word, c);
+    }
+    false
+}
+
+/// The fields of the next row, or none for an unreadable row
+fn read_row(t: &mut Table) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut more = true;
+    while more {
+        let mut word: Vec<u8> = vec_new();
+        if !read_field(&mut t, &mut word) { return cert_text::list(); }
+        cert_text::push(&mut out, &word);
+        more = !is_done(&t) && t.text[t.at] == 9;
+        t.at += 1;
+    }
+    out
+}
+
+/// The source files of a trial as src/NAME.mkt in order, their packages, and
+/// the number and text of the file that was read last
+struct Files { keys: List, packages: List, last: usize, text: Vec<u8> }
+
+fn sources(t: &Trial, export: &[u8]) -> Option<Files> uses alloc, fs, io {
+    let mut keys = cert_text::list();
+    let mut packages = cert_text::list();
+    for i in 0usize..t.sources.packages.roots.len() {
+        let package = cert_text::entry(&t.sources.packages.names, i);
+        let src = cert_text::fill(b"{}/{}/src", &export, &package, b"");
+        let found = cert_files::open(&src, false);
+        if cert_files::problem(&found) == -2 { continue; }
+        if cert_files::problem(&found) != 0 { say(b"Ambiguous or indirect source path {}", &src, b"", b""); return None; }
+        for j in 0usize..cert_files::count(&found) {
+            let name = cert_files::name(&found, j);
+            if name.len() < 4 || !proof_rows::begins(&name, name.len() - 4, b".mkt") { continue; }
+            let path = cert_files::join(&src, &name);
+            if cert_files::kind(&path) != cert_files::FILE {
+                say(b"Ambiguous or indirect source path {}", &path, b"", b"");
+                return None;
+            }
+            let key = cert_text::fill(b"src/{}", &name, b"", b"");
+            cert_text::push(&mut keys, &key);
+            cert_text::push(&mut packages, &package);
+        }
+    }
+    let order = cert_text::order(&keys);
+    let sorted = cert_text::sorted(&keys);
+    let mut owners = cert_text::list();
+    for i in 0usize..order.len() {
+        let package = cert_text::entry(&packages, order[i]);
+        cert_text::push(&mut owners, &package);
+    }
+    let found = Files { keys: sorted, packages: owners, last: NONE, text: vec_new() };
+    Some(found)
+}
+
+/// A number from 1 without other characters or leading zeros, or 0
+fn position(words: &[u8]) -> usize {
+    if words.len() == 0 || words.len() > 9 || words[0] == 48 { return 0; }
+    let mut n = 0usize;
+    for i in 0usize..words.len() {
+        if !cert_text::is_digit(words[i]) { return 0; }
+        n = n * 10 + (words[i] - 48) as usize;
+    }
+    n
+}
+
+/// Whether the text has this column in this line. The place after the last
+/// character is a column too.
+fn has_place(text: &[u8], line: usize, column: usize) -> bool {
+    let mut at = 0usize;
+    let mut left = line;
+    while left > 1 {
+        while at < text.len() && text[at] != 10 { at += 1; }
+        if at == text.len() { return false; }
+        at += 1;
+        left -= 1;
+    }
+    // A line begins only before the end of the text.
+    if at == text.len() { return false; }
+    let mut wide = 1usize;
+    while at < text.len() && text[at] != 10 {
+        if text[at] < 128 || text[at] >= 192 { wide += 1; }
+        at += 1;
+    }
+    column <= wide
+}
+
+/// Add the path PACKAGE/src/NAME.mkt below the export and the line of a place.
+fn locate(place: &[u8], s: &mut Files, export: &[u8], rows: &mut Rows) -> bool uses alloc, fs, io {
+    if is(&place, b"generated") {
+        cert_text::push(&mut rows.paths, b"");
+        cert_text::cell(&mut rows.lines, 0);
+        return true;
+    }
+    let mut second = place.len();
+    while second > 0 && place[second - 1] != 58 { second -= 1; }
+    let mut first = if second == 0 { 0usize } else { second - 1 };
+    while first > 0 && place[first - 1] != 58 { first -= 1; }
+    if first == 0 { say(b"Invalid source location {}", &place, b"", b""); return false; }
+    let line = position(&place[first..second - 1]);
+    let column = position(&place[second..place.len()]);
+    let at = match cert_text::locate(&s.keys, &place[0..first - 1]) { Some(at) => at, None => NONE };
+    if line == 0 || column == 0 || at == NONE { say(b"Invalid source location {}", &place, b"", b""); return false; }
+    let key = cert_text::entry(&s.keys, at);
+    let package = cert_text::entry(&s.packages, at);
+    let path = cert_text::fill(b"{}/{}/{}", &export, &package, &key);
+    if s.last != at {
+        let text = match proof_rows::read_file(&path) { Some(text) => text, None => { return false; } };
+        if !std::utf8::valid(&text) { say(b"{} is not UTF-8", &path, b"", b""); return false; }
+        cert_text::reset(&mut s.text, &text);
+        s.last = at;
+    }
+    if !has_place(&s.text, line, column) {
+        say(b"Out-of-range source location {} in {}", &place, &path, b"");
+        return false;
+    }
+    cert_text::push(&mut rows.paths, &path);
+    cert_text::cell(&mut rows.lines, line);
+    true
+}
+
+fn is_kind(words: &[u8]) -> bool {
+    is(&words, b"test") || is(&words, b"function") || is(&words, b"refinement") || is(&words, b"spec")
+        || is(&words, b"lemma") || is(&words, b"axiom") || is(&words, b"example")
+}
+
+/// Take the rows of the open goals of one trial, in the order of its report.
+fn take_trial(t: &Trial, export: &[u8], table: &mut Table, rows: &mut Rows) -> bool uses alloc, fs, io {
+    let mut s = match sources(&t, &export) { Some(s) => s, None => { return false; } };
+    let number = cert_text::entries(&rows.names);
+    cert_text::push(&mut rows.names, &t.sources.name);
+    if !proof_rows::distinct(&rows.names) { say(b"Duplicate trial {}", &t.sources.name, b"", b""); return false; }
+    for i in 0usize..trial_export::count(&t.report) {
+        if !trial_export::is_open(&t.report, i) { continue; }
+        let id = trial_export::id(&t.report, i);
+        if is_done(&table) { say(b"Missing open goal {} {}", &t.sources.name, &id, b""); return false; }
+        let fields = read_row(&mut table);
+        let class = trial_export::class(&t.report, i);
+        let digest = trial_export::digest(&t.report, i);
+        let reason = trial_export::member(&t.report, i, b"open_reason");
+        let root = trial_report::in_root(&t, &id);
+        let mut scope = cert_text::copy(b"dependency");
+        if root { cert_text::reset(&mut scope, b"root"); }
+        let mut good = cert_text::entries(&fields) == 8;
+        if good {
+            let kind = cert_text::entry(&fields, 2);
+            good = is_kind(&kind) && cert_text::compare_entry(&fields, 0, &t.sources.name) == 0
+                && cert_text::compare_entry(&fields, 1, &scope) == 0 && cert_text::compare_entry(&fields, 4, &class) == 0
+                && cert_text::compare_entry(&fields, 5, &id) == 0 && cert_text::compare_entry(&fields, 6, &digest) == 0
+                && cert_text::compare_entry(&fields, 7, &reason) == 0;
+        }
+        if !good { say(b"Wrong open goal in the TSV file, expected {} {}", &t.sources.name, &id, b""); return false; }
+        let place = cert_text::entry(&fields, 3);
+        if !locate(&place, &mut s, &export, &mut rows) { return false; }
+        cert_text::cell(&mut rows.trials, number);
+        cert_text::cell(&mut rows.tests, if cert_text::compare_entry(&fields, 2, b"test") == 0 { 1usize } else { 0usize });
+        cert_text::cell(&mut rows.roots, if root { 1usize } else { 0usize });
+        cert_text::push(&mut rows.ids, &id);
+        cert_text::push(&mut rows.classes, &class);
+        cert_text::push(&mut rows.digests, &digest);
+        cert_text::push(&mut rows.reasons, &reason);
+    }
+    true
+}
+
+// ---- Writing ----------------------------------------------------------------
+
+fn line(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    cert_text::put(&mut out, &words);
+    cert_text::byte(&mut out, 10);
+}
+
+fn is_break(c: u32) -> bool {
+    (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233
+}
+
+/// Append a text as one cell of a table. Its lines are joined by spaces.
+fn put_cell(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let mut at = 0usize;
+    while at < words.len() {
+        let size = cert_text::scalar_size(&words, at);
+        let c = cert_text::scalar(&words, at);
+        let from = at;
+        at += size;
+        if c == 13 && at < words.len() && words[at] == 10 { at += 1; }
+        if is_break(c) { if at < words.len() { cert_text::byte(&mut out, 32); } }
+        else if c == 38 { cert_text::put(&mut out, b"&amp;"); }
+        else if c == 60 { cert_text::put(&mut out, b"&lt;"); }
+        else if c == 62 { cert_text::put(&mut out, b"&gt;"); }
+        else if c == 34 { cert_text::put(&mut out, b"&quot;"); }
+        else if c == 39 { cert_text::put(&mut out, b"&#x27;"); }
+        else if c == 124 { cert_text::put(&mut out, b"&#124;"); }
+        else { cert_text::put(&mut out, &words[from..at]); }
+    }
+}
+
+/// Append the path from a directory to a file, both absolute, for a link.
+fn put_link(out: &mut Vec<u8>, path: &[u8], directory: &[u8]) uses alloc {
+    // The common directories end at a slash of both.
+    let mut same = 0usize;
+    let mut i = 0usize;
+    while i < path.len() && i < directory.len() && path[i] == directory[i] {
+        i += 1;
+        if path[i - 1] == 47 { same = i; }
+    }
+    if i == directory.len() && i < path.len() && path[i] == 47 { same = i + 1; }
+    if same <= directory.len() && directory.len() > 1 {
+        let mut k = same;
+        while k < directory.len() {
+            if k == same || directory[k] == 47 { cert_text::put(&mut out, b"../"); }
+            k += 1;
+        }
+    }
+    for k in same..path.len() {
+        let c = path[k];
+        if cert_text::is_letter(c) || cert_text::is_digit(c) || c == 47 || c == 45 || c == 46 || c == 95 || c == 126 {
+            cert_text::byte(&mut out, c);
+        } else {
+            let digits = b"0123456789ABCDEF";
+            cert_text::byte(&mut out, 37);
+            cert_text::byte(&mut out, digits[(c >> 4) as usize]);
+            cert_text::byte(&mut out, digits[(c & 15) as usize]);
+        }
+    }
+}
+
+// The rows of one trial with this kind of item
+fn select(rows: &Rows, trial: usize, tests: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.trials.len() {
+        if rows.trials[i] == trial && rows.tests[i] == tests { cert_text::cell(&mut out, i); }
+    }
+    out
+}
+
+fn item(rows: &Rows, i: usize) -> Vec<u8> uses alloc {
+    let id = cert_text::entry(&rows.ids, i);
+    before(&id, b"#")
+}
+
+// How many items the rows have
+fn items(rows: &Rows, chosen: &[usize]) -> usize uses alloc {
+    let mut names = cert_text::list();
+    for k in 0usize..chosen.len() {
+        let name = item(&rows, chosen[k]);
+        cert_text::push(&mut names, &name);
+    }
+    let t = tally(&names, true);
+    t.counts.len()
+}
+
+fn put_files(out: &mut Vec<u8>, rows: &Rows, chosen: &[usize], directory: &[u8]) uses alloc {
+    if chosen.len() == 0 { line(&mut out, b"None."); return; }
+    line(&mut out, b"| Source | Open | Items | Classes | First affected item |");
+    line(&mut out, b"| --- | ---: | ---: | --- | --- |");
+    let mut paths = cert_text::list();
+    for k in 0usize..chosen.len() {
+        let path = cert_text::entry(&rows.paths, chosen[k]);
+        cert_text::push(&mut paths, &path);
+    }
+    let files = tally(&paths, false);
+    for f in 0usize..files.counts.len() {
+        let path = cert_text::entry(&files.names, f);
+        let mut group: Vec<usize> = vec_new();
+        let mut classes = cert_text::list();
+        let mut first = chosen[files.firsts[f]];
+        for k in 0usize..chosen.len() {
+            if cert_text::compare_entry(&paths, k, &path) != 0 { continue; }
+            let i = chosen[k];
+            cert_text::cell(&mut group, i);
+            let class = cert_text::entry(&rows.classes, i);
+            cert_text::push(&mut classes, &class);
+            if rows.lines[i] < rows.lines[first] { first = i; }
+        }
+        cert_text::put(&mut out, b"| ");
+        if path.len() == 0 { cert_text::put(&mut out, b"generated"); }
+        else {
+            // PACKAGE/src/NAME.mkt
+            let mut from = path.len();
+            let mut parts = 0usize;
+            while from > 0 && parts < 3 {
+                from -= 1;
+                if path[from] == 47 { parts += 1; }
+            }
+            cert_text::put(&mut out, b"[");
+            cert_text::put(&mut out, &path[from + 1..path.len()]);
+            cert_text::put(&mut out, b"](");
+            put_link(&mut out, &path, &directory);
+            count(&mut out, b"#L", rows.lines[first]);
+            cert_text::put(&mut out, b")");
+        }
+        count(&mut out, b" | ", group.len());
+        count(&mut out, b" | ", items(&rows, &group));
+        cert_text::put(&mut out, b" | ");
+        let kinds = tally(&classes, false);
+        for k in 0usize..kinds.counts.len() {
+            if k > 0 { cert_text::put(&mut out, b", "); }
+            count(&mut out, b"", kinds.counts[k]);
+            cert_text::byte(&mut out, 32);
+            let kind = cert_text::entry(&kinds.names, k);
+            cert_text::put(&mut out, &kind);
+        }
+        cert_text::put(&mut out, b" | ");
+        let name = item(&rows, first);
+        cert_text::put(&mut out, &name);
+        line(&mut out, b" |");
+    }
+}
+
+// The rows of an identity follow each other in the result, in the order of the
+// trials.
+fn by_id(rows: &Rows) -> Vec<usize> uses alloc { cert_text::order(&rows.ids) }
+
+fn run_end(rows: &Rows, order: &[usize], from: usize) -> usize uses alloc {
+    let id = cert_text::entry(&rows.ids, order[from]);
+    let mut end = from + 1;
+    while end < order.len() && cert_text::compare_entry(&rows.ids, order[end], &id) == 0 { end += 1; }
+    end
+}
+
+// Count each identity once. If programs disagree it has all its classes.
+fn put_classes(out: &mut Vec<u8>, rows: &Rows) uses alloc {
+    if rows.trials.len() == 0 { return; }
+    let order = by_id(&rows);
+    let mut kinds = cert_text::list();
+    let mut from = 0usize;
+    while from < order.len() {
+        let end = run_end(&rows, &order, from);
+        let mut classes = cert_text::list();
+        for k in from..end {
+            let class = cert_text::entry(&rows.classes, order[k]);
+            cert_text::push(&mut classes, &class);
+        }
+        let sorted = cert_text::sorted(&classes);
+        // Zero is before every character, as the end of a tuple is.
+        let mut kind: Vec<u8> = vec_new();
+        for k in 0usize..cert_text::entries(&sorted) {
+            let class = cert_text::entry(&sorted, k);
+            if k > 0 && cert_text::compare_entry(&sorted, k - 1, &class) == 0 { continue; }
+            if k > 0 { cert_text::byte(&mut kind, 0); }
+            cert_text::put(&mut kind, &class);
+        }
+        cert_text::push(&mut kinds, &kind);
+        from = end;
+    }
+    line(&mut out, b"\n## Kinds of proof obligations\n");
+    line(&mut out, b"| Classes recorded for an ID | Distinct open IDs |");
+    line(&mut out, b"| --- | ---: |");
+    let totals = tally(&kinds, true);
+    for i in 0usize..totals.counts.len() {
+        cert_text::put(&mut out, b"| ");
+        let kind = cert_text::entry(&totals.names, i);
+        let mut start = 0usize;
+        for k in 0usize..kind.len() + 1 {
+            if k < kind.len() && kind[k] != 0 { continue; }
+            if start > 0 { cert_text::put(&mut out, b", "); }
+            put_cell(&mut out, &kind[start..k]);
+            start = k + 1;
+        }
+        count(&mut out, b" | ", totals.counts[i]);
+        line(&mut out, b" |");
+    }
+}
+
+// Whether two rows of the run differ in one of the lists
+fn differs(l: &List, order: &[usize], from: usize, end: usize) -> bool uses alloc {
+    let first = cert_text::entry(&l, order[from]);
+    for k in from + 1..end { if cert_text::compare_entry(&l, order[k], &first) != 0 { return true; } }
+    false
+}
+
+// Divide the identities by the exact set of programs where they are open.
+fn put_overlap(out: &mut Vec<u8>, rows: &Rows) uses alloc {
+    let trials = cert_text::entries(&rows.names);
+    if trials < 2 || rows.trials.len() == 0 { return; }
+    let order = by_id(&rows);
+    let mut sets = cert_text::list();
+    let mut changed: Vec<usize> = vec_new();
+    let mut reasons: Vec<usize> = vec_new();
+    let mut from = 0usize;
+    while from < order.len() {
+        let end = run_end(&rows, &order, from);
+        // More programs first, then more identities, then the names
+        let mut set: Vec<u8> = vec_new();
+        cert_text::fixed(&mut set, NONE - (end - from));
+        for k in from..end {
+            if k > from { cert_text::byte(&mut set, 0); }
+            let name = cert_text::entry(&rows.names, rows.trials[order[k]]);
+            cert_text::put(&mut set, &name);
+        }
+        cert_text::push(&mut sets, &set);
+        let other = differs(&rows.classes, &order, from, end) || differs(&rows.digests, &order, from, end);
+        cert_text::cell(&mut changed, if other { 1usize } else { 0usize });
+        cert_text::cell(&mut reasons, if differs(&rows.reasons, &order, from, end) { 1usize } else { 0usize });
+        from = end;
+    }
+    line(&mut out, b"\n## Open IDs across programs\n");
+    count(&mut out, b"The ", rows.trials.len());
+    count(&mut out, b" open entries contain **", changed.len());
+    cert_text::put(&mut out, b" distinct IDs**. Each ID counts once in the row for exactly the programs where it remains open. ");
+    line(&mut out, b"A shared ID can refer to different goals in each program.\n");
+    line(&mut out, b"| Open in | Distinct IDs | Different classes or digests | Different reasons |");
+    line(&mut out, b"| --- | ---: | ---: | ---: |");
+    let totals = tally(&sets, true);
+    let mut keys = cert_text::list();
+    for i in 0usize..totals.counts.len() {
+        let set = cert_text::entry(&totals.names, i);
+        let mut key = cert_text::copy(&set[0..8]);
+        cert_text::fixed(&mut key, NONE - totals.counts[i]);
+        cert_text::put(&mut key, &set[8..set.len()]);
+        cert_text::push(&mut keys, &key);
+    }
+    let ranked = cert_text::order(&keys);
+    for r in 0usize..ranked.len() {
+        let i = ranked[r];
+        let set = cert_text::entry(&totals.names, i);
+        let mut different = 0usize;
+        let mut other = 0usize;
+        for k in 0usize..changed.len() {
+            if cert_text::compare_entry(&sets, k, &set) != 0 { continue; }
+            different += changed[k];
+            other += reasons[k];
+        }
+        cert_text::put(&mut out, b"| ");
+        for k in 8usize..set.len() {
+            if set[k] == 0 { cert_text::put(&mut out, b", "); } else { cert_text::byte(&mut out, set[k]); }
+        }
+        count(&mut out, b" | ", totals.counts[i]);
+        count(&mut out, b" | ", different);
+        count(&mut out, b" | ", other);
+        line(&mut out, b" |");
+    }
+}
+
+// One reason for each goal in each program
+fn put_reasons(out: &mut Vec<u8>, rows: &Rows) uses alloc {
+    if rows.trials.len() == 0 { return; }
+    line(&mut out, b"\n## Why proofs remain open\n");
+    cert_text::put(&mut out, b"| Recorded reason |");
+    let trials = cert_text::entries(&rows.names);
+    for t in 0usize..trials {
+        let name = cert_text::entry(&rows.names, t);
+        cert_text::byte(&mut out, 32);
+        cert_text::put(&mut out, &name);
+        cert_text::put(&mut out, b" |");
+    }
+    cert_text::put(&mut out, b"\n| --- |");
+    for t in 0usize..trials { cert_text::put(&mut out, b" ---: |"); }
+    cert_text::byte(&mut out, 10);
+    let totals = tally(&rows.reasons, true);
+    for i in 0usize..totals.counts.len() {
+        let reason = cert_text::entry(&totals.names, i);
+        cert_text::put(&mut out, b"| ");
+        put_cell(&mut out, &reason);
+        cert_text::put(&mut out, b" |");
+        for t in 0usize..trials {
+            let mut n = 0usize;
+            for k in 0usize..rows.trials.len() {
+                if rows.trials[k] == t && cert_text::compare_entry(&rows.reasons, k, &reason) == 0 { n += 1; }
+            }
+            count(&mut out, b" ", n);
+            cert_text::put(&mut out, b" |");
+        }
+        cert_text::byte(&mut out, 10);
+    }
+}
+
+fn put_markdown(out: &mut Vec<u8>, rows: &Rows, directory: &[u8], profile: &[u8]) uses alloc {
+    line(&mut out, b"# Remaining source obligations\n");
+    let words = cert_text::fill(b"Proof profile `{}`\n", &profile, b"", b"");
+    line(&mut out, &words);
+    cert_text::put(&mut out, b"Each count includes the listed program's linked dependencies. Shared source files can generate ");
+    cert_text::put(&mut out, b"different goals in different programs. The item kind comes from Ukehi and the compiler's test flag. ");
+    line(&mut out, b"All of these obligations still count toward release.\n");
+    line(&mut out, b"| Program | Open goals | Goals in tests | Tests affected | Goals outside tests | Of those, in root |");
+    line(&mut out, b"| --- | ---: | ---: | ---: | ---: | ---: |");
+    let trials = cert_text::entries(&rows.names);
+    for t in 0usize..trials {
+        let tests = select(&rows, t, 1);
+        let others = select(&rows, t, 0);
+        let mut roots = 0usize;
+        for k in 0usize..others.len() { roots += rows.roots[others[k]]; }
+        let name = cert_text::entry(&rows.names, t);
+        cert_text::put(&mut out, b"| ");
+        cert_text::put(&mut out, &name);
+        count(&mut out, b" | ", tests.len() + others.len());
+        count(&mut out, b" | ", tests.len());
+        count(&mut out, b" | ", items(&rows, &tests));
+        count(&mut out, b" | ", others.len());
+        count(&mut out, b" | ", roots);
+        line(&mut out, b" |");
+    }
+    put_classes(&mut out, &rows);
+    put_overlap(&mut out, &rows);
+    put_reasons(&mut out, &rows);
+    for t in 0usize..trials {
+        let name = cert_text::entry(&rows.names, t);
+        let head = cert_text::fill(b"\n## {}\n\n### Other items\n", &name, b"", b"");
+        line(&mut out, &head);
+        let others = select(&rows, t, 0);
+        put_files(&mut out, &rows, &others, &directory);
+        line(&mut out, b"\n### Test bodies\n");
+        let tests = select(&rows, t, 1);
+        put_files(&mut out, &rows, &tests, &directory);
+        line(&mut out, b"");
+    }
+}
+
+/// Print the Markdown for a file in the directory. The TSV file must have
+/// exactly the open goals of the exports in their order.
+pub fn remaining(folder: &[u8], opened: &[u8], directory: &[u8], exports: &List, closed: bool) -> bool uses alloc, fs, io {
+    let text = match proof_rows::read_file(&opened) { Some(text) => text, None => { return false; } };
+    let end = proof_rows::line_end(&text, 0);
+    if !is(&text[0..end], b"trial\tscope\tkind\tlocation\tclass\tid\tgoal_digest\topen_reason") {
+        say(b"Expected the TSV header written by check.sh --open-goals", b"", b"", b"");
+        return false;
+    }
+    let mut table = Table { text: text, at: end + 1 };
+    let list = cert_files::join(&folder, b"sources.toml");
+    let profile = trial_export::profile_name(closed);
+    let mut rows = Rows {
+        names: cert_text::list(), trials: vec_new(), tests: vec_new(), roots: vec_new(), ids: cert_text::list(),
+        classes: cert_text::list(), digests: cert_text::list(), reasons: cert_text::list(), paths: cert_text::list(),
+        lines: vec_new(),
+    };
+    for i in 0usize..cert_text::entries(&exports) {
+        let export = cert_text::entry(&exports, i);
+        let t = match trial_export::trial(&list, &export, &profile) { Some(t) => t, None => { return false; } };
+        if !take_trial(&t, &export, &mut table, &mut rows) { return false; }
+    }
+    if !is_done(&table) { say(b"Extra open goal in the TSV file", b"", b"", b""); return false; }
+    let mut out: Vec<u8> = vec_new();
+    put_markdown(&mut out, &rows, &directory, &profile);
+    print_bytes(&out);
+    true
+}

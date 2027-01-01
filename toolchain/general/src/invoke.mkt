@@ -1,0 +1,119 @@
+use arena::get;
+
+// Calls of functions, methods and constructors.
+
+// The arguments that exist at run time, with the receiver of a method.
+fn count(m: &[usize], n: usize) -> usize {
+    let mut child: usize = tree::first(&m, n);
+    let mut found: usize = 0;
+    let mut fuel: usize = 65536;
+    if tree::kind(&m, n) == tree::CALL { child = tree::next(&m, child); }
+    while child != 0 && fuel > 0
+        invariant found + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if !mode::logic(&m, child) { found = found + 1; }
+        child = tree::next(&m, child);
+    }
+    return found;
+}
+
+fn length(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) uses alloc {
+    let base: usize = hold::record(&m, 0);
+    let of: usize = get(&m, base, hold::TYPE);
+    let whole: usize = types::scalar(&mut m, types::USIZE);
+    let from: usize = hold::mark(&m);
+    if get(&m, of, types::TAG) == types::ARRAY {
+        let size: usize = get(&m, get(&m, of, types::B), types::A);
+        hold::text(&mut m, &mut t, b"((void)&");
+        hold::copy(&mut m, &mut t, base);
+        hold::text(&mut m, &mut t, b", (m_usize)");
+        hold::digits(&mut m, &mut t, size);
+        hold::text(&mut m, &mut t, b")");
+    } else {
+        hold::copy(&mut m, &mut t, base);
+        hold::text(&mut m, &mut t, b".len");
+    }
+    hold::spend(&mut m, 1, true);
+    let part1: bool = get(&m, n, tree::QUIET) == 0;
+    hold::conclude(&mut m, &mut o, &mut t, 1, from, hold::PURE, whole, part1);
+}
+
+// One side of a pair of loans: where it begins, and its size.
+fn side(m: &mut Vec<usize>, o: &mut Vec<u8>, node: usize, range: bool) uses alloc {
+    let mut place: usize = node;
+    if tree::kind(&m, node) == tree::BORROW { place = tree::first(&m, node); }
+    let part1: usize = get(&m, place, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let made: usize = get(&m, node, tree::HELD);
+    output::text(&mut o, b"e");
+    output::number(&mut o, made);
+    if range {
+        output::text(&mut o, b".data, e");
+        output::number(&mut o, made);
+        output::text(&mut o, b".len * ");
+    } else { output::text(&mut o, b", "); }
+    output::text(&mut o, b"sizeof(");
+    let part2: usize = if range { get(&m, of, types::A) } else { of };
+    layout::name(&mut m, &mut o, part2);
+    output::text(&mut o, b")");
+}
+
+// Loans that agree up to a position must not overlap.
+fn apart(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, made: usize) uses alloc {
+    let mut pair: usize = get(&m, made, call::APART);
+    let mut fuel: usize = 65536;
+    if pair != 0 { hold::flush(&mut m, &mut o, &mut t); }
+    while pair != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        output::text(&mut o, b"x_apart(");
+        let part1: usize = get(&m, pair, access::LEFT);
+        let part2: bool = get(&m, pair, access::LEFT_SIDE) == 1;
+        side(&mut m, &mut o, part1, part2);
+        output::text(&mut o, b", ");
+        let part3: usize = get(&m, pair, access::RIGHT);
+        let part4: bool = get(&m, pair, access::RIGHT_SIDE) == 1;
+        side(&mut m, &mut o, part3, part4);
+        output::text(&mut o, b");\n");
+        pair = get(&m, pair, access::NEXT);
+    }
+}
+
+fn function(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, made: usize, number: usize) uses alloc {
+    apart(&mut m, &mut o, &mut t, made);
+    let reached: usize = instance::called(&mut m, made, n);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let from: usize = hold::mark(&m);
+    let mut left: usize = number;
+    hold::text(&mut m, &mut t, b"F");
+    let part2: usize = get(&m, reached, types::NUMBER);
+    hold::digits(&mut m, &mut t, part2);
+    hold::text(&mut m, &mut t, b"(");
+    while left > 0
+        decreases left
+    {
+        left = left - 1;
+        let operand: usize = hold::record(&m, left);
+        hold::copy(&mut m, &mut t, operand);
+        if left > 0 { hold::text(&mut m, &mut t, b", "); }
+    }
+    hold::text(&mut m, &mut t, b")");
+    hold::spend(&mut m, number, false);
+    if get(&m, of, types::TAG) == types::UNIT { hold::perform(&mut m, &mut o, &mut t, number, from); return; }
+    hold::conclude(&mut m, &mut o, &mut t, number, from, hold::FRESH, of, true);
+}
+
+pub fn call(s: &[u8], m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let made: usize = get(&m, n, tree::INFO);
+    let sort: usize = get(&m, made, call::SORT);
+    let target: usize = get(&m, made, call::TARGET);
+    let number: usize = count(&m, n);
+    if sort == meaning::VARIANT { construct::variant(&mut m, &mut o, &mut t, n, number); return; }
+    if sort == meaning::BUILT_IN { length(&mut m, &mut o, &mut t, n); return; }
+    if get(&m, target, names::MODULE) == scanner::word_name(&m, words::CORE) { intrinsic::call(&s, &mut m, &mut o, &mut t, n, target, number); return; }
+    function(&mut m, &mut o, &mut t, n, made, number);
+}

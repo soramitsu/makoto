@@ -1,0 +1,93 @@
+// Known answers from other sources: AES-256 test cases 13 to 18 of McGrew and
+// Viega, "The Galois/Counter Mode of Operation (GCM)", revised 2005, appendix
+// B, and rows recorded from OpenSSL. Cases 17 and 18 have nonces of 8 and 60
+// bytes, which only the reference accepts.
+use std::bytes::equal;
+use std::hex::decode;
+
+pub struct Known {
+    pub key: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub aad: Vec<u8>,
+    pub text: Vec<u8>,
+    pub sealed: Vec<u8>,
+}
+
+pub fn unhex(text: &[u8]) -> Vec<u8> uses alloc
+    ensures 2 * result.len() == text.len()
+{
+    let made = decode(&text);
+    let bytes: Vec<u8> = match made {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn text(n: usize) -> Vec<u8> uses alloc {
+    let digits = b"d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255";
+    unhex(&digits[0..2 * n])
+}
+
+fn nonce(number: usize) -> Vec<u8> uses alloc {
+    if number < 15 { return unhex(b"000000000000000000000000"); }
+    if number < 17 { return unhex(b"cafebabefacedbaddecaf888"); }
+    if number == 17 { return unhex(b"cafebabefacedbad"); }
+    unhex(b"9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b")
+}
+
+fn sealed(number: usize) -> Vec<u8> uses alloc {
+    if number == 13 { return unhex(b"530f8afbc74536b9a963b4f1c4cb738b"); }
+    if number == 14 { return unhex(b"cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"); }
+    if number == 15 {
+        return unhex(b"522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c");
+    }
+    if number == 16 {
+        return unhex(b"522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b");
+    }
+    if number == 17 {
+        return unhex(b"c3762df1ca787d32ae47c13bf19844cbaf1ae14d0b976afac52ff7d79bba9de0feb582d33934a4f0954cc2363bc73f7862ac430e64abe499f47c9b1f3a337dbf46a792c45e454913fe2ea8f2");
+    }
+    unhex(b"5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf40fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3fa44a8266ee1c8eb0c8b5d4cf5ae9f19a")
+}
+
+fn key(number: usize) -> Vec<u8> uses alloc {
+    if number < 15 { return unhex(b"0000000000000000000000000000000000000000000000000000000000000000"); }
+    unhex(b"feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+}
+
+fn aad(number: usize) -> Vec<u8> uses alloc {
+    if number < 16 { return vec_new(); }
+    unhex(b"feedfacedeadbeeffeedfacedeadbeefabaddad2")
+}
+
+fn plain(number: usize) -> Vec<u8> uses alloc {
+    if number == 13 { return vec_new(); }
+    if number == 14 { return unhex(b"00000000000000000000000000000000"); }
+    if number == 15 { return text(64); }
+    text(60)
+}
+
+/// Test case 13 to 18.
+pub fn known(number: usize) -> Known uses alloc {
+    let k = key(number);
+    let n = nonce(number);
+    let a = aad(number);
+    let p = plain(number);
+    let s = sealed(number);
+    return Known { key: k, nonce: n, aad: a, text: p, sealed: s };
+}
+
+/// Seal and open all six cases with the reference.
+pub fn reproduced() -> bool uses alloc {
+    let mut same = true;
+    for number in 13usize..19 {
+        let k = known(number);
+        let sealed = gcm::seal(&k.key, &k.nonce, &k.aad, &k.text);
+        same = same && equal(&sealed, &k.sealed);
+        let opened = gcm::open(&k.key, &k.nonce, &k.aad, &k.sealed);
+        let agreed = match opened { Some(v) => equal(&v, &k.text), None => false };
+        same = same && agreed;
+    }
+    same
+}

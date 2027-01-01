@@ -1,0 +1,174 @@
+use cmd_shape::Shape;
+use learn_config::{Architecture, Config, Objective};
+use learn_failure::Failure;
+use learn_general::Search;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// Search a model for each output. `rows` and `labels` are those of a table, and the ranges are
+/// those of the columns of its shape.
+pub fn fit(
+    rows: &[i64],
+    labels: &[i64],
+    inputs: &[Bounds],
+    outputs: &[Bounds],
+    config: Config,
+    ordered_features: bool,
+) -> Result<Vec<Search>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => labels.len() > 0 && v.len() == outputs.len(),
+        Err(e) => labels.len() == 0 ==> e.kind == Error::Shape,
+    };
+
+example fit(
+    [],
+    [],
+    [],
+    [],
+    Config { architecture: Architecture::Tree, objective: Objective::Latency, max_error: 0 },
+    false,
+) == Err(Failure { kind: Error::Shape, text: [] });
+example fit(
+    [],
+    [],
+    [],
+    [],
+    Config { architecture: Architecture::Tree, objective: Objective::Latency, max_error: 0 },
+    false,
+) != Err(Failure { kind: Error::Memory, text: [] });
+
+/// At most 16 choices to try, in increasing sum of their positions. A choice has the position of
+/// a model in the ranking of each output.
+pub fn choices(searches: &[Search]) -> Result<Vec<Vec<usize>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => 1 <= v.len() && v.len() <= 16,
+        Err(_) => true,
+    };
+
+example choices([]) == Ok([[]]);
+example choices([]) != Ok([]);
+
+/// The source text of a choice. `done` tells that it is the body as the Rust learner writes it.
+/// Otherwise it is a function whose body the host has to format.
+pub struct Source {
+    pub text: Vec<u8>,
+    pub done: bool,
+}
+
+/// What the code of a model reads in place of the scalars of its arguments.
+pub struct Lead {
+    /// Statements that come first.
+    pub statements: Vec<u8>,
+    /// An expression of type `i64` for each feature, and the range of its values.
+    pub columns: Vec<Vec<u8>>,
+    pub inputs: Vec<Bounds>,
+}
+
+/// Without a lead the model reads the scalars of the arguments. A refusal appends its reason to
+/// `why`, which is full when a reservation was refused.
+pub fn source(
+    s: &Shape,
+    searches: &[Search],
+    ranks: &[usize],
+    lead: &Option<Lead>,
+    why: &mut Buffer,
+) -> Option<Source>
+    uses alloc
+    ensures s.names.len() == 0 ==> result == None;
+
+example source(
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    [],
+    [],
+    None,
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+) == None;
+example source(
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    [],
+    [],
+    None,
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+) forbids Some(Source { text: [], done: true });
+
+/// Append a start for new names that none of these names has.
+pub fn put_prefix(names: &[Vec<u8>], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_prefix([], Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_prefix(
+    [],
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// The value of the model for output `i` on a row, or `None` when it has none.
+pub fn predict(
+    searches: &[Search],
+    ranks: &[usize],
+    i: usize,
+    row: &[i64],
+    range: Bounds,
+) -> Result<Option<i64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(r) => match r {
+            Some(y) => range.min <= y && y <= range.max,
+            None => true,
+        },
+        Err(_) => true,
+    };
+
+example predict([], [], 0, [], Bounds { min: 0, max: 1 }) == Ok(None);
+example predict([], [], 0, [], Bounds { min: 0, max: 1 }) != Ok(Some(2));
+
+/// Append the `model` of a report, as an encoded map. `rows` is the number of observations.
+pub fn put_model(
+    searches: &[Search],
+    ranks: &[usize],
+    config: Config,
+    rows: usize,
+    explicit_fold: bool,
+    b: &mut Buffer,
+)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_model(
+    [],
+    [],
+    Config { architecture: Architecture::Tree, objective: Objective::Latency, max_error: 0 },
+    0,
+    false,
+    Buffer { data: [9], full: true } => Buffer { data: [9], full: true },
+);
+example put_model(
+    [],
+    [],
+    Config { architecture: Architecture::Tree, objective: Objective::Latency, max_error: 0 },
+    0,
+    false,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append the family of the model as people read it, as in `unsigned-scale with divisor 3`.
+pub fn put_family(searches: &[Search], ranks: &[usize], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_family(
+    [],
+    [],
+    Buffer { data: [], full: false } => Buffer {
+        data: [112, 114, 111, 100, 117, 99, 116],
+        full: false,
+    },
+);
+example put_family(
+    [],
+    [],
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();

@@ -1,0 +1,58 @@
+use ml_error::Error;
+use ml_impute::Filled;
+use ml_impute_data::Data;
+use ml_matrix::shaped;
+use ml_random::Rng;
+
+/// Fill holes with values that were observed, drawn at random.
+///
+/// `fill` without groups takes for every hole the value of a row drawn from all that have the column. That
+/// keeps the distribution of each column and loses its relation to the others. With groups (a hot deck) the
+/// row comes from the same group, which keeps the relation to what defines the groups.
+
+/// The rows that have each column, by group.
+pub struct Pool {
+    pub columns: usize,
+    /// The number of groups, 1 without groups.
+    pub groups: usize,
+    pub levels: Vec<usize>,
+    /// The rows of group `g` that have column `j` are those in `rows` from `starts[j * (groups + 1) + g]`
+    /// up to the next start, in increasing order. The rows of no known group stand in the place of a
+    /// group with the number `groups`.
+    pub starts: Vec<usize>,
+    pub rows: Vec<usize>,
+    /// The value of each of these rows in the column.
+    pub values: Vec<f64>,
+}
+
+/// `group` has the group of each row as a number below `groups`, and other numbers for a row of no
+/// known group. Such a row gives its values to rows of any group that find none in their own. Without groups,
+/// `group` is empty and `groups` is 1.
+///
+/// `Error::Shape` when `group` has not an entry for each row, and `Error::Domain` for 0 groups. The errors
+/// for `d` are those of `ml_impute_data::check`.
+pub fn pool(d: &Data, group: &[usize], groups: usize) -> Result<Pool, Error>
+    uses alloc;
+
+/// Fill rows, which can be those of the data or new ones. When no row of the group has the column, the value
+/// comes from any row that has it, and the record says `Random` instead of `Group`. A column that no row
+/// has stays empty. For each hole that can be filled, `ml_random::below` draws once from `g`, in the order
+/// of the rows and in each row of the columns.
+///
+/// `Error::Shape` for another number of columns, other numbers of classes, or a `group` that has not an entry
+/// for each row.
+pub fn fill(p: &Pool, d: &Data, group: &[usize], g: &mut Rng) -> Result<Filled, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => shaped(f.values, d.x.rows as int, d.x.cols as int),
+        Err(_) => true,
+    };
+
+/// The classes in column `j` as groups, and the number of classes for a missing one. `Error::Domain`
+/// for a column of numbers or one that is not there.
+pub fn groups_by(d: &Data, j: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == d.x.rows,
+        Err(_) => true,
+    };

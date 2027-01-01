@@ -1,0 +1,389 @@
+use ml_log::ln;
+use ml_matrix::{from_vec, is_valid};
+use ml_matrix_parts::take_rows;
+use ml_random::{next, seeded};
+use ml_real::is_infinite;
+use ml_trees_bins::make_bins;
+use ml_trees_config::is_sound;
+use ml_trees_fixed::{even_mean, median, peak};
+use ml_trees_loss::sigmoid;
+use ml_trees_rounds::{Job, Rows, add_round, add_step, is_softmax, mean_loss, one_round, soften};
+use ml_trees_units::whole_weights;
+use ml_vec::{filled, product, push};
+
+/// 2^500 and 2^-20.
+const FAR: f64 = 3.273390607896142e150;
+const RARE: f64 = 9.5367431640625e-7;
+
+/// Mark the rows that `valid` names. False when one is not there.
+fn mark(valid: &[usize], held: &mut [bool]) -> bool {
+    for k in 0..valid.len() {
+        if valid[k] >= held.len() {
+            return false;
+        }
+        held[valid[k]] = true;
+    }
+    true
+}
+
+/// The rows with a positive weight whose mark is `want`.
+fn listed(weights: &[f64], held: &[bool], want: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..held.len() {
+        if held[i] == want && (i >= weights.len() || weights[i] > 0.0) {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Write the elements at `at`, or 1 where `v` is empty.
+fn pick(v: &[f64], at: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < at.len() {
+            out[i] = if at[i] < v.len() { v[at[i]] } else { 1.0 };
+        }
+    }
+}
+
+fn taken(x: &Matrix, y: &[f64], weights: &[f64], at: &[usize]) -> Result<Rows, Error>
+    uses alloc
+{
+    let part = take_rows(&x, &at)?;
+    let mut target = filled(at.len(), 0.0)?;
+    pick(&y, &at, &mut target);
+    let mut w = filled(at.len(), 0.0)?;
+    pick(&weights, &at, &mut w);
+    Ok(Rows { x: part, y: target, w: w })
+}
+
+fn has_infinity(v: &[f64]) -> bool {
+    for i in 0..v.len() {
+        if is_infinite(v[i]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The scores before the first round in every row.
+fn begin(start: &[f64], rows: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let Some(n) = product(rows, start.len()) else {
+        return Err(Error::Limit);
+    };
+    let mut f = filled(n, 0.0)?;
+    put_start(&start, &mut f);
+    Ok(f)
+}
+
+fn put_start(start: &[f64], f: &mut [f64]) {
+    let outputs = start.len();
+    if outputs == 0 {
+        return;
+    }
+    for i in 0..f.len() {
+        f[i] = start[i % outputs];
+    }
+}
+
+fn boost(job: &Job, c: &BoostConfig, start: Vec<f64>, own: &mut Rng) -> Result<Boost, Error>
+    uses alloc
+{
+    let outputs = job.outputs;
+    let tested = job.valid.y.len() > 0;
+    let mut f = begin(&start, job.train.y.len())?;
+    let mut v = begin(&start, job.valid.y.len())?;
+    let mut train_loss: Vec<f64> = vec_new();
+    let mut valid_loss: Vec<f64> = vec_new();
+    let first = mean_loss(job.loss, c.delta, &job.train, &f, outputs)?;
+    push(&mut train_loss, first)?;
+    let mut least = 0.0;
+    if tested {
+        least = mean_loss(job.loss, c.delta, &job.valid, &v, outputs)?;
+        push(&mut valid_loss, least)?;
+    }
+    let mut best: usize = 0;
+    let mut done: usize = 0;
+    let mut trees: Vec<Tree> = vec_new();
+    for t in 0..c.rounds {
+        one_round(&job, &c, &f, &mut own, &mut trees)?;
+        add_round(&trees, &job.train.x, &mut f, outputs)?;
+        let now = mean_loss(job.loss, c.delta, &job.train, &f, outputs)?;
+        push(&mut train_loss, now)?;
+        done = t + 1;
+        if tested {
+            add_round(&trees, &job.valid.x, &mut v, outputs)?;
+            let e = mean_loss(job.loss, c.delta, &job.valid, &v, outputs)?;
+            push(&mut valid_loss, e)?;
+            if e < least {
+                least = e;
+                best = done;
+            }
+        }
+        if tested && c.patience > 0 && done -% best >= c.patience {
+            break;
+        }
+    }
+    Ok(
+        Boost {
+            features: job.train.x.cols,
+            outputs: outputs,
+            loss: job.loss,
+            start: start,
+            trees: trees,
+            rounds: if tested && c.patience > 0 { best } else { done },
+            train_loss: train_loss,
+            valid_loss: valid_loss,
+        },
+    )
+}
+
+/// Check and divide the rows.
+fn prepare(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    valid: &[usize],
+    c: &BoostConfig,
+    outputs: usize,
+    loss: Loss,
+) -> Result<Job, Error>
+    uses alloc
+{
+    if y.len() != x.rows || !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let checked = whole_weights(&weights, x.rows)?;
+    if !is_sound(&c) || x.cols == 0 || has_infinity(&x.data) {
+        return Err(Error::Domain);
+    }
+    let top = peak(&y);
+    if !(top <= FAR) {
+        return Err(Error::Domain);
+    }
+    let mut held = filled(x.rows, false)?;
+    let known = mark(&valid, &mut held);
+    if !known {
+        return Err(Error::Shape);
+    }
+    let rows = listed(&weights, &held, false)?;
+    if rows.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let others = listed(&weights, &held, true)?;
+    let train = taken(&x, &y, &weights, &rows)?;
+    let test = taken(&x, &y, &weights, &others)?;
+    let mut own = whole_weights(&train.w, rows.len())?;
+    let units = mem_replace(&mut own.units, vec_new());
+    let bins = make_bins(&train.x, c.bins)?;
+    Ok(Job { train: train, valid: test, units: units, bins: bins, outputs: outputs, loss: loss })
+}
+
+/// The starting score for numbers.
+fn center(job: &Job) -> Result<f64, Error>
+    uses alloc
+{
+    match job.loss {
+        Loss::Squared => even_mean(&job.train.y, &job.train.w),
+        Loss::Absolute => median(&job.train.y, &job.units),
+        Loss::Huber => median(&job.train.y, &job.units),
+        Loss::Logistic => Err(Error::Domain),
+        Loss::Softmax => Err(Error::Domain),
+    }
+}
+
+pub fn fit_values(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    valid: &[usize],
+    config: &BoostConfig,
+    r: &mut Rng,
+) -> Result<Boost, Error> {
+    let job = prepare(&x, &y, &weights, &valid, &config, 1, config.loss)?;
+    let mean = center(&job)?;
+    let mut start: Vec<f64> = vec_new();
+    push(&mut start, mean)?;
+    let seed = next(&mut r);
+    let mut own = seeded(seed);
+    boost(&job, &config, start, &mut own)
+}
+
+/// Labels as numbers. False when one is not below `classes`.
+fn put_labels(labels: &[usize], classes: usize, y: &mut [f64]) -> bool {
+    for i in 0..labels.len() {
+        if labels[i] >= classes {
+            return false;
+        }
+        if i < y.len() {
+            y[i] = labels[i] as% f64;
+        }
+    }
+    true
+}
+
+fn put_members(y: &[f64], k: usize, out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < y.len() {
+            out[i] = if y[i] as% usize == k { 1.0 } else { 0.0 };
+        }
+    }
+}
+
+/// The weighted share of class `k`, kept off 0 and 1.
+fn share_of(job: &Job, k: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let mut own = filled(job.train.y.len(), 0.0)?;
+    put_members(&job.train.y, k, &mut own);
+    let p = even_mean(&own, &job.train.w)?;
+    Ok(if p < RARE { RARE } else if p > 1.0 - RARE { 1.0 - RARE } else { p })
+}
+
+/// The starting scores for classes.
+fn log_shares(job: &Job) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut start: Vec<f64> = vec_new();
+    if !is_softmax(job.loss) {
+        let p = share_of(&job, 1)?;
+        push(&mut start, ln(p / (1.0 - p)))?;
+        return Ok(start);
+    }
+    for k in 0..job.outputs {
+        let p = share_of(&job, k)?;
+        push(&mut start, ln(p))?;
+    }
+    Ok(start)
+}
+
+pub fn fit_classes(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    valid: &[usize],
+    config: &BoostConfig,
+    r: &mut Rng,
+) -> Result<Boost, Error> {
+    if labels.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let mut y = filled(labels.len(), 0.0)?;
+    let good = put_labels(&labels, classes, &mut y);
+    if !good {
+        return Err(Error::Domain);
+    }
+    let outputs = if classes == 2 { 1 } else { classes };
+    let loss = if classes == 2 { Loss::Logistic } else { Loss::Softmax };
+    let job = prepare(&x, &y, &weights, &valid, &config, outputs, loss)?;
+    let start = log_shares(&job)?;
+    let seed = next(&mut r);
+    let mut own = seeded(seed);
+    boost(&job, &config, start, &mut own)
+}
+
+pub fn scores(m: &Boost, x: &Matrix) -> Result<Matrix, Error> {
+    if x.cols != m.features || m.start.len() != m.outputs || m.outputs == 0 {
+        return Err(Error::Shape);
+    }
+    let mut f = begin(&m.start, x.rows)?;
+    for i in 0..m.trees.len() {
+        if i / m.outputs >= m.rounds {
+            break;
+        }
+        add_step(&m.trees[i], &x, &mut f, m.outputs, i % m.outputs)?;
+    }
+    from_vec(f, x.rows, m.outputs)
+}
+
+fn put_pairs(f: &[f64], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i / 2 < f.len() {
+            let s = f[i / 2];
+            out[i] = if i % 2 == 0 { sigmoid(-s) } else { sigmoid(s) };
+        }
+    }
+}
+
+/// The probabilities of two classes.
+fn both(s: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.rows == s.rows,
+        Err(_) => true,
+    }
+{
+    let Some(n) = product(s.rows, 2) else {
+        return Err(Error::Limit);
+    };
+    let mut p = filled(n, 0.0)?;
+    put_pairs(&s.data, &mut p);
+    from_vec(p, s.rows, 2)
+}
+
+fn softened(s: Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.rows == s.rows,
+        Err(_) => true,
+    }
+{
+    let mut p = s;
+    if p.data.len() as u128 != (p.rows as u128) * (p.cols as u128) {
+        return Err(Error::Shape);
+    }
+    soften(&mut p.data, p.rows, p.cols);
+    Ok(p)
+}
+
+/// Turn scores into predictions.
+fn finished(loss: Loss, s: Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.rows == s.rows,
+        Err(_) => true,
+    }
+{
+    match loss {
+        Loss::Softmax => softened(s),
+        Loss::Logistic => both(&s),
+        Loss::Squared => Ok(s),
+        Loss::Absolute => Ok(s),
+        Loss::Huber => Ok(s),
+    }
+}
+
+pub fn predict(m: &Boost, x: &Matrix) -> Result<Matrix, Error> {
+    let s = scores(&m, &x)?;
+    finished(m.loss, s)
+}
+
+fn add(from: &[f64], to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        if j < from.len() {
+            to[j] = to[j] + from[j];
+        }
+    }
+}
+
+pub fn importance(m: &Boost) -> Result<Vec<f64>, Error> {
+    let mut out = filled(m.features, 0.0)?;
+    for i in 0..m.trees.len()
+        invariant out.len() == m.features
+    {
+        if m.outputs > 0 && i / m.outputs < m.rounds {
+            let one = ml_trees::importance(&m.trees[i])?;
+            add(&one, &mut out);
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,97 @@
+use ml_charts::{
+    correlations,
+    missing_pairs,
+    missing_values,
+    overview,
+    overview_by,
+    parallel_axes,
+    parallel_axes_by,
+    relation,
+    relation_by,
+    ridge_lines,
+    scatter_matrix,
+    scatter_matrix_by,
+    view_options,
+};
+use ml_charts_columns::{Role, role_of};
+use ml_charts_correlations::correlation_options;
+use ml_charts_missing::missing_options;
+use ml_charts_parallel::parallel_options;
+use ml_charts_ridges::ridge_options;
+use ml_charts_scatters::scatters_options;
+
+fn or_usual(look: Option<Theme>, usual: Theme) -> Theme {
+    match look {
+        Some(t) => t,
+        None => usual,
+    }
+}
+
+pub fn view(t: &Table, v: usize, x: usize, y: usize, z: usize, look: Option<Theme>) -> Result<
+    Figure,
+    Error,
+> {
+    let mut o = view_options();
+    o.theme = look;
+    match v {
+        0 => overview(&t, x, o),
+        1 => overview_by(&t, x, y, o),
+        2 => relation(&t, x, y, o),
+        3 => relation_by(&t, x, y, z, o),
+        4 | 5 => {
+            let mut own = scatters_options();
+            own.theme = or_usual(look, own.theme);
+            if v == 4 { scatter_matrix(&t, own) } else { scatter_matrix_by(&t, x, own) }
+        }
+        6 => {
+            let mut own = correlation_options();
+            own.theme = or_usual(look, own.theme);
+            correlations(&t, own)
+        }
+        7 | 8 => {
+            let mut own = parallel_options();
+            own.theme = or_usual(look, own.theme);
+            if v == 7 { parallel_axes(&t, own) } else { parallel_axes_by(&t, x, own) }
+        }
+        9 | 10 => {
+            let mut own = missing_options();
+            own.theme = or_usual(look, own.theme);
+            if v == 9 { missing_values(&t, own) } else { missing_pairs(&t, own) }
+        }
+        _ => {
+            let mut own = ridge_options();
+            own.theme = or_usual(look, own.theme);
+            ridge_lines(&t, x, y, own)
+        }
+    }
+}
+
+fn is_category(t: &Table, i: usize) -> bool {
+    if i >= t.columns.len() {
+        return true;
+    }
+    match role_of(&t.columns[i]) {
+        Role::Category => true,
+        _ => false,
+    }
+}
+
+fn is_number(t: &Table, i: usize) -> bool {
+    if i >= t.columns.len() {
+        return false;
+    }
+    match role_of(&t.columns[i]) {
+        Role::Number => true,
+        _ => false,
+    }
+}
+
+pub fn may_refuse(t: &Table, v: usize, x: usize, y: usize) -> bool {
+    if t.columns.len() == 0 {
+        return v != 4 && v != 6 && v != 7 && v != 9 && v != 10;
+    }
+    if v == 3 {
+        return !is_number(&t, x) && !is_number(&t, y) && (is_category(&t, x) || is_category(&t, y));
+    }
+    v == 11 && is_category(&t, x)
+}

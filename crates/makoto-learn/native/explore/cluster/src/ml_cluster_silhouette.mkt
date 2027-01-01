@@ -1,0 +1,376 @@
+use ml_cluster::{Members, listed, members};
+use ml_matrix_parts::{block, take_rows};
+use ml_neighbors::distances;
+use ml_neighbors_pairs::{MOST, pair_count, pair_index};
+use ml_real::{INFINITY, NAN, is_finite};
+use ml_sum::{Pair, accumulate, pairwise_sum, total};
+use ml_vec::{filled, row_fits};
+
+/// The rows whose distances are computed together.
+const BLOCK: usize = 64;
+
+/// The silhouette of a row and the cluster next to it.
+#[derive(Copy)]
+struct Scored {
+    value: f64,
+    nearest: usize,
+}
+
+/// The silhouette from the distances `ds` of one row to all counted rows, which are in the order
+/// of their clusters: those of cluster `j` are at `offsets[j]` to `offsets[j + 1]`. `own` is the
+/// cluster of the row, whose distance to itself is 0. The value is a NaN when a distance is
+/// infinite.
+fn score(ds: &[f64], offsets: &[usize], count: usize, own: usize) -> Scored {
+    let mut a: f64 = 0.0;
+    let mut alone: bool = true;
+    let mut b: f64 = INFINITY;
+    let mut nearest: usize = count;
+    let mut finite: bool = true;
+    for j in 0..count {
+        if j + 1 < offsets.len() {
+            let from = offsets[j];
+            let to = offsets[j + 1];
+            if from < to && to <= ds.len() {
+                let s = pairwise_sum(&ds[from..to]);
+                finite = finite && is_finite(s);
+                if j == own {
+                    if to - from > 1 {
+                        a = s / (to - from - 1) as% f64;
+                        alone = false;
+                    }
+                } else {
+                    let mean = s / (to - from) as% f64;
+                    if mean < b {
+                        b = mean;
+                        nearest = j;
+                    }
+                }
+            }
+        }
+    }
+    if !finite {
+        return Scored { value: NAN, nearest: nearest };
+    }
+    let most = if a > b { a } else { b };
+    if alone || most == 0.0 {
+        return Scored { value: 0.0, nearest: nearest };
+    }
+    Scored { value: (b - a) / most, nearest: nearest }
+}
+
+/// The cluster of the row at place `at` of the list, from `from` on: the first cluster that ends
+/// after it.
+fn cluster_at(offsets: &[usize], count: usize, at: usize, from: usize) -> usize
+    requires from <= count
+    ensures from <= result && result <= count
+{
+    let mut j: usize = from;
+    while j < count && j + 1 < offsets.len() && offsets[j + 1] <= at
+        invariant from <= j && j <= count
+        decreases count - j
+    {
+        j = j + 1;
+    }
+    j
+}
+
+/// Where the results of the rows go.
+struct Sheet {
+    values: Vec<f64>,
+    nearest: Vec<usize>,
+    /// False when a silhouette could not be computed.
+    good: bool,
+}
+
+fn put_value(values: &mut [f64], i: usize, x: f64)
+    ensures values.len() == old(values).len()
+{
+    if i < values.len() {
+        values[i] = x;
+    }
+}
+
+fn put_label(labels: &mut [usize], i: usize, k: usize)
+    ensures labels.len() == old(labels).len()
+{
+    if i < labels.len() {
+        labels[i] = k;
+    }
+}
+
+/// Write the silhouettes of the rows at the places `from` on, whose distances are the rows of
+/// `table`. False when one of them is a NaN.
+fn score_block(
+    table: &[f64],
+    rows: usize,
+    width: usize,
+    from: usize,
+    offsets: &[usize],
+    count: usize,
+    order: &[usize],
+    values: &mut [f64],
+    nearest: &mut [usize],
+) -> bool
+    requires table.len() == rows * width
+    ensures values.len() == old(values).len()
+    ensures nearest.len() == old(nearest).len()
+{
+    let mut good: bool = true;
+    let mut own: usize = 0;
+    for t in 0..rows
+        invariant values.len() == old(values).len()
+        invariant nearest.len() == old(nearest).len()
+        invariant own <= count
+    {
+        let at = from +% t;
+        own = cluster_at(&offsets, count, at, own);
+        proof {
+            row_fits(t as int, rows as int, width as int);
+        }
+        let s = score(&table[t * width..t * width + width], &offsets, count, own);
+        if at < order.len() {
+            put_value(&mut values, order[at], s.value);
+            put_label(&mut nearest, order[at], s.nearest);
+        }
+        good = good && s.value == s.value;
+    }
+    good
+}
+
+/// The number of clusters that have rows.
+fn occupied(offsets: &[usize], count: usize) -> usize {
+    let mut n: usize = 0;
+    for j in 0..count {
+        if j + 1 < offsets.len() && offsets[j] < offsets[j + 1] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The mean of the values of each cluster, and that of all counted rows.
+fn means(m: &Members, values: &[f64], count: usize, out: &mut [f64]) -> f64
+    ensures out.len() == old(out).len()
+{
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    let mut counted: usize = 0;
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if j + 1 < m.offsets.len() {
+            let mut s = Pair { hi: 0.0, lo: 0.0 };
+            let from = m.offsets[j];
+            let to = m.offsets[j + 1];
+            if from < to && to <= m.rows.len() {
+                for t in from..to {
+                    let i = m.rows[t];
+                    if i < values.len() {
+                        accumulate(&mut s, values[i]);
+                        accumulate(&mut all, values[i]);
+                    }
+                }
+                counted = counted +% (to - from);
+                out[j] = total(s) / (to - from) as% f64;
+            }
+        }
+    }
+    total(all) / counted as% f64
+}
+
+fn blank(rows: usize, count: usize) -> Result<Sheet, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.values.len() == rows && s.nearest.len() == rows,
+        Err(_) => true,
+    }
+{
+    let values = filled(rows, NAN)?;
+    let nearest = filled(rows, count)?;
+    Ok(Sheet { values: values, nearest: nearest, good: true })
+}
+
+/// The number of rows that are not noise.
+fn counted(m: &Members, count: usize) -> usize
+    ensures result <= m.rows.len()
+{
+    if count < m.offsets.len() && m.offsets[count] <= m.rows.len() {
+        return m.offsets[count];
+    }
+    0
+}
+
+/// Put the results together.
+fn finished(sheet: Sheet, m: &Members, count: usize, used: usize) -> Result<Silhouettes, Error>
+    uses alloc
+    requires used <= sheet.values.len()
+    ensures match result {
+        Ok(s) => s.values.len() == sheet.values.len() && s.nearest.len() == sheet.nearest.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.cluster_means.len() == count,
+        Err(_) => true,
+    }
+{
+    if !sheet.good {
+        return Err(Error::Domain);
+    }
+    let mut own = sheet;
+    let values = mem_replace(&mut own.values, vec_new());
+    let nearest = mem_replace(&mut own.nearest, vec_new());
+    let mut each = filled(count, NAN)?;
+    let mean = means(&m, &values, count, &mut each);
+    let left_out = values.len() - used;
+    Ok(
+        Silhouettes {
+            values: values,
+            nearest: nearest,
+            cluster_means: each,
+            mean: mean,
+            used: used,
+            left_out: left_out,
+        },
+    )
+}
+
+/// The silhouettes of all counted rows, in blocks.
+fn scored(grouped: &Matrix, metric: &Metric, m: &Members, count: usize, rows: usize) -> Result<
+    Sheet,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.values.len() == rows && s.nearest.len() == rows,
+        Err(_) => true,
+    }
+{
+    let mut sheet = blank(rows, count)?;
+    let n = grouped.rows;
+    let mut at: usize = 0;
+    let mut good: bool = true;
+    while at < n
+        invariant at <= n
+        invariant sheet.values.len() == rows && sheet.nearest.len() == rows
+        decreases n - at
+    {
+        let size: usize = if n - at < BLOCK { n - at } else { BLOCK };
+        let part = block(&grouped, at, 0, size, grouped.cols)?;
+        let d = distances(&part, &grouped, &metric)?;
+        let fine = score_block(
+            &d.data,
+            d.rows,
+            d.cols,
+            at,
+            &m.offsets,
+            count,
+            &m.rows,
+            &mut sheet.values,
+            &mut sheet.nearest,
+        );
+        good = good && fine;
+        at = at + size;
+    }
+    sheet.good = good;
+    Ok(sheet)
+}
+
+pub fn silhouettes(points: &Matrix, metric: &Metric, labels: &[usize], count: usize) -> Result<
+    Silhouettes,
+    Error,
+> {
+    if points.rows != labels.len() {
+        return Err(Error::Shape);
+    }
+    let m = members(&labels, count)?;
+    if occupied(&m.offsets, count) < 2 {
+        return Err(Error::Domain);
+    }
+    let used = counted(&m, count);
+    let grouped = take_rows(&points, &m.rows[0..used])?;
+    let sheet = scored(&grouped, &metric, &m, count, labels.len())?;
+    finished(sheet, &m, count, used)
+}
+
+/// The distance between rows `i` and `j` from the condensed form.
+fn between(condensed: &[f64], n: usize, i: usize, j: usize) -> f64
+    requires i < n && j < n && n <= 0x100000000
+{
+    if i == j {
+        return 0.0;
+    }
+    let at = if i < j { pair_index(n, i, j) } else { pair_index(n, j, i) };
+    if at < condensed.len() { condensed[at] } else { NAN }
+}
+
+/// The distances of row `i` to the rows `order`, in that order.
+fn gather(condensed: &[f64], n: usize, i: usize, order: &[usize], out: &mut [f64])
+    requires i < n && n <= 0x100000000
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if t < order.len() && order[t] < n {
+            out[t] = between(&condensed, n, i, order[t]);
+        }
+    }
+}
+
+/// The silhouettes of all counted rows from condensed distances, one row at a time.
+fn scored_condensed(
+    condensed: &[f64],
+    m: &Members,
+    count: usize,
+    rows: usize,
+    used: usize,
+) -> Result<Sheet, Error>
+    uses alloc
+    requires rows <= 0x100000000 && used <= m.rows.len()
+    ensures match result {
+        Ok(s) => s.values.len() == rows && s.nearest.len() == rows,
+        Err(_) => true,
+    }
+{
+    let mut sheet = blank(rows, count)?;
+    let mut ds = filled(used, 0.0)?;
+    let mut good: bool = true;
+    let mut own: usize = 0;
+    for t in 0..used
+        invariant sheet.values.len() == rows && sheet.nearest.len() == rows
+        invariant own <= count
+    {
+        own = cluster_at(&m.offsets, count, t, own);
+        if t < m.rows.len() {
+            let i = m.rows[t];
+            if i < rows {
+                gather(&condensed, rows, i, &m.rows, &mut ds);
+                let s = score(&ds, &m.offsets, count, own);
+                put_value(&mut sheet.values, i, s.value);
+                put_label(&mut sheet.nearest, i, s.nearest);
+                good = good && s.value == s.value;
+            }
+        }
+    }
+    sheet.good = good;
+    Ok(sheet)
+}
+
+pub fn silhouettes_condensed(condensed: &[f64], labels: &[usize], count: usize) -> Result<
+    Silhouettes,
+    Error,
+> {
+    let n = labels.len();
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    if pair_count(n) != Some(condensed.len()) {
+        return Err(Error::Shape);
+    }
+    let m = members(&labels, count)?;
+    if occupied(&m.offsets, count) < 2 {
+        return Err(Error::Domain);
+    }
+    let used = counted(&m, count);
+    let sheet = scored_condensed(&condensed, &m, count, n, used)?;
+    finished(sheet, &m, count, used)
+}

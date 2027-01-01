@@ -1,0 +1,197 @@
+use ml_matrix::{assemble, is_valid};
+use ml_matrix_parts::take_columns;
+use ml_real::{frexp, pair_ldexp, power_of_two};
+use ml_select_exact::whole;
+use ml_select_transform::sorted_values;
+use ml_sum::{Pair, accumulate, pair_div, two_sum};
+use ml_vec::{copied, filled, row_fits};
+
+impl Transform for Filling {
+    spec fn width(f: Filling) -> int {
+        f.fill.len()
+    }
+    fn transform(&self, x: &Matrix) -> Result<Matrix, Error>
+        uses alloc
+    {
+        if !is_valid(&x) || x.cols != self.fill.len() {
+            return Err(Error::Shape);
+        }
+        let mut data = copied(&x.data)?;
+        fill_rows(&mut data, x.rows, x.cols, &self.fill);
+        Ok(assemble(data, x.rows, x.cols))
+    }
+}
+
+fn fill_row(x: &mut [f64], fill: &[f64])
+    ensures x.len() == old(x).len()
+{
+    for j in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if x[j] != x[j] && j < fill.len() {
+            x[j] = fill[j];
+        }
+    }
+}
+
+fn fill_rows(a: &mut [f64], rows: usize, cols: usize, fill: &[f64])
+    requires a.len() == rows * cols
+    ensures a.len() == old(a).len()
+{
+    for i in 0..rows
+        invariant a.len() == rows * cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        fill_row(&mut a[i * cols..i * cols + cols], &fill);
+    }
+}
+
+/// An exponent that brings the values near 1, from -1000 to 1000.
+fn exponent_for(sorted: &[f64]) -> i32
+    ensures -1000 <= result && result <= 1000
+{
+    let n = sorted.len();
+    if n == 0 {
+        return 0;
+    }
+    let a = frexp(sorted[0]).exponent;
+    let b = frexp(sorted[n - 1]).exponent;
+    let most = if a < b { b } else { a };
+    if most > 1000 {
+        return 1000;
+    }
+    if most < -1000 { -1000 } else { most }
+}
+
+fn mean(sorted: &[f64]) -> f64 {
+    let n: i32 = exponent_for(&sorted);
+    let down = power_of_two(-n);
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..sorted.len() {
+        accumulate(&mut s, sorted[i] * down);
+    }
+    pair_ldexp(pair_div(two_sum(s.hi, s.lo), whole(sorted.len() as u64)), n)
+}
+
+fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0 / 0.0;
+    }
+    let up: usize = n / 2;
+    if n % 2 == 1 || up == 0 {
+        return sorted[up];
+    }
+    let low = sorted[up - 1];
+    let s = low + sorted[up];
+    if s - s == 0.0 { s * 0.5 } else { low * 0.5 + sorted[up] * 0.5 }
+}
+
+fn most_frequent(sorted: &[f64]) -> f64 {
+    let mut best = 0.0 / 0.0;
+    let mut most: usize = 0;
+    let mut start: usize = 0;
+    for i in 0..sorted.len()
+        invariant start <= i
+    {
+        if start < sorted.len() && sorted[i] != sorted[start] {
+            start = i;
+        }
+        if i - start + 1 > most {
+            most = i - start + 1;
+            best = sorted[i];
+        }
+    }
+    best
+}
+
+fn number_for(sorted: &[f64], how: Fill) -> f64 {
+    match how {
+        Fill::Constant(x) => x,
+        Fill::Mean => mean(&sorted),
+        Fill::Median => median(&sorted),
+        Fill::MostFrequent => most_frequent(&sorted),
+    }
+}
+
+fn needs_values(how: Fill) -> bool {
+    match how {
+        Fill::Constant(_) => false,
+        Fill::Mean => true,
+        Fill::Median => true,
+        Fill::MostFrequent => true,
+    }
+}
+
+fn learn(x: &Matrix, rows: &[usize], how: Fill, fill: &mut [f64], missing: &mut [u64]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures fill.len() == old(fill).len()
+{
+    for j in 0..fill.len()
+        invariant fill.len() == old(fill).len()
+    {
+        let v = sorted_values(&x, &rows, j)?;
+        if v.len() == 0 && needs_values(how) {
+            return Err(Error::Domain);
+        }
+        fill[j] = number_for(&v, how);
+        if j < missing.len() && v.len() <= rows.len() {
+            missing[j] = (rows.len() - v.len()) as u64;
+        }
+    }
+    Ok(())
+}
+
+fn sealed(fill: Vec<f64>, missing: Vec<u64>, cols: usize) -> Result<Filling, Error>
+    ensures match result {
+        Ok(f) => f.fill.len() == cols && f.missing.len() == cols,
+        Err(_) => true,
+    }
+{
+    if fill.len() == cols && missing.len() == cols {
+        return Ok(Filling { fill: fill, missing: missing });
+    }
+    Err(Error::Shape)
+}
+
+pub fn filling(x: &Matrix, rows: &[usize], how: Fill) -> Result<Filling, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut fill = filled(x.cols, 0.0)?;
+    let mut missing = filled(x.cols, 0u64)?;
+    learn(&x, &rows, how, &mut fill, &mut missing)?;
+    sealed(fill, missing, x.cols)
+}
+
+/// 1 for a NaN and 0 for any other number.
+fn mark(x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        x[i] = if x[i] != x[i] { 1.0 } else { 0.0 };
+    }
+}
+
+/// `mark` for all elements of a matrix.
+fn marked(m: Matrix, rows: usize, cols: usize) -> Matrix
+    requires shaped(m, rows as int, cols as int)
+    ensures shaped(result, rows as int, cols as int)
+{
+    let mut own = m;
+    let mut data = ml_matrix::take(&mut own);
+    mark(&mut data);
+    assemble(data, rows, cols)
+}
+
+pub fn missing_marks(x: &Matrix, columns: &[usize]) -> Result<Matrix, Error> {
+    let part = take_columns(&x, &columns)?;
+    Ok(marked(part, x.rows, columns.len()))
+}

@@ -1,0 +1,66 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The Cholesky factor of a positive definite matrix, `A = L L^T` with a lower triangle `L`.
+///
+/// Only the elements of `A` on and below the diagonal are read. Element `(i, j)` of `L` is
+/// `a[i][j] - l[i][0] l[j][0] - l[i][1] l[j][1] - ..`, subtracted in this order with one
+/// rounding for each product and each difference, and then divided by `l[j][j]`, or its square
+/// root for `i = j`. The work is done in blocks of 64 columns, which does not change the order,
+/// so the result has the same bits as the plain loops.
+///
+/// The computed factor is exact for a matrix whose element `(i, j)` differs from that of `A` by
+/// at most about `n 2^-53 sqrt(a[i][i] a[j][j])`.
+///
+/// `ml_matrix_triangular::solve_many` with `Triangle { lower: true, transposed: false, unit:
+/// false }` gives `L^-1 B`. For centred observations in the columns of `B`, the sums of squares
+/// of its columns are squared Mahalanobis distances.
+
+/// The factor `L`, with zeros above the diagonal. `Error::Domain` when the matrix is not
+/// positive definite to working precision: a pivot, the number under the square root, is not
+/// above `n 2^-52 a[j][j]`. Then column `j` is a combination of the columns before it, as far
+/// as `n` roundings can tell. The test does not depend on the units of the variables.
+/// `Error::Domain` also for an infinity or a NaN, and `Error::Shape` when `a` is not square.
+pub fn factor(a: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => shaped(l, a.rows as int, a.rows as int),
+        Err(_) => true,
+    };
+
+/// Solve `A x = b` with the factor `l` of `A`, by `ml_matrix_triangular::lower` and
+/// `lower_transposed`. `Error::Shape` when the sizes differ and `Error::Domain` when an element
+/// of the diagonal of `l` is zero or not finite.
+pub fn solve(l: &Matrix, b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == b.len(),
+        Err(_) => true,
+    };
+
+/// Solve `A X = B` for every column of `b`, by `ml_matrix_triangular::solve_many`. The last
+/// bits can differ from those of `solve`, which adds in another order.
+pub fn solve_many(l: &Matrix, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, b.rows as int, b.cols as int),
+        Err(_) => true,
+    };
+
+/// The inverse of `A`, computed as `X^T X` with `X = L^-1`. It is symmetric to the bit.
+pub fn inverse(l: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, l.rows as int, l.rows as int),
+        Err(_) => true,
+    };
+
+/// The natural logarithm of the determinant of `A`: twice the compensated sum of the
+/// logarithms of the diagonal of `l`. 0 for a matrix of no rows.
+pub fn log_determinant(l: &Matrix) -> Result<f64, Error>
+    uses alloc;
+
+/// An estimate of `1 / (|A| |A^-1|)` in the 1-norm, from the matrix and its factor. See
+/// `ml_condition`. Below `2^-53` a solution need not have a correct digit.
+pub fn reciprocal_condition(a: &Matrix, l: &Matrix) -> Result<f64, Error>
+    uses alloc;

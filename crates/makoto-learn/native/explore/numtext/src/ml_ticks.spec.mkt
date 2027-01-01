@@ -1,0 +1,119 @@
+use ml_buffer::Buffer;
+
+/// How the labels of one axis share a power of ten.
+#[derive(Copy)]
+pub enum Notation {
+    /// No shared power: `0.05`, `250000`.
+    Plain,
+    /// One power for the whole axis when its numbers are large or small: `1.5` beside `×10⁴`.
+    Power,
+    /// A multiple of three that has an SI prefix: `250` beside `k`.
+    Prefix,
+}
+
+/// One format for every label of an axis. A label shows its value divided by `10^exponent`
+/// with `places` decimals.
+#[derive(Copy)]
+pub struct Scale {
+    pub exponent: i32,
+    pub places: usize,
+}
+
+/// The format for labels at `low`, `low + step` and so on up to `high`, all given as bits and
+/// in either order. The sign of `step` does not matter.
+///
+/// `places` is the least number of decimals that shows `step` and `low` without a visible
+/// error, up to 3 more than the first digit of `step` needs. Steps such as 1/3, which no
+/// such number shows, get two digits. Different multiples of the step therefore have
+/// different labels. A `step` that is zero or not finite gives no decimals.
+///
+/// `Power` leaves the exponent at 0 while the largest label is at least `10^-3` and below
+/// `10^5`.
+pub fn scale(step: u64, low: u64, high: u64, notation: Notation) -> Scale
+    ensures notation == Notation::Plain ==> result.exponent == 0;
+
+example scale(0x3fa999999999999a, 0, 0x3ff0000000000000, Notation::Plain) == Scale {
+    exponent: 0,
+    places: 2,
+};
+example scale(0x3fa999999999999a, 0, 0x3ff0000000000000, Notation::Plain) != Scale {
+    exponent: 3,
+    places: 2,
+};
+
+/// The decimals of `scale` for a power of ten that the caller has chosen. Exponents beyond
+/// -400 and 400 count as those here and in `label`.
+pub fn places(step: u64, low: u64, exponent: i32) -> usize
+    ensures result <= 400;
+
+example places(0x40c3880000000000, 0, 4) == 0;
+example places(0x40c3880000000000, 0, 4) != 401;
+
+/// Append the label of `x`, always with all decimals of `at` and never as `-0`. The value is
+/// rounded once, from the exact binary number, to nearest with ties to even.
+pub fn label(b: &mut Buffer, x: u64, at: &Scale)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example label(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 49, 46, 53], full: false },
+    0x40cd4c0000000000,
+    Scale { exponent: 4, places: 1 },
+);
+example label(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x40cd4c0000000000,
+    Scale { exponent: 4, places: 1 },
+) forbids ();
+
+/// Append the SI prefix for `10^exponent` in UTF-8, such as `k`, `M` or `µ`. An exponent
+/// without one, 0 included, appends nothing, and the result tells whether one was found or
+/// none was needed.
+pub fn prefix(b: &mut Buffer, exponent: i32) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures exponent == 0 ==> result;
+
+example prefix(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 107], full: false },
+    3,
+) == true;
+example prefix(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    0,
+) != false;
+
+/// Append `x` as a number from 1 to 1000 with `digits` significant digits, without trailing
+/// zeros, and return the power of ten to put beside it, a multiple of three. `250000` gives
+/// `250` and 3. Up to 3 digits before the point are always written in full.
+pub fn engineering(b: &mut Buffer, x: u64, digits: usize) -> i32
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example engineering(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 49, 53], full: false },
+    0x40cd4c0000000000,
+    3,
+) == 3;
+example engineering(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x40cd4c0000000000,
+    3,
+) != 3;
+
+/// Append `x` with its SI prefix, as in `15k` or `3.3µ`. Outside `10^-30` to `10^33` the
+/// power of ten follows as `e36`.
+pub fn metric(b: &mut Buffer, x: u64, digits: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example metric(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 49, 53, 107], full: false },
+    0x40cd4c0000000000,
+    3,
+);
+example metric(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0x40cd4c0000000000,
+    3,
+) forbids ();

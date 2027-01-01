@@ -1,0 +1,339 @@
+use ml_diagram::{Quad, touches};
+use ml_diagram_block::{Room, STEPS, block_quad, fitted, share, write_block};
+use ml_diagram_curve::boxed;
+use ml_diagram_ink::on_color;
+use ml_diagram_place::{is_free, take};
+use ml_diagram_text::{Type, small_type};
+use ml_geometry::{Point, Rect, Turn, level, point};
+use ml_label::Anchor;
+use ml_order_links::{Neighbours, both_ways, nth, part_of, real};
+use ml_plot_network_links::bearing;
+use ml_real::{NAN, order_key, round_even};
+use ml_sort::argsort;
+use ml_vec::push;
+
+/// Between a dot and its name, in sizes of the type.
+const GAP: f64 = 0.25;
+
+fn place(all: &[Point], i: usize) -> Point {
+    if i < all.len() { all[i] } else { point(0.0, 0.0) }
+}
+
+pub fn draw_names(
+    s: &mut Sheet,
+    pages: &mut Pages,
+    fonts: &[Loaded],
+    w: &Network,
+    l: &Laid,
+    radii: &[f64],
+    colors: &[Rgba],
+    o: &NetworkOptions,
+) -> Result<(), Error> {
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    let near = both_ways(l.at.len(), &w.from, &w.to)?;
+    let order = by_weight(&near, &radii)?;
+    for k in 0..order.len() {
+        let i = nth(&order, k);
+        if i < w.names.len() && w.names[i].len() > 0 {
+            let color = if i < colors.len() { colors[i] } else { o.theme.ink };
+            let done = name_one(
+                &mut s,
+                &mut pages,
+                &fonts,
+                ty,
+                &w.names[i],
+                i,
+                &l,
+                &near,
+                &radii,
+                on_color(&o.theme, color),
+                &o,
+            )?;
+            if !done {
+                push(&mut s.unnamed, i)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The things from the largest dot to the smallest, and equal ones from the most links to the fewest.
+fn by_weight(near: &Neighbours, radii: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<usize> = vec_new();
+    for i in 0..radii.len() {
+        let p = part_of(&near, i);
+        push(&mut keys, near.others.len() -% (p.end -% p.first))?;
+    }
+    let first = argsort(&keys)?;
+    let mut next: Vec<i64> = vec_new();
+    for k in 0..first.len() {
+        push(&mut next, order_key(0.0 - real(&radii, nth(&first, k))))?;
+    }
+    let second = argsort(&next)?;
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..second.len() {
+        push(&mut out, nth(&first, nth(&second, k)))?;
+    }
+    Ok(out)
+}
+
+/// Where the upper edge of a block has its middle if the block stands outside of a dot in a direction.
+fn top_at(b: &Block, at: Point, r: f64, d: Turn) -> Point {
+    let side = if d.cos > 0.1 { 0.5 } else { if d.cos < -0.1 { -0.5 } else { 0.0 } };
+    let up = if d.sin > 0.1 { 0.5 } else { if d.sin < -0.1 { -0.5 } else { 0.0 } };
+    point(at.x + r * d.cos + side * b.wide, at.y + r * d.sin + (up + 0.5) * b.tall)
+}
+
+/// The eight directions from the right counter-clockwise.
+fn eighth(k: usize) -> Turn {
+    let d = 0.7071067811865476;
+    let x: [f64; 8] = [1.0, d, 0.0, 0.0 - d, -1.0, 0.0 - d, 0.0, d];
+    let y: [f64; 8] = [0.0, d, 1.0, d, 0.0, 0.0 - d, -1.0, 0.0 - d];
+    if k < 8 { Turn { cos: x[k], sin: y[k] } } else { level() }
+}
+
+/// The eight directions from the one farthest from all links of thing `i` to the one nearest to one.
+fn sides(l: &Laid, near: &Neighbours, i: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..8u32 {
+        let u = k as% f64 / 8.0;
+        let mut least: f64 = 1.0;
+        let p = part_of(&near, i);
+        for q in p.first..p.end {
+            let v = bearing(place(&l.at, i), place(&l.at, nth(&near.others, q)));
+            let d = f64_abs(u - v);
+            least = ml_real::min(least, ml_real::min(d, 1.0 - d));
+        }
+        // Rounded, so that the order of equal ones does not depend on the last bits.
+        push(&mut keys, order_key(0.0 - round_even(least * 4096.0)))?;
+    }
+    argsort(&keys)
+}
+
+fn name_one(
+    s: &mut Sheet,
+    pages: &mut Pages,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    i: usize,
+    l: &Laid,
+    near: &Neighbours,
+    radii: &[f64],
+    inside: Rgba,
+    o: &NetworkOptions,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let at = place(&l.at, i);
+    let r = real(&radii, i);
+    let ink = o.theme.ink;
+    let disc = [Room::Disc(r)];
+    let b = fitted(&fonts, ty, &name, NAN, 0, &disc, 0.2, 2, 1.0)?;
+    let own = block_quad(&b, point(at.x, at.y + 0.5 * b.tall), level(), Anchor::Center);
+    if b.lines.len() > 0 && is_alone(&l.at, &radii, i, own) {
+        write_block(
+            &mut s,
+            &b,
+            i,
+            point(at.x, at.y + 0.5 * b.tall),
+            level(),
+            Anchor::Center,
+            inside,
+        )?;
+        return Ok(true);
+    }
+    let gap = r + GAP * ty.size;
+    let across = o.theme.width;
+    if l.ring {
+        return name_outward(&mut s, &mut pages, &fonts, ty, &name, i, at, &l, gap, &o);
+    }
+    let order = sides(&l, &near, i)?;
+    for k in 0..STEPS {
+        let own = Type { font: ty.font, size: ty.size * share(k, o.least), markup: ty.markup };
+        let c = one_block(&fonts, own, &name, across)?;
+        for j in 0..order.len() {
+            let top = top_at(&c, at, gap, eighth(nth(&order, j)));
+            let q = block_quad(&c, top, level(), Anchor::Center);
+            if c.lines.len() > 0 && is_free(&pages.all, q) {
+                return written(&mut s, &mut pages, &c, i, top, q, ink, k > 0);
+            }
+        }
+    }
+    let c = one_block(&fonts, ty, &name, across)?;
+    for j in 0..order.len() {
+        let top = top_at(&c, at, gap, eighth(nth(&order, j)));
+        let q = block_quad(&c, top, level(), Anchor::Center);
+        if c.lines.len() > 0 && is_free(&pages.solid, q) {
+            let e = 0.08 * ty.size;
+            let under = Rect {
+                left: q.corner.x - e,
+                bottom: q.corner.y - e,
+                right: q.corner.x + q.width + e,
+                top: q.corner.y + q.height + e,
+            };
+            let back = boxed(under);
+            s.scene.draw(&back, ml_paint::fill(o.theme.paper));
+            return written(&mut s, &mut pages, &c, i, top, q, ink, false);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether no other dot reaches into the box of a name in dot `i`.
+fn is_alone(at: &[Point], radii: &[f64], i: usize, q: Quad) -> bool {
+    for k in 0..at.len() {
+        if k != i && touches(q, at[k].x, at[k].y, real(&radii, k)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn block_of(fonts: &[Loaded], w: &Network, i: usize, o: &NetworkOptions) -> Result<
+    Block,
+    Error,
+> {
+    let none: [u8; 0] = [];
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    if i < w.names.len() {
+        return one_block(&fonts, ty, &w.names[i], o.theme.width);
+    }
+    one_block(&fonts, ty, &none, o.theme.width)
+}
+
+/// A name on up to two lines, no wider than 3 tenths of the page.
+fn one_block(fonts: &[Loaded], ty: Type, name: &[u8], across: f64) -> Result<Block, Error>
+    uses alloc
+{
+    let cell = [Room::Cell(0.3 * across, 2.6 * ty.size)];
+    fitted(&fonts, ty, &name, NAN, 0, &cell, 0.0, 2, 1.0)
+}
+
+/// Take the place of a name with a space at both of its ends, so that two names side by side do not read as one.
+fn hold(pages: &mut Pages, q: Quad, size: f64) -> Result<(), Error>
+    uses alloc
+{
+    let e = 0.3 * size;
+    let wide = Quad {
+        corner: point(q.corner.x - e * q.turn.cos, q.corner.y - e * q.turn.sin),
+        width: q.width + 2.0 * e,
+        height: q.height,
+        turn: q.turn,
+    };
+    take(&mut pages.all, wide, false)?;
+    take(&mut pages.solid, wide, false)
+}
+
+fn written(
+    s: &mut Sheet,
+    pages: &mut Pages,
+    b: &Block,
+    i: usize,
+    top: Point,
+    q: Quad,
+    ink: Rgba,
+    small: bool,
+) -> Result<bool, Error>
+    uses alloc
+{
+    write_block(&mut s, &b, i, top, level(), Anchor::Center, ink)?;
+    hold(&mut pages, q, b.size)?;
+    if small {
+        push(&mut s.reduced, i)?;
+    }
+    Ok(true)
+}
+
+/// How far to go in the direction `d` until a box is `gap` away from the origin. Its middle is then `x` and `y` farther on, and it reaches `wide` and
+/// `tall` to both sides. At half as much again as `gap` it is far enough in any direction.
+fn clearance(d: Turn, x: f64, y: f64, wide: f64, tall: f64, gap: f64) -> f64 {
+    let mut near = gap;
+    let mut far = 1.5 * gap;
+    for step in 0..40u32 {
+        let t = if step == 0 { near } else { 0.5 * (near + far) };
+        let p = ml_real::max(f64_abs(t * d.cos + x) - wide, 0.0);
+        let q = ml_real::max(f64_abs(t * d.sin + y) - tall, 0.0);
+        if f64_sqrt(p * p + q * q) >= gap * (1.0 - 1e-12) {
+            if step == 0 {
+                return near;
+            }
+            far = t;
+        } else {
+            near = t;
+        }
+    }
+    far
+}
+
+/// The name of a thing on a ring around the origin of directions `hub`.
+fn name_outward(
+    s: &mut Sheet,
+    pages: &mut Pages,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    i: usize,
+    at: Point,
+    l: &Laid,
+    gap: f64,
+    o: &NetworkOptions,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let n = l.at.len();
+    let mut x: f64 = 0.0;
+    let mut y: f64 = 0.0;
+    for k in 0..n {
+        x += l.at[k].x / (n as% f64);
+        y += l.at[k].y / (n as% f64);
+    }
+    let long = f64_sqrt((at.x - x) * (at.x - x) + (at.y - y) * (at.y - y));
+    let d = if long > 0.0 {
+        Turn { cos: (at.x - x) / long, sin: (at.y - y) / long }
+    } else {
+        Turn { cos: 0.0, sin: 1.0 }
+    };
+    for k in 0..STEPS {
+        let own = Type { font: ty.font, size: ty.size * share(k, o.least), markup: ty.markup };
+        let b = one_block(&fonts, own, &name, o.theme.width)?;
+        if b.lines.len() == 0 {
+            continue;
+        }
+        if n <= LEVEL {
+            // The point of the box that is nearest to the dot goes around the box with the direction.
+            let side = 0.5 * ml_real::clamp(1.5 * d.cos, -1.0, 1.0);
+            let up = 0.5 * ml_real::clamp(1.5 * d.sin, -1.0, 1.0);
+            let far = clearance(d, side * b.wide, up * b.tall, 0.5 * b.wide, 0.5 * b.tall, gap);
+            let top = point(
+                at.x + far * d.cos + side * b.wide,
+                at.y + far * d.sin + (up + 0.5) * b.tall,
+            );
+            let q = block_quad(&b, top, level(), Anchor::Center);
+            if is_free(&pages.solid, q) {
+                return written(&mut s, &mut pages, &b, i, top, q, o.theme.ink, k > 0);
+            }
+        } else {
+            // Read from the left to the right on both sides.
+            let left = d.cos < 0.0;
+            let t = if left { Turn { cos: 0.0 - d.cos, sin: 0.0 - d.sin } } else { d };
+            let from = point(at.x + gap * d.cos, at.y + gap * d.sin);
+            let top = point(from.x - 0.5 * b.tall * t.sin, from.y + 0.5 * b.tall * t.cos);
+            let side = if left { Anchor::Right } else { Anchor::Left };
+            let q = block_quad(&b, top, t, side);
+            if is_free(&pages.solid, q) {
+                write_block(&mut s, &b, i, top, t, side, o.theme.ink)?;
+                hold(&mut pages, q, b.size)?;
+                if k > 0 {
+                    push(&mut s.reduced, i)?;
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}

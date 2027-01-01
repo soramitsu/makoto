@@ -1,0 +1,91 @@
+use ml_error::Error;
+use ml_model_choice::{Band, Smoothing, Place, Statistics};
+
+/// Penalized B-splines (Eilers and Marx): a curve made of B-splines on `segments` equal parts of
+/// the range of the predictors, with coefficients `c` that have the least
+///
+///   `sum w (y - f(x))^2 + penalty (the sum of the squared differences of c of an order)`.
+///
+/// The penalty of order 2 leaves straight lines alone, one of order 1 constants, and one of order
+/// 3 parabolas. More segments than the curve needs do no harm, because the penalty decides how
+/// far it bends, but a curve cannot have more details than there are segments. When
+/// `statistics.freedom` comes near `segments + degree`, use more of them, or the smoothing spline
+/// of `ml_model_smooth`, which has no such limit.
+///
+/// The data enter once, by plane rotations. After that a penalty costs a time that depends on the
+/// number of segments only, so a search over penalties is fast for any number of rows. Leaving
+/// one out is the exception: it visits every row for every penalty.
+///
+/// The standard errors are Bayesian, as those of `ml_model_smooth`: the differences of the
+/// coefficients are taken as independent normal numbers of the variance `variance / penalty`.
+/// They say nothing about bends that are narrower than a segment.
+
+#[derive(Copy)]
+pub struct Options {
+    /// The number of equal parts of the range, from 1 to 4000.
+    pub segments: usize,
+    /// The degree of the pieces, from 1 to 5.
+    pub degree: usize,
+    /// The order of the differences, from 1 to 5 and below `segments + degree`.
+    pub order: usize,
+    pub choice: Smoothing,
+}
+
+/// 40 segments, the degree 3, differences of order 2 and `Smoothing::Likelihood`.
+pub fn defaults() -> Options
+    ensures result.segments == 40
+    ensures result.degree == 3
+    ensures result.order == 2;
+
+pub struct Penalized {
+    /// The range of the predictors, on which the curve is defined.
+    pub low: f64,
+    pub high: f64,
+    pub segments: usize,
+    pub degree: usize,
+    pub order: usize,
+    /// One for each of the `segments + degree` B-splines.
+    pub coefficients: Vec<f64>,
+    /// The variances of the coefficients over the residual variance, and their covariances with
+    /// the next `degree` coefficients: `degree + 1` numbers for each.
+    pub spread: Vec<f64>,
+    /// The triangle of the least squares problem, as in `ml_model_band`, with `degree + 1` or
+    /// `order + 1` numbers for each coefficient, whichever is more.
+    pub triangle: Vec<f64>,
+    /// The curve at each row of the data, `y` minus that, and the leverages.
+    pub fitted: Vec<f64>,
+    pub residuals: Vec<f64>,
+    pub leverages: Vec<f64>,
+    /// `roughness` is the sum of the squared differences.
+    pub statistics: Statistics,
+}
+
+/// Fit the curve. `weights` are as for `ml_model_smooth::fit`, and so are the errors, with `order`
+/// in place of 2 as the least number of degrees of freedom, and the smaller of the numbers of
+/// B-splines and of different predictors as the largest. There must be `order` different
+/// predictors, and 2 at least.
+///
+/// The least penalty is 2^-50 times the mean weight for each B-spline, or up to twice that. Below it
+/// the equations of the penalty would drown in the rounding of those of the data. A lower one, and a
+/// penalty of 0, are raised to it, and `statistics.edge` tells so. The curve is then the least
+/// squares curve up to rounding, and where the data do not determine that the one with the least
+/// differences.
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], o: &Options) -> Result<Penalized, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => c.fitted.len() == xs.len()
+            && c.residuals.len() == xs.len()
+            && c.leverages.len() == xs.len(),
+        Err(_) => true,
+    };
+
+/// The curve at `x`. NaN in every part outside `low` to `high`.
+pub fn at(c: &Penalized, x: f64) -> Place;
+
+/// The curve at each of `xs` with limits, as `ml_model_smooth::band`.
+pub fn band(c: &Penalized, xs: &[f64], level: f64) -> Result<Band, Error>
+    uses alloc
+    ensures match result {
+        Ok(b) => b.values.len() == xs.len() && b.low.len() == xs.len() && b.high.len() == xs.len(),
+        Err(_) => true,
+    };

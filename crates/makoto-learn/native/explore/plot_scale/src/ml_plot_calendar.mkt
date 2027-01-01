@@ -1,0 +1,297 @@
+use ml_buffer::Buffer;
+use ml_label::{font_for, plain_in};
+use ml_markup::signed;
+use ml_plot_date::{Day, day_of, month_start};
+use ml_plot_ruler::wanted;
+use ml_plot_ticks::{apart, below, mark, unmarked};
+use ml_vec::push;
+
+#[derive(Copy)]
+enum Unit {
+    Second,
+    Month,
+    Year,
+}
+
+/// Steps below a month, in seconds.
+const SHORT: [i64; 21] = [
+    1,
+    2,
+    5,
+    10,
+    15,
+    30,
+    60,
+    120,
+    300,
+    600,
+    900,
+    1800,
+    3600,
+    7200,
+    10800,
+    21600,
+    43200,
+    86400,
+    172800,
+    604800,
+    1209600,
+];
+
+const DAY: i64 = 86400;
+
+pub fn dates(range: Range, ruler: &Ruler) -> Result<Ticks, Error> {
+    let none: Vec<Loaded> = vec_new();
+    dates_in(&none, range, &ruler)
+}
+
+pub fn dates_in(fonts: &[Loaded], range: Range, ruler: &Ruler) -> Result<Ticks, Error> {
+    let wide = range.high - range.low;
+    if !(wide > 0.0) || !(f64_abs(range.low) < 3.65e8) || !(f64_abs(range.high) < 3.65e8) {
+        return Ok(unmarked(range));
+    }
+    let most = wanted(&ruler) * 1.2 + 1.0;
+    for i in 0..21usize {
+        if wide * 86400.0 / SHORT[i] as% f64 <= most {
+            let t = marked(range, Unit::Second, SHORT[i], &fonts, &ruler)?;
+            if t.ticks.len() as% f64 <= most && apart(&t, &ruler) {
+                return Ok(t);
+            }
+        }
+    }
+    let months: [i64; 4] = [1, 2, 3, 6];
+    for i in 0..4usize {
+        if wide / 30.0 / months[i] as% f64 <= most {
+            let t = marked(range, Unit::Month, months[i], &fonts, &ruler)?;
+            if t.ticks.len() as% f64 <= most && apart(&t, &ruler) {
+                return Ok(t);
+            }
+        }
+    }
+    let mut years: i64 = 1;
+    for i in 0..19usize {
+        if wide / 365.0 / years as% f64 <= most {
+            let t = marked(range, Unit::Year, years, &fonts, &ruler)?;
+            if t.ticks.len() as% f64 <= most && apart(&t, &ruler) {
+                return Ok(t);
+            }
+        }
+        // 1, 2, 5, 10, 20 and so on.
+        years = if i % 3 == 1 { years / 2 *% 5 } else { years *% 2 };
+    }
+    Ok(unmarked(range))
+}
+
+/// A tick at a number of seconds since 1970, with its calendar day and the seconds of that day.
+#[derive(Copy)]
+struct Stamp {
+    value: f64,
+    day: Day,
+    seconds: i64,
+}
+
+fn stamp(seconds: i64) -> Stamp {
+    let day: i64 = floored(seconds, DAY);
+    Stamp { value: seconds as% f64 / 86400.0, day: day_of(day), seconds: seconds -% day *% DAY }
+}
+
+/// `a / b` rounded down.
+fn floored(a: i64, b: i64) -> i64 {
+    if b <= 0 {
+        return 0;
+    }
+    if a >= 0 {
+        return a / b;
+    }
+    let above: i64 = (0 -% 1 -% a) / b;
+    0 -% 1 -% above
+}
+
+/// The marking with every `step`-th unit.
+fn marked(range: Range, unit: Unit, step: i64, fonts: &[Loaded], ruler: &Ruler) -> Result<
+    Ticks,
+    Error,
+>
+    uses alloc
+{
+    let all = stamps(range, unit, step)?;
+    let t = labelled(range, &all, unit, step, &fonts, &ruler)?;
+    if !ruler.across || apart(&t, &ruler) || all.len() < 2 {
+        return Ok(t);
+    }
+    // The name under the first tick may touch the next one. That one says more.
+    without_first(t)
+}
+
+fn labelled(
+    range: Range,
+    all: &[Stamp],
+    unit: Unit,
+    step: i64,
+    fonts: &[Loaded],
+    ruler: &Ruler,
+) -> Result<Ticks, Error>
+    uses alloc
+{
+    let mut t = unmarked(range);
+    let font = font_for(&fonts, ruler.face);
+    for i in 0..all.len() {
+        let s = all[i];
+        // Whether the larger part is named, too.
+        let fresh = i == 0 || !same_context(all[i - 1], s, unit, step);
+        let mut b = Buffer::new();
+        name(&mut b, s, unit, step);
+        let mut c = Buffer::new();
+        if fresh {
+            context(&mut c, s, unit, step);
+        }
+        if !ruler.across && c.data.len() > 0 {
+            b.byte(32);
+            b.text(&c.data);
+        }
+        let text = b.finish()?;
+        mark(&mut t, s.value, plain_in(&fonts, font, ruler.size, &text, false)?)?;
+        if ruler.across && c.data.len() > 0 {
+            let more = c.finish()?;
+            below(&mut t, plain_in(&fonts, font, ruler.size, &more, false)?)?;
+        }
+    }
+    Ok(t)
+}
+
+/// `t` without the second line of its first tick.
+fn without_first(t: Ticks) -> Result<Ticks, Error> {
+    let mut out = t;
+    shorter(&mut out.ticks);
+    Ok(out)
+}
+
+fn shorter(ticks: &mut [ml_plot_ticks::Tick]) {
+    if ticks.len() > 0 {
+        ticks[0].lines = 1;
+    }
+}
+
+/// The ticks within a range, 400 at most.
+fn stamps(range: Range, unit: Unit, step: i64) -> Result<Vec<Stamp>, Error>
+    uses alloc
+{
+    let mut out: Vec<Stamp> = vec_new();
+    let from: i64 = f64_ceil(range.low * 86400.0) as% i64;
+    let first: Day = day_of(floored(from, DAY));
+    let start: i64 = match unit {
+        // Weeks begin on Monday, and day 0 was a Thursday.
+        Unit::Second => if step >= 604800 {
+            floored(from +% 3 *% DAY, step)
+        } else {
+            floored(from, step)
+        },
+        Unit::Month => floored(first.year *% 12 +% first.month -% 1, step),
+        Unit::Year => floored(first.year, step),
+    };
+    let shift: i64 = if step >= 604800 { 3 *% DAY } else { 0 };
+    for i in 0..402i64 {
+        let k: i64 = (start +% i) *% step;
+        let at: i64 = match unit {
+            Unit::Second => k -% shift,
+            Unit::Month => month_start(floored(k, 12), k -% floored(k, 12) *% 12 +% 1) *% DAY,
+            Unit::Year => month_start(k, 1) *% DAY,
+        };
+        let s = stamp(at);
+        if s.value > range.high {
+            break;
+        }
+        if s.value >= range.low {
+            push(&mut out, s)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether two neighbouring ticks share the part that `context` writes.
+fn same_context(a: Stamp, b: Stamp, unit: Unit, step: i64) -> bool {
+    match unit {
+        Unit::Year => true,
+        Unit::Month => a.day.year == b.day.year,
+        Unit::Second => {
+            let month = a.day.year == b.day.year && a.day.month == b.day.month;
+            month && (step >= DAY || a.day.day == b.day.day)
+        }
+    }
+}
+
+/// Append the part of a date that the step changes.
+fn name(b: &mut Buffer, s: Stamp, unit: Unit, step: i64)
+    uses alloc
+{
+    match unit {
+        Unit::Year => year(&mut b, s.day.year),
+        Unit::Month => month(&mut b, s.day.month),
+        Unit::Second => {
+            if step >= DAY {
+                b.sint(s.day.day);
+            } else {
+                clock(&mut b, s.seconds, step < 60);
+            }
+        }
+    }
+}
+
+/// Append the larger part of a date, which is empty for years.
+fn context(b: &mut Buffer, s: Stamp, unit: Unit, step: i64)
+    uses alloc
+{
+    match unit {
+        Unit::Year => {}
+        Unit::Month => year(&mut b, s.day.year),
+        Unit::Second => {
+            if step < DAY {
+                b.sint(s.day.day);
+                b.byte(32);
+            }
+            month(&mut b, s.day.month);
+            b.byte(32);
+            year(&mut b, s.day.year);
+        }
+    }
+}
+
+fn year(b: &mut Buffer, y: i64)
+    uses alloc
+{
+    let mut digits = Buffer::new();
+    digits.sint(y);
+    signed(&mut b, &digits.data);
+}
+
+fn clock(b: &mut Buffer, seconds: i64, fine: bool)
+    uses alloc
+{
+    let s: u64 = if seconds < 0 { 0 } else { seconds as% u64 };
+    b.padded(s / 3600, 2);
+    b.byte(58);
+    b.padded(s / 60 % 60, 2);
+    if fine {
+        b.byte(58);
+        b.padded(s % 60, 2);
+    }
+}
+
+fn month(b: &mut Buffer, m: i64)
+    uses alloc
+{
+    match m {
+        1 => b.text("Jan"),
+        2 => b.text("Feb"),
+        3 => b.text("Mar"),
+        4 => b.text("Apr"),
+        5 => b.text("May"),
+        6 => b.text("Jun"),
+        7 => b.text("Jul"),
+        8 => b.text("Aug"),
+        9 => b.text("Sep"),
+        10 => b.text("Oct"),
+        11 => b.text("Nov"),
+        _ => b.text("Dec"),
+    }
+}

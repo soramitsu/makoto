@@ -1,7 +1,7 @@
 # Local operand producers
 
 This package reads Sail assignments and generated C writes in decoder
-order. The [operand packet host](../operand_proofs.py) authenticates the
+order. The [operand packet host](../operand_proofs.sh) authenticates the
 inputs, batches the decoders and passes the observations to
 [operand_atoms](../operand_atoms/README.md) and
 [operand_replay](../operand_replay/README.md).

@@ -1,0 +1,501 @@
+use ml_draw::{normal, uniform};
+use ml_impute_data::check;
+use ml_impute_design::{Design, design, products, renew, set_column};
+use ml_impute_step::{Draws, Split, step};
+use ml_matrix::{from_vec, is_valid};
+use ml_matrix_cells::read_column;
+use ml_random::{Rng, seeded, split_mix};
+use ml_real::NAN;
+use ml_sort::argsort;
+use ml_stats::Estimate;
+use ml_stats_moments::{mean, standard_deviation, variance};
+use ml_vec::{filled, product, push};
+
+pub fn chain_options() -> ChainOptions {
+    ChainOptions {
+        tables: 20,
+        rounds: 10,
+        numbers: Method::Matching(5),
+        classes: Method::Logistic,
+        seed: 1,
+    }
+}
+
+// The holes
+
+fn split(column: &[f64]) -> Result<Split, Error>
+    uses alloc
+{
+    let mut s = Split { present: vec_new(), absent: vec_new(), values: vec_new() };
+    for i in 0..column.len() {
+        if column[i] == column[i] {
+            push(&mut s.present, i)?;
+            push(&mut s.values, column[i])?;
+        } else {
+            push(&mut s.absent, i)?;
+        }
+    }
+    Ok(s)
+}
+
+/// The columns with holes, the one with the fewest first.
+fn turns(d: &Data) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    check(&d)?;
+    let mut columns: Vec<usize> = vec_new();
+    let mut counts: Vec<usize> = vec_new();
+    let mut column = filled(d.x.rows, 0.0)?;
+    for j in 0..d.x.cols
+        invariant column.len() == d.x.rows
+    {
+        read_column(&d.x.data, d.x.rows, d.x.cols, j, &mut column);
+        let s = split(&column)?;
+        if s.absent.len() > 0 {
+            push(&mut columns, j)?;
+            push(&mut counts, s.absent.len())?;
+        }
+    }
+    let at = argsort(&counts)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..at.len() {
+        if i < at.len() && at[i] < columns.len() {
+            push(&mut out, columns[at[i]])?;
+        }
+    }
+    Ok(out)
+}
+
+fn splits(d: &Data, order: &[usize]) -> Result<Vec<Split>, Error>
+    uses alloc
+{
+    let mut out: Vec<Split> = vec_new();
+    let mut column = filled(d.x.rows, 0.0)?;
+    if !is_valid(&d.x) {
+        return Err(Error::Shape);
+    }
+    for i in 0..order.len()
+        invariant column.len() == d.x.rows
+    {
+        if order[i] >= d.x.cols {
+            return Err(Error::Shape);
+        }
+        read_column(&d.x.data, d.x.rows, d.x.cols, order[i], &mut column);
+        let s = split(&column)?;
+        if s.present.len() == 0 {
+            return Err(Error::Domain);
+        }
+        push(&mut out, s)?;
+    }
+    Ok(out)
+}
+
+// One table
+
+/// Write values in the rows of a column.
+fn scatter(rows: &[usize], values: &[f64], column: &mut [f64])
+    ensures column.len() == old(column).len()
+{
+    for i in 0..rows.len() {
+        let r = rows[i];
+        if r < column.len() && i < values.len() {
+            column[r] = values[i];
+        }
+    }
+}
+
+/// A whole column from what is there and what is filled in.
+fn joined(s: &Split, values: &[f64], rows: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows,
+        Err(_) => true,
+    }
+{
+    let mut out = filled(rows, 0.0)?;
+    scatter(&s.present, &s.values, &mut out);
+    scatter(&s.absent, &values, &mut out);
+    Ok(out)
+}
+
+fn uniforms(n: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let u = uniform(&mut g);
+        push(&mut out, u)?;
+    }
+    Ok(out)
+}
+
+fn normals(n: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let u = normal(&mut g);
+        push(&mut out, u)?;
+    }
+    Ok(out)
+}
+
+/// A uniform number above 0.
+fn open_uniform(g: &mut Rng) -> f64 {
+    let u = uniform(&mut g);
+    if u > 0.0 { u } else { 0.5 }
+}
+
+/// The random numbers for a step with `n` holes.
+fn draws(method: Method, predictors: usize, levels: usize, n: usize, g: &mut Rng) -> Result<
+    Draws,
+    Error,
+>
+    uses alloc
+{
+    match method {
+        Method::Linear => {
+            let chance = open_uniform(&mut g);
+            let z = normals(predictors, &mut g)?;
+            let first = normals(n, &mut g)?;
+            Ok(Draws { chance: chance, normals: z, first: first, second: vec_new() })
+        }
+        Method::Matching(_) => {
+            let chance = open_uniform(&mut g);
+            let z = normals(predictors, &mut g)?;
+            let first = uniforms(n, &mut g)?;
+            let second = uniforms(n, &mut g)?;
+            Ok(Draws { chance: chance, normals: z, first: first, second: second })
+        }
+        Method::Logistic => {
+            let z = normals(predictors *% levels, &mut g)?;
+            let first = uniforms(n, &mut g)?;
+            Ok(Draws { chance: 0.5, normals: z, first: first, second: vec_new() })
+        }
+        Method::Random => {
+            let first = uniforms(n, &mut g)?;
+            Ok(Draws { chance: 0.5, normals: vec_new(), first: first, second: vec_new() })
+        }
+    }
+}
+
+/// The columns of the design that column `j` is modelled from.
+fn predictors(d: &Design, j: usize, uses_columns: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let p = d.first.len();
+    let mut out: Vec<usize> = vec_new();
+    push(&mut out, 0usize)?;
+    for k in 0..p {
+        let at = j *% p +% k;
+        let chosen = uses_columns.len() == 0 || (at < uses_columns.len() && uses_columns[at]);
+        if k != j && chosen && k < d.count.len() {
+            for l in 0..d.count[k] {
+                push(&mut out, d.first[k] +% l)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Note the mean and the deviation of the filled values.
+fn trace(values: &[f64], means: &mut Vec<f64>, deviations: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut means, mean(&values)?)?;
+    let s = if values.len() < 2 { NAN } else { standard_deviation(&values, Estimate::Sample)? };
+    push(&mut deviations, s)
+}
+
+/// The parts of the result that grow with every table.
+struct Growing {
+    values: Vec<f64>,
+    means: Vec<f64>,
+    deviations: Vec<f64>,
+}
+
+/// Write the values of every column to the table.
+fn overlay(s: &[Split], order: &[usize], state: &[Vec<f64>], x: &mut [f64], cols: usize) {
+    for i in 0..s.len() {
+        if i < order.len() && i < state.len() {
+            put_cells(&mut x, cols, order[i], &s[i].absent, &state[i]);
+        }
+    }
+}
+
+fn put_cells(x: &mut [f64], cols: usize, j: usize, rows: &[usize], values: &[f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..rows.len() {
+        let at = rows[i] *% cols +% j;
+        if at < x.len() && i < values.len() {
+            x[at] = values[i];
+        }
+    }
+}
+
+/// Random observed values for all holes.
+fn begin(s: &[Split], g: &mut Rng, o: &mut Growing) -> Result<Vec<Vec<f64>>, Error>
+    uses alloc
+{
+    let mut state: Vec<Vec<f64>> = vec_new();
+    for i in 0..s.len() {
+        let u = uniforms(s[i].absent.len(), &mut g)?;
+        let v = picked(&s[i].values, &u)?;
+        trace(&v, &mut o.means, &mut o.deviations)?;
+        push(&mut state, v)?;
+    }
+    Ok(state)
+}
+
+/// The value `floor(u n)` of `n` values for each number `u`.
+fn picked(values: &[f64], u: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = values.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..u.len() {
+        let mut at = f64_floor(u[i] * (n as% f64)) as% usize;
+        if at >= n {
+            at = n - 1;
+        }
+        push(&mut out, values[at])?;
+    }
+    Ok(out)
+}
+
+fn method_of(levels: usize, o: ChainOptions) -> Method {
+    if levels > 0 { o.classes } else { o.numbers }
+}
+
+/// One turn of column `j`.
+fn turn(
+    z: &mut Design,
+    g: &mut Matrix,
+    j: usize,
+    s: &Split,
+    uses_columns: &[bool],
+    o: ChainOptions,
+    r: &mut Rng,
+) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if j >= z.levels.len() {
+        return Err(Error::Shape);
+    }
+    let levels = z.levels[j];
+    let from = predictors(&z, j, &uses_columns)?;
+    let method = method_of(levels, o);
+    let w = draws(method, from.len(), levels, s.absent.len(), &mut r)?;
+    let v = step(&z, &g, &from, j, &s, method, &w)?;
+    let column = joined(&s, &v, z.z.rows)?;
+    set_column(&mut z, j, &column)?;
+    renew(&z, j, &mut g)?;
+    Ok(v)
+}
+
+fn one_table(
+    d: &Data,
+    s: &[Split],
+    order: &[usize],
+    uses_columns: &[bool],
+    o: ChainOptions,
+    seed: u64,
+    w: &mut Growing,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    let mut state = begin(&s, &mut r, &mut w)?;
+    let mut x = ml_matrix::copied(&d.x)?;
+    overlay(&s, &order, &state, &mut x.data, d.x.cols);
+    let mut z = design(&d, &x)?;
+    let mut g = products(&z)?;
+    for _round in 0..o.rounds {
+        for i in 0..order.len() {
+            if i >= s.len() || i >= state.len() {
+                return Err(Error::Shape);
+            }
+            let v = turn(&mut z, &mut g, order[i], &s[i], &uses_columns, o, &mut r)?;
+            trace(&v, &mut w.means, &mut w.deviations)?;
+            state[i] = v;
+        }
+    }
+    for i in 0..s.len() {
+        if i < state.len() {
+            ml_vec::extend(&mut w.values, &state[i])?;
+        }
+    }
+    Ok(())
+}
+
+// All tables
+
+fn copy_data(d: &Data) -> Result<Data, Error>
+    uses alloc
+{
+    let x = ml_matrix::copied(&d.x)?;
+    let levels = ml_vec::copied(&d.levels)?;
+    Ok(Data { x: x, levels: levels })
+}
+
+pub fn chain(d: &Data, o: ChainOptions) -> Result<Chain, Error> {
+    let none: [bool; 0] = [];
+    run(&d, &none, o)
+}
+
+pub fn chain_with(d: &Data, uses_columns: &[bool], o: ChainOptions) -> Result<Chain, Error> {
+    match product(d.x.cols, d.x.cols) {
+        Some(n) => {
+            if uses_columns.len() != n {
+                return Err(Error::Shape);
+            }
+        }
+        None => {
+            return Err(Error::Limit);
+        }
+    }
+    run(&d, &uses_columns, o)
+}
+
+fn run(d: &Data, uses_columns: &[bool], o: ChainOptions) -> Result<Chain, Error>
+    uses alloc
+{
+    let order = turns(&d)?;
+    if o.tables == 0 {
+        return Err(Error::Domain);
+    }
+    let s = splits(&d, &order)?;
+    let mut w = Growing { values: vec_new(), means: vec_new(), deviations: vec_new() };
+    let mut seed = o.seed;
+    for _t in 0..o.tables {
+        let own = split_mix(&mut seed);
+        one_table(&d, &s, &order, &uses_columns, o, own, &mut w)?;
+    }
+    let mut starts: Vec<usize> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    push(&mut starts, 0usize)?;
+    for i in 0..s.len() {
+        if i < s.len() {
+            ml_vec::extend(&mut rows, &s[i].absent)?;
+            push(&mut starts, rows.len())?;
+        }
+    }
+    let data = copy_data(&d)?;
+    let values = mem_replace(&mut w.values, vec_new());
+    let means = mem_replace(&mut w.means, vec_new());
+    let deviations = mem_replace(&mut w.deviations, vec_new());
+    Ok(
+        Chain {
+            data: data,
+            options: o,
+            order: order,
+            starts: starts,
+            rows: rows,
+            values: values,
+            means: means,
+            deviations: deviations,
+        },
+    )
+}
+
+/// Write the values from `first` on to the holes.
+fn put_table(c: &Chain, first: usize, x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..c.order.len() {
+        if i < c.starts.len() && i +% 1 < c.starts.len() {
+            let from = c.starts[i];
+            let to = c.starts[i +% 1];
+            if from <= to && to <= c.rows.len() {
+                let all = first +% to;
+                if first +% from <= all && all <= c.values.len() {
+                    put_cells(
+                        &mut x,
+                        c.data.x.cols,
+                        c.order[i],
+                        &c.rows[from..to],
+                        &c.values[first +% from..all],
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn filled_table(c: &Chain, t: usize) -> Result<Matrix, Error> {
+    if t >= c.options.tables {
+        return Err(Error::Domain);
+    }
+    let mut x = ml_vec::copied(&c.data.x.data)?;
+    put_table(&c, t *% c.rows.len(), &mut x);
+    from_vec(x, c.data.x.rows, c.data.x.cols)
+}
+
+// Whether the tables have mixed
+
+/// The trace of column `i` of table `t` from round `from` to the last.
+fn part(x: &[f64], c: &Chain, t: usize, i: usize, from: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let width = c.options.rounds +% 1;
+    let mut out: Vec<f64> = vec_new();
+    for r in 0..width {
+        if r >= from {
+            let at = (t *% width +% r) *% c.order.len() +% i;
+            if at >= x.len() {
+                return Err(Error::Shape);
+            }
+            push(&mut out, x[at])?;
+        }
+    }
+    Ok(out)
+}
+
+fn all_numbers(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if x[i] != x[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn reduction_of(x: &[f64], c: &Chain, i: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let from = c.options.rounds / 2 + 1;
+    let mut centres: Vec<f64> = vec_new();
+    let mut spreads: Vec<f64> = vec_new();
+    let mut n = 0.0;
+    for t in 0..c.options.tables {
+        let v = part(&x, &c, t, i, from)?;
+        if !all_numbers(&v) {
+            return Ok(NAN);
+        }
+        n = v.len() as% f64;
+        push(&mut centres, mean(&v)?)?;
+        push(&mut spreads, variance(&v, Estimate::Sample)?)?;
+    }
+    let within = mean(&spreads)?;
+    let between = variance(&centres, Estimate::Sample)?;
+    if !(within > 0.0) && !(between > 0.0) {
+        return Ok(NAN);
+    }
+    Ok(f64_sqrt((n - 1.0) / n + between / within))
+}
+
+pub fn reduction(c: &Chain) -> Result<Reduction, Error> {
+    if c.options.tables < 2 || c.options.rounds < 4 {
+        return Err(Error::Domain);
+    }
+    let mut r = Reduction { means: vec_new(), deviations: vec_new() };
+    for i in 0..c.order.len() {
+        push(&mut r.means, reduction_of(&c.means, &c, i)?)?;
+        push(&mut r.deviations, reduction_of(&c.deviations, &c, i)?)?;
+    }
+    Ok(r)
+}

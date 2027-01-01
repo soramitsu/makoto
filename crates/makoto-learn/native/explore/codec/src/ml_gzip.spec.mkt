@@ -1,0 +1,65 @@
+use ml_buffer::Buffer;
+use ml_deflate::Level;
+use ml_error::Error;
+
+/// Append a gzip file (RFC 1952) of `data` to `out`, with one member. Its header names no file
+/// and no time, so equal data give equal files. A refused allocation sets `out.full`.
+pub fn append(out: &mut Buffer, data: &[u8], level: Level)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len();
+
+example append(
+    Buffer { data: [], full: false } => Buffer {
+        data: [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        full: false,
+    },
+    [],
+    Level::Default,
+);
+example append(
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+    [],
+    Level::Default,
+) forbids ();
+
+/// The gzip file of `data`.
+pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= 10,
+        Err(_) => true,
+    };
+
+example compress([], Level::Default) == Ok(
+    [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+);
+example compress([], Level::Default) != Ok([]);
+
+/// Whether `data` begins like a gzip file, which no text does.
+pub fn is_gzip(data: &[u8]) -> bool
+    ensures result == (data.len() >= 2 && data[0] == 31 && data[1] == 139);
+
+example is_gzip([31, 139, 8]) == true;
+example is_gzip([65, 44, 66]) != true;
+
+/// Decode a gzip file and return the contents of all its members in one piece. `limit` bounds
+/// their total length.
+///
+/// The optional fields of a header are skipped, and its own checksum is compared if it has
+/// one. Zero bytes behind a member are padding. `Error::Format` holds the position of what is
+/// wrong: a header, a DEFLATE stream, or the checksum or length behind it. It is `data.len()`
+/// for a file that ends too early, and 0 for an empty one. `Error::Limit` means that the
+/// result is longer than `limit`.
+pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= limit,
+        Err(_) => true,
+    }
+    ensures data.len() < 19 ==> is_err(result);
+
+example decompress(
+    [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 115, 4, 0, 139, 158, 217, 211, 1, 0, 0, 0],
+    10,
+) == Ok([65]);
+example decompress([31, 139, 8, 0], 10) != Ok([]);

@@ -1,160 +1,132 @@
-// Modules: ghash polyval
-// GHASH and POLYVAL against rows of a GHASH result, a space, then a POLYVAL
-// result and the doubled key. The vectors match RustCrypto's streams.
-use ghash::GHash;
-use polyval::Polyval;
+// Run GHASH and POLYVAL on the inputs of field_hash_cases.mkt. Cover single
+// blocks, padded ranges at two offsets and refused ranges.
+// packages: ghash polyval
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
 
-#[derive(Copy)]
-struct Counts {
-    doubled: usize,
-    made: usize,
-    updated: usize,
-    padded: usize,
-    ranged: usize,
-    finished: usize,
+struct Totals {
+    new: Calls,
+    update: Calls,
+    padded: Calls,
+    range: Calls,
+    finalize: Calls,
 }
 
-// One set bit at the case position within the first 128 cases.
-fn single(case: usize) -> [u8; 16] {
-    let mut out: [u8; 16] = [0; 16];
-    let mut bit: u8 = 1;
-    for i in 0..case % 8 { bit = bit * 2; }
-    out[case / 8] = bit;
-    return out;
+fn totals() -> Totals {
+    Totals {
+        new: probe::calls(),
+        update: probe::calls(),
+        padded: probe::calls(),
+        range: probe::calls(),
+        finalize: probe::calls(),
+    }
 }
 
-fn key_for(case: usize) -> [u8; 16] {
-    if case < 128 { return single(case); }
-    let mut out: [u8; 16] = [0; 16];
-    for i in 0usize..16 { out[i] = ((i * 19 + case + 149) % 256) as u8; }
-    return out;
+fn ghash_ranges(t: &mut Totals, state: &mut ghash::GHash, block: &[u8; 16]) {
+    // An empty range and three refused ones must keep the accumulator.
+    let starts: [usize; 4] = [16, 4, 0, usize::MAX];
+    let ends: [usize; 4] = [16, 3, 17, usize::MAX];
+    for i in 0usize..4 {
+        let before = ghash::finalize(&state);
+        let answer = ghash::update_padded_range(&mut state, &block, starts[i], ends[i]);
+        let after = ghash::finalize(&state);
+        probe::record(&mut t.range, answer == (i == 0) && equal(&before, &after));
+    }
 }
 
-fn block_for(case: usize) -> [u8; 16] {
-    if case >= 128 && case < 256 { return single(case - 128); }
-    let mut out: [u8; 16] = [0; 16];
-    for i in 0usize..16 { out[i] = ((i * 59 + case + 73) % 256) as u8; }
-    return out;
-}
-
-fn segments(case: usize) -> [u8; 81] {
-    let mut out: [u8; 81] = [0; 81];
-    for i in 0usize..81 { out[i] = ((i * 37 + case * 71 + 109) % 256) as u8; }
-    return out;
-}
-
-// Each update starts from the state that the previous call returned.
-fn ghash_case(case: usize, text: &[u8], n: &mut Counts) uses io {
-    let key: [u8; 16] = key_for(case);
-    let block: [u8; 16] = block_for(case);
-    assert text.len() == 32;
-    let mut state: GHash = ghash::new(&key);
-    n.made += 1;
+fn ghash_vector(t: &mut Totals, case: usize, key: &[u8; 16], block: &[u8; 16], expected: &[u8]) {
+    let mut state = ghash::new(&key);
+    probe::record(&mut t.new, true);
     ghash::update(&mut state, &block);
-    n.updated += 1;
+    probe::record(&mut t.update, true);
     if case >= 256 {
-        let data: [u8; 81] = segments(case);
-        let split: usize = case - 256;
-        let first: bool = ghash::update_padded_range(&mut state, &data, 3, 3 + split % 66);
-        trial::agree(first, b"ghash::update_padded_range", n.ranged);
-        n.ranged += 1;
-        let second: bool = ghash::update_padded_range(&mut state, &data, 7, 7 + split * 7 % 66);
-        trial::agree(second, b"ghash::update_padded_range", n.ranged);
-        n.ranged += 1;
+        let mut data = [0u8; 81];
+        for j in 0usize..81 { data[j] = ((j * 37 + case * 71 + 109) % 256) as u8; }
+        let split = case - 256;
+        let first = ghash::update_padded_range(&mut state, &data, 3, 3 + split % 66);
+        probe::record(&mut t.range, first);
+        let second = ghash::update_padded_range(&mut state, &data, 7, 7 + split * 7 % 66);
+        probe::record(&mut t.range, second);
         ghash::update_padded(&mut state, &block);
-        n.padded += 1;
+        probe::record(&mut t.padded, true);
     }
-    if case < 4 {
-        // One empty range and three refusals must leave the state unchanged.
-        let starts: [usize; 4] = [16, 4, 0, 18446744073709551615];
-        let ends: [usize; 4] = [16, 3, 17, 18446744073709551615];
-        for i in 0usize..4 {
-            let mut next: GHash = ghash::trial_copy(&state);
-            let ok: bool = ghash::update_padded_range(&mut next, &block, starts[i], ends[i]);
-            trial::agree(ok == (i == 0) && ghash::trial_same(&next, &state), b"ghash::update_padded_range", n.ranged);
-            n.ranged += 1;
-        }
-    }
-    let tag: [u8; 16] = ghash::finalize(&state);
-    trial::agree(trial::shows(&text[0..32], &tag), b"ghash::finalize", n.finished);
-    n.finished += 1;
+    if case < 4 { ghash_ranges(&mut t, &mut state, &block); }
+    let found = ghash::finalize(&state);
+    probe::record(&mut t.finalize, equal(&found, &expected));
 }
 
-fn ghash_report(n: &Counts) uses io {
-    trial::matched(b"ghash::finalize", n.finished);
-    trial::matched(b"ghash::new", n.made);
-    trial::matched(b"ghash::update", n.updated);
-    trial::matched(b"ghash::update_padded", n.padded);
-    trial::matched(b"ghash::update_padded_range", n.ranged);
+fn polyval_ranges(t: &mut Totals, state: &mut polyval::Polyval, block: &[u8; 16]) {
+    // An empty range and three refused ones must keep the accumulator.
+    let starts: [usize; 4] = [16, 4, 0, usize::MAX];
+    let ends: [usize; 4] = [16, 3, 17, usize::MAX];
+    for i in 0usize..4 {
+        let before = polyval::finalize(&state);
+        let answer = polyval::update_padded_range(&mut state, &block, starts[i], ends[i]);
+        let after = polyval::finalize(&state);
+        probe::record(&mut t.range, answer == (i == 0) && equal(&before, &after));
+    }
 }
 
-fn polyval_case(case: usize, text: &[u8], n: &mut Counts) uses io {
-    let key: [u8; 16] = key_for(case);
-    let block: [u8; 16] = block_for(case);
-    assert text.len() == 64;
-    let doubled: [u8; 16] = polyval::mul_x(&key);
-    trial::agree(trial::shows(&text[32..64], &doubled), b"polyval::mul_x", n.doubled);
-    n.doubled += 1;
-    let mut state: Polyval = polyval::new(&key);
-    n.made += 1;
+fn polyval_vector(t: &mut Totals, case: usize, key: &[u8; 16], block: &[u8; 16], expected: &[u8]) {
+    let mut state = polyval::new(&key);
+    probe::record(&mut t.new, true);
     polyval::update(&mut state, &block);
-    n.updated += 1;
+    probe::record(&mut t.update, true);
     if case >= 256 {
-        let data: [u8; 81] = segments(case);
-        let split: usize = case - 256;
-        let first: bool = polyval::update_padded_range(&mut state, &data, 3, 3 + split % 66);
-        trial::agree(first, b"polyval::update_padded_range", n.ranged);
-        n.ranged += 1;
-        let second: bool = polyval::update_padded_range(&mut state, &data, 7, 7 + split * 7 % 66);
-        trial::agree(second, b"polyval::update_padded_range", n.ranged);
-        n.ranged += 1;
+        let mut data = [0u8; 81];
+        for j in 0usize..81 { data[j] = ((j * 37 + case * 71 + 109) % 256) as u8; }
+        let split = case - 256;
+        let first = polyval::update_padded_range(&mut state, &data, 3, 3 + split % 66);
+        probe::record(&mut t.range, first);
+        let second = polyval::update_padded_range(&mut state, &data, 7, 7 + split * 7 % 66);
+        probe::record(&mut t.range, second);
         polyval::update_padded(&mut state, &block);
-        n.padded += 1;
+        probe::record(&mut t.padded, true);
     }
-    if case < 4 {
-        // One empty range and three refusals must leave the state unchanged.
-        let starts: [usize; 4] = [16, 4, 0, 18446744073709551615];
-        let ends: [usize; 4] = [16, 3, 17, 18446744073709551615];
-        for i in 0usize..4 {
-            let mut next: Polyval = polyval::trial_copy(&state);
-            let ok: bool = polyval::update_padded_range(&mut next, &block, starts[i], ends[i]);
-            trial::agree(ok == (i == 0) && polyval::trial_same(&next, &state), b"polyval::update_padded_range", n.ranged);
-            n.ranged += 1;
+    if case < 4 { polyval_ranges(&mut t, &mut state, &block); }
+    let found = polyval::finalize(&state);
+    probe::record(&mut t.finalize, equal(&found, &expected));
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(131072);
+    let mut g = totals();
+    let mut p = totals();
+    let mut doubled = probe::calls();
+    let mut case: usize = 0;
+    while probe::more(&cases) {
+        let left = probe::octets(&mut cases);
+        let right = probe::octets(&mut cases);
+        if left.len() != 16 || right.len() != 32 || case >= 384 { probe::refuse(&mut cases); }
+        if probe::complete(&cases) {
+            let mut key = [0u8; 16];
+            let mut block = [0u8; 16];
+            for j in 0usize..16 {
+                key[j] = if case < 128 { 0 } else { ((j * 19 + case + 149) % 256) as u8 };
+                block[j] = if case >= 128 && case < 256 { 0 } else { ((j * 59 + case + 73) % 256) as u8 };
+            }
+            if case < 128 { key[case / 8] = 1u8 << ((case % 8) as u32); }
+            if case >= 128 && case < 256 { block[(case - 128) / 8] = 1u8 << ((case % 8) as u32); }
+            let twice = polyval::mul_x(&key);
+            probe::record(&mut doubled, equal(&twice, &right[16..32]));
+            ghash_vector(&mut g, case, &key, &block, &left);
+            polyval_vector(&mut p, case, &key, &block, &right[0..16]);
+            case += 1;
         }
     }
-    let tag: [u8; 16] = polyval::finalize(&state);
-    trial::agree(trial::shows(&text[0..32], &tag), b"polyval::finalize", n.finished);
-    n.finished += 1;
-}
-
-fn polyval_report(n: &Counts) uses io {
-    trial::matched(b"polyval::finalize", n.finished);
-    trial::matched(b"polyval::mul_x", n.doubled);
-    trial::matched(b"polyval::new", n.made);
-    trial::matched(b"polyval::update", n.updated);
-    trial::matched(b"polyval::update_padded", n.padded);
-    trial::matched(b"polyval::update_padded_range", n.ranged);
-}
-
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    let mut g: Counts = Counts { doubled: 0, made: 0, updated: 0, padded: 0, ranged: 0, finished: 0 };
-    let mut p: Counts = Counts { doubled: 0, made: 0, updated: 0, padded: 0, ranged: 0, finished: 0 };
-    let mut case: usize = 0;
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        assert row.count == 2;
-        ghash_case(case, &data[row.start[0]..row.stop[0]], &mut g);
-        polyval_case(case, &data[row.start[1]..row.stop[1]], &mut p);
-        case += 1;
-        at = stop + 1;
-    }
-    assert case == 384;
-    ghash_report(&g);
-    polyval_report(&p);
+    if case != 384 { probe::refuse(&mut cases); }
+    let r0 = probe::report(&g.finalize, b"ghash::finalize");
+    let r1 = probe::report(&g.new, b"ghash::new");
+    let r2 = probe::report(&g.update, b"ghash::update");
+    let r3 = probe::report(&g.padded, b"ghash::update_padded");
+    let r4 = probe::report(&g.range, b"ghash::update_padded_range");
+    let r5 = probe::report(&p.finalize, b"polyval::finalize");
+    let r6 = probe::report(&doubled, b"polyval::mul_x");
+    let r7 = probe::report(&p.new, b"polyval::new");
+    let r8 = probe::report(&p.update, b"polyval::update");
+    let r9 = probe::report(&p.padded, b"polyval::update_padded");
+    let r10 = probe::report(&p.range, b"polyval::update_padded_range");
+    probe::status(&cases, r0 && r1 && r2 && r3 && r4 && r5
+        && r6 && r7 && r8 && r9 && r10)
 }

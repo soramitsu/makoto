@@ -1,0 +1,262 @@
+use ml_random::permutation;
+use ml_select::divided;
+use ml_sort::argsort;
+use ml_vec::{filled, identity, product, row_fits};
+
+impl Plan for Folds {
+    spec fn size(p: Folds) -> int {
+        p.rows as int
+    }
+    fn rows(&self) -> usize {
+        self.rows
+    }
+    fn splits(&self) -> usize {
+        if self.rows == 0 {
+            return 0;
+        }
+        match product(self.folds, self.repeats) {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+    fn split(&self, i: usize) -> Result<Split, Error>
+        uses alloc
+    {
+        if self.folds == 0 || self.rows == 0 {
+            return Err(Error::Domain);
+        }
+        fold_of(&self.of, self.rows, self.repeats, i / self.folds, i % self.folds)
+    }
+}
+
+/// `divided` for a slice of `rows` entries.
+fn divided_rows(of: &[usize], rows: usize, k: usize) -> Result<Split, Error>
+    uses alloc
+    requires of.len() == rows
+    ensures match result {
+        Ok(s) => clean(s, rows as int),
+        Err(_) => true,
+    }
+{
+    divided(&of, k)
+}
+
+/// The division for fold `k` of repeat `r`.
+fn fold_of(of: &[usize], rows: usize, repeats: usize, r: usize, k: usize) -> Result<Split, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => clean(s, rows as int),
+        Err(_) => true,
+    }
+{
+    match product(repeats, rows) {
+        None => {
+            return Err(Error::Shape);
+        }
+        Some(n) => {
+            if n != of.len() {
+                return Err(Error::Shape);
+            }
+        }
+    }
+    if r >= repeats {
+        return Err(Error::Domain);
+    }
+    proof {
+        row_fits(r as int, repeats as int, rows as int);
+    }
+    divided_rows(&of[r * rows..r * rows + rows], rows, k)
+}
+
+fn all_below(v: &[usize], n: usize) -> bool
+    ensures result ==> within(v@, n as int)
+{
+    for i in 0..v.len()
+        invariant forall |k in 0..i| v[k] < n
+    {
+        if v[i] >= n {
+            return false;
+        }
+    }
+    true
+}
+
+fn assembled(of: Vec<usize>, rows: usize, folds: usize, repeats: usize) -> Folds
+    requires of.len() == repeats * rows && within(of@, folds as int)
+    ensures folded(result)
+    ensures result.rows == rows && result.folds == folds && result.repeats == repeats
+    ensures result.of@ == of@
+{
+    Folds { rows: rows, folds: folds, repeats: repeats, of: of }
+}
+
+pub fn folds_of(of: Vec<usize>, folds: usize) -> Result<Folds, Error> {
+    if !all_below(&of, folds) {
+        return Err(Error::Domain);
+    }
+    let rows: usize = of.len();
+    Ok(assembled(of, rows, folds, 1))
+}
+
+/// The folds in `of`, after a test that proves the contracts here. It cannot fail.
+fn sealed(of: Vec<usize>, rows: usize, folds: usize, repeats: usize) -> Result<Folds, Error>
+    ensures match result {
+        Ok(f) => folded(f) && f.rows == rows,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.folds == folds && f.repeats == repeats,
+        Err(_) => true,
+    }
+{
+    if !all_below(&of, folds) {
+        return Err(Error::Shape);
+    }
+    match product(repeats, rows) {
+        None => Err(Error::Shape),
+        Some(n) => {
+            if n != of.len() {
+                return Err(Error::Shape);
+            }
+            Ok(assembled(of, rows, folds, repeats))
+        }
+    }
+}
+
+/// Give the row at place `i` of `order` the fold `i % folds`.
+fn deal(order: &[usize], folds: usize, out: &mut [usize])
+    requires folds >= 1
+    ensures out.len() == old(out).len()
+{
+    for i in 0..order.len()
+        invariant out.len() == old(out).len()
+    {
+        let row: usize = order[i];
+        if row < out.len() {
+            out[row] = i % folds;
+        }
+    }
+}
+
+pub fn by_class(classes: &[usize], r: &mut Rng) -> Result<Vec<usize>, Error> {
+    let order = permutation(classes.len(), &mut r)?;
+    let mut keys = filled(order.len(), 0usize)?;
+    pick(&classes, &order, &mut keys);
+    let sorted = argsort(&keys)?;
+    let mut out = filled(order.len(), 0usize)?;
+    pick(&order, &sorted, &mut out);
+    Ok(out)
+}
+
+/// `out[i] = x[at[i]]`.
+fn pick(x: &[usize], at: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < at.len() && at[i] < x.len() {
+            out[i] = x[at[i]];
+        }
+    }
+}
+
+/// Whether `rows` rows can be put into this many folds.
+fn possible(rows: usize, folds: usize, repeats: usize) -> bool
+    ensures result ==> folds >= 2
+{
+    folds >= 2 && folds <= rows && repeats >= 1
+}
+
+/// The part of `of` for repeat `r`.
+fn deal_to(of: &mut [usize], rows: usize, repeats: usize, r: usize, order: &[usize], folds: usize)
+    requires of.len() == repeats * rows && r < repeats && folds >= 1
+    ensures of.len() == old(of).len()
+{
+    proof {
+        row_fits(r as int, repeats as int, rows as int);
+    }
+    deal(&order, folds, &mut of[r * rows..r * rows + rows]);
+}
+
+pub fn repeated_k_fold(rows: usize, folds: usize, repeats: usize, r: &mut Rng) -> Result<
+    Folds,
+    Error,
+> {
+    if !possible(rows, folds, repeats) {
+        return Err(Error::Domain);
+    }
+    let of = dealt(rows, folds, repeats, &mut r)?;
+    sealed(of, rows, folds, repeats)
+}
+
+fn dealt(rows: usize, folds: usize, repeats: usize, r: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires folds >= 2
+{
+    match product(repeats, rows) {
+        None => Err(Error::Limit),
+        Some(n) => {
+            let mut of = filled(n, 0usize)?;
+            for i in 0..repeats
+                invariant of.len() == repeats * rows
+            {
+                let order = permutation(rows, &mut r)?;
+                deal_to(&mut of, rows, repeats, i, &order, folds);
+            }
+            Ok(of)
+        }
+    }
+}
+
+pub fn k_fold(rows: usize, folds: usize, r: &mut Rng) -> Result<Folds, Error> {
+    repeated_k_fold(rows, folds, 1, &mut r)
+}
+
+pub fn repeated_stratified_k_fold(
+    classes: &[usize],
+    folds: usize,
+    repeats: usize,
+    r: &mut Rng,
+) -> Result<Folds, Error> {
+    if !possible(classes.len(), folds, repeats) {
+        return Err(Error::Domain);
+    }
+    let of = dealt_by_class(&classes, folds, repeats, &mut r)?;
+    sealed(of, classes.len(), folds, repeats)
+}
+
+fn dealt_by_class(classes: &[usize], folds: usize, repeats: usize, r: &mut Rng) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+    requires folds >= 2
+{
+    let rows: usize = classes.len();
+    match product(repeats, rows) {
+        None => Err(Error::Limit),
+        Some(n) => {
+            let mut of = filled(n, 0usize)?;
+            for i in 0..repeats
+                invariant of.len() == repeats * rows
+            {
+                let order = by_class(&classes, &mut r)?;
+                deal_to(&mut of, rows, repeats, i, &order, folds);
+            }
+            Ok(of)
+        }
+    }
+}
+
+pub fn stratified_k_fold(classes: &[usize], folds: usize, r: &mut Rng) -> Result<Folds, Error> {
+    repeated_stratified_k_fold(&classes, folds, 1, &mut r)
+}
+
+pub fn leave_one_out(rows: usize) -> Result<Folds, Error> {
+    if rows < 2 {
+        return Err(Error::Domain);
+    }
+    let of = identity(rows)?;
+    sealed(of, rows, rows, 1)
+}

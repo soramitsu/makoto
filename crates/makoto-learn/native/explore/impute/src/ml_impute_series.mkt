@@ -1,0 +1,116 @@
+use ml_impute::{Source, begin, put};
+use ml_matrix::is_valid;
+use ml_matrix_cells::read_column;
+use ml_real::NAN;
+use ml_series_gaps::fill_gaps;
+use ml_vec::{filled, push};
+
+/// The place of nothing.
+const NONE: usize = 18446744073709551615;
+
+/// The nearest step with a value before `i`, or after it, that is a multiple of `period` away.
+fn step_back(xs: &[f64], i: usize, period: usize) -> usize {
+    let mut at = i;
+    while period > 0 && at >= period
+        decreases at
+    {
+        at = at - period;
+        if at < xs.len() && xs[at] == xs[at] {
+            return at;
+        }
+    }
+    NONE
+}
+
+fn step_on(xs: &[f64], i: usize, period: usize) -> usize {
+    let n = xs.len();
+    let mut at = i;
+    while period > 0 && at < n && period < n - at
+        decreases n - at
+    {
+        at = at + period;
+        if at < n && xs[at] == xs[at] {
+            return at;
+        }
+    }
+    NONE
+}
+
+/// The steps that a rule takes its value from, for a step that it filled.
+fn steps(xs: &[f64], rule: Fill, i: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let period = match rule {
+        Fill::Season(p) => p,
+        Fill::Previous => 1,
+        Fill::Next => 1,
+        Fill::Nearest => 1,
+        Fill::Linear => 1,
+        _ => 0,
+    };
+    let a = step_back(&xs, i, period);
+    let b = step_on(&xs, i, period);
+    let left = match rule {
+        Fill::Next => false,
+        Fill::Nearest => a != NONE && (b == NONE || i -% a <= b -% i),
+        _ => a != NONE,
+    };
+    let right = match rule {
+        Fill::Previous => false,
+        Fill::Nearest => b != NONE && !left,
+        _ => b != NONE,
+    };
+    if left {
+        push(&mut out, a)?;
+    }
+    if right {
+        push(&mut out, b)?;
+    }
+    Ok(out)
+}
+
+fn fill_column(xs: &[f64], j: usize, rule: Fill, longest: usize, f: &mut Filled) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+    ensures f.values.data.len() == old(f).values.data.len()
+{
+    let r = fill_gaps(&xs, rule, longest)?;
+    let how = match rule {
+        Fill::Mean => Source::Column,
+        _ => Source::Rule,
+    };
+    for i in 0..xs.len()
+        invariant f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+        invariant f.values.data.len() == old(f).values.data.len()
+    {
+        if xs[i] != xs[i] {
+            let v = if i < r.values.len() { r.values[i] } else { NAN };
+            if v == v {
+                let from = steps(&xs, rule, i)?;
+                put(&mut f, i, j, v, how, &from)?;
+            } else {
+                f.left = f.left +% 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn fill_series(x: &Matrix, rule: Fill, longest: usize) -> Result<Filled, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut f = begin(&x)?;
+    let mut column = filled(x.rows, 0.0)?;
+    for j in 0..x.cols
+        invariant column.len() == x.rows && shaped(f.values, x.rows as int, x.cols as int)
+    {
+        read_column(&x.data, x.rows, x.cols, j, &mut column);
+        fill_column(&column, j, rule, longest, &mut f)?;
+    }
+    Ok(f)
+}

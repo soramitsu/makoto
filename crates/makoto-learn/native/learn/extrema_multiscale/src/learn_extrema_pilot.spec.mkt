@@ -1,0 +1,167 @@
+use learn_extrema_features::Predictors;
+use learn_extrema_key::Key;
+use learn_extrema_points::{Point, Signals};
+use learn_extrema_sampling::Sampling;
+use learn_extrema_series::{Found, Run};
+use learn_extrema_types::Direction;
+use learn_failure::Failure;
+
+// Predict a starting stride after reading one quarter of a search budget.
+//
+// Each training example pairs the same random prefix with the errors of all eight continuations. Fit
+// on whole groups, keeping related traces together. At search time only paid readings and their
+// indices are used. `learn_extrema_switch` also supports switching only when a proposed gain exceeds
+// its training uncertainty.
+
+/// The number of candidate starting distances.
+pub const STRIDES: usize = 8;
+
+/// Candidate `i` in retained rows: 16, 32, 64 and so on to 2048.
+pub fn candidate(i: usize) -> usize
+    ensures result >= 16 && result <= 2048 && (i == 0 ==> result == 16);
+
+example candidate(0) == 16;
+example candidate(0) != 32;
+
+/// Sufficient statistics for one star, participant or event. No training samples are retained.
+/// Recordings within a group receive equal weight.
+#[derive(Copy)]
+pub struct Group {
+    pub sampling: Sampling,
+    pub direction: Direction,
+    pub budget: usize,
+    /// The mean features and the mean costs.
+    pub x: [f64; 11],
+    pub y: [f64; 8],
+    /// The mean products of two features, by row, and of a feature with a cost.
+    pub xx: [f64; 121],
+    pub xy: [f64; 88],
+}
+
+impl Group {
+    /// A group without any statistics.
+    pub fn empty(direction: Direction, budget: usize) -> Group;
+
+    /// Simulate the fixed searches with matched seeds. Labels use the exhaustive optimum and full
+    /// range only on these training traces.
+    pub fn measure(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+    ) -> Result<Group, Failure>
+        uses alloc;
+
+    /// Train every continuation using the requested pilot design. The fit retains that design for
+    /// inference on previously unseen recordings.
+    pub fn measure_with(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+        sampling: Sampling,
+    ) -> Result<Group, Failure>
+        uses alloc;
+
+    /// Average groups before fitting to give a whole source domain one vote.
+    pub fn mean(groups: &[Group]) -> Result<Group, Failure>
+        uses alloc;
+
+    /// The mean of the groups other than `omit`.
+    pub fn mean_without(groups: &[Group], omit: usize) -> Result<Group, Failure>
+        uses alloc;
+}
+
+/// One linear prediction of normalized error per stride. The intercepts alone give a matched static
+/// control with the same pilot design and budget.
+#[derive(Copy)]
+pub struct PilotModel {
+    pub sampling: Sampling,
+    pub direction: Direction,
+    pub budget: usize,
+    pub center: [f64; 11],
+    pub scale: [f64; 11],
+    pub intercept: [f64; 8],
+    /// Eight slopes for each feature.
+    pub slopes: [f64; 88],
+}
+
+impl PilotModel {
+    /// Fit ridge regressions with equal group weights. The penalty applies only to the standardized
+    /// features, leaving the mean costs unchanged.
+    pub fn fit(groups: &[Group]) -> Result<PilotModel, Failure>
+        uses alloc;
+
+    /// Lowest training loss with no conditioning on the new recording.
+    pub fn static_stride(&self) -> usize;
+
+    /// The predicted cost of each stride for these features.
+    pub fn costs(&self, x: &[f64; 11]) -> [f64; 8];
+
+    /// Begin the search of `len` rows.
+    pub fn begin(&self, len: usize, seed: Option<u64>) -> Result<PilotRun, Failure>
+        uses alloc;
+}
+
+/// Fit the ridge regressions on the statistics of one group.
+pub fn regress(g: &Group, predictors: Predictors) -> PilotModel;
+
+/// The number of the least cost, the first one of equals.
+pub fn lowest(costs: &[f64; 8]) -> usize
+    ensures result < 8;
+
+/// A search in progress. Ask `next` for a row and answer with `tell`.
+pub struct PilotRun {
+    pub run: Run,
+    /// The rows of the pilot so far with their projections.
+    pub prefix: Vec<Point>,
+    /// The stride after the pilot: that of the training means until the pilot is complete.
+    pub stride: usize,
+}
+
+/// The row to measure now, or `None` when the search is over.
+pub fn next(run: &mut PilotRun) -> Result<Option<usize>, Failure>
+    uses alloc;
+
+/// Whether the projection of the present row takes part in the choice of the stride.
+pub fn wanted(run: &PilotRun) -> bool;
+
+/// Record the projection of the present row if it is wanted. The result says whether it completed
+/// the pilot, after which `settle` sets the stride.
+pub fn gather(run: &mut PilotRun, projection: f64) -> Result<bool, Failure>
+    uses alloc;
+
+/// Set the stride that follows the pilot.
+pub fn settle(run: &mut PilotRun, stride: usize);
+
+/// Take the key of the row that `next` gave out, and its projection. The result says whether it is
+/// the best so far. The model is that of `begin`.
+pub fn tell(run: &mut PilotRun, model: &PilotModel, key: Option<Key>, projection: f64) -> Result<
+    bool,
+    Failure,
+>
+    uses alloc;
+
+/// The outcome of a search with the stride that followed its pilot.
+#[derive(Copy)]
+pub struct Chosen {
+    pub stride: usize,
+    pub found: Found,
+}
+
+/// Search with the budget of the model. The pilot observations are part of the budget and are never
+/// read again. This is Rust `Model::search_by` in `pilot`.
+pub fn search<T: Signals>(
+    model: &PilotModel,
+    len: usize,
+    seed: Option<u64>,
+    signals: &mut T,
+) -> Result<Chosen, Failure>
+    uses io, alloc;
+
+/// `search` over numbers in memory, which are their own projections.
+pub fn search_numbers(model: &PilotModel, values: &[f64], seed: Option<u64>) -> Result<
+    Chosen,
+    Failure,
+>
+    uses alloc;

@@ -1,0 +1,65 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+
+/// Silhouettes (Rousseeuw 1987): how much nearer each row is to its own cluster than to the
+/// next one.
+///
+/// For a row, `a` is the mean distance to the other rows of its cluster, and `b` the least mean
+/// distance to the rows of another cluster. The silhouette is `(b - a) / max(a, b)`, from -1 to
+/// 1. It is 0 for the only row of a cluster, and when `a` and `b` are both 0. Rows that are noise
+/// have no silhouette and are in none of the means. Empty clusters do not count.
+///
+/// Distances are those of `ml_neighbors`. Each sum of distances is `ml_sum::pairwise_sum` over the
+/// rows of a cluster in the order of their numbers, so a silhouette is within
+/// `(70 + 2 log2 n + 2 e) 2^-53` of the exact one, where `e 2^-53` bounds the relative error of a
+/// distance.
+pub struct Silhouettes {
+    /// The silhouette of each row. NaN for noise.
+    pub values: Vec<f64>,
+    /// The other cluster that is nearest to each row, the one that gives `b`. Of equally near
+    /// ones it is that with the lowest number. For noise it is the number of clusters.
+    pub nearest: Vec<usize>,
+    /// The mean silhouette of the rows of each cluster. NaN for an empty one.
+    pub cluster_means: Vec<f64>,
+    /// The mean over all rows but noise.
+    pub mean: f64,
+    /// The number of rows that were counted and of those that were left out as noise.
+    pub used: usize,
+    pub left_out: usize,
+}
+
+/// The silhouettes of the rows of `points` with the labels `labels` of `count` clusters. The
+/// time grows with the square of the number of rows, and the memory with the number of rows.
+///
+/// `Error::Domain` for fewer than two clusters with rows, for a row that the metric cannot use
+/// and when a distance is infinite. `Error::Shape` when there is not one label for each row.
+pub fn silhouettes(points: &Matrix, metric: &Metric, labels: &[usize], count: usize) -> Result<
+    Silhouettes,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.values.len() == labels.len() && s.nearest.len() == labels.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.cluster_means.len() == count,
+        Err(_) => true,
+    };
+
+/// The same from the distances between all rows in the condensed form of `ml_neighbors_pairs`.
+/// With the distances of `pairwise` it gives the same bits.
+pub fn silhouettes_condensed(condensed: &[f64], labels: &[usize], count: usize) -> Result<
+    Silhouettes,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.values.len() == labels.len() && s.nearest.len() == labels.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.cluster_means.len() == count,
+        Err(_) => true,
+    };

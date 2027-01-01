@@ -1,0 +1,249 @@
+use ml_erf::{erf, normal_tail};
+use ml_exp::exp;
+use ml_extended::{
+    exactly,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    negated,
+    times,
+    value,
+    whole,
+};
+use ml_log::ln;
+use ml_special_tables::ROOT_TAU_INVERSE;
+use ml_sum::{pair_add, pair_div, pair_mul};
+
+/// Where the table starts. Below it nothing is left even for two numbers.
+const LEFT: f64 = -9.0;
+
+/// Terms below `e^-50` of the largest one are left out.
+const DEPTH: f64 = 50.0;
+
+/// From this range on the probability of a larger one is below 2^-70 for up to 1000 numbers.
+const WHOLE: f64 = 22.0;
+
+/// `2^-70`.
+const ENOUGH: f64 = 8.470329472543003e-22;
+
+pub fn step_of(k: f64, fineness: f64) -> f64 {
+    let n = f64_floor(38.4 / ln(k));
+    (if n < 18.0 { n } else { 18.0 }) * fineness / 64.0
+}
+
+fn normal_density(z: Pair) -> Tail {
+    Tail {
+        log: times(pair_mul(z, z), -0.5),
+        factor: Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] },
+    }
+}
+
+fn set(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs.len())
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+pub fn table(k: f64, widest: f64, fineness: f64) -> Table {
+    let step = step_of(k, fineness);
+    let mut log = [0.0f64; 1400];
+    let mut rest = [0.0f64; 1400];
+    let mut below = [0.0f64; 1400];
+    let mut more = [0.0f64; 1400];
+    let right = 0.5 * (if widest < 64.0 { widest } else { 64.0 }) + 10.0;
+    let wanted = ((right - LEFT) / step) as% usize;
+    let count = if wanted < 1400 { wanted } else { 1400 };
+    let first = pair_mul(
+        exactly(k * step),
+        Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] },
+    );
+    let constant = ln_extended(first);
+    for i in 0..count {
+        let z = LEFT + (i as f64) * step;
+        let p = value(normal_tail(exactly(z), false));
+        // ln Phi(z), from the smaller tail.
+        let l = if z > 0.0 {
+            log1p_extended(negated(value(normal_tail(exactly(z), true))))
+        } else {
+            ln_extended(p)
+        };
+        let square = times(pair_mul(exactly(z), exactly(z)), -0.5);
+        let e = pair_add(pair_add(constant, pair_mul(exactly(k - 1.0), l)), square);
+        set(&mut log, i, e.hi);
+        set(&mut rest, i, e.lo);
+        set(&mut below, i, p.hi);
+        set(&mut more, i, p.lo);
+    }
+    Table { k: k, step: step, count: count, log: log, rest: rest, below: below, more: more }
+}
+
+/// An upper bound of the logarithm of the term `i`, a little above it, without a function of
+/// the normal distribution.
+fn height(t: &Table, i: usize, w: f64) -> f64 {
+    if i >= 1400 {
+        return -1e300;
+    }
+    let d = w - (LEFT + (i as f64) * t.step);
+    let less = if d > 0.0 { ln(t.k) - 0.5 * d * d } else { 0.0 };
+    t.log[i] + (if less < 0.0 { less } else { 0.0 })
+}
+
+/// `1 - (1 - r)^(k - 1)`.
+fn lost(r: Pair, k: f64) -> Pair {
+    if !(r.hi < 1.0) {
+        return exactly(1.0);
+    }
+    if k == 2.0 {
+        return r;
+    }
+    let l = pair_mul(exactly(k - 1.0), log1p_extended(negated(r)));
+    if l.hi < -100.0 { exactly(1.0) } else { negated(expm1_extended(l)) }
+}
+
+/// The part of the term that depends on `w`, for `z - w`: a tail that may be very small.
+fn share_lost(z: Pair, below: Pair, k: f64) -> Tail {
+    let u = normal_tail(z, false);
+    if u.log.hi < -100.0 {
+        // The first term of the power is all there is.
+        let r = pair_div(u.factor, below);
+        return Tail { log: u.log, factor: pair_mul(exactly(k - 1.0), r) };
+    }
+    let r = pair_div(value(u), below);
+    Tail { log: exactly(0.0), factor: lost(r, k) }
+}
+
+pub fn above(t: &Table, w: Pair) -> Tail {
+    let mut most = -1e300;
+    for i in 0..t.count {
+        let h = height(&t, i, w.hi);
+        if h > most {
+            most = h;
+        }
+    }
+    let mut sum = exactly(0.0);
+    for i in 0..t.count {
+        if i < 1400 && height(&t, i, w.hi) > most - DEPTH {
+            let z = LEFT + (i as f64) * t.step;
+            let below = Pair { hi: t.below[i], lo: t.more[i] };
+            let s = share_lost(pair_add(exactly(z), negated(w)), below, t.k);
+            let l = pair_add(Pair { hi: t.log[i], lo: t.rest[i] }, s.log);
+            let e = pair_add(l, exactly(-most));
+            sum = pair_add(sum, value(Tail { log: e, factor: s.factor }));
+        }
+    }
+    Tail { log: exactly(most), factor: sum }
+}
+
+/// The logarithm of `(Phi(y + w / 2) - Phi(y - w / 2)) / w` for `y >= 0`.
+fn ln_between(y: f64, w: Pair) -> Pair {
+    let h = times(w, 0.5);
+    if w.hi < 1e-6 {
+        // phi(y) (1 + (y^2 - 1) w^2 / 24), whose next term is of the order w^4.
+        let c = Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] };
+        let square = pair_mul(exactly(y), exactly(y));
+        let more = (y * y - 1.0) * w.hi * w.hi / 24.0;
+        return pair_add(pair_add(ln_extended(c), times(square, -0.5)), exactly(more));
+    }
+    let near = pair_add(exactly(y), negated(h));
+    let far = pair_add(exactly(y), h);
+    let q = normal_tail(far, true);
+    if near.hi < 0.0 {
+        // One less both tails.
+        let both = pair_add(value(q), value(normal_tail(near, false)));
+        let d = pair_add(exactly(1.0), negated(both));
+        return ln_extended(pair_div(d, w));
+    }
+    let p = normal_tail(near, true);
+    let e = Tail { log: pair_add(q.log, negated(p.log)), factor: q.factor };
+    let d = pair_add(p.factor, negated(value(e)));
+    pair_add(p.log, ln_extended(pair_div(d, w)))
+}
+
+pub fn growth(h: f64) -> f64 {
+    if h < 1e-8 {
+        1.0
+    } else {
+        2.0 * h * exp(-0.5 * h * h) * 0.3989422804014327 / erf(h * 0.7071067811865476)
+    }
+}
+
+/// The step for `y`. The power of `D` is as narrow about 0 as a normal density with the variance
+/// `1 / (k growth(w / 2))`. For a wide range it is flat there, and what counts is its edge.
+fn narrow_step(k: f64, w: f64, fineness: f64) -> f64 {
+    let edge = step_of(k, 1.0);
+    let bump = 0.55 / f64_sqrt(1.0 + (k - 1.0) * growth(0.5 * w));
+    let n = f64_floor(512.0 * (if bump < edge { bump } else { edge }));
+    (if n < 1.0 { 1.0 } else { n }) / 512.0 * fineness
+}
+
+/// The sum over `y = 0, step, ...` of `e^(-y^2 / 2 (1 + again)) D(y)^power`, where `D` is
+/// `(Phi(y + w / 2) - Phi(y - w / 2)) / w`, and of that times `cosh(y w / 2)` when `again` is
+/// false. The terms on both sides of 0 are equal.
+fn sum_between(power: f64, w: Pair, step: f64, again: bool) -> Tail {
+    let mut sum = exactly(0.0);
+    let mut log = exactly(0.0);
+    for i in 0..20000u32 {
+        let y = (i as f64) * step;
+        let square = pair_mul(exactly(y), exactly(y));
+        let mut l = if again { negated(square) } else { times(square, -0.5) };
+        if power > 0.0 {
+            l = pair_add(l, pair_mul(exactly(power), ln_between(y, w)));
+        }
+        let mut c = exactly(1.0);
+        if !again {
+            // cosh a = e^a (1 + e^(-2 a)) / 2.
+            let a = times(pair_mul(exactly(y), w), 0.5);
+            l = pair_add(l, a);
+            c = times(pair_add(exactly(2.0), expm1_extended(times(a, -2.0))), 0.5);
+        }
+        if i == 0 {
+            log = l;
+            sum = times(c, 0.5);
+        } else {
+            // With a large `w` the terms grow up to `w / 2`.
+            let e = pair_add(l, negated(log));
+            if e.hi > 0.0 {
+                // The sum so far in units of the new term.
+                sum = pair_add(value(Tail { log: negated(e), factor: sum }), c);
+                log = l;
+            } else {
+                let x = value(Tail { log: e, factor: c });
+                sum = pair_add(sum, x);
+                if x.hi < ENOUGH * sum.hi && 2.0 * y > w.hi {
+                    break;
+                }
+            }
+        }
+    }
+    Tail { log: log, factor: times(sum, 2.0) }
+}
+
+/// `t` times `c w^n`.
+fn with_power(t: Tail, c: Pair, w: Pair, n: f64) -> Tail {
+    let l = pair_mul(exactly(n), ln_extended(w));
+    Tail { log: pair_add(t.log, l), factor: pair_mul(t.factor, c) }
+}
+
+pub fn up_to(k: f64, w: Pair, fineness: f64) -> Tail {
+    if w.hi > WHOLE {
+        return whole(true);
+    }
+    let step = narrow_step(k, w.hi, fineness);
+    // phi(y + w / 2) + phi(y - w / 2) = 2 phi(y) e^(-w^2 / 8) cosh(y w / 2)
+    let s = sum_between(k - 1.0, w, step, false);
+    let c = pair_mul(exactly(k * step), Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] });
+    let t = with_power(s, c, w, k - 1.0);
+    Tail { log: pair_add(t.log, times(pair_mul(w, w), -0.125)), factor: t.factor }
+}
+
+pub fn density(k: f64, w: Pair, fineness: f64) -> Tail {
+    let step = narrow_step(k, w.hi, fineness);
+    // phi(y + w / 2) phi(y - w / 2) = e^(-y^2 - w^2 / 4) / (2 pi)
+    let s = sum_between(k - 2.0, w, step, true);
+    let c = Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] };
+    let first = pair_mul(pair_mul(exactly(k * (k - 1.0)), exactly(step)), pair_mul(c, c));
+    let t = with_power(s, first, w, k - 2.0);
+    Tail { log: pair_add(t.log, times(pair_mul(w, w), -0.25)), factor: t.factor }
+}

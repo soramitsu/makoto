@@ -1,0 +1,211 @@
+use ml_buffer::Buffer;
+use ml_category::Category;
+use ml_table::Values;
+use ml_table_columns::numbers;
+use ml_table_encode::to_category;
+use ml_texts::span;
+use ml_vec::{copied, filled, push};
+
+/// Whether every row exists and has a cell.
+fn all_present(valid: &[bool], rows: &[usize]) -> bool {
+    for k in 0..rows.len() {
+        if rows[k] >= valid.len() || !valid[rows[k]] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `out[k] = x[rows[k]]`.
+fn pick<T: Copy>(x: &[T], rows: &[usize], out: &mut [T])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if k < rows.len() && rows[k] < x.len() {
+            out[k] = x[rows[k]];
+        }
+    }
+}
+
+pub fn numbers_at(c: &Column, rows: &[usize]) -> Result<Vec<f64>, Error> {
+    if !all_present(&c.valid, &rows) {
+        return Err(Error::Domain);
+    }
+    let x = numbers(&c)?;
+    let mut out = filled(rows.len(), 0.0)?;
+    pick(&x, &rows, &mut out);
+    Ok(out)
+}
+
+/// Number the different elements of `sorted`, which is in rising order.
+fn different(sorted: &[i64]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..sorted.len() {
+        if i == 0 || sorted[i] != sorted[i - 1] {
+            push(&mut out, sorted[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The position of `v` in `values`, which rise. 0 when it is not there.
+fn position(values: &[i64], v: i64) -> usize {
+    let mut low: usize = 0;
+    let mut high: usize = values.len();
+    for _k in 0..64u32
+        invariant low <= high && high <= values.len()
+    {
+        if high - low > 1 {
+            let middle: usize = low + (high - low) / 2;
+            if values[middle] <= v {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+    }
+    low
+}
+
+fn put_places(x: &[i64], values: &[i64], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < x.len() {
+            out[i] = position(&values, x[i]);
+        }
+    }
+}
+
+/// Classes for integers, which are named by `names` or in decimal digits.
+fn of_integers(x: &[i64]) -> Result<Classes, Error>
+    uses alloc
+{
+    let mut sorted = copied(&x)?;
+    ml_sort::sort(&mut sorted)?;
+    let values = different(&sorted)?;
+    let mut of = filled(x.len(), 0usize)?;
+    put_places(&x, &values, &mut of);
+    let names = in_digits(&values)?;
+    Ok(Classes { of: of, names: names })
+}
+
+fn in_digits(values: &[i64]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..values.len() {
+        let mut b = Buffer::new();
+        b.sint(values[i]);
+        let name = b.finish()?;
+        push(&mut out, name)?;
+    }
+    Ok(out)
+}
+
+fn put_codes(k: &Category, rows: &[usize], out: &mut [i64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < rows.len() && rows[i] < k.codes.len() {
+            out[i] = k.codes[rows[i]] as i64;
+        }
+    }
+}
+
+fn of_category(k: &Category, rows: &[usize]) -> Result<Classes, Error>
+    uses alloc
+{
+    let mut codes = filled(rows.len(), 0i64)?;
+    put_codes(&k, &rows, &mut codes);
+    let mut sorted = copied(&codes)?;
+    ml_sort::sort(&mut sorted)?;
+    let values = different(&sorted)?;
+    let mut of = filled(rows.len(), 0usize)?;
+    put_places(&codes, &values, &mut of);
+    let names = labels_of(&k, &values)?;
+    Ok(Classes { of: of, names: names })
+}
+
+fn labels_of(k: &Category, values: &[i64]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..values.len() {
+        let at = span(&k.labels, values[i] as% usize);
+        let name = copied::<u8>(&k.labels.bytes[at.start..at.end])?;
+        push(&mut out, name)?;
+    }
+    Ok(out)
+}
+
+fn put_truths(x: &[bool], rows: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < rows.len() && rows[i] < x.len() && x[rows[i]] {
+            out[i] = 1;
+        }
+    }
+}
+
+fn of_truths(x: &[bool], rows: &[usize]) -> Result<Classes, Error>
+    uses alloc
+{
+    let mut of = filled(rows.len(), 0usize)?;
+    put_truths(&x, &rows, &mut of);
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let no = copied::<u8>(b"false")?;
+    let yes = copied::<u8>(b"true")?;
+    push(&mut names, no)?;
+    push(&mut names, yes)?;
+    Ok(Classes { of: of, names: names })
+}
+
+fn classes(c: &Column, rows: &[usize]) -> Result<Classes, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Integer(x) => {
+            let mut own = filled(rows.len(), 0i64)?;
+            pick(&x, &rows, &mut own);
+            of_integers(&own)
+        }
+        Values::Boolean(x) => of_truths(&x, &rows),
+        Values::Category(k) => of_category(&k, &rows),
+        _ => Err(Error::Domain),
+    }
+}
+
+fn is_text(c: &Column) -> bool {
+    match c.values {
+        Values::Text(_) => true,
+        _ => false,
+    }
+}
+
+pub fn classes_at(c: &Column, rows: &[usize]) -> Result<Classes, Error> {
+    if !all_present(&c.valid, &rows) {
+        return Err(Error::Domain);
+    }
+    let found = if is_text(&c) {
+        let own = to_category(&c)?;
+        classes(&own, &rows)?
+    } else {
+        classes(&c, &rows)?
+    };
+    if found.of.len() == rows.len() {
+        return Ok(found);
+    }
+    Err(Error::Shape)
+}

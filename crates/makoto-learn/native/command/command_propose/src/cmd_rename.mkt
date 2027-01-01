@@ -1,0 +1,123 @@
+use cmd_node::{first, following};
+use cmd_tokens::{Kind, Token, tokens};
+use cmd_tree::part;
+use ml_buffer::Buffer;
+use ml_text::equal;
+use ml_vec::push;
+
+/// The bytes at `x`, or none when that is not a range of `s`.
+fn slice(s: &[u8], x: Span) -> Span
+    ensures result.start <= result.end && result.end <= s.len()
+{
+    if x.start <= x.end && x.end <= s.len() { x } else { Span { start: 0, end: 0 } }
+}
+
+/// Whether the ranges `x` of `a` and `y` of `b` hold the same bytes.
+fn same(a: &[u8], x: Span, b: &[u8], y: Span) -> bool {
+    let p = slice(&a, x);
+    let q = slice(&b, y);
+    equal(&a[p.start..p.end], &b[q.start..q.end])
+}
+
+pub fn parameters(t: &Tree, f: usize) -> Result<Vec<Span>, Error> {
+    let mut out: Vec<Span> = vec_new();
+    let list = match part(&t, f, "params") {
+        Some(k) => k,
+        None => {
+            return Ok(out);
+        }
+    };
+    let mut at = first(&t, list);
+    let limit: usize = t.nodes.len();
+    for _ in 0..limit {
+        let k = match at {
+            Some(k) => k,
+            None => {
+                return Ok(out);
+            }
+        };
+        match first(&t, k) {
+            Some(name) => {
+                let added = push(&mut out, t.nodes[name].word);
+                match added {
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(Error::Memory);
+                    }
+                }
+            }
+            None => {}
+        }
+        at = following(&t, list, k);
+    }
+    Ok(out)
+}
+
+/// The number of pairs of names.
+fn pairs(names: &Names) -> usize
+    ensures result <= names.before.len() && result <= names.after.len()
+{
+    let n: usize = names.before.len();
+    let m: usize = names.after.len();
+    if n < m { n } else { m }
+}
+
+/// The new name for the token `x` of `body`.
+fn renamed(body: &[u8], x: Span, t: &Tree, names: &Names) -> Option<Span> {
+    for i in 0..pairs(&names) {
+        if same(&t.bytes, names.before[i], &body, x) {
+            return Some(names.after[i]);
+        }
+    }
+    None
+}
+
+/// Whether the token is `.` or `::`.
+fn joins(body: &[u8], token: Token) -> bool {
+    let x = slice(&body, token.at);
+    token.kind == Kind::Mark
+        && (equal(&body[x.start..x.end], ".") || equal(&body[x.start..x.end], "::"))
+}
+
+pub fn rename(body: Vec<u8>, t: &Tree, names: &Names) -> Result<Vec<u8>, Error> {
+    let mut differ = false;
+    for i in 0..pairs(&names) {
+        if !same(&t.bytes, names.before[i], &t.bytes, names.after[i]) {
+            differ = true;
+        }
+    }
+    if !differ {
+        return Ok(body);
+    }
+    let found = tokens(&body)?;
+    let mut b = Buffer::new();
+    let mut from: usize = 0;
+    for i in 0..found.len()
+        invariant from <= body.len()
+    {
+        let token = found[i];
+        let field = i > 0 && joins(&body, found[i - 1]);
+        let x = token.at;
+        if token.kind == Kind::Name
+            && !field
+            && from <= x.start
+            && x.start <= x.end
+            && x.end <= body.len() {
+            match renamed(&body, x, &t, &names) {
+                Some(new) => {
+                    let y = slice(&t.bytes, new);
+                    b.text(&body[from..x.start]);
+                    b.text(&t.bytes[y.start..y.end]);
+                    from = x.end;
+                }
+                None => {}
+            }
+        }
+    }
+    b.text(&body[from..]);
+    let done = b.finish();
+    match done {
+        Ok(s) => Ok(s),
+        Err(_) => Err(Error::Memory),
+    }
+}

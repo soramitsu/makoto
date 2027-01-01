@@ -1,0 +1,254 @@
+// Cut the executable closure into scalar control flow and a skeleton, as in
+// Rust's contract_model/control.rs. A region is a run of plain scalar lets,
+// scalar returns and ifs that hold only these, up to 32 ifs deep. Loop
+// heads, calls, memory accesses, moves and effects stay in the skeleton.
+//
+// Equal skeletons are necessary and not sufficient: every pair of regions
+// must be proved equal as well. A region leaves the marker "if () {}" in
+// the skeleton, a condition that no checked program can contain.
+//
+// One change is made to the program first:
+//    if c { A; return } else { B } C   becomes   if c { A; return } B C
+// CONDITION: the last statement of the true arm is a return. Then B runs
+// exactly when c is false, before C, as it did. Locals have one number in
+// the whole function, so no name can be captured.
+//
+// A local is private to a region when no other region, no statement of the
+// skeleton and no parameter names it. It must be a scalar. A local that
+// nothing names is gone.
+//
+// A function with a &mut parameter, a precondition or a ghost parameter is
+// refused. cm_model names the conditions that are left to the caller.
+use cm_work::Work;
+use cm_blocks::add;
+use cm_blocks::kind;
+use cm_blocks::parts;
+use cm_blocks::scalar;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+
+pub struct Control { pub skeleton: Vec<u8>, pub functions: Vec<u64>, pub return_guards: u64 }
+
+const DEEPEST: u64 = 32;
+
+// The inner blocks first, because a return can become the last statement of
+// an arm only by the same change inside it.
+fn flatten(w: &mut Work, place: u64) -> Option<u64> uses alloc {
+    let blocks = cm_blocks::places(&w.q,place)?;
+    let mut count = 0u64;
+    for k in 0usize..blocks.len() {
+        let at = blocks[blocks.len()-1-k] as usize;
+        let list = w.q.cells[at];
+        let mut next: Vec<u64> = vec_new();
+        for i in 0usize..len(&w.q,list) {
+            let s = item(&w.q,list,i);
+            add(&mut next,s)?;
+            if kind(&w.q,s) != core_ids::STMTKIND_IF { continue; }
+            let r = parts(&w.q,s);
+            let yes = get(&w.q,r,core_ids::STMTIF_THEN_BLOCK);
+            let no = get(&w.q,r,core_ids::STMTIF_ELSE_BLOCK);
+            if no == 0 || yes == 0 { continue; }
+            if kind(&w.q,item(&w.q,yes,len(&w.q,yes)-1)) != core_ids::STMTKIND_RETURN { continue; }
+            count += 1;
+            for j in 0usize..len(&w.q,no) { add(&mut next,item(&w.q,no,j))?; }
+            image::set(&mut w.q,r,core_ids::STMTIF_ELSE_BLOCK,0);
+        }
+        if next.len() > len(&w.q,list) {
+            let own = image::list(&mut w.q,&next)?;
+            w.q.cells[at] = own;
+        }
+    }
+    Some(count)
+}
+
+fn simple(q: &Image, s: u64, depth: u64, types: &[u64]) -> bool {
+    let k = kind(&q,s);
+    let r = parts(&q,s);
+    if k == core_ids::STMTKIND_LET {
+        let args = cm_scalar::inputs(&q,get(&q,r,core_ids::STMTLET_RV),&types);
+        return args.ok && scalar(&q,types[get(&q,r,core_ids::STMTLET_DST) as usize]);
+    }
+    if k == core_ids::STMTKIND_RETURN {
+        let value = get(&q,r,core_ids::STMTRETURN_VALUE);
+        return value > 0 && cm_scalar::plain(&q,value-1,&types);
+    }
+    k == core_ids::STMTKIND_IF && depth < DEEPEST && cm_scalar::plain(&q,get(&q,r,core_ids::STMTIF_COND),&types)
+}
+
+// Whether a statement with everything inside it can be part of a region.
+fn eligible(q: &Image, s: u64, types: &[u64]) -> Option<bool> uses alloc {
+    if !simple(&q,s,0,&types) { return Some(false); }
+    if kind(&q,s) != core_ids::STMTKIND_IF { return Some(true); }
+    let mut inside: Vec<u64> = vec_new();
+    cm_blocks::nested(&q,s,&mut inside)?;
+    for i in 0usize..inside.len() {
+        let all = cm_blocks::listing(&q,q.cells[inside[i] as usize])?;
+        for j in 0usize..all.len() { if !simple(&q,all[j].stmt,all[j].depth+1,&types) { return Some(false); } }
+    }
+    Some(true)
+}
+
+// Move the regions out of the body in the cell `place`. The result is the
+// list of their bodies in the order of the markers.
+fn partition(w: &mut Work, place: u64, types: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let mut blocks: Vec<u64> = vec_new();
+    add(&mut blocks,place)?;
+    let mut bodies: Vec<u64> = vec_new();
+    let mut at = 0usize;
+    let most = w.q.cells.len();
+    while at < blocks.len() && at < most decreases most-at {
+        let list = w.q.cells[blocks[at] as usize];
+        let mut next: Vec<u64> = vec_new();
+        // The first statement of the open run plus one.
+        let mut first = 0usize;
+        let count = len(&w.q,list);
+        for i in 0usize..count {
+            let s = item(&w.q,list,i);
+            let inside = eligible(&w.q,s,&types)?;
+            if inside { if first == 0 { first = i+1; } }
+            else {
+                add(&mut next,s)?;
+                cm_blocks::nested(&w.q,s,&mut blocks)?;
+            }
+            if first == 0 { continue; }
+            let mut ends = i+1 == count;
+            if !ends {
+                let more = eligible(&w.q,item(&w.q,list,i+1),&types)?;
+                ends = !more;
+            }
+            if !ends { continue; }
+            let mut run: Vec<u64> = vec_new();
+            for j in first-1..i+1 { add(&mut run,item(&w.q,list,j))?; }
+            first = 0;
+            let body = image::list(&mut w.q,&run)?;
+            add(&mut bodies,body)?;
+            let unit = cm_blocks::choice(&mut w,core_ids::CONSTVAL_UNIT,0)?;
+            let cond = cm_blocks::choice(&mut w,core_ids::OPERAND_CONST,unit)?;
+            let fields = [cond,0u64,0u64];
+            let own = image::node(&mut w.q,&fields)?;
+            let marker = cm_blocks::statement(&mut w,core_ids::STMTKIND_IF,own)?;
+            image::set(&mut w.q,marker,core_ids::STMT_SITE,bodies.len() as u64);
+            add(&mut next,marker)?;
+        }
+        let own = image::list(&mut w.q,&next)?;
+        w.q.cells[blocks[at] as usize] = own;
+        at += 1;
+    }
+    let mut regions: Vec<u64> = vec_new();
+    let all = cm_blocks::listing(&w.q,w.q.cells[place as usize])?;
+    for i in 0usize..all.len() {
+        let mark = get(&w.q,all[i].stmt,core_ids::STMT_SITE);
+        if mark == 0 { continue; }
+        image::set(&mut w.q,all[i].stmt,core_ids::STMT_SITE,0);
+        add(&mut regions,bodies[(mark-1) as usize])?;
+    }
+    Some(regions)
+}
+
+fn refuse(w: &mut Work) -> Option<u64> {
+    w.refusal = cm_work::UNSUPPORTED;
+    None
+}
+
+fn split(w: &mut Work, f: u64) -> Option<u64> uses alloc {
+    let types = cm_blocks::items(&w.q,get(&w.q,f,cm_work::FUNCTION_LOCALS))?;
+    let place = f+(cm_work::FUNCTION_BODY as u64);
+    let regions = partition(&mut w,place,&types)?;
+    let count = types.len();
+    let params = get(&w.q,f,cm_work::FUNCTION_PARAMS);
+    let mut shared = cm_blocks::zeros(count)?;
+    // The region that names a local, plus one.
+    let mut owner = cm_blocks::zeros(count)?;
+    for i in 0usize..len(&w.q,params) { shared[get(&w.q,item(&w.q,params,i),core_ids::PARAM_LOCAL) as usize] = 1; }
+    let mut slots = cm_walk::all(count,true)?;
+    let left = w.q.cells[place as usize];
+    cm_walk::block(&mut w,&mut slots,left)?;
+    let seen = cm_walk::take(&mut slots);
+    for i in 0usize..seen.len() { shared[seen[i] as usize] = 1; }
+    for i in 0usize..regions.len() {
+        cm_walk::block(&mut w,&mut slots,regions[i])?;
+        let named = cm_walk::take(&mut slots);
+        for j in 0usize..named.len() {
+            let id = named[j] as usize;
+            if owner[id] > 0 && owner[id] != (i as u64)+1 { shared[id] = 1; }
+            owner[id] = (i as u64)+1;
+        }
+    }
+    // A second visit with the private locals switched off guards against a
+    // use that the first one missed.
+    let mut own = cm_walk::none(count)?;
+    let mut locals: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        if shared[i] == 1 {
+            add(&mut locals,types[i])?;
+            own.map[i] = locals.len() as u64;
+        } else if owner[i] > 0 && !scalar(&w.q,types[i]) { return refuse(&mut w); }
+    }
+    for i in 0usize..len(&w.q,params) {
+        let one = item(&w.q,params,i);
+        let id = get(&w.q,one,core_ids::PARAM_LOCAL) as usize;
+        image::set(&mut w.q,one,core_ids::PARAM_LOCAL,own.map[id]-1);
+    }
+    cm_walk::block(&mut w,&mut own,left)?;
+    // The private locals of all regions, grouped by region in the order of
+    // their numbers.
+    let mut order: Vec<u64> = vec_new();
+    let mut starts = cm_blocks::zeros(regions.len()+1)?;
+    for i in 0usize..count { if shared[i] == 0 && owner[i] > 0 { starts[owner[i] as usize] += 1; } }
+    for i in 0usize..regions.len() { starts[i+1] += starts[i]; }
+    let total = starts[regions.len()] as usize;
+    for i in 0usize..total { add(&mut order,0)?; }
+    let mut free = cm_blocks::zeros(regions.len()+1)?;
+    for i in 0usize..count {
+        if shared[i] == 1 || owner[i] == 0 { continue; }
+        let r = (owner[i]-1) as usize;
+        order[(starts[r]+free[r]) as usize] = i as u64;
+        free[r] += 1;
+    }
+    let mut cut: Vec<u64> = vec_new();
+    for i in 0usize..regions.len() {
+        let mut private: Vec<u64> = vec_new();
+        let from = starts[i] as usize;
+        let to = starts[i+1] as usize;
+        for j in from..to {
+            let id = order[j] as usize;
+            add(&mut private,types[id])?;
+            own.map[id] = (locals.len()+private.len()) as u64;
+        }
+        cm_walk::block(&mut w,&mut own,regions[i])?;
+        for j in from..to { own.map[order[j] as usize] = 0; }
+        let own_private = image::list(&mut w.q,&private)?;
+        let fields = [own_private,regions[i]];
+        let region = image::node(&mut w.q,&fields)?;
+        add(&mut cut,region)?;
+    }
+    let own_locals = image::list(&mut w.q,&locals)?;
+    let own_regions = image::list(&mut w.q,&cut)?;
+    image::set(&mut w.q,f,cm_work::FUNCTION_LOCALS,own_locals);
+    let fields = [own_locals,own_regions];
+    image::node(&mut w.q,&fields)
+}
+
+// Cut every function of a model that is in the work image already.
+pub fn factor(w: &mut Work, m: u64) -> Option<Control> uses alloc {
+    let fns = get(&w.q,m,cm_work::MODEL_FNS);
+    let mut functions: Vec<u64> = vec_new();
+    let mut guards = 0u64;
+    for i in 0usize..len(&w.q,fns) {
+        let f = item(&w.q,fns,i);
+        let more = flatten(&mut w,f+(cm_work::FUNCTION_BODY as u64))?;
+        guards += more;
+        let own = split(&mut w,f)?;
+        add(&mut functions,own)?;
+    }
+    let skeleton = cm_model::write(&w,m)?;
+    Some(Control { skeleton: skeleton, functions: functions, return_guards: guards })
+}
+
+pub fn model(w: &mut Work, p: &Image, root: u64) -> Option<Control> uses alloc {
+    cm_model::comparable(&mut w,&p,root,false)?;
+    let m = cm_model::closure(&mut w,&p,root,b"makoto.control-skeleton.v1")?;
+    factor(&mut w,m)
+}

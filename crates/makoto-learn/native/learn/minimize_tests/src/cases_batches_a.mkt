@@ -1,0 +1,452 @@
+use cases_look::{
+    Look,
+    at,
+    begins,
+    best_of,
+    between,
+    delayed,
+    equal_points,
+    even,
+    exact,
+    faded,
+    part,
+    play,
+    repeated,
+    ring,
+    row,
+    row_is,
+    same_points,
+};
+use learn_failure::{made, put};
+use learn_minimize_big_shared::Stop;
+
+pub fn batches_a_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    repeated_small_gains_can_reopen_an_inconclusive_window(&mut r)?;
+    a_provisional_step_can_win_but_cannot_bias_the_complete_fit(&mut r)?;
+    declining_projection_probes_exchange_one_center_for_a_measured_midpoint(&mut r)?;
+    delayed_projection_retraces_only_a_strict_center_reversal(&mut r)?;
+    rising_probe_wins_and_a_reversed_fit_regroup_only_after_review(&mut r)?;
+    strong_initial_step_requires_a_stall_before_midpoint_recovery(&mut r)?;
+    sparse_probe_wins_keep_the_preview_and_blend_with_the_incumbent(&mut r)?;
+    delayed_sweep_blends_only_after_sustained_then_slowing_progress(&mut r)?;
+    fading_and_renewed_sweeps_keep_different_fractions_of_the_winning_move(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+fn reopened(r: &mut Report, spans: &[u128], improvements: u128, budget: usize) -> Result<
+    Look,
+    Failure,
+>
+    uses io, alloc
+{
+    // The search has 243 chances from call 14 to 256. At least one strict improvement in 25 calls
+    // needs 10 of them.
+    let p: [u128; 2] = [64 +% improvements, 446 +% 4 *% improvements];
+    play(&mut r, &spans, budget, None, "1=500 2-13=510 14-64=501 65-a=b/4 65-256=450 *=500%13", &p)
+}
+
+fn repeated_small_gains_can_reopen_an_inconclusive_window(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let some: [u128; 2] = [pow2(48), 0];
+    let spans = repeated(&some, 320)?;
+    let short = reopened(&mut r, &spans, 10, 256)?;
+    let long = reopened(&mut r, &spans, 10, 290)?;
+    let radius: u128 = part(long.span, 0.045);
+    let winner: usize = best_of(&long, 256);
+    let center = between(&long, winner, 0)?;
+    let mut good: bool = begins(&short, &long, 256) && winner != 0 && long.end.value == 450;
+    good = good && exact(&long, 256, 272, &center, radius);
+    good = good && even(&long, 256, 272, &center, radius);
+    // Both have the same range of costs. Only the count of strict improvements changes.
+    let control = reopened(&mut r, &spans, 9, 257)?;
+    let other = between(&control, best_of(&control, 256), 0)?;
+    good = good && !exact(&control, 256, 257, &other, radius);
+    r.expect("repeated_small_gains_can_reopen_an_inconclusive_window", good);
+    Ok(())
+}
+
+fn provisional(r: &mut Report, spans: &[u128], preview: u128, at_most: Option<u128>) -> Result<
+    Look,
+    Failure,
+>
+    uses io, alloc
+{
+    // One probe in each of the first two batches stays below the middle, so the second center is
+    // measured.
+    let offset: u128 = u128::MAX - 2_000;
+    let p: [u128; 2] = [offset, preview -% offset];
+    play(
+        &mut r,
+        &spans,
+        150,
+        at_most,
+        "+a 1=1000 2-13=1001 14=998 15-64=1010 65=999 81=999 128=b *=1000%7",
+        &p,
+    )
+}
+
+fn a_provisional_step_can_win_but_cannot_bias_the_complete_fit(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(320, u128::MAX)?;
+    let low = provisional(&mut r, &spans, 1, None)?;
+    let high = provisional(&mut r, &spans, u128::MAX, None)?;
+    let mut good: bool = low.end.value == 1 && high.end.value == u128::MAX - 1_002;
+    good = good && row_is(&low, 127, &low.end.input) && same_points(&low, &high, 0, 150);
+    let stopped = provisional(&mut r, &spans, 1, Some(1))?;
+    good = good && stopped.end.stop == Stop::Target && begins(&stopped, &low, 128);
+    // The 13 probes before the provisional step and three after it form a single balanced batch
+    // around the last measured center.
+    for j in 0..320usize {
+        let mut above: usize = 0;
+        for i in 114..131usize {
+            if i != 127 && at(&low, i, j) > at(&low, 113, j) {
+                above = above +% 1;
+            }
+        }
+        good = good && above == 8;
+    }
+    r.expect("a_provisional_step_can_win_but_cannot_bias_the_complete_fit", good);
+    Ok(())
+}
+
+fn declining(
+    r: &mut Report,
+    decline: bool,
+    budget: usize,
+    blend: u128,
+    at_most: Option<u128>,
+) -> Result<Look, Failure>
+    uses io, alloc
+{
+    let mut spans: Vec<u128> = vec_new();
+    for i in 0..320usize {
+        put(&mut spans, if i % 3 == 0 { u128::MAX } else { pow2(51) })?;
+        put(&mut spans, 0)?;
+    }
+    // Both batches lose to the incumbent. In the control four probes beat the middle in both.
+    let offset: u128 = u128::MAX - 1_200;
+    let p: [u128; 3] = [offset, if decline { 0 } else { 84 }, blend -% offset];
+    play(
+        &mut r,
+        &spans,
+        budget,
+        at_most,
+        "+a 1=1000 2-13=1001 14=900 15-64=1010 65-68=990 81-83=990 b=990 65-96=1010 127=850 506=c *=1000%11",
+        &p,
+    )
+}
+
+fn declining_projection_probes_exchange_one_center_for_a_measured_midpoint(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // 64 + 26 * 17 = 506 is the last complete batch before 512.
+    let low = declining(&mut r, true, 530, 1, None)?;
+    let high = declining(&mut r, true, 530, u128::MAX, None)?;
+    let earlier = declining(&mut r, true, 128, 1, None)?;
+    let mut good: bool = begins(&earlier, &low, 128) && row_is(&low, 505, &low.end.input);
+    good = good && row_is(&low, 126, &high.end.input) && same_points(&low, &high, 0, 530);
+    let blend = between(&low, 504, 436)?;
+    good = good && equal_points(&low.end.input, &blend);
+    let stopped = declining(&mut r, true, 530, 1, Some(1))?;
+    good = good && stopped.end.stop == Stop::Target && begins(&stopped, &low, 506);
+    let control = declining(&mut r, false, 97, 1, None)?;
+    good = good && !same_points(&low, &control, 96, 97);
+    r.expect("declining_projection_probes_exchange_one_center_for_a_measured_midpoint", good);
+    Ok(())
+}
+
+fn retraced(r: &mut Report, third: u128, budget: usize, probe: u128) -> Result<Look, Failure>
+    uses io, alloc
+{
+    let some: [u128; 2] = [pow2(48), 0];
+    let spans = repeated(&some, 640)?;
+    let p: [u128; 2] = [probe, third];
+    play(
+        &mut r,
+        &spans,
+        budget,
+        None,
+        "1=1000 2-11=1001 12-13=997 14-384=980%10 385=a 401=1050 418=1020 435=b *=1001%16",
+        &p,
+    )
+}
+
+fn delayed_projection_retraces_only_a_strict_center_reversal(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let retreat = retraced(&mut r, 1021, 451, 1002)?;
+    let tied = retraced(&mut r, 1020, 451, 1002)?;
+    // A measured improvement before the reversal keeps the original schedule.
+    let improved = retraced(&mut r, 1021, 451, 950)?;
+    let short = retraced(&mut r, 1021, 435, 1002)?;
+    let mut good: bool = improved.end.value == 950 && retreat.end.value == 980;
+    good = good && begins(&short, &retreat, 435) && same_points(&retreat, &tied, 434, 435);
+    let radius: u128 = faded(retreat.span, 0.035, 4.0, 51, 640);
+    let prior: u128 = faded(retreat.span, 0.035, 2.0, 51, 640);
+    let a = row(&improved, 434)?;
+    let b = row(&retreat, 417)?;
+    let c = row(&tied, 434)?;
+    good = good && exact(&improved, 435, 451, &a, prior) && exact(&retreat, 435, 451, &b, radius);
+    good = good && exact(&tied, 435, 451, &c, prior);
+    r.expect("delayed_projection_retraces_only_a_strict_center_reversal", good);
+    Ok(())
+}
+
+fn reviewed(
+    r: &mut Report,
+    d: usize,
+    preview: bool,
+    third: u128,
+    rising: bool,
+    budget: usize,
+) -> Result<Look, Failure>
+    uses io, alloc
+{
+    let some: [u128; 2] = [pow2(48), 0];
+    let spans = repeated(&some, d)?;
+    let second: u128 = if preview { 97 } else { 98 };
+    let first: u128 = if preview { 998 } else { 988 };
+    let p: [u128; 8] = [
+        first,
+        second - 16,
+        first - 1,
+        second,
+        second + 1,
+        if rising { 985 } else { first - 1 },
+        second + 17,
+        third,
+    ];
+    play(
+        &mut r,
+        &spans,
+        budget,
+        None,
+        "1=1000 2-13=1001 14=990 65=a b=c d=986 e=f g=h *=1001%17",
+        &p,
+    )
+}
+
+fn regrouped(
+    r: &mut Report,
+    d: usize,
+    preview: bool,
+    third: u128,
+    rising: bool,
+    balanced: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let full = reviewed(&mut r, d, preview, third, rising, 284)?;
+    let short = reviewed(&mut r, d, preview, third, rising, 268)?;
+    // A provisional measurement at 128 uses the call saved on the first center. Both paths finish
+    // the twelfth batch at 268.
+    let decay = if balanced { 4.0 } else { 2.0 };
+    let step: u128 = faded(full.span, 0.035, decay, 204, d);
+    let center = row(&full, 267)?;
+    let good: bool = begins(&short, &full, 268) && ring(&full, 268, 284, &center, step);
+    r.expect("rising_probe_wins_and_a_reversed_fit_regroup_only_after_review", good);
+    Ok(())
+}
+
+fn rising_probe_wins_and_a_reversed_fit_regroup_only_after_review(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    for k in 0..2usize {
+        let preview: bool = k == 1;
+        regrouped(&mut r, 640, preview, 997, true, true)?;
+        // Ties the second center.
+        regrouped(&mut r, 640, preview, 986, true, false)?;
+        // Still at least as good as the earlier winner.
+        regrouped(&mut r, 640, preview, 987, true, false)?;
+        // Retains over half of the gain.
+        regrouped(&mut r, 640, preview, 992, true, false)?;
+        // Gives back over half, even with an odd gain.
+        regrouped(&mut r, 640, preview, 993, true, true)?;
+        regrouped(&mut r, 640, preview, 997, false, false)?;
+        regrouped(&mut r, 512, preview, 997, true, false)?;
+    }
+    Ok(())
+}
+
+fn stalled_step(r: &mut Report, d: usize, recent: u128, worst: u128, switches: bool) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(d, pow2(48))?;
+    let p: [u128; 2] = [recent, worst];
+    // Call 12 gains nine times the largest response of a single probe.
+    let m = play(&mut r, &spans, 80, None, "1=1000 2-11=1010 12=910 20=900 33=a 64=b *=930", &p)?;
+    let center = made(d, pow2(47))?;
+    let balanced: bool = exact(&m, 64, 80, &center, part(m.span, 0.045));
+    r.expect("strong_initial_step_requires_a_stall_before_midpoint_recovery", balanced == switches);
+    Ok(())
+}
+
+fn strong_initial_step_requires_a_stall_before_midpoint_recovery(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    stalled_step(&mut r, 640, 900, 1000, true)?;
+    // Still making progress.
+    stalled_step(&mut r, 640, 899, 1000, false)?;
+    // Each recent point still beats the start.
+    stalled_step(&mut r, 640, 900, 999, false)?;
+    stalled_step(&mut r, 512, 900, 1000, false)
+}
+
+fn sparse_wins(r: &mut Report, preview: bool, wins: u128, high: u128, cap: usize) -> Result<
+    Look,
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(640, pow2(48))?;
+    let second: u128 = if preview { 97 } else { 98 };
+    let p: [u128; 8] = [
+        high,
+        if preview { 991 } else { 989 },
+        second - 16,
+        second -% 17 +% wins,
+        second,
+        second + 1,
+        second + 17,
+        if preview { 115 } else { 0 },
+    ];
+    play(
+        &mut r,
+        &spans,
+        cap,
+        None,
+        "1=1000 14=990 15=a 65=b c-d=988 e=994 f=987 g=992 h=980 132=982 *=1001",
+        &p,
+    )
+}
+
+fn blended(r: &mut Report, preview: bool, count: usize, winner: usize, batches: usize) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let full = sparse_wins(&mut r, preview, 4, 1017, count +% 16)?;
+    let short = sparse_wins(&mut r, preview, 4, 1017, count)?;
+    let radius: u128 = faded(full.span, 0.035, 4.0, batches *% 17, 640);
+    let center = between(&full, count -% 1, winner -% 1)?;
+    let mut good: bool = begins(&short, &full, count);
+    good = good && exact(&full, count, count +% 16, &center, radius);
+    // A fifth improving probe or a gain of exactly half the range keeps the old fit.
+    let a = sparse_wins(&mut r, preview, 5, 1017, count +% 1)?;
+    let b = sparse_wins(&mut r, preview, 4, 1016, count +% 1)?;
+    good = good && !same_points(&full, &a, count, count +% 1);
+    good = good && !same_points(&full, &b, count, count +% 1);
+    r.expect("sparse_probe_wins_keep_the_preview_and_blend_with_the_incumbent", good);
+    Ok(())
+}
+
+fn sparse_probe_wins_keep_the_preview_and_blend_with_the_incumbent(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    blended(&mut r, false, 115, 99, 3)?;
+    blended(&mut r, true, 132, 115, 4)
+}
+
+fn slowed(r: &mut Report, wins: u128, last: u128, budget: usize) -> Result<Look, Failure>
+    uses io, alloc
+{
+    let spans = made(640, pow2(48))?;
+    let p: [u128; 2] = [128 +% wins, last];
+    play(
+        &mut r,
+        &spans,
+        budget,
+        None,
+        "1=1000 2-11=1001 12-13=997 129-a=979/1 256=975 383=b *=980%10",
+        &p,
+    )
+}
+
+fn delayed_sweep_blends_only_after_sustained_then_slowing_progress(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let full = slowed(&mut r, 4, 971, 400)?;
+    let short = slowed(&mut r, 4, 971, 384)?;
+    let center = between(&full, 0, 382)?;
+    let mut good: bool = begins(&short, &full, 384);
+    good = good && exact(&full, 384, 400, &center, part(full.span, 0.045));
+    let half = made(640, pow2(47))?;
+    let a = slowed(&mut r, 3, 971, 385)?;
+    let b = slowed(&mut r, 4, 970, 385)?;
+    let prior: u128 = part(full.span, 0.035);
+    good = good && exact(&a, 384, 385, &half, prior) && exact(&b, 384, 385, &half, prior);
+    r.expect("delayed_sweep_blends_only_after_sustained_then_slowing_progress", good);
+    Ok(())
+}
+
+fn fading(r: &mut Report, gain: u128, wins: usize, quarters: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let p: [u128; 4] = [975 -% gain, 974 -% gain, if wins == 2 { 322 } else { 0 }, 973 -% gain];
+    let m = play(
+        &mut r,
+        &spans,
+        400,
+        None,
+        "1=1000 2-11=1002 12-13=994 129=976 193=975 257=974 258=a 321=b c=d *=980%11",
+        &p,
+    )?;
+    let good = delayed(&m, quarters, if quarters == 0 { 0.035 } else { 0.05 })?;
+    r.expect("fading_and_renewed_sweeps_keep_different_fractions_of_the_winning_move", good);
+    Ok(())
+}
+
+fn fading_and_renewed_sweeps_keep_different_fractions_of_the_winning_move(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // Two wins in the fifth window. With equally many in the last window, the gain must reach
+    // twice the peak response of the probes.
+    fading(&mut r, 2, 1, 2)?;
+    fading(&mut r, 4, 1, 2)?;
+    fading(&mut r, 2, 2, 0)?;
+    fading(&mut r, 3, 2, 0)?;
+    fading(&mut r, 4, 2, 3)
+}

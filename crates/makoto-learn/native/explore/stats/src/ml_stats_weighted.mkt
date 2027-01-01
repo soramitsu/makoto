@@ -1,0 +1,257 @@
+use ml_real::{INFINITY, pair_ldexp, power_of_two};
+use ml_stats::{Extent, PresentPairs, extent, present_pairs};
+use ml_stats_order::order;
+use ml_stats_sums::{ZERO, collect, deviation, difference, larger, plain, settled, unit};
+use ml_sum::{Pair, accumulate, pair_div, pair_mul, pair_sqrt};
+
+/// `2^-50`.
+const NEAR: f64 = 8.881784197001252e-16;
+
+/// The extent of the values that take part, the number of these, and the largest weight.
+struct Survey {
+    values: Extent,
+    positive: usize,
+    heaviest: f64,
+}
+
+fn survey(xs: &[f64], ws: &[f64]) -> Result<Survey, Error> {
+    if xs.len() != ws.len() {
+        return Err(Error::Shape);
+    }
+    extent(&xs)?;
+    let w = extent(&ws)?;
+    if w.low < 0.0 || w.high == 0.0 {
+        return Err(Error::Domain);
+    }
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    let mut positive: usize = 0;
+    for i in 0..xs.len() {
+        if i < ws.len() && ws[i] > 0.0 {
+            low = if xs[i] < low { xs[i] } else { low };
+            high = if xs[i] > high { xs[i] } else { high };
+            positive = positive +% 1;
+        }
+    }
+    let e = Extent { low: low + 0.0, high: high + 0.0 };
+    Ok(Survey { values: e, positive: positive, heaviest: w.high })
+}
+
+/// The weighted mean and sums, in units of powers of two.
+struct Weighted {
+    mean: Pair,
+    /// Of `w (x - mean)^2`.
+    squares: Pair,
+    /// Of `w` and of `w^2`.
+    weight: Pair,
+    weight_squares: Pair,
+    exponent: i32,
+    weight_exponent: i32,
+    positive: usize,
+}
+
+fn weigh(xs: &[f64], ws: &[f64]) -> Result<Weighted, Error> {
+    let s = survey(&xs, &ws)?;
+    let k = unit(larger(s.values.low, s.values.high));
+    let j = unit(s.heaviest);
+    let factor = power_of_two(0 -% k);
+    let scale = power_of_two(0 -% j);
+    let mut products = ZERO;
+    let mut weight = ZERO;
+    let mut weight_squares = ZERO;
+    for i in 0..xs.len() {
+        if i < ws.len() && ws[i] > 0.0 {
+            let w = plain(ws[i] * scale);
+            collect(&mut products, pair_mul(w, plain(xs[i] * factor)));
+            accumulate(&mut weight, w.hi);
+            collect(&mut weight_squares, pair_mul(w, w));
+        }
+    }
+    let total = settled(weight);
+    let mut mean = pair_div(settled(products), total);
+    let mut squares = ZERO;
+    if s.values.low == s.values.high {
+        mean = plain(s.values.low * factor);
+    } else {
+        for i in 0..xs.len() {
+            if i < ws.len() && ws[i] > 0.0 {
+                let d = deviation(xs[i] * factor, mean);
+                collect(&mut squares, pair_mul(pair_mul(d, d), plain(ws[i] * scale)));
+            }
+        }
+    }
+    Ok(
+        Weighted {
+            mean: mean,
+            squares: settled(squares),
+            weight: total,
+            weight_squares: settled(weight_squares),
+            exponent: k,
+            weight_exponent: j,
+            positive: s.positive,
+        },
+    )
+}
+
+/// `2^-30`.
+const SMALL_SHARE: f64 = 9.313225746154785e-10;
+
+/// The place of the first of the largest weights.
+fn heaviest(ws: &[f64]) -> usize {
+    let mut at: usize = 0;
+    let mut most = 0.0;
+    for i in 0..ws.len() {
+        if ws[i] > most {
+            most = ws[i];
+            at = i;
+        }
+    }
+    at
+}
+
+/// `W - V / W` as the sum of `w_i (W - w_i) / W`. Only for the largest weight can `W - w_i` cancel,
+/// and there it is the sum of the others.
+fn reliable(ws: &[f64], m: &Weighted) -> Pair {
+    let scale = power_of_two(0 -% m.weight_exponent);
+    let top = heaviest(&ws);
+    let mut others = ZERO;
+    let mut s = ZERO;
+    for i in 0..ws.len() {
+        if i != top && ws[i] > 0.0 {
+            let w = plain(ws[i] * scale);
+            accumulate(&mut others, w.hi);
+            collect(&mut s, pair_mul(w, pair_div(difference(m.weight, w), m.weight)));
+        }
+    }
+    if top < ws.len() {
+        let share = pair_div(plain(ws[top] * scale), m.weight);
+        collect(&mut s, pair_mul(share, settled(others)));
+    }
+    settled(s)
+}
+
+/// The variance in units of `2^(2 exponent)`.
+fn variance_in(m: &Weighted, ws: &[f64], kind: Weights) -> Result<Pair, Error> {
+    let divisor = match kind {
+        Weights::Population => m.weight,
+        Weights::Frequency => { difference(m.weight, plain(power_of_two(0 -% m.weight_exponent))) }
+        Weights::Reliability => {
+            if m.positive < 2 {
+                return Err(Error::Domain);
+            }
+            let d = difference(m.weight, pair_div(m.weight_squares, m.weight));
+            // Below this share of `W` the difference loses digits.
+            if d.hi < SMALL_SHARE * m.weight.hi { reliable(&ws, &m) } else { d }
+        }
+    };
+    if !(divisor.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    Ok(pair_div(m.squares, divisor))
+}
+
+fn noted(value: f64, p: &PresentPairs) -> Present {
+    Present { value: value, used: p.used, missing: p.missing }
+}
+
+pub fn weighted_mean(xs: &[f64], ws: &[f64]) -> Result<f64, Error> {
+    let m = weigh(&xs, &ws)?;
+    Ok(pair_ldexp(m.mean, m.exponent))
+}
+
+pub fn weighted_mean_present(xs: &[f64], ws: &[f64]) -> Result<Present, Error> {
+    let p = present_pairs(&xs, &ws)?;
+    let v = weighted_mean(&p.first, &p.second)?;
+    Ok(noted(v, &p))
+}
+
+pub fn weighted_variance(xs: &[f64], ws: &[f64], kind: Weights) -> Result<f64, Error> {
+    let m = weigh(&xs, &ws)?;
+    let v = variance_in(&m, &ws, kind)?;
+    Ok(pair_ldexp(v, 2 *% m.exponent))
+}
+
+pub fn weighted_variance_present(xs: &[f64], ws: &[f64], kind: Weights) -> Result<Present, Error> {
+    let p = present_pairs(&xs, &ws)?;
+    let v = weighted_variance(&p.first, &p.second, kind)?;
+    Ok(noted(v, &p))
+}
+
+pub fn weighted_standard_deviation(xs: &[f64], ws: &[f64], kind: Weights) -> Result<f64, Error> {
+    let m = weigh(&xs, &ws)?;
+    let v = variance_in(&m, &ws, kind)?;
+    Ok(pair_ldexp(pair_sqrt(v), m.exponent))
+}
+
+pub fn weighted_standard_deviation_present(xs: &[f64], ws: &[f64], kind: Weights) -> Result<
+    Present,
+    Error,
+> {
+    let p = present_pairs(&xs, &ws)?;
+    let v = weighted_standard_deviation(&p.first, &p.second, kind)?;
+    Ok(noted(v, &p))
+}
+
+/// The mean of two numbers, rounded once. The sum of two halves serves where the sum of the
+/// numbers overflows, and there halves are exact.
+fn middle(a: f64, b: f64) -> f64 {
+    let s = a + b;
+    if s - s == 0.0 { 0.5 * s } else { 0.5 * a + 0.5 * b }
+}
+
+/// The quantile from the order of the values. `total` is the sum of the scaled weights.
+fn walk(xs: &[f64], ws: &[f64], order: &[usize], scale: f64, wanted: Pair) -> f64 {
+    let near = NEAR * wanted.hi;
+    let mut s = ZERO;
+    let mut last = 0.0;
+    let mut met = false;
+    for k in 0..order.len() {
+        let i = order[k];
+        if i < xs.len() && i < ws.len() && ws[i] > 0.0 {
+            if met {
+                // The sum before this value was exactly the wanted one.
+                return middle(last, xs[i]);
+            }
+            last = xs[i];
+            accumulate(&mut s, ws[i] * scale);
+            let above = difference(settled(s), wanted);
+            if f64_abs(above.hi) <= near {
+                met = true;
+            } else {
+                if above.hi > 0.0 {
+                    return last;
+                }
+            }
+        }
+    }
+    last
+}
+
+pub fn weighted_quantile(xs: &[f64], ws: &[f64], p: f64) -> Result<f64, Error> {
+    if !(p >= 0.0 && p <= 1.0) {
+        return Err(Error::Domain);
+    }
+    let s = survey(&xs, &ws)?;
+    let visit = order(&xs)?;
+    let scale = power_of_two(0 -% unit(s.heaviest));
+    let mut weight = ZERO;
+    for i in 0..ws.len() {
+        accumulate(&mut weight, ws[i] * scale);
+    }
+    let wanted = pair_mul(settled(weight), plain(p));
+    Ok(walk(&xs, &ws, &visit, scale, wanted) + 0.0)
+}
+
+pub fn weighted_quantile_present(xs: &[f64], ws: &[f64], p: f64) -> Result<Present, Error> {
+    let own = present_pairs(&xs, &ws)?;
+    let v = weighted_quantile(&own.first, &own.second, p)?;
+    Ok(noted(v, &own))
+}
+
+pub fn weighted_median(xs: &[f64], ws: &[f64]) -> Result<f64, Error> {
+    weighted_quantile(&xs, &ws, 0.5)
+}
+
+pub fn weighted_median_present(xs: &[f64], ws: &[f64]) -> Result<Present, Error> {
+    weighted_quantile_present(&xs, &ws, 0.5)
+}

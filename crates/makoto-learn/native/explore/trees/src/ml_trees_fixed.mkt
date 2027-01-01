@@ -1,0 +1,140 @@
+use ml_real::{INFINITY, NAN, frexp, is_finite, ldexp, order_key, round_even};
+use ml_sort::argsort;
+use ml_vec::filled;
+
+pub fn peak(v: &[f64]) -> f64 {
+    let mut top = 0.0;
+    for i in 0..v.len() {
+        let a = f64_abs(v[i]);
+        if !is_finite(a) {
+            return NAN;
+        }
+        if a > top {
+            top = a;
+        }
+    }
+    top
+}
+
+pub fn unit_for(peak: f64, n: usize) -> i32 {
+    if peak == 0.0 {
+        return 0;
+    }
+    let size = frexp(peak);
+    let count = frexp(n as% f64);
+    size.exponent +% count.exponent -% 62
+}
+
+pub fn in_units(x: f64, e: i32) -> i64 {
+    round_even(ldexp(x, 0 -% e)) as% i64
+}
+
+pub fn even_sum(v: &[f64]) -> f64 {
+    let top = peak(&v);
+    if top == 0.0 || top != top {
+        return top;
+    }
+    let size = frexp(top);
+    let e = size.exponent -% 90;
+    let mut s: i128 = 0;
+    for i in 0..v.len() {
+        s = s +% (round_even(ldexp(v[i], 0 -% e)) as% i128);
+    }
+    ldexp(s as% f64, e)
+}
+
+fn put_products(v: &[f64], w: &[f64], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < v.len() && i < w.len() {
+            out[i] = v[i] * w[i];
+        }
+    }
+}
+
+pub fn even_mean(v: &[f64], w: &[f64]) -> Result<f64, Error> {
+    if v.len() != w.len() {
+        return Err(Error::Shape);
+    }
+    let mut p = filled(v.len(), 0.0)?;
+    put_products(&v, &w, &mut p);
+    Ok(between(even_sum(&p) / even_sum(&w), &v, &w))
+}
+
+/// `m`, or the nearest element of `v` with a positive weight when all of them are on one side.
+fn between(m: f64, v: &[f64], w: &[f64]) -> f64 {
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..v.len() {
+        if i < w.len() && w[i] > 0.0 {
+            if v[i] < low {
+                low = v[i];
+            }
+            if v[i] > high {
+                high = v[i];
+            }
+        }
+    }
+    if m < low {
+        return low;
+    }
+    if m > high {
+        return high;
+    }
+    m
+}
+
+fn put_keys(v: &[f64], out: &mut [i64]) {
+    for i in 0..out.len() {
+        if i < v.len() {
+            // The sum turns -0 into 0.
+            out[i] = order_key(v[i] + 0.0);
+        }
+    }
+}
+
+fn total_units(units: &[u64]) -> u128 {
+    let mut s: u128 = 0;
+    for i in 0..units.len() {
+        s = s +% (units[i] as u128);
+    }
+    s
+}
+
+/// The element of `v` at place `k` of `order`.
+fn element(v: &[f64], order: &[usize], k: usize) -> f64 {
+    if k < order.len() && order[k] < v.len() {
+        return v[order[k]];
+    }
+    NAN
+}
+
+/// The middle element in `order`, which sorts `v`.
+fn middle_of(v: &[f64], units: &[u64], order: &[usize]) -> f64 {
+    let all = total_units(&units);
+    let mut below: u128 = 0;
+    for k in 0..order.len() {
+        let i = order[k];
+        if i < units.len() {
+            below = below +% (units[i] as u128);
+        }
+        if below *% 2 >= all {
+            let a = element(&v, &order, k);
+            if below *% 2 > all || k + 1 >= order.len() {
+                return a;
+            }
+            let b = element(&v, &order, k + 1);
+            return a / 2.0 + b / 2.0;
+        }
+    }
+    NAN
+}
+
+pub fn median(v: &[f64], units: &[u64]) -> Result<f64, Error> {
+    if v.len() != units.len() || v.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let mut keys = filled(v.len(), 0i64)?;
+    put_keys(&v, &mut keys);
+    let order = argsort::<i64>(&keys)?;
+    Ok(middle_of(&v, &units, &order))
+}

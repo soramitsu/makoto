@@ -1,0 +1,223 @@
+use ml_table::{Column, Values, categories, sealed};
+use ml_table_columns::select;
+use ml_table_encode::to_category;
+use ml_table_group::{Groups, group, ranked};
+use ml_table_join::stacked;
+use ml_table_rows::{gather, take};
+use ml_texts::{Texts, append, none, readable, span};
+use ml_vec::{copied, filled, product, push};
+
+/// `count` rows of `width` entries each: `i` in row `i` everywhere, or the place in the row.
+fn grid(count: usize, width: usize, inner: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    match product(count, width) {
+        None => Err(Error::Limit),
+        Some(n) => {
+            let mut out = filled(n, 0usize)?;
+            put_grid(&mut out, width, inner);
+            Ok(out)
+        }
+    }
+}
+
+fn put_grid(out: &mut [usize], width: usize, inner: bool) {
+    let mut row: usize = 0;
+    let mut place: usize = 0;
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = if inner { place } else { row };
+        place = place +% 1;
+        if place == width {
+            place = 0;
+            row = row +% 1;
+        }
+    }
+}
+
+/// Turn the place of a melted column in its row into the place of its cell in the pile, where
+/// column `p` has its cell of row `r` at `p * rows + r`.
+fn put_piled(place: &mut [usize], row: &[usize], rows: usize) {
+    for i in 0..place.len()
+        invariant place.len() == old(place).len()
+    {
+        let r: usize = if i < row.len() { row[i] } else { 0 };
+        place[i] = (place[i] *% rows) +% r;
+    }
+}
+
+/// The names of the columns at `melted`.
+fn name_list(t: &Table, melted: &[usize]) -> Result<Texts, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => readable(x),
+        Err(_) => true,
+    }
+{
+    let mut out = none();
+    for i in 0..melted.len()
+        invariant readable(out)
+    {
+        let c: usize = melted[i];
+        if c >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        append(&mut out, &t.columns[c].name)?;
+    }
+    Ok(out)
+}
+
+/// All melted columns under each other.
+fn pile(t: &Table, melted: &[usize]) -> Result<Column, Error>
+    uses alloc
+{
+    if melted.len() == 0 || melted[0] >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let mut all = ml_table_columns::copy(&t.columns[melted[0]])?;
+    for i in 1..melted.len() {
+        let c: usize = melted[i];
+        if c >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        all = stacked(&all, &t.columns[c])?;
+    }
+    Ok(all)
+}
+
+/// The codes of the name column, from the places in each row.
+fn as_codes(place: &[usize]) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut out = filled(place.len(), 0u32)?;
+    for i in 0..place.len()
+        invariant out.len() == place.len()
+    {
+        out[i] = place[i] as% u32;
+    }
+    Ok(out)
+}
+
+pub fn longer(t: &Table, kept: &[usize], melted: &[usize], names: &[u8], values: &[u8]) -> Result<
+    Table,
+    Error,
+> {
+    let out = melt(&t, &kept, &melted, &names, &values)?;
+    sealed(out)
+}
+
+fn melt(t: &Table, kept: &[usize], melted: &[usize], names: &[u8], values: &[u8]) -> Result<
+    Table,
+    Error,
+>
+    uses alloc
+{
+    let width: usize = melted.len();
+    let row = grid(t.rows, width, false)?;
+    let mut place = grid(t.rows, width, true)?;
+    let labels = name_list(&t, &melted)?;
+    let codes = as_codes(&place)?;
+    let pool = pile(&t, &melted)?;
+    put_piled(&mut place, &row, t.rows);
+    let chosen = select(&t, &kept)?;
+    let mut out = take(&chosen, &row)?;
+    let n = categories(&names, codes, labels)?;
+    push(&mut out.columns, n)?;
+    let mut v = gather(&pool, &place)?;
+    v.name = copied(&values)?;
+    push(&mut out.columns, v)?;
+    Ok(out)
+}
+
+/// The row of `t` for each place of the wide table, `usize::MAX` for none. The places are
+/// column by column.
+fn places(rows: &Groups, names: &Groups, valid: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let count: usize = rows.firsts.len();
+    match product(count, names.firsts.len()) {
+        None => Err(Error::Limit),
+        Some(n) => {
+            let mut out = filled(n, usize::MAX)?;
+            for i in 0..rows.codes.len() {
+                if i >= names.codes.len() || i >= valid.len() || !valid[i] {
+                    return Err(Error::Domain);
+                }
+                let at: usize = (names.codes[i] *% count) +% rows.codes[i];
+                if at >= out.len() || out[at] != usize::MAX {
+                    return Err(Error::Domain);
+                }
+                out[at] = i;
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// The label of the category cell in row `row`.
+fn label_at(c: &Column, row: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            if row >= k.codes.len() {
+                return Err(Error::Domain);
+            }
+            let at = span(&k.labels, k.codes[row] as usize);
+            copied::<u8>(&k.labels.bytes[at.start..at.end])
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// Append a column for each label.
+fn spread(
+    out: &mut Vec<Column>,
+    place: &[usize],
+    rows: usize,
+    keys: &Column,
+    names: &Groups,
+    values: &Column,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut from: usize = 0;
+    for g in 0..names.firsts.len()
+        invariant from <= place.len()
+    {
+        if rows > place.len() - from {
+            return Err(Error::Shape);
+        }
+        let mut c = gather(&values, &place[from..from + rows])?;
+        c.name = label_at(&keys, names.firsts[g])?;
+        push(&mut out, c)?;
+        from = from + rows;
+    }
+    Ok(())
+}
+
+pub fn wider(t: &Table, kept: &[usize], names: usize, values: usize) -> Result<Table, Error> {
+    let out = widen(&t, &kept, names, values)?;
+    sealed(out)
+}
+
+fn widen(t: &Table, kept: &[usize], names: usize, values: usize) -> Result<Table, Error>
+    uses alloc
+{
+    if names >= t.columns.len() || values >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let rows = group(&t, &kept)?;
+    let keys = match t.columns[names].values {
+        Values::Category(_) => ml_table_columns::copy(&t.columns[names])?,
+        _ => to_category(&t.columns[names])?,
+    };
+    let labels = ranked(&keys)?;
+    let place = places(&rows, &labels, &keys.valid)?;
+    let chosen = select(&t, &kept)?;
+    let mut out = take(&chosen, &rows.firsts)?;
+    out.rows = rows.firsts.len();
+    spread(&mut out.columns, &place, rows.firsts.len(), &keys, &labels, &t.columns[values])?;
+    Ok(out)
+}

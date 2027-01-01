@@ -25,7 +25,7 @@ for m in print diag types spec flow profile body records graph items; do modules
 for m in big heap types code eval sched body world state builtin exec run record report cover options show cases candidate normal model contract admit; do
     modules="$modules $here/int_$m"
 done
-sh toolchain/build-tool.sh "$compiler" $here/main.mkt "$tmp/core-run" --std "$std" -- $modules
+sh "$here/build.sh" "$compiler" "$tmp/core-run"
 sh toolchain/build-tool.sh "$compiler" $here/cases.mkt "$tmp/core-cases" --tests "$tmp/tests" \
     --std "$std" -- $modules $here/int_facts $here/int_operators $here/int_tests
 

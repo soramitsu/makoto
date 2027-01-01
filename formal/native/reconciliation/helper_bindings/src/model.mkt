@@ -1,0 +1,424 @@
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::sha256::hex;
+use names::refuse;
+use names::spaced;
+use regions::word_end;
+
+fn list_entry(list: &[u8], i: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(name) => name.len() > 0, None => true, }
+{
+    let mut p = 0usize;
+    let mut k = 0usize;
+    while p < list.len()
+        decreases list.len()-p
+    {
+        let w = match word(&list,p) { Some(s) => s, None => { return None; }, };
+        if k == i {
+            let name = copy(&list[w.start..w.end])?;
+            if name.len() == 0 { return None; }
+            return Some(name);
+        }
+        if k > i { return None; }
+        k += 1;
+        p = w.next;
+    }
+    None
+}
+
+// The first line lists the helpers that every compiler view selects.
+pub fn helper(i: usize) -> Option<Vec<u8>> {
+    list_entry(b"zMem_read zMem_read__1 zMem_read__2 zMem_set zMem_set__1 zMem_set__2 zAArch64_MemSingle_read zAArch64_MemSingle_set zAArch64_MemSingle_read__1 zAArch64_MemSingle_set__1 zNewAccDesc zCreateAccDescASIMD zCreateAccDescGPR zAlignmentEnforced zTranslationRegime zAArch64_UnalignedAccessFaults zDecodeRegExtend zExtendReg zIsAligned__1 zAllInAlignedQuantity zConditionHolds zAddWithCarry zX_read zX_set zV_read zVpart_read zV_set zCurrentVL_read zIsSVEEnabled zExtend zIsZero zinteger_subrange zZeros zAlign_bits zAlign_int zSlice_int z__id zVpart_set zget_R zset_R zread_gpr zwrite_gpr zBranchTo zBranchNotTaken zAArch64_BranchAddr zAddrTop zUsingAArch32 zHaveBRBExt zHaveStatisticalProfiling zBRBEBranch zSPEBranch zSPEBranch__1 zBranchRecordAllowed zStatisticalProfilingEnabled zStatisticalProfilingEnabled__1 zIsFeatureImplemented",i)
+}
+
+pub fn helpers() -> usize { 56 }
+
+pub fn is_archive(code: &[u8]) -> bool {
+    if code.len() == 0 { return false; }
+    let id = hex(&code);
+    equal(&id,b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa")
+}
+
+// Count directives. Refuse line continuations, trigraphs and returns.
+fn directives(code: &[u8]) -> Option<usize>
+    ensures match result { Some(n) => n <= code.len(), None => true, }
+{
+    let mut count = 0usize;
+    let mut last = 0u8;
+    for i in 0usize..code.len()
+        invariant count <= i
+    {
+        let c = code[i];
+        if c == 35 { count += 1; }
+        if c == 13 || (c == 10 && last == 92) || (c == 63 && last == 63) { return None; }
+        last = c;
+    }
+    Some(count)
+}
+
+fn preprocessed(code: &[u8]) -> bool {
+    if !ends_with(&code,b"\n#ifdef __cplusplus\n}\n#endif\n") { return false; }
+    let count = match directives(&code) { Some(n) => n, None => { return false; }, };
+    if starts_with(&code,b"#include \"sail.h\"\n#include \"sail_config.h\"\n#include \"rts.h\"\n#include \"elf.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n") {
+        return count == 8;
+    }
+    count == 7 && starts_with(&code,b"#include \"sail.h\"\n#include \"rts.h\"\n#include \"elf.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n")
+}
+
+// Return the name of a one-line prototype.
+fn prototype(line: &[u8]) -> Option<[usize;2]>
+    ensures match result { Some(r) => r[0] < r[1] && r[1] <= line.len(), None => true, }
+{
+    if line.len() < 3 || !ends_with(&line,b");") { return None; }
+    if find(&line,b";",0) != line.len()-1 { return None; }
+    let first = word_end(&line,0);
+    if first == 0 || first >= line.len() || line[first] != 32 { return None; }
+    let mut a = first+1;
+    let mut b = word_end(&line,a);
+    if b < line.len() && line[b] == 32 && (equal(&line[0..first],b"enum") || equal(&line[0..first],b"struct")) {
+        a = b+1;
+        b = word_end(&line,a);
+    }
+    if a >= line.len() || b >= line.len() || a+1 >= b || line[b] != 40 || line[a] != 122 { return None; }
+    if b+1 >= line.len()-1 { return None; }
+    Some([a,b])
+}
+
+fn selected() -> Option<Pool> uses alloc {
+    let mut out = pool();
+    for i in 0usize..helpers() {
+        let name = helper(i)?;
+        let id = intern(&mut out,&name)?;
+        if id != i { return None; }
+    }
+    Some(out)
+}
+
+fn ambiguous(why: &mut Vec<u8>, reason: &[u8], name: &[u8]) -> Option<()> uses alloc
+    ensures result == None
+{
+    let text = concat(&reason,&name)?;
+    refuse(&mut why,&text)
+}
+
+fn zeros(n: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,0usize);
+    }
+    Some(out)
+}
+
+// A prototype takes the line breaks on both sides, so that a directly
+// adjacent line cannot be another one.
+fn prototypes(code: &[u8], index: &[[usize;4]], names: &Pool, why: &mut Vec<u8>) -> Option<Vec<usize>> uses alloc {
+    let mut out = zeros(4*helpers())?;
+    for i in 0usize..index.len() {
+        let row = index[i];
+        if row[0] >= row[1] || row[1] > code.len() { return None; }
+        let id = match locate(&names,&code[row[0]..row[1]]) { Some(k) => k, None => { continue; }, };
+        if id >= helpers() { return None; }
+        let at = 4*id;
+        if at+3 >= out.len() { return None; }
+        out[at+2] = row[2];
+        if at+3 >= out.len() { return None; }
+        out[at+3] = row[3];
+    }
+    let mut p = find(&code,b"\n",0);
+    let mut open = true;
+    let mut count = 0usize;
+    while p < code.len()
+        decreases code.len()-p
+    {
+        let start = p+1;
+        let end = find(&code,b"\n",start);
+        if end < start || end >= code.len() { break; }
+        let previous = open;
+        open = true;
+        p = end;
+        if !previous || end-start < 3 || code[end-1] != 59 { continue; }
+        let hit = match prototype(&code[start..end]) { Some(r) => r, None => { continue; }, };
+        open = false;
+        let a = start+hit[0];
+        let b = start+hit[1];
+        if a >= b || b > code.len() { return None; }
+        let id = match locate(&names,&code[a..b]) { Some(k) => k, None => { continue; }, };
+        if id >= helpers() { return None; }
+        let place = 4*id;
+        if place+3 >= out.len() { return None; }
+        if out[place+3] == 0 {
+            ambiguous(&mut why,b"missing definition ",&code[a..b])?;
+            return None;
+        }
+        if out[place+1] != 0 || start > out[place+2] {
+            ambiguous(&mut why,b"ambiguous prototype ",&code[a..b])?;
+            return None;
+        }
+        out[place] = start;
+        if place+1 >= out.len() || count >= helpers() { return None; }
+        out[place+1] = end;
+        count += 1;
+    }
+    if count != helpers() {
+        refuse(&mut why,b"missing prototype")?;
+        return None;
+    }
+    Some(out)
+}
+
+fn bump(keys: &mut Pool, counts: &mut Vec<usize>, key: &[u8], n: usize) -> Option<()> uses alloc {
+    let id = intern(&mut keys,&key)?;
+    if id == counts.len() {
+        let room = vec_try_reserve(&mut counts,1);
+        if !room { return None; }
+        vec_push(&mut counts,0usize);
+    }
+    if id >= counts.len() || n > 1000000000 || counts[id] > 1000000000 { return None; }
+    counts[id] = counts[id]+n;
+    Some(())
+}
+
+fn digits(text: &[u8], start: usize) -> usize
+    ensures start <= text.len() ==> start <= result && result <= text.len()
+{
+    let mut p = start;
+    while p < text.len() && text[p] >= 48 && text[p] <= 57
+        invariant start <= p && (start <= text.len() ==> p <= text.len())
+        decreases text.len()-p
+    { p += 1; }
+    p
+}
+
+fn at(code: &[u8], p: usize, key: &[u8]) -> bool
+    ensures result ==> p+key.len() <= code.len()
+{
+    p < code.len() && key.len() <= code.len()-p && equal(&code[p..p+key.len()],&key)
+}
+
+// Match a scratch cell or a lifetime hook at this byte. Identifier
+// boundaries do not matter. Return its end, or the start for no match.
+fn reference(code: &[u8], p: usize) -> usize
+    ensures p <= code.len() ==> p <= result && result <= code.len()
+{
+    if p >= code.len() { return p; }
+    let c = code[p];
+    if c == 122 {
+        if !at(&code,p,b"zghz3") { return p; }
+        let end = digits(&code,p+5);
+        if end > p+5 && end <= code.len() { return end; }
+        return p;
+    }
+    if c == 115 || c == 102 {
+        let mut from = p;
+        if at(&code,p,b"startup_z") { from = p+9; }
+        else if at(&code,p,b"finish_z") { from = p+8; }
+        else { return p; }
+        let end = word_end(&code,from);
+        if end > from && end <= code.len() { return end; }
+        return p;
+    }
+    if c == 99 || c == 107 {
+        let mut from = p;
+        if at(&code,p,b"create_letbind_") { from = p+15; }
+        else if at(&code,p,b"kill_letbind_") { from = p+13; }
+        else { return p; }
+        let end = digits(&code,from);
+        if end > from && end <= code.len() { return end; }
+    }
+    p
+}
+
+// Require the counts of all expected names over the complete text.
+fn accounted(code: &[u8], keys: &Pool, counts: &[usize]) -> Option<bool> uses alloc {
+    let mut left = zeros(counts.len())?;
+    for i in 0usize..counts.len() {
+        if i >= left.len() { return None; }
+        left[i] = counts[i];
+    }
+    let mut p = 0usize;
+    while p < code.len()
+        decreases code.len()-p
+    {
+        let end = reference(&code,p);
+        if end <= p || end > code.len() { p += 1; continue; }
+        let found = locate(&keys,&code[p..end]);
+        p = end;
+        if found == None { continue; }
+        let id = found?;
+        if id >= left.len() { return None; }
+        if left[id] == 0 { return Some(false); }
+        left[id] = left[id]-1;
+    }
+    for i in 0usize..left.len() {
+        if i >= left.len() || left[i] != 0 { return Some(false); }
+    }
+    Some(true)
+}
+
+// Static cells used in a region, including those in the hooks.
+fn count_cells(region: &[u8], keys: &mut Pool, counts: &mut Vec<usize>) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    while p < region.len()
+        decreases region.len()-p
+    {
+        let q = find(&region,b"zghz3",p);
+        if q < p || q >= region.len() { break; }
+        let end = digits(&region,q+5);
+        if end <= q+5 || end > region.len() { p = q+1; continue; }
+        bump(&mut keys,&mut counts,&region[q..end],1)?;
+        p = end;
+    }
+    Some(())
+}
+
+fn disjoint(cells: &Pool, keys: &Pool) -> Option<bool> uses alloc {
+    for i in 0usize..size(&cells) {
+        let key = entry(&cells,i)?;
+        if locate(&keys,&key) != None { return Some(false); }
+    }
+    Some(true)
+}
+
+pub fn parts(code: &[u8], why: &mut Vec<u8>) -> Option<Parts> {
+    if code.len() == 0 || !preprocessed(&code) {
+        refuse(&mut why,b"unsupported preprocessing")?;
+        return None;
+    }
+    let names = selected()?;
+    let index = std::c_tokens::definition_spans(&code,b"z")?;
+    let places = prototypes(&code,&index,&names,&mut why)?;
+    let mut out = Parts { bodies:vec_new(), regions:vec_new() };
+    let mut active = pool();
+    let mut keys = pool();
+    let mut counts: Vec<usize> = vec_new();
+    for i in 0usize..helpers() {
+        if i >= places.len()/4 { return None; }
+        let a = places[4*i+2];
+        let b = places[4*i+3];
+        let place = vec_try_reserve(&mut out.bodies,1);
+        if !place { return None; }
+        vec_push(&mut out.bodies,[places[4*i],places[4*i+1],a,b]);
+        if a > b || b > code.len() { return None; }
+        let name = helper(i)?;
+        let cells = regions::cells(&code[a..b],&mut why)?;
+        let full = regions::region(&code,a,b,&name,&cells,&mut why)?;
+        if full[0] > full[1] || full[1] > code.len() { return None; }
+        let fresh = disjoint(&cells,&keys)?;
+        if !fresh {
+            refuse(&mut why,b"scratch shared across helpers")?;
+            return None;
+        }
+        count_cells(&code[full[0]..full[1]],&mut keys,&mut counts)?;
+        let mut uses_hooks = 0usize;
+        if size(&cells) > 0 {
+            uses_hooks = 2;
+            intern(&mut active,&name)?;
+        }
+        let start = concat(b"startup_",&name)?;
+        let stop = concat(b"finish_",&name)?;
+        bump(&mut keys,&mut counts,&start,uses_hooks)?;
+        bump(&mut keys,&mut counts,&stop,uses_hooks)?;
+        let room = vec_try_reserve(&mut out.regions,1);
+        if !room { return None; }
+        vec_push(&mut out.regions,[full[0],full[1],size(&cells),0]);
+    }
+    regions::hooks(&code,&active,&mut why)?;
+    bump(&mut keys,&mut counts,b"create_letbind_72",2)?;
+    bump(&mut keys,&mut counts,b"kill_letbind_72",2)?;
+    let complete = accounted(&code,&keys,&counts)?;
+    if !complete {
+        refuse(&mut why,b"nonlocal scratch use or extra lifetime reference")?;
+        return None;
+    }
+    Some(out)
+}
+
+fn single(code: &[u8], marker: &[u8], why: &mut Vec<u8>) -> Option<usize> uses alloc
+    ensures match result { Some(p) => p < code.len(), None => true, }
+{
+    let begin = find(&code,&marker,0);
+    if begin >= code.len() {
+        refuse(&mut why,b"subsection not found")?;
+        return None;
+    }
+    if marker.len() == 0 || find(&code,&marker,begin+1) < code.len() {
+        let mut out = writer();
+        put(&mut out,b"ambiguous layout b'\\n");
+        if marker.len() > 0 { put(&mut out,&marker[1..marker.len()]); }
+        put(&mut out,b"'");
+        let text = finish(out)?;
+        refuse(&mut why,&text)?;
+        return None;
+    }
+    Some(begin)
+}
+
+fn until(code: &[u8], marker: &[u8], start: usize, after: usize, why: &mut Vec<u8>) -> Option<usize> uses alloc
+    ensures match result { Some(p) => start <= p && p <= code.len(), None => true, }
+{
+    let end = find(&code,&marker,start);
+    if end >= code.len() || end < start || after > code.len()-end {
+        refuse(&mut why,b"subsection not found")?;
+        return None;
+    }
+    Some(end+after)
+}
+
+fn add_hash(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let id = hex(&data);
+    append(&mut out,&id);
+}
+
+pub fn layouts(code: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let carry = single(&code,b"\nstruct ztuple_z8z5bvzCz0z5bv4z9 {",&mut why)?;
+    let vector = single(&code,b"\nstruct zz5vecz8z5bvz9 {",&mut why)?;
+    let access = single(&code,b"\nstatic void vector_access_zz5vecz8z5bvz9(",&mut why)?;
+    let update = single(&code,b"\nstatic void vector_update_zz5vecz8z5bvz9(",&mut why)?;
+    let scalar = single(&code,b"\n// register R0\n",&mut why)?;
+    let bank = single(&code,b"\nzz5vecz8z5bvz9 z_Z;\n",&mut why)?;
+    let limit = single(&code,b"\nint64_t zMAX_VL;\n",&mut why)?;
+    let last = single(&code,b"\nstatic void kill_letbind_72(void) {",&mut why)?;
+    if vector >= access || access >= update || limit >= last {
+        refuse(&mut why,b"misordered layout")?;
+        return None;
+    }
+    let end = until(&code,b"\n}",last,2,&mut why)?;
+    if !regions::vector_limit(&code[limit..end]) {
+        refuse(&mut why,b"changed MAX_VL initialization")?;
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let sum = until(&code,b"\nvoid zAddWithCarry(",carry,0,&mut why)?;
+    let tuple = spaced(&code[carry..sum],&mut why)?;
+    add_hash(&mut out,&tuple);
+    let creation = until(&code,b"\nstatic void CREATE(zz5vecz8z5bvz9)",vector,0,&mut why)?;
+    add_hash(&mut out,&code[vector..creation]);
+    let updated = until(&code,b"\n}",update,2,&mut why)?;
+    if access > updated { return None; }
+    let operations = spaced(&code[access..updated],&mut why)?;
+    add_hash(&mut out,&operations);
+    let reader = until(&code,b"\nuint64_t zread_gpr(int64_t);",scalar,0,&mut why)?;
+    add_hash(&mut out,&code[scalar..reader]);
+    let line = until(&code,b"\n",bank+1,0,&mut why)?;
+    add_hash(&mut out,&code[bank..line]);
+    add_hash(&mut out,&code[limit..end]);
+    if out.len() != 384 { return None; }
+    Some(out)
+}

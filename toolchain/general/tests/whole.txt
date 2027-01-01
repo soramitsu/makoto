@@ -1,0 +1,238 @@
+#case refuse 1 a loop and a recursive function need a decreases clause
+fn f(n: u8) -> u8 { if n == 0 { 0 } else { f(n - 1) } }
+fn main() {}
+#case accept
+fn f(n: u8) -> u8 decreases n { if n == 0 { 0 } else { f(n - 1) } }
+fn main() {}
+#case refuse 1 only a recursive function has a decreases clause
+fn f(n: u8) -> u8 decreases n { n }
+fn main() {}
+#case refuse 1 a function can call only itself again
+fn f(n: u8) -> u8 decreases n { if n == 0 { 0 } else { g(n - 1) } }
+fn g(n: u8) -> u8 decreases n { if n == 0 { 0 } else { f(n - 1) } }
+fn main() {}
+#case refuse 3 a function can call only itself again
+fn a() { b(); }
+fn b() { c(); }
+fn c() { b(); }
+fn main() { a(); }
+#case refuse 1 a function can call only itself again
+spec fn p(n: int) -> bool { q(n) }
+spec fn q(n: int) -> bool { p(n) }
+fn main() {}
+#case refuse 1 a function can call only itself again
+lemma p(n: int) { q(n); }
+lemma q(n: int) { p(n); }
+fn main() {}
+#case refuse 3 a function of a specification cannot call itself in a clause
+spec fn p(n: int) -> int
+    decreases n
+{ if n <= 0 { 0 } else { p(p(n - 1)) } }
+fn main() {}
+#case refuse 2 a function calls itself with its own type arguments only
+fn f<T: Copy>(x: T, n: u8) decreases n {
+    if n > 0 { f((x, x), n - 1); }
+}
+fn main() { f(1u8, 3); }
+#case refuse 1 a function can call only itself again
+fn f(n: u8) { let x: bool = g(&n); }
+fn g(n: &u8) -> bool { f(n); true }
+fn main() {}
+#case accept
+trait T { fn a(&self) -> u8; fn b(&self) -> u8 { self.a() } }
+struct S {}
+impl T for S { fn a(&self) -> u8 { 1 } }
+fn main() {}
+#case refuse 3 the implementation lacks a member of the trait
+trait T { fn a(&self) -> u8; }
+struct S {}
+impl T for S {}
+fn main() {}
+#case refuse 3 the trait has no such member
+trait T { fn a(&self) -> u8; }
+struct S {}
+impl T for S { fn a(&self) -> u8 { 1 } fn b(&self) -> u8 { 1 } }
+fn main() {}
+#case refuse 3 this member differs from the one that the trait declares
+trait T { fn a(&self) -> u8; }
+struct S {}
+impl T for S { fn a(&mut self) -> u8 { 1 } }
+fn main() {}
+#case refuse 3 this member differs from the one that the trait declares
+trait T { fn a(&self, n: u8) -> u8; }
+struct S {}
+impl T for S { fn a(&self, n: u16) -> u8 { 1 } }
+fn main() {}
+#case refuse 3 this member differs from the one that the trait declares
+trait T { fn a(&self, n: u8) -> u8; }
+struct S {}
+impl T for S { fn a(&self) -> u8 { 1 } }
+fn main() {}
+#case refuse 3 this member differs from the one that the trait declares
+trait T { fn a() -> u8; }
+struct S {}
+impl T for S { fn a() -> u16 { 1 } }
+fn main() {}
+#case refuse 3 this member differs from the one that the trait declares
+trait T { fn a(); }
+struct S {}
+impl T for S { fn a() uses io { println(); } }
+fn main() {}
+#case accept
+trait T { fn a() uses io, alloc; }
+struct S {}
+impl T for S { fn a() uses io { println(); } }
+fn main() {}
+#case accept
+trait K { fn k(&self) -> u8; }
+trait T { fn a<U: K, const N: usize>(&self, u: &U, n: [u8; N]) -> (Self, u8); }
+struct S {}
+impl T for S { fn a<V: K, const M: usize>(&self, u: &V, n: [u8; M]) -> (S, u8) { (S {}, u.k()) } }
+fn main() {}
+#case refuse 5 this member differs from the one that the trait declares
+trait K { fn k(&self) -> u8; }
+trait L { fn k(&self) -> u8; }
+trait T { fn a<U: K>(&self, u: &U) -> u8; }
+struct S {}
+impl T for S { fn a<V: L>(&self, u: &V) -> u8 { u.k() } }
+fn main() {}
+#case refuse 5 the type lacks an implementation of a trait that this one extends
+trait K { fn k(&self) -> u8; }
+trait T: K { fn a(&self) -> u8; }
+struct S {}
+
+impl T for S { fn a(&self) -> u8 { 1 } }
+fn main() {}
+#case accept
+trait K { fn k(&self) -> u8; }
+trait T: K { fn a(&self) -> u8; }
+struct S {}
+impl K for S { fn k(&self) -> u8 { 1 } }
+impl T for S { fn a(&self) -> u8 { self.k() } }
+fn f<X: T>(x: &X) -> u8 { x.k() +% x.a() }
+fn main() uses io { let s: S = S {}; print_uint(f(&s) as u64); }
+#case refuse 1 modules depend on each other in a cycle
+mod a;
+mod b;
+fn main() { a::f(); }
+#file a
+pub fn f() { b::g(); }
+#file b
+pub fn g() {}
+pub fn h() { a::f(); }
+#case refuse 1 this name is not defined here
+mod a;
+fn main() {}
+#file a
+use b::g;
+#file b
+pub fn h() {}
+#case refuse 1 this item is private to its module
+mod a;
+fn main() {}
+#file a
+use b::h;
+#file b
+fn h() {}
+#case refuse 1 main takes no parameters
+fn main(n: u8) {}
+#case refuse 1 main takes no parameters
+fn main() -> u16 { 0 }
+#case refuse 1 main takes no parameters
+fn main<T>() {}
+#case refuse 1 main takes no parameters
+fn main() requires true {}
+#case accept
+fn main() -> u8 { 3 }
+#case refuse 1 the value does not fit its type
+const N: u8 = 200 + 100;
+fn main() {}
+#case refuse 1 the value does not fit its type
+const N: u8 = 4 / (1 - 1);
+fn main() {}
+#case refuse 2 the value does not fit its type
+struct A { a: u8, b: u8 }
+const N: A = A { a: 1, b: 2 - 3 };
+fn main() {}
+#case refuse 1 the value does not fit its type
+const N: [u8; 2] = [1, 255 + 1];
+fn main() {}
+#case accept
+const N: u8 = if 1 > 2 { 4 / 0 } else { 7 };
+fn main() {}
+#case refuse 1 definitions depend on each other in a cycle
+const N: u8 = M;
+const M: u8 = N;
+fn main() {}
+#case refuse 1 definitions depend on each other in a cycle
+const N: f64 = M + 1.0;
+const M: f64 = N;
+fn main() {}
+#case refuse 1 definitions depend on each other in a cycle
+const N: f64 = N;
+fn main() {}
+#case accept
+const T: [u16; 3] = [5, 6, 7];
+struct A { a: u8, b: (u8, u16) }
+const R: A = A { a: 3, b: (4, 900) };
+const N: u16 = T[1] + R.b.1 + (T.len() as u16);
+fn main() uses io { print_uint(N as u64); }
+#case refuse 2 the value does not fit its type
+const T: [u16; 3] = [5, 6, 7];
+const N: u16 = T[3];
+fn main() {}
+#case refuse 3 this is not a constant expression that can be evaluated
+fn f(b: &mut [u8]) {}
+fn g(n: usize) uses alloc {
+    f(&mut scratch_bytes(n));
+}
+fn main() {}
+#case refuse 2 the value does not fit its type
+fn f(b: &mut [u8]) {}
+fn main() uses alloc { f(&mut scratch_bytes(67108865)); }
+#case refuse 2 the value does not fit its type
+fn f(b: &mut [u8]) {}
+fn main() uses alloc { f(&mut scratch_bytes(0)); }
+#case refuse 3 a function can call only itself again
+trait T { fn m(&self) -> u8; }
+struct S {}
+impl T for S { fn m(&self) -> u8 { through(&self) } }
+fn through<X: T>(x: &X) -> u8 { x.m() }
+fn main() uses io { let s: S = S {}; print_uint(s.m() as u64); }
+#case refuse 3 a function can call only itself again
+trait T { fn m<X: T>(&self, x: &X) -> u8; }
+struct S {}
+impl T for S { fn m<X: T>(&self, x: &X) -> u8 { x.m(&x) } }
+fn main() uses io { let s: S = S {}; print_uint(s.m(&s) as u64); }
+#case accept
+trait T { fn m(&self) -> u8; }
+struct S {}
+struct W {}
+impl T for S { fn m(&self) -> u8 { 1 } }
+impl T for W { fn m(&self) -> u8 { let s: S = S {}; through(&s) } }
+fn through<X: T>(x: &X) -> u8 { x.m() }
+fn main() uses io { let w: W = W {}; print_uint(through(&w) as u64); }
+#case accept
+trait T { fn m(&self, n: u8) -> u8 { if n == 0 { 0 } else { self.k() } } fn k(&self) -> u8; }
+struct S {}
+impl T for S { fn k(&self) -> u8 { 1 } }
+fn main() uses io { let s: S = S {}; print_uint(s.m(2) as u64); }
+#case accept
+fn part() -> u8 { part::one() }
+fn main() { let x = part(); }
+#file part
+pub fn one() -> u8 { 1 }
+#case refuse 2 this item is private to its module
+fn part() -> u8 {
+    part::one() }
+fn main() { let x = part(); }
+#file part
+fn one() -> u8 { 1 }
+#case refuse 1 a loop and a recursive function need a decreases clause
+fn main() {}
+#file q
+pub fn f(n: u8) -> u8 { if n == 0 { 0 } else { f(n - 1) } }
+#spec q
+pub fn f(n: u8) -> u8;
+#case refuse 1 a function can call only itself again
+fn f(n: u8) -> u8 decreases n { if n == 0 { 0 } else { g(n - 1) } } fn g(n: u8) -> u8 decreases n { if n == 0 { 0 } else { f(n - 1) } } fn main() { }

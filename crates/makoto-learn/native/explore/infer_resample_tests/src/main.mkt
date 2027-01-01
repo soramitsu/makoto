@@ -1,0 +1,302 @@
+// Checks of `ml_infer_resample`. With an argument the program runs its own checks: what the
+// functions refuse, a statistic of its own with a state, the exact rank tests as permutation tests,
+// and how often the intervals contain the true value. Without one it answers the requests of
+// `verify.py` from the standard input, as `ml_infer_requests` describes them.
+
+mod checks;
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_bootstrap;
+mod ml_infer_interval;
+mod ml_infer_mann_whitney;
+mod ml_infer_permutation;
+mod ml_infer_requests;
+mod ml_infer_signed_rank;
+mod ml_infer_spearman;
+mod ml_infer_statistic;
+mod ml_random;
+mod ml_real;
+mod ml_stats_rank;
+mod ml_vec;
+
+use checks::own_checks;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::fill_normal;
+use ml_error::Error;
+use ml_infer::{Options, Test, options};
+use ml_infer_bootstrap::{
+    Bootstrap,
+    bootstrap,
+    bootstrap_pairs,
+    bootstrap_pairs_present,
+    bootstrap_present,
+    bootstrap_two,
+    bootstrap_two_present,
+    replicates,
+    replicates_pairs,
+    replicates_two,
+};
+use ml_infer_interval::Interval;
+use ml_infer_permutation::{
+    Permuted,
+    permutation_pairs,
+    permutation_pairs_present,
+    permutation_signs,
+    permutation_signs_present,
+    permutation_two,
+    permutation_two_present,
+};
+use ml_infer_requests::{
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    show_number,
+    show_numbers,
+    show_test,
+    take_byte,
+    take_count,
+    take_numbers,
+    take_options,
+};
+use ml_infer_statistic::{
+    Correlation,
+    Deviation,
+    Mean,
+    MeanDifference,
+    Median,
+    MedianDifference,
+    Slope,
+    Studentized,
+};
+use ml_random::{Rng, below, seeded};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r, 0.95) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+/// What a request asks for, and its data.
+struct Request {
+    op: usize,
+    statistic: usize,
+    count: usize,
+    options: Options,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let statistic = take_byte(&mut i);
+        let seed = take_count(&mut i);
+        let count = take_count(&mut i);
+        let o = take_options(&mut i);
+        let xs = take_numbers(&mut i)?;
+        let ys = take_numbers(&mut i)?;
+        let q = Request { op: op, statistic: statistic, count: count, options: o, xs: xs, ys: ys };
+        let mut g = seeded(seed as u64);
+        let mut b = Buffer::new();
+        if op == 0 {
+            let v = replicated(&q, &mut g);
+            show_numbers(&mut b, &v);
+        } else {
+            if op < 3 {
+                let v = resampled(&q, &mut g);
+                show_bootstrap(&mut b, &v)?;
+            } else {
+                if op < 5 {
+                    let v = permuted(&q, &mut g);
+                    show_permuted(&mut b, &v);
+                } else {
+                    timed(&q, &mut b, &mut g)?;
+                }
+            }
+        }
+        // The next draw shows how many came before.
+        let next = below(&mut g, 1000000);
+        b.text(";");
+        b.uint(next);
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn replicated(q: &Request, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut mean = Mean {};
+    let mut median = Median {};
+    let mut deviation = Deviation {};
+    let mut correlation = Correlation {};
+    let mut slope = Slope {};
+    let mut means = MeanDifference {};
+    let mut medians = MedianDifference {};
+    let mut studentized = Studentized {};
+    let n = q.count;
+    match q.statistic {
+        0 => replicates(&q.xs, &mut mean, n, &mut g),
+        1 => replicates(&q.xs, &mut median, n, &mut g),
+        2 => replicates(&q.xs, &mut deviation, n, &mut g),
+        3 => replicates_pairs(&q.xs, &q.ys, &mut correlation, n, &mut g),
+        4 => replicates_pairs(&q.xs, &q.ys, &mut slope, n, &mut g),
+        5 => replicates_two(&q.xs, &q.ys, &mut means, n, &mut g),
+        6 => replicates_two(&q.xs, &q.ys, &mut medians, n, &mut g),
+        _ => replicates_two(&q.xs, &q.ys, &mut studentized, n, &mut g),
+    }
+}
+
+fn resampled(q: &Request, g: &mut Rng) -> Result<Bootstrap, Error>
+    uses alloc
+{
+    let mut mean = Mean {};
+    let mut median = Median {};
+    let mut deviation = Deviation {};
+    let mut correlation = Correlation {};
+    let mut slope = Slope {};
+    let mut means = MeanDifference {};
+    let mut medians = MedianDifference {};
+    let n = q.count;
+    let o = q.options;
+    if q.op == 2 {
+        return match q.statistic {
+            0 => bootstrap_present(&q.xs, &mut mean, n, o, &mut g),
+            3 => bootstrap_pairs_present(&q.xs, &q.ys, &mut correlation, n, o, &mut g),
+            _ => bootstrap_two_present(&q.xs, &q.ys, &mut means, n, o, &mut g),
+        };
+    }
+    match q.statistic {
+        0 => bootstrap(&q.xs, &mut mean, n, o, &mut g),
+        1 => bootstrap(&q.xs, &mut median, n, o, &mut g),
+        2 => bootstrap(&q.xs, &mut deviation, n, o, &mut g),
+        3 => bootstrap_pairs(&q.xs, &q.ys, &mut correlation, n, o, &mut g),
+        4 => bootstrap_pairs(&q.xs, &q.ys, &mut slope, n, o, &mut g),
+        5 => bootstrap_two(&q.xs, &q.ys, &mut means, n, o, &mut g),
+        _ => bootstrap_two(&q.xs, &q.ys, &mut medians, n, o, &mut g),
+    }
+}
+
+fn permuted(q: &Request, g: &mut Rng) -> Result<Permuted, Error>
+    uses alloc
+{
+    let mut mean = Mean {};
+    let mut correlation = Correlation {};
+    let mut means = MeanDifference {};
+    let mut medians = MedianDifference {};
+    let n = q.count as u64;
+    let o = q.options;
+    if q.op == 4 {
+        return match q.statistic {
+            0 => permutation_signs_present(&q.xs, &mut mean, n, o, &mut g),
+            3 => permutation_pairs_present(&q.xs, &q.ys, &mut correlation, n, o, &mut g),
+            _ => permutation_two_present(&q.xs, &q.ys, &mut means, n, o, &mut g),
+        };
+    }
+    match q.statistic {
+        0 => permutation_signs(&q.xs, &mut mean, n, o, &mut g),
+        3 => permutation_pairs(&q.xs, &q.ys, &mut correlation, n, o, &mut g),
+        5 => permutation_two(&q.xs, &q.ys, &mut means, n, o, &mut g),
+        _ => permutation_two(&q.xs, &q.ys, &mut medians, n, o, &mut g),
+    }
+}
+
+fn show_bootstrap(b: &mut Buffer, r: &Result<Bootstrap, Error>) -> Result<(), Error>
+    uses alloc
+{
+    match r {
+        Err(e) => show_error(&mut b, e),
+        Ok(v) => {
+            let mut out: Vec<f64> = vec_new();
+            push(&mut out, v.estimate)?;
+            push(&mut out, v.error)?;
+            push(&mut out, v.bias)?;
+            push(&mut out, v.correction)?;
+            push(&mut out, v.acceleration)?;
+            push_interval(&mut out, v.percentile)?;
+            push_interval(&mut out, v.basic)?;
+            push_interval(&mut out, v.accelerated)?;
+            push(&mut out, v.level)?;
+            push(&mut out, v.resamples as% f64)?;
+            push(&mut out, v.undefined as% f64)?;
+            push(&mut out, v.missing as% f64)?;
+            let all: Result<Vec<f64>, Error> = Ok(out);
+            show_numbers(&mut b, &all);
+        }
+    }
+    Ok(())
+}
+
+fn push_interval(v: &mut Vec<f64>, i: Interval) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut v, i.low)?;
+    push(&mut v, i.high)
+}
+
+fn show_permuted(b: &mut Buffer, r: &Result<Permuted, Error>)
+    uses alloc
+{
+    match r {
+        Err(e) => show_error(&mut b, e),
+        Ok(v) => {
+            let t: Result<Test, Error> = Ok(v.test);
+            show_test(&mut b, &t);
+            b.text("|");
+            b.uint(v.extreme);
+            b.text("|");
+            b.uint(v.arrangements);
+        }
+    }
+}
+
+/// Work for its processor time: samples of `xs[0]` normal values, `ys[0]` times.
+fn timed(q: &Request, b: &mut Buffer, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    if q.xs.len() == 0 || q.ys.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let n = q.xs[0] as% usize;
+    let mut xs = filled(n, 0.0)?;
+    let mut ys = filled(n, 0.0)?;
+    fill_normal(&mut xs, &mut g);
+    fill_normal(&mut ys, &mut g);
+    let mut mean = Mean {};
+    let mut means = MeanDifference {};
+    let mut s = 0.0;
+    for _k in 0..q.ys[0] as% usize {
+        if q.op == 5 {
+            let v = bootstrap(&xs, &mut mean, q.count, options(), &mut g)?;
+            s = s + v.accelerated.low;
+        } else {
+            let t = permutation_two(&xs, &ys, &mut means, q.count as u64, options(), &mut g)?;
+            s = s + t.test.p_value;
+        }
+    }
+    show_number(&mut b, s);
+    Ok(())
+}

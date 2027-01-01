@@ -1,0 +1,116 @@
+use ml_bounds::union;
+use ml_eps_reach::{is_drawn, mark_box};
+use ml_vec::push;
+
+pub fn marks_seen(field: &Field, form: &Shape, ink: Margin, at: &[Point], sizes: &[f64]) -> Result<
+    Marks,
+    Error,
+> {
+    let mut m = Marks { which: vec_new(), boxes: vec_new() };
+    let map = field.now.map;
+    for i in 0..at.len() {
+        let size: f64 = if i < sizes.len() { sizes[i] } else { 1.0 };
+        if is_drawn(&form, size) {
+            let r = mark_box(&form, ink, at[i], size, &map);
+            if let Some(seen) = field.visible(&r) {
+                push(&mut m.which, i)?;
+                push(&mut m.boxes, seen)?;
+            }
+        }
+    }
+    Ok(m)
+}
+
+pub fn define(c: &mut Canvas, field: &Field, symbol: usize, form: &Shape, p: &Plan) {
+    c.out.text("/o{q ");
+    let mut lined = false;
+    if let Some(_) = p.stroke {
+        lined = true;
+    }
+    if p.sized {
+        c.out.text("3 1 roll t dup ");
+        if lined {
+            c.out.text("dup ");
+        }
+        c.out.text("scale ");
+    } else {
+        c.out.text("t ");
+    }
+    if form.mixed && !lined {
+        c.out.text("a");
+    } else {
+        c.out.text("s");
+    }
+    c.out.uint(symbol as u64);
+    c.out.byte(32);
+    // The path stays where it is while the scale goes back, so the line has its own width.
+    if p.sized && lined {
+        c.out.text("1 exch div dup scale ");
+    }
+    match p.fill {
+        None => c.out.text("s "),
+        Some(f) => match p.stroke {
+            None => c.fill(f.rule),
+            Some(t) => {
+                c.out.text("q ");
+                c.fill(f.rule);
+                c.out.text("Q ");
+                match p.inner {
+                    None => {
+                        tint(&mut c, &field, t.color);
+                        c.out.text("s ");
+                    }
+                    Some(both) => {
+                        c.out.text("q ");
+                        tint(&mut c, &field, t.color);
+                        c.out.text("s Q ");
+                        c.clip(f.rule);
+                        tint(&mut c, &field, both);
+                        c.out.text("s ");
+                    }
+                }
+            }
+        },
+    }
+    c.out.text("Q}b\n");
+}
+
+fn tint(c: &mut Canvas, field: &Field, color: Rgba)
+    uses alloc
+{
+    let k = field.shown(color);
+    c.tint(k);
+    c.out.byte(32);
+}
+
+pub fn hull(boxes: &[Rect]) -> Option<Rect> {
+    if boxes.len() == 0 {
+        return None;
+    }
+    let mut r = boxes[0];
+    for i in 0..boxes.len() {
+        r = union(r, boxes[i]);
+    }
+    Some(r)
+}
+
+pub fn some_faint(colors: &[Rgba], which: &[usize]) -> bool {
+    for i in 0..which.len() {
+        let k = which[i];
+        if k < colors.len() {
+            if colors[k].a < 1.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn any_faint(colors: &[Rgba]) -> bool {
+    for i in 0..colors.len() {
+        if colors[i].a < 1.0 {
+            return true;
+        }
+    }
+    false
+}

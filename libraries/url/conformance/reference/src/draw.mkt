@@ -1,0 +1,263 @@
+// Random URLs and their parts, drawn as the retired Python generator drew them.
+use random::Random;
+use random::below;
+use random::between;
+use random::chance;
+use random::roll;
+use random::under;
+use text::add;
+use text::byte;
+use text::decimal;
+use text::escape;
+use text::hexadecimal;
+use text::item;
+use text::pick;
+
+fn one(out: &mut Vec<u8>, r: &mut Random, alphabet: &[u8]) uses alloc {
+    let i = below(&mut r, alphabet.len());
+    byte(&mut out, alphabet[i]);
+}
+
+fn label(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let n = between(&mut r, 1, 12);
+    for _i in 0usize..n { one(&mut out, &mut r, b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"); }
+}
+
+fn labels(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let n = between(&mut r, 1, 4);
+    for i in 0usize..n {
+        if i > 0 { byte(&mut out, 46); }
+        label(&mut out, &mut r);
+    }
+}
+
+fn dotted(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    for i in 0usize..4 {
+        if i > 0 { byte(&mut out, 46); }
+        let octet = below(&mut r, 256);
+        decimal(&mut out, octet);
+    }
+}
+
+fn groups(out: &mut Vec<u8>, pieces: [u16; 8], start: usize, end: usize, width: usize) uses alloc
+    requires end <= 8
+{
+    for k in start..end {
+        if k > start { byte(&mut out, 58); }
+        hexadecimal(&mut out, pieces[k] as usize, width, width == 4);
+    }
+}
+
+fn pieces(r: &mut Random) -> [u16; 8] {
+    let mut out = [0u16; 8];
+    for k in 0usize..8 {
+        let any = below(&mut r, 65536);
+        let kind = below(&mut r, 5);
+        if kind == 3 { out[k] = 1; }
+        if kind == 4 { out[k] = any as u16; }
+    }
+    return out;
+}
+
+fn address(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let p = pieces(&mut r);
+    let style = below(&mut r, 7);
+    if style == 0 { groups(&mut out, p, 0, 8, 1); }
+    if style == 1 { groups(&mut out, p, 0, 8, 4); }
+    if style == 2 { ipv6::write(&mut out, p); }
+    if style == 3 {
+        let a = below(&mut r, 8);
+        let b = between(&mut r, a, 8);
+        groups(&mut out, p, 0, a, 1);
+        add(&mut out, b"::");
+        groups(&mut out, p, b, 8, 1);
+    }
+    if style == 4 {
+        add(&mut out, b"::ffff:");
+        dotted(&mut out, &mut r);
+    }
+    if style == 5 {
+        groups(&mut out, p, 0, 6, 1);
+        byte(&mut out, 58);
+        dotted(&mut out, &mut r);
+    }
+    if style == 6 {
+        let mut whole: Vec<u8> = vec_new();
+        groups(&mut whole, p, 0, 8, 1);
+        let i = below(&mut r, whole.len() + 1);
+        add(&mut out, &whole[0..i]);
+        pick(&mut out, &mut r, b",:,::,.,g,%,1.2.3.4,00000,");
+        add(&mut out, &whole[i..whole.len()]);
+    }
+}
+
+fn bracketed(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    byte(&mut out, 91);
+    address(&mut out, &mut r);
+    byte(&mut out, 93);
+}
+
+const LONG: [usize; 4] = [63, 64, 253, 254];
+
+// A host at one of the limits. The four long ones are labels of 63 letters.
+fn edge_host(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let i = below(&mut r, 31);
+    if i < 24 {
+        item(&mut out, b",127.0.0.1,127.1,0x7f.0.0.1,010.0.0.1,2130706433,1.2.3.256,1.2.3.4.5,1.2.3,a.1,a.0x10,a.0x,a.0xg,1.2.3.4.,example.com.,xn--nxasmq6b.com,XN--abc,a..b,.a,a.,-a-,a_b,localhost,LOCALHOST,Niue.SoraMitsu.IO", i);
+        return;
+    }
+    if i > 27 {
+        item(&mut out, b",08.0.0.1,0.0.0.0,255.255.255.255", i - 28);
+        return;
+    }
+    let size = LONG[i - 24];
+    for k in 0usize..size {
+        if size > 64 && k % 64 == 63 { byte(&mut out, 46); } else { byte(&mut out, 97); }
+    }
+}
+
+fn host(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let kind = below(&mut r, 10);
+    if kind <= 2 { labels(&mut out, &mut r); }
+    if kind == 3 { dotted(&mut out, &mut r); }
+    if kind == 4 { edge_host(&mut out, &mut r); }
+    if kind >= 5 && kind <= 7 { bracketed(&mut out, &mut r); }
+    if kind == 9 {
+        label(&mut out, &mut r);
+        pick(&mut out, &mut r, b",%41,!,*,~,=,\xc3\xa9,[,], ");
+        label(&mut out, &mut r);
+    }
+}
+
+/// Up to ten characters or escapes, some of them wrong.
+pub fn component(out: &mut Vec<u8>, r: &mut Random, extra: &[u8]) uses alloc {
+    let mut alphabet: Vec<u8> = vec_new();
+    add(&mut alphabet, b"abcXYZ019!$&'()*+,-./:;=?@_~");
+    add(&mut alphabet, &extra);
+    let n = below(&mut r, 11);
+    for _i in 0usize..n {
+        let kind = below(&mut r, 13);
+        if kind == 0 {
+            let value = below(&mut r, 256) as u8;
+            escape(&mut out, value, false);
+        }
+        else if kind == 1 { pick(&mut out, &mut r, b",%,%4,%zz,%2e,%2E,.,..,#,?,\x5c, ,\x09,\x22,<,>,`,^,{,},|,[,],\xc3\xa9,\x7f,\x00"); }
+        else { one(&mut out, &mut r, &alphabet); }
+    }
+}
+
+pub fn path(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    if below(&mut r, 7) == 0 { return; }
+    let n = between(&mut r, 1, 5);
+    for _i in 0usize..n {
+        byte(&mut out, 47);
+        if chance(&mut r, 10) { pick(&mut out, &mut r, b",.,..,%2e,%2E%2e,.%2E,%2e.,...,.a,a."); }
+        else {
+            let mut segment: Vec<u8> = vec_new();
+            component(&mut segment, &mut r, b"");
+            for k in 0usize..segment.len() {
+                let c = segment[k];
+                if c != 63 && c != 35 && c != 47 { byte(&mut out, c); }
+            }
+        }
+    }
+    if chance(&mut r, 20) { byte(&mut out, 47); }
+}
+
+fn port(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let any = below(&mut r, 70001);
+    let i = below(&mut r, 18);
+    if i >= 6 && i < 17 { item(&mut out, b",:,:0,:80,:443,:8080,:65535,:65536,:080,:00,:1a,:99999", i - 6); }
+    if i == 17 {
+        byte(&mut out, 58);
+        decimal(&mut out, any);
+    }
+}
+
+/// A URL in which any part may be wrong.
+pub fn url(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    pick(&mut out, &mut r, b",http,https,HTTP,Https,hTtPs,ws,ftp,file,httpx,htt,mailto");
+    let separator = below(&mut r, 17);
+    if separator < 12 { add(&mut out, b"://"); } else { item(&mut out, b",:/,:,:///,//,:\x5c\x5c", separator - 12); }
+    let user = below(&mut r, 14);
+    if user >= 10 { item(&mut out, b",user@,user:pw@,@,:@", user - 10); }
+    host(&mut out, &mut r);
+    port(&mut out, &mut r);
+    path(&mut out, &mut r);
+    if !chance(&mut r, 50) {
+        byte(&mut out, 63);
+        component(&mut out, &mut r, b"");
+    }
+    if !chance(&mut r, 70) {
+        byte(&mut out, 35);
+        component(&mut out, &mut r, b"");
+    }
+}
+
+// Up to twelve characters or escapes that the profile takes. A path has no `?`
+// or `/`, and `a` in place of a dot.
+fn clean_part(out: &mut Vec<u8>, r: &mut Random, in_path: bool) uses alloc {
+    let alphabet = b"abcxyzABC0189!$&()*+,-.:;=@_~?/";
+    let letters: usize = if in_path { alphabet.len() - 2 } else { alphabet.len() };
+    let n = below(&mut r, 13);
+    for _i in 0usize..n {
+        let rolled = roll(&mut r);
+        if under(rolled, 10) {
+            let value = below(&mut r, 256) as u8;
+            escape(&mut out, value, true);
+        }
+        else if under(rolled, 15) { byte(&mut out, 39); }
+        else {
+            let c = alphabet[below(&mut r, letters)];
+            if in_path && c == 46 { byte(&mut out, 97); } else { byte(&mut out, c); }
+        }
+    }
+}
+
+const OCTETS: [usize; 6] = [0, 1, 10, 127, 192, 255];
+
+fn clean_host(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let kind = below(&mut r, 6);
+    if kind <= 2 {
+        labels(&mut out, &mut r);
+        if chance(&mut r, 30) { pick(&mut out, &mut r, b",.com,.io,.COM,.nu,.localhost"); }
+    }
+    if kind == 3 {
+        for i in 0usize..4 {
+            if i > 0 { byte(&mut out, 46); }
+            let any = below(&mut r, 256);
+            let k = below(&mut r, 7);
+            let octet = if k < 6 { OCTETS[k] } else { any };
+            decimal(&mut out, octet);
+        }
+    }
+    if kind > 3 { bracketed(&mut out, &mut r); }
+}
+
+/// A URL that the profile mostly takes.
+pub fn clean_url(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    pick(&mut out, &mut r, b",http,https,HTTP,Https");
+    add(&mut out, b"://");
+    clean_host(&mut out, &mut r);
+    let any = below(&mut r, 65536);
+    let i = below(&mut r, 6);
+    if i == 4 {
+        byte(&mut out, 58);
+        decimal(&mut out, any);
+    } else { item(&mut out, b",,,:80,:443,,:8080", i); }
+    if !chance(&mut r, 20) {
+        let n = between(&mut r, 1, 4);
+        for _i in 0usize..n {
+            byte(&mut out, 47);
+            clean_part(&mut out, &mut r, true);
+        }
+    }
+    if !chance(&mut r, 40) {
+        byte(&mut out, 63);
+        clean_part(&mut out, &mut r, false);
+    }
+    if !chance(&mut r, 70) {
+        byte(&mut out, 35);
+        clean_part(&mut out, &mut r, false);
+    }
+}

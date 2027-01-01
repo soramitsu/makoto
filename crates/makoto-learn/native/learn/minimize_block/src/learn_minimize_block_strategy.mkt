@@ -1,0 +1,111 @@
+use learn_minimize_block_costs::{apart, at, fourfold, high, less, low, min, widest};
+use learn_minimize_block_cycles::{BLOCK, FITTED};
+use learn_minimize_block_number::{delta, magnitude, step_size};
+use ml_real::INFINITY;
+
+/// The rows and the most axes of one Walsh fit.
+const ROWS: usize = 64;
+const SWEEP_ROWS: usize = 128;
+
+const MAX_PERIOD: usize = 96;
+const DECAY_WINDOW: usize = 48;
+
+pub fn alternative(
+    d: usize,
+    costs: &[u128],
+    anchor: usize,
+    gradient: &[f64],
+    norm: f64,
+    peak: f64,
+    corner: u128,
+) -> Strategy {
+    if d < ROWS / 2 {
+        return Strategy::Local;
+    }
+    let origin: u128 = at(&costs, anchor);
+    let mut least = INFINITY;
+    let mut total = 0.0;
+    for i in 3..3 + BLOCK {
+        let change = delta(at(&costs, i), origin);
+        least = ml_real::min(least, change);
+        total = total + magnitude(apart(at(&costs, i), origin));
+    }
+    // Comparable, strictly uphill changes suggest the probe radius is too large.
+    if anchor == 0 && least >= peak / 2.0 && least < peak {
+        return Strategy::Ray;
+    }
+    let extent = magnitude(corner);
+    let ratio = peak * (d as% f64) / ml_real::max(extent, 1.0);
+    if ratio > 16.0 {
+        return Strategy::Coordinate;
+    }
+    // Nearly equal corners can mask large changes nearer the midpoint.
+    if d >= SWEEP_ROWS && anchor == 0 && least < 0.0 {
+        let spread = magnitude(apart(at(&costs, 1), at(&costs, 2)));
+        let average = total / 8.0;
+        if spread * 16.0 <= extent && average * (d as% f64) >= 0.375 * extent {
+            return Strategy::CornerSweep;
+        }
+    }
+    let mut steep: usize = 0;
+    for i in 0..gradient.len() {
+        if f64_abs(gradient[i]) >= norm / 32.0 {
+            steep = steep +% 1;
+        }
+    }
+    if ratio >= 0.0625 && ratio <= 1.5 && steep >= 3 * BLOCK / 4 {
+        return Strategy::Orthogonal;
+    }
+    Strategy::Local
+}
+
+fn halved(max: u128, times: usize) -> u128 {
+    let k: u32 = if times < 127 { times as u32 } else { 127 };
+    let step: u128 = max >> k;
+    if step < 1 { 1 } else { step }
+}
+
+fn smaller(a: usize, b: usize) -> usize
+    ensures result <= a && result <= b
+{
+    if a < b { a } else { b }
+}
+
+/// Whether the trials after the first block vary by more than four times its largest response,
+/// and some cost more than the midpoint.
+fn rough(costs: &[u128]) -> bool {
+    let peak: u128 = widest(&costs, 3, 3 + BLOCK, low(&costs, 0, 3));
+    let most: u128 = high(&costs, FITTED, DECAY_WINDOW);
+    most > at(&costs, 0) && less(most, low(&costs, FITTED, DECAY_WINDOW)) > fourfold(peak)
+}
+
+pub fn coordinate_step(max: u128, d: usize, costs: &[u128], slow: Option<bool>) -> Stride {
+    let count: usize = costs.len();
+    if d / 3 < MAX_PERIOD {
+        let period: usize = if d / 3 < 16 { 16 } else { d / 3 };
+        return Stride { step: halved(max, 1 + smaller(count / period, 12)), slow: slow };
+    }
+    let plain: u128 = halved(max, 1 + smaller(count / MAX_PERIOD, 10));
+    if count < DECAY_WINDOW {
+        return Stride { step: plain, slow: slow };
+    }
+    let slowly: bool = match slow {
+        Some(b) => b,
+        None => rough(&costs),
+    };
+    if !slowly {
+        return Stride { step: plain, slow: Some(false) };
+    }
+    // At least 192, since there are 288 axes.
+    let period: usize = if d >= 768 { 512 } else { d * 2 / 3 };
+    if period == 0 {
+        return Stride { step: plain, slow: Some(true) };
+    }
+    let level: usize = smaller(count / period, 10);
+    let into: usize = smaller(count -% level *% period, period);
+    let t = (into as% f64) / (period as% f64);
+    let depth: u64 = 2 <<% (level as u32);
+    let scale = (1.0 - 0.5 * t) / (depth as% f64);
+    let step: u128 = min(step_size(scale * magnitude(max)), max / 2);
+    Stride { step: if step < 1 { 1 } else { step }, slow: Some(true) }
+}

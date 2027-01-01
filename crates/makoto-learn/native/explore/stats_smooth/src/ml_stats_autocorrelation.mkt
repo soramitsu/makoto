@@ -1,0 +1,92 @@
+use ml_real::{NAN, pair_ldexp, power_of_two};
+use ml_stats::{extent, present};
+use ml_stats_moments::centre;
+use ml_stats_sums::{ZERO, collect, deviation, number, settled};
+use ml_sum::{Pair, pair_div, two_product};
+use ml_vec::{filled, push};
+
+/// The differences from the mean, 0 for a missing value.
+fn centred(xs: &[f64], mean: Pair, scale: f64, high: &mut [f64], low: &mut [f64])
+    ensures high.len() == old(high).len()
+    ensures low.len() == old(low).len()
+{
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] && i < high.len() && i < low.len() {
+            let d = deviation(scale * xs[i], mean);
+            high[i] = d.hi;
+            low[i] = d.lo;
+        }
+    }
+}
+
+/// The sum of the products of differences `k` places apart.
+fn products(high: &[f64], low: &[f64], k: usize) -> Pair {
+    let mut s = ZERO;
+    let n = high.len();
+    if low.len() == n && k < n {
+        for i in 0..n - k {
+            let p = two_product(high[i], high[i + k]);
+            let rest = high[i] * low[i + k] + low[i] * high[i + k];
+            collect(&mut s, Pair { hi: p.hi, lo: p.lo + rest });
+        }
+    }
+    settled(s)
+}
+
+/// How many pairs of values `k` places apart are both present.
+fn pairs_at(xs: &[f64], k: usize) -> usize {
+    let mut c: usize = 0;
+    if k < xs.len() {
+        for i in 0..xs.len() - k {
+            if xs[i] == xs[i] && xs[i + k] == xs[i + k] {
+                c = c +% 1;
+            }
+        }
+    }
+    c
+}
+
+pub fn autocorrelation(xs: &[f64], lags: usize) -> Result<Autocorrelation, Error> {
+    extent(&xs)?;
+    autocorrelation_present(&xs, lags)
+}
+
+pub fn autocorrelation_present(xs: &[f64], lags: usize) -> Result<Autocorrelation, Error> {
+    let n = xs.len();
+    let p = present(&xs)?;
+    let c = centre(&p.values)?;
+    if lags >= n || c.low == c.high {
+        return Err(Error::Domain);
+    }
+    let mut high = filled(n, 0.0)?;
+    let mut low = filled(n, 0.0)?;
+    centred(&xs, c.mean, power_of_two(0 -% c.exponent), &mut high, &mut low);
+    let first = pair_div(products(&high, &low, 0), number(p.used));
+    let mut values: Vec<f64> = vec_new();
+    let mut covariances: Vec<f64> = vec_new();
+    let mut pairs: Vec<usize> = vec_new();
+    for k in 0..lags + 1 {
+        let count = if p.missing == 0 { n -% k } else { pairs_at(&xs, k) };
+        let mut v = NAN;
+        let mut r = NAN;
+        if count > 0 {
+            let q = pair_div(products(&high, &low, k), number(count +% k));
+            v = pair_ldexp(q, 2 *% c.exponent) + 0.0;
+            let t = pair_div(q, first);
+            r = t.hi + t.lo + 0.0;
+        }
+        push(&mut covariances, v)?;
+        push(&mut values, r)?;
+        push(&mut pairs, count)?;
+    }
+    Ok(
+        Autocorrelation {
+            values: values,
+            covariances: covariances,
+            pairs: pairs,
+            mean: pair_ldexp(c.mean, c.exponent) + 0.0,
+            used: p.used,
+            missing: p.missing,
+        },
+    )
+}

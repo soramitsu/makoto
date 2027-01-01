@@ -1,0 +1,99 @@
+// Concentration in three nested windows, conditional on the count over
+// the full history. All windows have a common right edge. Each alternative
+// multiplies the rate in one window by r, either 4 or 32.
+// log2(L) = recent * log2(r) - total * log2(1 + (r-1) * width / history).
+const UNIT: u64 = 72057594037927936;
+const MAXIMUM: u64 = 100000000;
+
+// Q56 log2 of a positive ratio >= 1. Keep 63 fractional bits while
+// squaring. Each normalized operand is below 2^64, so u128 suffices.
+fn bits(n: u64, d: u64) -> u64 {
+    let one = 1u128 << 63;
+    let mut v = ((n as u128) * one) / (d as u128);
+    let mut value = 0u64;
+    while v >= 2 * one {
+        v = v >> 1;
+        value += 1;
+    }
+    for i in 0usize..56 {
+        v = (v * v) >> 63;
+        value *= 2;
+        if v >= 2 * one {
+            v = v >> 1;
+            value += 1;
+        }
+    }
+    value
+}
+
+pub fn prepare(history: u64, widths: &[u64], penalty: &mut [u64]) -> Option<()> {
+    if widths.len() != 3 || penalty.len() != 7 || history > MAXIMUM ||
+       widths[0] == 0 || widths[0] >= widths[1] || widths[1] >= widths[2] || widths[2] >= history {
+        return None;
+    }
+    for i in 0usize..3 {
+        penalty[2*i] = bits(history + 3 * widths[i], history);
+        penalty[2*i+1] = bits(history + 31 * widths[i], history);
+    }
+    penalty[6] = bits(6, 1);
+    Some(())
+}
+
+// Use only the penalty table returned by prepare. Level 0 denotes an
+// empty largest short window. Levels 1..5 split at 0, 2, 6 and 14 bits
+// after subtracting log2(6) for the six alternatives. This is a feature,
+// not a significance level or a probability for a later outcome.
+pub fn level(counts: &[u64], penalty: &[u64]) -> Option<u64> {
+    if counts.len() != 4 || penalty.len() != 7 || counts[3] > MAXIMUM ||
+       counts[0] > counts[1] || counts[1] > counts[2] || counts[2] > counts[3] {
+        return None;
+    }
+    if counts[2] == 0 { return Some(0); }
+    let mut best = 0u128;
+    for j in 0usize..6 {
+        if penalty[j] > 5 * UNIT { return None; }
+        let extra = if j % 2 == 0 { 2u64 } else { 5u64 };
+        let raw = (counts[j/2] as u128) * ((extra * UNIT) as u128);
+        let cost = (counts[3] as u128) * (penalty[j] as u128);
+        if raw > cost && raw - cost > best { best = raw - cost; }
+    }
+    if best < penalty[6] as u128 { return Some(1); }
+    let adjusted = best - (penalty[6] as u128);
+    if adjusted < 2 * (UNIT as u128) { return Some(2); }
+    if adjusted < 6 * (UNIT as u128) { return Some(3); }
+    if adjusted < 14 * (UNIT as u128) { return Some(4); }
+    Some(5)
+}
+
+#[test]
+fn known_windows() {
+    assert bits(1, 1) == 0 && bits(32, 1) == 5 * UNIT;
+    assert bits(6, 1) == 186266178480232071;
+    let mut p = [0u64; 7];
+    let row0 = [1u64, 6, 24];
+    match prepare(720, &row0, &mut p) { Some(_) => {}, None => { assert false; }, }
+    // Adjusted evidence is just below zero. Rounding the logarithms
+    // to 32 fractional bits would push this into the next level.
+    let boundary = [156u64, 156, 156, 51580];
+    match level(&boundary, &p) { Some(code) => { assert code == 1; }, None => { assert false; }, }
+    let examples = [0u64,0,0,8, 1,1,1,1000, 0,0,1,1, 1,1,1,1, 2,2,2,2, 4,4,4,4];
+    for i in 0usize..6 {
+        match level(&examples[i*4..i*4+4], &p) {
+            Some(code) => { assert code == i as u64; },
+            None => { assert false; },
+        }
+    }
+}
+
+#[test]
+fn refuse_non_nested_inputs() {
+    let mut p = [0u64; 7];
+    let row1 = [1u64,6,24];
+    match prepare(24, &row1, &mut p) { None => {}, Some(_) => { assert false; }, }
+    let row2 = [1u64,1,24];
+    match prepare(720, &row2, &mut p) { None => {}, Some(_) => { assert false; }, }
+    let row3 = [0u64,1,0,1];
+    match level(&row3, &p) { None => {}, Some(_) => { assert false; }, }
+    let row4 = [0u64,1,1,100000001];
+    match level(&row4, &p) { None => {}, Some(_) => { assert false; }, }
+}

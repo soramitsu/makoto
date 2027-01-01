@@ -1,0 +1,322 @@
+use ml_infer_blocks::copy_row;
+use ml_vec::{fill, filled, push};
+
+/// The most columns.
+const WIDEST: usize = 6;
+
+pub fn countable(rows: usize, columns: usize) -> bool {
+    match columns {
+        2 => rows <= 100,
+        3 => rows <= 40,
+        4 => rows <= 14,
+        5 => rows <= 7,
+        6 => rows <= 5,
+        _ => false,
+    }
+}
+
+/// Equal sorted sums have one count. Keep the occupied keys and their
+/// counts next to one another, so that the next row visits just these
+/// sums. Each hash slot gives a position plus one, or zero when free.
+struct Counted {
+    keys: Vec<u128>,
+    counts: Vec<u128>,
+    slots: Vec<usize>,
+    used: usize,
+    limit: usize,
+}
+
+fn put_at(v: &mut [u128], i: usize, x: u128)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn get(v: &[u128], i: usize) -> u128 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+/// The slot for a key or the first free one on its probe sequence.
+fn slot(slots: &[usize], keys: &[u128], key: u128) -> usize {
+    let size = slots.len();
+    if size == 0 {
+        return 0;
+    }
+    let mixed = ((key ^ (key >> 53)) as% u64) *% 0x9E3779B97F4A7C15u64;
+    let mut i = ((mixed >> 32) as% usize) % size;
+    for _step in 0..size {
+        if i >= slots.len() {
+            return size;
+        }
+        let place = slots[i];
+        if place == 0 || get(&keys, place -% 1) == key {
+            return i;
+        }
+        i = (i +% 1) % size;
+    }
+    size
+}
+
+/// Double the number of slots, up to the same maximum for this
+/// number of columns. Only the lookup table needs to be rebuilt.
+fn grow(t: &mut Counted) -> Result<(), Error>
+    uses alloc
+{
+    if t.slots.len() == 0 || t.slots.len() > t.limit / 2 {
+        return Err(Error::Limit);
+    }
+    let mut slots = filled(t.slots.len() *% 2, 0usize)?;
+    for i in 0..t.used {
+        let p = slot(&slots, &t.keys, get(&t.keys, i));
+        if p >= slots.len() {
+            return Err(Error::Limit);
+        }
+        slots[p] = i +% 1;
+    }
+    t.slots = slots;
+    Ok(())
+}
+
+fn add(t: &mut Counted, key: u128, n: u128) -> Result<(), Error>
+    uses alloc
+{
+    if t.used > t.slots.len() / 4 *% 3 {
+        grow(&mut t)?;
+    }
+    let i = slot(&t.slots, &t.keys, key);
+    if i >= t.slots.len() {
+        return Err(Error::Limit);
+    }
+    let place = t.slots[i];
+    if place != 0 {
+        let p = place - 1;
+        let c = get(&t.counts, p);
+        put_at(&mut t.counts, p, c +% n);
+        return Ok(());
+    }
+    let p = t.used;
+    if p < t.keys.len() {
+        put_at(&mut t.keys, p, key);
+        put_at(&mut t.counts, p, n);
+    } else {
+        push(&mut t.keys, key)?;
+        push(&mut t.counts, n)?;
+    }
+    if i >= t.slots.len() {
+        return Err(Error::Limit);
+    }
+    t.slots[i] = p +% 1;
+    t.used = p +% 1;
+    Ok(())
+}
+
+/// The sorted sums as one number, with 16 bits for each. A sum is at most 400.
+fn packed(sums: [u64; 6]) -> u128 {
+    let mut v = sums;
+    for i in 1..6usize {
+        let mut j = i;
+        for _step in 0..i
+            invariant j < 6
+        {
+            if j == 0 || v[j - 1] <= v[j] {
+                break;
+            }
+            let x = v[j];
+            v[j] = v[j - 1];
+            v[j - 1] = x;
+            j = j - 1;
+        }
+    }
+    let mut key: u128 = 0;
+    for i in 0..6usize {
+        key = (key *% 0x10000) | (v[i] as% u128);
+    }
+    key
+}
+
+/// The sums of a key, the greatest first. Places beyond the number of columns hold 0.
+fn unpacked(key: u128) -> [u64; 6] {
+    let mut v = [0u64; 6];
+    let mut rest = key;
+    for i in 0..6usize {
+        v[i] = (rest & 0xFFFF) as% u64;
+        rest = rest >> 16;
+    }
+    v
+}
+
+/// All orders of the first `k` columns, six numbers for each.
+fn orders(k: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut all: usize = 1;
+    for i in 1..7usize {
+        if i <= k {
+            all = all *% i;
+        }
+    }
+    for number in 0..all {
+        // The digits of the number to the bases k, k - 1, ... choose among the columns left.
+        let mut left = [0usize, 1, 2, 3, 4, 5];
+        let mut rest = number;
+        for i in 0..6usize {
+            if i < k {
+                let base = k - i;
+                let d = rest % base;
+                rest = rest / base;
+                let mut chosen: usize = 0;
+                if d < 6 {
+                    chosen = left[d];
+                }
+                for j in 0..5usize {
+                    if j >= d {
+                        left[j] = left[j + 1];
+                    }
+                }
+                push(&mut out, chosen)?;
+            } else {
+                push(&mut out, i)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A row in the six places, 0 beyond its end.
+fn six(r: &[u64]) -> [u64; 6] {
+    let mut v = [0u64; 6];
+    for i in 0..6usize {
+        if i < r.len() {
+            v[i] = r[i];
+        }
+    }
+    v
+}
+
+/// The sums after the row is added in one of the orders.
+fn moved(sums: [u64; 6], r: [u64; 6], orders: &[usize], first: usize) -> [u64; 6] {
+    let mut v = sums;
+    for j in 0..6usize {
+        let p = first +% j;
+        if p < orders.len() {
+            let c = orders[p];
+            if c < 6 {
+                v[j] = v[j] +% r[c];
+            }
+        }
+    }
+    v
+}
+
+/// Fill `next` with the sums after one more row.
+fn add_row(last: &Counted, next: &mut Counted, r: [u64; 6], orders: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    fill(&mut next.slots, 0usize);
+    next.used = 0;
+    for i in 0..last.used {
+        let n = get(&last.counts, i);
+        if n != 0 {
+            let sums = unpacked(get(&last.keys, i));
+            for p in 0..orders.len() / 6 {
+                add(&mut next, packed(moved(sums, r, &orders, p *% 6)), n)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn constant(r: &[u64]) -> bool {
+    for i in 0..r.len() {
+        if r[i] != r[0] {
+            return false;
+        }
+    }
+    true
+}
+
+fn table(size: usize) -> Result<Counted, Error>
+    uses alloc
+{
+    let slots = filled(16, 0usize)?;
+    Ok(Counted { keys: vec_new(), counts: vec_new(), slots: slots, used: 0, limit: size })
+}
+
+fn counted(t: &Counted, k: usize, mean: u64, seen: u128) -> [u128; 2] {
+    let mut out = [0u128; 2];
+    for i in 0..t.used {
+        let v = unpacked(get(&t.keys, i));
+        let mut sum: u128 = 0;
+        for j in 0..6usize {
+            if j < k {
+                let d = (if v[j] > mean { v[j] -% mean } else { mean -% v[j] }) as% u128;
+                sum = sum +% d *% d;
+            }
+        }
+        let n = get(&t.counts, i);
+        if sum < seen {
+            out[0] = out[0] +% n;
+        } else {
+            out[1] = out[1] +% n;
+        }
+    }
+    out
+}
+
+/// Count the rows that are not constant.
+fn mixed(ranks: &[u64], columns: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let mut own = filled(columns, 0u64)?;
+    let mut n: usize = 0;
+    if columns == 0 {
+        return Ok(0);
+    }
+    for i in 0..ranks.len() / columns {
+        copy_row(&mut own, &ranks, i);
+        if !constant(&own) {
+            n = n +% 1;
+        }
+    }
+    Ok(n)
+}
+
+pub fn split(out: &mut [u128; 2], ranks: &[u64], columns: usize, seen: u128) -> Result<(), Error> {
+    let k = columns;
+    if k > WIDEST || k < 2 {
+        return Err(Error::Limit);
+    }
+    let rows = mixed(&ranks, k)?;
+    if !countable(rows, k) {
+        return Err(Error::Limit);
+    }
+    let size: usize = if k < 4 { 0x4000 } else { 0x40000 };
+    let mut a = table(size)?;
+    let mut c = table(size)?;
+    let ways = orders(k)?;
+    let mut own = filled(k, 0u64)?;
+    let mut done: usize = 0;
+    for i in 0..ranks.len() / k {
+        copy_row(&mut own, &ranks, i);
+        if !constant(&own) {
+            if done == 0 {
+                add(&mut a, packed(six(&own)), 1)?;
+            } else {
+                if done % 2 == 1 {
+                    add_row(&a, &mut c, six(&own), &ways)?;
+                } else {
+                    add_row(&c, &mut a, six(&own), &ways)?;
+                }
+            }
+            done = done +% 1;
+        }
+    }
+    let mean = (done as% u64) *% ((k as% u64) +% 1);
+    let n = if done % 2 == 1 { counted(&a, k, mean, seen) } else { counted(&c, k, mean, seen) };
+    out[0] = n[0];
+    out[1] = n[1];
+    Ok(())
+}

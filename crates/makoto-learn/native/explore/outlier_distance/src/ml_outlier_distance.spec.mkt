@@ -1,0 +1,81 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_outlier::{Cut, Flagged, covers};
+
+/// Outliers among rows of several numbers by the classical Mahalanobis distance. A row can be far
+/// from the others although each of its numbers is ordinary, when it breaks the relation
+/// between them.
+///
+/// The distance of a row `x` from the mean `m` is `sqrt((x - m)^T S^-1 (x - m))` with the sample
+/// covariance `S` (divisor `n - 1`). The score is the distance itself and not its square. It
+/// does not depend on the units of the columns or on any other invertible linear change.
+///
+/// The outliers are part of `m` and `S`, so a group of them can hide itself, and no distance
+/// can exceed `(n - 1) / sqrt(n)` whatever the values are. `ml_outlier_robust` does not have
+/// this weakness.
+///
+/// The distances come from a QR factorization of the centred columns, without forming `S`,
+/// which would square the condition number.
+
+pub struct Distances {
+    pub flagged: Flagged,
+    /// The mean and the covariance matrix `S` in the units of the data. An element of `S` that
+    /// is out of the range of a float is infinite or 0. The distances do not suffer from that.
+    pub centre: Vec<f64>,
+    pub covariance: Matrix,
+}
+
+/// The usual cut: `Each(0.025)`, the 97.5 % point.
+pub fn distance_cut_default() -> Cut;
+
+/// The threshold for distances in `cols` dimensions. `Each(p)` gives
+/// `sqrt(ml_chi_squared::sf_quantile(p, cols))`, the distance that a normal row with known mean
+/// and covariance exceeds with probability `p`. `Any(p)` takes the number of scores that are
+/// not NaN as the number of rows. `Error::Domain` for a negative or NaN threshold, a
+/// probability not between 0 and 1, no scores, or `cols == 0`.
+pub fn distance_threshold(cut: Cut, scores: &[f64], cols: usize) -> Result<f64, Error>
+    uses alloc;
+
+/// The distance of every row from the mean of all.
+///
+/// `Error::Domain` when the distance is not defined or the data do not determine it:
+/// - a NaN or an infinity in the table, or no column,
+/// - fewer than `cols + 1` rows,
+/// - a column of equal values, or columns of which one is a linear combination of the others
+///   to working precision. `ml_outlier_units::separate` has the rule. The function refuses and
+///   does not go on in the space of fewer dimensions that is left. Leave out the column first.
+pub fn mahalanobis(x: &Matrix, cut: Cut) -> Result<Distances, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, x.rows as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => shaped(d.covariance, x.cols as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The same for the rows without a NaN. The other rows get the score NaN and count as missing.
+pub fn mahalanobis_present(x: &Matrix, cut: Cut) -> Result<Distances, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, x.rows as int),
+        Err(_) => true,
+    };
+
+/// `s[i][j] * times * 2^(e[i] + e[j])`: a covariance matrix of columns that were divided by
+/// `2^e[j]`, in the units of the data.
+pub fn in_units(s: &Matrix, exponents: &[i32], times: f64) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, s.rows as int, s.cols as int),
+        Err(_) => true,
+    };
+
+/// `centres[j] + offset[j] * 2^e[j]`.
+pub fn place_in_units(centres: &[f64], offset: &[f64], exponents: &[i32]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == offset.len(),
+        Err(_) => true,
+    };

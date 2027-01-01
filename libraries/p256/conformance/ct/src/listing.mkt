@@ -1,0 +1,284 @@
+// The output of `objdump -d -r --no-show-raw-insn`: functions, instructions
+// and the relocations below them.
+use text::Part;
+use text::part;
+use text::here;
+use text::is;
+use text::starts;
+
+/// No function, instruction or address.
+pub const NONE: usize = 0xffffffffffff;
+
+#[derive(Copy)]
+pub struct Function {
+    pub name: Part,
+    pub address: usize,
+    /// Its instructions.
+    pub from: usize,
+    pub to: usize,
+}
+
+#[derive(Copy)]
+pub struct Insn {
+    pub address: usize,
+    pub op: Part,
+    /// The operands without the comment.
+    pub ops: Part,
+    pub line: Part,
+    /// The kind and symbol of the relocation.
+    pub reloc: Part,
+    pub symbol: Part,
+    /// What a call calls: a symbol, or nothing.
+    pub callee: Part,
+}
+
+/// Each function takes 5 numbers and each instruction 13, in the order of
+/// their fields.
+pub struct Listing {
+    functions: Vec<usize>,
+    insns: Vec<usize>,
+}
+
+pub fn functions(l: &Listing) -> usize { l.functions.len() / 5 }
+
+pub fn function(l: &Listing, i: usize) -> Function {
+    let at = i * 5;
+    Function {
+        name: part(l.functions[at], l.functions[at + 1]), address: l.functions[at + 2],
+        from: l.functions[at + 3], to: l.functions[at + 4],
+    }
+}
+
+pub fn insns(l: &Listing) -> usize { l.insns.len() / 13 }
+
+fn pair(rows: &[usize], at: usize) -> Part { part(rows[at], rows[at + 1]) }
+
+pub fn insn(l: &Listing, i: usize) -> Insn {
+    let at = i * 13;
+    Insn {
+        address: l.insns[at], op: pair(&l.insns, at + 1), ops: pair(&l.insns, at + 3), line: pair(&l.insns, at + 5),
+        reloc: pair(&l.insns, at + 7), symbol: pair(&l.insns, at + 9), callee: pair(&l.insns, at + 11),
+    }
+}
+
+fn blank(address: usize) -> Insn {
+    let no = part(0, 0);
+    Insn { address: address, op: no, ops: no, line: no, reloc: no, symbol: no, callee: no }
+}
+
+/// The part before the first space from `from` on.
+fn field(text: &[u8], p: Part) -> Part {
+    let mut to = p.from;
+    while to < p.to && !text::space(text[to])
+        decreases p.to - to
+    {
+        to += 1;
+    }
+    part(p.from, to)
+}
+
+fn rest(text: &[u8], line: Part, after: Part) -> Part { text::trim(&text, part(after.to, line.to)) }
+
+/// The hexadecimal number before the first of these characters.
+fn address(text: &[u8], line: Part, end: &[u8]) -> Option<usize> {
+    let stop = text::find(&text, line, &end);
+    if stop >= line.to { return None; }
+    hexadecimal(&text, part(line.from, stop))
+}
+
+fn hexadecimal(text: &[u8], p: Part) -> Option<usize> {
+    let value = text::number(&text, p, 16)?;
+    Some(value as usize)
+}
+
+/// A line `ADDRESS <NAME>:`.
+fn heading(text: &[u8], line: Part) -> Option<Function> {
+    if line.from == line.to || text::space(text[line.from]) || !text::ends(&text, line, b">:") { return None; }
+    let at = address(&text, line, b" <")?;
+    let name = part(text::find(&text, line, b" <") + 2, line.to - 2);
+    Some(Function { name: name, address: at, from: 0, to: 0 })
+}
+
+/// A line `ADDRESS: OP OPERANDS ; COMMENT`. Long addresses are not indented.
+fn instruction(text: &[u8], line: Part) -> Option<Insn> {
+    let all = text::trim(&text, line);
+    let at = address(&text, all, b":")?;
+    let first = text::find(&text, all, b":") + 1;
+    let after = text::trim(&text, part(first, all.to));
+    let op = field(&text, after);
+    if text::empty(op) { return None; }
+    let end = text::find(&text, after, b";");
+    let mut insn = blank(at);
+    insn.op = op;
+    insn.ops = text::trim(&text, part(op.to, end));
+    insn.line = all;
+    Some(insn)
+}
+
+fn relocates(text: &[u8], insn: &Insn) -> bool { starts(&text, insn.op, b"ARM64_RELOC_") }
+
+fn push(rows: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut rows, 1);
+    assert room;
+    vec_push(&mut rows, value);
+}
+
+fn push_part(rows: &mut Vec<usize>, p: Part) uses alloc {
+    push(&mut rows, p.from);
+    push(&mut rows, p.to);
+}
+
+/// Add an instruction, or a relocation to the one before it.
+fn add(l: &mut Listing, text: &[u8], insn: Insn) uses alloc {
+    let end = l.insns.len();
+    let moves = relocates(&text, &insn);
+    if moves {
+        if end > 0 && l.insns[end - 13] == insn.address {
+            let symbol = field(&text, insn.ops);
+            l.insns[end - 6] = insn.op.from;
+            l.insns[end - 5] = insn.op.to;
+            l.insns[end - 4] = symbol.from;
+            l.insns[end - 3] = symbol.to;
+        }
+        return;
+    }
+    if l.functions.len() == 0 { return; }
+    push(&mut l.insns, insn.address);
+    push_part(&mut l.insns, insn.op);
+    push_part(&mut l.insns, insn.ops);
+    push_part(&mut l.insns, insn.line);
+    push_part(&mut l.insns, insn.reloc);
+    push_part(&mut l.insns, insn.symbol);
+    push_part(&mut l.insns, insn.callee);
+    let last = l.functions.len() - 1;
+    l.functions[last] = l.insns.len() / 13;
+}
+
+/// The number of an operand's hexadecimal address, or none.
+pub fn target(text: &[u8], insn: &Insn) -> Option<usize> {
+    let at = text::find(&text, insn.ops, b"0x");
+    // Only an operand that starts with it is an address.
+    if at >= insn.ops.to || (at > insn.ops.from && !text::space(text[at - 1])) { return None; }
+    let mut to = at + 2;
+    while to < insn.ops.to && text::letter(text[to])
+        decreases insn.ops.to - to
+    {
+        to += 1;
+    }
+    hexadecimal(&text, part(at + 2, to))
+}
+
+/// The name of the function at an address.
+fn function_at(l: &Listing, address: usize) -> Part {
+    for i in 0usize..functions(&l) {
+        let f = function(&l, i);
+        if f.address == address { return f.name; }
+    }
+    part(0, 0)
+}
+
+/// The callee of an instruction. A call through the global offset table
+/// follows the load of the address.
+fn callee(l: &Listing, text: &[u8], i: usize) -> Part {
+    let insn = insn(&l, i);
+    if is(&text, insn.reloc, b"ARM64_RELOC_BRANCH26") { return insn.symbol; }
+    if is(&text, insn.op, b"bl") {
+        let to = target(&text, &insn);
+        return match to { Some(address) => function_at(&l, address), None => part(0, 0) };
+    }
+    if is(&text, insn.op, b"blr") && i > 0 {
+        let load = insn(&l, i - 1);
+        let register = part(load.ops.from, text::find(&text, load.ops, b","));
+        if is(&text, load.op, b"ldr") && is(&text, load.reloc, b"ARM64_RELOC_GOT_LOAD_PAGEOFF12")
+            && text::same(&text, register, &text, insn.ops) { return load.symbol; }
+    }
+    part(0, 0)
+}
+
+pub fn read(text: &[u8]) -> Listing uses alloc {
+    let heads: Vec<usize> = vec_new();
+    let rows: Vec<usize> = vec_new();
+    let mut l = Listing { functions: heads, insns: rows };
+    let mut at: usize = 0;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let line = text::line(&text, at);
+        let head = heading(&text, line);
+        match head {
+            Some(f) => {
+                let count = l.insns.len() / 13;
+                push_part(&mut l.functions, f.name);
+                push(&mut l.functions, f.address);
+                push(&mut l.functions, count);
+                push(&mut l.functions, count);
+            }
+            None => (),
+        }
+        let insn = instruction(&text, line);
+        match insn {
+            Some(i) => { add(&mut l, &text, i); }
+            None => (),
+        }
+        at = line.to + 1;
+    }
+    for i in 0usize..insns(&l) {
+        let called = callee(&l, &text, i);
+        l.insns[i * 13 + 11] = called.from;
+        l.insns[i * 13 + 12] = called.to;
+    }
+    return l;
+}
+
+/// The function with this name, or NONE.
+pub fn named(l: &Listing, text: &[u8], name: &[u8]) -> usize {
+    if name.len() == 0 { return NONE; }
+    for i in 0usize..functions(&l) {
+        let f = function(&l, i);
+        if is(&text, f.name, &name) { return i; }
+    }
+    NONE
+}
+
+/// The instruction of the function at an address, or NONE.
+pub fn at_address(l: &Listing, f: Function, address: Option<usize>) -> usize {
+    let wanted = match address { Some(a) => a, None => { return NONE; } };
+    for i in f.from..f.to {
+        if l.insns[i * 13] == wanted { return i; }
+    }
+    NONE
+}
+
+/// Operand `n`, counted from 0. Commas in brackets do not separate.
+pub fn operand(text: &[u8], ops: Part, n: usize) -> Part {
+    let mut depth: usize = 0;
+    let mut from = ops.from;
+    let mut count: usize = 0;
+    let mut at = ops.from;
+    while at < ops.to
+        decreases ops.to - at
+    {
+        let c = text[at];
+        if c == 91 || c == 123 { depth += 1; }
+        if (c == 93 || c == 125) && depth > 0 { depth -= 1; }
+        if c == 44 && depth == 0 {
+            if count == n { return text::trim(&text, part(from, at)); }
+            count += 1;
+            from = at + 1;
+        }
+        at += 1;
+    }
+    if count == n { text::trim(&text, part(from, ops.to)) } else { part(0, 0) }
+}
+
+pub fn operands(text: &[u8], ops: Part) -> usize {
+    let mut count: usize = 0;
+    let mut p = operand(&text, ops, 0);
+    while !text::empty(p) && count < 16
+        decreases 16 - count
+    {
+        count += 1;
+        p = operand(&text, ops, count);
+    }
+    count
+}

@@ -1,0 +1,213 @@
+use ml_paint::{Cap, Join, fill, line, outlined, pen, stroke};
+use ml_plot_maps::{ramp, shade};
+use ml_plot_plan::Sample;
+use ml_plot_reach::Need;
+use ml_plot_scale::{Scale, nothing, spanned, usable};
+use ml_plot_stage::{color_of, marker_of, pattern_of, size_of, width_of};
+use ml_plot_stages::sample_stage;
+use ml_plot_steps::Held;
+use ml_plot_theme::ruled;
+use ml_shapes::{is_open, marker};
+use ml_vec::push;
+
+pub fn colours(f: &Figure) -> Colours {
+    let mut out = Colours { range: nothing(), mark: f.marks.len() };
+    let mut scale = Scale::Linear;
+    for i in 0..f.marks.len() {
+        if f.marks[i].z.len() > 0 {
+            if out.mark >= f.marks.len() {
+                out.mark = i;
+                scale = f.marks[i].look.scale;
+            }
+            out.range = spanned(out.range, scale, &f.marks[i].z);
+        }
+    }
+    out.range = usable(out.range, scale);
+    if out.mark < f.marks.len() {
+        if let Some(x) = f.marks[out.mark].look.low {
+            out.range.low = x;
+        }
+        if let Some(x) = f.marks[out.mark].look.high {
+            out.range.high = x;
+        }
+    }
+    out
+}
+
+pub fn stage_in(f: &Figure, mark: usize, values: Range) -> Stage {
+    let need = Need {
+        x: values,
+        y: values,
+        x_held: Held { low: true, high: true },
+        y_held: Held { low: true, high: true },
+        x_tight: true,
+        y_tight: true,
+        pad: 0.0,
+        step: 1.0,
+        lanes: 0,
+        histograms: 0,
+        peak: 0.0,
+        values: values,
+        valued: mark,
+    };
+    let at = ml_geometry::rect(0.0, 0.0, 1.0, 1.0);
+    let mut on = sample_stage(&f, &need, Sample { series: 0, at: at, leader: false }, mark);
+    on.low = values.low;
+    on.high = values.high;
+    on
+}
+
+pub fn dot_style(f: &Figure, mark: usize, n: usize, color: Rgba, values: Range) -> Style {
+    let t = f.theme;
+    if mark >= f.marks.len() {
+        return fill(color);
+    }
+    let on = stage_in(&f, mark, values);
+    if is_open(marker_of(&f.marks[mark], &on)) {
+        return stroke(color, width_of(&f.marks[mark], 0.8 * t.line));
+    }
+    if f.marks[mark].look.hollow {
+        return outlined(t.paper, pen(color, width_of(&f.marks[mark], 0.8 * t.line)));
+    }
+    if n > 1000 || color.a < 1.0 {
+        return fill(color);
+    }
+    if f.marks[mark].z.len() > 0 {
+        return outlined(color, pen(t.ink, 0.25 * t.line));
+    }
+    outlined(color, pen(t.paper, 0.35 * t.line))
+}
+
+pub fn line_style(f: &Figure, mark: usize, values: Range) -> Style {
+    let t = f.theme;
+    if mark >= f.marks.len() {
+        return stroke(t.quiet, 0.8 * t.axis);
+    }
+    let on = stage_in(&f, mark, values);
+    let color = color_of(&f.marks[mark], &on, &t, 1.0);
+    let mut with = ruled(color, width_of(&f.marks[mark], t.line), pattern_of(&f.marks[mark], &on));
+    with.join = Join::Round;
+    if with.dash.count == 0 {
+        with.cap = Cap::Round;
+    }
+    line(with)
+}
+
+pub fn size_in(f: &Figure, mark: usize, n: usize) -> f64 {
+    if mark >= f.marks.len() {
+        return 1.0;
+    }
+    let size = size_of(&f.marks[mark], f.theme.marker, n);
+    if f.marks[mark].u.len() == 0 {
+        return size;
+    }
+    match f.marks[mark].look.size {
+        Some(x) => x,
+        None => 2.6 * size,
+    }
+}
+
+pub fn colours_of(f: &Figure, mark: usize, n: usize, otherwise: Rgba, values: Range) -> Result<
+    Vec<Option<Rgba>>,
+    Error,
+> {
+    let mut out: Vec<Option<Rgba>> = vec_new();
+    if mark >= f.marks.len() || f.marks[mark].z.len() == 0 {
+        for i in 0..n {
+            push(&mut out, Some(otherwise))?;
+        }
+        return Ok(out);
+    }
+    let on = stage_in(&f, mark, values);
+    let r = ramp(&f.marks[mark], &on)?;
+    for i in 0..n {
+        let z = if i < f.marks[mark].z.len() { f.marks[mark].z[i] } else { 0.0 / 0.0 };
+        match shade(&r, z) {
+            Some(c) => {
+                let mut own = c;
+                own.a = otherwise.a;
+                push(&mut out, Some(own))?;
+            }
+            None => push(&mut out, None)?,
+        }
+    }
+    Ok(out)
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if xs[i] > most && xs[i] < 1.0 / 0.0 {
+            most = xs[i];
+        }
+    }
+    most
+}
+
+/// The factor for the diameter of number `i`, 0 for one that is left out.
+fn factor(sizes: &[f64], i: usize, most: f64) -> f64 {
+    if sizes.len() == 0 {
+        return 1.0;
+    }
+    let u = if i < sizes.len() { sizes[i] } else { 0.0 };
+    if u > 0.0 && u <= most { f64_sqrt(u / most) } else { 0.0 }
+}
+
+pub fn draw_dots(s: &mut Scene, f: &Figure, mark: usize, at: &[Point], values: Range) -> Result<
+    usize,
+    Error,
+> {
+    if mark >= f.marks.len() || at.len() == 0 {
+        return Ok(0);
+    }
+    let on = stage_in(&f, mark, values);
+    let plain = color_of(&f.marks[mark], &on, &f.theme, 1.0);
+    let colors = colours_of(&f, mark, at.len(), plain, values)?;
+    let most = largest(&f.marks[mark].u);
+    let shape = marker(marker_of(&f.marks[mark], &on), size_in(&f, mark, at.len()));
+    let symbol = s.symbol(&shape);
+    let mut points: Vec<Point> = vec_new();
+    let mut sizes: Vec<f64> = vec_new();
+    let mut looks: Vec<Rgba> = vec_new();
+    for i in 0..at.len() {
+        let p = at[i];
+        let scale = factor(&f.marks[mark].u, i, most);
+        let color = if i < colors.len() { colors[i] } else { None };
+        if let Some(c) = color {
+            if p.x - p.x == 0.0 && p.y - p.y == 0.0 && scale > 0.0 {
+                push(&mut points, p)?;
+                push(&mut sizes, scale)?;
+                push(&mut looks, c)?;
+            }
+        }
+    }
+    let style = dot_style(&f, mark, at.len(), plain, values);
+    let none: [f64; 0] = [];
+    let same: [Rgba; 0] = [];
+    let valued = f.marks[mark].z.len() > 0;
+    let sized = f.marks[mark].u.len() > 0;
+    if valued && f.marks[mark].look.hollow {
+        // Rings have the colour of their line, which a run of marks cannot vary.
+        for i in 0..points.len() {
+            if i < looks.len() && i < sizes.len() {
+                let own = dot_style(&f, mark, at.len(), looks[i], values);
+                s.varied(symbol, &points[i..i + 1], &sizes[i..i + 1], &same, own);
+            }
+        }
+    } else {
+        if valued {
+            if sized {
+                s.varied(symbol, &points, &sizes, &looks, style);
+            } else {
+                s.varied(symbol, &points, &none, &looks, style);
+            }
+        } else {
+            if sized {
+                s.varied(symbol, &points, &sizes, &same, style);
+            } else {
+                s.varied(symbol, &points, &none, &same, style);
+            }
+        }
+    }
+    Ok(at.len() -% points.len())
+}

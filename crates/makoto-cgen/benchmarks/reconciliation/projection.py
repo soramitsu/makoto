@@ -18,13 +18,13 @@ sys.path.insert(0, str(HERE))
 import mixes
 import projection_stats as stats
 
-INPUTS = "reconciliation/projection_inputs"
+INPUTS = "projection_inputs"
 OBSERVATION = "b3ded634681ce67d3aae28efd165e9c9cacaad2fbd6cd753f6251979ac4da49a"
 WIDTH = 65535
 COUNTS = [27, 56, 72, 80, 6, 15, 0, 6]
 RESULTS = {"elapsed.csv", "cpu.csv", "observation.json", "timings.json"}
 require = mixes.require
-CAPTURE = "reconciliation/capture_rows"
+CAPTURE = "capture_rows"
 ROWS = 1_000_000
 SEED = 0x0123456789ABCDEF
 
@@ -39,18 +39,18 @@ def encode(data):
 
 @lru_cache(maxsize=1)
 def toolchain():
-    return json.loads(mixes.arm.run_checker(CAPTURE, ["metadata"], []))
+    return json.loads(mixes.native(CAPTURE, "metadata"))
 
 
 def sources(run):
     """Identify the five measured inputs and the archived control sources."""
     with TemporaryDirectory(prefix="measured-sources-") as tmp:
-        mixes.arm.run_checker(CAPTURE, ["snapshot", run, tmp], [])
-        return json.loads(mixes.arm.run_checker(INPUTS, ["sources", "boundary", tmp], []))
+        mixes.native(CAPTURE, "snapshot", run, tmp)
+        return json.loads(mixes.native(INPUTS, "sources", "boundary", tmp))
 
 
 def columns():
-    record = json.loads(mixes.arm.run_checker(CAPTURE, ["chunks"], []))
+    record = json.loads(mixes.native(CAPTURE, "chunks"))
     require(record["sums"] == list(stats.SUMS), "different seven totals")
     return record
 

@@ -1,0 +1,216 @@
+use ml_buffer::Buffer;
+use ml_files::read_file;
+use ml_font_face::{Family, put_name};
+use ml_plot_fonts::read_fonts;
+use ml_plot_save::{eps_in, pdf_in, svg_in};
+use ml_plot_scale::Scale;
+use ml_plot_theme::page;
+use ml_svg::Letters;
+use ml_scene::{Lost, Scene};
+use ml_text::{Span, split};
+use ml_typeface::{Edition, Outcome};
+use ml_typeface_load::replace_family;
+use ml_vec::{copied, extend, push};
+
+pub fn lent(path: &[u8]) -> Result<Vec<Loaded>, Error> {
+    let text = read_file(&path)?;
+    let lines = split(&text, 10)?;
+    let mut paths = cut(&text, &lines)?;
+    if paths.len() == 0 {
+        return Ok(vec_new());
+    }
+    if paths.len() == 4 {
+        // No further font.
+        push(&mut paths, vec_new())?;
+    }
+    if paths.len() != 5 {
+        return Err(Error::Shape);
+    }
+    let family = Family::Helvetica;
+    let mut fonts = read_fonts(family, &paths[0], &paths[1], &paths[2], &paths[3], &paths[4])?;
+    replace_family(&mut fonts, Family::Times, 0)?;
+    replace_family(&mut fonts, Family::Courier, 0)?;
+    Ok(fonts)
+}
+
+/// The lines that are not empty.
+fn cut(text: &[u8], lines: &[Span]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..lines.len() {
+        let line = lines[i];
+        if line.start < line.end && line.end <= text.len() {
+            let one = copied::<u8>(&text[line.start..line.end])?;
+            push(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn signs() -> Result<Figure, Error> {
+    let x = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
+    let a = [-0.8, -0.35, 0.1, 0.62, 0.9, 1.4];
+    let b = [0.7, 0.3, -0.2, -0.45, -0.6, -0.9];
+    let mut f = Figure::new(page());
+    f.panels(1, 2);
+    f.letters();
+    f.heading("Adsorption of CO_2 at 25 \\degree C and -10 \\degree C");
+    f.panel(0, 0);
+    f.title("\\bf{Isotherms} at \\it{p} \\le 1 bar");
+    f.series("\\alpha-Al_2O_3");
+    f.line(&x, &a);
+    f.scatter(&x, &a);
+    f.series("\\it{T}_c = 25 \\degree C");
+    f.line(&x, &b);
+    f.scatter(&x, &b);
+    f.x_label("Displacement \\Delta\\it{x} (\\mu m)");
+    f.y_label("Charge density \\rho (10^{-6} C cm^{-2})");
+    f.panel(0, 1);
+    f.title("Rates \\propto \\it{p}, \\it{E}_a = 48 \\pm 3 kJ mol^{-1}");
+    let t = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let k = [0.0002, 0.004, 0.05, 1.1, 20.0];
+    f.series("Rate");
+    f.line(&t, &k);
+    f.scatter(&t, &k);
+    f.y_scale(Scale::Log);
+    f.x_label("1000/\\it{T} (K^{-1})");
+    f.y_label("\\it{k}_{obs} (s^{-1})");
+    f.note(3.2, 0.002, "\\it{R}^2 = 0.98, \\it{\\chi}^2_\\nu \\approx 1.1");
+    f.describe("Adsorption", "A figure with every kind of text that the library sets.");
+    Ok(f)
+}
+
+fn named(name: &[u8], end: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out = copied(&name)?;
+    extend(&mut out, &end)?;
+    Ok(out)
+}
+
+pub fn write_with(f: &Figure, fonts: &[Loaded], name: &[u8]) -> Result<(), Error> {
+    let a = named(&name, ".pdf")?;
+    let pdf = pdf_in(&f, &fonts, &a)?;
+    show(&a, pdf)?;
+    let b = named(&name, ".eps")?;
+    let eps = eps_in(&f, &fonts, &b)?;
+    show(&b, eps)?;
+    let c = named(&name, ".svg")?;
+    let shapes = svg_in(&f, &fonts, Letters::Shapes, &c)?;
+    show(&c, shapes)?;
+    let d = named(&name, ".text.svg")?;
+    let text = svg_in(&f, &fonts, Letters::Embedded, &d)?;
+    show(&d, text)
+}
+
+/// Print a line for a file that lacks something.
+fn show(name: &[u8], o: Outcome) -> Result<(), Error>
+    uses io, alloc
+{
+    if o.lost.len() == 0 && o.named.len() == 0 {
+        return Ok(());
+    }
+    let mut b = Buffer::new();
+    b.text("== ");
+    b.text(&name);
+    b.text(" loses ");
+    b.uint(o.lost.len() as u64);
+    b.text(" and names");
+    for i in 0..o.named.len() {
+        b.byte(32);
+        put_name(&mut b, o.named[i].face);
+        b.byte(58);
+        b.uint(o.named[i].characters as u64);
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    println();
+    Ok(())
+}
+
+pub fn repeat(f: &Figure, fonts: &[Loaded], kind: usize, times: usize) -> Result<(), Error> {
+    for i in 0..times {
+        let scene = f.scene_in(&fonts)?;
+        if kind == 1 {
+            let o = ml_pdf::options();
+            let made = ml_pdf::write_in(&scene, &fonts, &o)?;
+        } else if kind == 2 {
+            let o = ml_eps::options();
+            let made = ml_eps::write_in(&scene, &fonts, &o)?;
+        } else if kind == 3 {
+            let o = ml_svg::options();
+            let made = ml_svg::write_in(&scene, &fonts, Letters::Shapes, &o)?;
+        } else if kind == 4 {
+            let o = ml_svg::options();
+            let made = ml_svg::write_in(&scene, &fonts, Letters::Embedded, &o)?;
+        }
+    }
+    Ok(())
+}
+
+fn lacking() -> Result<Figure, Error>
+    uses alloc
+{
+    let mut f = Figure::new(page());
+    let x = [1.0, 2.0];
+    f.title("A box for \xE6\x97\xA5");
+    f.line(&x, &x);
+    Ok(f)
+}
+
+/// 1 if a file lacks only the one character.
+fn one_box(o: &Outcome) -> usize {
+    if o.lost.len() == 1 && o.named.len() == 0 {
+        if o.lost[0].what == Lost::Glyph {
+            return 1;
+        }
+    }
+    0
+}
+
+pub fn boxes(fonts: &[Loaded]) -> Result<usize, Error> {
+    if fonts.len() == 0 {
+        return Ok(0);
+    }
+    let f = lacking()?;
+    let scene = f.scene_in(&fonts)?;
+    let p = ml_pdf::options();
+    let a = ml_pdf::write_in(&scene, &fonts, &p)?;
+    let e = ml_eps::options();
+    let b = ml_eps::write_in(&scene, &fonts, &e)?;
+    let v = ml_svg::options();
+    let c = ml_svg::write_in(&scene, &fonts, Letters::Shapes, &v)?;
+    let d = ml_svg::write_in(&scene, &fonts, Letters::Embedded, &v)?;
+    Ok(one_box(&a.outcome) +% one_box(&b.outcome) +% one_box(&c.outcome) +% one_box(&d.outcome))
+}
+
+/// 1 for the answer that a stranger gets.
+fn refused(e: Result<Edition, Error>) -> usize {
+    match e {
+        Err(e) => if e == Error::Domain { 1 } else { 0 },
+        Ok(_) => 0,
+    }
+}
+
+fn turned_away(scene: &Scene, fonts: &[Loaded]) -> usize
+    uses alloc
+{
+    let p = ml_pdf::options();
+    let a = refused(ml_pdf::write_in(&scene, &fonts, &p));
+    let e = ml_eps::options();
+    let b = refused(ml_eps::write_in(&scene, &fonts, &e));
+    let v = ml_svg::options();
+    let c = refused(ml_svg::write_in(&scene, &fonts, Letters::Shapes, &v));
+    a +% b +% c
+}
+
+pub fn strangers(fonts: &[Loaded], others: &[Loaded]) -> Result<usize, Error> {
+    if fonts.len() == 0 {
+        return Ok(0);
+    }
+    let f = signs()?;
+    let scene = f.scene_in(&fonts)?;
+    let none: Vec<Loaded> = vec_new();
+    Ok(turned_away(&scene, &none) +% turned_away(&scene, &others))
+}

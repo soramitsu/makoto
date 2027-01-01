@@ -1,0 +1,359 @@
+use ml_plot::{Axis, Panel, Share, axis};
+use ml_plot_extent::{extent_of, values_of};
+use ml_plot_lanes::arrangement;
+use ml_plot_model::{Kind, has_values};
+use ml_plot_scale::{bent, is_nothing, joined, nothing, placed, straight, usable, widened};
+use ml_real::{max, min};
+use ml_vec::push;
+
+/// Whether an axis stands upright beside its panel.
+fn upright(panels: &[Panel], i: usize, y: bool) -> bool {
+    if i < panels.len() { panels[i].turned != y } else { y }
+}
+
+fn row_of(panels: &[Panel], i: usize) -> usize {
+    if i < panels.len() { panels[i].row } else { 0 }
+}
+
+fn col_of(panels: &[Panel], i: usize) -> usize {
+    if i < panels.len() { panels[i].col } else { 0 }
+}
+
+pub fn shares(f: &Figure, a: usize, b: usize, y: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    let up = upright(&f.panels, a, y);
+    if up != upright(&f.panels, b, y) {
+        return false;
+    }
+    match if y { f.share_y } else { f.share_x } {
+        Share::Apart => false,
+        Share::All => true,
+        Share::Grid => {
+            if up {
+                row_of(&f.panels, a) == row_of(&f.panels, b)
+            } else {
+                col_of(&f.panels, a) == col_of(&f.panels, b)
+            }
+        }
+    }
+}
+
+pub fn leader(f: &Figure, panel: usize, y: bool) -> usize {
+    for i in 0..f.panels.len() {
+        if shares(&f, panel, i, y) {
+            return i;
+        }
+    }
+    panel
+}
+
+fn is_set(a: &Axis) -> bool {
+    let plain = match a.scale {
+        Scale::Linear => true,
+        _ => false,
+    };
+    let free = match a.low {
+        Some(_) => false,
+        None => true,
+    };
+    let open = match a.high {
+        Some(_) => false,
+        None => true,
+    };
+    !plain || !free || !open || a.reversed || a.chosen || a.names.len() > 0
+}
+
+fn described(a: &Axis, chief: usize) -> Setting {
+    Setting {
+        chief: chief,
+        scale: a.scale,
+        low: a.low,
+        high: a.high,
+        reversed: a.reversed,
+        chosen: a.chosen,
+        named: a.names.len() > 0,
+    }
+}
+
+pub fn setting(f: &Figure, panel: usize, y: bool) -> Setting {
+    for i in 0..f.panels.len() {
+        if shares(&f, panel, i, y) {
+            if y {
+                if is_set(&f.panels[i].y) {
+                    return described(&f.panels[i].y, i);
+                }
+            } else {
+                if is_set(&f.panels[i].x) {
+                    return described(&f.panels[i].x, i);
+                }
+            }
+        }
+    }
+    let free = axis();
+    described(&free, panel)
+}
+
+fn open_need(count: usize) -> Need {
+    Need {
+        x: nothing(),
+        y: nothing(),
+        x_held: Held { low: false, high: false },
+        y_held: Held { low: false, high: false },
+        x_tight: false,
+        y_tight: false,
+        pad: 0.0,
+        step: 1.0,
+        lanes: 0,
+        histograms: 0,
+        peak: 0.0,
+        values: nothing(),
+        valued: count,
+    }
+}
+
+/// The needs of the marks of one panel.
+fn own(f: &Figure, panel: usize) -> Result<Need, Error>
+    uses alloc
+{
+    let mut n = open_need(f.marks.len());
+    let sx = setting(&f, panel, false);
+    let sy = setting(&f, panel, true);
+    let mut based = false;
+    let mut bars = nothing();
+    for i in 0..f.marks.len() {
+        if f.marks[i].panel == panel {
+            let e = extent_of(&f.marks[i], sx.scale, sy.scale);
+            n.x = joined(n.x, e.x);
+            n.y = joined(n.y, e.y);
+            n.x_tight = n.x_tight || e.x_tight;
+            n.y_tight = n.y_tight || e.y_tight;
+            based = based || e.based;
+            if stands(f.marks[i].kind) {
+                bars = joined(bars, e.y);
+            }
+            n.pad = max(n.pad, beyond(&f.marks[i], f.theme.marker));
+            if f.marks[i].kind == Kind::Histogram {
+                n.histograms = n.histograms +% 1;
+            }
+            if f.marks[i].kind == Kind::Violin {
+                n.peak = max(n.peak, highest(&f.marks[i].u));
+            }
+            if has_values(&f.marks[i]) {
+                n.values = joined(n.values, values_of(&f.marks[i]));
+                if n.valued >= f.marks.len() {
+                    n.valued = i;
+                }
+            }
+        }
+    }
+    let set = arrangement(&f.marks, panel)?;
+    if set.count > 0 {
+        n.step = set.step;
+        n.lanes = set.count;
+    }
+    if n.lanes > 0 && !is_nothing(n.x) {
+        n.x.low = n.x.low - 0.6 * n.step;
+        n.x.high = n.x.high + 0.6 * n.step;
+        n.x_held = Held { low: true, high: true };
+    }
+    if n.histograms > 0 {
+        n.x_held = Held { low: true, high: true };
+    }
+    if based {
+        if n.y.low == 0.0 && n.y.high == 0.0 {
+            // Nothing but zeros stands on the axis.
+            n.y.high = 1.0;
+        }
+        n.y_held = Held { low: n.y.low == 0.0, high: n.y.high == 0.0 };
+    }
+    if let Scale::Log = sy.scale {
+        if bars.low <= bars.high && n.y.low < n.y.high {
+            n.y = widened(n.y, sy.scale, footing(bars.low, n.y.high));
+        }
+    }
+    if n.x_tight {
+        n.x_held = Held { low: true, high: true };
+    }
+    if n.y_tight {
+        n.y_held = Held { low: true, high: true };
+    }
+    n.y_tight = n.y_tight || based;
+    Ok(n)
+}
+
+/// Whether a mark is a bar, which shows its value by its height alone.
+fn stands(k: Kind) -> bool {
+    match k {
+        Kind::Bars => true,
+        Kind::Histogram => true,
+        _ => false,
+    }
+}
+
+/// The natural logarithm of 2.
+const DOUBLE: f64 = 0.6931471805599453;
+
+/// Where a logarithmic axis for bars from `low` to `high` begins. It has no 0 to stand on, and a bar that ends at the lower
+/// end of its axis cannot be seen. The least bar gets a twentieth of the height, or a factor of 2 if that is more.
+fn footing(low: f64, high: f64) -> f64 {
+    let a = bent(Scale::Log, low);
+    let b = bent(Scale::Log, high);
+    if b - a <= 19.0 * DOUBLE {
+        return 0.5 * low;
+    }
+    straight(Scale::Log, a - (b - a) / 19.0)
+}
+
+const INFINITE: f64 = 1e300;
+
+fn highest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if xs[i] > most && xs[i] < INFINITE {
+            most = xs[i];
+        }
+    }
+    most
+}
+
+/// How far a mark is drawn around its data.
+fn beyond(m: &Mark, usual: f64) -> f64 {
+    let own = match m.look.size {
+        Some(s) => s,
+        None => usual,
+    };
+    match m.kind {
+        Kind::Scatter => {
+            if m.u.len() > 0 {
+                if is_chosen(m.look.size) { own / 2.0 } else { 1.3 * usual }
+            } else {
+                own / 2.0
+            }
+        }
+        Kind::Stems => own / 2.0,
+        Kind::Strip => own / 2.0,
+        Kind::Swarm => own / 2.0,
+        Kind::Boxes => 0.3 * usual,
+        Kind::Arrows => if is_chosen(m.look.size) { own / 2.0 } else { 2.0 * usual },
+        _ => 0.0,
+    }
+}
+
+fn is_chosen(x: Option<f64>) -> bool {
+    match x {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// An axis under construction.
+#[derive(Copy)]
+struct Ends {
+    range: Range,
+    held: Held,
+}
+
+/// The range with the names of categories and the chosen ends.
+fn settled(r: Range, held: Held, tight: bool, s: Setting, names: usize) -> Result<Ends, Error> {
+    let mut e = Ends { range: r, held: held };
+    if s.named {
+        // Cells fill their places, and bars and marks have some room.
+        let room: f64 = if tight { 0.5 } else { 0.6 };
+        e.range = joined(r, Range { low: 0.0 - room, high: names as% f64 - 1.0 + room });
+        e.held = Held { low: true, high: true };
+    }
+    let mut low: f64 = 0.0 / 0.0;
+    let mut high: f64 = 0.0 / 0.0;
+    if let Some(x) = s.low {
+        low = x;
+        e.held.low = true;
+        if !placed(s.scale, x) {
+            return Err(Error::Domain);
+        }
+    }
+    if let Some(x) = s.high {
+        high = x;
+        e.held.high = true;
+        if !placed(s.scale, x) {
+            return Err(Error::Domain);
+        }
+    }
+    if low == low {
+        e.range.low = low;
+    }
+    if high == high {
+        e.range.high = high;
+    }
+    if !(e.range.low < e.range.high) && (low == low || high == high) {
+        // The data lie beyond the one end that was chosen.
+        let x = if low == low { low } else { high };
+        e.range = usable(Range { low: x, high: x }, s.scale);
+        if low == low {
+            e.range.low = low;
+        } else {
+            e.range.high = high;
+        }
+    }
+    e.range = usable(e.range, s.scale);
+    Ok(e)
+}
+
+pub fn needs(f: &Figure) -> Result<Vec<Need>, Error> {
+    let mut first: Vec<Need> = vec_new();
+    for i in 0..f.panels.len() {
+        push(&mut first, own(&f, i)?)?;
+    }
+    let mut out: Vec<Need> = vec_new();
+    for i in 0..f.panels.len() {
+        push(&mut out, shared(&f, i, &first)?)?;
+    }
+    Ok(out)
+}
+
+fn shared(f: &Figure, i: usize, all: &[Need]) -> Result<Need, Error> {
+    if i >= all.len() {
+        return Err(Error::Shape);
+    }
+    let mut n = all[i];
+    for k in 0..all.len() {
+        if k != i && shares(&f, i, k, false) {
+            n.x = joined(n.x, all[k].x);
+            n.x_held = either(n.x_held, all[k].x_held);
+            n.x_tight = n.x_tight || all[k].x_tight;
+            n.pad = max(n.pad, all[k].pad);
+        }
+        if k != i && shares(&f, i, k, true) {
+            n.y = joined(n.y, all[k].y);
+            n.y_held = either(n.y_held, all[k].y_held);
+            n.y_tight = n.y_tight || all[k].y_tight;
+            n.pad = max(n.pad, all[k].pad);
+        }
+    }
+    let sx = setting(&f, i, false);
+    let sy = setting(&f, i, true);
+    let x = settled(n.x, n.x_held, n.x_tight, sx, names(&f, sx.chief, false))?;
+    let y = settled(n.y, n.y_held, n.y_tight, sy, names(&f, sy.chief, true))?;
+    n.x = x.range;
+    n.x_held = x.held;
+    n.y = y.range;
+    n.y_held = y.held;
+    n.values = usable(n.values, scale_of(&f.marks, n.valued));
+    Ok(n)
+}
+
+fn scale_of(marks: &[Mark], i: usize) -> Scale {
+    if i < marks.len() { marks[i].look.scale } else { Scale::Linear }
+}
+
+fn names(f: &Figure, panel: usize, y: bool) -> usize {
+    if panel >= f.panels.len() {
+        return 0;
+    }
+    if y { f.panels[panel].y.names.len() } else { f.panels[panel].x.names.len() }
+}
+
+fn either(a: Held, b: Held) -> Held {
+    Held { low: a.low || b.low, high: a.high || b.high }
+}

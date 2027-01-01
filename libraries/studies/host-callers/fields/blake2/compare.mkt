@@ -1,0 +1,560 @@
+// Compare the BLAKE2 comparison library with another implementation of RFC 7693.
+//   compare SOURCE
+// SOURCE is blake2.mkt with the original tests, whose fifteen literal digests are
+// compared too. It prints the number of checks of each kind as JSON. Exit status
+// 1 reports a difference or a missing check and 2 a wrong command.
+use blake2::Stream;
+use blake2::Stream512;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::file_args::read_argument;
+
+const MAX: usize = 18446744073709551615;
+
+// ---- Checks -----------------------------------------------------------------
+
+const PINNED: usize = 0;
+const FULL: usize = 1;
+const PERSONAL: usize = 2;
+const STREAM: usize = 3;
+const PREFIX: usize = 6;
+const SMALL: usize = 7;
+const CAPACITY: usize = 8;
+const DIGESTS: usize = 9;
+const PENDING: usize = 10;
+const JOINS: usize = 11;
+const RANGES: usize = 12;
+const REFUSED: usize = 13;
+
+// The two middle kinds come once for each width of a stream.
+const EXPECTED: [u64; 14] = [15, 2112, 128, 6408, 128, 6408, 2112, 33, 16, 17344, 12816, 4140, 96, 444];
+
+fn print_label(at: usize) uses io {
+    match at {
+        0 => { print_bytes(b"blake2 pinned vectors"); }
+        1 => { print_bytes(b"blake2b"); }
+        2 => { print_bytes(b"blake2b-256 personalization"); }
+        3 => { print_bytes(b"blake2b-256 stream"); }
+        4 => { print_bytes(b"blake2b-512 personalization"); }
+        5 => { print_bytes(b"blake2b-512 stream"); }
+        6 => { print_bytes(b"blake2b_prefix"); }
+        7 => { print_bytes(b"blake2s"); }
+        8 => { print_bytes(b"exact capacity, saturated push and empty range"); }
+        9 => { print_bytes(b"independent digests"); }
+        10 => { print_bytes(b"pending blocks"); }
+        11 => { print_bytes(b"range joins equal pushes"); }
+        12 => { print_bytes(b"range refused unchanged"); }
+        _ => { print_bytes(b"refused output unchanged"); }
+    }
+}
+
+struct Tally {
+    count: [u64; 14],
+    failed: bool,
+}
+
+// Count one check. Name the first that differs with two numbers of its case.
+fn expect(t: &mut Tally, label: usize, same: bool, first: usize, second: usize) uses io {
+    t.count[label] = t.count[label] + 1;
+    if !same && !t.failed {
+        t.failed = true;
+        print_label(label);
+        print_bytes(b" differs in ");
+        print_uint(first as u64);
+        print_bytes(b" ");
+        print_uint(second as u64);
+        print_bytes(b"\n");
+    }
+}
+
+fn report(t: &Tally) -> bool uses io {
+    if t.failed { return false; }
+    let mut same = true;
+    for i in 0usize..14 {
+        if t.count[i] != EXPECTED[i] {
+            same = false;
+            print_bytes(b"Expected ");
+            print_uint(EXPECTED[i]);
+            print_bytes(b" checks of ");
+            print_label(i);
+            print_bytes(b", ran ");
+            print_uint(t.count[i]);
+            print_bytes(b"\n");
+        }
+    }
+    if !same { return false; }
+    for i in 0usize..14 {
+        if i == 0 { print_bytes(b"{\n  \""); } else { print_bytes(b",\n  \""); }
+        print_label(i);
+        print_bytes(b"\": ");
+        print_uint(t.count[i]);
+    }
+    print_bytes(b"\n}\n");
+    true
+}
+
+// ---- Calls ------------------------------------------------------------------
+
+// One stream of either width
+#[derive(Copy)]
+struct State {
+    wide: bool,
+    small: Stream,
+    large: Stream512,
+}
+
+fn width(s: &State) -> usize {
+    if s.wide { 64 } else { 32 }
+}
+
+fn fresh(wide: bool, personal: bool, person: &[u8; 16]) -> State {
+    let mut small = blake2::start();
+    let mut large = blake2::start512();
+    if personal {
+        small = blake2::start_personal(&person);
+        large = blake2::start512_personal(&person);
+    }
+    State { wide: wide, small: small, large: large }
+}
+
+fn words(s: &State) -> [u64; 25] {
+    if !s.wide { return blake2::stream_words(&s.small); }
+    let inner = blake2::inner_stream(&s.large);
+    return blake2::stream_words(&inner);
+}
+
+fn replace(s: &mut State, from: &[u64; 25]) {
+    let inner = blake2::stream_from(&from);
+    if s.wide { s.large = blake2::outer_stream(&inner); } else { s.small = inner; }
+}
+
+fn push(s: &mut State, byte: u8) -> bool {
+    if s.wide {
+        let done = blake2::push512(&mut s.large, byte);
+        return done;
+    }
+    let done = blake2::push(&mut s.small, byte);
+    done
+}
+
+fn update(s: &mut State, data: &[u8], start: usize, end: usize) -> bool {
+    if s.wide {
+        let done = blake2::update512(&mut s.large, &data, start, end);
+        return done;
+    }
+    let done = blake2::update(&mut s.small, &data, start, end);
+    done
+}
+
+const WHOLE: usize = 0;
+const PART: usize = 1;
+const SHORT: usize = 2;
+const FINISH: usize = 3;
+
+// Call one operation with an output of its own between two guard bytes. An
+// accepted call writes exactly WANTED. A refused one keeps every byte.
+fn answers(
+    kind: usize,
+    data: &[u8],
+    used: usize,
+    s: &State,
+    accepted: bool,
+    wanted: &[u8],
+    size: usize,
+) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size + 2);
+    assert room;
+    vec_push(&mut out, 0x58u8);
+    for i in 0..size { vec_push(&mut out, 0xceu8); }
+    vec_push(&mut out, 0x97u8);
+    let mut done = false;
+    if kind == WHOLE { done = blake2::blake2b(&data, &mut out[1..size + 1]); }
+    if kind == PART { done = blake2::blake2b_prefix(&data, used, &mut out[1..size + 1]); }
+    if kind == SHORT { done = blake2::blake2s256_into(&data, &mut out[1..size + 1]); }
+    if kind == FINISH {
+        if s.wide { done = blake2::finish512_into(&s.large, &mut out[1..size + 1]); }
+        else { done = blake2::finish_into(&s.small, &mut out[1..size + 1]); }
+    }
+    if done != accepted || out[0] != 0x58 || out[size + 1] != 0x97 { return false; }
+    if accepted && wanted.len() < size { return false; }
+    for i in 0..size {
+        let byte = if accepted { wanted[i] } else { 0xceu8 };
+        if out[1 + i] != byte { return false; }
+    }
+    true
+}
+
+// ---- Inputs -----------------------------------------------------------------
+
+const LENGTHS: [usize; 33] = [
+    0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 126, 127,
+    128, 129, 130, 191, 192, 193, 255, 256, 257, 383, 384, 385, 389, 1001, 4096,
+];
+
+// Byte order and block position both vary, including zero and high bytes. One
+// more byte on each side lets a stream read a range inside its input.
+fn payload(size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size + 2);
+    assert room;
+    vec_push(&mut out, 0xfau8);
+    for i in 0..size {
+        vec_push(&mut out, (((i * 37) ^ (i / 128 + i / 32) ^ (i * i * 6)) % 256) as u8);
+    }
+    vec_push(&mut out, 0x7fu8);
+    return out;
+}
+
+fn repeated(byte: u8, size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size);
+    assert room;
+    for i in 0..size { vec_push(&mut out, byte); }
+    return out;
+}
+
+// ---- Literal digests --------------------------------------------------------
+
+// The first place of WANTED from START on, or the length of the text
+// (std::bytes::find checks its whole prefix again at every byte.)
+fn find(text: &[u8], wanted: &[u8], start: usize) -> usize {
+    let mut at = start;
+    while at + wanted.len() <= text.len()
+        decreases text.len() - at
+    {
+        let mut n: usize = 0;
+        while n < wanted.len() && text[at + n] == wanted[n]
+            decreases wanted.len() - n
+        {
+            n += 1;
+        }
+        if n == wanted.len() { return at; }
+        at += 1;
+    }
+    text.len()
+}
+
+// Read the numbers of the only array after LABEL in the test function NAME.
+fn literal(text: &[u8], name: &[u8], label: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let start = find(&text, &name, 0);
+    if start == text.len() { return out; }
+    let end = find(&text, b"\n}", start);
+    let from = find(&text, &label, start);
+    if from >= end { return out; }
+    let again = find(&text, &label, from + 1);
+    if again < end { return out; }
+    let mut at = from + label.len();
+    while at < end && (text[at] == 32 || text[at] == 10)
+        decreases end - at
+    {
+        at += 1;
+    }
+    // An assignment or a comparison before the bracket
+    while at < end && (text[at] == 61 || text[at] == 32)
+        decreases end - at
+    {
+        at += 1;
+    }
+    if at == end || text[at] != 91 { return out; }
+    at += 1;
+    let mut value: usize = 0;
+    let mut open = false;
+    let mut base: usize = 10;
+    while at < end && text[at] != 93
+        decreases end - at
+    {
+        let c = text[at];
+        let mut digit: usize = 99;
+        if c >= 48 && c <= 57 { digit = (c - 48) as usize; }
+        if c >= 97 && c <= 102 { digit = (c - 87) as usize; }
+        if c == 120 && open && value == 0 && base == 10 { base = 16; }
+        else if digit < base {
+            value = value * base + digit;
+            open = true;
+        } else {
+            if c != 44 && c != 32 && c != 10 { return vec_new(); }
+            if open {
+                if value > 255 { return vec_new(); }
+                let byte: [u8; 1] = [value as u8];
+                let done = append(&mut out, &byte);
+                assert done;
+            }
+            value = 0;
+            open = false;
+            base = 10;
+        }
+        at += 1;
+    }
+    if open {
+        if value > 255 { return vec_new(); }
+        let byte: [u8; 1] = [value as u8];
+        let done = append(&mut out, &byte);
+        assert done;
+    }
+    return out;
+}
+
+const NONE: [u8; 16] = [0; 16];
+const PLONK: [u8; 16] = b"Iroha-PlonkVK-v2";
+const PIPA: [u8; 16] = b"PIPA-v2-CircDesc";
+
+fn begins(digest: &[u8], wanted: &[u8]) -> bool {
+    if wanted.len() == 0 || digest.len() < wanted.len() { return false; }
+    for i in 0usize..wanted.len() { if digest[i] != wanted[i] { return false; } }
+    true
+}
+
+fn pinned_vectors(t: &mut Tally, text: &[u8]) uses io, alloc {
+    let idle = fresh(false, false, &NONE);
+    let sizes: [usize; 6] = [0, 3, 127, 128, 129, 256];
+    let widths: [usize; 6] = [32, 64, 32, 32, 32, 1];
+    for i in 0usize..6 {
+        let data = repeated(97, sizes[i]);
+        let mut label: [u8; 13] = b"let expected0";
+        label[12] = 48 + i as u8;
+        // The type of the array ends at the first equals sign.
+        let from = find(&text, &label, 0);
+        let sign = find(&text, b"=", from);
+        let vector = literal(&text, b"fn output_width_and_block_boundaries() {", &text[from..sign]);
+        let digest = digests::blake2b(&data, widths[i], &NONE);
+        let right = vector.len() == widths[i] && begins(&digest, &vector);
+        let same = answers(WHOLE, &data, 0, &idle, true, &vector, widths[i]);
+        expect(&mut t, PINNED, right && same, i, sizes[i]);
+    }
+    let lengths: [usize; 6] = [0, 3, 63, 64, 65, 128];
+    let test = b"fn blake2s_block_and_finalization_boundaries() {";
+    for i in 0usize..6 {
+        let mut data = repeated(0xa5, lengths[i]);
+        if i == 1 { for j in 0usize..3 { data[j] = 97 + j as u8; } }
+        // The line above the comparison names the length.
+        let mut label: Vec<u8> = vec_new();
+        let named = append(&mut label, b"assert digest");
+        let number = append_decimal(&mut label, lengths[i] as u64);
+        let ended = append(&mut label, b"\n");
+        assert named && number && ended;
+        let vector = literal(&text, &test, &label);
+        let digest = digests::blake2s(&data);
+        let right = vector.len() == 32 && begins(&digest, &vector);
+        let same = answers(SHORT, &data, 0, &idle, true, &vector, 32);
+        expect(&mut t, PINNED, right && same, 6 + i, lengths[i]);
+    }
+
+    let mut state = fresh(true, true, &PLONK);
+    let before = words(&state);
+    let refused = update(&mut state, b"abc", 0, 4);
+    let kept = words(&state) == before;
+    let first = update(&mut state, b"abc", 0, 1);
+    let rest = update(&mut state, b"abc", 1, 3);
+    let long = literal(&text, b"fn personalized_512_digest_and_range_rollback() {", b"let expected: [u8; 64] ");
+    let digest = digests::blake2b(b"abc", 64, &PLONK);
+    let right = long.len() == 64 && begins(&digest, &long);
+    let same = answers(FINISH, b"", 0, &state, true, &long, 64);
+    expect(&mut t, PINNED, !refused && kept && first && rest && right && same, 12, 3);
+
+    let name = b"fn personalized_256_resumes_after_a_full_block() {";
+    let mut resumed = fresh(false, true, &PIPA);
+    let empty = literal(&text, &name, b"let empty_expected: [u8; 32] ");
+    let none = digests::blake2b(b"", 32, &PIPA);
+    let blank = empty.len() == 32 && begins(&none, &empty);
+    let started = answers(FINISH, b"", 0, &resumed, true, &empty, 32);
+    expect(&mut t, PINNED, blank && started, 13, 0);
+    let mut data = [0u8; 129];
+    for i in 0usize..129 { data[i] = i as u8; }
+    let block = update(&mut resumed, &data, 0, 128);
+    let byte = push(&mut resumed, data[128]);
+    let vector = literal(&text, &name, b"let expected: [u8; 32] ");
+    let whole = digests::blake2b(&data, 32, &PIPA);
+    let agrees = vector.len() == 32 && begins(&whole, &vector);
+    let finished = answers(FINISH, b"", 0, &resumed, true, &vector, 32);
+    expect(&mut t, PINNED, block && byte && agrees && finished, 14, 129);
+}
+
+// ---- Whole messages ---------------------------------------------------------
+
+fn one_message(t: &mut Tally, data: &[u8]) uses io, alloc {
+    let idle = fresh(false, false, &NONE);
+    let size = data.len();
+    let mut longer: Vec<u8> = vec_new();
+    let copied = append(&mut longer, &data);
+    let more = append(&mut longer, b"\0trailing bytes\xff");
+    assert copied && more;
+    let small = digests::blake2s(&data);
+    let same = answers(SHORT, &data, 0, &idle, true, &small, 32);
+    expect(&mut t, SMALL, same, size, 32);
+    for width in 1usize..65 {
+        let digest = digests::blake2b(&data, width, &NONE);
+        let whole = answers(WHOLE, &data, 0, &idle, true, &digest, width);
+        expect(&mut t, FULL, whole, size, width);
+        let part = answers(PART, &longer, size, &idle, true, &digest, width);
+        expect(&mut t, PREFIX, part, size, width);
+    }
+    let widths: [usize; 3] = [0, 65, 128];
+    for i in 0usize..3 {
+        let whole = answers(WHOLE, &data, 0, &idle, false, b"", widths[i]);
+        expect(&mut t, REFUSED, whole, size, widths[i]);
+        let part = answers(PART, &data, size, &idle, false, b"", widths[i]);
+        expect(&mut t, REFUSED, part, size, widths[i]);
+    }
+    let over = answers(PART, &data, size + 1, &idle, false, b"", 64);
+    expect(&mut t, REFUSED, over, size, size + 1);
+    let far = answers(PART, &data, MAX, &idle, false, b"", 64);
+    expect(&mut t, REFUSED, far, size, MAX);
+    let others: [usize; 4] = [0, 31, 33, 64];
+    for i in 0usize..4 {
+        let short = answers(SHORT, &data, 0, &idle, false, b"", others[i]);
+        expect(&mut t, REFUSED, short, size, others[i]);
+    }
+}
+
+fn one_shot(t: &mut Tally) uses io, alloc {
+    for at in 0usize..33 {
+        let framed = payload(LENGTHS[at]);
+        one_message(&mut t, &framed[1..LENGTHS[at] + 1]);
+    }
+}
+
+// ---- Streams ----------------------------------------------------------------
+
+// Changing one bit of the personalization changes only that bit in the last two
+// little-endian words of the chain.
+fn personalizations(t: &mut Tally, wide: bool) uses io, alloc {
+    let label = if wide { PERSONAL + 2 } else { PERSONAL };
+    for bit in 0usize..128 {
+        let mut person = [0u8; 16];
+        person[bit / 8] = (1u8) << ((bit % 8) as u32);
+        let plain = fresh(wide, false, &NONE);
+        let mut expected = words(&plain);
+        expected[6 + bit / 64] = expected[6 + bit / 64] ^ (1u64 << ((bit % 64) as u32));
+        let state = fresh(wide, true, &person);
+        let same = words(&state) == expected;
+        let digest = digests::blake2b(b"", width(&state), &person);
+        let empty = answers(FINISH, b"", 0, &state, true, &digest, width(&state));
+        let kept = words(&state) == expected;
+        expect(&mut t, label, same && empty && kept, bit, width(&state));
+    }
+}
+
+// Compare the pending block and the digest of a state after SIZE bytes. A
+// nonempty exact multiple of 128 keeps its last full block pending.
+fn check_finish(t: &mut Tally, s: &State, data: &[u8], person: &[u8; 16]) uses io, alloc {
+    let label = if s.wide { STREAM + 2 } else { STREAM };
+    let size = data.len();
+    let before = words(&s);
+    let mut offset: usize = 0;
+    if size > 0 { offset = (size - 1) / 128 * 128; }
+    let mut pending = before[24] == size as u64;
+    for i in 0usize..128 {
+        let mut byte: u64 = 0;
+        if offset + i < size { byte = data[offset + i] as u64; }
+        if (before[8 + i / 8] >> ((8 * (i % 8)) as u32)) & 255 != byte { pending = false; }
+    }
+    expect(&mut t, PENDING, pending, size, width(&s));
+    let digest = digests::blake2b(&data, width(&s), &person);
+    let same = answers(FINISH, b"", 0, &s, true, &digest, width(&s));
+    let kept = words(&s) == before;
+    expect(&mut t, label, same && kept, size, width(&s));
+}
+
+fn joins(t: &mut Tally, wide: bool, personal: bool, person: &[u8; 16], size: usize) uses io, alloc {
+    let source = payload(size);
+    let mut pushed = fresh(wide, personal, &person);
+    let mut ok = true;
+    for i in 0..size {
+        let done = push(&mut pushed, source[1 + i]);
+        if !done { ok = false; }
+    }
+    let all = words(&pushed);
+    check_finish(&mut t, &pushed, &source[1..size + 1], &person);
+    for cut in 0..size + 1 {
+        let near = cut >= 127 && (cut % 128 == 127 && cut < size || cut % 128 <= 1) && cut / 128 * 128 <= size;
+        let picked = near || cut <= 1 || cut == 7 || cut == 8 || cut == size / 2 || cut == size;
+        if picked {
+            let mut state = fresh(wide, personal, &person);
+            let first = update(&mut state, &source, 1, 1 + cut);
+            check_finish(&mut t, &state, &source[1..cut + 1], &person);
+            // Fork the stream. Another digest checks the resumed branch too.
+            let mut forked = state;
+            let byte = push(&mut forked, 0xe2);
+            let mut other: Vec<u8> = vec_new();
+            let copied = append(&mut other, &source[1..cut + 1]);
+            let more = append(&mut other, b"\xe2");
+            assert copied && more;
+            check_finish(&mut t, &forked, &other, &person);
+            let rest = update(&mut state, &source, 1 + cut, 1 + size);
+            check_finish(&mut t, &state, &source[1..size + 1], &person);
+            let equal = words(&state) == all;
+            expect(&mut t, JOINS, ok && first && byte && rest && equal, size, cut);
+        }
+    }
+}
+
+// Counters near the largest word test admission and rollback only.
+fn capacity(t: &mut Tally, wide: bool, source: &[u8]) uses io, alloc {
+    let sizes: [usize; 8] = [0, 1, 2, 127, 128, 129, 255, 256];
+    for i in 0usize..8 {
+        let available = sizes[i];
+        let mut state = fresh(wide, false, &NONE);
+        let mut before = words(&state);
+        before[24] = (MAX - available) as u64;
+        replace(&mut state, &before);
+        let starts: [usize; 6] = [1, 0, 258, 0, MAX, 0];
+        let ends: [usize; 6] = [0, 258, 258, MAX, 0, available + 1];
+        for j in 0usize..6 {
+            let done = update(&mut state, &source, starts[j], ends[j]);
+            let kept = words(&state) == before;
+            expect(&mut t, RANGES, !done && kept, available, j);
+        }
+        let filled = update(&mut state, &source, 1, available + 1);
+        let full = words(&state);
+        let byte = push(&mut state, 7);
+        let same = words(&state) == full;
+        let empty = update(&mut state, &source, 257, 257);
+        let still = words(&state) == full;
+        let good = filled && full[24] == MAX as u64 && !byte && same && empty && still;
+        expect(&mut t, CAPACITY, good, available, width(&state));
+        let widths: [usize; 3] = [0, width(&state) - 1, width(&state) + 1];
+        for j in 0usize..3 {
+            let refused = answers(FINISH, b"", 0, &state, false, b"", widths[j]);
+            let kept = words(&state) == full;
+            expect(&mut t, REFUSED, refused && kept, available, widths[j]);
+        }
+    }
+}
+
+fn stream(t: &mut Tally, wide: bool) uses io, alloc {
+    personalizations(&mut t, wide);
+    for i in 0usize..6 {
+        let mut person = [0u8; 16];
+        for j in 0usize..16 {
+            if i == 2 { person[j] = PLONK[j]; }
+            if i == 3 { person[j] = PIPA[j]; }
+            if i == 4 { person[j] = j as u8; }
+            if i == 5 { person[j] = (255 - j) as u8; }
+        }
+        for at in 0usize..33 { joins(&mut t, wide, i > 0, &person, LENGTHS[at]); }
+    }
+    let framed = payload(257);
+    capacity(&mut t, wide, &framed[1..258]);
+}
+
+fn main() -> u8 uses io, alloc, env, fs {
+    let given = read_argument(1, 1048576);
+    let text: Vec<u8> = match given {
+        Some(data) => data,
+        None => {
+            print_bytes(b"usage: compare SOURCE\n");
+            return 2;
+        }
+    };
+    let mut t = Tally { count: [0; 14], failed: false };
+    pinned_vectors(&mut t, &text);
+    one_shot(&mut t);
+    stream(&mut t, false);
+    stream(&mut t, true);
+    t.count[DIGESTS] = t.count[PINNED] + t.count[FULL] + t.count[PREFIX] + t.count[SMALL]
+        + t.count[PERSONAL] + t.count[PERSONAL + 2] + t.count[STREAM] + t.count[STREAM + 2];
+    let same = report(&t);
+    if same { 0 } else { 1 }
+}

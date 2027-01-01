@@ -1,0 +1,339 @@
+use ml_buffer::Buffer;
+use ml_colormap::pick;
+use ml_diagram::{Role, Spot, level_spot};
+use ml_diagram_text::{is_empty, lines, small_type, thickness, title_type, trimmed, widest, wrapped};
+use ml_geometry::{Point, quarter, rect};
+use ml_label::{Anchor, Baseline, blank_in};
+use ml_markup::markup_in;
+use ml_paint::{Cap, fill, line, pen};
+use ml_path::Path;
+use ml_plot_ruler::Ruler;
+use ml_plot_scale::{Range, Scale};
+use ml_plot_steps::Held;
+use ml_plot_theme::face;
+use ml_plot_ticker::ticks_in;
+use ml_plot_ticks::fall;
+use ml_real::{clamp, max, min};
+use ml_vec::push;
+
+pub fn title(s: &mut Sheet, fonts: &[Loaded], area: Rect, text: &[u8]) -> Result<Rect, Error> {
+    let t = s.theme;
+    if text.len() == 0 {
+        return Ok(area);
+    }
+    let all = wrapped(&fonts, title_type(&fonts, &t), &text, area.right - area.left, LINES)?;
+    let high = write_lines(&mut s, Role::Title, &all, t.size, area.left, area.top)?;
+    let mut rest = area;
+    rest.top = area.top - high - 0.5 * t.size;
+    Ok(rest)
+}
+
+pub fn note(s: &mut Sheet, fonts: &[Loaded], area: Rect, text: &[u8]) -> Result<Rect, Error> {
+    let t = s.theme;
+    if text.len() == 0 {
+        return Ok(area);
+    }
+    let all = wrapped(&fonts, small_type(&fonts, &t, true), &text, area.right - area.left, LINES)?;
+    let high = thickness(&all, t.small);
+    write_lines(&mut s, Role::Note, &all, t.small, area.left, area.bottom + high)?;
+    let mut rest = area;
+    rest.bottom = area.bottom + high + 0.6 * t.small;
+    Ok(rest)
+}
+
+/// Write lines whose upper left corner is at a point, and return their height.
+fn write_lines(s: &mut Sheet, role: Role, all: &[Label], size: f64, x: f64, y: f64) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+{
+    let ink = s.theme.ink;
+    for i in 0..all.len() {
+        let down = all[0].ascent + fall(&all, 0, i, size);
+        s.write(role, 0, &all[i], level_spot(x, y - down, Anchor::Left, Baseline::Base), ink)?;
+    }
+    Ok(thickness(&all, size))
+}
+
+pub fn legend(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    area: Rect,
+    ty: Type,
+    names: &[Vec<u8>],
+    colors: &[Rgba],
+) -> Result<Rect, Error> {
+    let t = s.theme;
+    let side = 0.8 * t.small;
+    let gap = 0.45 * t.small;
+    let row = 1.45 * t.small;
+    let wide = area.right - area.left;
+    let mut x = area.left;
+    let mut y = area.top;
+    let mut full = false;
+    for i in 0..names.len() {
+        let l = trimmed(&fonts, ty, &names[i], max(0.5 * wide, 0.0) - side - gap)?;
+        if is_empty(&l.label) {
+            push(&mut s.keys, i)?;
+        } else {
+            let own = side + gap + l.label.width;
+            if x > area.left && x + own > area.right {
+                x = area.left;
+                y = y - row;
+            }
+            if area.top - y + row > 0.5 * (area.top - area.bottom) {
+                full = true;
+            }
+            if full || i >= colors.len() {
+                push(&mut s.keys, i)?;
+            } else {
+                if l.cut {
+                    push(&mut s.keys, i)?;
+                }
+                let middle = y - 0.5 * row;
+                let mut path = Path::new();
+                path.rect(rect(x, middle - 0.5 * side, x + side, middle + 0.5 * side));
+                s.scene.draw(&path, fill(colors[i]));
+                let spot = level_spot(x + side + gap, middle, Anchor::Left, Baseline::Middle);
+                s.write(Role::Key, i, &l.label, spot, t.ink)?;
+                x = x + own + 1.4 * t.small;
+            }
+        }
+    }
+    let mut rest = area;
+    if x > area.left {
+        rest.top = y - row - 0.4 * t.small;
+    } else {
+        if y < area.top {
+            rest.top = y - 0.4 * t.small;
+        }
+    }
+    Ok(rest)
+}
+
+/// The most lines of a title or a note.
+const LINES: usize = 12;
+
+/// How far the numbers of an upright axis of a given length go beyond its lower and its upper end.
+fn overhang(k: &Ticks, length: f64, size: f64) -> (f64, f64) {
+    let mut low: f64 = 0.0;
+    let mut high: f64 = 0.0;
+    for i in 0..k.ticks.len() {
+        let n = k.ticks[i].first;
+        if n < k.labels.len() {
+            let y = along(&k, k.ticks[i].value) * length;
+            // The middle of the capitals is at the tick.
+            low = max(low, k.labels[n].descent + 0.5 * size - y);
+            high = max(high, y + k.labels[n].ascent - 0.25 * size - length);
+        }
+    }
+    (low, high)
+}
+
+pub fn color_bar(s: &mut Sheet, fonts: &[Loaded], area: Rect, of: &Shades, name: &[u8]) -> Result<
+    Rect,
+    Error,
+> {
+    let t = s.theme;
+    let wide = 0.9 * t.size;
+    let k = marks(&s, &fonts, of.low, of.high, area.top - area.bottom, Edge::Right, false)?;
+    let far = depth(&s, &k, Edge::Right);
+    let all = upright(&fonts, &t, &name, area.top - area.bottom)?;
+    let named = all.lines.len() > 0;
+    if name.len() > 0 && !named {
+        s.unlabelled = true;
+    }
+    let names = if named { across(&all) + 0.4 * t.size } else { 0.0 };
+    let factor = power(&s, &fonts, &k)?;
+    // The power of ten stands above the bar and must not pass the edge.
+    let over = max(factor.width - wide - far - names, 0.0);
+    let left = area.right - names - far - wide - over;
+    let mut bar = Rect { left: left, bottom: area.bottom, right: left + wide, top: area.top };
+    // A number at an end of the bar goes beyond it, but not over the edge of the page.
+    let past = overhang(&k, area.top - area.bottom, t.small);
+    bar.bottom = bar.bottom + max(past.0 - 0.7 * t.margin, 0.0);
+    bar.top = bar.top - max(past.1 - 0.7 * t.margin, 0.0);
+    if !is_empty(&factor) {
+        bar.top = min(bar.top, area.top - factor.ascent - factor.descent - 0.3 * t.small);
+        let spot = level_spot(bar.left, area.top, Anchor::Left, Baseline::Top);
+        s.write(Role::Tick, 0, &factor, spot, t.ink)?;
+    }
+    paint_bar(&mut s, bar, &of);
+    axis(&mut s, &k, bar, Edge::Right, false)?;
+    if named {
+        // Around the middle of the bar, as far as the whole height allows.
+        let half = 0.5 * widest(&all.lines);
+        let y = clamp(0.5 * (bar.bottom + bar.top), area.bottom + half, area.top - half);
+        write_upright(&mut s, &all, bar.right + far + 0.4 * t.size, y)?;
+    }
+    let mut rest = area;
+    rest.right = left - t.size;
+    Ok(rest)
+}
+
+pub fn upright(fonts: &[Loaded], t: &Theme, text: &[u8], room: f64) -> Result<Upright, Error> {
+    let large = lines(&fonts, title_type(&fonts, &t), &text, room, 3)?;
+    if large.len() > 0 {
+        return Ok(Upright { lines: large, size: t.size });
+    }
+    let small = lines(&fonts, small_type(&fonts, &t, true), &text, room, 3)?;
+    Ok(Upright { lines: small, size: t.small })
+}
+
+pub fn across(u: &Upright) -> f64 {
+    thickness(&u.lines, u.size)
+}
+
+pub fn write_upright(s: &mut Sheet, u: &Upright, x: f64, y: f64) -> Result<(), Error> {
+    let ink = s.theme.ink;
+    for i in 0..u.lines.len() {
+        let spot = Spot {
+            at: Point { x: x + u.lines[0].ascent + fall(&u.lines, 0, i, u.size), y: y },
+            anchor: Anchor::Center,
+            baseline: Baseline::Base,
+            turn: quarter(1),
+        };
+        s.write(Role::Axis, 0, &u.lines[i], spot, ink)?;
+    }
+    Ok(())
+}
+
+/// Fill a bar with the colours from the bottom to the top, a point for each at most. Each reaches to the upper end, and the next
+/// one is painted over it, so that no slit shows.
+fn paint_bar(s: &mut Sheet, bar: Rect, of: &Shades)
+    uses alloc
+{
+    let high = bar.top - bar.bottom;
+    let parts = clamp(f64_ceil(high), 2.0, 256.0);
+    let n = parts as% usize;
+    for i in 0..n {
+        let at = i as% f64 / parts;
+        let mut path = Path::new();
+        path.rect(rect(bar.left, bar.bottom + at * high, bar.right, bar.top));
+        if let Some(c) = pick(&of.table, at + 0.5 / parts) {
+            s.scene.draw(&path, fill(c));
+        }
+    }
+}
+
+fn is_across(edge: Edge) -> bool {
+    match edge {
+        Edge::Below => true,
+        _ => false,
+    }
+}
+
+pub fn marks(
+    s: &Sheet,
+    fonts: &[Loaded],
+    low: f64,
+    high: f64,
+    length: f64,
+    edge: Edge,
+    free: bool,
+) -> Result<Ticks, Error> {
+    let t = s.theme;
+    let across = is_across(edge);
+    let pitch = if across { 4.5 * t.small } else { 3.6 * t.small };
+    let n = length / pitch;
+    let r = Ruler {
+        scale: Scale::Linear,
+        length: length,
+        across: across,
+        face: face(&t),
+        size: t.small,
+        gap: if across { 0.9 * t.small } else { 0.5 * t.small },
+        pitch: if n > 5.0 { length / f64_sqrt(5.0 * n) } else { pitch },
+    };
+    ticks_in(&fonts, Range { low: low, high: high }, Held { low: !free, high: !free }, &r)
+}
+
+pub fn depth(s: &Sheet, k: &Ticks, edge: Edge) -> f64 {
+    let t = s.theme;
+    let mut far: f64 = 0.0;
+    for i in 0..k.labels.len() {
+        let l = if is_across(edge) {
+            k.labels[i].ascent + k.labels[i].descent
+        } else {
+            k.labels[i].width
+        };
+        far = max(far, l);
+    }
+    far + t.tick + 0.3 * t.small
+}
+
+pub fn along(k: &Ticks, x: f64) -> f64 {
+    let a = 0.5 * k.range.low;
+    (0.5 * x - a) / (0.5 * k.range.high - a)
+}
+
+pub fn axis(s: &mut Sheet, k: &Ticks, place: Rect, edge: Edge, backward: bool) -> Result<
+    (),
+    Error,
+> {
+    let t = s.theme;
+    let far = t.tick + 0.3 * t.small;
+    let mut path = Path::new();
+    match edge {
+        Edge::Below => {
+            path.move_to(place.left, place.bottom);
+            path.line_to(place.right, place.bottom);
+        }
+        Edge::Left => {
+            path.move_to(place.left, place.bottom);
+            path.line_to(place.left, place.top);
+        }
+        Edge::Right => {
+            path.move_to(place.right, place.bottom);
+            path.line_to(place.right, place.top);
+        }
+    }
+    for i in 0..k.ticks.len() {
+        let mut p = along(&k, k.ticks[i].value);
+        if backward {
+            p = 1.0 - p;
+        }
+        let x = place.left + p * (place.right - place.left);
+        let y = place.bottom + p * (place.top - place.bottom);
+        let n = k.ticks[i].first;
+        let mut spot = level_spot(x, place.bottom - far, Anchor::Center, Baseline::Top);
+        match edge {
+            Edge::Below => {
+                path.move_to(x, place.bottom);
+                path.line_to(x, place.bottom - t.tick);
+            }
+            Edge::Left => {
+                path.move_to(place.left, y);
+                path.line_to(place.left - t.tick, y);
+                spot = level_spot(place.left - far, y, Anchor::Right, Baseline::Middle);
+            }
+            Edge::Right => {
+                path.move_to(place.right, y);
+                path.line_to(place.right + t.tick, y);
+                spot = level_spot(place.right + far, y, Anchor::Left, Baseline::Middle);
+            }
+        }
+        if n < k.labels.len() {
+            s.write(Role::Tick, i, &k.labels[n], spot, t.ink)?;
+        }
+    }
+    let mut p = pen(t.ink, t.axis);
+    // Square ends close the corner where an axis and its last tick meet.
+    p.cap = Cap::Square;
+    s.scene.draw(&path, line(p));
+    Ok(())
+}
+
+pub fn power(s: &Sheet, fonts: &[Loaded], k: &Ticks) -> Result<Label, Error> {
+    let ty = small_type(&fonts, &s.theme, true);
+    if k.power == 0 {
+        return blank_in(&fonts, ty.font, ty.size);
+    }
+    let mut b = Buffer::new();
+    b.text("\\times 10^{");
+    b.sint(k.power as i64);
+    b.byte(125);
+    let text = b.finish()?;
+    markup_in(&fonts, ty.font, ty.size, &text)
+}

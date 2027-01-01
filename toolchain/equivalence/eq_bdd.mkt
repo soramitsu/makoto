@@ -1,0 +1,465 @@
+// Reduced ordered binary decision diagrams. A variable is one bit of a
+// coordinate, a numbered input. Both sides of a comparison share one arena
+// and one order, so two roots are equal exactly when they denote the same
+// Boolean function of ALL inputs.
+//
+// A root is ZERO, ONE or the number of a node plus two. A node is found by
+// comparing its variable and both branches, and an application by comparing
+// the operation and both operands. A hash only says where to look first.
+// None means that a limit was reached, or that a table is not as this module
+// builds it. It ends the whole request.
+//
+// The order of the variables and the order of construction are part of the
+// interface: certificates state the number of nodes. Bits of one position
+// stand together, the most significant position first, and every operation
+// finishes the low branch before the high branch.
+
+pub const ZERO: usize = 0;
+pub const ONE: usize = 1;
+pub const MAX_NODES: usize = 65536;
+pub const MAX_APPLICATIONS: usize = 262144;
+
+pub const AND: u64 = 0;
+pub const OR: u64 = 1;
+pub const XOR: u64 = 2;
+
+// An application whose low branch, high branch or node is not built yet.
+#[derive(Copy)]
+struct Pending { key: u64, var: u64, a: usize, b: usize, low: usize, lowered: bool }
+
+pub fn empty() -> Option<Bdd> uses alloc {
+    let vars: Vec<u64> = vec_new();
+    let lows: Vec<usize> = vec_new();
+    let highs: Vec<usize> = vec_new();
+    let unique = numbers(256)?;
+    let keys = words(256)?;
+    let values = numbers(256)?;
+    Some(Bdd { vars: vars, lows: lows, highs: highs, unique: unique, keys: keys, values: values, stored: 0 })
+}
+
+pub fn nodes(b: &Bdd) -> usize { b.vars.len() }
+
+// The lengths on which all bounds below rest. Every public function starts
+// with this check, and a private one requires `shaped`, which says the same.
+fn sound(b: &Bdd) -> bool {
+    b.lows.len() == b.vars.len() && b.highs.len() == b.vars.len() && b.vars.len() <= 65536
+        && b.unique.len() >= 256 && b.unique.len() <= 262144
+        && b.values.len() == b.keys.len() && b.keys.len() >= 256 && b.keys.len() <= 1048576
+}
+
+fn node_at(b: &Bdd, id: usize) -> Node { Node { var: b.vars[id-2], low: b.lows[id-2], high: b.highs[id-2] } }
+
+fn numbers(size: usize) -> Option<Vec<usize>> {
+    let mut out: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut out,size);
+    if !room { return None; }
+    for _i in 0usize..size
+        invariant capacity(out) >= size
+    {
+        if out.len() >= size { break; }
+        vec_push(&mut out,0usize);
+    }
+    if out.len() != size { return None; }
+    Some(out)
+}
+
+fn words(size: usize) -> Option<Vec<u64>> {
+    let mut out: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut out,size);
+    if !room { return None; }
+    for _i in 0usize..size
+        invariant capacity(out) >= size
+    {
+        if out.len() >= size { break; }
+        vec_push(&mut out,0u64);
+    }
+    if out.len() != size { return None; }
+    Some(out)
+}
+
+fn variable_of(slot: u64, bit: usize) -> u64 { ((4294967295u64-(bit as u64)) << 32) | slot }
+fn slot_of(v: u64) -> u64 { v & 4294967295 }
+fn bit_of(v: u64) -> usize { (4294967295u64-(v >> 32)) as usize }
+
+// The first place to look in a table of `size` places, a power of two.
+fn place(key: u64, size: usize) -> usize {
+    let mixed = (key ^ (key >> 29)) *% 11400714819323198485u64;
+    let at = ((mixed >> 32) & ((size-1) as u64)) as usize;
+    if at < size { at } else { 0 }
+}
+
+// The next place, and the first one after the last.
+fn after(at: usize, size: usize) -> usize { if at+1 == size { 0 } else { at+1 } }
+
+fn node_key(n: Node) -> u64 { n.var ^ (((n.low as u64) <<% 17) *% 40503u64) ^ ((n.high as u64) <<% 9) }
+
+fn same_node(a: Node, b: Node) -> bool { a.var == b.var && a.low == b.low && a.high == b.high }
+
+// The place of `n` in the table, or the free place where it belongs. The
+// table is at most half full.
+fn find_node(b: &Bdd, n: Node) -> usize {
+    let size = b.unique.len();
+    let mut at = place(node_key(n),size);
+    for _i in 0usize..size
+        invariant at < size
+    {
+        let entry = b.unique[at];
+        if entry == 0 { return at; }
+        if entry <= b.vars.len() && same_node(node_at(&b,entry+1),n) { return at; }
+        at = after(at,size);
+    }
+    at
+}
+
+fn grow_nodes(b: &mut Bdd) -> Option<()> {
+    let wider = numbers(b.unique.len()*2)?;
+    b.unique = wider;
+    let count = b.vars.len();
+    for i in 0usize..count
+        invariant shaped(b)
+        invariant b.vars.len() == count
+    {
+        let at = find_node(&b,node_at(&b,i+2));
+        b.unique[at] = i+1;
+    }
+    Some(())
+}
+
+fn node(b: &mut Bdd, v: u64, low: usize, high: usize) -> Option<usize> {
+    if low == high { return Some(low); }
+    let n = Node { var: v, low: low, high: high };
+    let known = find_node(&b,n);
+    let entry = b.unique[known];
+    if entry != 0 {
+        // All three parts are compared here, whatever the search did.
+        if entry > b.vars.len() || !same_node(node_at(&b,entry+1),n) { return None; }
+        return Some(entry+1);
+    }
+    if b.vars.len() >= MAX_NODES { return None; }
+    let room = vec_try_reserve(&mut b.vars,1);
+    let low_room = vec_try_reserve(&mut b.lows,1);
+    let high_room = vec_try_reserve(&mut b.highs,1);
+    if !room || !low_room || !high_room { return None; }
+    vec_push(&mut b.vars,v);
+    vec_push(&mut b.lows,low);
+    vec_push(&mut b.highs,high);
+    if !sound(&b) { return None; }
+    let count = b.vars.len();
+    if count*2 > b.unique.len() { grow_nodes(&mut b)?; } else { b.unique[known] = count; }
+    Some(count+1)
+}
+
+// The bit at position `bit` of the coordinate `slot`.
+pub fn variable(b: &mut Bdd, slot: u64, bit: usize) -> Option<usize> uses alloc
+    requires slot <= 4294967295
+    requires (bit as u64) <= 4294967295
+{
+    if !sound(&b) { return None; }
+    node(&mut b,variable_of(slot,bit),ZERO,ONE)
+}
+
+fn above(b: &Bdd, v: u64, id: usize) -> bool { id <= ONE || (id-2 < b.vars.len() && v < b.vars[id-2]) }
+
+// `high` where the bit is one and `low` elsewhere. The bit has to come
+// before all bits of both.
+pub fn choose(b: &mut Bdd, slot: u64, bit: usize, low: usize, high: usize) -> Option<usize> uses alloc
+    requires slot <= 4294967295
+    requires (bit as u64) <= 4294967295
+{
+    if !sound(&b) { return None; }
+    let v = variable_of(slot,bit);
+    if !above(&b,v,low) || !above(&b,v,high) { return None; }
+    node(&mut b,v,low,high)
+}
+
+// Operands are at most MAX_NODES+1, so the three parts never overlap.
+fn application(op: u64, x: usize, y: usize) -> u64 { op*1099511627776+(x as u64)*1048576+(y as u64) }
+
+// The place of an application in the table, or the free place for it. The
+// table is at most half full.
+fn find_entry(keys: &[u64], key: u64) -> usize {
+    let size = keys.len();
+    let mut at = place(key,size);
+    for _i in 0usize..size
+        invariant at < size
+    {
+        if keys[at] == 0 || keys[at] == key { return at; }
+        at = after(at,size);
+    }
+    at
+}
+
+fn grow_entries(b: &mut Bdd) -> Option<()> {
+    let count = b.keys.len();
+    let size = count*2;
+    let mut keys = words(size)?;
+    let mut values = numbers(size)?;
+    for i in 0usize..count
+        invariant shaped(b)
+        invariant b.keys.len() == count
+        invariant keys.len() == size
+        invariant values.len() == size
+    {
+        if b.keys[i] != 0 {
+            let to = find_entry(&keys,b.keys[i]);
+            keys[to] = b.keys[i];
+            values[to] = b.values[i];
+        }
+    }
+    b.keys = keys;
+    b.values = values;
+    Some(())
+}
+
+fn enter(b: &mut Bdd, at: usize, key: u64, value: usize) {
+    b.keys[at] = key;
+    b.values[at] = value;
+}
+
+fn remember(b: &mut Bdd, key: u64, value: usize) -> Option<()> {
+    if b.stored >= MAX_APPLICATIONS { return None; }
+    if (b.stored+1)*2 > b.keys.len() { grow_entries(&mut b)?; }
+    let at = find_entry(&b.keys,key);
+    if b.keys[at] != 0 && b.keys[at] != key { return None; }
+    b.stored += 1;
+    enter(&mut b,at,key,value);
+    Some(())
+}
+
+// The value of an application that needs no split, for x <= y.
+fn known(b: &Bdd, op: u64, x: usize, y: usize) -> Option<usize> {
+    if op == AND {
+        if x == ZERO || x == y { return Some(x); }
+        if x == ONE { return Some(y); }
+    } else if op == OR {
+        if x == ZERO || x == y { return Some(y); }
+        if x == ONE { return Some(ONE); }
+    } else {
+        if x == ZERO { return Some(y); }
+        if x == y { return Some(ZERO); }
+    }
+    // The operation and both operands are compared here, whatever the search did.
+    let key = application(op,x,y);
+    let at = find_entry(&b.keys,key);
+    if b.keys[at] != key { return None; }
+    Some(b.values[at])
+}
+
+// Every split advances past a variable of the ordered diagram, so the arena
+// bounds the number of open applications. Every application that is opened
+// is stored or ends the request, which bounds the steps.
+pub fn apply(b: &mut Bdd, op: u64, left: usize, right: usize) -> Option<usize> {
+    if op > XOR || !sound(&b) { return None; }
+    // The places of `open` from `depth` on are free.
+    let mut open: Vec<Pending> = vec_new();
+    let mut depth = 0usize;
+    let mut x = if left < right { left } else { right };
+    let mut y = if left < right { right } else { left };
+    let mut fuel = 4*MAX_APPLICATIONS;
+    while fuel > 0
+        invariant shaped(b)
+        invariant depth <= open.len()
+        decreases fuel
+    {
+        fuel -= 1;
+        // Both operands are roots of this arena.
+        if x > y || y > b.vars.len()+1 { return None; }
+        let answer = known(&b,op,x,y);
+        let mut value = 0usize;
+        let mut split = false;
+        match answer { Some(v) => { value = v; }, None => { split = true; }, }
+        if split {
+            if y < 2 { return None; }
+            // Split on the first variable at either root. An operand that
+            // does not start with it is the same on both sides.
+            let bottom = node_at(&b,y);
+            let mut first = bottom.var;
+            let mut xl = x;
+            let mut xh = x;
+            let mut yl = y;
+            let mut yh = y;
+            if x >= 2 {
+                let top = node_at(&b,x);
+                if top.var <= first {
+                    first = top.var;
+                    xl = top.low;
+                    xh = top.high;
+                }
+            }
+            if bottom.var == first {
+                yl = bottom.low;
+                yh = bottom.high;
+            }
+            let one = Pending { key: application(op,x,y), var: first, a: xh, b: yh, low: 0, lowered: false };
+            if depth < open.len() { open[depth] = one; } else {
+                let room = vec_try_reserve(&mut open,1);
+                if !room { return None; }
+                vec_push(&mut open,one);
+            }
+            if depth >= open.len() { return None; }
+            depth += 1;
+            x = if xl < yl { xl } else { yl };
+            y = if xl < yl { yl } else { xl };
+            continue;
+        }
+        // Hand the value to the applications around it.
+        while depth > 0 && open[depth-1].lowered
+            invariant shaped(b)
+            invariant depth <= open.len()
+            decreases depth
+        {
+            depth -= 1;
+            let one = open[depth];
+            let made = node(&mut b,one.var,one.low,value)?;
+            value = made;
+            remember(&mut b,one.key,value)?;
+        }
+        if depth == 0 { return Some(value); }
+        let next = open[depth-1];
+        open[depth-1] = Pending { key: next.key, var: next.var, a: next.a, b: next.b, low: value, lowered: true };
+        x = if next.a < next.b { next.a } else { next.b };
+        y = if next.a < next.b { next.b } else { next.a };
+    }
+    None
+}
+
+pub fn and(b: &mut Bdd, x: usize, y: usize) -> Option<usize> uses alloc { apply(&mut b,AND,x,y) }
+pub fn or(b: &mut Bdd, x: usize, y: usize) -> Option<usize> uses alloc { apply(&mut b,OR,x,y) }
+pub fn xor(b: &mut Bdd, x: usize, y: usize) -> Option<usize> uses alloc { apply(&mut b,XOR,x,y) }
+pub fn not(b: &mut Bdd, x: usize) -> Option<usize> uses alloc { apply(&mut b,XOR,x,ONE) }
+
+// Remove all variables of the coordinates from `inputs` on. With `universal`
+// the result holds where the formula holds for every value of them, without
+// it where it holds for one. A node is numbered after its children, so two
+// passes over the numbers replace a recursion.
+pub fn project(b: &mut Bdd, formula: usize, inputs: u64, universal: bool) -> Option<usize> {
+    if !sound(&b) || formula > b.vars.len()+1 { return None; }
+    if formula <= ONE { return Some(formula); }
+    let size = formula+1;
+    let mut wanted = numbers(size)?;
+    proof { updated(wanted@,formula as int,1usize); }
+    wanted[formula] = 1;
+    let mut id = formula;
+    while id >= 2
+        invariant id < size
+        invariant wanted.len() == size
+        decreases id
+    {
+        if wanted[id] == 1 {
+            let n = node_at(&b,id);
+            if n.low >= id || n.high >= id { return None; }
+            proof { updated(wanted@,n.low as int,1usize); }
+            wanted[n.low] = 1;
+            proof { updated(wanted@,n.high as int,1usize); }
+            wanted[n.high] = 1;
+        }
+        id -= 1;
+    }
+    let mut done = numbers(size)?;
+    proof { updated(done@,1,1usize); }
+    done[ONE] = ONE;
+    for i in 2usize..size
+        invariant shaped(b)
+        invariant wanted.len() == size
+        invariant done.len() == size
+    {
+        if wanted[i] == 0 { continue; }
+        if i-2 >= b.vars.len() { return None; }
+        let n = node_at(&b,i);
+        if n.low >= i || n.high >= i { return None; }
+        let low = done[n.low];
+        let high = done[n.high];
+        if slot_of(n.var) < inputs {
+            let kept = node(&mut b,n.var,low,high)?;
+            proof { updated(done@,i as int,kept); }
+            done[i] = kept;
+        } else {
+            let joined = apply(&mut b,if universal { AND } else { OR },low,high)?;
+            proof { updated(done@,i as int,joined); }
+            done[i] = joined;
+        }
+    }
+    Some(done[formula])
+}
+
+fn before(x: Assigned, y: Assigned) -> bool { x.slot < y.slot || (x.slot == y.slot && x.bit < y.bit) }
+
+// Values of the first `inputs` coordinates that satisfy the formula whatever
+// the others are, in ascending order. Coordinates of both kinds are mixed in
+// the diagram, so remove the others before choosing any value.
+pub fn entry_witness(b: &mut Bdd, formula: usize, inputs: u64) -> Option<Vec<Assigned>> uses alloc {
+    if !sound(&b) || formula == ZERO || formula > b.vars.len()+1 { return None; }
+    let mut id = project(&mut b,formula,inputs,true)?;
+    let mut out: Vec<Assigned> = vec_new();
+    // Every node has a path to ONE. The low branch keeps the witness small.
+    while id > ONE
+        invariant shaped(b)
+        decreases id
+    {
+        if id-2 >= b.vars.len() { return None; }
+        let n = node_at(&b,id);
+        if n.low >= id || n.high >= id { return None; }
+        if n.low != ZERO { id = n.low; continue; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Assigned { slot: slot_of(n.var), bit: bit_of(n.var) });
+        id = n.high;
+    }
+    if id != ONE { return None; }
+    let count = out.len();
+    if count == 0 { return Some(out); }
+    for i in 1usize..count
+        invariant out.len() == count
+    {
+        let one = out[i];
+        let mut at = i;
+        while at > 0 && before(one,out[at-1])
+            invariant out.len() == count
+            invariant at <= i
+            decreases at
+        {
+            out[at] = out[at-1];
+            at -= 1;
+        }
+        out[at] = one;
+    }
+    Some(out)
+}
+
+// The number of entries of `bits` before the first bit of `slot`.
+pub fn first_of(bits: &[Assigned], slot: u64) -> usize {
+    let mut low = 0usize;
+    let mut high = bits.len();
+    while low < high
+        invariant low <= high
+        invariant high <= bits.len()
+        decreases high-low
+    {
+        let mid = low+(high-low)/2;
+        if bits[mid].slot < slot { low = mid+1; } else { high = mid; }
+    }
+    low
+}
+
+fn is_set(bits: &[Assigned], slot: u64, bit: usize) -> bool {
+    for i in first_of(&bits,slot)..bits.len() {
+        if bits[i].slot != slot { return false; }
+        if bits[i].bit == bit { return true; }
+    }
+    false
+}
+
+// The value of a formula when exactly `bits` are one, in ascending order.
+pub fn assigned(b: &Bdd, formula: usize, bits: &[Assigned]) -> Option<bool> {
+    if !sound(&b) { return None; }
+    let mut id = formula;
+    while id > ONE
+        decreases id
+    {
+        if id-2 >= b.vars.len() { return None; }
+        let n = node_at(&b,id);
+        if n.low >= id || n.high >= id { return None; }
+        id = if is_set(&bits,slot_of(n.var),bit_of(n.var)) { n.high } else { n.low };
+    }
+    Some(id == ONE)
+}

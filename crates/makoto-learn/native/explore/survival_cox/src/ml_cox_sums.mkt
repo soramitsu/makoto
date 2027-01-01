@@ -1,0 +1,560 @@
+use ml_cox_layout::Moment;
+use ml_exp::exp;
+use ml_log::ln;
+use ml_matrix::is_valid;
+use ml_real::NAN;
+use ml_sum::{accumulate, accumulate_product, total};
+use ml_vec::{filled, product, row_fits};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+pub fn is_tabled(t: &Table) -> bool {
+    let m = t.wide.rows;
+    is_valid(&t.wide) && t.k <= usize::MAX / 2 && t.wide.cols == 2 * t.k && t.weights.len() == m
+}
+
+pub fn no_trace() -> Trace {
+    Trace {
+        shift: 0.0,
+        hazard: vec_new(),
+        shared: vec_new(),
+        squares: vec_new(),
+        means: vec_new(),
+        moved: vec_new(),
+        moved_shared: vec_new(),
+    }
+}
+
+pub fn trace_for(moments: usize, k: usize) -> Result<Trace, Error> {
+    match product(moments, k) {
+        Some(cells) => Ok(
+            Trace {
+                shift: 0.0,
+                hazard: filled(moments, 0.0)?,
+                shared: filled(moments, 0.0)?,
+                squares: filled(moments, 0.0)?,
+                means: filled(cells, 0.0)?,
+                moved: filled(cells, 0.0)?,
+                moved_shared: filled(cells, 0.0)?,
+            },
+        ),
+        None => Err(Error::Limit),
+    }
+}
+
+/// Sums over rows with the hazard `r`: of `r`, of `r` times each of the `2 k` columns, and of `r`
+/// times the products of the last `k` columns.
+struct Sums {
+    all: Pair,
+    columns: Vec<Pair>,
+    products: Vec<Pair>,
+}
+
+/// The same divided by the first, which is `all`.
+struct Means {
+    all: f64,
+    columns: Vec<f64>,
+    products: Vec<f64>,
+}
+
+fn sums_for(k: usize, size: usize) -> Result<Sums, Error>
+    uses alloc
+{
+    Ok(Sums { all: ZERO, columns: filled(k *% 2, ZERO)?, products: filled(size, ZERO)? })
+}
+
+fn clear(v: &mut [Pair])
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = ZERO;
+    }
+}
+
+fn clear_sums(s: &mut Sums) {
+    s.all = ZERO;
+    clear(&mut s.columns);
+    clear(&mut s.products);
+}
+
+/// `sums = sums + r z`.
+fn add_scaled(sums: &mut [Pair], r: f64, z: &[f64])
+    ensures sums.len() == old(sums).len()
+{
+    let n = sums.len();
+    if z.len() != n {
+        return;
+    }
+    for j in 0..n
+        invariant sums.len() == n
+    {
+        let mut p = sums[j];
+        accumulate_product(&mut p, r, z[j]);
+        sums[j] = p;
+    }
+}
+
+/// Add `r` times the products of the columns, row by row of the triangle.
+fn add_products(sums: &mut [Pair], r: f64, z: &[f64])
+    ensures sums.len() == old(sums).len()
+{
+    let n = sums.len();
+    let mut at: usize = 0;
+    for j in 0..z.len()
+        invariant sums.len() == n
+    {
+        let h = r * z[j];
+        for i in 0..j + 1
+            invariant sums.len() == n
+        {
+            if at < n {
+                let mut p = sums[at];
+                accumulate_product(&mut p, h, z[i]);
+                sums[at] = p;
+                at = at + 1;
+            }
+        }
+    }
+}
+
+/// Add a row with the hazard `r`, which is negative to take it away.
+fn add_row(s: &mut Sums, r: f64, z: &[f64], k: usize) {
+    accumulate(&mut s.all, r);
+    add_scaled(&mut s.columns, r, &z);
+    if k <= z.len() {
+        add_products(&mut s.products, r, &z[k..z.len()]);
+    }
+}
+
+/// Add the rows at the places `from..end`, or take them away.
+fn add_places(t: &Table, risk: &[f64], from: usize, end: usize, s: &mut Sums)
+    requires tabled(t, risk.len())
+{
+    if from <= end && end <= risk.len() {
+        add_range(&t.wide.data, t.wide.rows, t.wide.cols, &risk, from, end, t.k, &mut s);
+    }
+}
+
+fn add_range(
+    a: &[f64],
+    m: usize,
+    q: usize,
+    risk: &[f64],
+    from: usize,
+    end: usize,
+    k: usize,
+    s: &mut Sums,
+)
+    requires a.len() == m * q && risk.len() == m && from <= end && end <= m
+{
+    for p in from..end {
+        proof {
+            row_fits(p as int, m as int, q as int);
+        }
+        add_row(&mut s, risk[p], &a[p * q..p * q + q], k);
+    }
+}
+
+fn take_away(a: &[f64], m: usize, q: usize, risk: &[f64], places: &[usize], k: usize, s: &mut Sums)
+    requires a.len() == m * q && risk.len() == m
+{
+    for n in 0..places.len() {
+        let p = places[n];
+        if p < m {
+            proof {
+                row_fits(p as int, m as int, q as int);
+            }
+            add_row(&mut s, -risk[p], &a[p * q..p * q + q], k);
+        }
+    }
+}
+
+/// Add the sums `x` to `sums` and clear them.
+fn merge(sums: &mut [Pair], x: &mut [Pair])
+    ensures sums.len() == old(sums).len()
+    ensures x.len() == old(x).len()
+{
+    let n = sums.len();
+    if x.len() != n {
+        return;
+    }
+    for i in 0..n
+        invariant sums.len() == n && x.len() == n
+    {
+        let mut p = sums[i];
+        accumulate(&mut p, x[i].hi);
+        p.lo = p.lo + x[i].lo;
+        sums[i] = p;
+        x[i] = ZERO;
+    }
+}
+
+fn merge_sums(s: &mut Sums, x: &mut Sums) {
+    accumulate(&mut s.all, x.all.hi);
+    s.all.lo = s.all.lo + x.all.lo;
+    x.all = ZERO;
+    merge(&mut s.columns, &mut x.columns);
+    merge(&mut s.products, &mut x.products);
+}
+
+/// `out = (rest + share dead) / all`.
+fn mix(rest: &[Pair], dead: &[Pair], share: f64, all: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    if rest.len() != n || dead.len() != n {
+        return;
+    }
+    for i in 0..n
+        invariant out.len() == n
+    {
+        out[i] = (total(rest[i]) + share * total(dead[i])) / all;
+    }
+}
+
+fn mix_sums(rest: &Sums, dead: &Sums, share: f64, out: &mut Means) {
+    let all = total(rest.all) + share * total(dead.all);
+    out.all = all;
+    mix(&rest.columns, &dead.columns, share, all, &mut out.columns);
+    mix(&rest.products, &dead.products, share, all, &mut out.products);
+}
+
+/// `score[from + j] = score[from + j] - w means[j]` for the `k` coefficients.
+fn lower_score(score: &mut [Pair], from: usize, k: usize, w: f64, means: &[f64])
+    ensures score.len() == old(score).len()
+{
+    let n = score.len();
+    if k > means.len() || from > n || k > n - from {
+        return;
+    }
+    for j in 0..k
+        invariant score.len() == n
+    {
+        let mut p = score[from + j];
+        accumulate_product(&mut p, -w, means[j]);
+        score[from + j] = p;
+    }
+}
+
+/// Add `w` times the covariance of the last columns to the triangle that begins at `from`.
+fn add_covariance(
+    information: &mut [Pair],
+    from: usize,
+    w: f64,
+    means: &[f64],
+    k: usize,
+    products: &[f64],
+)
+    ensures information.len() == old(information).len()
+{
+    let n = information.len();
+    if k > means.len() || from > n || products.len() > n - from {
+        return;
+    }
+    let first = means.len() - k;
+    let mut at: usize = 0;
+    for j in 0..k
+        invariant information.len() == n
+    {
+        for i in 0..j + 1
+            invariant information.len() == n
+        {
+            if at < products.len() {
+                let mut p = information[from + at];
+                accumulate(&mut p, w * (products[at] - means[first + j] * means[first + i]));
+                information[from + at] = p;
+                at = at + 1;
+            }
+        }
+    }
+}
+
+/// One term with the weight `w`.
+fn add_term(v: &mut Value, x: &Means, k: usize, w: f64, clock: Option<f64>) {
+    if !(x.all > 0.0) {
+        v.likelihood = Pair { hi: NAN, lo: 0.0 };
+        return;
+    }
+    let y = ln(x.all);
+    accumulate_product(&mut v.likelihood, -w, y);
+    v.size = v.size + w * (1.0 + f64_abs(y));
+    lower_score(&mut v.score, 0, k, w, &x.columns);
+    add_covariance(&mut v.information, 0, w, &x.columns, k, &x.products);
+    match clock {
+        Some(c) => {
+            let size = x.products.len();
+            lower_score(&mut v.score, k, k, w * c, &x.columns);
+            add_covariance(&mut v.information, size, w * c, &x.columns, k, &x.products);
+            add_covariance(&mut v.information, size *% 2, w * c * c, &x.columns, k, &x.products);
+        }
+        None => {}
+    }
+}
+
+/// `out[at + j] = out[at + j] + w x[j]` for `k` numbers.
+fn put_means(out: &mut [f64], at: usize, k: usize, w: f64, x: &[f64])
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    if at > n || k > n - at || k > x.len() {
+        return;
+    }
+    for j in 0..k
+        invariant out.len() == n
+    {
+        out[at + j] = out[at + j] + w * x[j];
+    }
+}
+
+fn put_at(out: &mut [f64], e: usize, x: f64)
+    ensures out.len() == old(out).len()
+{
+    if e < out.len() {
+        out[e] = out[e] + x;
+    }
+}
+
+/// Record a term of moment `e` in which the deaths count with `share`. It is one of `count`.
+fn record(trace: &mut Trace, e: usize, x: &Means, k: usize, w: f64, share: f64, count: f64) {
+    if e >= trace.hazard.len() {
+        return;
+    }
+    let h = w / x.all;
+    let at = e *% k;
+    put_at(&mut trace.hazard, e, h);
+    put_at(&mut trace.shared, e, share * h);
+    put_at(&mut trace.squares, e, h / x.all);
+    put_means(&mut trace.means, at, k, 1.0 / count, &x.columns);
+    put_means(&mut trace.moved, at, k, h, &x.columns);
+    put_means(&mut trace.moved_shared, at, k, share * h, &x.columns);
+}
+
+/// The sums of the deaths themselves: their weights, which are returned, and the parts of the
+/// likelihood and the score.
+fn add_deaths(
+    t: &Table,
+    linear: &[f64],
+    shift: f64,
+    from: usize,
+    end: usize,
+    clock: Option<f64>,
+    v: &mut Value,
+) -> f64
+    requires tabled(t, linear.len())
+{
+    let mut all = ZERO;
+    if from <= end && end <= linear.len() {
+        for p in from..end {
+            let w = t.weights[p];
+            let u = linear[p] - shift;
+            accumulate(&mut all, w);
+            accumulate_product(&mut v.likelihood, w, u);
+            v.size = v.size + w * f64_abs(u);
+            raise_score(&t.wide.data, t.wide.rows, t.wide.cols, p, t.k, 0, w, &mut v.score);
+            match clock {
+                Some(c) => raise_score(
+                    &t.wide.data,
+                    t.wide.rows,
+                    t.wide.cols,
+                    p,
+                    t.k,
+                    t.k,
+                    w * c,
+                    &mut v.score,
+                ),
+                None => {}
+            }
+        }
+    }
+    total(all)
+}
+
+/// Add `w` times the first `k` elements of row `p` to the score from `from` on.
+fn raise_score(
+    a: &[f64],
+    m: usize,
+    q: usize,
+    p: usize,
+    k: usize,
+    from: usize,
+    w: f64,
+    score: &mut [Pair],
+)
+    requires a.len() == m * q && p < m
+    ensures score.len() == old(score).len()
+{
+    proof {
+        row_fits(p as int, m as int, q as int);
+    }
+    let n = score.len();
+    if k > q || from > n || k > n - from {
+        return;
+    }
+    for j in 0..k
+        invariant score.len() == n
+    {
+        let mut s = score[from + j];
+        accumulate_product(&mut s, w, a[p * q + j]);
+        score[from + j] = s;
+    }
+}
+
+/// The storage of a sweep.
+struct Work {
+    /// Over the rows at risk that have no event now.
+    rest: Sums,
+    /// Over the deaths of the moment, while they are kept apart.
+    dead: Sums,
+    mixed: Means,
+}
+
+/// The terms of moment `e`, whose rows that live on are in `rest`.
+fn add_moment(
+    t: &Table,
+    risk: &[f64],
+    m: Moment,
+    e: usize,
+    w: f64,
+    clock: Option<f64>,
+    g: &mut Work,
+    v: &mut Value,
+    trace: &mut Trace,
+)
+    requires tabled(t, risk.len())
+{
+    let d = m.seen -% m.first;
+    let apart = match t.ties {
+        Ties::Efron => d > 1,
+        Ties::Breslow => false,
+    };
+    if !apart {
+        add_places(&t, &risk, m.first, m.seen, &mut g.rest);
+        mix_sums(&g.rest, &g.dead, 0.0, &mut g.mixed);
+        add_term(&mut v, &g.mixed, t.k, w, clock);
+        record(&mut trace, e, &g.mixed, t.k, w, 1.0, 1.0);
+        return;
+    }
+    add_places(&t, &risk, m.first, m.seen, &mut g.dead);
+    let count = d as% f64;
+    for i in 0..d {
+        let share = (d - i) as% f64 / count;
+        mix_sums(&g.rest, &g.dead, share, &mut g.mixed);
+        add_term(&mut v, &g.mixed, t.k, w / count, clock);
+        record(&mut trace, e, &g.mixed, t.k, w / count, share, count);
+    }
+    merge_sums(&mut g.rest, &mut g.dead);
+}
+
+fn largest(x: &[f64]) -> f64 {
+    let mut s = -ml_real::INFINITY;
+    for i in 0..x.len() {
+        if x[i] > s {
+            s = x[i];
+        }
+    }
+    s
+}
+
+/// `out[p] = weights[p] exp(linear[p] - shift)`.
+fn fill_risk(linear: &[f64], weights: &[f64], shift: f64, out: &mut [f64])
+    requires weights.len() == linear.len() && out.len() == linear.len()
+    ensures out.len() == old(out).len()
+{
+    for p in 0..linear.len()
+        invariant out.len() == linear.len()
+    {
+        out[p] = weights[p] * exp(linear[p] - shift);
+    }
+}
+
+fn sizes(k: usize) -> Option<usize> {
+    if k >= 0x4000_0000 {
+        return None;
+    }
+    Some(k * (k + 1) / 2)
+}
+
+fn work_for(k: usize, size: usize) -> Result<Work, Error>
+    uses alloc
+{
+    let rest = sums_for(k, size)?;
+    let dead = sums_for(k, size)?;
+    let columns = filled(k *% 2, 0.0)?;
+    let products = filled(size, 0.0)?;
+    Ok(
+        Work {
+            rest: rest,
+            dead: dead,
+            mixed: Means { all: 0.0, columns: columns, products: products },
+        },
+    )
+}
+
+pub fn sweep(t: &Table, l: &Layout, linear: &[f64], clock: &[f64], trace: &mut Trace) -> Result<
+    Value,
+    Error,
+> {
+    let m = linear.len();
+    let e = l.moments.len();
+    if !is_tabled(&t) || t.wide.rows != m || (clock.len() != 0 && clock.len() != e) {
+        return Err(Error::Shape);
+    }
+    let size = match sizes(t.k) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let timed = clock.len() > 0;
+    let mut v = Value {
+        likelihood: ZERO,
+        size: 0.0,
+        score: filled(if timed { 2 *% t.k } else { t.k }, ZERO)?,
+        information: filled(if timed { 3 *% size } else { size }, ZERO)?,
+    };
+    let mut risk = filled(m, 0.0)?;
+    let shift = if m == 0 { 0.0 } else { largest(&linear) };
+    trace.shift = shift;
+    fill_risk(&linear, &t.weights, shift, &mut risk);
+    let mut g = work_for(t.k, size)?;
+    walk(&t, &l, &linear, &risk, shift, &clock, &mut g, &mut v, &mut trace);
+    Ok(v)
+}
+
+/// From the last moment to the first.
+fn walk(
+    t: &Table,
+    l: &Layout,
+    linear: &[f64],
+    risk: &[f64],
+    shift: f64,
+    clock: &[f64],
+    g: &mut Work,
+    v: &mut Value,
+    trace: &mut Trace,
+)
+    requires tabled(t, linear.len()) && risk.len() == linear.len()
+{
+    let n = l.moments.len();
+    for back in 0..n {
+        let e = n - 1 - back;
+        let m = l.moments[e];
+        let c = if e < clock.len() { Some(clock[e]) } else { None };
+        add_places(&t, &risk, m.seen, m.end, &mut g.rest);
+        let w = add_deaths(&t, &linear, shift, m.first, m.seen, c, &mut v);
+        add_moment(&t, &risk, m, e, w, c, &mut g, &mut v, &mut trace);
+        if m.fresh {
+            clear_sums(&mut g.rest);
+        } else if m.left <= m.until && m.until <= l.leaving.len() {
+            take_away(
+                &t.wide.data,
+                t.wide.rows,
+                t.wide.cols,
+                &risk,
+                &l.leaving[m.left..m.until],
+                t.k,
+                &mut g.rest,
+            );
+        }
+    }
+}

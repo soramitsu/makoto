@@ -1,0 +1,307 @@
+use ml_matrix_cells::cell_fits;
+use ml_model_frame::is_shaped;
+use ml_vec::{filled, push, row_fits};
+use ml_vector::add_scaled;
+
+pub fn violation(b: f64, q: f64, l1: f64, l2: f64) -> f64 {
+    if b > 0.0 {
+        return f64_abs(q - l1 - l2 * b);
+    }
+    if b < 0.0 {
+        return f64_abs(q + l1 - l2 * b);
+    }
+    let v = f64_abs(q) - l1;
+    if v > 0.0 || v != v { v } else { 0.0 }
+}
+
+/// `z` moved toward 0 by `l`, and 0 when it does not get that far.
+fn shrink(z: f64, l: f64) -> f64 {
+    if z > l {
+        return z - l;
+    }
+    if z < -l {
+        return z + l;
+    }
+    0.0
+}
+
+fn worst(b: &[f64], q: &[f64], l1: &[f64], l2: &[f64]) -> f64
+    requires q.len() == b.len() && l1.len() == b.len() && l2.len() == b.len()
+{
+    let mut most = 0.0;
+    for j in 0..b.len() {
+        let v = violation(b[j], q[j], l1[j], l2[j]);
+        if v > most || v != v {
+            most = v;
+        }
+    }
+    most
+}
+
+fn sign(x: f64) -> i32 {
+    if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }
+}
+
+/// One sweep. `q = c - G b` is kept up to date. Returns whether a sign changed.
+fn sweep(g: &[f64], n: usize, l1: &[f64], l2: &[f64], b: &mut [f64], q: &mut [f64]) -> bool
+    requires g.len() == n * n && l1.len() == n && l2.len() == n && b.len() == n && q.len() == n
+    ensures b.len() == old(b).len()
+    ensures q.len() == old(q).len()
+{
+    let mut changed = false;
+    for j in 0..n
+        invariant b.len() == n && q.len() == n
+    {
+        proof {
+            cell_fits(j as int, j as int, n as int, n as int);
+            row_fits(j as int, n as int, n as int);
+        }
+        let own = g[j * n + j];
+        let last = b[j];
+        let next = shrink(q[j] + own * last, l1[j]) / (own + l2[j]);
+        if next != last {
+            changed = changed || sign(next) != sign(last);
+            add_scaled(last - next, &g[j * n..j * n + n], &mut q);
+            b[j] = next;
+        }
+    }
+    changed
+}
+
+/// `q = c - G b`.
+fn slopes(g: &[f64], n: usize, c: &[f64], b: &[f64], q: &mut [f64])
+    requires g.len() == n * n && c.len() == n && b.len() == n && q.len() == n
+    ensures q.len() == old(q).len()
+{
+    for j in 0..n
+        invariant q.len() == n
+    {
+        q[j] = c[j];
+    }
+    for j in 0..n
+        invariant q.len() == n
+    {
+        proof {
+            row_fits(j as int, n as int, n as int);
+        }
+        if b[j] != 0.0 {
+            add_scaled(-b[j], &g[j * n..j * n + n], &mut q);
+        }
+    }
+}
+
+fn nonzero(b: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..b.len() {
+        if b[j] != 0.0 {
+            push(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The rows and columns `at` of `G + L2`.
+fn part(g: &[f64], n: usize, l2: &[f64], at: &[usize], out: &mut [f64], k: usize)
+    requires g.len() == n * n && l2.len() == n && out.len() == k * k && at.len() == k
+{
+    for s in 0..k
+        invariant out.len() == k * k
+    {
+        for t in 0..k
+            invariant out.len() == k * k
+        {
+            let (i, j) = (at[s], at[t]);
+            if i < n && j < n {
+                proof {
+                    cell_fits(i as int, j as int, n as int, n as int);
+                    cell_fits(s as int, t as int, k as int, k as int);
+                }
+                out[s * k + t] = g[i * n + j] + if s == t { l2[i] } else { 0.0 };
+            }
+        }
+    }
+}
+
+/// `out[i] = x[at[i]]`.
+fn gather(x: &[f64], at: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        if at[i] >= x.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut out, x[at[i]])?;
+    }
+    Ok(out)
+}
+
+pub fn corrected(factor: &Matrix, support: &[usize], r: &[f64]) -> Result<Vec<f64>, Error> {
+    let right = gather(&r, &support)?;
+    let d = ml_cholesky::solve(&factor, &right)?;
+    let mut out = filled(r.len(), 0.0)?;
+    put_back(&d, &support, &mut out);
+    Ok(out)
+}
+
+pub fn put_back(x: &[f64], at: &[usize], out: &mut [f64]) {
+    if x.len() == at.len() {
+        ml_model_row::scatter(&x, &at, &mut out);
+    }
+}
+
+/// `c - l1 sign(b)`.
+fn right_sides(c: &[f64], l1: &[f64], b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..c.len() {
+        if j < l1.len() && j < b.len() {
+            push(&mut out, if b[j] > 0.0 { c[j] - l1[j] } else { c[j] + l1[j] })?;
+        }
+    }
+    Ok(out)
+}
+
+fn same_signs(x: &[f64], y: &[f64]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for j in 0..x.len() {
+        if sign(x[j]) != sign(y[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A direct solution.
+struct Direct {
+    b: Vec<f64>,
+    support: Vec<usize>,
+    factor: Matrix,
+}
+
+/// Solve for the coordinates that are not 0. Nothing when their equations are singular or the
+/// solution has other signs.
+fn direct(g: &Matrix, c: &[f64], l1: &[f64], l2: &[f64], b: &[f64]) -> Result<Option<Direct>, Error>
+    uses alloc
+{
+    let support = nonzero(&b)?;
+    let k = support.len();
+    let mut own = ml_matrix::zeros(k, k)?;
+    if !is_shaped(&g, b.len(), b.len()) || l2.len() != b.len() || !is_shaped(&own, k, k) {
+        return Err(Error::Shape);
+    }
+    part(&g.data, b.len(), &l2, &support, &mut own.data, k);
+    match ml_cholesky::factor(&own) {
+        Ok(l) => {
+            let right = right_sides(&c, &l1, &b)?;
+            let x = corrected(&l, &support, &right)?;
+            if same_signs(&x, &b) {
+                return Ok(Some(Direct { b: x, support: support, factor: l }));
+            }
+            Ok(None)
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(None) },
+    }
+}
+
+/// The larger of two numbers, or a NaN in the first.
+fn larger(x: f64, y: f64) -> f64 {
+    if x > y || x != x { x } else { y }
+}
+
+/// Put the direct solution in the place of `b` when it exists and is no worse than `most`.
+fn attempt(
+    g: &Matrix,
+    c: &[f64],
+    l1: &[f64],
+    l2: &[f64],
+    most: f64,
+    b: &mut [f64],
+    q: &mut [f64],
+) -> Result<Option<Direct>, Error>
+    uses alloc
+    requires shaped(g, b.len(), b.len()) && c.len() == b.len() && q.len() == b.len()
+    requires l1.len() == b.len() && l2.len() == b.len()
+    ensures b.len() == old(b).len()
+    ensures q.len() == old(q).len()
+{
+    let n = b.len();
+    match direct(&g, &c, &l1, &l2, &b)? {
+        Some(d) => {
+            let mut p = filled(n, 0.0)?;
+            if d.b.len() != n {
+                return Err(Error::Shape);
+            }
+            slopes(&g.data, n, &c, &d.b, &mut p);
+            if worst(&d.b, &p, &l1, &l2) <= most {
+                ml_matrix_cells::copy(&d.b, &mut b);
+                ml_matrix_cells::copy(&p, &mut q);
+                return Ok(Some(d));
+            }
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn descend(
+    g: &Matrix,
+    c: &[f64],
+    l1: &[f64],
+    l2: &[f64],
+    b: &mut [f64],
+    tolerance: f64,
+    limit: usize,
+) -> Result<Descent, Error> {
+    let n = b.len();
+    if !is_shaped(&g, n, n) || c.len() != n || l1.len() != n || l2.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut q = filled(n, 0.0)?;
+    slopes(&g.data, n, &c, &b, &mut q);
+    let mut next: usize = 1;
+    for i in 0..limit
+        invariant b.len() == n && q.len() == n && shaped(g, n as int, n as int)
+        invariant c.len() == n && l1.len() == n && l2.len() == n
+    {
+        let changed = sweep(&g.data, n, &l1, &l2, &mut b, &mut q);
+        let now = worst(&b, &q, &l1, &l2);
+        let near = now <= tolerance;
+        if near || (!changed && i + 1 >= next) {
+            let most = larger(now, tolerance);
+            let found = attempt(&g, &c, &l1, &l2, most, &mut b, &mut q)?;
+            match found {
+                Some(d) => {
+                    if worst(&b, &q, &l1, &l2) <= tolerance {
+                        return settled(i + 1, Some(d), &b);
+                    }
+                }
+                None => {
+                    if near {
+                        return settled(i + 1, None, &b);
+                    }
+                }
+            }
+            next = if i < usize::MAX / 4 { 2 * (i + 1) } else { usize::MAX };
+        }
+    }
+    let support = nonzero(&b)?;
+    Ok(Descent { sweeps: limit, settled: false, support: support, factor: None })
+}
+
+/// The record of a search that has ended.
+fn settled(sweeps: usize, d: Option<Direct>, b: &[f64]) -> Result<Descent, Error>
+    uses alloc
+{
+    let support = nonzero(&b)?;
+    let factor = match d {
+        Some(v) => Some(ml_matrix::copied(&v.factor)?),
+        None => None,
+    };
+    Ok(Descent { sweeps: sweeps, settled: true, support: support, factor: factor })
+}

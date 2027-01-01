@@ -86,8 +86,8 @@ for tool in "$seed" "$checked"; do
     cc -std=c11 -O0 -Werror=return-type "$work/client.c" -o "$work/client.bin"
     "$work/client.bin"
 done
-printf '%s\n' 'makoto-seed/1 sha256:d64bbc663d9c37f1d01a946a76d7def70c64eb69146fc18c1aba77e78d32d3c0' > "$work/prost.lock"
-printf '%s\n' 'makoto-seed/1 sha256:d8f7dd36732d97b808714b3b0ec6ad6e02b8b0fad03d1ba640d9116ded9f6f07' > "$work/kasumi_proto.lock"
+printf '%s\n' 'makoto-seed/1 sha256:15631a1cddb760b0e130fc5ae273abe4c89905f99e455da274cdf5419a070701' > "$work/prost.lock"
+printf '%s\n' 'makoto-seed/1 sha256:3ab6ebc32d50544e37b92f850c3da00d83b822d6de003e1ae566536f9e380450' > "$work/kasumi_proto.lock"
 for name in prost kasumi_proto; do
     count=121
     if [ "$name" = kasumi_proto ]; then count=228; fi

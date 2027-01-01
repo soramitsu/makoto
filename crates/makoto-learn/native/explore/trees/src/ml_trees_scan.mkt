@@ -1,0 +1,291 @@
+use ml_log::ln;
+use ml_real::round_even;
+use ml_trees_wide::{exceeds, magnitude, score};
+
+// The weights of all rows add up to at most 2^53 (`ml_trees_units`), and targets are at most
+// 2^73, so no sum below wraps: weights stay below 2^53, sums of targets below 2^126, and sums
+// of squares of weights below 2^106. The wrapping operators say that this is known from there
+// and not proved here.
+
+/// The row that an entry of a sorted column stands for. Every entry names a row of the table,
+/// so the tests `row < n` below always hold. They are there for the checker.
+fn row_of(entry: u64) -> usize {
+    (entry & 0xffffffff) as usize
+}
+
+pub fn nothing() -> Best {
+    let sides = Sides { left: 0, right: 0, left_weight: 1, right_weight: 1 };
+    Best { found: false, sides: sides, low: -1.0, high: -1.0, entropy: 0 }
+}
+
+pub fn term(table: &[i64], scale: f64, x: u64) -> i64 {
+    if x < table.len() as u64 {
+        return table[x as usize];
+    }
+    if x < 2 {
+        return 0;
+    }
+    let v = x as% f64;
+    round_even(v * ln(v) * scale) as% i64
+}
+
+pub fn moment(items: &[Item], seg: &[u64]) -> Moment {
+    let n = items.len();
+    let mut w: u64 = 0;
+    let mut s: i128 = 0;
+    for i in 0..seg.len()
+        invariant i == 0 ==> w == 0
+    {
+        let row = row_of(seg[i]);
+        if row < n {
+            w = w +% items[row].weight;
+            s = s +% items[row].sum;
+        }
+    }
+    Moment { weight: w, sum: s }
+}
+
+fn clear(counts: &mut [u64])
+    ensures counts.len() == old(counts).len()
+{
+    for c in 0..counts.len()
+        invariant counts.len() == old(counts).len()
+    {
+        counts[c] = 0;
+    }
+}
+
+pub fn count(items: &[Item], seg: &[u64], counts: &mut [u64]) -> u64 {
+    clear(&mut counts);
+    let n = items.len();
+    let mut w: u64 = 0;
+    for i in 0..seg.len()
+        invariant counts.len() == old(counts).len()
+        invariant i == 0 ==> w == 0
+    {
+        let row = row_of(seg[i]);
+        if row < n {
+            let it = items[row];
+            if it.class < counts.len() {
+                counts[it.class] = counts[it.class] +% it.weight;
+            }
+            w = w +% it.weight;
+        }
+    }
+    w
+}
+
+pub fn squares(counts: &[u64]) -> u128 {
+    let mut s: u128 = 0;
+    for c in 0..counts.len()
+        invariant c == 0 ==> s == 0
+    {
+        s = s +% (counts[c] as u128) * (counts[c] as u128);
+    }
+    s
+}
+
+/// 1 - 2^-48 and 1 + 2^-48. Two scores have relative errors below 2^-49 together.
+const BELOW: f64 = 0.9999999999999964;
+const ABOVE: f64 = 1.0000000000000036;
+
+/// Keep a split that is better than the best one.
+fn offer(best: &mut Best, s: Sides, squared: bool) -> bool {
+    let x = score(s, squared);
+    if x < best.low {
+        return false;
+    }
+    if x <= best.high && !exceeds(s, best.sides, squared) {
+        return false;
+    }
+    best.found = true;
+    best.sides = s;
+    best.low = x * BELOW;
+    best.high = x * ABOVE;
+    true
+}
+
+pub fn scan_squared(
+    items: &[Item],
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+    whole: Moment,
+    best: &mut Best,
+) -> usize {
+    let n = items.len();
+    let mut w: u64 = 0;
+    let mut s: i128 = 0;
+    if missing_left {
+        let m = moment(&items, &seg[known..seg.len()]);
+        w = m.weight;
+        s = m.sum;
+    }
+    let mut at: usize = 0;
+    for i in 1..hi + 1
+        invariant at <= hi
+    {
+        let entry = seg[i - 1];
+        let row = row_of(entry);
+        if row < n {
+            w = w +% items[row].weight;
+            s = s +% items[row].sum;
+        }
+        if i >= lo && (seg[i] >> 32) != (entry >> 32) {
+            let sides = Sides {
+                left: magnitude(s),
+                right: magnitude(whole.sum -% s),
+                left_weight: w,
+                right_weight: whole.weight -% w,
+            };
+            let better = offer(&mut best, sides, true);
+            if better {
+                at = i;
+            }
+        }
+    }
+    at
+}
+
+/// The sum of the squares of what is left of `totals` without `left`.
+fn squares_of_rest(totals: &[u64], left: &[u64]) -> u128
+    requires left.len() == totals.len()
+{
+    let mut s: u128 = 0;
+    for c in 0..totals.len() {
+        let r = totals[c] -% left[c];
+        s = s +% (r as u128) * (r as u128);
+    }
+    s
+}
+
+/// Set the left side to the missing rows, or to nothing.
+fn begin(items: &[Item], missing: &[u64], missing_left: bool, left: &mut [u64]) -> u64
+    ensures left.len() == old(left).len()
+{
+    if missing_left {
+        return count(&items, &missing, &mut left);
+    }
+    clear(&mut left);
+    0
+}
+
+/// Add to one count. In a function of its own, the length is known to stay the same.
+fn raise(counts: &mut [u64], class: usize, v: u64)
+    requires class < counts.len()
+    ensures counts.len() == old(counts).len()
+{
+    counts[class] = counts[class] +% v;
+}
+
+pub fn scan_gini(
+    items: &[Item],
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+    whole: u64,
+    totals: &[u64],
+    left: &mut [u64],
+    best: &mut Best,
+) -> usize {
+    let n = items.len();
+    let mut w = begin(&items, &seg[known..seg.len()], missing_left, &mut left);
+    let mut p = squares(&left);
+    let mut q = squares_of_rest(&totals, &left);
+    let mut at: usize = 0;
+    for i in 1..hi + 1
+        invariant at <= hi
+        invariant left.len() == totals.len()
+    {
+        let entry = seg[i - 1];
+        let row = row_of(entry);
+        if row < n {
+            let it = items[row];
+            if it.class < totals.len() {
+                // (a + v)^2 = a^2 + v (2 a + v) and (b - v)^2 = b^2 - v (2 b - v).
+                let v = it.weight;
+                let a = left[it.class];
+                let b = totals[it.class] -% a;
+                p = p +% (v as u128) * ((2 *% a +% v) as u128);
+                q = q -% (v as u128) * ((2 *% b -% v) as u128);
+                raise(&mut left, it.class, v);
+                w = w +% v;
+            }
+        }
+        if i >= lo && (seg[i] >> 32) != (entry >> 32) {
+            let sides = Sides { left: p, right: q, left_weight: w, right_weight: whole -% w };
+            let better = offer(&mut best, sides, false);
+            if better {
+                at = i;
+            }
+        }
+    }
+    at
+}
+
+/// The sum of the terms of both sides, class by class.
+fn terms_of(totals: &[u64], left: &[u64], table: &[i64], scale: f64) -> i64
+    requires left.len() == totals.len()
+{
+    let mut s: i64 = 0;
+    for c in 0..totals.len() {
+        s = s +% term(&table, scale, left[c]) +% term(&table, scale, totals[c] -% left[c]);
+    }
+    s
+}
+
+pub fn scan_entropy(
+    items: &[Item],
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+    whole: u64,
+    totals: &[u64],
+    left: &mut [u64],
+    table: &[i64],
+    scale: f64,
+    slack: i64,
+    best: &mut Best,
+) -> usize {
+    let n = items.len();
+    let mut w = begin(&items, &seg[known..seg.len()], missing_left, &mut left);
+    // Whole numbers of at most 2^61, so nothing wraps and nothing is rounded on the way.
+    let mut s = terms_of(&totals, &left, &table, scale);
+    let mut at: usize = 0;
+    for i in 1..hi + 1
+        invariant at <= hi
+        invariant left.len() == totals.len()
+    {
+        let entry = seg[i - 1];
+        let row = row_of(entry);
+        if row < n {
+            let it = items[row];
+            if it.class < totals.len() {
+                let v = it.weight;
+                let a = left[it.class];
+                let b = totals[it.class] -% a;
+                let on = term(&table, scale, a +% v) -% term(&table, scale, a);
+                let off = term(&table, scale, b -% v) -% term(&table, scale, b);
+                s = s +% on +% off;
+                raise(&mut left, it.class, v);
+                w = w +% v;
+            }
+        }
+        if i >= lo && (seg[i] >> 32) != (entry >> 32) {
+            let x = s -% term(&table, scale, w) -% term(&table, scale, whole -% w);
+            if !best.found || x > best.entropy +% slack {
+                best.found = true;
+                best.entropy = x;
+                best.sides = Sides { left: 0, right: 0, left_weight: w, right_weight: whole -% w };
+                at = i;
+            }
+        }
+    }
+    at
+}

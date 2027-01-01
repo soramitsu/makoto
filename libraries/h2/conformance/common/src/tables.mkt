@@ -1,0 +1,170 @@
+// The static and dynamic tables of RFC 7541, section 2.3 and Appendix A.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use lists::add;
+use lists::at;
+use lists::built;
+
+/// The entries of the static table.
+pub const STATIC: usize = 61;
+
+/// The dynamic table: a header list with the newest entry first.
+pub struct Table {
+    pub entries: Vec<u8>,
+    pub most: usize,
+    pub limit: usize,
+}
+
+pub fn table(limit: usize) -> Table uses alloc {
+    let entries: Vec<u8> = vec_new();
+    return Table { entries: entries, most: limit, limit: limit };
+}
+
+pub fn statics() -> Vec<u8> uses alloc {
+    let mut out = writer();
+    add(&mut out, b":authority", b"");
+    add(&mut out, b":method", b"GET");
+    add(&mut out, b":method", b"POST");
+    add(&mut out, b":path", b"/");
+    add(&mut out, b":path", b"/index.html");
+    add(&mut out, b":scheme", b"http");
+    add(&mut out, b":scheme", b"https");
+    add(&mut out, b":status", b"200");
+    add(&mut out, b":status", b"204");
+    add(&mut out, b":status", b"206");
+    add(&mut out, b":status", b"304");
+    add(&mut out, b":status", b"400");
+    add(&mut out, b":status", b"404");
+    add(&mut out, b":status", b"500");
+    add(&mut out, b"accept-charset", b"");
+    add(&mut out, b"accept-encoding", b"gzip, deflate");
+    add(&mut out, b"accept-language", b"");
+    add(&mut out, b"accept-ranges", b"");
+    add(&mut out, b"accept", b"");
+    add(&mut out, b"access-control-allow-origin", b"");
+    add(&mut out, b"age", b"");
+    add(&mut out, b"allow", b"");
+    add(&mut out, b"authorization", b"");
+    add(&mut out, b"cache-control", b"");
+    add(&mut out, b"content-disposition", b"");
+    add(&mut out, b"content-encoding", b"");
+    add(&mut out, b"content-language", b"");
+    add(&mut out, b"content-length", b"");
+    add(&mut out, b"content-location", b"");
+    add(&mut out, b"content-range", b"");
+    add(&mut out, b"content-type", b"");
+    add(&mut out, b"cookie", b"");
+    add(&mut out, b"date", b"");
+    add(&mut out, b"etag", b"");
+    add(&mut out, b"expect", b"");
+    add(&mut out, b"expires", b"");
+    add(&mut out, b"from", b"");
+    add(&mut out, b"host", b"");
+    add(&mut out, b"if-match", b"");
+    add(&mut out, b"if-modified-since", b"");
+    add(&mut out, b"if-none-match", b"");
+    add(&mut out, b"if-range", b"");
+    add(&mut out, b"if-unmodified-since", b"");
+    add(&mut out, b"last-modified", b"");
+    add(&mut out, b"link", b"");
+    add(&mut out, b"location", b"");
+    add(&mut out, b"max-forwards", b"");
+    add(&mut out, b"proxy-authenticate", b"");
+    add(&mut out, b"proxy-authorization", b"");
+    add(&mut out, b"range", b"");
+    add(&mut out, b"referer", b"");
+    add(&mut out, b"refresh", b"");
+    add(&mut out, b"retry-after", b"");
+    add(&mut out, b"server", b"");
+    add(&mut out, b"set-cookie", b"");
+    add(&mut out, b"strict-transport-security", b"");
+    add(&mut out, b"transfer-encoding", b"");
+    add(&mut out, b"user-agent", b"");
+    add(&mut out, b"vary", b"");
+    add(&mut out, b"via", b"");
+    add(&mut out, b"www-authenticate", b"");
+    built(&mut out)
+}
+
+/// The size of the table: 32 more than the bytes of each entry.
+pub fn size(t: &Table) -> usize {
+    let mut total: usize = 0;
+    let mut start: usize = 0;
+    while start < t.entries.len()
+        decreases t.entries.len() - start
+    {
+        let f = at(&t.entries, start);
+        total += f.end - start + 28;
+        start = f.end;
+    }
+    total
+}
+
+/// The bytes of the newest entries that fit in `room`.
+fn fitting(t: &Table, room: usize) -> usize {
+    let mut total: usize = 0;
+    let mut start: usize = 0;
+    while start < t.entries.len()
+        decreases t.entries.len() - start
+    {
+        let f = at(&t.entries, start);
+        total += f.end - start + 28;
+        if total > room { return start; }
+        start = f.end;
+    }
+    start
+}
+
+/// Change the size limit. False when it is above the agreed one.
+pub fn resize(t: &mut Table, most: usize) -> bool uses alloc {
+    if most > t.limit { return false; }
+    t.most = most;
+    let mut left = writer();
+    let keep = fitting(&t, most);
+    put(&mut left, &t.entries[0..keep]);
+    let entries = built(&mut left);
+    let prior = mem_replace(&mut t.entries, entries);
+    true
+}
+
+/// Insert an entry. One larger than the table empties it.
+pub fn insert(t: &mut Table, name: &[u8], value: &[u8]) uses alloc {
+    let need = name.len() + value.len() + 32;
+    let mut next = writer();
+    if need <= t.most {
+        add(&mut next, &name, &value);
+        let keep = fitting(&t, t.most - need);
+        put(&mut next, &t.entries[0..keep]);
+    }
+    let entries = built(&mut next);
+    let prior = mem_replace(&mut t.entries, entries);
+}
+
+/// The start of entry `index` of a list, or its length when there is none.
+pub fn entry(list: &[u8], index: usize) -> usize {
+    let mut start: usize = 0;
+    for i in 0usize..index {
+        if start >= list.len() { return list.len(); }
+        let f = at(&list, start);
+        start = f.end;
+    }
+    start
+}
+
+/// The first entry with this name, and with this value too if `whole`. Entries
+/// count from 1. 0 means that there is none.
+pub fn find(list: &[u8], name: &[u8], value: &[u8], whole: bool) -> usize {
+    let mut index: usize = 0;
+    let mut start: usize = 0;
+    while start < list.len()
+        decreases list.len() - start
+    {
+        let f = at(&list, start);
+        index += 1;
+        if equal(&list[f.name..f.value], &name) && (!whole || equal(&list[f.value..f.end], &value)) { return index; }
+        start = f.end;
+    }
+    0
+}

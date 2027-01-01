@@ -18,7 +18,7 @@ sh formal/native/release/controls.sh length_read "$checked" "$core"
 The first two commands use jq, xxd and shasum. The Lean command also
 uses the toolchain pinned in `formal/lean`. The last two require an image
 with the checked layout. The standalone driver snapshots the input
-pair, runs the [Core verifier](../core_verify.py) for
+pair, runs the [Core verifier](../core_verify.sh) for
 `payload::read_word`, and checks the prefix callers against the same
 pair. The Core verifier and its solver prerequisites are still required.
 

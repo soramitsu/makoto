@@ -1,0 +1,75 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_select_likelihood::{Family, Search};
+use ml_select_transform::Transform;
+
+/// Power transformations, which make a skewed column more like a normal distribution. Each column
+/// has one parameter `lambda`, chosen by maximum likelihood. The two families of transformations are
+/// defined at `ml_select_likelihood::Family`.
+///
+/// The result is neither centred nor scaled. Pass it on to `ml_select_scaling::standard`.
+
+/// A power transformation of each column.
+pub struct Power {
+    pub family: Family,
+    pub lambda: Vec<f64>,
+    pub search: Vec<Search>,
+}
+
+/// Find the lambda of each column that maximizes the likelihood of the values in some rows, under
+/// a normal distribution of the transformed values with any mean and variance. With `y` the
+/// transformed values, `V` their variance with divisor `n`, and `s` the mean of `ln x` (Box and
+/// Cox) or of `sign(x) ln(1 + |x|)` (Yeo and Johnson), the log-likelihood is
+///
+///     L(lambda) = -n/2 ln V(lambda) + (lambda - 1) n s
+///
+/// up to a constant, and the equation solved is `L'(lambda) = 0`, which says
+///
+///     Cov(y, dy/dlambda) = s V.
+///
+/// For a column with two different values `L` is strictly concave and has a maximum, so the
+/// equation has one solution. An interval around it is found by doubling steps from 1 and
+/// narrowed by the rule of false position (Illinois), with a bisection when that is slow.
+///
+/// Missing values are left out. `Error::Domain` for an infinity, a row that `x` does not have, a
+/// column without any value, and for `BoxCox` a value that is not above 0.
+pub fn power(x: &Matrix, rows: &[usize], family: Family) -> Result<Power, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.lambda.len() == x.cols && p.search.len() == x.cols,
+        Err(_) => true,
+    };
+
+/// The transformed value of one number. NaN for an infinity, and in `BoxCox` for a number that is
+/// not above 0.
+pub fn forward(family: Family, lambda: f64, x: f64) -> f64;
+
+/// The number whose transformed value is `y`, and NaN when there is none. For an infinity it is the
+/// limit, if the transformed values have no bound on that side, and else a NaN.
+///
+/// `forward` and `backward` are within 2.5 units in the last place of the exact values, tested for
+/// lambda from -3 to 5 and 40.
+pub fn backward(family: Family, lambda: f64, y: f64) -> f64;
+
+/// The transformation with parameters from elsewhere.
+pub fn with_lambda(family: Family, lambda: &[f64]) -> Result<Power, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.lambda.len() == lambda.len() && p.search.len() == lambda.len(),
+        Err(_) => true,
+    };
+
+// `transform` of `Power` gives `Error::Domain` for an infinity, and in `BoxCox` for a present value
+// that is not above 0, also in rows that `power` did not see.
+
+impl Power {
+    /// The values before the transformation. A value to which no number is transformed becomes
+    /// NaN: the ranges are bounded on one side unless lambda is 0, or from 0 to 2 for `YeoJohnson`.
+    /// `Error::Domain` for an infinity.
+    pub fn invert(&self, y: &Matrix) -> Result<Matrix, Error>
+        uses alloc
+        ensures match result {
+            Ok(r) => shaped(r, y.rows as int, y.cols as int),
+            Err(_) => true,
+        };
+}

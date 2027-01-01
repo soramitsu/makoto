@@ -1,0 +1,459 @@
+use learn_minimize_big_envelope::Interval;
+use learn_minimize_big_int::{abs, bits, max, min, nth, pow2, round};
+use learn_minimize_big_path::raise;
+use learn_minimize_big_run::{admit, input, probe, range, value};
+use learn_minimize_big_shared::{add, lost, same};
+use learn_minimize_big_system::{
+    System,
+    cell,
+    couple,
+    demand,
+    near,
+    place_cell,
+    refine,
+    soften,
+    system,
+};
+
+/// How a descent with unit differences ended.
+#[derive(Copy)]
+enum Newton {
+    Done,
+    /// Mixed curvature kept it from converging.
+    Mixed,
+    /// Its derivatives did not describe the cost.
+    Blurred,
+}
+
+/// The rises after one step along an axis in the direction `sign` and in the opposite one.
+#[derive(Copy)]
+struct Side {
+    sign: BigInt,
+    near: BigInt,
+    other: Option<BigInt>,
+}
+
+/// The pairs of axes that interact. None are known before the first derivatives.
+struct Pairs {
+    known: bool,
+    list: Vec<(usize, usize)>,
+}
+
+/// The point that derivatives describe, and the distance between its neighbors along each axis.
+/// No spans means 1 everywhere.
+struct Center {
+    origin: Vec<BigInt>,
+    base: BigInt,
+    spans: Vec<BigInt>,
+}
+
+fn span(c: &Center, i: usize) -> BigInt {
+    if i < c.spans.len() { c.spans[i] } else { 1 }
+}
+
+/// The rise after `k` steps along axis `i`, which is coordinate `j`.
+fn rise<O: Objective>(r: &mut Run, o: &mut O, c: &Center, i: usize, j: usize, k: BigInt) -> Result<
+    BigInt,
+    Halt,
+>
+    uses io, alloc
+{
+    let mut x = same(&c.origin)?;
+    raise(&mut x, j, span(&c, i) * k)?;
+    let at = probe(&mut r, &mut o, x)?;
+    let y = value(&r, at)?;
+    Ok(y - c.base)
+}
+
+fn legal(w: Interval, x: BigInt) -> bool {
+    w.lo <= x && x <= w.hi
+}
+
+/// Measure along axis `i` and write its curvature and slope. Nothing when the axis has no room.
+fn along_axis<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    c: &Center,
+    i: usize,
+    j: usize,
+    fine: bool,
+    s: &mut System,
+) -> Result<Option<Side>, Halt>
+    uses io, alloc
+{
+    let w = range(&r, j)?;
+    let x: BigInt = nth(&c.origin, j);
+    let d: BigInt = span(&c, i);
+    // One-sided next to a bound.
+    let sign: BigInt = if legal(w, x + d) { 1 } else { -1 };
+    let near = rise(&mut r, &mut o, &c, i, j, sign)?;
+    if legal(w, x - d * sign) {
+        let other = rise(&mut r, &mut o, &c, i, j, -sign)?;
+        let mut slope: BigInt = (near - other) * 6;
+        let mut bend: BigInt = (near + other) * 12;
+        if fine && legal(w, x + d * 2) && legal(w, x - d * 2) {
+            let far = rise(&mut r, &mut o, &c, i, j, 2 * sign)?;
+            let back = rise(&mut r, &mut o, &c, i, j, -2 * sign)?;
+            slope = (near - other) * 8 - (far - back);
+            bend = (near + other) * 16 - (far + back);
+        }
+        demand(&mut s, i, -slope * sign);
+        place_cell(&mut s, i, i, bend);
+        return Ok(Some(Side { sign: sign, near: near, other: Some(other) }));
+    }
+    if legal(w, x + d * 2 * sign) {
+        let far = rise(&mut r, &mut o, &c, i, j, 2 * sign)?;
+        let bend: BigInt = far - near * 2;
+        demand(&mut s, i, (bend * 6 - near * 12) * sign);
+        place_cell(&mut s, i, i, bend * 12);
+        return Ok(Some(Side { sign: sign, near: near, other: None }));
+    }
+    Ok(None)
+}
+
+/// What a joint step along two axes adds to their separate rises `p` and `q`. `m` and `n` are the
+/// numbers of steps.
+fn mixed<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    c: &Center,
+    axes: &[usize],
+    i: usize,
+    j: usize,
+    m: BigInt,
+    n: BigInt,
+    alone: BigInt,
+) -> Result<BigInt, Halt>
+    uses io, alloc
+{
+    if i >= axes.len() || j >= axes.len() {
+        return Err(lost());
+    }
+    let mut x = same(&c.origin)?;
+    raise(&mut x, axes[i], span(&c, i) * m)?;
+    raise(&mut x, axes[j], span(&c, j) * n)?;
+    let k = probe(&mut r, &mut o, x)?;
+    let y = value(&r, k)?;
+    Ok(y - c.base - alone)
+}
+
+/// Measure how axes `i` and `j` interact and write it. True if they do.
+fn pair<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    c: &Center,
+    axes: &[usize],
+    i: usize,
+    j: usize,
+    a: Side,
+    b: Side,
+    fine: bool,
+    s: &mut System,
+) -> Result<bool, Halt>
+    uses io, alloc
+{
+    let one = mixed(&mut r, &mut o, &c, &axes, i, j, a.sign, b.sign, a.near + b.near)?;
+    let mut twist: BigInt = one * 12;
+    if fine {
+        if let Some(p) = a.other {
+            if let Some(q) = b.other {
+                let two = mixed(&mut r, &mut o, &c, &axes, i, j, -a.sign, -b.sign, p + q)?;
+                twist = (twist + two * 12) / 2;
+            }
+        }
+    }
+    // Over a wide region even independent coordinates leave a trace of rounding.
+    let bends: BigInt = abs(cell(&s, i, i) * cell(&s, j, j));
+    if twist == 0 || (c.spans.len() > 0 && ((twist * twist) << 40) < bends) {
+        return Ok(false);
+    }
+    if a.sign != b.sign {
+        twist = -twist;
+    }
+    couple(&mut s, i, j, twist);
+    Ok(true)
+}
+
+/// Every pair of `d` axes.
+fn all_pairs(d: usize) -> Result<Vec<(usize, usize)>, Halt>
+    uses alloc
+{
+    let mut out: Vec<(usize, usize)> = vec_new();
+    for i in 0..d {
+        for j in i + 1..d {
+            add(&mut out, (i, j))?;
+        }
+    }
+    Ok(out)
+}
+
+/// A matrix of second derivatives and the slope to cancel, both times 12 and in units of `spans`,
+/// or of one without spans. Unit differences cost least. The fine version adds points so that
+/// third and fourth derivatives along an axis cause no error, which matters where a steep valley
+/// bends.
+fn derivatives<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    axes: &[usize],
+    pairs: &mut Pairs,
+    fine: bool,
+    spans: &[BigInt],
+) -> Result<Option<System>, Halt>
+    uses io, alloc
+{
+    let base = value(&r, from)?;
+    let origin = input(&r, from)?;
+    let c: Center = Center { origin: origin, base: base, spans: same(&spans)? };
+    let mut s = system(axes.len())?;
+    let mut sides: Vec<Side> = vec_new();
+    for i in 0..axes.len() {
+        let one = along_axis(&mut r, &mut o, &c, i, axes[i], fine, &mut s)?;
+        match one {
+            Some(x) => {
+                add(&mut sides, x)?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    if !pairs.known {
+        pairs.list = all_pairs(axes.len())?;
+        pairs.known = true;
+    }
+    let mut coupled: Vec<(usize, usize)> = vec_new();
+    for k in 0..pairs.list.len() {
+        if k >= pairs.list.len() {
+            return Err(lost());
+        }
+        let (i, j) = pairs.list[k];
+        if i >= sides.len() || j >= sides.len() {
+            return Err(lost());
+        }
+        let acts = pair(&mut r, &mut o, &c, &axes, i, j, sides[i], sides[j], fine, &mut s)?;
+        if acts {
+            add(&mut coupled, (i, j))?;
+        }
+    }
+    // Coordinates that do not interact here are assumed independent.
+    pairs.list = coupled;
+    Ok(Some(s))
+}
+
+/// Limit the region along every axis to a quarter of the last step.
+fn narrow(r: &Run, from: usize, axes: &[usize], spans: &mut [BigInt]) -> Result<(), Halt>
+    uses alloc
+{
+    let x = input(&r, from)?;
+    for i in 0..axes.len() {
+        let j: usize = axes[i];
+        let w = range(&r, j)?;
+        if i < spans.len() {
+            let t: BigInt = nth(&x, j);
+            // Leave room for two points on one side.
+            let room: BigInt = max(t - w.lo, w.hi - t) >> 1;
+            spans[i] = min((abs(spans[i]) >> 2) + 1, max(room, 1));
+        }
+    }
+    Ok(())
+}
+
+fn widest(spans: &[BigInt]) -> u64 {
+    let mut most: u64 = 0;
+    for i in 0..spans.len() {
+        let b: u64 = bits(spans[i]);
+        if b > most {
+            most = b;
+        }
+    }
+    most
+}
+
+/// The steps from a solution in fractions of the spans.
+fn unfold(step: &[BigInt], k: u64, spans: &mut [BigInt]) {
+    for i in 0..spans.len() {
+        spans[i] = round(nth(&step, i) * spans[i], pow2(k));
+    }
+}
+
+/// Move from observation `from` by `step` and measure there.
+fn advance<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    axes: &[usize],
+    step: &[BigInt],
+) -> Result<usize, Halt>
+    uses io, alloc
+{
+    let mut x = input(&r, from)?;
+    for i in 0..axes.len() {
+        raise(&mut x, axes[i], nth(&step, i))?;
+    }
+    admit(&r, &mut x)?;
+    probe(&mut r, &mut o, x)
+}
+
+/// The first distance along each axis.
+fn distances(r: &Run, start: usize, axes: &[usize]) -> Result<Vec<BigInt>, Halt>
+    uses alloc
+{
+    let here = input(&r, r.best)?;
+    let there = input(&r, start)?;
+    let mut spans: Vec<BigInt> = vec_new();
+    for i in 0..axes.len() {
+        add(&mut spans, nth(&here, axes[i]) - nth(&there, axes[i]))?;
+    }
+    Ok(spans)
+}
+
+fn solved(s: &System) -> Result<Option<Vec<BigInt>>, Halt>
+    uses alloc
+{
+    let first = near(&s, true)?;
+    match first {
+        Some(x) => Ok(Some(x)),
+        None => soften(&s),
+    }
+}
+
+pub fn broad<O: Objective>(r: &mut Run, o: &mut O, start: usize, axes: &[usize]) -> Result<
+    bool,
+    Halt,
+> {
+    if axes.len() == 0 {
+        return Ok(false);
+    }
+    let first: usize = r.best;
+    let mut spans = distances(&r, start, &axes)?;
+    let mut pairs: Pairs = Pairs { known: false, list: vec_new() };
+    for _ in 0..12u32 {
+        let from: usize = r.best;
+        narrow(&r, from, &axes, &mut spans)?;
+        let found = derivatives(&mut r, &mut o, from, &axes, &mut pairs, false, &spans)?;
+        let mut s: System = match found {
+            Some(s) => s,
+            None => {
+                break;
+            }
+        };
+        // Solve in fractions of the spans.
+        let k: u64 = widest(&spans);
+        refine(&mut s, k);
+        let step = solved(&s)?;
+        match step {
+            Some(t) => {
+                unfold(&t, k, &mut spans);
+            }
+            None => {
+                break;
+            }
+        }
+        advance(&mut r, &mut o, from, &axes, &spans)?;
+        if r.best == from {
+            break;
+        }
+    }
+    Ok(r.best != first)
+}
+
+/// A cost rounded to an integer can bend by one or two between neighbors for no other reason.
+fn level(s: &System) -> bool {
+    for i in 0..s.size {
+        if abs(cell(&s, i, i)) > 36 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_some(x: &Option<Vec<BigInt>>) -> bool {
+    match x {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Steps may go uphill twice in a row, which curved valleys require.
+fn descend<O: Objective>(r: &mut Run, o: &mut O, axes: &[usize], damped: bool) -> Result<
+    Newton,
+    Halt,
+>
+    uses io, alloc
+{
+    let start: usize = r.best;
+    let mut from: usize = start;
+    let mut pairs: Pairs = Pairs { known: false, list: vec_new() };
+    let mut uphill: u32 = 0;
+    let mut mixed: bool = false;
+    let units: Vec<BigInt> = vec_new();
+    for _ in 0..24u32 {
+        let found = derivatives(&mut r, &mut o, from, &axes, &mut pairs, !damped, &units)?;
+        let s: System = match found {
+            Some(s) => s,
+            None => {
+                break;
+            }
+        };
+        if damped && level(&s) {
+            return Ok(Newton::Blurred);
+        }
+        let first = near(&s, true)?;
+        let definite: bool = is_some(&first);
+        if !definite {
+            mixed = true;
+        }
+        let step: Option<Vec<BigInt>> = if definite {
+            first
+        } else if damped {
+            soften(&s)?
+        } else {
+            near(&s, false)?
+        };
+        let t: Vec<BigInt> = match step {
+            Some(t) => t,
+            None => {
+                break;
+            }
+        };
+        let before: usize = r.best;
+        let next = advance(&mut r, &mut o, from, &axes, &t)?;
+        if next == from {
+            return Ok(if definite && from == r.best { Newton::Done } else { Newton::Mixed });
+        }
+        if r.best == before {
+            uphill = uphill +% 1;
+            if uphill > 2 {
+                if damped && r.best == start {
+                    return Ok(Newton::Blurred);
+                }
+                break;
+            }
+        } else {
+            uphill = 0;
+        }
+        from = next;
+    }
+    Ok(if mixed { Newton::Mixed } else { Newton::Done })
+}
+
+pub fn newton<O: Objective>(r: &mut Run, o: &mut O, start: usize, axes: &[usize]) -> Result<
+    (),
+    Halt,
+> {
+    if axes.len() == 0 {
+        return Ok(());
+    }
+    let end = descend(&mut r, &mut o, &axes, true)?;
+    match end {
+        Newton::Done => {}
+        Newton::Mixed => {
+            descend(&mut r, &mut o, &axes, false)?;
+        }
+        Newton::Blurred => {
+            broad(&mut r, &mut o, start, &axes)?;
+        }
+    }
+    Ok(())
+}

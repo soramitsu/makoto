@@ -1,0 +1,251 @@
+use cmd_bench::{sample, summarize};
+use cmd_host::status;
+use cmd_value::{put_float, put_key, put_list, put_map, put_text, put_uint};
+use ml_vec::push;
+
+fn best(pool: &[Candidate]) -> f64 {
+    let mut low = 1.0 / 0.0;
+    for i in 0..pool.len() {
+        let score = f64_from_bits(pool[i].score);
+        if score < low {
+            low = score;
+        }
+    }
+    low
+}
+
+/// The candidates whose score is at most `band` times the best one, in their order. Each is
+/// compared with the best, so that a chain of near ties cannot widen the band.
+fn within(pool: &[Candidate], band: f64) -> Result<Vec<Candidate>, Error>
+    uses alloc
+{
+    let limit = best(&pool) * band;
+    let mut out: Vec<Candidate> = vec_new();
+    for i in 0..pool.len() {
+        if f64_from_bits(pool[i].score) <= limit {
+            push(&mut out, pool[i])?;
+        }
+    }
+    Ok(out)
+}
+
+fn attempts(pool: &[Candidate]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..pool.len() {
+        push(&mut out, pool[i].attempt)?;
+    }
+    Ok(out)
+}
+
+fn runs(pool: &[Candidate], tie: bool) -> Result<Result<Vec<Candidate>, Vec<u8>>, Error>
+    uses io, alloc
+{
+    let n: usize = pool.len();
+    for round in 0..CONFIRMATIONS {
+        let reverse = round % 2 == 1;
+        for j in 0..n {
+            let k = if reverse { n - 1 - j } else { j };
+            let failed = sample(pool[k].build, reverse, tie)?;
+            match failed {
+                Some(reason) => {
+                    return Ok(Err(reason));
+                }
+                None => {}
+            }
+        }
+    }
+    let mut out: Vec<Candidate> = vec_new();
+    for i in 0..n {
+        let ratio = summarize(pool[i].build, tie)?;
+        match ratio {
+            Ok(x) => {
+                let c = pool[i];
+                push(
+                    &mut out,
+                    Candidate {
+                        attempt: c.attempt,
+                        build: c.build,
+                        score: f64_to_bits(1.0 / f64_from_bits(x)),
+                        speedup: if tie { c.speedup } else { x },
+                    },
+                )?;
+            }
+            Err(reason) => {
+                return Ok(Err(reason));
+            }
+        }
+    }
+    Ok(Ok(out))
+}
+
+pub fn confirm(pool: &[Candidate], tie: bool) -> Result<Result<Vec<Candidate>, Vec<u8>>, Error> {
+    let done = runs(&pool, tie);
+    match done {
+        Ok(r) => {
+            return Ok(r);
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            return Err(Error::Io(-5));
+        }
+    }
+}
+
+pub fn finalists(pool: &[Candidate]) -> Result<Vec<Candidate>, Error> {
+    let done = within(&pool, SCREEN_BAND);
+    match done {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+/// Tell the user about the next stage.
+fn tell(before: &[u8], n: usize, after: &[u8], total: usize, end: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&before);
+    b.uint(n as u64);
+    b.text(&after);
+    if total > 0 {
+        b.uint(total as u64);
+    }
+    b.text(&end);
+    let line = b.finish()?;
+    status(&line)
+}
+
+pub fn announce(finalists: usize, pool: usize) -> Result<(), Error> {
+    let done = tell("Confirming ", finalists, " of ", pool, " distinct libraries");
+    match done {
+        Ok(_) => {
+            return Ok(());
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            return Err(Error::Io(-5));
+        }
+    }
+}
+
+fn choose(pool: &[Candidate], tie_rows: u64, told: bool) -> Result<Result<Choice, Vec<u8>>, Error>
+    uses io, alloc
+{
+    let chosen = finalists(&pool)?;
+    if told {
+        announce(chosen.len(), pool.len())?;
+    }
+    let confirmed = confirm(&chosen, false)?;
+    let scores = match confirmed {
+        Ok(v) => v,
+        Err(reason) => {
+            return Ok(Err(reason));
+        }
+    };
+    let mut left = within(&scores, if tie_rows > 0 { TIE_BAND } else { PRIMARY_BAND })?;
+    let first = attempts(&chosen)?;
+    let second = attempts(&left)?;
+    if tie_rows > 0 && left.len() > 1 {
+        if told {
+            tell("Comparing ", left.len(), " contenders on tie inputs", 0, "")?;
+        }
+        let again = confirm(&left, true)?;
+        match again {
+            Ok(v) => {
+                left = within(&v, TIE_BAND)?;
+            }
+            Err(reason) => {
+                return Ok(Err(reason));
+            }
+        }
+    }
+    if left.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let choice = Choice {
+        attempt: left[0].attempt,
+        speedup: left[0].speedup,
+        finalists: first,
+        contenders: second,
+    };
+    Ok(Ok(choice))
+}
+
+pub fn select(pool: &[Candidate], tie_rows: u64, told: bool) -> Result<
+    Result<Choice, Vec<u8>>,
+    Error,
+> {
+    let done = choose(&pool, tie_rows, told);
+    let choice = match done {
+        Ok(c) => c,
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            if e == Error::Domain {
+                return Err(Error::Domain);
+            }
+            return Err(Error::Io(-5));
+        }
+    };
+    Ok(choice)
+}
+
+fn put_attempts(b: &mut Buffer, key: &[u8], v: &[usize])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, &key);
+    put_list(&mut b, v.len());
+    for i in 0..v.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_uint(&mut b, v[i] as u64);
+    }
+}
+
+fn put_float_at(b: &mut Buffer, key: &[u8], x: f64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, &key);
+    put_float(&mut b, f64_to_bits(x));
+}
+
+fn put_uint_at(b: &mut Buffer, key: &[u8], n: u64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, &key);
+    put_uint(&mut b, n);
+}
+
+fn put_text_at(b: &mut Buffer, key: &[u8], s: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, &key);
+    put_text(&mut b, &s);
+}
+
+pub fn put_rule(b: &mut Buffer, c: &Choice, tie_rows: u64) {
+    put_map(&mut b, 12);
+    put_float_at(&mut b, "confirmation_band", if tie_rows > 0 { TIE_BAND } else { PRIMARY_BAND });
+    put_uint_at(&mut b, "confirmation_runs", CONFIRMATIONS as u64);
+    put_attempts(&mut b, "contenders", &c.contenders);
+    put_attempts(&mut b, "finalists", &c.finalists);
+    put_text_at(&mut b, "method", "native-paired-v2");
+    put_text_at(&mut b, "order", "alternating forward and reverse");
+    put_float_at(&mut b, "screen_band", SCREEN_BAND);
+    put_uint_at(&mut b, "screen_runs", 3);
+    put_float_at(&mut b, "tie_band", TIE_BAND);
+    put_text_at(&mut b, "tie_break", "earliest representative within the final latency band");
+    put_uint_at(&mut b, "tie_rows", tie_rows);
+    put_uint_at(&mut b, "tie_runs", CONFIRMATIONS as u64);
+}

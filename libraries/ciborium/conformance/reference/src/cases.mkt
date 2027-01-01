@@ -1,0 +1,205 @@
+// All inputs, in groups.
+use job::Job;
+use job::input;
+use job::report;
+use job::add;
+use cbor_model::put_byte;
+use cbor_model::put_head;
+use cbor_model::put_wide;
+use draws::Draws;
+use draws::below;
+use draws::power;
+use draws::chance;
+
+const SEED: u32 = 20261218;
+const RANDOM: usize = 4000;
+// One of the values "u" and "n" of 24 to 2**64 choices. All are drawn first.
+fn integer(r: &mut Draws, out: &mut Vec<u8>, major: u8) uses alloc {
+    let mut drawn = [0u64; 5];
+    drawn[0] = below(&mut r, 24) as u64;
+    if major == 0 {
+        drawn[1] = below(&mut r, 256) as u64;
+        drawn[2] = below(&mut r, 65536) as u64;
+        drawn[3] = power(&mut r, 32);
+        drawn[4] = power(&mut r, 64);
+        let i = below(&mut r, 5);
+        put_head(&mut out, 0, drawn[i]);
+        return;
+    }
+    drawn[1] = below(&mut r, 65536) as u64;
+    drawn[2] = power(&mut r, 64);
+    let i = below(&mut r, 3);
+    put_head(&mut out, 1, drawn[i]);
+}
+
+const LETTERS: [u8; 5] = b"aZ09-";
+const SIZES: [usize; 5] = [0, 1, 5, 24, 40];
+
+fn string(r: &mut Draws, out: &mut Vec<u8>) uses alloc {
+    let size = SIZES[below(&mut r, 5)];
+    put_head(&mut out, 2, size as u64);
+    for _i in 0usize..size {
+        let byte = below(&mut r, 256);
+        put_byte(&mut out, byte as u8);
+    }
+}
+
+fn text(r: &mut Draws, out: &mut Vec<u8>) uses alloc {
+    let count = below(&mut r, 8);
+    let mut data: Vec<u8> = vec_new();
+    for _i in 0usize..count {
+        let k = below(&mut r, 8);
+        if k < 5 { put_byte(&mut data, LETTERS[k]); }
+        if k == 5 { add(&mut data, b"\xc3\xa9"); }
+        if k == 6 { add(&mut data, b"\xe6\xb0\xb4"); }
+        if k == 7 { add(&mut data, b"\xf0\x9f\x98\x80"); }
+    }
+    put_head(&mut out, 3, data.len() as u64);
+    add(&mut out, &data);
+}
+
+// A random value in its shortest encoding. The innermost level has no arrays
+// or maps.
+fn random_value(r: &mut Draws, out: &mut Vec<u8>, levels: usize) uses alloc
+    decreases levels
+{
+    if levels == 0 { return; }
+    let kind = below(&mut r, if levels > 1 { 9 } else { 7 });
+    if kind < 2 { integer(&mut r, &mut out, kind as u8); }
+    if kind == 2 { string(&mut r, &mut out); }
+    if kind == 3 { text(&mut r, &mut out); }
+    if kind >= 4 && kind <= 6 {
+        let simple = below(&mut r, 3);
+        put_byte(&mut out, 244 + simple as u8);
+    }
+    if kind < 7 { return; }
+    let count = below(&mut r, 5);
+    put_head(&mut out, kind as u8 - 3, count as u64);
+    let mut from = [0usize; 5];
+    let mut to = [0usize; 5];
+    for i in 0usize..count {
+        if kind == 8 {
+            let mut key: Vec<u8> = vec_new();
+            random_value(&mut r, &mut key, levels - 1);
+            from[i] = out.len();
+            // One key in ten is an earlier one again.
+            if chance(&mut r, 10) && i > 0 {
+                let k = below(&mut r, i);
+                for j in from[k]..to[k] {
+                    let byte = out[j];
+                    put_byte(&mut out, byte);
+                }
+            } else { add(&mut out, &key); }
+            to[i] = out.len();
+        }
+        random_value(&mut r, &mut out, levels - 1);
+    }
+}
+
+const WIDTHS: [usize; 5] = [0, 1, 2, 4, 8];
+
+// The same value with 15 in 100 heads of any width that fits.
+fn random_encode(r: &mut Draws, value: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut at: usize = 0;
+    while at < value.len()
+        decreases value.len() - at
+    {
+        let h = cbor_model::head(&value, at, false);
+        if h.status != cbor_model::OK { return; }
+        at = h.next;
+        if h.major == 7 { put_byte(&mut out, value[at - 1]); }
+        else {
+            let first: usize = if h.value < 24 { 0 } else if h.value < 256 { 1 } else if h.value < 65536 { 2 } else if h.value < 4294967296 { 3 } else { 4 };
+            let mut pick = first;
+            if !chance(&mut r, 85) { pick = first + below(&mut r, 5 - first); }
+            put_wide(&mut out, h.major, h.value, WIDTHS[pick]);
+        }
+        if h.major == 2 || h.major == 3 {
+            for _i in 0u64..h.value {
+                put_byte(&mut out, value[at]);
+                at += 1;
+            }
+        }
+    }
+}
+
+// Flip a bit, cut the end off, insert a byte, append one or replace one.
+fn mutate(job: &mut Job, r: &mut Draws, data: &[u8]) uses io, alloc
+    requires data.len() > 0
+{
+    let edit = below(&mut r, 5);
+    let mut out: Vec<u8> = vec_new();
+    if edit == 1 {
+        let size = below(&mut r, data.len());
+        add(&mut out, &data[0..size]);
+    } else if edit == 2 {
+        let at = below(&mut r, data.len() + 1);
+        let new = below(&mut r, 256);
+        add(&mut out, &data[0..at]);
+        put_byte(&mut out, new as u8);
+        add(&mut out, &data[at..data.len()]);
+    } else { add(&mut out, &data); }
+    if edit == 0 {
+        let at = below(&mut r, data.len());
+        let bit = below(&mut r, 8);
+        out[at] = out[at] ^ (1u8 << (bit as u32));
+    }
+    if edit == 3 {
+        let new = below(&mut r, 256);
+        put_byte(&mut out, new as u8);
+    }
+    if edit == 4 {
+        let new = below(&mut r, 256);
+        let at = below(&mut r, data.len());
+        out[at] = new as u8;
+    }
+    input(&mut job, &out);
+}
+
+fn randoms(job: &mut Job) uses io, alloc {
+    let mut r = draws::draws(SEED);
+    let mut values: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let fits = vec_try_reserve(&mut ends, RANDOM);
+    if !fits { return; }
+    for _i in 0usize..RANDOM {
+        random_value(&mut r, &mut values, 5);
+        vec_push(&mut ends, values.len());
+    }
+    for mutated in 0usize..2 {
+        let mut start: usize = 0;
+        for i in 0usize..RANDOM {
+            let mut data: Vec<u8> = vec_new();
+            random_encode(&mut r, &values[start..ends[i]], &mut data);
+            if mutated == 0 { input(&mut job, &data); } else { mutate(&mut job, &mut r, &data); }
+            start = ends[i];
+        }
+        if mutated == 0 { report(&mut job, b"random"); } else { report(&mut job, b"random-mutated"); }
+    }
+}
+
+/// Write the records or the answers, and the counts on standard error. False
+/// if the reference disagrees with a published example.
+pub fn write(records: bool) -> bool uses io, alloc {
+    let mut job = job::job(records);
+    published::appendix(&mut job);
+    report(&mut job, b"rfc8949-appendix-a");
+    published::outside(&mut job);
+    report(&mut job, b"rfc8949-appendix-a-refused");
+    published::gateways(&mut job);
+    report(&mut job, b"gateway-known-answers");
+    malformed::all(&mut job);
+    report(&mut job, b"malformed");
+    wide::maps(&mut job);
+    report(&mut job, b"wide-maps");
+    job.use_as = job::PREFIXES;
+    published::appendix(&mut job);
+    published::gateways(&mut job);
+    report(&mut job, b"truncated-prefixes");
+    job.use_as = job::WHOLE;
+    randoms(&mut job);
+    job.use_as = job::GATEWAY;
+    published::gateways(&mut job);
+    report(&mut job, b"gateway-limits");
+    !job.wrong
+}

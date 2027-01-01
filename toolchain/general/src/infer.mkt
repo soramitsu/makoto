@@ -1,0 +1,493 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+use agree::type_of;
+use agree::give;
+
+// Type inference for one body or clause. The walk needs no stack: a node is
+// entered, its children are visited in evaluation order, and it is left. The
+// parent hears after each child, when the next one may depend on it.
+
+fn never(m: &[usize], n: usize) -> bool { return types::tag(&m, type_of(&m, n)) == types::NEVER; }
+
+// The loop around a node, within the same body.
+pub fn around(m: &[usize], n: usize) -> usize {
+    let mut at: usize = tree::up(&m, n);
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = tree::kind(&m, at);
+        if kind == tree::WHILE || kind == tree::LOOP || kind == tree::FOR { return at; }
+        if kind >= tree::FN { return 0; }
+        at = tree::up(&m, at);
+    }
+    return 0;
+}
+
+// Whether a statement may stand in the context `outer` around it. In a
+// specification that is not a proof there are only bindings and a value.
+fn placed(m: &mut [usize], n: usize, kind: usize, outer: usize) {
+    let logic: bool = tree::has(outer, mode::SPEC);
+    let proving: bool = tree::has(outer, mode::PROOF);
+    let mut fine: bool = !logic;
+    if kind == tree::LET { fine = true; }
+    if kind == tree::EVALUATE { fine = !logic || proving || get(&m, n, tree::A) == 2; }
+    if kind == tree::PROOF || kind == tree::ASSERT { fine = !logic || proving; }
+    if tree::has(outer, mode::CONSTANT) && (kind != tree::EVALUATE || get(&m, n, tree::A) != 2) { fine = false; }
+    if kind == tree::ASSUME { blame(&mut m, faults::UNSUPPORTED, n); }
+    if !fine { blame(&mut m, faults::CONTEXT, n); }
+}
+
+fn statement(m: &mut [usize], n: usize, kind: usize, outer: usize) {
+    placed(&mut m, n, kind, outer);
+    let open: usize = global(&m, arena::VARIABLES);
+    if kind == tree::WHILE || kind == tree::LOOP || kind == tree::FOR {
+        let part1: usize = local::mark(&m);
+        put(&mut m, n, tree::INFO, part1);
+        put(&mut m, n, tree::D, open);
+        if tree::part(&m, tree::part(&m, n, tree::CLAUSES), tree::DECREASES) == 0 && kind != tree::FOR { blame(&mut m, faults::MEASURE, n); }
+        return;
+    }
+    put(&mut m, n, tree::INFO, open);
+}
+
+// End the inference of an expression that began when `mark` was the last
+// variable.
+pub fn settle(m: &mut Vec<usize>, mark: usize) {
+    let lost: usize = types::close(&mut m, mark);
+    if lost != 0 { arena::fail(&mut m, faults::OPEN_TYPE, lost); }
+}
+
+fn arm(m: &mut Vec<usize>, n: usize) uses alloc {
+    let up: usize = tree::up(&m, n);
+    let place: usize = tree::first(&m, up);
+    let mark: usize = local::mark(&m);
+    let mut flags: usize = 0;
+    if mode::logic(&m, n) { flags = local::GHOST | local::LOGICAL; }
+    put(&mut m, n, tree::INFO, mark);
+    let part1: usize = tree::first(&m, n);
+    let part2: usize = type_of(&m, place);
+    cases::check(&mut m, part1, part2, flags, mark, 64);
+}
+
+fn named(m: &mut Vec<usize>, n: usize) uses alloc {
+    let up: usize = tree::up(&m, n);
+    let above: usize = tree::kind(&m, up);
+    let first: bool = tree::first(&m, up) == n;
+    if above == tree::CALL && first { method::callee(&mut m, n, up); return; }
+    if above == tree::RECORD && first { value::constructor(&mut m, n, up); return; }
+    if above == tree::ASSERT && !first { value::hint(&mut m, n); return; }
+    value::name(&mut m, n);
+}
+
+// The context of a node: that of its parent, or a specification for an
+// argument that a ghost parameter takes.
+fn context(m: &[usize], n: usize) -> usize {
+    let up: usize = tree::up(&m, n);
+    let above: usize = tree::kind(&m, up);
+    let outer: usize = mode::of(&m, up);
+    if (above != tree::CALL && above != tree::METHOD) || n == tree::first(&m, up) { return outer; }
+    if tree::kind(&m, n) < tree::NUMBER { return outer; }
+    if !tree::has(outer, mode::SPEC) && call::ghost_next(&m, get(&m, up, tree::INFO)) { return mode::inner(outer); }
+    return outer;
+}
+
+// Enter a node. The result says whether its children are to be visited.
+fn enter(m: &mut Vec<usize>, n: usize) -> bool uses alloc {
+    let outer: usize = context(&m, n);
+    let here: usize = mode::set(&mut m, n, outer);
+    let kind: usize = tree::kind(&m, n);
+    if kind <= tree::EITHER { return false; }
+    if kind < tree::LET {
+        let expected: usize = expect::of(&mut m, n);
+        let wanted: usize = agree::opened(&m, n, expected);
+        put(&mut m, n, tree::WANT, wanted);
+    }
+    if kind <= tree::UNIT { value::literal(&mut m, n, kind); return false; }
+    if kind == tree::NAME { named(&mut m, n); return false; }
+    if kind == tree::UNARY && operator::negative(&m, n) {
+        let part1: usize = tree::first(&m, n);
+        put(&mut m, part1, tree::B, 1);
+    }
+    if kind == tree::BLOCK || kind == tree::FORALL || kind == tree::EXISTS {
+        let part2: usize = local::mark(&m);
+        put(&mut m, n, tree::INFO, part2);
+    }
+    if kind == tree::ARM { arm(&mut m, n); }
+    if kind >= tree::LET && kind <= tree::ASSUME { statement(&mut m, n, kind, outer); }
+    if (kind == tree::FORALL || kind == tree::EXISTS || kind == tree::VIEW) && !tree::has(here, mode::SPEC) { blame(&mut m, faults::SPEC_ONLY, n); }
+    return true;
+}
+
+// The variable of a `for` loop, once the header has been checked.
+fn header(m: &mut Vec<usize>, n: usize) uses alloc {
+    let pattern: usize = tree::first(&m, n);
+    let from: usize = tree::next(&m, pattern);
+    let form: usize = get(&m, n, tree::A);
+    let mark: usize = get(&m, n, tree::INFO);
+    let mut t: usize = type_of(&m, from);
+    let mut flags: usize = 0;
+    if tree::has(form, 2) {
+        t = place::parts(&mut m, t);
+        let constant: bool = place::fixed(&m, from);
+        flags = if tree::has(form, 4) { local::ALIAS } else { local::ALIAS | local::FROZEN };
+        let variable: usize = place::root(&m, from);
+        if t == 0 { blame(&mut m, faults::OPERAND, from); }
+        if variable == 0 && !constant { blame(&mut m, faults::PLACE, from); }
+        if constant && tree::has(form, 4) { blame(&mut m, faults::WRITABLE, from); }
+    } else {
+        let to: usize = tree::next(&m, from);
+        let part1: usize = type_of(&m, to);
+        let ends: usize = agree::join(&mut m, to, t, part1);
+        if !types::whole(&m, ends) { blame(&mut m, faults::OPERAND, from); }
+        t = ends;
+    }
+    let part2: usize = get(&m, n, tree::D);
+    settle(&mut m, part2);
+    t = types::settle(&mut m, t);
+    cases::check(&mut m, pattern, t, flags, mark, 64);
+}
+
+// Whether a child that never ends makes what follows it dead code.
+fn cuts(kind: usize) -> bool {
+    return (kind >= tree::CALL && kind <= tree::IF) || kind == tree::MATCH || kind == tree::BLOCK || kind == tree::ASSIGN || kind == tree::FOR || kind == tree::WHILE;
+}
+
+// The child `c` of `up` has been left.
+fn after(m: &mut Vec<usize>, up: usize, c: usize) uses alloc {
+    let kind: usize = tree::kind(&m, up);
+    let first: bool = tree::first(&m, up) == c;
+    let next: usize = tree::next(&m, c);
+    if next != 0 && cuts(kind) && never(&m, c) {
+        let branch: bool = (kind == tree::IF || kind == tree::MATCH) && !first;
+        // Behind a condition that never ends, only an empty body is fine.
+        let dead: usize = if kind == tree::WHILE { tree::first(&m, tree::last(&m, up)) } else { next };
+        if !branch && dead != 0 { blame(&mut m, faults::UNREACHED, dead); }
+    }
+    if kind == tree::CALL && !first { method::argument(&mut m, up, c); }
+    if kind == tree::METHOD {
+        if first { method::open(&mut m, up); } else { method::argument(&mut m, up, c); }
+    }
+    if (kind == tree::IF || kind == tree::WHILE) && first {
+        agree::want_scalar(&mut m, c, types::BOOL);
+        if kind == tree::WHILE {
+            let part1: usize = get(&m, up, tree::D);
+            settle(&mut m, part1);
+        }
+    }
+    if kind == tree::MATCH && !first {
+        let part2: usize = type_of(&m, up);
+        let part3: usize = type_of(&m, c);
+        let t: usize = agree::join(&mut m, c, part2, part3);
+        put(&mut m, up, tree::TYPE, t);
+    }
+    if kind == tree::FOR && tree::kind(&m, next) == tree::CLAUSES { header(&mut m, up); }
+}
+
+fn conditional(m: &mut Vec<usize>, n: usize) uses alloc {
+    let then: usize = tree::second(&m, n);
+    let other: usize = tree::next(&m, then);
+    if other == 0 {
+        let here: usize = mode::of(&m, n);
+        if tree::has(here, mode::SPEC) && !tree::has(here, mode::PROOF) { blame(&mut m, faults::CONTEXT, n); }
+        agree::want_scalar(&mut m, then, types::UNIT);
+        give(&mut m, n, types::UNIT);
+        return;
+    }
+    let part1: usize = type_of(&m, then);
+    let part2: usize = type_of(&m, other);
+    let t: usize = agree::join(&mut m, other, part1, part2);
+    put(&mut m, n, tree::TYPE, t);
+}
+
+// A block has the type of its tail. Without one it is `()`, unless its last
+// statement never lets it end.
+fn block(m: &mut Vec<usize>, n: usize) uses alloc {
+    let last: usize = tree::last(&m, n);
+    if get(&m, n, tree::A) == 1 || (last != 0 && never(&m, last)) {
+        let part1: usize = type_of(&m, last);
+        put(&mut m, n, tree::TYPE, part1);
+    }
+    else { give(&mut m, n, types::UNIT); }
+    let part2: usize = get(&m, n, tree::INFO);
+    local::leave(&mut m, part2);
+}
+
+fn quantified(m: &mut Vec<usize>, n: usize) uses alloc {
+    let claim: usize = tree::last(&m, n);
+    agree::want_scalar(&mut m, claim, types::BOOL);
+    give(&mut m, n, types::BOOL);
+    // The steps that prove `assert forall |x| p by { ... }` see `x`.
+    let up: usize = tree::up(&m, n);
+    let steps: bool = tree::kind(&m, up) == tree::ASSERT && get(&m, up, tree::A) == 1 && tree::first(&m, up) == n;
+    if steps && tree::kind(&m, n) == tree::FORALL && get(&m, n, tree::NOTE) == 0 { return; }
+    let mark: usize = get(&m, n, tree::INFO);
+    local::leave(&mut m, mark);
+}
+
+fn binder(m: &mut Vec<usize>, n: usize) uses alloc {
+    let first: usize = tree::first(&m, n);
+    let mut t: usize = 0;
+    if get(&m, n, tree::B) == 1 {
+        let to: usize = tree::next(&m, first);
+        if !types::whole(&m, type_of(&m, first)) || !types::whole(&m, type_of(&m, to)) { blame(&mut m, faults::OPERAND, n); }
+        t = types::scalar(&mut m, types::INT);
+    } else {
+        t = resolve::of(&mut m, first, false, 4096);
+        if tree::has(facts::written(&m, t, 4096), types::UNSIZED) { blame(&mut m, faults::POSITION, first); }
+    }
+    let name: usize = get(&m, n, tree::A);
+    let mark: usize = get(&m, tree::up(&m, n), tree::INFO);
+    if local::repeated(&m, name, mark) { blame(&mut m, faults::DUPLICATE, n); }
+    let made: usize = local::declare(&mut m, name, t, local::GHOST | local::LOGICAL, n);
+    put(&mut m, n, tree::D, made);
+}
+
+fn earlier(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    let outer: usize = mode::of(&m, n);
+    if kind == tree::OLD {
+        if !tree::has(outer, mode::OLD) { blame(&mut m, faults::CONTEXT, n); }
+        let part1: usize = type_of(&m, tree::first(&m, n));
+        put(&mut m, n, tree::TYPE, part1);
+        return;
+    }
+    let t: usize = get(&m, global(&m, arena::FUNCTION), names::RETURNS);
+    if !tree::has(mode::of(&m, n), mode::RESULT) || types::tag(&m, t) == types::UNIT { blame(&mut m, faults::CONTEXT, n); }
+    put(&mut m, n, tree::TYPE, t);
+}
+
+// Leave an expression that names a place or combines operands.
+fn combined(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    if kind == tree::FIELD { place::field(&mut m, n); return; }
+    if kind == tree::ELEMENT { place::element(&mut m, n); return; }
+    if kind == tree::INDEX { place::index(&mut m, n); return; }
+    if kind == tree::SLICE { place::range(&mut m, n); return; }
+    if kind == tree::BORROW { place::borrow(&mut m, n); return; }
+    if kind == tree::UNARY { operator::unary(&mut m, n); return; }
+    if kind == tree::BINARY {
+        let left: usize = tree::first(&m, n);
+        let part1: usize = get(&m, n, tree::A);
+        let part2: usize = tree::next(&m, left);
+        operator::combine(&mut m, n, part1, left, part2);
+        return;
+    }
+    if kind == tree::CHAIN { operator::chain(&mut m, n); return; }
+    if kind == tree::CAST { operator::cast(&mut m, n); return; }
+    if kind == tree::TUPLE { value::tuple(&mut m, n); return; }
+    if kind == tree::ARRAY || kind == tree::REPEAT { value::array(&mut m, n, kind); return; }
+    if kind == tree::RECORD { value::record(&mut m, n); }
+}
+
+// Leave any other expression.
+fn finish(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    if kind == tree::CALL || kind == tree::METHOD { method::finish(&mut m, n); return; }
+    if kind <= tree::RECORD { combined(&mut m, n, kind); return; }
+    if kind == tree::IF { conditional(&mut m, n); return; }
+    if kind == tree::MATCH && type_of(&m, n) == 0 { give(&mut m, n, types::NEVER); return; }
+    if kind == tree::ARM {
+        let part1: usize = type_of(&m, tree::last(&m, n));
+        put(&mut m, n, tree::TYPE, part1);
+        let part2: usize = get(&m, n, tree::INFO);
+        local::leave(&mut m, part2);
+        return;
+    }
+    if kind == tree::BLOCK { block(&mut m, n); return; }
+    if kind == tree::UNREACHABLE {
+        if mode::logic(&m, n) { blame(&mut m, faults::CONTEXT, n); }
+        give(&mut m, n, types::NEVER);
+        return;
+    }
+    if kind == tree::TRY { value::attempt(&mut m, n); return; }
+    if kind == tree::OLD || kind == tree::RESULT { earlier(&mut m, n, kind); return; }
+    if kind == tree::VIEW { place::view(&mut m, n); return; }
+    if kind == tree::DEREF { place::payload(&mut m, n); return; }
+    if kind == tree::FORALL || kind == tree::EXISTS { quantified(&mut m, n); return; }
+    if kind == tree::BINDER { binder(&mut m, n); }
+}
+
+// The value of an executable binding has a type that exists at run time.
+fn annotated(m: &mut Vec<usize>, n: usize, place: usize, value: usize) -> usize uses alloc {
+    let logic: bool = mode::logic(&m, n);
+    if tree::kind(&m, place) == tree::NOTHING {
+        let given: usize = type_of(&m, value);
+        let part: usize = place::elements(&m, given);
+        if logic && part != 0 { return types::make(&mut m, types::SEQ, part, 0); }
+        return given;
+    }
+    let t: usize = resolve::of(&mut m, place, false, 4096);
+    let parts: usize = facts::written(&m, t, 4096);
+    if tree::has(parts, types::UNSIZED) || (!logic && tree::has(parts, types::GHOST)) { blame(&mut m, faults::POSITION, place); }
+    agree::want(&mut m, value, t);
+    return t;
+}
+
+fn binding(m: &mut Vec<usize>, n: usize) uses alloc {
+    let pattern: usize = tree::first(&m, n);
+    let place: usize = tree::next(&m, pattern);
+    let given: usize = tree::next(&m, place);
+    let other: usize = tree::next(&m, given);
+    let mut t: usize = annotated(&mut m, n, place, given);
+    let mut flags: usize = 0;
+    if mode::logic(&m, n) {
+        flags = local::GHOST;
+        if mode::logic(&m, tree::up(&m, n)) { flags = local::GHOST | local::LOGICAL; }
+    }
+    if other != 0 && !never(&m, other) { blame(&mut m, faults::DIVERGES, other); }
+    let part1: usize = get(&m, n, tree::INFO);
+    settle(&mut m, part1);
+    t = types::settle(&mut m, t);
+    let ends: bool = !never(&m, given);
+    let mark: usize = local::mark(&m);
+    cases::check(&mut m, pattern, t, flags, mark, 64);
+    give(&mut m, n, if ends { types::UNIT } else { types::NEVER });
+}
+
+fn assignment(m: &mut Vec<usize>, n: usize) uses alloc {
+    let place: usize = tree::first(&m, n);
+    let given: usize = tree::next(&m, place);
+    let inner: usize = operator::compound(get(&m, n, tree::A));
+    let variable: usize = place::root(&m, place);
+    // Parentheses do not make a place (ch. 01, 4.4).
+    if tree::has(get(&m, place, tree::NOTE), 1) { blame(&mut m, faults::PLACE, place); return; }
+    let tag: usize = types::tag(&m, type_of(&m, place));
+    if variable == 0 || tag == types::SLICE || tag == types::STR { blame(&mut m, faults::PLACE, place); }
+    if inner == 0 {
+        let part1: usize = type_of(&m, place);
+        agree::want(&mut m, given, part1);
+    }
+    else { operator::combine(&mut m, n, inner, place, given); }
+    let part2: usize = get(&m, n, tree::INFO);
+    settle(&mut m, part2);
+    let part3: usize = if never(&m, given) { types::NEVER } else { types::UNIT };
+    give(&mut m, n, part3);
+}
+
+fn evaluated(m: &mut Vec<usize>, n: usize) uses alloc {
+    let inner: usize = tree::first(&m, n);
+    let form: usize = get(&m, n, tree::A);
+    if form == 2 {
+        let given: usize = type_of(&m, inner);
+        put(&mut m, n, tree::TYPE, given);
+        return;
+    }
+    if form == 1 { agree::want_scalar(&mut m, inner, types::UNIT); }
+    let part1: usize = get(&m, n, tree::INFO);
+    settle(&mut m, part1);
+    let part2: usize = if never(&m, inner) { types::NEVER } else { types::UNIT };
+    give(&mut m, n, part2);
+}
+
+fn returned(m: &mut Vec<usize>, n: usize) uses alloc {
+    let given: usize = tree::first(&m, n);
+    let t: usize = get(&m, global(&m, arena::FUNCTION), names::RETURNS);
+    if given != 0 { agree::want(&mut m, given, t); }
+    else if types::tag(&m, t) != types::UNIT { blame(&mut m, faults::MISMATCH, n); }
+    let part1: usize = get(&m, n, tree::INFO);
+    settle(&mut m, part1);
+    give(&mut m, n, types::NEVER);
+}
+
+fn jumped(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    let outer: usize = around(&m, n);
+    if outer == 0 { blame(&mut m, faults::OUTSIDE, n); }
+    if kind == tree::BREAK { put(&mut m, outer, tree::SORT, 1); }
+    give(&mut m, n, types::NEVER);
+}
+
+fn looped(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    let part1: usize = tree::last(&m, n);
+    agree::want_scalar(&mut m, part1, types::UNIT);
+    let part2: usize = get(&m, n, tree::INFO);
+    local::leave(&mut m, part2);
+    let ends: bool = if kind == tree::LOOP { get(&m, n, tree::SORT) == 1 } else { kind == tree::FOR || !never(&m, tree::first(&m, n)) };
+    give(&mut m, n, if ends { types::UNIT } else { types::NEVER });
+}
+
+// Leave a statement.
+fn conclude(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    if kind == tree::LET { binding(&mut m, n); return; }
+    if kind == tree::ASSIGN { assignment(&mut m, n); return; }
+    if kind == tree::EVALUATE { evaluated(&mut m, n); return; }
+    if kind == tree::RETURN { returned(&mut m, n); return; }
+    if kind == tree::BREAK || kind == tree::CONTINUE { jumped(&mut m, n, kind); return; }
+    if kind == tree::WHILE || kind == tree::LOOP || kind == tree::FOR { looped(&mut m, n, kind); return; }
+    if kind == tree::PROOF {
+        let part1: usize = tree::first(&m, n);
+        agree::want_scalar(&mut m, part1, types::UNIT);
+    }
+    if kind == tree::ASSERT {
+        let claim: usize = tree::first(&m, n);
+        agree::want_scalar(&mut m, claim, types::BOOL);
+        if tree::kind(&m, claim) == tree::FORALL {
+            let mark: usize = get(&m, claim, tree::INFO);
+            local::leave(&mut m, mark);
+        }
+    }
+    let part3: usize = get(&m, n, tree::INFO);
+    settle(&mut m, part3);
+    give(&mut m, n, types::UNIT);
+}
+
+fn clause(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    if kind != tree::DECREASES {
+        let part1: usize = tree::first(&m, n);
+        agree::want_scalar(&mut m, part1, types::BOOL);
+    }
+    else {
+        let mut child: usize = tree::first(&m, n);
+        let mut fuel: usize = 256;
+        while child != 0 && fuel > 0
+            decreases fuel
+        {
+            fuel = fuel - 1;
+            if !types::whole(&m, type_of(&m, child)) { blame(&mut m, faults::MISMATCH, child); }
+            child = tree::next(&m, child);
+        }
+    }
+    // The clauses of a loop leave the expression around the loop open.
+    let owner: usize = tree::up(&m, tree::up(&m, n));
+    let looping: bool = tree::kind(&m, owner) < tree::FN;
+    let mark: usize = get(&m, owner, tree::D);
+    settle(&mut m, if looping { mark } else { 0 });
+}
+
+fn leave(m: &mut Vec<usize>, n: usize) uses alloc {
+    let kind: usize = tree::kind(&m, n);
+    if kind < tree::CALL { return; }
+    if kind <= tree::BINDER { finish(&mut m, n, kind); return; }
+    if kind <= tree::ASSUME { conclude(&mut m, n, kind); return; }
+    if kind >= tree::REQUIRES && kind <= tree::DECREASES { clause(&mut m, n, kind); }
+}
+
+// Check everything below `root`, whose parent gives it its context.
+pub fn walk(m: &mut Vec<usize>, root: usize) {
+    let mut n: usize = root;
+    let mut down: bool = true;
+    let mut running: bool = root != 0;
+    let mut fuel: usize = m.len();
+    while running && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if down {
+            let visit: bool = enter(&mut m, n);
+            let child: usize = tree::first(&m, n);
+            if visit && child != 0 { n = child; }
+            else { down = false; }
+        } else {
+            leave(&mut m, n);
+            if n == root { running = false; }
+            else {
+                let up: usize = tree::up(&m, n);
+                let next: usize = tree::next(&m, n);
+                after(&mut m, up, n);
+                if next != 0 { n = next; down = true; }
+                else { n = up; }
+            }
+        }
+    }
+    if running && !arena::failed(&m) { blame(&mut m, faults::NEVER_ENDS, root); }
+}

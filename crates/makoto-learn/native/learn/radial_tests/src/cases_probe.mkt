@@ -1,0 +1,803 @@
+use learn_failure::{hushed, put};
+use learn_model::Model;
+use learn_radial_axis::{DEGREES, Axis};
+use cases::{Table, below, next, outcome, pair, places, power, ranges, signed, square};
+use learn_radial_audit::Kind;
+use learn_radial_queries::{Stop, Trace, probe};
+use learn_sample::{Bounds, Sample};
+
+fn table(cells: Vec<i64>, stop: usize) -> Table {
+    Table { cells: cells, width: 1, stop: stop, counting: false, asked: 0 }
+}
+
+fn muted(done: Result<(), Failure>) -> Result<(), Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+/// The points of a square with `side` values from 0 up in each direction, row by row.
+fn grid(side: u64) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+    requires 0 < side && side <= 256
+{
+    let mut out: Vec<Vec<i64>> = vec_new();
+    for i in 0..side * side {
+        put(&mut out, pair((i / side % 256) as i64, (i % side) as i64)?)?;
+    }
+    Ok(out)
+}
+
+fn cell(rows: &[Vec<i64>], i: usize, k: usize) -> i64 {
+    if i < rows.len() {
+        if k < rows[i].len() {
+            return rows[i][k];
+        }
+    }
+    0
+}
+
+/// A disk of radius `r - 2 * w` around `center`, and a band from `r - w` to `r`.
+fn target(rows: &[Vec<i64>], center: [i64; 2], r: i64, w: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let near: i64 = power(r -% 2i64 *% w, 0);
+    let low: i64 = power(r -% w, 0);
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..rows.len() {
+        let x: i64 = cell(&rows, i, 0) -% center[0];
+        let y: i64 = cell(&rows, i, 1) -% center[1];
+        let z: i64 = power(x, 0) +% power(y, 0);
+        put(&mut out, if z <= near || (low <= z && z <= power(r, 0)) { 1 } else { 0 })?;
+    }
+    Ok(out)
+}
+
+fn copied(v: &[i64]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    learn_failure::cloned(&v)
+}
+
+fn distinct(v: &[usize]) -> bool {
+    for i in 0..v.len() {
+        for k in 0..i {
+            if v[k] == v[i] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn challenged(kind: Kind) -> bool {
+    match kind {
+        Kind::Challenge => true,
+        _ => false,
+    }
+}
+
+fn interior(kind: Kind) -> bool {
+    match kind {
+        Kind::Interior => true,
+        _ => false,
+    }
+}
+
+fn agreed(stop: Stop) -> bool {
+    match stop {
+        Stop::MinimalAgreement => true,
+        Stop::Budget => false,
+    }
+}
+
+fn at(v: &[usize], i: usize) -> usize {
+    if i < v.len() { v[i] } else { usize::MAX }
+}
+
+fn label(v: &[i64], i: usize) -> i64 {
+    if i < v.len() { v[i] } else { i64::MIN }
+}
+
+/// Whether every check names a query, counts alternatives when it is a challenge only, and is
+/// missed when the cuts rise only. The last missed check of the wanted kind goes to `hit`.
+fn consistent(t: &Trace, labels: &[i64], wide: bool, hit: &mut usize) -> bool {
+    for i in 0..t.checks.len() {
+        let c = t.checks[i];
+        if c.query < 2 {
+            return false;
+        }
+        let j: usize = c.query - 1;
+        if at(&t.samples.indices, j) != c.index {
+            return false;
+        }
+        if (c.alternatives > 0) != challenged(c.kind) {
+            return false;
+        }
+        let missed: bool = c.predicted != label(&labels, c.index);
+        if missed != (at(&t.cuts, j) > at(&t.cuts, j - 1)) {
+            return false;
+        }
+        let wanted: bool = if wide { challenged(c.kind) } else { interior(c.kind) };
+        if missed && wanted {
+            hit = c.query;
+        }
+    }
+    true
+}
+
+/// Whether `p` consists of the first `cap` queries of `t` and the checks among them.
+fn starts(p: &Trace, t: &Trace, cap: usize) -> bool {
+    if p.samples.indices.len() != cap || t.samples.indices.len() < cap {
+        return false;
+    }
+    for i in 0..cap {
+        if at(&p.samples.indices, i) != at(&t.samples.indices, i) {
+            return false;
+        }
+    }
+    let mut early: usize = 0;
+    for i in 0..t.checks.len() {
+        if t.checks[i].query <= cap {
+            early = early +% 1;
+        }
+    }
+    for i in 0..p.checks.len() {
+        if p.checks[i].query > cap {
+            return false;
+        }
+    }
+    p.checks.len() == early
+}
+
+/// Whether the radial function through the measured rows gives every row its label.
+fn covers(
+    rows: &[Vec<i64>],
+    labels: &[i64],
+    indices: &[usize],
+    inputs: &[Bounds],
+    output: Bounds,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut data: Vec<Sample> = vec_new();
+    for k in 0..indices.len() {
+        let i: usize = indices[k];
+        let x = pair(cell(&rows, i, 0), cell(&rows, i, 1))?;
+        put(&mut data, Sample { x: x, y: label(&labels, i) })?;
+    }
+    let model = learn_radial::fit(&data, &inputs)?;
+    match model {
+        Some(m) => {
+            for i in 0..rows.len() {
+                match m.predict(&rows[i], output)? {
+                    Some(y) => {
+                        if y != label(&labels, i) {
+                            return Ok(false);
+                        }
+                    }
+                    None => {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn reopened(report: &mut Report, out: &mut Buffer, wide: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = grid(32)?;
+    let inputs = ranges(0, 31, 0, 31);
+    let labels = if wide {
+        target(&rows, [24, 13], 12, 3)?
+    } else {
+        target(&rows, [11, 20], 11, 2)?
+    };
+    let mut teacher = table(copied(&labels)?, usize::MAX);
+    let found = probe(&rows, &inputs, 64, &mut teacher);
+    out.text("test: ");
+    outcome(&mut out, &found);
+    let trace = found?;
+    let mut hit: usize = 0;
+    let sound = consistent(&trace, &labels, wide, &mut hit);
+    report.expect("audit: the checks agree with the trace", sound);
+    report.expect("audit: the search agrees at the end", agreed(trace.stop));
+    report.expect("audit: no row is asked for twice", distinct(&trace.samples.indices));
+    report.expect("audit: an unseen region invalidates the minimum", hit > 2);
+    if hit > 2 {
+        for more in 0..2usize {
+            let cap: usize = hit - 1 +% more;
+            let mut again = table(copied(&labels)?, usize::MAX);
+            let prefix = probe(&rows, &inputs, cap, &mut again)?;
+            report.expect("audit: a smaller budget gives a prefix", starts(&prefix, &trace, cap));
+        }
+    }
+    let whole = covers(&rows, &labels, &trace.samples.indices, &inputs, Bounds { min: 0, max: 1 })?;
+    report.expect("audit: the fit covers the square", whole);
+    Ok(())
+}
+
+/// The least number of cuts with which any choice explains the first `n` queries, and the
+/// number of choices that attain it, by trying all of them.
+fn minimum(rows: &[Vec<i64>], labels: &[i64], indices: &[usize], n: usize) -> Result<
+    (usize, usize),
+    Failure,
+>
+    uses alloc
+{
+    let mut best: usize = usize::MAX;
+    let mut count: usize = 0;
+    for h in 0..7i64 {
+        for k in 0..7i64 {
+            for d in 0..3usize {
+                let axis = Axis { center: [h, k], degree: DEGREES[d] };
+                let mut order: Vec<(i64, i64)> = vec_new();
+                for j in 0..n {
+                    let i: usize = at(&indices, j);
+                    let z: i64 = axis.score([cell(&rows, i, 0), cell(&rows, i, 1)]);
+                    insert(&mut order, (z, label(&labels, i)))?;
+                }
+                let own = runs(&order);
+                if own < best {
+                    best = own;
+                    count = 0;
+                }
+                if own == best {
+                    count = count +% 1;
+                }
+            }
+        }
+    }
+    Ok((best, count))
+}
+
+/// Keep `order` sorted by score.
+fn insert(order: &mut Vec<(i64, i64)>, x: (i64, i64)) -> Result<(), Failure>
+    uses alloc
+{
+    put(&mut order, x)?;
+    sink(&mut order);
+    Ok(())
+}
+
+fn sink(order: &mut [(i64, i64)]) {
+    let n: usize = order.len();
+    if n == 0 {
+        return;
+    }
+    for back in 1..n {
+        let i: usize = n - back;
+        let own = order[i];
+        let other = order[i - 1];
+        if own.0 < other.0 {
+            order[i] = other;
+            order[i - 1] = own;
+        }
+    }
+}
+
+/// The label changes along the order, or `usize::MAX` when one score has two labels.
+fn runs(order: &[(i64, i64)]) -> usize {
+    let mut n: usize = 0;
+    if order.len() == 0 {
+        return 0;
+    }
+    for i in 1..order.len() {
+        if order[i].1 != order[i - 1].1 {
+            if order[i].0 == order[i - 1].0 {
+                return usize::MAX;
+            }
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn minimal(report: &mut Report, out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = grid(7)?;
+    let inputs = ranges(0, 6, 0, 6);
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..rows.len() {
+        let x: i64 = cell(&rows, i, 0) -% 2;
+        let y: i64 = cell(&rows, i, 1) -% 4;
+        let z: i64 = power(x, 1) +% power(y, 1);
+        put(&mut labels, if z <= 2 { 0 } else if z <= 32 { 1 } else { 2 })?;
+    }
+    let mut teacher = table(copied(&labels)?, usize::MAX);
+    let found = probe(&rows, &inputs, 24, &mut teacher);
+    out.text("test: ");
+    outcome(&mut out, &found);
+    let trace = found?;
+    let n: usize = trace.samples.indices.len();
+    let counts: bool = n == teacher.asked
+        && trace.samples.labels.len() == n
+        && trace.cuts.len() == n
+        && trace.remaining.len() == n;
+    report.expect("probes: one entry for each query", counts && n >= 2 && n <= 24);
+    report.expect("probes: no row is asked for twice", distinct(&trace.samples.indices));
+    let mut same: bool = true;
+    for j in 0..n {
+        let (best, count) = minimum(&rows, &labels, &trace.samples.indices, j +% 1)?;
+        if at(&trace.cuts, j) != best || at(&trace.remaining, j) != count {
+            same = false;
+        }
+    }
+    report.expect("probes: the minimum cuts of each prefix", same);
+    Ok(())
+}
+
+/// The first query whose cuts are not zero.
+fn rise(cuts: &[usize]) -> usize {
+    for i in 0..cuts.len() {
+        if cuts[i] != 0 {
+            return i;
+        }
+    }
+    cuts.len()
+}
+
+/// Whether the last step of the cover is query `n` and predicts `predicted`.
+fn covered(t: &Trace, n: usize, predicted: i64) -> bool {
+    let mut same: bool = false;
+    for i in 0..t.checks.len() {
+        let c = t.checks[i];
+        match c.kind {
+            Kind::Cover => {
+                same = c.query == n && c.predicted == predicted;
+            }
+            _ => {}
+        }
+    }
+    same
+}
+
+fn handed(report: &mut Report, out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = square([0, 0], 65536, 1, 0)?;
+    let inputs = ranges(0, 255, 0, 255);
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..rows.len() {
+        let x: i64 = cell(&rows, i, 0) -% 105;
+        let y: i64 = cell(&rows, i, 1) -% 121;
+        let z: i64 = power(x, 0) +% power(y, 0);
+        put(&mut labels, if 4489 < z && z <= 4624 { -19 } else { 4 })?;
+    }
+    let mut teacher = table(copied(&labels)?, usize::MAX);
+    let found = probe(&rows, &inputs, 96, &mut teacher);
+    out.text("test: ");
+    outcome(&mut out, &found);
+    let trace = found?;
+    let first: usize = rise(&trace.cuts);
+    report.expect("cover: the ring shows at query 42", first == 41);
+    report.expect("cover: the search agrees at the end", agreed(trace.stop));
+    report.expect("cover: the last step found the ring", covered(&trace, 42, 4));
+    report.expect(
+        "cover: the answer is the ring's",
+        label(&labels, at(&trace.samples.indices, first)) == -19,
+    );
+    let whole = covers(
+        &rows,
+        &labels,
+        &trace.samples.indices,
+        &inputs,
+        Bounds { min: -19, max: 4 },
+    )?;
+    report.expect("cover: the fit covers the square", whole);
+    Ok(())
+}
+
+fn tested(report: &mut Report, out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    reopened(&mut report, &mut out, true)?;
+    reopened(&mut report, &mut out, false)?;
+    minimal(&mut report, &mut out)?;
+    handed(&mut report, &mut out)?;
+    Ok(())
+}
+
+pub fn audited(report: &mut Report, out: &mut Buffer, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    let done = tested(&mut report, &mut out);
+    muted(done)
+}
+
+/// Rows `(i, i)`.
+fn diagonal(n: i64) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+    requires n >= 0
+{
+    let mut out: Vec<Vec<i64>> = vec_new();
+    for i in 0..n {
+        put(&mut out, pair(i, i)?)?;
+    }
+    Ok(out)
+}
+
+/// Two rows of `width` equal cells.
+fn narrow(width: usize) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i64>> = vec_new();
+    put(&mut out, learn_failure::made(width, 0i64)?)?;
+    put(&mut out, learn_failure::made(width, 1i64)?)?;
+    Ok(out)
+}
+
+/// One search whose teacher gives `width` cells per row.
+fn case(
+    out: &mut Buffer,
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    cells: Vec<i64>,
+    width: usize,
+    stop: usize,
+)
+    uses io, alloc
+{
+    let mut teacher = Table { cells: cells, width: width, stop: stop, counting: false, asked: 0 };
+    let found = probe(&rows, &inputs, budget, &mut teacher);
+    outcome(&mut out, &found);
+}
+
+/// `n` numbers `i % modulus`.
+fn cycle(n: i64, modulus: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+    requires n >= 0 && modulus > 0
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..n {
+        put(&mut out, i % modulus)?;
+    }
+    Ok(out)
+}
+
+fn limits(out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = diagonal(3)?;
+    let side = ranges(0, 2, 0, 2);
+    let any: usize = usize::MAX;
+    let one: [Bounds; 1] = [side[0]];
+    case(&mut out, &rows, &one, 2, cycle(3, 1)?, 1, any);
+    let long = ranges(0, 256, 0, 256);
+    case(&mut out, &rows, &long, 2, cycle(3, 1)?, 1, any);
+    let short = ranges(0, 1, 0, 1);
+    case(&mut out, &rows, &short, 2, cycle(3, 1)?, 1, any);
+    let turned = ranges(2, 1, 0, 2);
+    case(&mut out, &rows, &turned, 2, cycle(3, 1)?, 1, any);
+    case(&mut out, &rows, &side, 0, cycle(3, 1)?, 1, any);
+    case(&mut out, &rows, &side, 1, cycle(3, 1)?, 1, any);
+    case(&mut out, &rows, &side, 4, cycle(3, 1)?, 1, any);
+    case(&mut out, &rows, &side, 257, cycle(3, 1)?, 1, any);
+    Ok(())
+}
+
+fn shapes(out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let side = ranges(0, 2, 0, 2);
+    let any: usize = usize::MAX;
+    let none = diagonal(0)?;
+    case(&mut out, &none, &side, 2, cycle(3, 1)?, 1, any);
+    let mut mixed: Vec<Vec<i64>> = vec_new();
+    put(&mut mixed, pair(0, 0)?)?;
+    put(&mut mixed, learn_failure::made(1, 1i64)?)?;
+    case(&mut out, &mixed, &side, 2, cycle(3, 1)?, 1, any);
+    let single = narrow(1)?;
+    case(&mut out, &single, &side, 2, cycle(3, 1)?, 1, any);
+    let triple = narrow(3)?;
+    case(&mut out, &triple, &side, 2, cycle(3, 1)?, 1, any);
+    Ok(())
+}
+
+fn answers(out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = diagonal(3)?;
+    let side = ranges(0, 2, 0, 2);
+    let any: usize = usize::MAX;
+    case(&mut out, &rows, &side, 2, cycle(0, 1)?, 0, any);
+    case(&mut out, &rows, &side, 2, cycle(6, 2)?, 2, any);
+    case(&mut out, &rows, &side, 2, cycle(3, 1)?, 1, 0);
+    let mut twice: Vec<Vec<i64>> = vec_new();
+    put(&mut twice, pair(1, 1)?)?;
+    put(&mut twice, pair(1, 1)?)?;
+    case(&mut out, &twice, &side, 2, cycle(2, 2)?, 1, any);
+    let mut line: Vec<Vec<i64>> = vec_new();
+    for i in 0..12i64 {
+        put(&mut line, pair(i, 0)?)?;
+    }
+    let flat = ranges(0, 11, 0, 0);
+    case(&mut out, &line, &flat, 12, cycle(12, 12)?, 1, any);
+    case(&mut out, &line, &flat, 12, cycle(12, 2)?, 1, any);
+    Ok(())
+}
+
+fn refused(out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    limits(&mut out)?;
+    shapes(&mut out)?;
+    answers(&mut out)?;
+    Ok(())
+}
+
+pub fn refusals(out: &mut Buffer, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    let done = refused(&mut out);
+    muted(done)
+}
+
+/// The parameters of a case: its kind, a center, half its degree less one, and the inclusive
+/// ends of the rings.
+struct Rings {
+    kind: u64,
+    center: [i64; 2],
+    half: u64,
+    ends: Vec<i64>,
+}
+
+/// The label of a point among rings of an even power distance. Kind 0 gives noise, kind 1 has
+/// more labels than a radial function can have, and kind 2 has one wrong label in twenty.
+fn ring(rings: &Rings, x: i64, y: i64, noise: u64) -> i64 {
+    let dx: i64 = x -% rings.center[0];
+    let dy: i64 = y -% rings.center[1];
+    let u: i64 = power(dx, rings.half) +% power(dy, rings.half);
+    let mut class: i64 = 0;
+    if rings.kind == 0 {
+        class = (noise % 2) as i64;
+    } else if rings.kind == 1 {
+        class = (if dx < 0 { 0i64 -% dx } else { dx }) % 9;
+    } else if rings.kind == 2 && noise % 20 == 0 {
+        class = 6;
+    } else {
+        for i in 0..rings.ends.len() {
+            if u > power(rings.ends[i], rings.half) {
+                class = class +% 1;
+            }
+        }
+    }
+    match class {
+        0 => -2,
+        1 => 3,
+        2 => 5,
+        3 => -2,
+        4 => 9,
+        5 => 0,
+        6 => -7,
+        7 => 1,
+        _ => 4,
+    }
+}
+
+fn width(k: u64) -> u64
+    ensures 1 <= result && result <= 32
+{
+    match k {
+        0 => 1,
+        1 => 5,
+        2 => 7,
+        3 => 9,
+        4 => 12,
+        5 => 16,
+        6 => 20,
+        _ => 32,
+    }
+}
+
+/// The points of a pool. Two thirds of the pools are whole boxes, in one of three orders. The
+/// others are draws from the box, in which a point can occur more than once.
+fn pool(state: &mut u64, low: [i64; 2], w: u64, h: u64) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+    requires 1 <= w && w <= 32 && 1 <= h && h <= 32
+{
+    let cells: u64 = w * h;
+    let order = below(&mut state, 9);
+    let mut size: u64 = cells;
+    if order >= 6 {
+        let more = below(&mut state, 2 * cells);
+        size = 1 + more;
+    }
+    let mut rows: Vec<Vec<i64>> = vec_new();
+    for j in 0..size {
+        let mut k: u64 = j;
+        if order == 3 || order == 4 {
+            k = cells -% 1 -% j;
+        } else if order == 5 {
+            k = j % h *% w +% j / h;
+        } else if order > 5 {
+            k = below(&mut state, cells);
+        }
+        let x: i64 = (k % w) as i64;
+        let y: i64 = ((k / w) % 65536) as i64;
+        put(&mut rows, pair(low[0] +% x, low[1] +% y)?)?;
+    }
+    Ok(rows)
+}
+
+fn rings(state: &mut u64, low: [i64; 2], w: u64, h: u64) -> Result<Rings, Failure>
+    uses alloc
+    requires 1 <= w && w <= 32 && 1 <= h && h <= 32
+{
+    let kind = below(&mut state, 16);
+    let x = below(&mut state, w);
+    let y = below(&mut state, h);
+    let half = below(&mut state, 3);
+    let count = below(&mut state, 5);
+    let mut ends: Vec<i64> = vec_new();
+    let mut end: i64 = 0;
+    for i in 0..count {
+        put(&mut ends, end)?;
+        let more = below(&mut state, 6);
+        end = end +% 1 +% (more as i64);
+    }
+    let center: [i64; 2] = [low[0] +% (x as i64), low[1] +% (y as i64)];
+    Ok(Rings { kind: kind, center: center, half: half, ends: ends })
+}
+
+fn boxed(out: &mut Buffer, state: &mut u64, i: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let a = below(&mut state, 8);
+    let b = below(&mut state, 8);
+    let w: u64 = width(a);
+    let h: u64 = width(b);
+    let left = signed(&mut state, 40);
+    let top = signed(&mut state, 40);
+    let low: [i64; 2] = [left, top];
+    let rows = pool(&mut state, low, w, h)?;
+    let shape = rings(&mut state, low, w, h)?;
+    let mut labels: Vec<i64> = vec_new();
+    for j in 0..rows.len() {
+        let noise = next(&mut state);
+        put(&mut labels, ring(&shape, cell(&rows, j, 0), cell(&rows, j, 1), noise))?;
+    }
+    let size: u64 = rows.len() as u64;
+    let most: u64 = if size < 94 { size + 2 } else { 96 };
+    let fewer = below(&mut state, most);
+    let budget: u64 = fewer + 1;
+    // One teacher in twenty stops answering.
+    let f = below(&mut state, 20);
+    let stop: usize = if f == 0 { (budget / 2) as usize } else { usize::MAX };
+    let inputs = ranges(left, left +% (w as i64) -% 1, top, top +% (h as i64) -% 1);
+    let mut teacher = table(labels, stop);
+    let found = probe(&rows, &inputs, budget as usize, &mut teacher);
+    out.text("probe ");
+    out.uint(i);
+    out.text(" ");
+    out.uint(size);
+    out.text(" ");
+    out.uint(budget);
+    out.text(": ");
+    outcome(&mut out, &found);
+    Ok(())
+}
+
+fn all_boxes(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..count {
+        boxed(&mut out, &mut state, i)?;
+    }
+    Ok(())
+}
+
+pub fn probes(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = all_boxes(&mut out, &mut state, count);
+    muted(done)
+}
+
+/// Kind 0 is nothing, 1 a disk, 2 a ring around a disk, and the others are rings.
+#[derive(Copy)]
+struct Shape {
+    kind: u64,
+    x: i64,
+    y: i64,
+    half: u64,
+    radius: i64,
+    width: i64,
+}
+
+fn inside(s: Shape, u: i64) -> bool {
+    let outer: i64 = power(s.radius, s.half);
+    if s.kind == 0 {
+        return false;
+    }
+    if s.kind == 1 {
+        return u <= outer;
+    }
+    if s.kind == 2 {
+        return u <= power(s.radius -% 3, s.half) || u > outer;
+    }
+    let inner: i64 = if s.radius < s.width { 0 } else { s.radius -% s.width };
+    power(inner, s.half) < u && u <= outer
+}
+
+fn shape_labels(s: Shape, place: &[usize]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut labels: Vec<i64> = vec_new();
+    for j in 0..place.len() {
+        let p: usize = place[j];
+        let dx: i64 = ((p % 256) as i64) -% s.x;
+        let dy: i64 = ((p / 256 % 256) as i64) -% s.y;
+        let u: i64 = power(dx, s.half) +% power(dy, s.half);
+        put(&mut labels, if inside(s, u) { 11 } else { -4 })?;
+    }
+    Ok(labels)
+}
+
+fn squared(out: &mut Buffer, state: &mut u64, i: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let left = signed(&mut state, 300);
+    let top = signed(&mut state, 300);
+    let s = below(&mut state, 32768);
+    let step: u64 = 2 * s + 1;
+    let first = below(&mut state, 65536);
+    let rows = square([left, top], 65536, step, first)?;
+    let place = places(65536, step, first)?;
+    let kind = below(&mut state, 5);
+    let x = below(&mut state, 176);
+    let y = below(&mut state, 176);
+    let half = below(&mut state, 3);
+    let r = below(&mut state, 80);
+    let w = below(&mut state, 4);
+    let fewer = below(&mut state, 110);
+    let shape = Shape {
+        kind: kind,
+        x: 40 + (x as i64),
+        y: 40 + (y as i64),
+        half: half,
+        radius: 3 + (r as i64),
+        width: 1 + (w as i64),
+    };
+    let labels = shape_labels(shape, &place)?;
+    let inputs = ranges(left, left + 255, top, top + 255);
+    let mut teacher = table(labels, usize::MAX);
+    let found = probe(&rows, &inputs, 2 + (fewer as usize), &mut teacher);
+    out.text("square ");
+    out.uint(i);
+    out.text(" ");
+    out.uint(kind);
+    out.text(" ");
+    out.uint(2 * half + 2);
+    out.text(" ");
+    out.uint(2 + fewer);
+    out.text(": ");
+    outcome(&mut out, &found);
+    Ok(())
+}
+
+fn all_squares(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..count {
+        squared(&mut out, &mut state, i)?;
+    }
+    Ok(())
+}
+
+pub fn squares(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = all_squares(&mut out, &mut state, count);
+    muted(done)
+}

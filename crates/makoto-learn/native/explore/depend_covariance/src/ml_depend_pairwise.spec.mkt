@@ -1,0 +1,61 @@
+use ml_depend_covariance::Spectrum;
+use ml_depend_nearest::Search;
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Covariances of columns with gaps, where every pair of columns uses the rows that have both.
+///
+/// This wastes no value, and the elements rest on different rows, so the matrix need not be positive
+/// semidefinite: `ml_depend_nearest` repairs that. It assumes that whether a value is missing has
+/// nothing to do with the values.
+
+/// What to do with a matrix that is not semidefinite.
+#[derive(Copy)]
+pub enum Repair {
+    /// Nothing.
+    Keep,
+    /// `ml_depend_nearest::semidefinite` with the floor 0, in the units of the data.
+    Semidefinite,
+    /// `ml_depend_nearest::same_diagonal`: the variances stay.
+    SameDiagonal(Search),
+}
+
+/// `SameDiagonal` with the default search.
+pub fn repair_default() -> Repair;
+
+pub struct Pairwise {
+    pub values: Matrix,
+    /// The rows behind each element, stored like `values.data`.
+    pub counts: Vec<usize>,
+    /// The least number of rows behind an element.
+    pub fewest: usize,
+    /// Pairs of columns with fewer than two rows in common. Their covariance is not known, and 0
+    /// stands in its place.
+    pub unknown: usize,
+    /// The eigenvalues before the repair and after it.
+    pub before: Spectrum,
+    pub spectrum: Spectrum,
+    /// Whether the matrix was changed, by how much (`ml_depend_nearest::Nearest`), and how the
+    /// search for the nearest one went.
+    pub changed: bool,
+    pub distance: f64,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// The matrix has a row and a column for each of `n` columns of the data.
+pub spec fn pairs_of(r: Pairwise, n: int) -> bool {
+    shaped(r.values, n, n)
+}
+
+/// The covariances with the divisor `m - 1` for the `m` rows of each pair, which are taken about their
+/// own means. NaN stands for a missing value.
+///
+/// `Error::Domain` for an infinity, for a column with fewer than two values, and for a covariance above the
+/// largest number.
+pub fn pairwise(x: &Matrix, repair: Repair) -> Result<Pairwise, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => pairs_of(r, x.cols as int),
+        Err(_) => true,
+    };

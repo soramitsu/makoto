@@ -1,0 +1,350 @@
+// Random connections: up to eight requests with uploads, and a server whose
+// frames for all of them are mixed, split, padded and fed in random pieces.
+// Every event is known beforehand, and every byte of the client is checked.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use report::Report;
+use report::check;
+use headers::Coder;
+use draws::Random;
+use draws::below;
+use draws::between;
+use draws::chance;
+use draws::choice;
+use client::flush;
+use talk::Talk;
+use lists::add;
+use lists::built;
+
+/// The most frames of the server.
+const FRAMES: usize = 64;
+
+/// The server's frames to come. Those of a stream stay in order.
+struct Script {
+    /// The payloads: header lists and DATA.
+    bytes: Vec<u8>,
+    count: usize,
+    head: [bool; 64],
+    end: [bool; 64],
+    from: [usize; 64],
+    to: [usize; 64],
+    /// The first frame of each stream, and the one after its last.
+    next: [usize; 8],
+    stop: [usize; 8],
+}
+
+/// A connection and what is known about it.
+struct Session {
+    talk: Talk,
+    /// The events found and the events that must be found.
+    got: Writer,
+    want: Writer,
+}
+
+/// Up to `count` random fields added to a list.
+fn random_fields(d: &mut Random, list: &mut Writer, count: usize) uses alloc {
+    for i in 0usize..count {
+        let mut name = writer();
+        put(&mut name, b"x-");
+        let tail = draws::bytes(&mut d, 1, 12, b"abcdefghijklmnopqrstuvwxyz0123456789-_");
+        put(&mut name, &tail);
+        let mut printable = [0u8; 94];
+        for k in 0usize..94 { printable[k] = (33 + k) as u8; }
+        let value = draws::bytes(&mut d, 0, 60, &printable);
+        let text = built(&mut name);
+        add(&mut list, &text, &value);
+    }
+}
+
+/// Give the engine some bytes in random pieces.
+fn feed(r: &mut Report, k: &Coder, d: &mut Random, s: &mut Session, data: &[u8]) uses io, alloc {
+    let mut start: usize = 0;
+    while start < data.len()
+        decreases data.len() - start
+    {
+        let sizes = [1usize, 9, 50, 1000, 20000, data.len()];
+        let size = choice(&mut d, &sizes);
+        let end = if size < data.len() - start { start + size } else { data.len() };
+        let got = talk::events_of(&mut r, &k, &mut s.talk, &data[start..end]);
+        put(&mut s.got, &got);
+        start = end;
+    }
+    let flushed = chance(&mut d, draws::P70);
+    if flushed { flush(&mut r, &k, &mut s.talk.client); }
+}
+
+/// Open the streams. Some requests have a body, sent as the windows allow.
+fn requests(r: &mut Report, k: &Coder, d: &mut Random, s: &mut Session, count: usize) uses io, alloc {
+    for i in 0usize..count {
+        let mut list = writer();
+        let base = talk::request();
+        put(&mut list, &base);
+        let extra = between(&mut d, 0, 6);
+        random_fields(&mut d, &mut list, extra);
+        let fields = built(&mut list);
+        let end = chance(&mut d, draws::P40);
+        let reply = client::request(&mut r, &k, &mut s.talk.client, &fields, end, client::ROOM);
+        check(&mut r, report::SESSION, reply.code == conn::SENT && reply.stream as usize == 2 * i + 1, b"a request");
+        if !end { upload(&mut r, &k, &mut d, &mut s, reply.stream); }
+    }
+}
+
+fn upload(r: &mut Report, k: &Coder, d: &mut Random, s: &mut Session, stream: u32) uses io, alloc {
+    let sizes = [0usize, 10, 5000, 70000];
+    let size = choice(&mut d, &sizes);
+    let body = draws::sized(&mut d, size, b"");
+    let mut sent: usize = 0;
+    let mut open = true;
+    while open {
+        let reply = talk::send(&mut r, &k, &mut s.talk, stream, &body[sent..body.len()], true);
+        sent += reply.sent;
+        open = reply.code == conn::SENT && sent < body.len();
+    }
+}
+
+fn plan(p: &mut Script, headers: bool, end: bool, payload: &[u8]) uses alloc {
+    let i = p.count;
+    if i >= FRAMES { return; }
+    p.head[i] = headers;
+    p.end[i] = end;
+    p.from[i] = p.bytes.len();
+    let added = std::bytes::append(&mut p.bytes, &payload);
+    p.to[i] = p.bytes.len();
+    p.count += 1;
+}
+
+/// The frames of each stream: a response, up to five of DATA, then trailers
+/// or the last DATA.
+fn script(d: &mut Random, streams: usize) -> Script uses alloc {
+    let bytes: Vec<u8> = vec_new();
+    let mut p = Script {
+        bytes: bytes, count: 0, head: [false; 64], end: [false; 64], from: [0usize; 64], to: [0usize; 64],
+        next: [0usize; 8], stop: [0usize; 8],
+    };
+    for i in 0usize..streams {
+        p.next[i] = p.count;
+        let mut head = writer();
+        let base = talk::answer();
+        put(&mut head, &base);
+        let extra = between(&mut d, 0, 8);
+        random_fields(&mut d, &mut head, extra);
+        let response = built(&mut head);
+        plan(&mut p, true, false, &response);
+        let parts = between(&mut d, 0, 5);
+        for j in 0usize..parts {
+            let sizes = [0usize, 1, 100, 3000, 16384];
+            let size = choice(&mut d, &sizes);
+            let data = draws::sized(&mut d, size, b"");
+            plan(&mut p, false, false, &data);
+        }
+        let trailers = chance(&mut d, draws::P70);
+        if trailers {
+            add(&mut head, b"grpc-status", b"0");
+            let more = between(&mut d, 0, 3);
+            random_fields(&mut d, &mut head, more);
+            let list = built(&mut head);
+            plan(&mut p, true, true, &list);
+        } else {
+            plan(&mut p, false, true, b"end");
+        }
+        p.stop[i] = p.count;
+    }
+    return p;
+}
+
+/// The order of the frames: always one of a random stream that has more.
+fn mixed(d: &mut Random, p: &Script, streams: usize, order: &mut [usize]) {
+    let mut open = [0usize, 1, 2, 3, 4, 5, 6, 7];
+    let mut next = p.next;
+    let mut left = streams;
+    for i in 0usize..p.count {
+        if left == 0 { return; }
+        let place = below(&mut d, left);
+        let stream = open[place];
+        order[i] = next[stream] * 8 + stream;
+        next[stream] += 1;
+        if next[stream] == p.stop[stream] {
+            left -= 1;
+            for j in place..left { open[j] = open[j + 1]; }
+        }
+    }
+}
+
+/// Sometimes a frame that tells the client little comes first.
+fn noise(r: &mut Report, k: &Coder, d: &mut Random, s: &mut Session, stream: u32) uses io, alloc {
+    let x = draws::fraction(&mut d);
+    if x >= draws::P25 { return; }
+    let mut text = writer();
+    if x < draws::P10 {
+        let value = draws::bits(&mut d, 64);
+        let mut payload = writer();
+        frames::put_word(&mut payload, (value / 4294967296) as u32);
+        frames::put_word(&mut payload, (value % 4294967296) as u32);
+        let eight = built(&mut payload);
+        frames::write(&mut text, frames::PING, 0, 0, &eight);
+    } else if x < draws::P15 {
+        frames::write(&mut text, frames::PRIORITY, 0, stream, b"\0\0\0\0\x10");
+    } else if x < draws::P20 {
+        let flags = below(&mut d, 256);
+        let unknown = draws::bits(&mut d, 31);
+        frames::write(&mut text, 250, flags as u8, unknown as u32, b"ignored");
+    } else {
+        frames::write(&mut text, frames::WINDOW, 0, 0, b"\0\0\x03\xe8");
+    }
+    let data = built(&mut text);
+    feed(&mut r, &k, &mut d, &mut s, &data);
+    events::note(&mut s.want, if x < draws::P20 { events::NONE } else { events::WINDOW }, 0, 0);
+}
+
+/// Up to three places to cut a header block, in order, between its ends.
+fn cuts(d: &mut Random, size: usize) -> [usize; 5] uses alloc {
+    let mut places = [0usize, size, size, size, size];
+    let split = chance(&mut d, draws::P30);
+    if !split || size <= 2 { return places; }
+    let mut drawn = [size, size, size];
+    let count = if size - 1 < 3 { size - 1 } else { 3 };
+    draws::sample(&mut d, size - 1, &mut drawn[0..count]);
+    for i in 0usize..count { drawn[i] += 1; }
+    for i in 0usize..3 {
+        for j in 0usize..2 {
+            if drawn[j] > drawn[j + 1] { slice_swap(&mut drawn, j, j + 1); }
+        }
+    }
+    for i in 0usize..3 { places[i + 1] = drawn[i]; }
+    places
+}
+
+/// A header block, whole or in up to four frames, with or without padding.
+fn header_frames(r: &mut Report, k: &Coder, d: &mut Random, s: &mut Session, stream: u32, list: &[u8], end: bool)
+    uses io, alloc
+{
+    let block = headers::encode(&k, &mut s.talk.table, &mut d, true, &list);
+    let places = cuts(&mut d, block.len());
+    let mut flags: u8 = if end { frames::END_STREAM } else { 0 };
+    let mut first = writer();
+    let padded = chance(&mut d, draws::P30);
+    let mut padding: usize = 0;
+    if padded {
+        padding = between(&mut d, 0, 20);
+        let size = [padding as u8];
+        put(&mut first, &size);
+        flags = flags | frames::PADDED;
+    }
+    put(&mut first, &block[0..places[1]]);
+    let zeros = talk::copies(0, padding);
+    put(&mut first, &zeros);
+    if places[1] == block.len() { flags = flags | frames::END_HEADERS; }
+    let payload = built(&mut first);
+    let mut text = writer();
+    frames::write(&mut text, frames::HEADERS, flags, stream, &payload);
+    for i in 1usize..4 {
+        if places[i] < block.len() {
+            let last: u8 = if places[i + 1] == block.len() { frames::END_HEADERS } else { 0 };
+            frames::write(&mut text, frames::CONTINUATION, last, stream, &block[places[i]..places[i + 1]]);
+            events::quiet(&mut s.want, 1);
+        }
+    }
+    let data = built(&mut text);
+    feed(&mut r, &k, &mut d, &mut s, &data);
+    events::add(&mut s.want, if end { events::TRAILERS } else { events::HEADERS }, stream, 0, end, &list);
+}
+
+/// A DATA frame that keeps within the client's windows, as `peer` sees them.
+fn data_frame(r: &mut Report, k: &Coder, d: &mut Random, s: &mut Session, stream: u32, payload: &[u8], end: bool) -> bool
+    uses io, alloc
+{
+    let need = payload.len() as i64 + 30;
+    if peer::receive_window(&s.talk.client.peer, stream) < need {
+        flush(&mut r, &k, &mut s.talk.client);
+        if peer::receive_window(&s.talk.client.peer, stream) < need {
+            check(&mut r, report::SESSION, false, b"the client never raised its window");
+            return false;
+        }
+    }
+    let mut flags: u8 = if end { frames::END_STREAM } else { 0 };
+    let padded = chance(&mut d, draws::P20);
+    let mut body = writer();
+    if padded && payload.len() + 22 <= 16384 {
+        let padding = between(&mut d, 0, 20);
+        let size = [padding as u8];
+        put(&mut body, &size);
+        put(&mut body, &payload);
+        let zeros = talk::copies(0, padding);
+        put(&mut body, &zeros);
+        flags = flags | frames::PADDED;
+    } else {
+        put(&mut body, &payload);
+    }
+    let bytes = built(&mut body);
+    let data = talk::frame(frames::DATA, flags, stream, &bytes);
+    feed(&mut r, &k, &mut d, &mut s, &data);
+    if payload.len() > 0 || end { events::add(&mut s.want, events::DATA, stream, 0, end, &payload); }
+    else { events::quiet(&mut s.want, 1); }
+    true
+}
+
+/// The server's SETTINGS, each there or not.
+fn settings(d: &mut Random) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    let window = chance(&mut d, draws::P50);
+    if window {
+        let values = [1000usize, 65535, 300000];
+        let value = choice(&mut d, &values);
+        talk::setting(&mut out, 4, value as u32);
+    }
+    let frame = chance(&mut d, draws::P50);
+    if frame {
+        let values = [16384usize, 20000, 1048576];
+        let value = choice(&mut d, &values);
+        talk::setting(&mut out, 5, value as u32);
+    }
+    let table = chance(&mut d, draws::P30);
+    if table {
+        let values = [0usize, 256, 4096];
+        let value = choice(&mut d, &values);
+        talk::setting(&mut out, 1, value as u32);
+    }
+    built(&mut out)
+}
+
+fn session(r: &mut Report, k: &Coder, d: &mut Random) uses io, alloc {
+    let own = [65535usize, 100000, 1048576];
+    let window = choice(&mut d, &own);
+    let whole = [65535usize, 1048576, 16777216];
+    let connection = choice(&mut d, &whole);
+    let values = settings(&mut d);
+    let mut talk = talk::talk(&mut r, report::SESSION, window as u32, connection as u32);
+    talk::greet(&mut r, &k, &mut talk, window as u32, &values);
+    let got = writer();
+    let want = writer();
+    let mut s = Session { talk: talk, got: got, want: want };
+    let streams = between(&mut d, 1, 8);
+    requests(&mut r, &k, &mut d, &mut s, streams);
+    let p = script(&mut d, streams);
+    let mut order = [0usize; 64];
+    mixed(&mut d, &p, streams, &mut order);
+    for i in 0usize..p.count {
+        let f = order[i] / 8;
+        let stream = (order[i] % 8) as u32 * 2 + 1;
+        noise(&mut r, &k, &mut d, &mut s, stream);
+        if p.head[f] {
+            header_frames(&mut r, &k, &mut d, &mut s, stream, &p.bytes[p.from[f]..p.to[f]], p.end[f]);
+        } else {
+            let sent = data_frame(&mut r, &k, &mut d, &mut s, stream, &p.bytes[p.from[f]..p.to[f]], p.end[f]);
+            if !sent { return; }
+        }
+    }
+    flush(&mut r, &k, &mut s.talk.client);
+    let found = built(&mut s.got);
+    let expected = built(&mut s.want);
+    let same = equal(&found, &expected);
+    check(&mut r, report::SESSION, same, b"the events differ");
+    if same { check(&mut r, report::SESSION_OUTPUT, s.talk.client.peer.errors == 0, &s.talk.client.peer.message); }
+}
+
+pub fn run(r: &mut Report, k: &Coder, seed: u32, count: usize) uses io, alloc {
+    let mut d = draws::random(seed);
+    for i in 0usize..count { session(&mut r, &k, &mut d); }
+}

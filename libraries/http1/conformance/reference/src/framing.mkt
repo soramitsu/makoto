@@ -1,0 +1,302 @@
+// Body framing (RFC 9112 section 6), the chunked coding (section 7) and
+// connection persistence.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use heads::Head;
+use grammar::CR;
+use grammar::LF;
+
+const CONTENT_LENGTH: i64 = -20;
+const LENGTHS_DIFFER: i64 = -21;
+const TRANSFER_ENCODING: i64 = -22;
+const CODING: i64 = -23;
+const BOTH: i64 = -24;
+const BODY_TOO_LARGE: i64 = -25;
+const HOST: i64 = -26;
+const CHUNK_SIZE: i64 = -30;
+const CHUNK_OVERFLOW: i64 = -31;
+const CHUNK_EXTENSION: i64 = -32;
+const CHUNK_DELIMITER: i64 = -33;
+const TRAILER: i64 = -34;
+const CHUNK_LINE: i64 = -35;
+
+// Size-line bytes beyond 16 + 2 * size are carried from chunk to chunk.
+const SLACK: i128 = 1024;
+
+/// kind 0 is no body, 1 a length, 2 chunked, 3 until close. Negative is an
+/// error.
+#[derive(Copy)]
+pub struct Body {
+    pub kind: i64,
+    pub length: u64,
+}
+
+fn body(kind: i64, length: u64) -> Body { Body { kind: kind, length: length } }
+
+pub fn framing(buf: &[u8], head: &Head, max_body: u64) -> Body {
+    let mut length: Option<u64> = None;
+    let mut chunked = false;
+    for i in 0usize..head.fields.len() {
+        let f = head.fields[i];
+        if grammar::same_word(&buf[f.name..f.name_end], b"content-length") {
+            let found = grammar::decimal(&buf[f.value..f.value_end]);
+            match found {
+                None => { return body(CONTENT_LENGTH, 0); }
+                Some(n) => {
+                    let same = match length { None => true, Some(m) => n == m };
+                    if !same { return body(LENGTHS_DIFFER, 0); }
+                }
+            }
+            length = found;
+        } else if grammar::same_word(&buf[f.name..f.name_end], b"transfer-encoding") {
+            if head.line[4] == 0 || chunked { return body(TRANSFER_ENCODING, 0); }
+            if !grammar::same_word(&buf[f.value..f.value_end], b"chunked") { return body(CODING, 0); }
+            chunked = true;
+        }
+    }
+    match length {
+        Some(n) => {
+            if chunked { return body(BOTH, 0); }
+            if n > max_body { return body(BODY_TOO_LARGE, 0); }
+            body(1, n)
+        },
+        None => if chunked { body(2, 0) } else { body(0, 0) },
+    }
+}
+
+pub fn bodiless(status: usize) -> bool {
+    (status >= 100 && status < 200) || status == 204 || status == 304
+}
+
+/// Any field with the name lists the word.
+pub fn lists(buf: &[u8], head: &Head, name: &[u8], word: &[u8]) -> bool {
+    for i in 0usize..head.fields.len() {
+        let f = head.fields[i];
+        if grammar::same_word(&buf[f.name..f.name_end], &name)
+            && grammar::has_element(&buf[f.value..f.value_end], &word, false) { return true; }
+    }
+    false
+}
+
+fn keep_alive(buf: &[u8], head: &Head) -> bool {
+    if lists(&buf, &head, b"connection", b"close") { return false; }
+    head.line[4] == 1 || lists(&buf, &head, b"connection", b"keep-alive")
+}
+
+/// The index of the only Host field, -1 for none in HTTP/1.0, or an error.
+fn host(buf: &[u8], head: &Head) -> i64 {
+    let count = head.fields.len();
+    let first = heads::find(&buf, &head, b"host", 0);
+    if first == count { return if head.line[4] == 1 { HOST } else { -1 }; }
+    if heads::find(&buf, &head, b"host", first + 1) < count { return HOST; }
+    let f = head.fields[first];
+    if values::host(&buf[f.value..f.value_end]) { first as i64 } else { HOST }
+}
+
+/// `result` 1 is complete, 0 incomplete, negative an error.
+struct Decoded {
+    code: i64,
+    read: usize,
+    data: Vec<u8>,
+}
+
+fn stop(code: i64, read: usize) -> Decoded uses alloc { return Decoded { code: code, read: read, data: vec_new() }; }
+
+/// Size-line and trailer limits.
+#[derive(Copy)]
+pub struct Limits {
+    pub body: u64,
+    pub line: usize,
+    pub trailer: usize,
+}
+
+/// The size, the offset after the line and the bytes counted against its
+/// limit. `code` is 1 for a whole line.
+#[derive(Copy)]
+struct Size {
+    code: i64,
+    at: usize,
+    line: usize,
+    size: u64,
+}
+
+fn size(code: i64, at: usize) -> Size { Size { code: code, at: at, line: 0, size: 0 } }
+
+fn size_line(data: &[u8], from: usize, most: usize) -> Size {
+    let mut n: u128 = 0;
+    let mut digits = false;
+    let mut line: usize = 0;
+    // 0 in the digits, 1 in whitespace after them, 2 in an extension.
+    let mut state: u8 = 0;
+    for i in from..data.len() {
+        let b = data[i];
+        if b == LF { return size(heads::BARE_LF, i + 1); }
+        if b == CR {
+            if !digits { return size(CHUNK_SIZE, i + 1); }
+            if state == 1 { return size(CHUNK_EXTENSION, i + 1); }
+            if i + 1 == data.len() { return size(0, i + 1); }
+            if data[i + 1] != LF { return size(heads::BARE_CR, i + 2); }
+            return Size { code: 1, at: i + 2, line: line, size: n as u64 };
+        }
+        if line >= most { return size(CHUNK_LINE, i + 1); }
+        line += 1;
+        if state == 0 {
+            let digit = grammar::hex_value(b);
+            if digit < 16 {
+                n = 16 * n + digit as u128;
+                digits = true;
+                if n > 18446744073709551615 { return size(CHUNK_OVERFLOW, i + 1); }
+            } else if !digits {
+                return size(CHUNK_SIZE, i + 1);
+            } else if grammar::blank(b) {
+                state = 1;
+            } else if b == 59 {
+                state = 2;
+            } else {
+                return size(CHUNK_SIZE, i + 1);
+            }
+        } else if state == 1 {
+            if b == 59 { state = 2; }
+            else if !grammar::blank(b) { return size(CHUNK_EXTENSION, i + 1); }
+        } else if !grammar::content_byte(b) {
+            return size(CHUNK_EXTENSION, i + 1);
+        }
+    }
+    size(0, data.len())
+}
+
+/// The trailer section and the empty line after it. The limit counts every
+/// byte of the trailer lines. The result is 1, 0 or an error, with the
+/// number of bytes read.
+fn trailer(data: &[u8], from: usize, most: usize) -> Size {
+    let mut used: usize = 0;
+    // 0 at the start of a line, 1 in a name, 2 in a value, 3 after its CR,
+    // 4 after the CR of the empty line.
+    let mut state: u8 = 0;
+    for i in from..data.len() {
+        let b = data[i];
+        let at = i + 1;
+        if state == 4 { return size(if b == LF { 1 } else { heads::BARE_CR }, at); }
+        if state == 0 && b == CR {
+            state = 4;
+        } else {
+            if used >= most { return size(TRAILER, at); }
+            used += 1;
+            if state == 3 {
+                if b != LF { return size(heads::BARE_CR, at); }
+                state = 0;
+            } else if b == LF {
+                return size(heads::BARE_LF, at);
+            } else if state == 2 {
+                if b == CR { state = 3; }
+                else if !grammar::content_byte(b) { return size(TRAILER, at); }
+            } else if state == 1 && b == 58 {
+                state = 2;
+            } else {
+                if !grammar::token_byte(b) { return size(TRAILER, at); }
+                state = 1;
+            }
+        }
+    }
+    size(0, data.len())
+}
+
+fn decode(data: &[u8], limits: Limits) -> Decoded uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at: usize = 0;
+    let mut excess: i128 = 0;
+    let mut code: i64 = 0;
+    while at <= data.len()
+        decreases data.len() + 1 - at
+    {
+        let line = size_line(&data, at, limits.line);
+        at = line.at;
+        code = line.code;
+        if code != 1 { break; }
+        excess = excess + line.line as i128 - 16 - 2 * line.size as i128;
+        if excess < 0 { excess = 0; }
+        if excess > SLACK { return stop(CHUNK_LINE, at); }
+        if line.size == 0 {
+            let end = trailer(&data, at, limits.trailer);
+            at = end.at;
+            code = end.code;
+            break;
+        }
+        if line.size as u128 + out.len() as u128 > limits.body as u128 { return stop(BODY_TOO_LARGE, at); }
+        let left = data.len() - at;
+        let whole = left as u64 >= line.size;
+        let count = if whole { line.size as usize } else { left };
+        let copied = std::bytes::append(&mut out, &data[at..at + count]);
+        if !copied { return stop(BODY_TOO_LARGE, at); }
+        at += count;
+        code = 0;
+        if !whole || at == data.len() { break; }
+        if data[at] != CR { return stop(CHUNK_DELIMITER, at + 1); }
+        at += 1;
+        if at == data.len() { break; }
+        if data[at] != LF { return stop(CHUNK_DELIMITER, at + 1); }
+        at += 1;
+    }
+    if code < 0 { return stop(code, at); }
+    return Decoded { code: code, read: at, data: out };
+}
+
+/// The result, the bytes read and the decoded body, whatever the size of the
+/// pieces it came in.
+pub fn chunked(out: &mut Writer, data: &[u8], limits: Limits) uses alloc {
+    let done = decode(&data, limits);
+    integer(&mut out, done.code);
+    if done.code < 0 { return; }
+    text::count(&mut out, done.read);
+    text::count(&mut out, done.data.len());
+    if done.code == 1 {
+        put(&mut out, b" ");
+        text::hex(&mut out, &done.data);
+    }
+}
+
+fn contents(out: &mut Writer, rest: &[u8], body: Body, limits: Limits) uses alloc {
+    if body.kind == 1 {
+        if rest.len() as u64 >= body.length {
+            put(&mut out, b" full ");
+            text::hex(&mut out, &rest[0..body.length as usize]);
+        } else {
+            put(&mut out, b" partial");
+            text::count(&mut out, rest.len());
+        }
+    } else if body.kind == 2 {
+        put(&mut out, b" ");
+        chunked(&mut out, &rest, limits);
+    } else if body.kind == 3 {
+        put(&mut out, b" close ");
+        text::hex(&mut out, &rest);
+    }
+}
+
+/// The framing of a response. A HEAD response and some statuses have no body.
+pub fn response_framing(buf: &[u8], head: &Head, for_head: bool, max_body: u64) -> Body {
+    if for_head || bodiless(head.line[0]) { return body(0, 0); }
+    let found = framing(&buf, &head, max_body);
+    if found.kind == 0 { return body(3, 0); }
+    found
+}
+
+/// A whole message. A request also reports its Host field and whether it
+/// expects an interim response.
+pub fn message(out: &mut Writer, buf: &[u8], head: &Head, response: bool, for_head: bool, limits: Limits)
+    uses alloc
+{
+    integer(&mut out, head.used);
+    if head.used <= 0 { return; }
+    let body = if response { response_framing(&buf, &head, for_head, limits.body) }
+        else { framing(&buf, &head, limits.body) };
+    text::code(&mut out, body.kind);
+    text::count(&mut out, body.length as usize);
+    text::flag(&mut out, keep_alive(&buf, &head));
+    if !response {
+        text::code(&mut out, host(&buf, &head));
+        text::flag(&mut out, lists(&buf, &head, b"expect", b"100-continue"));
+    }
+    contents(&mut out, &buf[head.used as usize..buf.len()], body, limits);
+}

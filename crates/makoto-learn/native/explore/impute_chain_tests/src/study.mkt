@@ -1,0 +1,301 @@
+use ml_buffer::Buffer;
+use ml_draw::{chance, normal};
+use ml_hyper::{atanh, tanh};
+use ml_impute::Filled;
+use ml_impute_chain::{Chain, chain, chain_options};
+use ml_impute_data::{Data, numbers};
+use ml_impute_models::{correlation, linear, mean};
+use ml_impute_nearest::nearest_options;
+use ml_impute_step::Method;
+use ml_infer::{Test, options};
+use ml_infer_requests::print_line;
+use ml_matrix::{Matrix, copied, zeros};
+use ml_normal::cdf;
+use ml_random::{Rng, seeded};
+use ml_real::{NAN, is_finite};
+use ml_vec::filled;
+
+const ROWS: usize = 200;
+const ROUNDS: usize = 10000;
+const WAYS: usize = 6;
+const QUANTITIES: usize = 3;
+/// The numbers that are summed for each way and quantity.
+const SUMS: usize = 4;
+
+// Tables
+
+/// The probability that a cell with the value `v` in a row with `z` is missing. All three have the mean `share`,
+/// since `cdf` of a normal number is uniform.
+fn lost(kind: usize, share: f64, v: f64, z: f64) -> f64 {
+    if kind == 0 {
+        share
+    } else {
+        if kind == 1 { 2.0 * share * cdf(z) } else { 2.0 * share * cdf(v) }
+    }
+}
+
+fn draw_row(row: &mut [f64], g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    let z = normal(&mut g);
+    let a = normal(&mut g);
+    let b = normal(&mut g);
+    // The parts of x and y that z does not have: variance 0.64 and covariance 0.14.
+    let x = 0.6 * z + 0.8 * a;
+    let y = 0.6 * z + 0.175 * a + f64_sqrt(0.64 - 0.175 * 0.175) * b;
+    if row.len() == 3 {
+        row[0] = x;
+        row[1] = y;
+        row[2] = z;
+    }
+}
+
+fn punch_row(row: &mut [f64], kind: usize, share: f64, g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    if row.len() == 3 {
+        let first = chance(&mut g, lost(kind, share, row[0], row[2]));
+        let second = chance(&mut g, lost(kind, share, row[1], row[2]));
+        if first {
+            row[0] = NAN;
+        }
+        if second {
+            row[1] = NAN;
+        }
+    }
+}
+
+/// Go through the rows of 3: draw them for `kind` of 3, and punch holes for the others.
+fn each_row(x: &mut [f64], kind: usize, share: f64, g: &mut Rng)
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    let mut at: usize = 0;
+    while at <= n && 3 <= n - at
+        invariant x.len() == n
+        decreases n + 1 - at
+    {
+        if kind == 3 {
+            draw_row(&mut x[at..at + 3], &mut g);
+        } else {
+            punch_row(&mut x[at..at + 3], kind, share, &mut g);
+        }
+        at = at + 3;
+    }
+}
+
+// The three estimates of one table
+
+#[derive(Copy)]
+struct Moments {
+    n: f64,
+    x: f64,
+    y: f64,
+    xx: f64,
+    yy: f64,
+    xy: f64,
+}
+
+/// Sums over the rows that have both columns.
+fn moments(x: &Matrix) -> Moments {
+    let mut m = Moments { n: 0.0, x: 0.0, y: 0.0, xx: 0.0, yy: 0.0, xy: 0.0 };
+    for i in 0..x.rows {
+        let at = i *% x.cols;
+        if at < x.data.len() && at +% 1 < x.data.len() {
+            let a = x.data[at];
+            let b = x.data[at +% 1];
+            if a == a && b == b {
+                m.n = m.n + 1.0;
+                m.x = m.x + a;
+                m.y = m.y + b;
+                m.xx = m.xx + a * a;
+                m.yy = m.yy + b * b;
+                m.xy = m.xy + a * b;
+            }
+        }
+    }
+    m
+}
+
+/// Add an estimate with its interval.
+fn note(sums: &mut [f64], way: usize, quantity: usize, truth: f64, got: f64, low: f64, high: f64)
+    ensures sums.len() == old(sums).len()
+{
+    let at = (way *% QUANTITIES +% quantity) *% SUMS;
+    if at < sums.len() && at +% 1 < sums.len() && at +% 2 < sums.len() && at +% 3 < sums.len() {
+        if !is_finite(got) || !is_finite(low) || !is_finite(high) {
+            sums[at +% 3] = sums[at +% 3] + 1.0;
+            return;
+        }
+        sums[at] = sums[at] + (got - truth);
+        if low <= truth && truth <= high {
+            sums[at +% 1] = sums[at +% 1] + 1.0;
+        }
+        sums[at +% 2] = sums[at +% 2] + (high - low);
+    }
+}
+
+/// The three estimates as if the rows were all there is.
+fn plain(x: &Matrix, way: usize, sums: &mut [f64])
+    ensures sums.len() == old(sums).len()
+{
+    let m = moments(&x);
+    let sxx = m.xx - m.x * m.x / m.n;
+    let syy = m.yy - m.y * m.y / m.n;
+    let sxy = m.xy - m.x * m.y / m.n;
+    let centre = m.y / m.n;
+    let reach = ml_student::quantile(0.975, m.n - 1.0) * f64_sqrt(syy / (m.n - 1.0) / m.n);
+    note(&mut sums, way, 0, 0.0, centre, centre - reach, centre + reach);
+    let r = sxy / f64_sqrt(sxx * syy);
+    let far = 1.959963984540054 / f64_sqrt(m.n - 3.0);
+    note(&mut sums, way, 1, 0.5, r, tanh(atanh(r) - far), tanh(atanh(r) + far));
+    let b = sxy / sxx;
+    let error = f64_sqrt((syy - b * sxy) / (m.n - 2.0) / sxx);
+    let t = ml_student::quantile(0.975, m.n - 2.0) * error;
+    note(&mut sums, way, 2, 0.5, b, b - t, b + t);
+}
+
+fn note_test(sums: &mut [f64], way: usize, quantity: usize, truth: f64, t: Test)
+    ensures sums.len() == old(sums).len()
+{
+    note(&mut sums, way, quantity, truth, t.estimate, t.low, t.high);
+}
+
+fn pooled(d: &Data, method: Method, seed: u64, way: usize, sums: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures sums.len() == old(sums).len()
+{
+    let mut o = chain_options();
+    o.numbers = method;
+    o.seed = seed;
+    let c: Chain = chain(&d, o)?;
+    note_test(&mut sums, way, 0, 0.0, mean(&c, 1, options())?);
+    note_test(&mut sums, way, 1, 0.5, correlation(&c, 0, 1, options())?);
+    let from = [0usize];
+    let own = ml_model_linear::defaults();
+    let f = linear(&c, 1, &from, &own, 0.95)?;
+    if f.coefficients.len() == 2 && f.lower.len() == 2 && f.upper.len() == 2 {
+        note(&mut sums, way, 2, 0.5, f.coefficients[1], f.lower[1], f.upper[1]);
+    }
+    Ok(())
+}
+
+/// Every hole gets the mean of its column.
+fn with_means(d: &Data) -> Result<Filled, Error>
+    uses alloc
+{
+    let c = ml_impute::centres(&d)?;
+    ml_impute::fill_with(&d, &c)
+}
+
+fn with_nearest(d: &Data) -> Result<Filled, Error>
+    uses alloc
+{
+    let mut o = nearest_options();
+    o.k = 1;
+    let m = ml_impute_nearest::fit(&d, o)?;
+    ml_impute_nearest::fill(&m, &d)
+}
+
+fn one_round(kind: usize, share: f64, g: &mut Rng, seed: u64, sums: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures sums.len() == old(sums).len()
+{
+    let mut x = zeros(ROWS, 3)?;
+    each_row(&mut x.data, 3, share, &mut g);
+    plain(&x, 0, &mut sums);
+    each_row(&mut x.data, kind, share, &mut g);
+    plain(&x, 1, &mut sums);
+    let d = numbers(x)?;
+    let a = with_means(&d)?;
+    plain(&a.values, 2, &mut sums);
+    let b = with_nearest(&d)?;
+    plain(&b.values, 3, &mut sums);
+    pooled(&d, Method::Linear, seed, 4, &mut sums)?;
+    pooled(&d, Method::Matching(5), seed, 5, &mut sums)
+}
+
+// The lines
+
+fn put_kind(b: &mut Buffer, kind: usize)
+    uses alloc
+{
+    match kind {
+        0 => b.text("completely at random"),
+        1 => b.text("depends on z"),
+        _ => b.text("depends on the value"),
+    }
+}
+
+fn put_way(b: &mut Buffer, way: usize)
+    uses alloc
+{
+    match way {
+        0 => b.text("no holes"),
+        1 => b.text("rows without holes"),
+        2 => b.text("means"),
+        3 => b.text("nearest row"),
+        4 => b.text("chain, linear"),
+        _ => b.text("chain, matching"),
+    }
+}
+
+fn put_quantity(b: &mut Buffer, quantity: usize)
+    uses alloc
+{
+    match quantity {
+        0 => b.text("mean"),
+        1 => b.text("correlation"),
+        _ => b.text("slope"),
+    }
+}
+
+fn whole(x: f64) -> i64 {
+    f64_floor(x + 0.5) as% i64
+}
+
+fn put_numbers(b: &mut Buffer, sums: &[f64], at: usize)
+    uses alloc
+{
+    if at < sums.len() && at +% 1 < sums.len() && at +% 2 < sums.len() && at +% 3 < sums.len() {
+        let n = ROUNDS as% f64 - sums[at +% 3];
+        b.fixed(whole(1000.0 * sums[at] / n), 3);
+        b.byte(124);
+        b.fixed(whole(1000.0 * sums[at +% 1] / n), 1);
+        b.byte(124);
+        b.fixed(whole(1000.0 * sums[at +% 2] / n), 3);
+        b.byte(124);
+        b.uint(whole(sums[at +% 3]) as% u64);
+    }
+}
+
+fn print_cell(kind: usize, percent: usize, sums: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    for way in 0..WAYS {
+        for quantity in 0..QUANTITIES {
+            let mut b = Buffer::new();
+            put_kind(&mut b, kind);
+            b.byte(124);
+            b.uint(percent as% u64);
+            b.byte(124);
+            put_way(&mut b, way);
+            b.byte(124);
+            put_quantity(&mut b, quantity);
+            b.byte(124);
+            put_numbers(&mut b, &sums, (way *% QUANTITIES +% quantity) *% SUMS);
+            print_line(b)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn run(kind: usize, share: f64) -> Result<(), Error> {
+    let percent = f64_floor(100.0 * share + 0.5) as% usize;
+    let mut sums = filled(WAYS * QUANTITIES * SUMS, 0.0)?;
+    let mut g = seeded((kind *% 100 +% percent) as% u64);
+    for t in 0..ROUNDS {
+        one_round(kind, share, &mut g, t as% u64, &mut sums)?;
+    }
+    print_cell(kind, percent, &sums)
+}

@@ -1,0 +1,591 @@
+use ml_cox_sums::Ties;
+use ml_exp::exp_pair;
+use ml_extended::{exactly, exp_extended, negated, times};
+use ml_matrix::Matrix;
+use ml_real::{ldexp, power_of_two};
+use ml_sum::{accumulate, accumulate_product, pair_add, pair_mul, pair_div, pair_sqrt};
+use ml_vec::{filled, push};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+const ONE: Pair = Pair { hi: 1.0, lo: 0.0 };
+
+fn sub(x: Pair, y: Pair) -> Pair {
+    pair_add(x, negated(y))
+}
+
+fn exp_of(x: Pair) -> Pair {
+    if !(f64_abs(x.hi) < 700.0) {
+        return exactly(exp_pair(x));
+    }
+    let q = exp_extended(x);
+    times(q.value, power_of_two(q.exponent))
+}
+
+fn element(m: &Matrix, i: usize, j: usize) -> f64 {
+    match ml_matrix::get(&m, i, j) {
+        Some(x) => x,
+        None => 0.0,
+    }
+}
+
+fn number(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { 0.0 }
+}
+
+struct Active {
+    weight: Pair,
+    column: Vec<Pair>,
+    products: Vec<Pair>,
+}
+
+fn entry(v: &[Pair], at: usize) -> Pair {
+    if at < v.len() { v[at] } else { ZERO }
+}
+
+fn put(v: &mut [Pair], at: usize, x: Pair)
+    ensures v.len() == old(v).len()
+{
+    if at < v.len() {
+        v[at] = x;
+    }
+}
+
+fn reset(a: &mut Active) {
+    a.weight = ZERO;
+    for j in 0..a.products.len() {
+        put(&mut a.products, j, ZERO);
+    }
+    for j in 0..a.column.len() {
+        put(&mut a.column, j, ZERO);
+    }
+}
+
+/// Centre at a row in the block, as for the predictor in relation().
+/// Compute the difference only after changing to the units of the fit.
+pub fn coordinate(s: &Study, f: &Cox, r: &Resumed, p: usize, l: usize) -> Pair {
+    if p >= r.stage.layout.rows.len()
+        || p >= r.stage.layout.since.len()
+        || l >= f.basis.kept.len() {
+        return ZERO;
+    }
+    let e = r.stage.layout.since[p];
+    if e >= r.stage.layout.moments.len() {
+        return ZERO;
+    }
+    let block = r.stage.layout.moments[e].opening;
+    if block >= r.stage.layout.moments.len() {
+        return ZERO;
+    }
+    let first = r.stage.layout.moments[block].first;
+    if first >= r.stage.layout.rows.len() {
+        return ZERO;
+    }
+    let j = f.basis.kept[l];
+    let shift = if j < r.exponents.len() { 0i32 -% r.exponents[j] } else { 0 };
+    let x = element(&s.design, r.stage.layout.rows[p], j);
+    let y = element(&s.design, r.stage.layout.rows[first], j);
+    sub(exactly(ldexp(x, shift)), exactly(ldexp(y, shift)))
+}
+
+fn include(a: &mut Active, s: &Study, f: &Cox, r: &Resumed, p: usize, w: Pair) {
+    a.weight = pair_add(a.weight, w);
+    for j in 0..a.column.len() {
+        let x = coordinate(&s, &f, &r, p, j);
+        let y = pair_add(entry(&a.column, j), pair_mul(w, x));
+        put(&mut a.column, j, y);
+        let wx = pair_mul(w, x);
+        for l in 0..a.column.len() {
+            let at = j *% a.column.len() +% l;
+            let z = coordinate(&s, &f, &r, p, l);
+            let c = pair_add(entry(&a.products, at), pair_mul(wx, z));
+            put(&mut a.products, at, c);
+        }
+    }
+}
+
+fn mixed_value(x: Pair, y: Pair, share: Pair) -> Pair {
+    pair_add(x, pair_mul(share, y))
+}
+
+/// The deaths contribute all their risk under Breslow. With Efron's
+/// treatment, remove 0, 1/d, ..., (d - 1)/d of it in the d terms.
+fn record(
+    a: &mut Refined,
+    e: usize,
+    rest: &Active,
+    dead: &Active,
+    weight: Pair,
+    count: usize,
+    clock: Pair,
+) {
+    let d = exactly(count as% f64);
+    let w = pair_div(weight, d);
+    let mut h = ZERO;
+    let mut q = ZERO;
+    for i in 0..count {
+        let share = pair_div(exactly((count - i) as% f64), d);
+        let risk = mixed_value(rest.weight, dead.weight, share);
+        let rise = pair_div(w, risk);
+        h = pair_add(h, rise);
+        let shared = pair_add(entry(&a.shared, e), pair_mul(share, rise));
+        put(&mut a.shared, e, shared);
+        let square = pair_div(rise, risk);
+        q = pair_add(q, square);
+        for j in 0..rest.column.len() {
+            let x = mixed_value(rest.column[j], entry(&dead.column, j), share);
+            let at = e *% rest.column.len() +% j;
+            let z = sub(entry(&a.score, j), pair_mul(x, rise));
+            put(&mut a.score, j, z);
+            if a.slope.len() > 0 {
+                let diff = pair_mul(clock, pair_mul(x, rise));
+                let sl = sub(entry(&a.slope, j), diff);
+                put(&mut a.slope, j, sl);
+            }
+            let y = pair_add(entry(&a.moved, at), pair_mul(x, square));
+            put(&mut a.moved, at, y);
+            let part = pair_mul(share, pair_mul(x, square));
+            let other = pair_add(entry(&a.moved_shared, at), part);
+            put(&mut a.moved_shared, at, other);
+            let mean = pair_div(x, risk);
+            let avg = pair_add(entry(&a.means, at), pair_div(mean, d));
+            put(&mut a.means, at, avg);
+            for l in 0..rest.column.len() {
+                let pos = j *% rest.column.len() +% l;
+                let prod = mixed_value(
+                    entry(&rest.products, pos),
+                    entry(&dead.products, pos),
+                    share,
+                );
+                let u = mixed_value(rest.column[l], entry(&dead.column, l), share);
+                let cov = pair_mul(rise, sub(prod, pair_mul(mean, u)));
+                let info = pair_add(entry(&a.information, pos), cov);
+                put(&mut a.information, pos, info);
+                if a.slope.len() > 0 {
+                    let x1 = pair_mul(clock, cov);
+                    let c1 = pair_add(entry(&a.first, pos), x1);
+                    let c2 = pair_add(entry(&a.second, pos), pair_mul(clock, x1));
+                    put(&mut a.first, pos, c1);
+                    put(&mut a.second, pos, c2);
+                }
+            }
+        }
+    }
+    put(&mut a.hazard, e, h);
+    put(&mut a.squares, e, q);
+}
+
+/// Compute the log hazards on the same scale as the proposed row
+/// in relation(). A common shift within each block cancels from every
+/// rise. Subtracting rounded linear predictors loses this cancellation.
+fn exposures(s: &Study, f: &Cox, r: &Resumed, change: &[Pair]) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut risks = filled(r.linear.len(), ZERO)?;
+    for e in 0..r.stage.layout.moments.len() {
+        let m = r.stage.layout.moments[e];
+        if m.opening >= r.stage.layout.moments.len() || m.first > m.end || m.end > risks.len() {
+            return Err(Error::Shape);
+        }
+        let p = r.stage.layout.moments[m.opening].first;
+        if p >= r.stage.layout.rows.len() {
+            return Err(Error::Shape);
+        }
+        let from = r.stage.layout.rows[p];
+        let at = exactly(number(&r.linear, p));
+        let local = sub(at, exactly(r.trace.shift));
+        for i in m.first..m.end {
+            if i >= r.stage.layout.rows.len() {
+                return Err(Error::Shape);
+            }
+            let row = r.stage.layout.rows[i];
+            let mut x = local;
+            accumulate(&mut x, number(&r.stage.offset, i));
+            accumulate(&mut x, -number(&r.stage.offset, p));
+            for l in 0..f.basis.kept.len() {
+                let j = f.basis.kept[l];
+                let b = number(&f.basis.coefficients, j);
+                let a = element(&s.design, row, j);
+                let c = element(&s.design, from, j);
+                if a != c {
+                    accumulate_product(&mut x, a, b);
+                    accumulate_product(&mut x, -c, b);
+                    x = pair_add(x, pair_mul(sub(exactly(a), exactly(c)), entry(&change, l)));
+                }
+            }
+            put(&mut risks, i, exp_of(x));
+        }
+    }
+    Ok(risks)
+}
+
+/// Walk backwards. Add a row on reaching the last event for which it
+/// was observed. At the first such event remove it for late entry.
+fn evaluate(s: &Study, f: &Cox, r: &Resumed, change: Vec<Pair>, clocks: &[Pair]) -> Result<
+    Refined,
+    Error,
+>
+    uses alloc
+{
+    let n = r.stage.layout.moments.len();
+    let k = r.stage.table.k;
+    if k > 0 && k > usize::MAX / k {
+        return Err(Error::Shape);
+    }
+    let dim = k *% k;
+    let units = units_of(&f, &r)?;
+    let risks = exposures(&s, &f, &r, &change)?;
+    let mut a = Refined {
+        slope: if clocks.len() == 0 { vec_new() } else { filled(k, ZERO)? },
+        first: if clocks.len() == 0 { vec_new() } else { filled(dim, ZERO)? },
+        second: if clocks.len() == 0 { vec_new() } else { filled(dim, ZERO)? },
+        means: filled(r.trace.moved.len(), ZERO)?,
+        shared: filled(n, ZERO)?,
+        moved_shared: filled(r.trace.moved.len(), ZERO)?,
+        information: filled(dim, ZERO)?,
+        covariance: vec_new(),
+        units: units,
+        exposure: risks,
+        change: change,
+        hazard: filled(n, ZERO)?,
+        squares: filled(n, ZERO)?,
+        moved: filled(r.trace.moved.len(), ZERO)?,
+        score: filled(r.stage.table.k, ZERO)?,
+    };
+    let mut rest = Active { weight: ZERO, column: filled(k, ZERO)?, products: filled(dim, ZERO)? };
+    let mut dead = Active { weight: ZERO, column: filled(k, ZERO)?, products: filled(dim, ZERO)? };
+
+    for back in 0..n {
+        let e = n - 1 - back;
+        let m = r.stage.layout.moments[e];
+        if m.first >= m.seen || m.seen > m.end || m.end > a.exposure.len() {
+            return Err(Error::Shape);
+        }
+        reset(&mut dead);
+        let clock = entry(&clocks, e);
+        let mut weight = ZERO;
+        for p in m.first..m.seen {
+            let event = number(&r.stage.table.weights, p);
+            accumulate(&mut weight, event);
+            for j in 0..k {
+                let x = coordinate(&s, &f, &r, p, j);
+                let y = pair_add(entry(&a.score, j), pair_mul(exactly(event), x));
+                put(&mut a.score, j, y);
+                if a.slope.len() > 0 {
+                    let diff = pair_mul(clock, pair_mul(exactly(event), x));
+                    let sl = pair_add(entry(&a.slope, j), diff);
+                    put(&mut a.slope, j, sl);
+                }
+            }
+            include(
+                &mut dead,
+                &s,
+                &f,
+                &r,
+                p,
+                pair_mul(exactly(number(&r.stage.table.weights, p)), entry(&a.exposure, p)),
+            );
+        }
+        for p in m.seen..m.end {
+            include(
+                &mut rest,
+                &s,
+                &f,
+                &r,
+                p,
+                pair_mul(exactly(number(&r.stage.table.weights, p)), entry(&a.exposure, p)),
+            );
+        }
+        let count = match r.stage.table.ties {
+            Ties::Efron => m.seen -% m.first,
+            Ties::Breslow => 1,
+        };
+        record(&mut a, e, &rest, &dead, weight, count, clock);
+        if m.fresh {
+            reset(&mut rest);
+        } else {
+            rest.weight = pair_add(rest.weight, dead.weight);
+            for j in 0..rest.column.len() {
+                let y = pair_add(entry(&rest.column, j), entry(&dead.column, j));
+                put(&mut rest.column, j, y);
+            }
+            for j in 0..dim {
+                let z = pair_add(entry(&rest.products, j), entry(&dead.products, j));
+                put(&mut rest.products, j, z);
+            }
+            if m.left <= m.until && m.until <= r.stage.layout.leaving.len() {
+                for j in m.left..m.until {
+                    let p = r.stage.layout.leaving[j];
+                    include(
+                        &mut rest,
+                        &s,
+                        &f,
+                        &r,
+                        p,
+                        negated(
+                            pair_mul(
+                                exactly(number(&r.stage.table.weights, p)),
+                                entry(&a.exposure, p),
+                            ),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    Ok(a)
+}
+
+fn units_of(f: &Cox, r: &Resumed) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for l in 0..f.basis.kept.len() {
+        let j = f.basis.kept[l];
+        push(&mut out, power_of_two(if j < r.exponents.len() { r.exponents[j] } else { 0 }))?;
+    }
+    Ok(out)
+}
+
+/// At a converged fit a small score g remains after rounding. The
+/// Newton correction to the coefficients is V g, with V = R Rᵀ. Skip
+/// this correction when its squared size in information units exceeds
+/// binary64 machine epsilon, or when the model has not converged.
+fn correction(f: &Cox, score: &[Pair], units: &[f64]) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let n = score.len();
+    let mut change = filled(n, ZERO)?;
+    if !f.converged {
+        return Ok(change);
+    }
+    let mut norm = ZERO;
+    for l in 0..f.basis.root.cols {
+        let mut y = ZERO;
+        for i in 0..score.len() {
+            let z = times(score[i], number(&units, i));
+            let c = exactly(element(&f.basis.root, i, l));
+            y = pair_add(y, pair_mul(c, z));
+        }
+        norm = pair_add(norm, pair_mul(y, y));
+        if !(norm.hi <= power_of_two(-52)) {
+            return filled(n, ZERO);
+        }
+        for i in 0..n {
+            let c = exactly(element(&f.basis.root, i, l));
+            let d = pair_add(entry(&change, i), pair_mul(c, y));
+            put(&mut change, i, d);
+        }
+    }
+    Ok(change)
+}
+
+fn row_product(a: &[Pair], n: usize, i: usize, j: usize, k: usize) -> Pair {
+    let mut sum = ZERO;
+    for l in 0..k {
+        let u = entry(&a, i *% n +% l);
+        let v = entry(&a, j *% n +% l);
+        sum = pair_add(sum, pair_mul(u, v));
+    }
+    sum
+}
+
+/// Lower Cholesky factor. Back out if the problem would need a wider exponent range.
+fn factor(a: &[Pair], n: usize) -> Result<Option<Vec<Pair>>, Error>
+    uses alloc
+{
+    let mut out = filled(a.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let u = entry(&a, i *% n +% j);
+            let v = sub(u, row_product(&out, n, i, j, j));
+            if i == j && !(v.hi > 1.0e-250 && v.hi < 1.0e250) {
+                return Ok(None);
+            }
+            let f = if i == j { pair_sqrt(v) } else { pair_div(v, entry(&out, j *% n +% j)) };
+            put(&mut out, i *% n +% j, f);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The inverse of L L' from the inverse of its lower triangular factor L.
+fn inverse(l: &[Pair], n: usize) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut t = filled(l.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let mut r = if i == j { ONE } else { ZERO };
+            for k in 0..i {
+                r = sub(r, pair_mul(entry(&l, i *% n +% k), entry(&t, k *% n +% j)));
+            }
+            put(&mut t, i *% n +% j, pair_div(r, entry(&l, i *% n +% i)));
+        }
+    }
+    let mut v = filled(l.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..n {
+            let mut r = ZERO;
+            for k in 0..n {
+                r = pair_add(r, pair_mul(entry(&t, k *% n +% i), entry(&t, k *% n +% j)));
+            }
+            put(&mut v, i *% n +% j, r);
+        }
+    }
+    Ok(v)
+}
+
+/// Transform the inverse information back from the scaled coordinates.
+/// If the working matrix loses definiteness, retain the fitted covariance.
+fn covariance(f: &Cox, t: &Refined) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let k = t.score.len();
+    let mut out: Vec<Pair> = vec_new();
+    match factor(&t.information, k)? {
+        Some(l) => {
+            let v = inverse(&l, k)?;
+            for i in 0..k {
+                for j in 0..k {
+                    let x = pair_div(entry(&v, i *% k +% j), exactly(number(&t.units, i)));
+                    push(&mut out, pair_div(x, exactly(number(&t.units, j))))?;
+                }
+            }
+        }
+        None => {
+            for i in 0..k {
+                for j in 0..k {
+                    push(&mut out, exactly(element(&f.covariance, i, j)))?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn step(s: &Study, f: &Cox, r: &Resumed) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let empty: [Pair; 0] = [];
+    let t = evaluate(&s, &f, &r, vec_new(), &empty)?;
+    correction(&f, &t.score, &t.units)
+}
+
+/// For a single risk set and a single term, the score equations
+/// give the risk mean exactly as the weighted mean of the deaths.
+/// This includes one death with either convention and any number
+/// of simultaneous deaths with Breslow ties.
+fn one_mean(s: &Study, f: &Cox, r: &Resumed, t: &mut Refined) {
+    if !f.converged || f.basis.directions.rows != 0 || r.stage.layout.moments.len() != 1 {
+        return;
+    }
+    let m = r.stage.layout.moments[0];
+    if m.seen <= m.first || m.seen > r.stage.table.weights.len() {
+        return;
+    }
+    let count = match r.stage.table.ties {
+        Ties::Breslow => 1,
+        Ties::Efron => m.seen -% m.first,
+    };
+    if count != 1 {
+        return;
+    }
+    let mut weight = ZERO;
+    for i in m.first..m.seen {
+        accumulate(&mut weight, r.stage.table.weights[i]);
+    }
+    let h = entry(&t.hazard, 0);
+    for j in 0..t.units.len() {
+        let mut sum = ZERO;
+        for i in m.first..m.seen {
+            let x = coordinate(&s, &f, &r, i, j);
+            sum = pair_add(sum, pair_mul(x, exactly(number(&r.stage.table.weights, i))));
+        }
+        let mean = pair_div(sum, weight);
+        let amount = pair_mul(mean, h);
+        put(&mut t.means, j, mean);
+        put(&mut t.moved, j, amount);
+        put(&mut t.moved_shared, j, amount);
+        put(&mut t.score, j, ZERO);
+    }
+}
+
+pub fn refine(s: &Study, f: &Cox, r: &Resumed) -> Result<Refined, Error> {
+    let d = step(&s, &f, &r)?;
+    let empty: [Pair; 0] = [];
+    let mut t = evaluate(&s, &f, &r, d, &empty)?;
+    one_mean(&s, &f, &r, &mut t);
+    let v = covariance(&f, &t)?;
+    t.covariance = v;
+    Ok(t)
+}
+
+/// Solve L X = A for one or more columns with a lower triangle L.
+fn forward(l: &[Pair], rhs: &[Pair], n: usize, k: usize) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    let mut x = filled(rhs.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..k {
+            let at = i *% k +% j;
+            let mut t = entry(&rhs, at);
+            for u in 0..i {
+                let h = entry(&l, i *% n +% u);
+                t = sub(t, pair_mul(h, entry(&x, u *% k +% j)));
+            }
+            put(&mut x, at, pair_div(t, entry(&l, i *% n +% i)));
+        }
+    }
+    Ok(x)
+}
+
+pub fn timed(s: &Study, f: &Cox, r: &Resumed, g: &[Pair]) -> Result<Option<Timed>, Error> {
+    let n = r.stage.table.k;
+    if n == 0 || g.len() == 0 || g.len() != r.stage.layout.moments.len() {
+        return Ok(None);
+    }
+    let d = step(&s, &f, &r)?;
+    let t = evaluate(&s, &f, &r, d, &g)?;
+    let l = match factor(&t.information, n)? {
+        Some(y) => y,
+        None => {
+            return Ok(None);
+        }
+    };
+    // The slopes still have information J = second - first' I^-1 first.
+    // If L L' = I and Y = L^-1 first, the subtraction is second - Y' Y.
+    let y = forward(&l, &t.first, n, n)?;
+    let mut left = filled(t.second.len(), ZERO)?;
+    for i in 0..n {
+        for j in 0..n {
+            let at = i *% n +% j;
+            let mut value = entry(&t.second, at);
+            for k in 0..n {
+                let a = entry(&y, k *% n +% i);
+                let b = entry(&y, k *% n +% j);
+                value = sub(value, pair_mul(a, b));
+            }
+            put(&mut left, at, value);
+        }
+    }
+    let triangle = match factor(&left, n)? {
+        Some(v) => v,
+        None => {
+            return Ok(None);
+        }
+    };
+    let b = forward(&triangle, &t.slope, n, 1)?;
+    let mut all = ZERO;
+    let mut each: Vec<Pair> = vec_new();
+    let mut slopes: Vec<Pair> = vec_new();
+    for i in 0..n {
+        let z = entry(&b, i);
+        all = pair_add(all, pair_mul(z, z));
+        let u = entry(&t.slope, i);
+        let v = entry(&left, i *% n +% i);
+        let a = pair_div(u, v);
+        push(&mut slopes, pair_div(a, exactly(number(&t.units, i))))?;
+        push(&mut each, pair_mul(a, u))?;
+    }
+    Ok(Some(Timed { slopes: slopes, each: each, together: all }))
+}

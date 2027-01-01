@@ -1,0 +1,135 @@
+use ml_erf::{erf_near, scaled_erfc};
+use ml_extended::{complement, exactly, ln_extended, negated, times, value};
+use ml_special_tables::ROOT_TAU_INVERSE;
+use ml_sum::{fast_two_sum, pair_add, pair_div, pair_mul, pair_sqrt};
+
+const THIRD: f64 = 0.3333333333333333;
+const THIRD_REST: f64 = 1.850371707708594e-17;
+
+const ROOT_2: f64 = 1.4142135623730951;
+
+/// `ln(x / m)`.
+fn ln_quotient(x: Pair, m: Pair) -> Pair {
+    let q = x.hi / m.hi;
+    if q > 1e-200 && q < 1e200 && x.hi > 1e-250 && x.hi < 1e250 {
+        return ln_extended(pair_div(x, m));
+    }
+    pair_add(ln_extended(x), negated(ln_extended(m)))
+}
+
+pub fn near_middle(least: f64, e: Pair) -> bool {
+    e.hi < 4.5 && e.hi * 80.0 < least && least >= 40.0
+}
+
+pub fn deviance(x: Pair, m: Pair, d: Pair) -> Pair {
+    if x.hi <= 0.0 {
+        return m;
+    }
+    let v = pair_div(d, pair_add(x, m));
+    if f64_abs(v.hi) >= 0.04 {
+        return pair_add(pair_mul(x, ln_quotient(x, m)), negated(d));
+    }
+    // d v + 2 x (v^3 / 3 + v^5 / 5 + ..), from ln(x / m) = 2 atanh v.
+    let z = pair_mul(v, v);
+    let w = z.hi;
+    let high = 0.09090909090909091
+        + w * (0.07692307692307693 + w * (0.06666666666666667 + w * 0.058823529411764705));
+    let rest = w * (0.2 + w * (0.14285714285714285 + w * (0.1111111111111111 + w * high)));
+    let c = fast_two_sum(THIRD, rest);
+    let cube = pair_mul(
+        pair_mul(times(x, 2.0), v),
+        pair_mul(z, Pair { hi: c.hi, lo: c.lo + THIRD_REST }),
+    );
+    pair_add(pair_mul(d, v), cube)
+}
+
+pub fn odds_series(s: f64) -> [f64; 21] {
+    scaled_odds_series(s, 1.0)
+}
+
+pub fn scaled_odds_series(s: f64, w: f64) -> [f64; 21] {
+    let first = s * w;
+    let second = w * w;
+    // T = t (h[0] + h[1] t + ..).
+    let mut h: [f64; 21] = [0.0; 21];
+    let mut g: [f64; 21] = [0.0; 21];
+    h[0] = 1.0;
+    g[0] = 1.0;
+    for k in 1..21usize {
+        // The coefficients of t^(k + 1) on both sides. T T' has (k + 2) h[k] and known terms.
+        let mut known: f64 = 0.0;
+        let mut square: f64 = 0.0;
+        for i in 1..k {
+            known = known + h[i] * h[k - i] * ((k - i + 1) as f64);
+        }
+        for i in 0..k - 1 {
+            square = square + h[i] * h[k - 2 - i];
+        }
+        h[k] = (first * h[k - 1] - second * square - known) / ((k + 2) as f64);
+        let mut sum: f64 = 0.0;
+        for i in 1..k + 1 {
+            sum = sum + h[i] * g[k - i];
+        }
+        g[k] = -sum;
+    }
+    g
+}
+
+/// The sum over `k` from 2 to 20 of `g[k] n^(-k / 2) q_k(z)`, where the integral of
+/// `t^k e^(-t^2 / 2)` over `t > z` is `q_k(z) e^(-z^2 / 2)` plus a multiple of that for `k = 0`.
+fn corrections(z: f64, n: f64, g: &[f64; 21]) -> f64 {
+    let r = 1.0 / f64_sqrt(n);
+    let mut term: [f64; 21] = [0.0; 21];
+    let mut before: f64 = 0.0;
+    let mut last: f64 = 1.0;
+    let mut power: f64 = 1.0;
+    let mut scale = r;
+    for k in 2..21usize {
+        power = power * z;
+        let q = ((k - 1) as f64) * before + power;
+        before = last;
+        last = q;
+        scale = scale * r;
+        term[k] = g[k] * scale * q;
+    }
+    let mut sum: f64 = 0.0;
+    for k in 0..19usize {
+        sum = sum + term[20 - k];
+    }
+    sum
+}
+
+pub fn first_correction(num: Pair, square: Pair) -> Pair {
+    let third = Pair { hi: -THIRD, lo: -THIRD_REST };
+    pair_mul(third, pair_div(num, pair_sqrt(square)))
+}
+
+pub fn middle(
+    e: Pair,
+    above: bool,
+    n: f64,
+    g: &[f64; 21],
+    first: Pair,
+    d: f64,
+    upper: bool,
+) -> Tail {
+    let t = pair_sqrt(e);
+    let z = if above { ROOT_2 * t.hi } else { -ROOT_2 * t.hi };
+    // e^-d for d up to 1/240.
+    let end = 0.041666666666666664 - d * (0.008333333333333333 - d * 0.001388888888888889);
+    let whole = fast_two_sum(1.0, -d * (1.0 - d * (0.5 - d * (0.16666666666666666 - d * end))));
+    let factor = pair_mul(Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] }, whole);
+    let s = pair_mul(pair_add(first, exactly(corrections(z, n, &g))), factor);
+    let signed = if above { s } else { negated(s) };
+    let small: bool = above == upper;
+    if t.hi < 0.75 {
+        let density = value(Tail { log: negated(e), factor: signed });
+        let half = pair_add(times(erf_near(t), -0.5), density);
+        return Tail {
+            log: exactly(0.0),
+            factor: pair_add(exactly(0.5), if small { half } else { negated(half) }),
+        };
+    }
+    let tail = Tail { log: negated(e), factor: pair_add(times(scaled_erfc(t), 0.5), signed) };
+    if small { tail } else { complement(tail) }
+}

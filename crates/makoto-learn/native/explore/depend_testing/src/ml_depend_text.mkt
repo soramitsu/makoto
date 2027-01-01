@@ -1,0 +1,79 @@
+use ml_real::INFINITY;
+
+fn begin(b: &mut Buffer, kind: u8, name: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures !b.full ==> b.data.len() > old(b).data.len()
+{
+    b.byte(kind);
+    b.byte(32);
+    b.text(&name);
+}
+
+pub fn floats(b: &mut Buffer, name: &[u8], v: &[f64]) {
+    begin(&mut b, 102, &name);
+    for i in 0..v.len() {
+        b.byte(32);
+        b.uint(f64_to_bits(v[i]));
+    }
+    b.byte(10);
+}
+
+pub fn counts(b: &mut Buffer, name: &[u8], v: &[usize]) {
+    begin(&mut b, 110, &name);
+    for i in 0..v.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte(32);
+        b.uint(v[i] as u64);
+    }
+    b.byte(10);
+}
+
+pub fn decimal(b: &mut Buffer, x: f64, places: usize) {
+    if x != x {
+        b.text("nan");
+        return;
+    }
+    if f64_abs(x) > 1e9 {
+        b.text("inf");
+        return;
+    }
+    let digits: usize = if places > 9 { 9 } else { places };
+    let size = ml_real::round(f64_abs(x) * ml_real::powi(10.0, digits as% i32)) as% i64;
+    if x < 0.0 && size > 0 {
+        b.byte(45);
+    }
+    b.fixed(size, digits);
+}
+
+pub fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn gap(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() {
+        return INFINITY;
+    }
+    let mut most = 0.0;
+    for i in 0..a.len() {
+        if i < b.len() {
+            let d = f64_abs(a[i] - b[i]);
+            if d != d {
+                return INFINITY;
+            }
+            if d > most {
+                most = d;
+            }
+        }
+    }
+    most
+}

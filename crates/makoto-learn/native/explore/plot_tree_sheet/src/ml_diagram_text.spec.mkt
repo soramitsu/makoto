@@ -1,0 +1,120 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_label::{Font, Label};
+use ml_label_fonts::Loaded;
+use ml_plot_theme::Theme;
+
+/// Names and numbers of diagrams.
+///
+/// Names come from data, so they are plain text unless the caller says that they are markup: every sign of the
+/// markup is shown as it is, control characters become spaces, and bytes that are not UTF-8 become `?`.
+///
+/// `fonts` are the fonts that the program has read, and nothing at all for the standard ones. A writer must be lent the
+/// same ones in the same order.
+
+/// How a text is set.
+#[derive(Copy)]
+pub struct Type {
+    pub font: Font,
+    pub size: f64,
+    /// Whether names are in the markup of `ml_markup`.
+    pub markup: bool,
+}
+
+/// The type of names in diagrams, which is that of legends and ticks.
+pub fn small_type(fonts: &[Loaded], t: &Theme, markup: bool) -> Type;
+
+/// The same in bold.
+pub fn bold_type(fonts: &[Loaded], t: &Theme, markup: bool) -> Type;
+
+/// The type of titles and of the names of axes, which are in markup.
+pub fn title_type(fonts: &[Loaded], t: &Theme) -> Type;
+
+/// The most characters of a name that are looked at. A name that goes on after them is cut there.
+pub const MOST: usize = 240;
+
+/// `text` in markup that shows it as described above, or a copy if it is markup already.
+pub fn marked(text: &[u8], markup: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => markup ==> v@ == text@,
+        Err(_) => true,
+    };
+
+example marked("a_b", false) == Ok([97, 92, 95, 98]);
+example marked("a_b", true) == Ok([97, 95, 98]);
+example marked("a_b", true) != Ok([97]);
+
+/// The same for a name in a sentence: a plain one is cut after `most` characters and ends in an ellipsis there.
+pub fn shortened(text: &[u8], markup: bool, most: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => markup ==> v@ == text@,
+        Err(_) => true,
+    };
+
+example shortened("abc", false, 2) == Ok([97, 98, 226, 128, 166]);
+example shortened("abc", true, 2) != Ok([97, 98]);
+
+/// Lay out a name on one line. `Error::Format` for a mistake in a name that is markup.
+pub fn set(fonts: &[Loaded], ty: Type, text: &[u8]) -> Result<Label, Error>
+    uses alloc;
+
+/// A name on one line that is no wider than `most` points. A longer plain name loses characters at its end and
+/// gets an ellipsis. If not even one character has room beside that, or the name is markup, the label is empty.
+/// `cut` tells which of the two happened.
+pub struct Trimmed {
+    pub label: Label,
+    pub cut: bool,
+}
+
+pub fn trimmed(fonts: &[Loaded], ty: Type, text: &[u8], most: f64) -> Result<Trimmed, Error>
+    uses alloc;
+
+/// A name on at most `count` lines that are no wider than `most` points, broken at spaces, or no lines if that is
+/// not possible.
+pub fn lines(fonts: &[Loaded], ty: Type, text: &[u8], most: f64, count: usize) -> Result<
+    Vec<Label>,
+    Error,
+>
+    uses alloc;
+
+/// The same for a text that must be shown: the last line, and a line without a space, can be wider than `most`.
+pub fn wrapped(fonts: &[Loaded], ty: Type, text: &[u8], most: f64, count: usize) -> Result<
+    Vec<Label>,
+    Error,
+>
+    uses alloc;
+
+/// The height of some lines, from the top of the first to the bottom of the last.
+pub fn thickness(all: &[Label], size: f64) -> f64;
+
+/// The width of the widest line.
+pub fn widest(all: &[Label]) -> f64;
+
+/// Whether a label shows nothing.
+pub fn is_empty(l: &Label) -> bool;
+
+/// Append `x` in markup, rounded to `digits` significant digits and without trailing zeros, as the charts of this
+/// library write numbers. Zeros take the place of digits that are cut off before the point, as in `12,300`. Numbers
+/// from a million on and below a ten thousandth have a power of ten.
+pub fn number(b: &mut Buffer, x: f64, digits: usize)
+    uses alloc;
+
+/// A number as a label.
+pub fn number_label(fonts: &[Loaded], ty: Type, x: f64, digits: usize) -> Result<Label, Error>
+    uses alloc;
+
+/// Append `n` with a comma before every third digit from the end.
+pub fn count(b: &mut Buffer, n: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example count(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 49, 44, 50, 48, 52], full: false },
+    1204,
+);
+example count(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    1204,
+) forbids ();

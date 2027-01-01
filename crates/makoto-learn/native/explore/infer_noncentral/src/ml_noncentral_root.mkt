@@ -1,0 +1,94 @@
+use ml_erf::normal_start;
+use ml_exp::exp;
+use ml_extended::{exactly, ln_extended, negated};
+use ml_real::{NAN, clamp};
+use ml_sum::{fast_two_sum, pair_add, pair_div};
+
+/// `ln(2 pi) / 2`.
+const HALF_LN_TAU: f64 = 0.9189385332046727;
+
+/// The change of the logarithm at which one more step gives every digit. The step leaves about the
+/// square of this, which must also be small beside a noncentrality near 0.
+const CLOSE: f64 = 1e-12;
+
+pub fn score(p: Pair) -> f64 {
+    normal_start(ln_extended(p).hi)
+}
+
+pub fn sides(p: Pair) -> Sides {
+    if p.hi > 0.5 {
+        Sides { small: pair_add(exactly(1.0), negated(p)), first: false }
+    } else {
+        Sides { small: p, first: true }
+    }
+}
+
+/// The logarithm of a tail with a factor above 0.
+fn ln_of(t: Tail) -> Pair {
+    pair_add(t.log, ln_extended(t.factor))
+}
+
+/// The change of the logarithm of the probability `e^l` for a step of Newton's method that
+/// leads to the change `d`, when the quantile is linear.
+fn bent(d: f64, l: f64) -> f64 {
+    if !(f64_abs(d) < 0.5) {
+        return d;
+    }
+    let z = normal_start(l);
+    let hazard = exp(-0.5 * z * z - HALF_LN_TAU - l);
+    d + 0.5 * (1.0 - z / hazard) * d * d
+}
+
+pub fn solved<C: Curve>(
+    c: &C,
+    target: Pair,
+    start: f64,
+    rising: bool,
+    low: f64,
+    high: f64,
+) -> Pair {
+    let wanted = ln_extended(target);
+    let sign = if rising { 1.0 } else { -1.0 };
+    let mut below = low;
+    let mut above = high;
+    let mut x = clamp(start, low, high);
+    for _step in 0..200u32 {
+        let r = c.read(x);
+        let mut next = NAN;
+        let mut up: bool = rising;
+        if r.tail.factor.hi > 0.0 {
+            let l = ln_of(r.tail);
+            let miss = pair_add(wanted, negated(l)).hi;
+            up = (miss > 0.0) == rising;
+            // The tail divided by its derivative.
+            let m = exp(r.tail.log.hi - r.slope.log.hi) * (r.tail.factor.hi / r.slope.factor.hi);
+            let step = sign * m * bent(miss, l.hi);
+            if f64_abs(miss) < CLOSE {
+                return fast_two_sum(x, step);
+            }
+            next = x + step;
+        }
+        if up {
+            if x >= high {
+                break;
+            }
+            below = x;
+        } else {
+            if x <= low {
+                break;
+            }
+            above = x;
+        }
+        if !(next > below) {
+            next = if next <= low && below == low { low } else { 0.5 * (below + above) };
+        }
+        if !(next < above) {
+            next = if next >= high && above == high { high } else { 0.5 * (below + above) };
+        }
+        if next == x {
+            return exactly(x);
+        }
+        x = next;
+    }
+    exactly(NAN)
+}

@@ -1,0 +1,222 @@
+use learn_emit_sum::{fitting, paste, product, unsafe_model};
+use learn_model_int::{checked_abs, checked_add, checked_mul, checked_pow, checked_sub, max, min};
+
+/// `let {prefix}{letter} = ({feature}) - ({center}i64);`
+fn centered(out: &mut Buffer, prefix: &[u8], letter: u8, feature: &[u8], center: i64)
+    uses alloc
+{
+    out.text("let ");
+    out.text(&prefix);
+    out.byte(letter);
+    out.text(" = (");
+    out.text(&feature);
+    out.text(") - (");
+    out.sint(center);
+    out.text("i64);\n");
+}
+
+/// The range of a centered feature.
+fn moved(input: Bounds, center: i64) -> Result<Bounds, Failure> {
+    let low = fitting(checked_sub(input.min, center))?;
+    let high = fitting(checked_sub(input.max, center))?;
+    Ok(Bounds { min: low, max: high })
+}
+
+/// The range of the products of two ranges.
+fn corners(a: Bounds, b: Bounds) -> Result<Bounds, Failure> {
+    let p = fitting(checked_mul(a.min, b.min))?;
+    let q = fitting(checked_mul(a.min, b.max))?;
+    let r = fitting(checked_mul(a.max, b.min))?;
+    let s = fitting(checked_mul(a.max, b.max))?;
+    Ok(Bounds { min: min(min(p, q), min(r, s)), max: max(max(p, q), max(r, s)) })
+}
+
+/// Add `weight` times the product of two centered features, named by their letters.
+fn form_term(
+    sum: &mut Sum,
+    prefix: &[u8],
+    u: u8,
+    v: u8,
+    a: Bounds,
+    b: Bounds,
+    weight: i64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if weight == 0 {
+        return Ok(());
+    }
+    let range = corners(a, b)?;
+    let mut value = Buffer::new();
+    value.text("(");
+    value.text(&prefix);
+    value.byte(u);
+    value.text(" * ");
+    value.text(&prefix);
+    value.byte(v);
+    value.text(")");
+    product(&mut sum, &value.data, range, weight)?;
+    if value.full {
+        sum.text.full = true;
+    }
+    sum.cost = sum.cost +% 1;
+    Ok(())
+}
+
+pub fn conic(
+    cut: &learn_conic_cut::Cut,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    statements: &mut Buffer,
+) -> Result<Sum, Failure> {
+    if inputs.len() != 2 || features.len() != 2 {
+        return Err(unsafe_model());
+    }
+    let x = moved(inputs[0], cut.center[0])?;
+    let y = moved(inputs[1], cut.center[1])?;
+    centered(&mut statements, &prefix, 120, &features[0], cut.center[0]);
+    centered(&mut statements, &prefix, 121, &features[1], cut.center[1]);
+    let mut sum = Sum { text: Buffer::new(), range: Bounds { min: 0, max: 0 }, cost: 2 };
+    form_term(&mut sum, &prefix, 120, 120, x, x, cut.weights[0])?;
+    form_term(&mut sum, &prefix, 120, 121, x, y, cut.weights[1])?;
+    form_term(&mut sum, &prefix, 121, 121, y, y, cut.weights[2])?;
+    if sum.text.data.len() == 0 {
+        return Err(unsafe_model());
+    }
+    statements.text("let ");
+    statements.text(&prefix);
+    statements.text("q = ");
+    paste(&mut statements, &sum.text);
+    statements.text(";\n");
+    let mut text = Buffer::new();
+    choice(&mut text, &prefix, cut.threshold, cut.below);
+    text.sint(cut.above);
+    text.text("i64 }");
+    Ok(
+        Sum {
+            text: text,
+            range: Bounds { min: min(cut.below, cut.above), max: max(cut.below, cut.above) },
+            cost: sum.cost +% 3,
+        },
+    )
+}
+
+/// `if {prefix}q <= {threshold}i64 { {value}i64 } else { `
+fn choice(out: &mut Buffer, prefix: &[u8], threshold: i64, value: i64)
+    uses alloc
+{
+    out.text("if ");
+    out.text(&prefix);
+    out.text("q <= ");
+    out.sint(threshold);
+    out.text("i64 { ");
+    out.sint(value);
+    out.text("i64 } else { ");
+}
+
+/// The greatest distance along one axis raised to the degree.
+fn reach(input: Bounds, center: i64, degree: u32) -> Result<i64, Failure> {
+    let moved = moved(input, center)?;
+    let low = fitting(checked_abs(moved.min))?;
+    let high = fitting(checked_abs(moved.max))?;
+    fitting(checked_pow(max(low, high), degree))
+}
+
+/// Bind a centered feature and its square.
+fn squared(out: &mut Buffer, prefix: &[u8], letter: u8, feature: &[u8], center: i64)
+    uses alloc
+{
+    centered(&mut out, &prefix, letter, &feature, center);
+    out.text("let ");
+    out.text(&prefix);
+    out.byte(letter);
+    out.text("2 = ");
+    out.text(&prefix);
+    out.byte(letter);
+    out.text(" * ");
+    out.text(&prefix);
+    out.byte(letter);
+    out.text(";\n");
+}
+
+/// The power of a feature as a product of `degree / 2` squares.
+fn powered(out: &mut Buffer, prefix: &[u8], letter: u8, degree: u32)
+    uses alloc
+{
+    let factors: u32 = degree / 2;
+    if factors > 1 {
+        out.text("(");
+    }
+    for i in 0..factors {
+        if i > 0 {
+            out.text(" * ");
+        }
+        out.text(&prefix);
+        out.byte(letter);
+        out.text("2");
+    }
+    if factors > 1 {
+        out.text(")");
+    }
+}
+
+/// The least and greatest value.
+fn spread(values: &[i64]) -> Result<Bounds, Failure> {
+    if values.len() == 0 {
+        return Err(unsafe_model());
+    }
+    let mut range = Bounds { min: values[0], max: values[0] };
+    for i in 0..values.len() {
+        range = Bounds { min: min(range.min, values[i]), max: max(range.max, values[i]) };
+    }
+    Ok(range)
+}
+
+/// Nested tests in ascending order of the thresholds, then the last value.
+fn nested(out: &mut Buffer, prefix: &[u8], thresholds: &[i64], values: &[i64])
+    uses alloc
+    requires values.len() == thresholds.len() + 1
+{
+    for i in 0..thresholds.len() {
+        choice(&mut out, &prefix, thresholds[i], values[i]);
+    }
+    out.sint(values[thresholds.len()]);
+    out.text("i64");
+    for i in 0..thresholds.len() {
+        out.text(" }");
+    }
+}
+
+pub fn radial(
+    cut: &learn_radial_cut::Cut,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    prefix: &[u8],
+    statements: &mut Buffer,
+) -> Result<Sum, Failure> {
+    if inputs.len() != 2 || features.len() != 2 {
+        return Err(unsafe_model());
+    }
+    if !cut.valid() {
+        return Err(unsafe_model());
+    }
+    let x = reach(inputs[0], cut.center[0], cut.degree)?;
+    let y = reach(inputs[1], cut.center[1], cut.degree)?;
+    fitting(checked_add(x, y))?;
+    let range = spread(&cut.values)?;
+    squared(&mut statements, &prefix, 120, &features[0], cut.center[0]);
+    squared(&mut statements, &prefix, 121, &features[1], cut.center[1]);
+    statements.text("let ");
+    statements.text(&prefix);
+    statements.text("q = ");
+    powered(&mut statements, &prefix, 120, cut.degree);
+    statements.text(" + ");
+    powered(&mut statements, &prefix, 121, cut.degree);
+    statements.text(";\n");
+    let mut text = Buffer::new();
+    nested(&mut text, &prefix, &cut.thresholds, &cut.values);
+    // One addition, and per axis a subtraction and the multiplications of its power.
+    let arithmetic: usize = 3 + 2 * ((cut.degree / 2) as usize);
+    Ok(Sum { text: text, range: range, cost: arithmetic + 3 * cut.thresholds.len() })
+}

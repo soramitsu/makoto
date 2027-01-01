@@ -1,0 +1,194 @@
+use learn_failure::{cloned, put, refuse};
+use learn_fold::{features, predict};
+use learn_general::{Search, search};
+use learn_regression::affine;
+use learn_sample::Sample;
+
+/// A model that may become a rule.
+struct Proposal {
+    model: Model,
+    architecture: Architecture,
+    capacity: usize,
+}
+
+/// The local observations of all nodes, with the labels of the children as their results.
+fn observations(nodes: &[Node], labels: &[i64]) -> Result<Vec<Sample>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for i in 0..nodes.len() {
+        if i < labels.len() {
+            let fields: usize = nodes[0].payload.len();
+            let links: usize = nodes[0].children.len();
+            if nodes[i].payload.len() != fields || nodes[i].children.len() != links {
+                return Err(refuse(Error::Domain, "inconsistent tree schema"));
+            }
+            let mut x: Vec<i64> = vec_new();
+            let ready = features(&nodes[i], &labels[0..i], &mut x)?;
+            if !ready {
+                return Err(refuse(Error::Domain, "children must precede their parent"));
+            }
+            put(&mut rows, Sample { x: x, y: labels[i] })?;
+        }
+    }
+    Ok(rows)
+}
+
+/// The rows whose labels are inside the output range.
+fn unclipped(rows: &[Sample], output: Bounds) -> Result<Vec<Sample>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Sample> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i].y > output.min && rows[i].y < output.max {
+            let x = cloned(&rows[i].x)?;
+            put(&mut out, Sample { x: x, y: rows[i].y })?;
+        }
+    }
+    Ok(out)
+}
+
+fn affine_wanted(architecture: Architecture) -> bool {
+    match architecture {
+        Architecture::Auto => true,
+        Architecture::Affine => true,
+        _ => false,
+    }
+}
+
+/// Append the ranked models of a search, taking them out of it.
+fn ranked(out: &mut Vec<Proposal>, found: Search) -> Result<(), Failure>
+    uses alloc
+{
+    let mut full = found;
+    for c in 0..full.ranked.len() {
+        if c < full.ranked.len() {
+            let t: usize = full.ranked[c].trial;
+            if t < full.trials.len() {
+                let model = mem_replace(&mut full.ranked[c].model, Model::Constant(0));
+                let one = Proposal {
+                    model: model,
+                    architecture: full.trials[t].architecture,
+                    capacity: full.trials[t].capacity,
+                };
+                put(&mut out, one)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn known(rules: &[Rule], model: &Model) -> bool {
+    for r in 0..rules.len() {
+        if rules[r].model.same(&model) {
+            return true;
+        }
+    }
+    false
+}
+
+fn apart(a: i64, b: i64) -> u64 {
+    if a > b { (a -% b) as% u64 } else { (b -% a) as% u64 }
+}
+
+fn close(predictions: &[i64], labels: &[i64], budget: u64) -> bool {
+    for i in 0..predictions.len() {
+        if i < labels.len() {
+            if apart(predictions[i], labels[i]) > budget {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Append the proposal as a rule when it is new and meets the budget on the whole forest.
+fn admit(
+    rules: &mut Vec<Rule>,
+    proposal: Proposal,
+    nodes: &[Node],
+    labels: &[i64],
+    output: Bounds,
+    budget: u64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if known(&rules, &proposal.model) {
+        return Ok(());
+    }
+    match predict(&nodes, &proposal.model, output)? {
+        Some(predictions) => {
+            if close(&predictions, &labels, budget) {
+                let mut own = proposal;
+                let model = mem_replace(&mut own.model, Model::Constant(0));
+                let rule = Rule {
+                    model: model,
+                    architecture: own.architecture,
+                    capacity: own.capacity,
+                    predictions: predictions,
+                };
+                return put(&mut rules, rule);
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn admitted(
+    proposals: Vec<Proposal>,
+    nodes: &[Node],
+    labels: &[i64],
+    output: Bounds,
+    budget: u64,
+) -> Result<Vec<Rule>, Failure>
+    uses alloc
+{
+    let mut own = proposals;
+    let mut rules: Vec<Rule> = vec_new();
+    for p in 0..own.len() {
+        if p < own.len() {
+            let none = Proposal {
+                model: Model::Constant(0),
+                architecture: Architecture::Constant,
+                capacity: 0,
+            };
+            let one = mem_replace(&mut own[p], none);
+            admit(&mut rules, one, &nodes, &labels, output, budget)?;
+        }
+    }
+    Ok(rules)
+}
+
+pub fn fit(
+    nodes: &[Node],
+    labels: &[i64],
+    inputs: &[Bounds],
+    output: Bounds,
+    config: Config,
+) -> Result<Vec<Rule>, Failure> {
+    if nodes.len() == 0 || nodes.len() != labels.len() || nodes.len() > 65536 {
+        return Err(refuse(Error::Domain, "expected one label per tree node, up to 65536 nodes"));
+    }
+    let rows = observations(&nodes, &labels)?;
+    let full = search(&rows, &inputs, output, config)?;
+    let mut proposals: Vec<Proposal> = vec_new();
+    if affine_wanted(config.architecture) {
+        let interior = unclipped(&rows, output)?;
+        if interior.len() > 0 && interior.len() < rows.len() {
+            match affine(&interior, output)? {
+                Some(model) => {
+                    let one = Proposal {
+                        model: model,
+                        architecture: Architecture::Affine,
+                        capacity: 0,
+                    };
+                    put(&mut proposals, one)?;
+                }
+                None => {}
+            }
+        }
+    }
+    ranked(&mut proposals, full)?;
+    admitted(proposals, &nodes, &labels, output, config.max_error as u64)
+}

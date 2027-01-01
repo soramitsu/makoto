@@ -1,0 +1,492 @@
+use learn_extrema_cases::{Numbers, chained, number, numbers};
+use learn_extrema_features::{Predictors, describe};
+use learn_extrema_key::Key;
+use learn_extrema_lines::{
+    direction,
+    is,
+    put_failure,
+    put_near,
+    put_outcome,
+    put_real,
+    put_whole,
+    whole,
+    words,
+};
+use learn_extrema_multiscale::{Model, RowModel, TrainingGroup, search_rows};
+use learn_extrema_online::{Mode, online};
+use learn_extrema_pilot::{Group, PilotModel};
+use learn_extrema_points::{Point, Signals};
+use learn_extrema_sampling::{Sampling, positions, search_fixed};
+use learn_extrema_series::Found;
+use learn_extrema_switch::SwitchModel;
+use learn_extrema_types::Direction;
+use learn_failure::put;
+use ml_text::Span;
+
+fn at(line: &[u8], f: &[Span], i: usize) -> usize {
+    whole(&line, &f, i) as usize
+}
+
+fn design(n: u64) -> Sampling {
+    if n == 0 {
+        return Sampling::Uniform;
+    }
+    if n == 1 {
+        return Sampling::UniformLags;
+    }
+    if n == 2 { Sampling::Paired } else { Sampling::Sparse }
+}
+
+fn predictors(n: u64) -> Predictors {
+    if n == 0 { Predictors::Basic } else { Predictors::Correlation }
+}
+
+fn way(d: u64) -> Direction {
+    direction(d)
+}
+
+/// The words `from + 1` and on, as many as word `from` says.
+fn listed(line: &[u8], f: &[Span], from: usize) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut v: Vec<u64> = vec_new();
+    for i in 0..at(&line, &f, from) {
+        put(&mut v, whole(&line, &f, from +% 1 +% i))?;
+    }
+    Ok(v)
+}
+
+/// The recordings whose number is word `from`, each a kind, a seed, a length and a rate.
+fn traces(line: &[u8], f: &[Span], from: usize) -> Result<Vec<Vec<f64>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<f64>> = vec_new();
+    for i in 0..at(&line, &f, from) {
+        let k: usize = from +% 1 +% i *% 4;
+        let row = numbers(whole(&line, &f, k), whole(&line, &f, k +% 1), at(&line, &f, k +% 2))?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+fn rates(line: &[u8], f: &[Span], from: usize) -> Result<Vec<u32>, Failure>
+    uses alloc
+{
+    let mut v: Vec<u32> = vec_new();
+    for i in 0..at(&line, &f, from) {
+        put(&mut v, whole(&line, &f, from +% 4 +% i *% 4) as% u32)?;
+    }
+    Ok(v)
+}
+
+fn bits(d: u64, values: &[f64]) -> u64 {
+    let mut e: u64 = d;
+    for i in 0..values.len() {
+        e = chained(e, f64_to_bits(values[i]));
+    }
+    e
+}
+
+fn put_length(out: &mut Buffer, length: Option<f64>)
+    uses alloc
+{
+    match length {
+        Some(l) => {
+            put_real(&mut out, l);
+        }
+        None => {
+            out.text(" -");
+        }
+    }
+}
+
+fn put_sum(out: &mut Buffer, x: f64)
+    uses alloc
+{
+    out.text(" ^");
+    out.hex(f64_to_bits(x), 16);
+}
+
+fn put_found(out: &mut Buffer, t: &Numbers, x: Found)
+    uses alloc
+{
+    put_whole(&mut out, t.digest);
+    put_whole(&mut out, x.index as u64);
+    put_real(&mut out, number(t.kind, t.seed, x.index));
+    put_outcome(&mut out, x.calls, x.uniform_calls, x.stop, x.threshold_hit, x.claim, x.seed);
+}
+
+fn losses_of(line: &[u8], f: &[Span]) -> Result<TrainingGroup, Failure>
+    uses alloc
+{
+    let seeds = listed(&line, &f, 5)?;
+    let from: usize = 6 +% seeds.len();
+    let rows = traces(&line, &f, from)?;
+    let d = way(whole(&line, &f, 2));
+    let budget: usize = at(&line, &f, 3);
+    if whole(&line, &f, 1) == 1 {
+        let hz = rates(&line, &f, from)?;
+        return TrainingGroup::measure(d, budget, &hz, &rows, &seeds);
+    }
+    TrainingGroup::measure_rows_up_to(d, budget, &rows, &seeds, at(&line, &f, 4))
+}
+
+fn put_losses(out: &mut Buffer, g: TrainingGroup, time: bool) -> Result<(), Failure>
+    uses alloc
+{
+    put_whole(&mut out, bits(0, &g.losses));
+    let mut groups: Vec<TrainingGroup> = vec_new();
+    put(&mut groups, g)?;
+    if time {
+        let all = Model::fit(&groups)?;
+        let first = Model::fit_refined(&groups)?;
+        put_whole(&mut out, all.eighths as u64);
+        put_whole(&mut out, all.level as u64);
+        put_whole(&mut out, first.eighths as u64);
+        put_whole(&mut out, first.level as u64);
+    } else {
+        let all = RowModel::fit(&groups)?;
+        let first = RowModel::fit_refined(&groups)?;
+        put_whole(&mut out, all.model.eighths as u64);
+        put_whole(&mut out, all.model.level as u64);
+        put_whole(&mut out, first.model.eighths as u64);
+        put_whole(&mut out, first.model.level as u64);
+    }
+    Ok(())
+}
+
+fn losses_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let got = losses_of(&line, &f);
+    match got {
+        Ok(g) => put_losses(&mut out, g, whole(&line, &f, 1) == 1),
+        Err(e) => {
+            put_failure(&mut out, &e);
+            Ok(())
+        }
+    }
+}
+
+fn strided(line: &[u8], f: &[Span], t: &mut Numbers) -> Result<Found, Failure>
+    uses io, alloc
+{
+    let kind: u64 = whole(&line, &f, 1);
+    let d = way(whole(&line, &f, 2));
+    let budget: usize = at(&line, &f, 3);
+    let stride: usize = at(&line, &f, 4);
+    let len: usize = at(&line, &f, 5);
+    let seed: Option<u64> = Some(whole(&line, &f, 8));
+    if kind < 4 {
+        return search_fixed(design(kind), d, budget, stride, len, seed, &mut t);
+    }
+    if kind == 4 {
+        let m = RowModel::fixed_stride(d, budget, stride)?;
+        return search_rows(m, len, seed, &mut t);
+    }
+    let m = Model::fixed(d, budget)?;
+    learn_extrema_multiscale::search(m, len, stride as% u32, seed, &mut t)
+}
+
+fn strided_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses io, alloc
+{
+    let mut t = Numbers { kind: whole(&line, &f, 6), seed: whole(&line, &f, 7), digest: 0 };
+    let got = strided(&line, &f, &mut t);
+    match got {
+        Ok(x) => {
+            put_found(&mut out, &t, x);
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+}
+
+/// A recording whose values are their own projections.
+struct Traced {
+    numbers: Numbers,
+    value: f64,
+}
+
+impl Signals for Traced {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        self.numbers.digest = chained(self.numbers.digest, index as u64);
+        self.value = number(self.numbers.kind, self.numbers.seed, index);
+        Ok(learn_extrema_key::number(self.value))
+    }
+    fn project(&mut self) -> f64 {
+        self.value
+    }
+}
+
+fn traced(kind: u64, seed: u64) -> Traced {
+    Traced { numbers: Numbers { kind: kind, seed: seed, digest: 0 }, value: 0.0 }
+}
+
+fn put_steps(out: &mut Buffer, steps: &[learn_extrema_online::Decision])
+    uses alloc
+{
+    put_whole(&mut out, steps.len() as u64);
+    for i in 0..steps.len() {
+        put_whole(&mut out, steps[i].calls as u64);
+        put_whole(&mut out, steps[i].current as u64);
+        put_whole(&mut out, steps[i].nominal as u64);
+        put_whole(&mut out, steps[i].next as u64);
+        put_length(&mut out, steps[i].length);
+    }
+}
+
+fn mode(n: u64) -> Mode {
+    if n == 0 {
+        return Mode::Local;
+    }
+    if n == 1 { Mode::Coverage } else { Mode::Even }
+}
+
+fn online_run(line: &[u8], f: &[Span], t: &mut Traced) -> Result<
+    learn_extrema_online::Outcome,
+    Failure,
+>
+    uses io, alloc
+{
+    let s = online(
+        way(whole(&line, &f, 2)),
+        at(&line, &f, 3),
+        at(&line, &f, 4),
+        mode(whole(&line, &f, 1)),
+    )?;
+    learn_extrema_online::search(s, at(&line, &f, 5), Some(whole(&line, &f, 8)), &mut t)
+}
+
+fn online_case(line: &[u8], f: &[Span], out: &mut Buffer)
+    uses io, alloc
+{
+    let mut t = traced(whole(&line, &f, 6), whole(&line, &f, 7));
+    let got = online_run(&line, &f, &mut t);
+    match got {
+        Ok(x) => {
+            put_steps(&mut out, &x.decisions);
+            put_found(&mut out, &t.numbers, x.found);
+        }
+        Err(e) => {
+            put_failure(&mut out, &e);
+        }
+    }
+}
+
+fn design_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let rows = positions(
+        design(whole(&line, &f, 1)),
+        at(&line, &f, 2),
+        at(&line, &f, 3),
+        whole(&line, &f, 4),
+    )?;
+    let mut d: u64 = 0;
+    for i in 0..rows.len() {
+        d = chained(d, rows[i] as u64);
+    }
+    put_whole(&mut out, d);
+    Ok(())
+}
+
+/// The points of some rows of a recording.
+fn points(kind: u64, seed: u64, rows: &[usize]) -> Result<Vec<Point>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Point> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut v, Point { row: rows[i], value: number(kind, seed, rows[i]) })?;
+    }
+    Ok(v)
+}
+
+fn describe_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let s = design(whole(&line, &f, 2));
+    let len: usize = at(&line, &f, 4);
+    let rows = positions(s, len, at(&line, &f, 5), whole(&line, &f, 6))?;
+    let v = points(whole(&line, &f, 7), whole(&line, &f, 8), &rows)?;
+    let d = describe(&v, len, way(whole(&line, &f, 1)), predictors(whole(&line, &f, 3)), s)?;
+    for i in 0..10usize {
+        put_real(&mut out, d.x[i]);
+    }
+    put_near(&mut out, d.x[10]);
+    put_length(&mut out, d.length);
+    let near = learn_extrema_online::local_length(&v, if rows.len() > 0 { rows[0] } else { 0 })?;
+    put_length(&mut out, near);
+    Ok(())
+}
+
+/// The groups whose words begin at `from`: for each its seeds and its recordings.
+fn groups(line: &[u8], f: &[Span], from: usize, d: Direction, budget: usize, s: Sampling) -> Result<
+    Vec<Group>,
+    Failure,
+>
+    uses alloc
+{
+    let mut v: Vec<Group> = vec_new();
+    let mut k: usize = from;
+    for _ in 0..4usize {
+        let seeds = listed(&line, &f, k)?;
+        k = k +% 1 +% seeds.len();
+        let rows = traces(&line, &f, k)?;
+        k = k +% 1 +% rows.len() *% 4;
+        let g = Group::measure_with(d, budget, &rows, &seeds, s)?;
+        put(&mut v, g)?;
+    }
+    Ok(v)
+}
+
+/// The numbers that do not contain the feature with a logarithm, then those that do.
+fn put_group(out: &mut Buffer, g: &Group)
+    uses alloc
+{
+    let mut d: u64 = bits(0, &g.x[0..10]);
+    d = bits(d, &g.y);
+    for i in 0..10usize {
+        d = bits(d, &g.xx[i * 11..i * 11 + 10]);
+    }
+    d = bits(d, &g.xy[0..80]);
+    put_whole(&mut out, d);
+    put_sum(&mut out, g.x[10]);
+    put_sum(&mut out, g.xx[120]);
+    for j in 0..10usize {
+        put_sum(&mut out, g.xx[110 + j]);
+    }
+    for j in 0..8usize {
+        put_sum(&mut out, g.xy[80 + j]);
+    }
+}
+
+fn group_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let s = design(whole(&line, &f, 3));
+    let v = groups(&line, &f, 4, way(whole(&line, &f, 1)), at(&line, &f, 2), s)?;
+    for i in 0..v.len() {
+        put_group(&mut out, &v[i]);
+    }
+    Ok(())
+}
+
+/// Two of the groups as a domain.
+fn domain(v: &[Group], from: usize) -> Result<Vec<Group>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Group> = vec_new();
+    for i in 0..v.len() {
+        if i >= from && i < from +% 2 {
+            put(&mut out, v[i])?;
+        }
+    }
+    Ok(out)
+}
+
+fn put_gain(out: &mut Buffer, x: f64, exact: bool)
+    uses alloc
+{
+    if exact {
+        put_real(&mut out, x);
+    } else {
+        put_sum(&mut out, x);
+    }
+}
+
+fn chosen_case(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let kind: u64 = whole(&line, &f, 1);
+    let len: usize = at(&line, &f, 3);
+    let seed: Option<u64> = Some(whole(&line, &f, 6));
+    let s = design(whole(&line, &f, 9));
+    let v = groups(&line, &f, 10, way(whole(&line, &f, 7)), at(&line, &f, 8), s)?;
+    let mut t = traced(whole(&line, &f, 4), whole(&line, &f, 5));
+    if kind == 4 {
+        let m = PilotModel::fit(&v)?;
+        let got = learn_extrema_pilot::search(&m, len, seed, &mut t)?;
+        put_whole(&mut out, m.static_stride() as u64);
+        put_whole(&mut out, got.stride as u64);
+        put_found(&mut out, &t.numbers, got.found);
+        return Ok(());
+    }
+    let mut domains: Vec<Vec<Group>> = vec_new();
+    let one = domain(&v, 0)?;
+    put(&mut domains, one)?;
+    if whole(&line, &f, 2) == 2 {
+        let two = domain(&v, 2)?;
+        put(&mut domains, two)?;
+    }
+    let p: u64 = kind % 2;
+    let m = SwitchModel::fit(&domains, predictors(p))?;
+    let got = learn_extrema_switch::search(&m, len, seed, kind < 2, &mut t)?;
+    put_whole(&mut out, got.decision.stride as u64);
+    put_whole(&mut out, got.decision.proposed as u64);
+    put_gain(&mut out, got.decision.gain, p == 0);
+    put_gain(&mut out, got.decision.uncertainty, p == 0);
+    put_length(&mut out, got.decision.length);
+    put_found(&mut out, &t.numbers, got.found);
+    Ok(())
+}
+
+fn pieces(line: &[u8], f: &[Span], out: &mut Buffer) -> Result<bool, Failure>
+    uses alloc
+{
+    if is(&line, &f, 0, "losses") {
+        losses_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "design") {
+        design_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "describe") {
+        describe_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "group") {
+        group_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn answer(line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+    uses io, alloc
+    ensures line.len() == 0
+        ==> match result {
+            Ok(known) => !known,
+            Err(_) => true,
+        }
+{
+    if line.len() == 0 {
+        return Ok(false);
+    }
+    let f = words(&line)?;
+    if is(&line, &f, 0, "strided") {
+        strided_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "online") {
+        online_case(&line, &f, &mut out);
+        return Ok(true);
+    }
+    if is(&line, &f, 0, "chosen") {
+        chosen_case(&line, &f, &mut out)?;
+        return Ok(true);
+    }
+    pieces(&line, &f, &mut out)
+}
+
+impl Answers for Scales {
+    fn answer(&mut self, line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+        uses io, alloc
+    {
+        answer(&line, &mut out)
+    }
+}

@@ -1,0 +1,428 @@
+use learn_failure::{put, refuse};
+use learn_sequence_limit::entry;
+use learn_sequence_rule::{channel, constant, encoded};
+use learn_sequence_test::{INDEX, at_most, bit, equal};
+use learn_sequence_tree::{MAX_DEPTH, MAX_NODES, closing};
+
+/// The bytes that a test can read, and the decision. The channels come first, then the context,
+/// and then the low byte of the position.
+#[derive(Copy)]
+struct Sample {
+    values: [u8; 13],
+    stop: bool,
+}
+
+#[derive(Copy)]
+struct Shape {
+    channels: usize,
+    width: usize,
+}
+
+impl Shape {
+    /// The number of bytes before the position.
+    fn index(self) -> usize {
+        self.channels +% self.width
+    }
+
+    fn feature(self, j: usize) -> Operand {
+        if j < self.channels {
+            return channel(j);
+        }
+        if j < self.index() {
+            return encoded(j - self.channels);
+        }
+        INDEX
+    }
+
+    fn read(self, s: &Sample, x: Operand) -> u8 {
+        let at: usize = match x.kind {
+            0 => {
+                return x.value as% u8;
+            }
+            1 => x.value,
+            2 => self.channels +% x.value,
+            _ => self.index(),
+        };
+        if at < 13 { s.values[at] } else { 0 }
+    }
+
+    fn matches(self, s: &Sample, test: Test) -> bool {
+        let a = self.read(&s, test.a);
+        let b = self.read(&s, test.b);
+        test.holds(a, b)
+    }
+}
+
+/// How many decisions there are, and how many of them stop.
+#[derive(Copy)]
+struct Count {
+    all: u64,
+    stops: u64,
+}
+
+const EMPTY: Count = Count { all: 0, stops: 0 };
+
+impl Count {
+    fn with(self, stop: bool) -> Count {
+        Count { all: self.all +% 1, stops: self.stops +% (if stop { 1 } else { 0 }) }
+    }
+
+    fn plus(self, other: Count) -> Count {
+        Count { all: self.all +% other.all, stops: self.stops +% other.stops }
+    }
+}
+
+/// The best test for a part of the data so far.
+#[derive(Copy)]
+struct Split {
+    found: bool,
+    best: Test,
+    gain: u128,
+    balance: u128,
+    total: Count,
+    bits_only: bool,
+}
+
+impl Split {
+    /// The Gini gain is proportional to delta² / (|yes| × |no|). With at most 2^20 samples nothing
+    /// here wraps. A balanced split without any gain is allowed, which is essential for learning
+    /// an exclusive or.
+    fn consider(&mut self, test: Test, left: Count) {
+        let n: Count = self.total;
+        if left.all == 0 || left.all == n.all {
+            return;
+        }
+        let a: u128 = (n.all as u128) *% (left.stops as u128);
+        let b: u128 = (left.all as u128) *% (n.stops as u128);
+        let delta: u128 = if a > b { a - b } else { b - a };
+        let gain: u128 = if self.bits_only { 0 } else { delta *% delta };
+        let balance: u128 = (left.all as u128) *% ((n.all -% left.all) as u128);
+        let mine: u128 = gain *% self.balance;
+        let theirs: u128 = self.gain *% balance;
+        if mine > theirs || mine == theirs && balance > self.balance {
+            self.gain = gain;
+            self.balance = balance;
+            self.best = test;
+            self.found = true;
+        }
+    }
+
+    /// Try the tests of one byte with a constant.
+    fn column(&mut self, data: &[Sample], shape: Shape, j: usize) {
+        if j >= 13 {
+            return;
+        }
+        let mut buckets: [Count; 256] = [EMPTY; 256];
+        for r in 0..data.len() {
+            let v: usize = data[r].values[j] as usize;
+            let old_count: Count = buckets[v];
+            buckets[v] = old_count.with(data[r].stop);
+        }
+        let feature: Operand = shape.feature(j);
+        let mut prefix: Count = EMPTY;
+        let mut bits: [Count; 8] = [EMPTY; 8];
+        for i in 0..256usize {
+            let bucket: Count = buckets[i];
+            if bucket.all != 0 {
+                let value: u8 = i as% u8;
+                prefix = prefix.plus(bucket);
+                if !self.bits_only {
+                    // Orient a threshold toward the side with more terminal observations per
+                    // sample. Both orientations partition the same data, including any unobserved
+                    // values in a gap.
+                    if value < 255 {
+                        let high = prefix.stops *% self.total.all >= prefix.all *% self.total.stops;
+                        let threshold = if high {
+                            at_most(feature, constant(value))
+                        } else {
+                            at_most(constant(value + 1), feature)
+                        };
+                        self.consider(threshold, prefix);
+                    }
+                    self.consider(equal(feature, constant(value)), bucket);
+                }
+                for k in 0..8usize {
+                    let sum: Count = bits[k];
+                    if (i >> (k as% u32)) & 1 != 0 {
+                        bits[k] = sum.plus(bucket);
+                    }
+                }
+            }
+        }
+        for k in 0..8usize {
+            self.consider(bit(feature, k as% u8), bits[k]);
+        }
+    }
+
+    /// Try the tests of two bytes.
+    fn pair(&mut self, data: &[Sample], shape: Shape, i: usize, j: usize) {
+        if i >= 13 || j >= 13 {
+            return;
+        }
+        let mut same: Count = EMPTY;
+        let mut below: Count = EMPTY;
+        let mut above: Count = EMPTY;
+        for r in 0..data.len() {
+            let a: u8 = data[r].values[i];
+            let b: u8 = data[r].values[j];
+            let stop: bool = data[r].stop;
+            if a == b {
+                same = same.with(stop);
+            }
+            if a <= b {
+                below = below.with(stop);
+            }
+            if b <= a {
+                above = above.with(stop);
+            }
+        }
+        let a: Operand = shape.feature(i);
+        let b: Operand = shape.feature(j);
+        self.consider(equal(a, b), same);
+        self.consider(at_most(a, b), below);
+        self.consider(at_most(b, a), above);
+    }
+}
+
+fn stopping(data: &[Sample]) -> usize {
+    let mut n: usize = 0;
+    for r in 0..data.len() {
+        if data[r].stop {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The best test for the data, of which `stops` decisions stop.
+fn best_split(data: &[Sample], shape: Shape, stops: usize, bits_only: bool) -> Split {
+    let mut split = Split {
+        found: false,
+        best: at_most(constant(0), constant(0)),
+        gain: 0,
+        balance: 0,
+        total: Count { all: data.len() as u64, stops: stops as u64 },
+        bits_only: bits_only,
+    };
+    let n: usize = if shape.index() < 12 { shape.index() } else { 12 };
+    let end: usize = n +% 1;
+    for j in 0..end {
+        split.column(&data, shape, j);
+    }
+    if !bits_only {
+        for i in 0..n {
+            for j in 0..end {
+                if j > i {
+                    split.pair(&data, shape, i, j);
+                }
+            }
+        }
+    }
+    split
+}
+
+/// Move the samples that pass the test to the front, and count them.
+fn partition(data: &mut [Sample], shape: Shape, test: Test) -> usize
+    ensures result <= data.len()
+{
+    let mut mid: usize = 0;
+    for i in 0..data.len()
+        invariant mid <= i
+    {
+        let one: Sample = data[i];
+        if shape.matches(&one, test) {
+            data[i] = data[mid];
+            data[mid] = one;
+            mid = mid + 1;
+        }
+    }
+    mid
+}
+
+/// A part of the data that waits for its subtree.
+#[derive(Copy)]
+struct Task {
+    start: usize,
+    end: usize,
+    depth: usize,
+    /// The branch that leads to the subtree.
+    parent: usize,
+}
+
+fn attach(parts: &mut [Part], parent: usize, at: usize) {
+    if parent < parts.len() {
+        parts[parent].no = at;
+    }
+}
+
+/// The tree for all data, in preorder. `None` when it would be too large or too deep, or when the
+/// decisions are in conflict.
+fn build(data: &mut [Sample], shape: Shape, bits_only: bool) -> Result<Option<Predicate>, Failure>
+    uses alloc
+{
+    let mut parts: Vec<Part> = vec_new();
+    let mut waiting: Vec<Task> = vec_new();
+    let mut now: Task = Task { start: 0, end: data.len(), depth: 0, parent: MAX_NODES };
+    for k in 0..MAX_NODES {
+        if now.start > now.end || now.end > data.len() {
+            return Ok(None);
+        }
+        let all: usize = now.end - now.start;
+        let stops = stopping(&data[now.start..now.end]);
+        if stops == 0 || stops == all {
+            put(&mut parts, closing(stops != 0))?;
+            let next = ml_vec::pop(&mut waiting);
+            match next {
+                Some(task) => {
+                    let at: usize = parts.len();
+                    attach(&mut parts, task.parent, at);
+                    now = task;
+                }
+                None => {
+                    return Ok(Some(Predicate { parts: parts }));
+                }
+            }
+        } else {
+            if now.depth == MAX_DEPTH {
+                return Ok(None);
+            }
+            let split = best_split(&data[now.start..now.end], shape, stops, bits_only);
+            if !split.found {
+                return Ok(None);
+            }
+            let passed = partition(&mut data[now.start..now.end], shape, split.best);
+            let mid: usize = now.start +% passed;
+            let below: usize = now.depth +% 1;
+            let parent: usize = parts.len();
+            put(&mut waiting, Task { start: mid, end: now.end, depth: below, parent: parent })?;
+            put(&mut parts, Part { kind: 2, test: split.best, no: 0 })?;
+            now = Task { start: now.start, end: mid, depth: below, parent: parent };
+        }
+    }
+    Ok(None)
+}
+
+/// Splitting by gain can isolate one rare value after another. A second pass with balanced bit
+/// splits can represent any consistent table on up to eight varying bits in at most 511 nodes at
+/// depth 8.
+fn select(data: &mut [Sample], shape: Shape) -> Result<Option<Predicate>, Failure>
+    uses alloc
+{
+    let first = build(&mut data, shape, false)?;
+    match first {
+        Some(p) => Ok(Some(p)),
+        None => build(&mut data, shape, true),
+    }
+}
+
+fn sample(row: &[u8], context: &[u8], index: usize, stop: bool) -> Sample {
+    let mut out = Sample { values: [0; 13], stop: stop };
+    let n: usize = row.len();
+    for i in 0..13usize {
+        if i < n {
+            out.values[i] = row[i];
+        } else if i - n < context.len() {
+            out.values[i] = context[i - n];
+        } else if i - n == context.len() {
+            out.values[i] = index as% u8;
+        }
+    }
+    out
+}
+
+fn checked(samples: &[Decision], shape: Shape) -> Result<(), Failure>
+    uses alloc
+{
+    if samples.len() > LIMIT || shape.channels == 0 || shape.channels > 8 || shape.width > 4 {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected up to 1048576 decisions, 1..=8 output bytes and at most 4 context bytes",
+            ),
+        );
+    }
+    for i in 0..samples.len() {
+        if samples[i].row.len() != shape.channels || samples[i].context.len() != shape.width {
+            return Err(refuse(Error::Domain, "inconsistent decision dimensions"));
+        }
+    }
+    Ok(())
+}
+
+pub fn fit(samples: &[Decision]) -> Result<Predicate, Failure> {
+    if samples.len() == 0 {
+        return Err(refuse(Error::Domain, "expected at least one decision"));
+    }
+    let shape = Shape { channels: samples[0].row.len(), width: samples[0].context.len() };
+    checked(&samples, shape)?;
+    let mut data: Vec<Sample> = vec_new();
+    for i in 0..samples.len() {
+        let one = sample(&samples[i].row, &samples[i].context, samples[i].index, samples[i].stop);
+        put(&mut data, one)?;
+    }
+    let tree = select(&mut data, shape)?;
+    match tree {
+        Some(p) => Ok(p),
+        None => Err(
+            refuse(
+                Error::Domain,
+                "conflicting decisions or no exact predicate within the search limits",
+            ),
+        ),
+    }
+}
+
+pub fn check_decisions(labels: &[Vec<Vec<u8>>], limits: &Option<Vec<usize>>) -> Result<
+    (),
+    Failure,
+> {
+    let mut left: usize = LIMIT;
+    for i in 0..labels.len() {
+        let n: usize = labels[i].len();
+        let required: usize = n +% (if n < entry(&limits, i) { 1 } else { 0 });
+        if required > left {
+            return Err(
+                refuse(
+                    Error::Domain,
+                    "predicate training exceeds 1048576 observed and inferred decisions",
+                ),
+            );
+        }
+        left = left - required;
+    }
+    Ok(())
+}
+
+pub fn classified(moments: &[Moment], width: usize, channels: usize) -> Result<
+    Option<Predicate>,
+    Failure,
+> {
+    if moments.len() == 0 || width > 4 || channels > 8 {
+        return Ok(None);
+    }
+    let mut data: Vec<Sample> = vec_new();
+    for i in 0..moments.len() {
+        let m: Moment = moments[i];
+        let one = sample(&m.row.bytes[0..channels], &m.context[0..width], m.index, m.stop);
+        put(&mut data, one)?;
+    }
+    select(&mut data, Shape { channels: channels, width: width })
+}
+
+impl Learner for Classifier {
+    fn learn(&mut self, moments: &[Moment]) -> Result<bool, Failure>
+        uses alloc
+    {
+        if moments.len() == 0 {
+            return Ok(false);
+        }
+        let tree = classified(&moments, self.width, self.channels)?;
+        match tree {
+            Some(p) => {
+                self.best = Some(p);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}

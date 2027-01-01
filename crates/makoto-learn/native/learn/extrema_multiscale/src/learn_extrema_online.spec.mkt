@@ -1,0 +1,142 @@
+use learn_extrema_heap::Above;
+use learn_extrema_key::Key;
+use learn_extrema_points::{Point, Signals};
+use learn_extrema_series::{Found, Run};
+use learn_extrema_types::Direction;
+use learn_failure::Failure;
+
+// Re-estimate the local correlation length after each refinement stage. Only the requested
+// observations and their row indices are available.
+
+/// Choice of refinement order and stride rule after a uniform quarter-budget pilot.
+#[derive(Copy)]
+pub enum Mode {
+    /// Keep the ordinary priority queue, adapting only the stride.
+    Local,
+    /// Split the widest unread interval at coarse scales, then refine promising observations. Adapt
+    /// the stride after each stage.
+    Coverage,
+    /// The same interval splitting with the ordinary fixed stride schedule.
+    Even,
+}
+
+/// A decision made before the next stage, using only the first `calls` observations.
+#[derive(Copy)]
+pub struct Decision {
+    /// Total reads so far, including the pilot.
+    pub calls: usize,
+    /// Stride of the stage just completed.
+    pub current: usize,
+    /// Next stride under the ordinary factor-of-four reduction.
+    pub nominal: usize,
+    /// Actual next stride.
+    pub next: usize,
+    /// Estimated local correlation length in retained rows, when available.
+    pub length: Option<f64>,
+}
+
+/// Empirical best-value search with an inspectable sequence of stride updates. `online` checks the
+/// settings.
+#[derive(Copy)]
+pub struct Search {
+    pub direction: Direction,
+    pub budget: usize,
+    /// The initial stride, a positive power of two in retained rows.
+    pub stride: usize,
+    pub mode: Mode,
+}
+
+/// The settings of a search. This is Rust `Search::new`.
+pub fn online(direction: Direction, budget: usize, stride: usize, mode: Mode) -> Result<
+    Search,
+    Failure,
+>
+    uses alloc
+    ensures budget == 0 ==> is_err(result);
+
+example online(Direction::Max, 9, 2, Mode::Local) == Ok(
+    Search { direction: Direction::Max, budget: 9, stride: 2, mode: Mode::Local },
+);
+example online(Direction::Max, 0, 2, Mode::Local) != Ok(
+    Search { direction: Direction::Max, budget: 0, stride: 2, mode: Mode::Local },
+);
+
+/// An unread interval. The widest comes first, then the one with the lower start.
+#[derive(Copy)]
+pub struct Gap {
+    pub width: usize,
+    pub left: usize,
+}
+
+example Gap::above(Gap { width: 3, left: 5 }, Gap { width: 3, left: 9 }) == true;
+example Gap::above(Gap { width: 3, left: 5 }, Gap { width: 3, left: 9 }) != false;
+
+/// The unread intervals around some measured rows of a recording, as a heap.
+pub fn gaps(points: &[Point], len: usize) -> Result<Vec<Gap>, Failure>
+    uses alloc;
+
+/// The middle row of the first interval, which leaves its two halves behind. `None` when every row
+/// has been read.
+pub fn split(heap: &mut Vec<Gap>) -> Result<Option<usize>, Failure>
+    uses alloc
+    ensures old(heap).len() == 0 ==> result == Ok(None);
+
+example split([] => []) == Ok(None);
+example split([] => []) != Ok(Some(3));
+
+/// The correlation length around the winner. Use the nearest half of the observations. Cap the
+/// likelihood calculation at 24 points to keep it local even with large budgets. `None` for fewer
+/// than eight observations or equal values.
+pub fn local_length(samples: &[Point], winner: usize) -> Result<Option<f64>, Failure>
+    uses alloc;
+
+/// A search in progress. Ask `next` for a row and answer with `tell`.
+pub struct OnlineRun {
+    pub run: Run,
+    pub mode: Mode,
+    /// The mean distance between reads if they were spread evenly.
+    pub resolution: usize,
+    /// All observations with their projections.
+    pub samples: Vec<Point>,
+    /// The number of observations at the start of the present stage.
+    pub stage_start: usize,
+    /// The unread intervals once a stage splits them.
+    pub split: bool,
+    pub gaps: Vec<Gap>,
+    /// The stage decisions in read order. `Mode::Even` makes none.
+    pub decisions: Vec<Decision>,
+}
+
+/// Begin the search of `len` rows.
+pub fn begin(search: Search, len: usize, seed: Option<u64>) -> Result<OnlineRun, Failure>
+    uses alloc;
+
+/// The row to measure now, or `None` when the search is over.
+pub fn next(run: &mut OnlineRun) -> Result<Option<usize>, Failure>
+    uses alloc;
+
+/// Whether the projection of the present row takes part in later decisions.
+pub fn wanted(run: &OnlineRun) -> bool;
+
+/// Take the key of the row that `next` gave out, and its projection. The result says whether it is
+/// the best so far.
+pub fn tell(run: &mut OnlineRun, key: Option<Key>, projection: f64) -> Result<bool, Failure>
+    uses alloc;
+
+/// Stage decisions in read order, followed by the best observed row and read counts.
+pub struct Outcome {
+    pub decisions: Vec<Decision>,
+    pub found: Found,
+}
+
+/// Search, projecting measurements to finite values only for correlation estimation. The fixed
+/// control `Mode::Even` returns an empty decision list. This is Rust `Search::search_by`.
+pub fn search<T: Signals>(search: Search, len: usize, seed: Option<u64>, signals: &mut T) -> Result<
+    Outcome,
+    Failure,
+>
+    uses io, alloc;
+
+/// `search` over numbers in memory, which are their own projections.
+pub fn search_numbers(search: Search, values: &[f64], seed: Option<u64>) -> Result<Outcome, Failure>
+    uses alloc;

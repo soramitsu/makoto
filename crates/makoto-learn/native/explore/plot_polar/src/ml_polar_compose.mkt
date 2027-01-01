@@ -1,0 +1,487 @@
+use ml_geometry::{Point, point, unmoved};
+use ml_paint::{Join, Rule, faded, fill, line, outlined, pen, stroke};
+use ml_path::Path;
+use ml_plot_cover::{Cover, cell_of, cover};
+use ml_plot_plan::{Role, around, quad};
+use ml_plot_scale::Range;
+use ml_plot_stage::{color_of, width_of};
+use ml_plot_theme::{Theme, tint};
+use ml_polar::{Course, Trace};
+use ml_polar_axes::{dent, bow, dial, distance, holds, placed, spot, write_numbers};
+use ml_real::max;
+use ml_scene::play;
+use ml_space_look::{colours, colours_of, draw_dots, line_style, stage_in};
+use ml_space_seat::{blank_cell, furnish, page_area, seated, started, write_all};
+use ml_vec::push;
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn is_place(p: Point) -> bool {
+    p.x - p.x == 0.0 && p.y - p.y == 0.0
+}
+
+/// The line of equal radius at a distance: an arc, or straight lines from spoke to spoke.
+fn ring_line(path: &mut Path, d: &Dial, far: f64, web: bool)
+    uses alloc
+{
+    if !(far > 0.0) {
+        return;
+    }
+    if web {
+        for i in 0..d.spokes.len() {
+            let p = spot(&d, d.spokes[i], far);
+            if i == 0 {
+                path.move_to(p.x, p.y);
+            } else {
+                path.line_to(p.x, p.y);
+            }
+        }
+        if d.whole {
+            path.close();
+        }
+        return;
+    }
+    bow(&mut path, &d, far, d.from, d.to, false);
+    if d.whole {
+        path.close();
+    }
+}
+
+fn draw_grid(s: &mut Scene, d: &Dial, t: &Theme, web: bool)
+    uses alloc
+{
+    let mut path = Path::new();
+    for i in 0..d.spokes.len() {
+        let p = spot(&d, d.spokes[i], d.hole);
+        let q = spot(&d, d.spokes[i], d.reach);
+        path.move_to(p.x, p.y);
+        path.line_to(q.x, q.y);
+    }
+    for i in 0..d.rings.ticks.len() {
+        let far = distance(&d, d.rings.ticks[i].value);
+        let labelled = d.rings.ticks[i].first < d.rings.labels.len();
+        if labelled && far > d.hole + 0.1 && far < d.reach - 0.1 {
+            ring_line(&mut path, &d, far, web);
+        }
+    }
+    s.draw(&path, stroke(t.quiet, 0.6 * t.axis));
+}
+
+/// The outline of the figure.
+fn rim(d: &Dial, web: bool) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    if d.whole {
+        ring_line(&mut path, &d, d.reach, web);
+        ring_line(&mut path, &d, d.hole, web);
+        return path;
+    }
+    bow(&mut path, &d, d.reach, d.from, d.to, false);
+    if d.hole > 0.0 {
+        bow(&mut path, &d, d.hole, d.to, d.from, true);
+    } else {
+        path.line_to(d.middle.x, d.middle.y);
+    }
+    path.close();
+    path
+}
+
+fn draw_rim(s: &mut Scene, d: &Dial, t: &Theme, web: bool)
+    uses alloc
+{
+    let path = rim(&d, web);
+    let mut with = pen(t.ink, t.axis);
+    with.join = Join::Round;
+    s.draw(&path, line(with));
+    if d.whole {
+        return;
+    }
+    // The numbers of the radii stand at ticks beside the first edge.
+    let mut ticks = Path::new();
+    let e = ml_geometry::turn(d.zero + d.slope * d.from);
+    let sign = if d.slope > 0.0 { 1.0 } else { -1.0 };
+    for i in 0..d.rings.ticks.len() {
+        if d.rings.ticks[i].first < d.rings.labels.len() {
+            let p = spot(&d, d.from, distance(&d, d.rings.ticks[i].value));
+            ticks.move_to(p.x, p.y);
+            ticks.line_to(p.x + sign * t.tick * e.sin, p.y - sign * t.tick * e.cos);
+        }
+    }
+    s.draw(&ticks, stroke(t.ink, t.axis));
+}
+
+/// Add a line from one datum to the next one.
+fn go(path: &mut Path, d: &Dial, a: Point, b: Point, bent: bool)
+    uses alloc
+{
+    // `a` and `b` are pairs of an angle and a distance.
+    if bent {
+        let n: usize = max(f64_ceil(f64_abs(d.slope * (b.x - a.x)) / 2.0), 1.0) as% usize;
+        if n <= 100000 {
+            for i in 0..n {
+                if i > 0 {
+                    let t = i as% f64 / n as% f64;
+                    let p = spot(&d, a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
+                    path.line_to(p.x, p.y);
+                }
+            }
+        }
+    }
+    let q = spot(&d, b.x, b.y);
+    path.line_to(q.x, q.y);
+}
+
+/// The line through the data of a course, closed for an area.
+fn course_line(c: &Course, d: &Dial, closed: bool) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    let mut last = point(0.0, 0.0);
+    let mut first = point(0.0, 0.0);
+    let mut open = false;
+    let mut begun = false;
+    for i in 0..c.angle.len() {
+        let here = point(c.angle[i], distance(&d, number(&c.radius, i)));
+        if is_place(here) {
+            if open {
+                go(&mut path, &d, last, here, c.bent);
+            } else {
+                let p = spot(&d, here.x, here.y);
+                if !closed || !begun {
+                    path.move_to(p.x, p.y);
+                    first = here;
+                } else {
+                    // An area goes on across a gap.
+                    go(&mut path, &d, last, here, c.bent);
+                }
+                open = true;
+                begun = true;
+            }
+            last = here;
+        } else {
+            open = false;
+        }
+    }
+    if closed && begun {
+        if c.bent {
+            // The short way back to the first point.
+            let around = 360.0 / f64_abs(d.slope);
+            let turns = f64_floor((last.x - first.x) / around + 0.5);
+            go(&mut path, &d, last, point(first.x + turns * around, first.y), true);
+        }
+        path.close();
+    }
+    path
+}
+
+/// Draw the sectors of a course.
+fn draw_sectors(s: &mut Scene, p: &Polar, c: &Course, d: &Dial, values: Range) -> Result<(), Error>
+    uses alloc
+{
+    if c.mark >= p.flat.marks.len() {
+        return Ok(());
+    }
+    let t = p.flat.theme;
+    let on = stage_in(&p.flat, c.mark, values);
+    let plain = color_of(&p.flat.marks[c.mark], &on, &t, 1.0);
+    let colors = colours_of(&p.flat, c.mark, c.angle.len(), plain, values)?;
+    for i in 0..c.angle.len() {
+        let far = distance(&d, number(&c.radius, i));
+        let near = if i < c.inner.len() { distance(&d, c.inner[i]) } else { d.hole };
+        let look = if i < colors.len() { colors[i] } else { None };
+        let has_angle = c.angle[i] - c.angle[i] == 0.0;
+        if let Some(color) = look {
+            if has_angle && far > near {
+                let mut path = Path::new();
+                let a = c.angle[i] - c.wide / 2.0;
+                let b = c.angle[i] + c.wide / 2.0;
+                bow(&mut path, &d, far, a, b, false);
+                if near > 0.0 {
+                    bow(&mut path, &d, near, b, a, true);
+                } else {
+                    path.line_to(d.middle.x, d.middle.y);
+                }
+                path.close();
+                let mut edge = pen(t.paper, width_of(&p.flat.marks[c.mark], 0.5 * t.line));
+                edge.join = Join::Round;
+                s.draw(
+                    &path,
+                    if p.flat.marks[c.mark].look.hollow {
+                        stroke(color, width_of(&p.flat.marks[c.mark], t.line))
+                    } else {
+                        outlined(color, edge)
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draw the fill of an area if `ground`, and its outline otherwise.
+fn draw_area(s: &mut Scene, p: &Polar, c: &Course, d: &Dial, values: Range, ground: bool)
+    uses alloc
+{
+    if c.mark >= p.flat.marks.len() {
+        return;
+    }
+    let t = p.flat.theme;
+    let on = stage_in(&p.flat, c.mark, values);
+    let path = course_line(&c, &d, true);
+    if ground {
+        s.draw(&path, fill(color_of(&p.flat.marks[c.mark], &on, &t, 0.25)));
+        return;
+    }
+    let mut edge = line_style(&p.flat, c.mark, values);
+    if let Some(with) = edge.stroke {
+        let mut full = with;
+        full.color.a = 1.0;
+        if t.flat {
+            full.color = on.color;
+        }
+        edge.stroke = Some(full);
+    }
+    s.draw(&path, edge);
+}
+
+/// Draw a course, and count its points.
+fn draw_course(
+    s: &mut Scene,
+    p: &Polar,
+    c: &Course,
+    d: &Dial,
+    values: Range,
+    r: &mut Report,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut at: Vec<Point> = vec_new();
+    for i in 0..c.angle.len() {
+        let far = distance(&d, number(&c.radius, i));
+        let here = placed(&d, c.angle[i], number(&c.radius, i));
+        let inside = holds(&d, c.angle[i]) && far <= d.reach + 1e-6 && far >= d.hole - 1e-6;
+        let counts: usize = if c.again { 0 } else { 1 };
+        r.points = r.points +% counts;
+        if is_place(here) && inside {
+            push(&mut at, here)?;
+        } else {
+            push(&mut at, point(0.0 / 0.0, 0.0))?;
+            if is_place(here) {
+                r.outside = r.outside +% counts;
+            } else {
+                r.missing = r.missing +% counts;
+            }
+        }
+    }
+    match c.trace {
+        Trace::Line => {
+            let path = course_line(&c, &d, false);
+            s.draw(&path, line_style(&p.flat, c.mark, values));
+        }
+        Trace::Area => draw_area(&mut s, &p, &c, &d, values, false),
+        Trace::Bars => draw_sectors(&mut s, &p, &c, &d, values)?,
+        Trace::Points => {
+            let left = draw_dots(&mut s, &p.flat, c.mark, &at, values)?;
+        }
+    }
+    Ok(())
+}
+
+/// How many numbers there are from `low` to `high`.
+fn span(low: usize, high: usize) -> usize {
+    if high >= low { high - low +% 1 } else { 0 }
+}
+
+/// How many painted squares lie under the numbers of the radii along a ray, whose distances are multiplied by `part`.
+fn weight(table: &Cover, d: &Dial, ray: f64, part: f64) -> usize {
+    let mut sum: usize = 0;
+    for i in 0..d.rings.ticks.len() {
+        let k = d.rings.ticks[i];
+        if k.first < d.rings.labels.len() {
+            let p = spot(&d, ray, part * distance(&d, k.value));
+            let w = d.rings.labels[k.first].width / 2.0;
+            let h = d.rings.labels[k.first].ascent;
+            let left = cell_of(p.x - w, table.step, table.wide);
+            let right = cell_of(p.x + w, table.step, table.wide);
+            let low = cell_of(p.y - h, table.step, table.high);
+            let high = cell_of(p.y + h, table.step, table.high);
+            for j in 0..span(low, high) {
+                for i in 0..span(left, right) {
+                    let y = low +% j;
+                    let x = left +% i;
+                    let n: usize = y *% table.wide +% x;
+                    if n < table.used.len() && table.used[n] != 0 {
+                        sum = sum +% 1;
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// The ray between two spokes with the least paint under its numbers.
+fn quiet_ray(table: &Cover, d: &Dial, part: f64) -> f64 {
+    let mut best: f64 = d.from;
+    let mut least: usize = 1000000000000;
+    for i in 0..d.spokes.len() {
+        let next = if i +% 1 < d.spokes.len() {
+            d.spokes[i + 1]
+        } else {
+            d.to + d.spokes[0] - d.from
+        };
+        let ray = (d.spokes[i] + next) / 2.0;
+        let n = weight(&table, &d, ray, part);
+        if n < least {
+            least = n;
+            best = ray;
+        }
+    }
+    best
+}
+
+/// Draw the labels, and pale paper under the numbers that stand on data.
+fn draw_texts(s: &mut Scene, d: &Dial, t: &Theme)
+    uses alloc
+{
+    if d.whole {
+        let mut under = Path::new();
+        for i in 0..d.texts.len() {
+            let is_number = match d.texts[i].role {
+                Role::Beside => true,
+                _ => false,
+            };
+            if is_number {
+                let r = around(quad(&d.texts[i].label, d.texts[i].spot));
+                under.rect(
+                    Rect {
+                        left: r.left - 0.8,
+                        bottom: r.bottom - 0.2,
+                        right: r.right + 0.8,
+                        top: r.top + 0.2,
+                    },
+                );
+            }
+        }
+        s.draw(&under, fill(if t.flat { t.paper } else { faded(t.paper, 0.8) }));
+    }
+    write_all(&mut s, &d.texts, &t);
+}
+
+fn compose(fonts: &[Loaded], p: &Polar, s: &mut Scene, area: Rect, corner: bool) -> Result<
+    Option<Drawn>,
+    Error,
+>
+    uses alloc
+{
+    if let Some(e) = p.flat.fault {
+        return Err(e);
+    }
+    let t = p.flat.theme;
+    let v = colours(&p.flat);
+    let before = s.count();
+    let mut seat = seated(&fonts, &p.flat, area, v.range, v.mark, corner)?;
+    let mut d = dial(&fonts, &p, seat.room)?;
+    // The fills of areas lie under everything else, so that they hide nothing in a file that has no opacity.
+    let edge = rim(&d, false);
+    for i in 0..p.courses.len() {
+        let is_area = match p.courses[i].trace {
+            Trace::Area => true,
+            _ => false,
+        };
+        if is_area {
+            s.begin_clip(unmoved(), 1.0, &edge, Rule::EvenOdd);
+            draw_area(&mut s, &p, &p.courses[i], &d, v.range, true);
+            s.end();
+        }
+    }
+    draw_grid(&mut s, &d, &t, p.web);
+    let mut r = Report { points: 0, missing: 0, outside: 0, omitted: 0 };
+    let data = s.count();
+    for i in 0..p.courses.len() {
+        let free = match p.courses[i].trace {
+            Trace::Points => true,
+            _ => false,
+        };
+        if !free {
+            s.begin_clip(unmoved(), 1.0, &edge, Rule::EvenOdd);
+        }
+        draw_course(&mut s, &p, &p.courses[i], &d, v.range, &mut r)?;
+        if !free {
+            s.end();
+        }
+    }
+    if d.whole {
+        let mut table = cover(s.page().width, s.page().height, data)?;
+        play(&s, &mut table)?;
+        let ray = quiet_ray(&table, &d, dent(&p));
+        write_numbers(&mut d, &p, ray)?;
+    }
+    draw_rim(&mut s, &d, &t, p.web);
+    draw_texts(&mut s, &d, &t);
+    r.omitted = d.omitted;
+    let whole = furnish(&fonts, &mut s, &p.flat, &mut seat, before)?;
+    if !whole {
+        return Ok(None);
+    }
+    if let Some(e) = s.fault() {
+        return Err(e);
+    }
+    let unit = Rect { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 };
+    let spare = blank_cell(&t, unit)?;
+    let cell = mem_replace(&mut seat.cell, spare);
+    Ok(Some(Drawn { scene: Scene::new(1.0, 1.0), dial: d, cell: cell, report: r }))
+}
+
+impl Polar {
+    pub fn scene(&self) -> Result<Scene, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.scene_in(&none)
+    }
+
+    pub fn scene_in(&self, fonts: &[Loaded]) -> Result<Scene, Error> {
+        let mut d = self.drawn_in(&fonts)?;
+        let s = mem_replace(&mut d.scene, Scene::new(1.0, 1.0));
+        Ok(s)
+    }
+
+    pub fn drawn(&self) -> Result<Drawn, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.drawn_in(&none)
+    }
+
+    pub fn drawn_in(&self, fonts: &[Loaded]) -> Result<Drawn, Error> {
+        let area = page_area(&self.flat.theme);
+        let mut s = started(&self.flat);
+        let first = compose(&fonts, &self, &mut s, area, true)?;
+        if let Some(mut d) = first {
+            d.scene = s;
+            return Ok(d);
+        }
+        let mut again = started(&self.flat);
+        let second = compose(&fonts, &self, &mut again, area, false)?;
+        match second {
+            Some(mut d) => {
+                d.scene = again;
+                Ok(d)
+            }
+            None => Err(Error::Limit),
+        }
+    }
+
+    pub fn draw_at(&self, s: &mut Scene, area: Rect) -> Result<Report, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.draw_at_in(&none, &mut s, area)
+    }
+
+    pub fn draw_at_in(&self, fonts: &[Loaded], s: &mut Scene, area: Rect) -> Result<Report, Error> {
+        let done = compose(&fonts, &self, &mut s, area, false)?;
+        match done {
+            Some(d) => Ok(d.report),
+            None => Err(Error::Limit),
+        }
+    }
+}

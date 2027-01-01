@@ -1,0 +1,217 @@
+use ml_buffer::Buffer;
+use ml_charts_cells::{Cells, Shading, cells_on, squared};
+use ml_charts_page::{blank, brief, page_width, tell_all, title_from};
+use ml_charts_text::{count, counted, decimals};
+use ml_colormap::Map;
+use ml_matrix::{Matrix, from_vec};
+use ml_plot_theme::column;
+use ml_stats_correlation::{Correlations, Deletion, correlations_present};
+use ml_vec::push;
+
+pub fn correlation_options() -> CorrelationOptions {
+    CorrelationOptions {
+        theme: column(),
+        measure: Measure::Pearson,
+        most: 60,
+        grow: true,
+        stated: true,
+    }
+}
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The first `k` variables as columns.
+fn table(xs: &[Numbers], k: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let rows = if xs.len() > 0 { xs[0].values.len() } else { 0 };
+    for j in 0..xs.len() {
+        if xs[j].values.len() != rows {
+            return Err(Error::Shape);
+        }
+    }
+    let mut data: Vec<f64> = vec_new();
+    for i in 0..rows {
+        for j in 0..xs.len() {
+            if j < k {
+                push(&mut data, value_at(&xs[j].values, i))?;
+            }
+        }
+    }
+    from_vec(data, rows, k)
+}
+
+/// The least and the greatest number of rows of a coefficient between two variables.
+#[derive(Copy)]
+struct Support {
+    least: usize,
+    most: usize,
+}
+
+fn support(counts: &[usize], k: usize) -> Support {
+    let mut s = Support { least: 1000000000000, most: 0 };
+    for i in 0..k {
+        for j in 0..i {
+            let at: usize = i *% k +% j;
+            let n = if at < counts.len() { counts[at] } else { 0 };
+            if n < s.least {
+                s.least = n;
+            }
+            if n > s.most {
+                s.most = n;
+            }
+        }
+    }
+    s
+}
+
+/// The lower triangle without the diagonal.
+fn triangle(xs: &[Numbers], c: &Correlations, k: usize, places: usize) -> Result<Cells, Error>
+    uses alloc
+{
+    let mut out = Cells { rows: vec_new(), cols: vec_new(), values: vec_new(), texts: vec_new() };
+    for i in 0..xs.len() {
+        if i < k {
+            if i > 0 {
+                push(&mut out.rows, brief(&xs[i].name, 26)?)?;
+            }
+            if k - i > 1 {
+                push(&mut out.cols, brief(&xs[i].name, 26)?)?;
+            }
+        }
+    }
+    for i in 0..k {
+        if i > 0 {
+            fill_row(&mut out, &c.values.data, i, k, places)?;
+        }
+    }
+    Ok(out)
+}
+
+fn fill_row(out: &mut Cells, r: &[f64], i: usize, k: usize, places: usize) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..k {
+        if k - j > 1 {
+            let x = if j < i { value_at(&r, i *% k +% j) } else { 0.0 / 0.0 };
+            push(&mut out.values, x)?;
+            let mut b = Buffer::new();
+            if x == x {
+                decimals(&mut b, x, places);
+            }
+            push(&mut out.texts, b.finish()?)?;
+        }
+    }
+    Ok(())
+}
+
+fn say_measure(b: &mut Buffer, m: Measure)
+    uses alloc
+{
+    match m {
+        Measure::Pearson => b.text("Pearson's correlation"),
+        Measure::Spearman => b.text("Spearman's rank correlation"),
+        Measure::Kendall => b.text("Kendall's rank correlation"),
+    }
+}
+
+pub fn correlation_map_on(f: &mut Figure, xs: &[Numbers], o: CorrelationOptions) -> Result<
+    (),
+    Error,
+> {
+    let all = xs.len();
+    let k = if all > o.most { o.most } else { all };
+    if k < 2 {
+        blank(&mut f, "Fewer than two variables");
+        return Ok(());
+    }
+    let m = table(&xs, k)?;
+    let c = correlations_present(&m, o.measure, Deletion::Pairwise)?;
+    let s = support(&c.counts, k);
+    let places: usize = if s.least >= 30 { 2 } else { 1 };
+    let cells = triangle(&xs, &c, k, places)?;
+    if o.stated {
+        say(&mut f, s, k, all);
+    }
+    let look = Shading {
+        map: Map::BlueRed,
+        reversed: false,
+        diverging: true,
+        low: -1.0,
+        high: 1.0,
+    };
+    let written = cells_on(&mut f, &cells, look, "Correlation")?;
+    describe(&mut f, o, s, k, all, written);
+    Ok(())
+}
+
+fn say_support(b: &mut Buffer, s: Support)
+    uses alloc
+{
+    count(&mut b, s.least);
+    if s.most != s.least {
+        b.text(" to ");
+        count(&mut b, s.most);
+    }
+}
+
+fn say(f: &mut Figure, s: Support, k: usize, all: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("\\it{n} = ");
+    say_support(&mut b, s);
+    if all > k {
+        b.text(", the first ");
+        count(&mut b, k);
+        b.text(" of ");
+        counted(&mut b, all, "variable");
+    }
+    title_from(&mut f, b);
+}
+
+fn describe(f: &mut Figure, o: CorrelationOptions, s: Support, k: usize, all: usize, written: bool)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    say_measure(&mut b, o.measure);
+    b.text(" of each pair of ");
+    counted(&mut b, k, "variable");
+    if all > k {
+        b.text(", the first of ");
+        count(&mut b, all);
+    }
+    b.text(", from the rows with both numbers, ");
+    say_support(&mut b, s);
+    b.text(" for each pair.");
+    if !written {
+        b.text(" The coefficients are not written since the cells are too small.");
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn correlation_map(xs: &[Numbers], o: CorrelationOptions) -> Result<Figure, Error> {
+    let mut t = o.theme;
+    if o.grow && xs.len() > 10 {
+        t.width = page_width(&t);
+    }
+    let mut f = Figure::new(t);
+    correlation_map_on(&mut f, &xs, o)?;
+    let k = if xs.len() > o.most { o.most } else { xs.len() };
+    if !o.grow || k < 2 {
+        return Ok(f);
+    }
+    // The names take another room once the type or the height has changed.
+    for round in 0..3usize {
+        let changed = squared(&mut f, k - 1, k - 1)?;
+        if !changed {
+            return Ok(f);
+        }
+        t = f.theme;
+        f = Figure::new(t);
+        correlation_map_on(&mut f, &xs, o)?;
+    }
+    Ok(f)
+}

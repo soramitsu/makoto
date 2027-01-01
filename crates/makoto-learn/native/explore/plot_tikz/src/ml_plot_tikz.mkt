@@ -1,0 +1,116 @@
+use ml_buffer::Buffer;
+use ml_files::write_file;
+use ml_tikz::{Options, document_in, font_lines, options, write_in};
+use ml_vec::push;
+
+pub fn tikz(f: &Figure, path: &[u8]) -> Result<Vec<Loss>, Error> {
+    let none: Vec<Loaded> = vec_new();
+    let mut told = tikz_in(&f, &none, &path)?;
+    let lost = mem_replace(&mut told.lost, vec_new());
+    Ok(lost)
+}
+
+pub fn tikz_standalone(f: &Figure, path: &[u8]) -> Result<Vec<Loss>, Error> {
+    let none: Vec<Loaded> = vec_new();
+    let mut told = tikz_standalone_in(&f, &none, &path)?;
+    let lost = mem_replace(&mut told.lost, vec_new());
+    Ok(lost)
+}
+
+pub fn tikz_in(f: &Figure, fonts: &[Loaded], path: &[u8]) -> Result<Outcome, Error> {
+    let scene = f.scene_in(&fonts)?;
+    let choice = named(&path)?;
+    let mut made = write_in(&scene, &fonts, &choice)?;
+    save(&made, &path)?;
+    let lost = mem_replace(&mut made.lost, vec_new());
+    let named = mem_replace(&mut made.named, vec_new());
+    Ok(Outcome { lost: lost, named: named })
+}
+
+pub fn tikz_standalone_in(f: &Figure, fonts: &[Loaded], path: &[u8]) -> Result<Outcome, Error> {
+    let scene = f.scene_in(&fonts)?;
+    let choice = named(&path)?;
+    let preamble = font_lines(&fonts)?;
+    let mut made = document_in(&scene, &fonts, &preamble, &choice)?;
+    save(&made, &path)?;
+    let lost = mem_replace(&mut made.lost, vec_new());
+    let named = mem_replace(&mut made.named, vec_new());
+    Ok(Outcome { lost: lost, named: named })
+}
+
+fn named(path: &[u8]) -> Result<Options, Error>
+    uses alloc
+{
+    let mut choice = options()?;
+    choice.name = stem(&path)?;
+    Ok(choice)
+}
+
+pub fn save(files: &Files, path: &[u8]) -> Result<(), Error> {
+    if path.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let end = after(&path, 47);
+    // The images first, so that a figure is never there without them.
+    for i in 0..files.pictures.len() {
+        let mut b = Buffer::new();
+        b.text(&path[0..end]);
+        b.text(&files.pictures[i].name);
+        let place = b.finish()?;
+        write_file(&place, &files.pictures[i].bytes)?;
+    }
+    write_file(&path, &files.text)?;
+    Ok(())
+}
+
+/// The position behind the last `c`, or 0.
+fn after(s: &[u8], c: u8) -> usize
+    ensures result <= s.len()
+{
+    let mut at: usize = 0;
+    for i in 0..s.len()
+        invariant at <= s.len()
+    {
+        if s[i] == c {
+            at = i + 1;
+        }
+    }
+    at
+}
+
+pub fn stem(path: &[u8]) -> Result<Vec<u8>, Error> {
+    let from = after(&path, 47);
+    let to = before_ending(&path, from);
+    between(&path, from, to)
+}
+
+fn between(path: &[u8], from: usize, to: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    requires from <= to && to <= path.len()
+    ensures match result {
+        Ok(v) => v.len() == to - from,
+        Err(_) => true,
+    }
+{
+    let mut v: Vec<u8> = vec_new();
+    for i in from..to
+        invariant v.len() == i - from
+    {
+        push(&mut v, path[i])?;
+    }
+    Ok(v)
+}
+
+/// The position of the last dot after `from`, or the end. A dot at `from` is part of the name.
+fn before_ending(path: &[u8], from: usize) -> usize
+    requires from <= path.len()
+    ensures from <= result && result <= path.len()
+{
+    let dot = after(&path, 46);
+    if dot > 0 {
+        if dot - 1 > from {
+            return dot - 1;
+        }
+    }
+    path.len()
+}

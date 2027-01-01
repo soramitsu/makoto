@@ -1,0 +1,285 @@
+use ml_matrix_parts::take_columns;
+use ml_model_linear::{Linear, fit_weighted};
+use ml_model_numbers::{means, middle_of, sort_numbers};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{copied, filled, push};
+
+/// A scale of at most this share of the largest response is rounding, 2^-44.
+const NOTHING: f64 = 5.684341886080802e-14;
+
+pub fn defaults(kind: Kind) -> Options {
+    Options { kind: kind, constant: None, tolerance: 1.0e-10, limit: 1000 }
+}
+
+fn usual(kind: Kind) -> f64 {
+    match kind {
+        Kind::Huber => 1.345,
+        Kind::Bisquare => 4.685,
+    }
+}
+
+pub fn weight(kind: Kind, c: f64, u: f64) -> f64 {
+    let v = f64_abs(u);
+    match kind {
+        Kind::Huber => if v <= c { 1.0 } else { c / v },
+        Kind::Bisquare => {
+            let q = v / c;
+            if q < 1.0 {
+                let s = (1.0 - q) * (1.0 + q);
+                s * s
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+pub fn slope(kind: Kind, c: f64, u: f64) -> f64 {
+    let v = f64_abs(u);
+    match kind {
+        Kind::Huber => if v <= c { 1.0 } else { 0.0 },
+        Kind::Bisquare => {
+            let q = v / c;
+            if q < 1.0 { (1.0 - q) * (1.0 + q) * (1.0 - 5.0 * q * q) } else { 0.0 }
+        }
+    }
+}
+
+/// The median of `|r|` over the quantile 3/4 of the normal distribution.
+fn scale_of(r: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..r.len() {
+        push(&mut v, f64_abs(r[i]))?;
+    }
+    sort_numbers(&mut v)?;
+    Ok(middle_of(&v) / ml_normal::quantile(0.75))
+}
+
+fn weigh(kind: Kind, c: f64, r: &[f64], s: f64, w: &mut [f64])
+    ensures w.len() == old(w).len()
+{
+    for i in 0..r.len() {
+        if i < w.len() {
+            w[i] = weight(kind, c, r[i] / s);
+        }
+    }
+}
+
+/// The largest difference between two vectors.
+fn largest_change(x: &[f64], y: &[f64]) -> f64 {
+    let mut most = 0.0;
+    for i in 0..x.len() {
+        if i < y.len() {
+            let d = f64_abs(x[i] - y[i]);
+            if d > most || d != d {
+                most = d;
+            }
+        }
+    }
+    most
+}
+
+/// Where an iteration stands.
+struct State {
+    coefficients: Vec<f64>,
+    fitted: Vec<f64>,
+    residuals: Vec<f64>,
+    weights: Vec<f64>,
+    scale: f64,
+    converged: bool,
+    exact: bool,
+    iterations: usize,
+}
+
+/// Iterate from the state `s` with the kept columns `a`.
+fn iterate(a: &Matrix, y: &[f64], kind: Kind, c: f64, o: &Options, s: &mut State) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    s.converged = false;
+    let least = ml_vector::largest_abs(&y) * NOTHING;
+    let plain = ml_model_linear::defaults();
+    for i in 0..o.limit {
+        let scale = scale_of(&s.residuals)?;
+        s.scale = scale;
+        if !(scale > least) {
+            s.exact = true;
+            s.scale = 0.0;
+            return Ok(());
+        }
+        weigh(kind, c, &s.residuals, scale, &mut s.weights);
+        if !(ml_vector::largest_abs(&s.weights) > 0.0) {
+            return Ok(());
+        }
+        let f = fit_weighted(&a, &y, &s.weights, &plain)?;
+        if f.kept.len() < a.cols {
+            // The observations that still count do not determine the coefficients.
+            return Ok(());
+        }
+        let change = largest_change(&s.fitted, &f.fitted);
+        s.coefficients = copied(&f.coefficients)?;
+        s.fitted = copied(&f.fitted)?;
+        s.residuals = copied(&f.residuals)?;
+        if s.iterations < usize::MAX {
+            s.iterations = s.iterations + 1;
+        }
+        if change <= o.tolerance * scale {
+            s.converged = true;
+            let last = scale_of(&s.residuals)?;
+            s.scale = last;
+            if last > least {
+                weigh(kind, c, &s.residuals, last, &mut s.weights);
+            } else {
+                s.exact = true;
+                s.scale = 0.0;
+                s.converged = false;
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// The square root of the factor of `(X^T X)^-1` in the covariance.
+fn deviation(kind: Kind, c: f64, s: &State, k: usize) -> f64 {
+    let n = s.residuals.len();
+    if s.exact || n <= k {
+        return NAN;
+    }
+    let mut squares = Pair { hi: 0.0, lo: 0.0 };
+    let mut slopes = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..n {
+        let u = s.residuals[i] / s.scale;
+        let v = u * weight(kind, c, u);
+        accumulate_product(&mut squares, v, v);
+        accumulate(&mut slopes, slope(kind, c, u));
+    }
+    let count = n as% f64;
+    let mean = total(slopes) / count;
+    let mut spread = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..n {
+        let d = slope(kind, c, s.residuals[i] / s.scale) - mean;
+        accumulate_product(&mut spread, d, d);
+    }
+    let k_factor = 1.0 + k as% f64 / count * (total(spread) / count) / (mean * mean);
+    k_factor * s.scale / mean * f64_sqrt(total(squares) / (n - k) as% f64)
+}
+
+/// Fill in the numbers of the kept columns.
+fn place(x: &[f64], at: &[usize], out: &mut [f64]) {
+    for i in 0..at.len() {
+        if i < x.len() && at[i] < out.len() {
+            out[at[i]] = x[i];
+        }
+    }
+}
+
+/// `d` times the norms of the rows of `root`. The squares in the covariance can leave the range
+/// of binary64 where these do not.
+fn standard_errors(root: &Matrix, d: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..root.rows {
+        let row = ml_matrix::row(&root, j)?;
+        push(&mut out, d * ml_vector::norm(&row))?;
+    }
+    Ok(out)
+}
+
+fn ratios(x: &[f64], y: &[f64], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < x.len() && i < y.len() {
+            out[i] = x[i] / y[i];
+        }
+    }
+}
+
+/// The state at the least squares fit `f` of all observations.
+fn start(f: &Linear) -> Result<State, Error>
+    uses alloc
+{
+    Ok(
+        State {
+            coefficients: copied(&f.coefficients)?,
+            fitted: copied(&f.fitted)?,
+            residuals: copied(&f.residuals)?,
+            weights: filled(f.fitted.len(), 1.0)?,
+            scale: NAN,
+            converged: false,
+            exact: false,
+            iterations: 0,
+        },
+    )
+}
+
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Robust, Error> {
+    let c = match options.constant {
+        Some(v) => v,
+        None => usual(options.kind),
+    };
+    if !(c > 0.0 && c < INFINITY) || !(options.tolerance > 0.0) {
+        return Err(Error::Domain);
+    }
+    let plain = ml_model_linear::defaults();
+    let whole = ml_model_linear::fit(&x, &y, &plain)?;
+    let a = take_columns(&x, &whole.kept)?;
+    let first = ml_model_linear::fit(&a, &y, &plain)?;
+    let mut s = start(&first)?;
+    match options.kind {
+        Kind::Huber => {}
+        Kind::Bisquare => {
+            iterate(&a, &y, Kind::Huber, usual(Kind::Huber), &options, &mut s)?;
+        }
+    }
+    if !s.exact {
+        iterate(&a, &y, options.kind, c, &options, &mut s)?;
+    }
+    finished(&whole, &first, options.kind, c, &s)
+}
+
+fn finished(whole: &Linear, first: &Linear, kind: Kind, c: f64, s: &State) -> Result<Robust, Error>
+    uses alloc
+{
+    let (p, k) = (whole.coefficients.len(), whole.kept.len());
+    let mut covariance = ml_matrix_gram::row_gram(&first.root)?;
+    let d = deviation(kind, c, &s, k);
+    ml_vector::scale(d, &mut covariance.data);
+    ml_vector::scale(d, &mut covariance.data);
+    let own = standard_errors(&first.root, d)?;
+    let mut coefficients = filled(p, NAN)?;
+    let mut errors = filled(p, NAN)?;
+    let mut t = filled(p, NAN)?;
+    place(&s.coefficients, &whole.kept, &mut coefficients);
+    place(&own, &whole.kept, &mut errors);
+    ratios(&coefficients, &errors, &mut t);
+    let n = s.fitted.len();
+    Ok(
+        Robust {
+            coefficients: coefficients,
+            errors: errors,
+            t: t,
+            kept: copied(&whole.kept)?,
+            aliased: copied(&whole.aliased)?,
+            aliases: ml_matrix::copied(&whole.aliases)?,
+            covariance: covariance,
+            fitted: copied(&s.fitted)?,
+            residuals: copied(&s.residuals)?,
+            weights: copied(&s.weights)?,
+            scale: s.scale,
+            residual_df: if n >= k { (n - k) as% f64 } else { 0.0 },
+            converged: s.converged,
+            iterations: s.iterations,
+            exact: s.exact,
+        },
+    )
+}
+
+pub fn predict(f: &Robust, x: &Matrix) -> Result<Vec<f64>, Error> {
+    means(&x, &f.coefficients, &f.kept, &f.aliased, &f.aliases)
+}

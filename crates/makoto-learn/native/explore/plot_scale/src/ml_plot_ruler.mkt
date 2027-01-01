@@ -1,0 +1,45 @@
+use ml_font_measure::measure;
+use ml_font_tables::metrics;
+use ml_label::{Font, capital, font_for, plain_in};
+use ml_plot_scale::mapping;
+use ml_real::{INFINITY, clamp};
+
+pub fn row() -> Row {
+    Row { end: -INFINITY, clear: true }
+}
+
+pub fn standing(r: Row, middle: f64, extent: f64, gap: f64) -> Row {
+    let start = middle - extent / 2.0;
+    // A NaN is not clear.
+    Row { end: middle + extent / 2.0, clear: r.clear && start >= r.end + gap }
+}
+
+pub fn extent(ruler: &Ruler, text: &[u8]) -> Result<f64, Error> {
+    if !ruler.across {
+        return Ok(metrics(ruler.face).cap_height as f64 / 1000.0 * ruler.size);
+    }
+    let e = measure(ruler.face, &text, false)?;
+    Ok(e.advance as% f64 / 1000.0 * ruler.size)
+}
+
+pub fn extent_in(fonts: &[Loaded], ruler: &Ruler, text: &[u8]) -> Result<f64, Error> {
+    match font_for(&fonts, ruler.face) {
+        Font::Standard(_) => extent(&ruler, &text),
+        Font::Loaded(k) => {
+            if !ruler.across {
+                return Ok(capital(&fonts, Font::Loaded(k)) * ruler.size);
+            }
+            let l = plain_in(&fonts, Font::Loaded(k), ruler.size, &text, false)?;
+            Ok(l.width)
+        }
+    }
+}
+
+pub fn over(ruler: &Ruler, range: Range) -> Option<Mapping> {
+    mapping(ruler.scale, range.low, range.high)
+}
+
+pub fn wanted(ruler: &Ruler) -> f64 {
+    let n = ruler.length / ruler.pitch + 1.0;
+    if n != n { 2.0 } else { clamp(n, 2.0, 200.0) }
+}

@@ -1,0 +1,98 @@
+use ml_error::Error;
+use ml_model_points::Points;
+
+/// The smoothing spline for one penalty, by plane rotations over the knots.
+///
+/// A cubic spline is known from its value `g` and its slope `b` at every knot. Over a gap `h` the
+/// integral of its squared second derivative is the sum of two squares,
+///
+///   `(b2 - b1)^2 / h + 12 / h^3 (g1 - g2 + h (b1 + b2) / 2)^2`,
+///
+/// and the curves of this form with the least sum of squares are the smoothing splines. So the
+/// spline is the solution of a least squares problem with two unknowns for each knot, in which
+/// every equation holds the unknowns of one knot or of two neighbours. Rotations bring it to
+/// triangular form in one pass over the knots, six for each, and a pass back gives the solution
+/// and the blocks of the inverse next to the diagonal.
+///
+/// This does not form the matrix with five diagonals of the usual method (Reinsch), whose terms
+/// of the size `penalty / h^2` cancel, so that it loses digits as the knots come closer. Here
+/// all variances are sums of squares. The time is in proportion to the number of knots.
+
+/// What the passes read, in the units of `Points`. Each part has an element for each knot.
+pub struct System {
+    pub gaps: Vec<f64>,
+    /// `h^(-1/2)`.
+    pub first: Vec<f64>,
+    /// `(12 / h^3)^(1/2)`.
+    pub second: Vec<f64>,
+    /// The square roots of the weights.
+    pub roots: Vec<f64>,
+    pub means: Vec<f64>,
+}
+
+pub fn system(p: &Points) -> Result<System, Error>
+    uses alloc;
+
+/// What the forward pass finds beside the numbers that it keeps.
+#[derive(Copy)]
+pub struct Forward {
+    /// The least value of the criterion for the means at the knots: the sum of the weighted
+    /// squares of the residuals plus the penalty.
+    pub least: f64,
+    /// Half the logarithm to the base 2 of the determinant of the matrix of the problem.
+    pub half_log: f64,
+}
+
+/// The pass over the knots for the penalty `root^2`. `kept` gets nine numbers for each knot, with
+/// which `measure` and `trace` go back. `arrivals` gets `ARRIVALS` numbers for each knot, which only
+/// `curvature` needs, and may be empty. The results are NaN when the parts of `s` differ in their
+/// lengths.
+pub fn forward(s: &System, root: f64, kept: &mut [f64], arrivals: &mut [f64]) -> Forward
+    ensures kept.len() == old(kept).len()
+    ensures arrivals.len() == old(arrivals).len();
+
+pub const ARRIVALS: usize = 5;
+
+/// The sums over the rows that the choice of the penalty needs, with the residual `r`, the weight
+/// `w` and the leverage `h` of each row.
+#[derive(Copy)]
+pub struct Measure {
+    /// The sum of the leverages.
+    pub freedom: f64,
+    /// The sum of `w r^2`.
+    pub squares: f64,
+    /// The sum of `w (r / (1 - h))^2`.
+    pub deleted: f64,
+}
+
+pub fn measure(p: &Points, kept: &[f64]) -> Measure;
+
+/// The number of variances and covariances for each knot in `spread`, in this order: of the
+/// value `g1`, of `g1` with the slope `b1`, of `b1`, and then of `g1` with `g2`, `g1` with `b2`,
+/// `b1` with `g2` and `b1` with `b2`, where `g2` and `b2` belong to the next knot. The last four
+/// are 0 at the last knot.
+pub const SPREAD: usize = 7;
+
+/// The values and slopes at the knots, and their variances divided by the residual variance.
+pub fn trace(kept: &[f64], values: &mut [f64], slopes: &mut [f64], spread: &mut [f64])
+    ensures values.len() == old(values).len()
+    ensures slopes.len() == old(slopes).len()
+    ensures spread.len() == old(spread).len();
+
+/// The second derivatives at the knots for the penalty `root^2`, 0 at both ends. The difference of
+/// values over the square of a gap would lose all digits where knots are close. So each is taken
+/// from the balance between data and penalty at the knot, or from the values and slopes at the ends
+/// of a gap beside it, by which of them has the smaller rounding error. For a `root` from 1e30 on
+/// `bends` keeps its values.
+pub fn curvature(
+    s: &System,
+    root: f64,
+    arrivals: &[f64],
+    values: &[f64],
+    slopes: &[f64],
+    bends: &mut [f64],
+)
+    ensures bends.len() == old(bends).len();
+
+/// The integral of the squared second derivative, which runs straight from knot to knot.
+pub fn roughness(s: &System, bends: &[f64]) -> f64;

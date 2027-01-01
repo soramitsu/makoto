@@ -1,6 +1,6 @@
 # flate2: gzip and DEFLATE for Makoto 0.2
 
-Status (2026-12-18): `check` passes with nothing open (43 functions, 1023 obligations,
+Status (2026-12-31): `check` passes with nothing open (45 functions, 1145 obligations,
 31 examples); `test --native` passes (34 tests and examples, all agree natively); the
 conformance run against Python 3.12 zlib/gzip passes (counts below). Plain directory,
 untracked.
@@ -14,7 +14,8 @@ smaller than the JSON (`wire.len() < decoded.len()`).
 Modules:
 
 - `flate_crc`: table-driven CRC-32 (ISO-HDLC, as zlib/gzip; check value `crc32("123456789")
-  = 0xcbf43926`, an `admits` example evaluated by `test --native`).
+  = 0xcbf43926`, an `admits` example evaluated by `test --native`). From 8 KiB of input on it
+  makes seven more tables on the stack and takes eight bytes per step.
 - `flate_deflate`: RFC 1951 compression. Input is cut into blocks of at most 65,535 bytes.
   Each block is first encoded with the fixed Huffman code (RFC 1951 §3.2.6) using a greedy
   LZ77 matcher with hash chains (32,768 heads, 32,768 links, window 32 KiB, matches 3..258,
@@ -26,6 +27,10 @@ Modules:
 - `flate_inflate`: RFC 1951 decompression of stored, fixed and dynamic blocks after Mark
   Adler's `puff` (canonical decoding, complete code-length code, incomplete literal/length or
   distance code only when it has a single code, no distance before the start of the output).
+  Each block starts by decoding bit by bit. A code of at most 9 bits is entered in a table
+  once it has been used, and later uses take one lookup. The bit-by-bit decoder alone
+  refuses a stream. Nothing is entered ahead of use, because a block can be 10 bits
+  long and the sender chooses the block sizes. The fixed codes are built once per stream.
 - `flate_gzip`: RFC 1952 decoding (`gunzip`) and `choose_encoding`, the route's
   content-coding decision.
 
@@ -115,7 +120,12 @@ linear integer constraints without integer rounding; `compress_bound` is the int
    flip of a member (Makoto and Python agree, except that Makoto refuses reserved FLG bits as
    RFC 1952 §2.3.1 requires and Python ignores them); outputs one byte over the limit, and a
    64 MiB bomb against a 1 MiB limit.
-4. Ratio and throughput next to zlib.
+   Six raw streams of more than 1024 bytes (dynamic, fixed, Huffman-only with codes of up to
+   15 bits, RLE) and two of 120 short blocks of every kind, whole, cut short and with one to
+   three flipped bits, get Python's verdict, bytes and end of stream.
+4. A stream of empty fixed blocks takes at most 10 times the CPU time of a stream of the
+   same size with long blocks.
+5. Ratio and throughput next to zlib.
 
 Last run (2026-12-18, seed 20261218, `--no-build` after `kamotsu build` of the driver):
 `all 5094 checks passed` in 3 min 29 s: 99 inputs x chains for each Makoto -> Python check
@@ -125,6 +135,27 @@ Makoto round trip), 2,769 Python streams inflated in Makoto, 60 optional-header 
 refused here on purpose, listed above), 80 truncations, 701 single-bit flips where Makoto
 and Python agree and none where they disagree, the limit tests, and a 64 MiB bomb refused at
 a 1 MiB limit in about 50 ms.
+
+Run of 2026-12-31 with the decoding table: `all 6918 checks passed`. It adds the long
+streams, 1,332 accepted and 476 refused exactly as Python does, and the empty blocks. Every
+other count is unchanged.
+
+CPU time of `gunzip` or `inflate` against the decoder without a table, median and range of 7
+interleaved pairs under a load average of about 130:
+
+| Input | Checked native build | Self-hosted build |
+|---|---|---|
+| 4 MiB of text, level 6 | 0.64 (0.61 to 0.65) | 0.48 (0.44 to 0.56) |
+| 9,698 bytes of JSON in 1,454 | 0.58 (0.52 to 0.62) | 0.61 (0.56 to 0.70) |
+| 48,001 empty fixed blocks in 60,002 bytes | 0.05 (0.00 to 0.05) | 0.12 (0.06 to 0.12) |
+| 5,163 smallest dynamic blocks in 60,020 bytes | 1.04 (1.00 to 1.04) | 1.00 (0.93 to 1.19) |
+| Dynamic blocks of 1,024 symbols of one bit | 1.70 (1.57 to 1.75) | 0.70 (0.58 to 0.71) |
+
+A lookup costs more than reading a single bit, hence the last row. That stream takes 4.5 ms
+for 60 KB, where the empty fixed blocks took 63 ms before. A version of the same day filled
+whole tables at the start of each block with 1024 bytes or more ahead. On the empty blocks
+it took 1.6 times as long as no table, and 3 times in the self-hosted build. The empty-block ratio is 1.1 now (2.7 self-hosted),
+was 41 (69) with those tables and 20 (14) before them.
 
 Ratio (output/input) and throughput (MB/s of input) on this Mac under a load average of
 about 300, so throughput is indicative only. Makoto is the checked native build (runtime

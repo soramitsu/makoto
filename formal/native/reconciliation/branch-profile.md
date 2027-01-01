@@ -84,9 +84,8 @@ Lean source digests, 24 projected edits and 26 refusals. Set
 run of the closed path and layout theorems. Checking the three theorems
 that call into the branch machine requires the full archive.
 
-Use a Kamotsu built from this checkout, the pinned Python environment
-from the branch replay, the matching Sail runtimes and a native Apple
-ARM64 build environment.
+Use a Kamotsu built from this checkout, jq, the matching Sail runtimes
+and a native Apple ARM64 build environment.
 Set `snapshot` to the original compressed `armv9.c.gz`, `model` to the
 fresh `armv9.c`, and `oldlib` and `newlib` to the respective runtime
 directories. Set `gmp` to the GMP prefix. Run from the checkout root.
@@ -94,9 +93,9 @@ directories. Set `gmp` to the GMP prefix. Run from the checkout root.
 ```sh
 d=formal/native/reconciliation
 out=$(mktemp -d)
-python3.12 -OB "$d/regenerated_run.py" --branch-profile --old --model "$snapshot" \
+sh "$d/branch_probe.sh" --branch-profile --old --model "$snapshot" \
   --runtime "$oldlib" --gmp "$gmp" --out "$out/profile-old.json"
-python3.12 -OB "$d/regenerated_run.py" --branch-profile --model "$model" \
+sh "$d/branch_probe.sh" --branch-profile --model "$model" \
   --runtime "$newlib" --gmp "$gmp" --out "$out/profile-new.json"
 ```
 
@@ -127,9 +126,9 @@ comparison of source identities and observations. Check the packet
 digest separately to authenticate the report. Offline comparison
 does not execute C or establish its compilation history.
 
-The [paired projection](regenerated_projection.py) checks the old
+The [paired projection](regenerated_projection.sh) checks the old
 and new `v8_base.sail`, archived C and pinned fresh C. It requires the
-[binding ledger](regenerated_binding.py) for renamed C helpers and
+[binding ledger](helper_bindings/README.md) for renamed C helpers and
 their scratch lifetimes. The [proof replay](regenerated_replay.sh)
 regenerates both Lean inputs and runs Lean 4.30.0 and `leanchecker`.
 The four complete gate bodies and the four accessor bodies are
@@ -139,7 +138,7 @@ For a separate check set `archive` to the decompressed snapshot and
 `before` and `after` to the old and fresh `src/v8_base.sail` files.
 
 ```sh
-python3.12 -OB "$d/regenerated_binding.py" --archive "$archive" \
+sh "$d/regenerated_binding.sh" --archive "$archive" \
   --old-base "$before" --new-base "$after" --model "$model" --controls
 ```
 

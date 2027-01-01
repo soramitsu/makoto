@@ -1,0 +1,585 @@
+use cmd_json::{explain, parse};
+use cmd_utf8::valid;
+use cmd_value::{contents, tag};
+use learn_failure::{plain, put};
+use ml_text::{equal, is_digit};
+use ml_vec::{copied, pop, push};
+
+fn no(reason: Reason, at: usize) -> Refusal {
+    Refusal { reason: reason, at: at, back: 0 }
+}
+
+/// A refusal at the byte that comes next, which its position counts.
+fn next(s: &[u8], reason: Reason, at: usize) -> Refusal {
+    no(reason, if at < s.len() { at + 1 } else { s.len() })
+}
+
+fn blank(c: u8) -> bool {
+    c == 32 || c == 10 || c == 9 || c == 13
+}
+
+/// The first byte that is not blank.
+fn skip(s: &[u8], at: usize) -> usize
+    requires at <= s.len()
+    ensures at <= result && result <= s.len()
+{
+    for i in at..s.len() {
+        if !blank(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn digits(s: &[u8], at: usize) -> usize
+    requires at <= s.len()
+    ensures at <= result && result <= s.len()
+{
+    for i in at..s.len() {
+        if !is_digit(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// The byte at `at`, or 0 at the end.
+fn peek(s: &[u8], at: usize) -> u8 {
+    if at < s.len() { s[at] } else { 0 }
+}
+
+/// The offset after an exponent, whose letter stands before `at`.
+fn exponent(s: &[u8], at: usize) -> Result<usize, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(n) => n <= s.len(),
+        Err(_) => true,
+    }
+{
+    let c = peek(&s, at);
+    let from: usize = if at < s.len() && (c == 43 || c == 45) { at + 1 } else { at };
+    if !is_digit(peek(&s, from)) {
+        return Err(next(&s, Reason::Number, from));
+    }
+    Ok(digits(&s, from))
+}
+
+/// The offset after a number, whose sign stands before `at`.
+fn number(s: &[u8], at: usize) -> Result<usize, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(n) => n <= s.len(),
+        Err(_) => true,
+    }
+{
+    if !is_digit(peek(&s, at)) {
+        return Err(next(&s, Reason::Number, at));
+    }
+    let mut end = digits(&s, at);
+    if peek(&s, at) == 48 && end - at > 1 {
+        return Err(next(&s, Reason::Number, at + 1));
+    }
+    if peek(&s, end) == 46 && end < s.len() {
+        let from: usize = end + 1;
+        end = digits(&s, from);
+        if end == from {
+            return Err(next(&s, Reason::Number, end));
+        }
+    }
+    let c = peek(&s, end);
+    if end < s.len() && (c == 101 || c == 69) {
+        return exponent(&s, end + 1);
+    }
+    Ok(end)
+}
+
+fn letters(s: &[u8], from: usize, rest: &[u8]) -> Result<usize, Refusal>
+    requires from <= s.len()
+    ensures match result {
+        Ok(n) => n <= s.len(),
+        Err(_) => true,
+    }
+{
+    let mut at: usize = from;
+    for i in 0..rest.len()
+        invariant at <= s.len()
+    {
+        if at == s.len() {
+            return Err(no(Reason::EndInValue, at));
+        }
+        let c = s[at];
+        at = at + 1;
+        if c != rest[i] {
+            return Err(no(Reason::Word, at));
+        }
+    }
+    Ok(at)
+}
+
+fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+fn hexadecimal(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if !is_hex(s[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The offset after an escape, whose backslash stands before `at`.
+fn escape(s: &[u8], at: usize) -> Result<usize, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(n) => at < n && n <= s.len(),
+        Err(_) => true,
+    }
+{
+    if at == s.len() {
+        return Err(no(Reason::EndInText, at));
+    }
+    let c = s[at];
+    let simple = c == 34 || c == 92 || c == 47 || c == 98 || c == 102 || c == 110;
+    if simple || c == 114 || c == 116 {
+        return Ok(at + 1);
+    }
+    if c != 117 {
+        return Err(no(Reason::Escape, at + 1));
+    }
+    if s.len() - at < 5 {
+        return Err(no(Reason::EndInText, s.len()));
+    }
+    if hexadecimal(&s[at + 1..at + 5]) { Ok(at + 5) } else { Err(no(Reason::Escape, at + 5)) }
+}
+
+/// The offset after a string, whose first quote stands before `from`.
+fn quoted(s: &[u8], from: usize) -> Result<usize, Refusal>
+    requires from <= s.len()
+    ensures match result {
+        Ok(n) => n <= s.len(),
+        Err(_) => true,
+    }
+{
+    let mut at: usize = from;
+    while at < s.len()
+        invariant at <= s.len()
+        decreases s.len() - at
+    {
+        let c = s[at];
+        if c == 34 {
+            return Ok(at + 1);
+        }
+        if c == 92 {
+            let end = escape(&s, at + 1)?;
+            at = end;
+        } else if c < 32 {
+            return Err(no(Reason::Control, at));
+        } else {
+            at = at + 1;
+        }
+    }
+    Err(no(Reason::EndInText, s.len()))
+}
+
+/// The offset after a value that is no list or map.
+fn scalar(s: &[u8], at: usize) -> Result<usize, Refusal>
+    requires at < s.len()
+    ensures match result {
+        Ok(n) => n <= s.len(),
+        Err(_) => true,
+    }
+{
+    let c = s[at];
+    if c == 34 {
+        return quoted(&s, at + 1);
+    }
+    if c == 45 {
+        return number(&s, at + 1);
+    }
+    if is_digit(c) {
+        return number(&s, at);
+    }
+    if c == 110 {
+        return letters(&s, at + 1, "ull");
+    }
+    if c == 116 {
+        return letters(&s, at + 1, "rue");
+    }
+    if c == 102 {
+        return letters(&s, at + 1, "alse");
+    }
+    Err(next(&s, Reason::Something, at))
+}
+
+/// The offset after the colon of an entry that starts at `at`.
+fn key(s: &[u8], at: usize) -> Result<usize, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(n) => n <= s.len(),
+        Err(_) => true,
+    }
+{
+    let from = skip(&s, at);
+    if from == s.len() {
+        return Err(no(Reason::EndInMap, from));
+    }
+    if s[from] != 34 {
+        return Err(next(&s, Reason::Key, from));
+    }
+    let end = quoted(&s, from + 1)?;
+    let colon = skip(&s, end);
+    if colon == s.len() {
+        return Err(no(Reason::EndInMap, colon));
+    }
+    if s[colon] != 58 {
+        return Err(next(&s, Reason::Colon, colon));
+    }
+    Ok(colon + 1)
+}
+
+/// What stands inside a list or map after a value, or after the opening bracket.
+#[derive(Copy)]
+struct Turn {
+    /// The start of the next entry, or the offset after the end of the list or map.
+    at: usize,
+    closed: bool,
+}
+
+fn turn(s: &[u8], from: usize, map: bool, first: bool) -> Result<Turn, Refusal>
+    requires from <= s.len()
+    ensures match result {
+        Ok(t) => t.at <= s.len(),
+        Err(_) => true,
+    }
+{
+    let at = skip(&s, from);
+    if at == s.len() {
+        return Err(no(if map { Reason::EndInMap } else { Reason::EndInList }, at));
+    }
+    if s[at] == (if map { 125u8 } else { 93u8 }) {
+        return Ok(Turn { at: at + 1, closed: true });
+    }
+    if first {
+        return Ok(Turn { at: at, closed: false });
+    }
+    if s[at] != 44 {
+        return Err(next(&s, if map { Reason::MapComma } else { Reason::ListComma }, at));
+    }
+    Ok(Turn { at: at + 1, closed: false })
+}
+
+/// A place in the text, and whether the text is finished there.
+#[derive(Copy)]
+struct Stop {
+    at: usize,
+    done: bool,
+}
+
+fn reopen(open: &mut Vec<u8>, map: bool) -> bool
+    uses alloc
+{
+    let done = push(&mut open, if map { 1u8 } else { 0u8 });
+    match done {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// The value of the entry that starts at `at`.
+fn entry(s: &[u8], at: usize, map: bool) -> Result<Stop, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(x) => x.at <= s.len(),
+        Err(_) => true,
+    }
+{
+    if !map {
+        return Ok(Stop { at: at, done: false });
+    }
+    match key(&s, at) {
+        Ok(n) => Ok(Stop { at: n, done: false }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Close the lists and maps that end at `from`, and go to the start of the next value.
+fn follow(s: &[u8], from: usize, first: bool, open: &mut Vec<u8>) -> Result<Stop, Refusal>
+    uses alloc
+    requires from <= s.len()
+    ensures match result {
+        Ok(x) => x.at <= s.len(),
+        Err(_) => true,
+    }
+{
+    let mut at: usize = from;
+    let mut fresh = first;
+    for round in 0..s.len()
+        invariant at <= s.len()
+    {
+        let top = pop(&mut open);
+        let map = match top {
+            Some(x) => x == 1,
+            None => {
+                return Ok(Stop { at: at, done: true });
+            }
+        };
+        let turn = turn(&s, at, map, fresh)?;
+        fresh = false;
+        at = turn.at;
+        if !turn.closed {
+            let kept = reopen(&mut open, map);
+            if !kept {
+                return Err(no(Reason::Memory, 0));
+            }
+            return entry(&s, at, map);
+        }
+    }
+    Ok(Stop { at: at, done: true })
+}
+
+pub fn check(s: &[u8]) -> Result<(), Refusal> {
+    if s.len() == 0 {
+        return Err(no(Reason::EndInValue, 0));
+    }
+    values(&s)
+}
+
+fn values(s: &[u8]) -> Result<(), Refusal>
+    uses alloc
+{
+    // One entry for each list or map around the next value, 1 for a map.
+    let mut open: Vec<u8> = vec_new();
+    let mut at: usize = 0;
+    for read in 0..s.len() +% 1
+        invariant at <= s.len()
+    {
+        at = skip(&s, at);
+        if at == s.len() {
+            return Err(no(Reason::EndInValue, at));
+        }
+        let c = s[at];
+        let nested = c == 91 || c == 123;
+        let mut end: usize = at + 1;
+        if nested {
+            let kept = push(&mut open, if c == 123 { 1u8 } else { 0u8 });
+            match kept {
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(no(Reason::Memory, 0));
+                }
+            }
+        } else {
+            end = scalar(&s, at)?;
+        }
+        let stop = follow(&s, end, nested, &mut open)?;
+        if stop.done {
+            return trailing(&s, stop.at);
+        }
+        at = stop.at;
+    }
+    Err(no(Reason::EndInValue, s.len()))
+}
+
+fn trailing(s: &[u8], from: usize) -> Result<(), Refusal>
+    requires from <= s.len()
+{
+    let at = skip(&s, from);
+    if at < s.len() { Err(next(&s, Reason::Trailing, at)) } else { Ok(()) }
+}
+
+/// The bytes of a character that starts at `at` before the first one that cannot follow, or 0
+/// when the text ends too early.
+fn broken(s: &[u8], at: usize) -> usize {
+    if at >= s.len() {
+        return 0;
+    }
+    let first = s[at];
+    if first < 0xc2 || first > 0xf4 {
+        return 1;
+    }
+    let left: usize = s.len() - at;
+    if left < 2 {
+        return 0;
+    }
+    let low: u8 = if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 };
+    let high: u8 = if first == 0xed { 0x9f } else if first == 0xf4 { 0x8f } else { 0xbf };
+    if s[at + 1] < low || s[at + 1] > high || first < 0xe0 {
+        return 1;
+    }
+    if left < 3 {
+        return 0;
+    }
+    if s[at + 2] < 0x80 || s[at + 2] > 0xbf || first < 0xf0 {
+        return 2;
+    }
+    if left < 4 { 0 } else { 3 }
+}
+
+pub fn put_invalid(s: &[u8], b: &mut Buffer) {
+    let at = valid(&s);
+    if at == s.len() {
+        return;
+    }
+    let size = broken(&s, at);
+    if size == 0 {
+        b.text("incomplete utf-8 byte sequence from index ");
+    } else {
+        b.text("invalid utf-8 sequence of ");
+        b.uint(size as u64);
+        b.text(" bytes from index ");
+    }
+    b.uint(at as u64);
+}
+
+pub fn part(s: &[u8], at: Span) -> Span {
+    let mut end: usize = if at.end < s.len() { at.end } else { s.len() };
+    let mut start: usize = if at.start < end { at.start } else { end };
+    while start < end
+        invariant start <= end && end <= s.len()
+        decreases end - start
+    {
+        if !blank(s[start]) {
+            break;
+        }
+        start = start + 1;
+    }
+    while start < end
+        invariant start <= end && end <= s.len()
+        decreases end - start
+    {
+        if !blank(s[end - 1]) {
+            break;
+        }
+        end = end - 1;
+    }
+    Span { start: start, end: end }
+}
+
+pub fn starts(s: &[u8], at: Span, c: u8) -> bool {
+    at.start < at.end && at.start < s.len() && s[at.start] == c
+}
+
+pub fn is(s: &[u8], at: Span, text: &[u8]) -> bool {
+    if at.start > at.end || at.end > s.len() {
+        return false;
+    }
+    equal(&s[at.start..at.end], &text)
+}
+
+pub fn split(s: &[u8], at: Span, separator: u8) -> Result<Vec<Span>, Failure> {
+    let whole = part(&s, at);
+    let mut parts: Vec<Span> = vec_new();
+    let mut start: usize = whole.start;
+    let mut depth: u64 = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for i in whole.start..whole.end {
+        let c = s[i];
+        if escaped {
+            escaped = false;
+        } else if c == 92 {
+            escaped = true;
+        } else if c == 34 {
+            quoted = !quoted;
+        } else if quoted {} else if c == 91 || c == 123 {
+            depth = depth +% 1;
+        } else if c == 93 || c == 125 {
+            depth = depth -% 1;
+        } else if c == separator && depth == 0 {
+            put(&mut parts, part(&s, Span { start: start, end: i }))?;
+            start = i + 1;
+        }
+    }
+    let last = part(&s, Span { start: start, end: whole.end });
+    let kept = keep(&mut parts, last);
+    if kept { Ok(parts) } else { Err(plain(Error::Memory)) }
+}
+
+fn keep(v: &mut Vec<Span>, x: Span) -> bool
+    uses alloc
+    ensures result ==> v.len() == old(v).len() + 1
+{
+    let done = push(&mut v, x);
+    match done {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn members(s: &[u8], at: Span) -> Result<Vec<Span>, Failure> {
+    let none: Vec<Span> = vec_new();
+    if at.start >= at.end || at.end - at.start < 2 {
+        return Ok(none);
+    }
+    let inner = part(&s, Span { start: at.start + 1, end: at.end - 1 });
+    if inner.start == inner.end {
+        return Ok(none);
+    }
+    split(&s, inner, 44)
+}
+
+pub fn string(s: &[u8], from: usize, at: Span, why: &mut Buffer) -> Option<Vec<u8>> {
+    if from > at.start || at.start > at.end || at.end > s.len() {
+        return None;
+    }
+    let text = parse(&s[at.start..at.end], 1);
+    match text {
+        Ok(v) => match contents(&v, 0) {
+            Some(x) => {
+                let own = copied::<u8>(&v.bytes[x.start..x.end]);
+                match own {
+                    Ok(t) => {
+                        return Some(t);
+                    }
+                    Err(_) => {}
+                }
+                why.full = true;
+            }
+            None => {}
+        },
+        Err(e) => {
+            if e.reason == Reason::Memory {
+                why.full = true;
+            } else {
+                let moved = Refusal {
+                    reason: e.reason,
+                    at: e.at +% (at.start - from),
+                    back: e.back,
+                };
+                explain(&s[from..at.end], moved, &mut why);
+            }
+        }
+    }
+    None
+}
+
+/// The offset after the first `most` characters.
+fn after(s: &[u8], at: Span, most: usize) -> usize
+    requires at.start <= at.end && at.end <= s.len()
+    ensures at.start <= result && result <= at.end
+{
+    let mut count: usize = 0;
+    for i in at.start..at.end {
+        // A byte like 0b10xx_xxxx continues a character.
+        if s[i] / 64 != 2 {
+            if count == most {
+                return i;
+            }
+            count = count +% 1;
+        }
+    }
+    at.end
+}
+
+pub fn put_shown(s: &[u8], at: Span, b: &mut Buffer) {
+    if at.start > at.end || at.end > s.len() {
+        return;
+    }
+    let end = after(&s, at, 40);
+    b.text(&s[at.start..end]);
+    if end < at.end {
+        b.text("...");
+    }
+}

@@ -1,0 +1,281 @@
+use ml_charts_record::record_numbers;
+use ml_draw::{normal, uniform};
+use ml_exp::exp;
+use ml_matrix::{Matrix, from_vec};
+use ml_model_additive::{Additive, defaults};
+use ml_model_choice::{Band, Smoothing};
+use ml_model_family::Family;
+use ml_model_isotonic::Direction;
+use ml_model_shape_basis::CurveShape;
+use ml_model_smooth_charts::{
+    Sample,
+    curve_options,
+    effects,
+    other_on,
+    smooth,
+    smooth_on,
+    surface_on,
+};
+use ml_model_smooth_grid::places;
+use ml_model_terms::Part;
+use ml_plot_theme::{Theme, column, page};
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_trig::sin;
+use ml_vec::{copied, filled, push, extend};
+
+fn name(text: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    extend(&mut out, &text)?;
+    Ok(out)
+}
+
+fn planted(kind: usize, x: f64) -> f64 {
+    match kind {
+        // A U, an S, and a rise that slows down.
+        0 => 4.0 * (x - 0.5) * (x - 0.5),
+        1 => 1.0 / (1.0 + exp(-(x - 0.5) * 14.0)),
+        _ => 1.0 - exp(-4.0 * x),
+    }
+}
+
+/// `n` observations. With `uneven` most predictors are small.
+fn sample(kind: usize, n: usize, noise: f64, uneven: bool, seed: u64) -> Result<Sample, Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let u = uniform(&mut g);
+        let e = normal(&mut g);
+        let v = if uneven { u * u * u } else { u };
+        push(&mut x, 10.0 * v)?;
+        push(&mut y, planted(kind, v) + noise * e)?;
+    }
+    Ok(Sample { x_name: name("Dose (mg)")?, y_name: name("Response")?, x: x, y: y })
+}
+
+fn keep(given: &mut Buffer, s: &Sample)
+    uses alloc
+{
+    record_numbers(&mut given, "x", &s.x);
+    record_numbers(&mut given, "y", &s.y);
+}
+
+fn spline(s: &Sample) -> Result<Figure, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let c = ml_model_smooth::fit(&s.x, &s.y, &none, Smoothing::Likelihood)?;
+    let at = places(&s.x, 201)?;
+    let b = ml_model_smooth::band(&c, &at, 0.95)?;
+    smooth(&s, &at, &b, 0.95, c.statistics.freedom, curve_options())
+}
+
+/// A penalized spline with a local line for comparison.
+fn two(s: &Sample) -> Result<Figure, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let o = ml_model_penalized::defaults();
+    let c = ml_model_penalized::fit(&s.x, &s.y, &none, &o)?;
+    let at = places(&s.x, 201)?;
+    let b = ml_model_penalized::band(&c, &at, 0.95)?;
+    let mut f = smooth(&s, &at, &b, 0.95, c.statistics.freedom, curve_options())?;
+    let p = ml_model_local::defaults();
+    let l = ml_model_local::fit(&s.x, &s.y, &none, &p)?;
+    let v = ml_model_local::band(&l, &at, 0.95)?;
+    other_on(&mut f, &at, &v.values)?;
+    Ok(f)
+}
+
+/// A curve that must rise, with the one that need not.
+fn shaped(s: &Sample) -> Result<Figure, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let o = ml_model_shape::defaults();
+    let c = ml_model_shape::fit(&s.x, &s.y, &none, CurveShape::RisingConcave, &o)?;
+    let at = places(&s.x, 201)?;
+    let b = ml_model_shape::band(&c, &at, 0.95, 400, 3)?;
+    let mut f = smooth(&s, &at, &b, 0.95, c.freedom, curve_options())?;
+    let v = ml_model_penalized::band(&c.plain, &at, 0.95)?;
+    other_on(&mut f, &at, &v.values)?;
+    Ok(f)
+}
+
+/// The best rising steps, without a band.
+fn steps(s: &Sample) -> Result<Figure, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let c = ml_model_isotonic::fit(&s.x, &s.y, &none, Direction::Rising)?;
+    let at = places(&s.x, 801)?;
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        if i < at.len() {
+            push(&mut v, ml_model_isotonic::at(&c, at[i]))?;
+        }
+    }
+    let low = filled(at.len(), NAN)?;
+    let high = filled(at.len(), NAN)?;
+    let b = Band { values: v, low: low, high: high, factor: NAN };
+    smooth(&s, &at, &b, 0.95, NAN, curve_options())
+}
+
+struct Rows {
+    x: Matrix,
+    y: Vec<f64>,
+}
+
+/// Four variables and a category of three levels. The first variable acts as a wave, the second as a
+/// line, the third not at all, and the first and the fourth together make a hill if `hill`.
+fn rows(n: usize, noise: f64, hill: bool, chances: bool, seed: u64) -> Result<Rows, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..n {
+        let a = uniform(&mut g);
+        let b = uniform(&mut g);
+        let c = uniform(&mut g);
+        // The fourth goes along with the first, so that two corners have no data.
+        let v = uniform(&mut g);
+        let d = 0.65 * a + 0.35 * v;
+        let e = normal(&mut g);
+        let u = uniform(&mut g);
+        let k = i % 3;
+        push(&mut x, a)?;
+        push(&mut x, 100.0 * b)?;
+        push(&mut x, c)?;
+        push(&mut x, d)?;
+        push(&mut x, k as% f64)?;
+        let wave = if hill {
+            2.0 * exp(-12.0 * ((a - 0.4) * (a - 0.4) + (d - 0.5) * (d - 0.5)))
+        } else {
+            sin(6.283185307179586 * a)
+        };
+        let m = wave + 1.2 * b + 0.4 * (k as% f64);
+        if chances {
+            push(&mut y, if u * (1.0 + exp(1.0 - 1.5 * m)) < 1.0 { 1.0 } else { 0.0 })?;
+        } else {
+            push(&mut y, m + noise * e)?;
+        }
+    }
+    let t = from_vec(x, n, 5)?;
+    Ok(Rows { x: t, y: y })
+}
+
+fn names() -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    push(&mut out, name("Phase")?)?;
+    push(&mut out, name("Dose (mg)")?)?;
+    push(&mut out, name("Nothing")?)?;
+    push(&mut out, name("Depth (m)")?)?;
+    push(&mut out, name("Batch")?)?;
+    Ok(out)
+}
+
+fn model(parts: &[Part], r: &Rows, family: Family) -> Result<Additive, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    let o = defaults(family);
+    ml_model_additive::fit(&parts, &r.x, &r.y, &none, &none, &none, &o)
+}
+
+fn keep_rows(given: &mut Buffer, r: &Rows) -> Result<(), Error>
+    uses alloc
+{
+    let v = copied(&r.x.data)?;
+    record_numbers(&mut given, "table", &v);
+    record_numbers(&mut given, "y", &r.y);
+    Ok(())
+}
+
+fn additive(r: &Rows, family: Family) -> Result<Figure, Error>
+    uses alloc
+{
+    let parts = [Part::Curve(0), Part::Curve(1), Part::Curve(2), Part::Groups(4)];
+    let m = model(&parts, &r, family)?;
+    let mut o = curve_options();
+    let t: Theme = page();
+    o.theme = t;
+    let own = names()?;
+    effects(&m, &r.x, &own, 2, 0.95, o)
+}
+
+/// A surface with the parts beside it, or alone.
+fn surfaces(r: &Rows, alone: bool) -> Result<Figure, Error>
+    uses alloc
+{
+    let parts = [Part::Surface(0, 3), Part::Curve(1)];
+    let m = model(&parts, &r, Family::Gaussian)?;
+    let mut o = curve_options();
+    let own = names()?;
+    if alone {
+        let mut f = Figure::new(column());
+        surface_on(&mut f, &m, 0, &r.x, &own, o)?;
+        f.fade(1.0);
+        return Ok(f);
+    }
+    o.theme = page();
+    effects(&m, &r.x, &own, 2, 0.95, o)
+}
+
+fn nobody() -> Result<Figure, Error>
+    uses alloc
+{
+    let s = Sample {
+        x_name: name("Dose (mg)")?,
+        y_name: name("Response")?,
+        x: vec_new(),
+        y: vec_new(),
+    };
+    let b = Band { values: vec_new(), low: vec_new(), high: vec_new(), factor: NAN };
+    let none: [f64; 0] = [];
+    let mut f = Figure::new(column());
+    smooth_on(&mut f, &s, &none, &b, 0.95, NAN, curve_options())?;
+    Ok(f)
+}
+
+pub fn figure(n: usize, given: &mut Buffer) -> Result<Figure, Error> {
+    if n < 5 {
+        let s = match n {
+            0 => sample(0, 80, 0.12, false, 1)?,
+            1 => sample(1, 120, 0.1, true, 2)?,
+            2 => sample(2, 40, 0.2, false, 3)?,
+            3 => sample(1, 60, 0.15, false, 4)?,
+            _ => sample(0, 5000, 0.4, true, 5)?,
+        };
+        keep(&mut given, &s);
+        return match n {
+            1 => two(&s),
+            2 => shaped(&s),
+            3 => steps(&s),
+            _ => spline(&s),
+        };
+    }
+    if n == 9 {
+        return nobody();
+    }
+    let r = match n {
+        5 => rows(300, 0.5, false, false, 6)?,
+        6 => rows(600, 0.0, false, true, 7)?,
+        7 => rows(400, 0.3, true, false, 8)?,
+        _ => rows(400, 0.3, true, false, 9)?,
+    };
+    keep_rows(&mut given, &r)?;
+    match n {
+        5 => additive(&r, Family::Gaussian),
+        6 => additive(&r, Family::Binomial),
+        7 => surfaces(&r, true),
+        _ => surfaces(&r, false),
+    }
+}

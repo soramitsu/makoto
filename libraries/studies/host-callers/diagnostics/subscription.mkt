@@ -1,122 +1,119 @@
-// Modules: torii_http
-// Stock subscription frames and decimal height paths, encoded here with a
-// bitwise checksum instead of the library's nibble table.
+// Compare subscription frames and decimal height paths with an encoder that
+// shares no code with the client.
+// packages: iroha
+mod probe;
+mod reference;
+use probe::Calls;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
 
-// CRC64-XZ, reflected, one bit at a time.
-fn crc64(data: &[u8]) -> u64 {
-    let mut crc: u64 = 18446744073709551615;
-    for i in 0usize..data.len() {
-        crc = crc ^ data[i] as u64;
-        for bit in 0usize..8 {
-            let low: u64 = crc % 2;
-            crc = crc / 2;
-            if low == 1 { crc = crc ^ 0xc96c5795d7870f42; }
-        }
+const SCHEMA: [u8; 16] = [
+    0xef, 0xb0, 0x39, 0xbe, 0xc1, 0x91, 0xd6, 0x3d,
+    0x3b, 0xac, 0x6e, 0x7a, 0x08, 0x37, 0x35, 0x0b,
+];
+
+fn frame(height: u64) -> Vec<u8> uses alloc {
+    let mut body = [0u8; 9];
+    body[0] = 8;
+    let mut left: u64 = height;
+    for i in 1usize..9 {
+        body[i] = (left % 256) as u8;
+        left = left / 256;
     }
-    return crc ^ 18446744073709551615;
+    let mut out = writer();
+    put(&mut out, b"NRT0\0\0");
+    put(&mut out, &SCHEMA);
+    reference::little(&mut out, 0, 1);
+    reference::little(&mut out, 9, 8);
+    reference::little(&mut out, reference::crc64(&body), 8);
+    reference::little(&mut out, 2, 1);
+    put(&mut out, &body);
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
 }
 
-fn little(out: &mut [u8; 49], at: usize, value: u64) {
-    let mut rest: u64 = value;
-    for i in 0usize..8 {
-        out[at + i] = (rest % 256) as u8;
-        rest = rest / 256;
-    }
+fn path(height: u64) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"/b/");
+    number(&mut out, height);
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
 }
 
-fn subscription(height: u64) -> [u8; 49] {
-    let mut frame: [u8; 49] = [0; 49];
-    let magic: [u8; 4] = [78, 82, 84, 48];
-    for i in 0usize..4 { frame[i] = magic[i]; }
-    let schema: [u8; 16] = [0xef, 0xb0, 0x39, 0xbe, 0xc1, 0x91, 0xd6, 0x3d, 0x3b, 0xac, 0x6e, 0x7a, 0x08, 0x37, 0x35, 0x0b];
-    for i in 0usize..16 { frame[6 + i] = schema[i]; }
-    little(&mut frame, 23, 9);
-    frame[39] = 2;
-    frame[40] = 8;
-    little(&mut frame, 41, height);
-    let sum: u64 = crc64(&frame[40..49]);
-    little(&mut frame, 31, sum);
-    return frame;
-}
-
-// The base path and the decimal digits. Return the length.
-fn path(height: u64, out: &mut [u8; 49]) -> usize {
-    let mut digits: [u8; 20] = [0; 20];
-    let mut count: usize = 0;
-    let mut rest: u64 = height;
-    while count == 0 || rest > 0
-        decreases 20 - count
-    {
-        digits[count] = 48 + (rest % 10) as u8;
-        rest = rest / 10;
-        count += 1;
-    }
-    out[0] = 47;
-    out[1] = 98;
-    out[2] = 47;
-    for i in 0..count { out[3 + i] = digits[count - 1 - i]; }
-    return 3 + count;
-}
-
-fn compare(paths: bool, height: u64, capacity: usize, want: &[u8], n: &mut usize) uses io {
-    let mut out: [u8; 64] = [0xa5; 64];
-    let mut good: bool = false;
-    let some: bool = height != 0 && capacity >= want.len();
-    if paths {
-        match torii_http::height_path(b"/b/", height, &mut out[0..capacity]) {
-            Some(size) => { good = some && size == want.len(); }
-            None => { good = !some; }
-        }
+// Compare the length and the whole destination, including the bytes that
+// must stay untouched after a success and all bytes after a refusal.
+fn check(calls: &mut Calls, wire: &[u8], height: u64, capacity: usize, text: bool) {
+    let mut out = [0xa5u8; 64];
+    let mut want = [0xa5u8; 64];
+    let accept = height != 0 && capacity >= wire.len();
+    if accept { for i in 0usize..wire.len() { want[i] = wire[i]; } }
+    let answer = if text {
+        torii_http::height_path(b"/b/", height, &mut out[0..capacity])
     } else {
-        match torii_http::block_subscription(height, &mut out[0..capacity]) {
-            Some(size) => { good = some && size == want.len(); }
-            None => { good = !some; }
-        }
-    }
-    if some { good = good && trial::starts(&out, &want, 0xa5); }
-    else { good = good && trial::starts(&out, b"", 0xa5); }
-    if paths { trial::check(good, b"torii_http::height_path", &mut n); }
-    else { trial::check(good, b"torii_http::block_subscription", &mut n); }
+        torii_http::block_subscription(height, &mut out[0..capacity])
+    };
+    let sized = match answer {
+        Some(n) => accept && n == wire.len(),
+        None => !accept,
+    };
+    probe::record(&mut calls, sized && equal(&out, &want));
 }
 
-fn heights(out: &mut [u64; 105]) {
+fn wanted(height: u64, text: bool) -> Vec<u8> uses alloc {
+    if text { return path(height); }
+    return frame(height);
+}
+
+fn run(calls: &mut Calls, height: u64, text: bool) uses alloc {
+    let wire = wanted(height, text);
+    let n = wire.len();
+    if n < 4 || n > 49 {
+        probe::record(&mut calls, false);
+        return;
+    }
+    // Every shorter capacity for the first height. For each height check one
+    // byte too few, an exact fit and an untouched suffix.
+    if height == 1 {
+        for capacity in 0usize..n { check(&mut calls, &wire, height, capacity, text); }
+    } else {
+        check(&mut calls, &wire, height, n - 1, text);
+    }
+    check(&mut calls, &wire, height, n, text);
+    check(&mut calls, &wire, height, n + 5, text);
+}
+
+fn heights(calls: &mut Calls, text: bool) uses alloc {
+    for bit in 0u32..64 { run(&mut calls, 1u64 << bit, text); }
     let mut power: u64 = 1;
-    for i in 0usize..64 {
-        out[i] = power;
-        if i < 63 { power = power * 2; }
-    }
-    power = 1;
-    for i in 0usize..19 {
+    for i in 1usize..20 {
         power = power * 10;
-        out[64 + 2 * i] = power - 1;
-        out[65 + 2 * i] = power;
+        run(&mut calls, power - 1, text);
+        run(&mut calls, power, text);
     }
-    out[102] = 0;
-    out[103] = 18446744073709551615;
-    out[104] = 0x0123456789abcdef;
+    run(&mut calls, 0, text);
+    run(&mut calls, u64::MAX, text);
+    run(&mut calls, 0x0123456789abcdef, text);
 }
 
-pub fn run() uses io {
-    assert crc64(b"123456789") == 0x995dc9bbdf1939fa;
-    let mut all: [u64; 105] = [0; 105];
-    heights(&mut all);
-    for paths in 0usize..2 {
-        let mut n: usize = 0;
-        for k in 0usize..105 {
-            let height: u64 = all[k];
-            let mut want: [u8; 49] = subscription(height);
-            let mut size: usize = 49;
-            if paths == 1 { size = path(height, &mut want); }
-            // Every shorter capacity for genesis. Check exact fit and an
-            // untouched suffix for every height, including the refusal at zero.
-            let mut first: usize = size - 1;
-            if height == 1 { first = 0; }
-            for capacity in first..size + 1 {
-                compare(paths == 1, height, capacity, &want[0..size], &mut n);
-            }
-            compare(paths == 1, height, size + 5, &want[0..size], &mut n);
-        }
-        if paths == 1 { trial::matched(b"torii_http::height_path", n); }
-        else { trial::matched(b"torii_http::block_subscription", n); }
-    }
+fn main() -> u8 uses io, alloc {
+    // The published check value of CRC-64/XZ.
+    if reference::crc64(b"123456789") != 0x995dc9bbdf1939fa { return 1; }
+    let mut frames = probe::calls();
+    heights(&mut frames, false);
+    let mut paths = probe::calls();
+    heights(&mut paths, true);
+    let first = probe::report(&frames, b"torii_http::block_subscription");
+    let second = probe::report(&paths, b"torii_http::height_path");
+    if first && second { 0 } else { 1 }
 }

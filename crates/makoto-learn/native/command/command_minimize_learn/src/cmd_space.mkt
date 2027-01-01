@@ -1,0 +1,372 @@
+use cmd_end::reason;
+use cmd_integer::put_decimal;
+use cmd_json::explain;
+use cmd_sha256::put_source;
+use cmd_value::{
+    MAX_DEPTH,
+    after,
+    contents,
+    count,
+    decode,
+    put_int,
+    put_key,
+    put_list,
+    put_map,
+    put_null,
+    put_text,
+    put_uint,
+    signed,
+    tag,
+    unsigned,
+};
+use learn_failure::{closed, plain, refuse};
+
+/// The most values in a file of rows. A valid one has a quarter of them.
+const VALUES: usize = 4194304;
+/// The most rows of a file.
+const ROWS: usize = 4096;
+
+pub fn blank(form: Form) -> Space {
+    Space {
+        form: form,
+        kinds: vec_new(),
+        bounds: vec_new(),
+        rows: vec_new(),
+        names: vec_new(),
+        least: vec_new(),
+        encoded: vec_new(),
+        digest: vec_new(),
+    }
+}
+
+pub fn featured(form: Form) -> bool {
+    match form {
+        Form::Box => false,
+        Form::Numeric => false,
+        _ => true,
+    }
+}
+
+pub fn put_digits(n: BigInt, b: &mut Buffer) {
+    let mut digits = Buffer::new();
+    put_decimal(n, &mut digits);
+    put_text(&mut b, &digits.data);
+    if digits.full {
+        b.full = true;
+    }
+}
+
+pub fn put_row(x: &[BigInt], b: &mut Buffer) {
+    put_list(&mut b, x.len());
+    for j in 0..x.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_digits(x[j], &mut b);
+    }
+}
+
+fn put_end(n: Option<BigInt>, b: &mut Buffer)
+    uses alloc
+{
+    match n {
+        Some(x) => put_digits(x, &mut b),
+        None => put_null(&mut b),
+    }
+}
+
+/// Append an integer as a number.
+fn put_small(n: BigInt, b: &mut Buffer)
+    uses alloc
+{
+    if n >= 0 && n <= 9223372036854775807 {
+        put_uint(&mut b, n as u64);
+    } else if n < 0 && n >= -9223372036854775808 {
+        put_int(&mut b, n as i64);
+    } else {
+        put_null(&mut b);
+    }
+}
+
+fn put_kind_name(form: Form, b: &mut Buffer)
+    uses alloc
+{
+    match form {
+        Form::Box => put_text(&mut b, "box"),
+        Form::Numeric => put_text(&mut b, "numeric"),
+        Form::Sequence => put_text(&mut b, "sequence"),
+        Form::Graph => put_text(&mut b, "graph"),
+        Form::Recursive => put_text(&mut b, "recursive"),
+    }
+}
+
+/// Append one side of the intervals.
+fn put_side(bounds: &[Bound], upper: bool, b: &mut Buffer)
+    uses alloc
+{
+    put_list(&mut b, bounds.len());
+    for j in 0..bounds.len() {
+        let end = bounds[j];
+        put_end(if upper { end.1 } else { end.0 }, &mut b);
+    }
+}
+
+fn put_box(bounds: &[Bound], b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 3);
+    put_key(&mut b, "kind");
+    put_text(&mut b, "box");
+    put_key(&mut b, "max");
+    put_side(&bounds, true, &mut b);
+    put_key(&mut b, "min");
+    put_side(&bounds, false, &mut b);
+}
+
+/// Append the names and the least values of the features.
+fn put_features(names: &[Vec<u8>], least: &[BigInt], b: &mut Buffer)
+    uses alloc
+{
+    put_key(&mut b, "feature_min");
+    put_list(&mut b, least.len());
+    for j in 0..least.len() {
+        put_small(least[j], &mut b);
+    }
+    put_key(&mut b, "features");
+    put_list(&mut b, names.len());
+    for j in 0..names.len() {
+        put_text(&mut b, &names[j]);
+    }
+}
+
+/// Append a finished part.
+fn join(part: Buffer, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.text(&part.data);
+    if part.full {
+        b.full = true;
+    }
+}
+
+pub fn put_domain(
+    form: Form,
+    bounds: &[Bound],
+    names: &[Vec<u8>],
+    least: &[BigInt],
+    digest: &[u8],
+    rows: usize,
+    b: &mut Buffer,
+) {
+    let mut out = Buffer::new();
+    if form == Form::Box {
+        put_box(&bounds, &mut out);
+    } else {
+        let more = featured(form);
+        put_map(&mut out, if more { 5 } else { 3 });
+        put_key(&mut out, "digest");
+        put_text(&mut out, &digest);
+        if more {
+            put_features(&names, &least, &mut out);
+        }
+        put_key(&mut out, "kind");
+        put_kind_name(form, &mut out);
+        put_key(&mut out, "rows");
+        put_uint(&mut out, rows as u64);
+    }
+    join(out, &mut b);
+}
+
+/// The width of column `j` of the rows.
+fn spread(rows: &[Vec<BigInt>], j: usize) -> BigInt {
+    let mut low: BigInt = 0;
+    let mut high: BigInt = 0;
+    for i in 0..rows.len() {
+        if j < rows[i].len() {
+            let x = rows[i][j];
+            if i == 0 || x < low {
+                low = x;
+            }
+            if i == 0 || x > high {
+                high = x;
+            }
+        }
+    }
+    high - low
+}
+
+pub fn put_widths(bounds: &[Bound], b: &mut Buffer) {
+    let mut out = Buffer::new();
+    put_list(&mut out, bounds.len());
+    for j in 0..bounds.len() {
+        let end = bounds[j];
+        match end.0 {
+            Some(low) => match end.1 {
+                Some(high) => put_digits(high - low, &mut out),
+                None => put_null(&mut out),
+            },
+            None => put_null(&mut out),
+        }
+    }
+    join(out, &mut b);
+}
+
+pub fn put_spreads(rows: &[Vec<BigInt>], b: &mut Buffer) {
+    let mut out = Buffer::new();
+    let n = if rows.len() > 0 { rows[0].len() } else { 0 };
+    put_list(&mut out, n);
+    for j in 0..n {
+        put_digits(spread(&rows, j), &mut out);
+    }
+    join(out, &mut b);
+}
+
+fn hex(d: u8) -> u8 {
+    if d < 10 { d + 48 } else if d < 16 { d + 87 } else { 48 }
+}
+
+/// Append a string with its quotes, as `serde_json` escapes it.
+fn put_quoted(s: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    b.byte(34);
+    for i in 0..s.len() {
+        let c = s[i];
+        if c == 34 || c == 92 {
+            b.byte(92);
+            b.byte(c);
+        } else if c >= 32 {
+            b.byte(c);
+        } else if c == 8 {
+            b.text("\\b");
+        } else if c == 9 {
+            b.text("\\t");
+        } else if c == 10 {
+            b.text("\\n");
+        } else if c == 12 {
+            b.text("\\f");
+        } else if c == 13 {
+            b.text("\\r");
+        } else {
+            b.text("\\u00");
+            b.byte(hex(c / 16));
+            b.byte(hex(c % 16));
+        }
+    }
+    b.byte(34);
+}
+
+/// Append a value that is no list and no map.
+fn put_leaf(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    let t = tag(&v, k);
+    if t == 1 {
+        b.text("false");
+    } else if t == 2 {
+        b.text("true");
+    } else if t == 3 || t == 4 {
+        match unsigned(&v, k) {
+            Some(n) => b.uint(n),
+            None => match signed(&v, k) {
+                Some(n) => put_decimal(n as BigInt, &mut b),
+                None => {}
+            },
+        }
+    } else if t == 6 {
+        match contents(&v, k) {
+            Some(x) => put_quoted(&v.bytes[x.start..x.end], &mut b),
+            None => {}
+        }
+    } else if t == 10 {
+        match contents(&v, k) {
+            Some(x) => b.text(&v.bytes[x.start..x.end]),
+            None => {}
+        }
+    } else {
+        b.text("null");
+    }
+}
+
+fn put_node(v: &Value, k: usize, fuel: usize, b: &mut Buffer)
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || k >= v.nodes.len() {
+        return;
+    }
+    let t = tag(&v, k);
+    if t != 7 && t != 8 {
+        put_leaf(&v, k, &mut b);
+        return;
+    }
+    b.byte(if t == 7 { 91 } else { 123 });
+    let mut at = k + 1;
+    for i in 0..count(&v, k) {
+        if i > 0 {
+            b.byte(44);
+        }
+        if t == 8 && at < v.nodes.len() {
+            let key = v.nodes[at].key;
+            if key.start <= key.end && key.end <= v.bytes.len() {
+                put_quoted(&v.bytes[key.start..key.end], &mut b);
+            }
+            b.byte(58);
+        }
+        put_node(&v, at, fuel - 1, &mut b);
+        at = after(&v, at);
+    }
+    b.byte(if t == 7 { 93 } else { 125 });
+}
+
+pub fn put_json(v: &Value, k: usize, b: &mut Buffer) {
+    let mut out = Buffer::new();
+    put_node(&v, k, MAX_DEPTH + 1, &mut out);
+    join(out, &mut b);
+}
+
+pub fn listed(text: &[u8]) -> Result<Value, Failure> {
+    if text.len() == 0 {
+        let e = refuse(
+            Error::Domain,
+            "invalid --inputs JSON: EOF while parsing a value at line 1 column 0",
+        );
+        return Err(e);
+    }
+    let raw = match cmd_json::parse(&text, VALUES) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut why = Buffer::new();
+            why.text("invalid --inputs JSON: ");
+            explain(&text, e, &mut why);
+            let f = reason(why);
+            return Err(f);
+        }
+    };
+    let n = count(&raw, 0);
+    if tag(&raw, 0) != 7 || n < 2 || n > ROWS {
+        let e = refuse(Error::Domain, "expected 2..=4096 dynamic input rows");
+        return Err(e);
+    }
+    let mut b = Buffer::new();
+    cmd_json::put(&raw, 0, &mut b);
+    let sorted = closed(b)?;
+    match decode(sorted) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(plain(Error::Memory)),
+    }
+}
+
+pub fn identify(rows: &Value) -> Result<Vec<u8>, Failure> {
+    let mut text = Buffer::new();
+    put_json(&rows, 0, &mut text);
+    let mut b = Buffer::new();
+    put_source(&text.data, &mut b);
+    if text.full {
+        return Err(plain(Error::Memory));
+    }
+    match closed(b) {
+        Ok(name) => Ok(name),
+        Err(_) => Err(plain(Error::Memory)),
+    }
+}

@@ -1,0 +1,234 @@
+use ml_model_descent::{Descent, corrected, descend, put_back, violation};
+use ml_vec::{copied, filled, push};
+
+pub fn begin(data: Standard) -> Result<Search, Error> {
+    let k = data.used.len();
+    let slopes = ml_matrix_product::multiply_transposed(&data.z, &data.y)?;
+    let gram = if k <= data.y.len() { Some(ml_matrix_gram::gram(&data.z)?) } else { None };
+    let top = steepest(&slopes, &data.factors);
+    Ok(
+        Search {
+            gram: gram,
+            b: filled(k, 0.0)?,
+            r: copied(&data.y)?,
+            q: copied(&slopes)?,
+            l1: filled(k, 0.0)?,
+            l2: filled(k, 0.0)?,
+            slopes: slopes,
+            data: data,
+            top: top,
+        },
+    )
+}
+
+fn steepest(slopes: &[f64], factors: &[f64]) -> f64 {
+    let mut most = 0.0;
+    for j in 0..slopes.len() {
+        if j < factors.len() {
+            let v = f64_abs(slopes[j]) / factors[j];
+            if v > most || v != v {
+                most = v;
+            }
+        }
+    }
+    most
+}
+
+/// The penalties of the coordinates, where `one` and `two` are those of a factor of 1.
+fn set_penalties(factors: &[f64], one: f64, two: f64, l1: &mut [f64], l2: &mut [f64])
+    ensures l1.len() == old(l1).len()
+    ensures l2.len() == old(l2).len()
+{
+    for j in 0..factors.len() {
+        if j < l1.len() && j < l2.len() {
+            l1[j] = if one == 0.0 { 0.0 } else { one * factors[j] };
+            l2[j] = if two == 0.0 { 0.0 } else { two * factors[j] * factors[j] };
+        }
+    }
+}
+
+/// Bring the residuals and the slopes up to date.
+fn refresh(s: &mut Search) -> Result<(), Error>
+    uses alloc
+{
+    let fitted = ml_matrix_product::multiply_vector(&s.data.z, &s.b)?;
+    let mut r = copied(&s.data.y)?;
+    if r.len() != fitted.len() {
+        return Err(Error::Shape);
+    }
+    ml_vector::add_scaled(-1.0, &fitted, &mut r);
+    let q = ml_matrix_product::multiply_transposed(&s.data.z, &r)?;
+    s.r = r;
+    s.q = q;
+    Ok(())
+}
+
+/// The largest violation of the conditions.
+fn largest_violation(s: &Search) -> f64 {
+    let mut most = 0.0;
+    for j in 0..s.b.len() {
+        if j < s.q.len() && j < s.l1.len() && j < s.l2.len() {
+            let v = violation(s.b[j], s.q[j], s.l1[j], s.l2[j]);
+            if v > most || v != v {
+                most = v;
+            }
+        }
+    }
+    most
+}
+
+/// The coordinates to search among: those that are not 0 or whose slope exceeds `share` of the
+/// penalty.
+fn candidates(s: &Search, share: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..s.b.len() {
+        if j < s.q.len() && j < s.l1.len() {
+            if s.b[j] != 0.0 || f64_abs(s.q[j]) > share * s.l1[j] {
+                push(&mut out, j)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn picked(x: &[f64], at: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(at.len(), 0.0)?;
+    ml_model_row::gather(&x, &at, &mut out);
+    Ok(out)
+}
+
+/// Solve for the coordinates `at` while the others are 0.
+fn solve_among(s: &mut Search, at: &[usize], tolerance: f64, limit: usize) -> Result<Descent, Error>
+    uses alloc
+{
+    let own = ml_matrix_parts::take_columns(&s.data.z, &at)?;
+    let g = ml_matrix_gram::gram(&own)?;
+    let c = picked(&s.slopes, &at)?;
+    let l1 = picked(&s.l1, &at)?;
+    let l2 = picked(&s.l2, &at)?;
+    let mut b = picked(&s.b, &at)?;
+    let d = descend(&g, &c, &l1, &l2, &mut b, tolerance, limit)?;
+    put_back(&b, &at, &mut s.b);
+    refresh(&mut s)?;
+    polish(&mut s, &d, &at)?;
+    Ok(d)
+}
+
+/// `q - l1 sign(b) - l2 b` for the coordinates `at`.
+fn remainders(s: &Search, at: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        let j = at[i];
+        if j >= s.b.len() || j >= s.q.len() || j >= s.l1.len() || j >= s.l2.len() {
+            return Err(Error::Shape);
+        }
+        let b = s.b[j];
+        let one = if b > 0.0 { s.l1[j] } else if b < 0.0 { -s.l1[j] } else { s.q[j] };
+        push(&mut out, s.q[j] - one - s.l2[j] * b)?;
+    }
+    Ok(out)
+}
+
+fn keeps_sign(x: &[f64], d: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if i < d.len()
+            && ((x[i] > 0.0) != (x[i] + d[i] > 0.0) || (x[i] < 0.0) != (x[i] + d[i] < 0.0)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Refine a direct solution twice: solve again for what the conditions miss when the slopes
+/// come from the residuals. That takes away the error of the products of the columns.
+fn polish(s: &mut Search, d: &Descent, at: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    match d.factor {
+        Some(l) => {
+            for i in 0..2usize {
+                let left = remainders(&s, &at)?;
+                let step = corrected(&l, &d.support, &left)?;
+                let mut b = picked(&s.b, &at)?;
+                if step.len() != b.len() || !keeps_sign(&b, &step) {
+                    return Ok(());
+                }
+                ml_vector::add_scaled(1.0, &step, &mut b);
+                let before = largest_violation(&s);
+                let last = copied(&s.b)?;
+                put_back(&b, &at, &mut s.b);
+                refresh(&mut s)?;
+                if largest_violation(&s) > before {
+                    s.b = last;
+                    return refresh(&mut s);
+                }
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+pub fn advance(
+    s: &mut Search,
+    one: f64,
+    two: f64,
+    last: f64,
+    tolerance: f64,
+    limit: usize,
+) -> Result<Outcome, Error> {
+    set_penalties(&s.data.factors, one, two, &mut s.l1, &mut s.l2);
+    let least = 0.5 * tolerance * s.top;
+    let mut sweeps: usize = 0;
+    // Slopes change by at most about the change of the penalty from one value to the next, so
+    // only those that can reach it are candidates at first. Those that were wrongly left out
+    // violate their conditions and come in the next round.
+    let mut share = if last > one { 2.0 - last / one } else { 1.0 };
+    for round in 0..50usize {
+        let at = match s.gram {
+            Some(_) => ml_vec::identity(s.b.len())?,
+            None => candidates(&s, share)?,
+        };
+        if sweeps >= limit {
+            break;
+        }
+        let d = if at.len() == s.b.len() {
+            solve_all(&mut s, least, limit - sweeps)?
+        } else {
+            solve_among(&mut s, &at, least, limit - sweeps)?
+        };
+        sweeps = if d.sweeps <= limit - sweeps { sweeps + d.sweeps } else { limit };
+        let v = largest_violation(&s);
+        if v <= 2.0 * least || !d.settled {
+            return Ok(Outcome { sweeps: sweeps, violation: relative(v, s.top) });
+        }
+        share = 1.0;
+    }
+    Ok(Outcome { sweeps: sweeps, violation: relative(largest_violation(&s), s.top) })
+}
+
+fn relative(v: f64, top: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v / top }
+}
+
+/// Solve for every coordinate, with the products of the columns that are kept for that.
+fn solve_all(s: &mut Search, tolerance: f64, limit: usize) -> Result<Descent, Error>
+    uses alloc
+{
+    let at = ml_vec::identity(s.b.len())?;
+    let d = match s.gram {
+        Some(g) => descend(&g, &s.slopes, &s.l1, &s.l2, &mut s.b, tolerance, limit)?,
+        None => {
+            return solve_among(&mut s, &at, tolerance, limit);
+        }
+    };
+    refresh(&mut s)?;
+    polish(&mut s, &d, &at)?;
+    Ok(d)
+}

@@ -1,0 +1,487 @@
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, product, row_fits};
+
+fn is_table(size: usize, count: usize, cols: usize) -> bool
+    ensures result ==> size == count * cols
+{
+    match product(count, cols) {
+        Some(n) => n == size,
+        None => false,
+    }
+}
+
+fn zeros_for(n: usize, ghost size: int) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires n == size
+    ensures match result {
+        Ok(v) => v.len() == size,
+        Err(_) => true,
+    }
+{
+    let v = filled(n, 0.0)?;
+    Ok(v)
+}
+
+fn zeros(count: usize, size: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == count * size,
+        Err(_) => true,
+    }
+{
+    match product(count, size) {
+        Some(n) => zeros_for(n, count * size),
+        None => Err(Error::Limit),
+    }
+}
+
+/// The sum of `r x`.
+fn weighted(r: &[f64], x: &[f64]) -> f64
+    requires r.len() == 8 && x.len() == 8
+{
+    let mut s: f64 = 0.0;
+    for b in 0..8usize {
+        s = s + r[b] * x[b];
+    }
+    s
+}
+
+/// `y = x - m`.
+fn off(y: &mut [f64], x: &[f64], m: f64)
+    requires y.len() == 8 && x.len() == 8
+    ensures y.len() == old(y).len()
+{
+    for b in 0..8usize
+        invariant y.len() == 8
+    {
+        y[b] = x[b] - m;
+    }
+}
+
+/// `y = r y`.
+fn weigh(y: &mut [f64], r: &[f64])
+    requires y.len() == 8 && r.len() == 8
+    ensures y.len() == old(y).len()
+{
+    for b in 0..8usize
+        invariant y.len() == 8
+    {
+        y[b] = r[b] * y[b];
+    }
+}
+
+/// Add `x` to the sum `hi[i] + lo[i]`.
+fn add(hi: &mut [f64], lo: &mut [f64], i: usize, x: f64)
+    requires i < hi.len() && i < lo.len()
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let mut p = Pair { hi: hi[i], lo: lo[i] };
+    accumulate(&mut p, x);
+    hi[i] = p.hi;
+    lo[i] = p.lo;
+}
+
+/// Add the differences of the rows of a panel from `near`, with the shares `r`.
+fn add_first(panel: &[f64], r: &[f64], near: &[f64], cols: usize, hi: &mut [f64], lo: &mut [f64])
+    requires panel.len() == 8 * cols
+    requires r.len() == 8
+    requires near.len() == cols
+    requires hi.len() == cols && lo.len() == cols
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let mut y: [f64; 8] = [0.0; 8];
+    for a in 0..cols
+        invariant hi.len() == cols
+        invariant lo.len() == cols
+    {
+        off(&mut y, &panel[8 * a..8 * a + 8], near[a]);
+        add(&mut hi, &mut lo, a, weighted(&r, &y));
+    }
+}
+
+/// Add the products of the differences from the mean. `y` is room for the differences.
+fn add_second(
+    panel: &[f64],
+    r: &[f64],
+    mean: &[f64],
+    cols: usize,
+    y: &mut [f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+)
+    requires panel.len() == 8 * cols
+    requires r.len() == 8
+    requires mean.len() == cols
+    requires y.len() == 8 * cols && hi.len() == cols * cols && lo.len() == cols * cols
+    ensures y.len() == old(y).len()
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let mut w: [f64; 8] = [0.0; 8];
+    for a in 0..cols
+        invariant y.len() == 8 * cols
+        invariant hi.len() == cols * cols
+        invariant lo.len() == cols * cols
+    {
+        off(&mut y[8 * a..8 * a + 8], &panel[8 * a..8 * a + 8], mean[a]);
+        ml_matrix_cells::copy(&y[8 * a..8 * a + 8], &mut w);
+        weigh(&mut w, &r);
+        proof {
+            row_fits(a as int, cols as int, cols as int);
+        }
+        for b in 0..a + 1
+            invariant y.len() == 8 * cols
+            invariant hi.len() == cols * cols
+            invariant lo.len() == cols * cols
+        {
+            add(&mut hi, &mut lo, a * cols + b, weighted(&w, &y[8 * b..8 * b + 8]));
+        }
+    }
+}
+
+/// Add the squares of the differences from the mean.
+fn add_squares(panel: &[f64], r: &[f64], mean: &[f64], cols: usize, hi: &mut [f64], lo: &mut [f64])
+    requires panel.len() == 8 * cols
+    requires r.len() == 8
+    requires mean.len() == cols
+    requires hi.len() == cols && lo.len() == cols
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let mut y: [f64; 8] = [0.0; 8];
+    let mut w: [f64; 8] = [0.0; 8];
+    for a in 0..cols
+        invariant hi.len() == cols
+        invariant lo.len() == cols
+    {
+        off(&mut y, &panel[8 * a..8 * a + 8], mean[a]);
+        ml_matrix_cells::copy(&y, &mut w);
+        weigh(&mut w, &r);
+        add(&mut hi, &mut lo, a, weighted(&w, &y));
+    }
+}
+
+fn sum_of(r: &[f64]) -> f64 {
+    let mut s: f64 = 0.0;
+    for b in 0..r.len() {
+        s = s + r[b];
+    }
+    s
+}
+
+/// The mass of component `c`, and the sums of the differences from its row of `near`.
+fn first_sums(
+    data: &[f64],
+    panels: usize,
+    cols: usize,
+    shares: &[f64],
+    count: usize,
+    c: usize,
+    near: &[f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+) -> f64
+    requires data.len() == panels * (8 * cols) && shares.len() == panels * (8 * count)
+    requires cols <= 0x1000000 && count <= 0x1000000
+    requires c < count && near.len() == cols && hi.len() == cols && lo.len() == cols
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let wide = 8 * cols;
+    let parts = 8 * count;
+    let mut mass = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..panels
+        invariant hi.len() == cols
+        invariant lo.len() == cols
+    {
+        proof {
+            row_fits(i as int, panels as int, wide as int);
+            row_fits(i as int, panels as int, parts as int);
+        }
+        let from = i * parts + 8 * c;
+        accumulate(&mut mass, sum_of(&shares[from..from + 8]));
+        add_first(
+            &data[i * wide..i * wide + wide],
+            &shares[from..from + 8],
+            &near,
+            cols,
+            &mut hi,
+            &mut lo,
+        );
+    }
+    total(mass)
+}
+
+/// Write the mean `near + (hi + lo) / mass`, or `near` for no mass.
+fn write_mean(near: &[f64], hi: &[f64], lo: &[f64], mass: f64, out: &mut [f64])
+    requires hi.len() == near.len() && lo.len() == near.len() && out.len() == near.len()
+    ensures out.len() == old(out).len()
+{
+    for a in 0..near.len()
+        invariant out.len() == near.len()
+    {
+        out[a] = if mass > 0.0 { near[a] + (hi[a] + lo[a]) / mass } else { near[a] };
+    }
+}
+
+fn all_first(
+    p: &Panels,
+    cols: usize,
+    shares: &[f64],
+    count: usize,
+    near: &[f64],
+    masses: &mut [f64],
+    means: &mut [f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+)
+    requires p.data.len() == p.count * (8 * cols) && shares.len() == p.count * (8 * count)
+    requires cols <= 0x1000000 && count <= 0x1000000
+    requires near.len() == count * cols && means.len() == count * cols && masses.len() == count
+    requires hi.len() == cols && lo.len() == cols
+    ensures masses.len() == old(masses).len()
+    ensures means.len() == old(means).len()
+{
+    for c in 0..count
+        invariant masses.len() == count
+        invariant means.len() == count * cols
+        invariant hi.len() == cols && lo.len() == cols
+    {
+        proof {
+            row_fits(c as int, count as int, cols as int);
+        }
+        ml_vec::fill(&mut hi, 0.0);
+        ml_vec::fill(&mut lo, 0.0);
+        let mass = first_sums(
+            &p.data,
+            p.count,
+            cols,
+            &shares,
+            count,
+            c,
+            &near[c * cols..c * cols + cols],
+            &mut hi,
+            &mut lo,
+        );
+        masses[c] = mass;
+        write_mean(
+            &near[c * cols..c * cols + cols],
+            &hi,
+            &lo,
+            mass,
+            &mut means[c * cols..c * cols + cols],
+        );
+    }
+}
+
+/// Whether the lengths agree and are small enough that eight times a width fits.
+fn agree(p: &Panels, shares: &[f64], count: usize, means: &[f64]) -> bool
+    ensures result ==> p.cols <= 0x1000000 && count <= 0x1000000
+    ensures result ==> p.data.len() == p.count * (8 * p.cols)
+    ensures result ==> shares.len() == p.count * (8 * count)
+    ensures result ==> means.len() == count * p.cols
+{
+    if p.cols > 0x1000000 || count > 0x1000000 {
+        return false;
+    }
+    is_table(p.data.len(), p.count, 8 * p.cols)
+        && is_table(shares.len(), p.count, 8 * count)
+        && is_table(means.len(), count, p.cols)
+}
+
+pub fn centred(p: &Panels, shares: &[f64], count: usize, near: &[f64]) -> Result<Centred, Error> {
+    if !agree(&p, &shares, count, &near) {
+        return Err(Error::Shape);
+    }
+    let cols = p.cols;
+    let mut masses = filled(count, 0.0)?;
+    let mut means = zeros(count, cols)?;
+    let mut hi = filled(cols, 0.0)?;
+    let mut lo = filled(cols, 0.0)?;
+    all_first(&p, cols, &shares, count, &near, &mut masses, &mut means, &mut hi, &mut lo);
+    Ok(Centred { masses: masses, means: means })
+}
+
+/// The sums of products for component `c`. `size` is `cols * cols` for `full` and `cols` otherwise.
+fn second_sums(
+    data: &[f64],
+    panels: usize,
+    cols: usize,
+    shares: &[f64],
+    count: usize,
+    c: usize,
+    mean: &[f64],
+    full: bool,
+    y: &mut [f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+)
+    requires data.len() == panels * (8 * cols) && shares.len() == panels * (8 * count)
+    requires cols <= 0x1000000 && count <= 0x1000000
+    requires c < count && mean.len() == cols && y.len() == 8 * cols
+    requires full ==> hi.len() == cols * cols && lo.len() == cols * cols
+    requires !full ==> hi.len() == cols && lo.len() == cols
+    ensures y.len() == old(y).len()
+    ensures hi.len() == old(hi).len()
+    ensures lo.len() == old(lo).len()
+{
+    let wide = 8 * cols;
+    let parts = 8 * count;
+    for i in 0..panels
+        invariant y.len() == 8 * cols
+        invariant hi.len() == old(hi).len()
+        invariant lo.len() == old(lo).len()
+    {
+        proof {
+            row_fits(i as int, panels as int, wide as int);
+            row_fits(i as int, panels as int, parts as int);
+        }
+        let from = i * parts + 8 * c;
+        if full {
+            add_second(
+                &data[i * wide..i * wide + wide],
+                &shares[from..from + 8],
+                &mean,
+                cols,
+                &mut y,
+                &mut hi,
+                &mut lo,
+            );
+        } else {
+            add_squares(
+                &data[i * wide..i * wide + wide],
+                &shares[from..from + 8],
+                &mean,
+                cols,
+                &mut hi,
+                &mut lo,
+            );
+        }
+    }
+}
+
+/// Write `hi + lo`, and for `full` copy the lower triangle to the upper one.
+fn write_sums(hi: &[f64], lo: &[f64], cols: usize, full: bool, out: &mut [f64])
+    requires lo.len() == hi.len() && out.len() == hi.len()
+    requires full ==> hi.len() == cols * cols
+    ensures out.len() == old(out).len()
+{
+    for t in 0..hi.len()
+        invariant out.len() == hi.len()
+    {
+        out[t] = hi[t] + lo[t];
+    }
+    if full {
+        mirror(&mut out, cols);
+    }
+}
+
+fn mirror(out: &mut [f64], cols: usize)
+    requires out.len() == cols * cols
+    ensures out.len() == old(out).len()
+{
+    for a in 0..cols
+        invariant out.len() == cols * cols
+    {
+        for b in 0..a
+            invariant out.len() == cols * cols
+        {
+            proof {
+                row_fits(a as int, cols as int, cols as int);
+                row_fits(b as int, cols as int, cols as int);
+            }
+            out[b * cols + a] = out[a * cols + b];
+        }
+    }
+}
+
+fn all_second(
+    p: &Panels,
+    cols: usize,
+    shares: &[f64],
+    count: usize,
+    means: &[f64],
+    full: bool,
+    size: usize,
+    y: &mut [f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+    out: &mut [f64],
+)
+    requires p.data.len() == p.count * (8 * cols) && shares.len() == p.count * (8 * count)
+    requires cols <= 0x1000000 && count <= 0x1000000
+    requires means.len() == count * cols && y.len() == 8 * cols
+    requires full ==> size == cols * cols
+    requires !full ==> size == cols
+    requires hi.len() == size && lo.len() == size && out.len() == count * size
+    ensures out.len() == old(out).len()
+{
+    for c in 0..count
+        invariant y.len() == 8 * cols && hi.len() == size && lo.len() == size
+        invariant out.len() == count * size
+    {
+        proof {
+            row_fits(c as int, count as int, cols as int);
+            row_fits(c as int, count as int, size as int);
+        }
+        ml_vec::fill(&mut hi, 0.0);
+        ml_vec::fill(&mut lo, 0.0);
+        second_sums(
+            &p.data,
+            p.count,
+            cols,
+            &shares,
+            count,
+            c,
+            &means[c * cols..c * cols + cols],
+            full,
+            &mut y,
+            &mut hi,
+            &mut lo,
+        );
+        write_sums(&hi, &lo, cols, full, &mut out[c * size..c * size + size]);
+    }
+}
+
+fn scatter_of(
+    p: &Panels,
+    cols: usize,
+    shares: &[f64],
+    count: usize,
+    means: &[f64],
+    full: bool,
+    size: usize,
+) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires p.data.len() == p.count * (8 * cols) && shares.len() == p.count * (8 * count)
+    requires cols <= 0x1000000 && count <= 0x1000000
+    requires means.len() == count * cols
+    requires full ==> size == cols * cols
+    requires !full ==> size == cols
+{
+    let mut out = zeros(count, size)?;
+    let mut y = filled(8 * cols, 0.0)?;
+    let mut hi = filled(size, 0.0)?;
+    let mut lo = filled(size, 0.0)?;
+    all_second(&p, cols, &shares, count, &means, full, size, &mut y, &mut hi, &mut lo, &mut out);
+    Ok(out)
+}
+
+pub fn scatter(p: &Panels, shares: &[f64], count: usize, means: &[f64], full: bool) -> Result<
+    Vec<f64>,
+    Error,
+> {
+    if !agree(&p, &shares, count, &means) {
+        return Err(Error::Shape);
+    }
+    let cols = p.cols;
+    if !full {
+        return scatter_of(&p, cols, &shares, count, &means, false, cols);
+    }
+    match product(cols, cols) {
+        Some(size) => scatter_of(&p, cols, &shares, count, &means, true, size),
+        None => Err(Error::Limit),
+    }
+}

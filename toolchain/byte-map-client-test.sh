@@ -70,7 +70,7 @@ fail() { echo "Byte map failed ($1)" >&2; exit 1; }
 for name in byte_map byte_index bytes; do
     test "$(grep -cx "#file __std_$name" "$tmp/input")" = 1
 done
-test "$(grep -c '^example ' "$tmp/input")" = 111
+test "$(grep -c '^example ' "$tmp/input")" = 128
 compile() {
     set -- -std=c11 -O0 -Werror=return-type -Werror=incompatible-pointer-types "$@"
     if test "${SANITIZE:-0}" = 1; then
@@ -79,7 +79,7 @@ compile() {
     "${CC:-cc}" "$@" "$tmp/code.c" -o "$tmp/app"
 }
 examples() {
-    test "$(grep -c '^m_bool admitted=1;' "$tmp/code.c")" = 111
+    test "$(grep -c '^m_bool admitted=1;' "$tmp/code.c")" = 128
     compile -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES
 }
 for mode in build-locked build-checked-locked; do
@@ -158,4 +158,4 @@ do
     test "$rc" = 101 || fail "accepted false proposal $change"
     grep -Fq 'Makoto runtime check failed' "$tmp/result" || fail "trap $change"
 done
-echo 'Matched both locked byte map builds and 111 examples. Rejected malformed rows, invalid loans, repeated moves and three false proposals.'
+echo 'Matched both locked byte map builds and 128 examples. Rejected malformed rows, invalid loans, repeated moves and three false proposals.'

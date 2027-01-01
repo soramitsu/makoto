@@ -1,0 +1,811 @@
+use cmd_columns::mark;
+use cmd_entries::{Entries, add, add_all, add_text, add_uint, none, put_entries};
+use cmd_parameters::{LAST, divisor, entries, put_parameters};
+use cmd_steps::put_count;
+use cmd_value::{put_bool, put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_bit_tree::{Bit, Tree, TreeNode};
+use learn_discover::{Graph, Wire};
+use learn_induction_program::{Checks, Coverage, Op, Ranking, Stats};
+use learn_memory_model::Block;
+use learn_wide::{Metrics, Trial};
+use ml_vec::{extend, push};
+
+// Lists can have many thousands of entries. The interpreter copies the text of a `Buffer` for each
+// addition, so each entry gets a buffer of its own, and the list grows in a vector.
+
+/// Append an integer as a text.
+fn put_big(b: &mut Buffer, x: i128)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut own = Buffer::new();
+    let bits = x as% u128;
+    if x < 0 {
+        own.byte(45);
+        own.wide(0 -% bits);
+    } else {
+        own.wide(bits);
+    }
+    put_text(&mut b, &own.data);
+    if own.full {
+        b.full = true;
+    }
+}
+
+/// Add a short text to a long one.
+fn joined(out: &mut Vec<u8>, text: Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let bytes = text.finish()?;
+    extend(&mut out, &bytes)
+}
+
+fn long(bytes: Vec<u8>) -> Buffer {
+    Buffer { data: bytes, full: false }
+}
+
+fn numbers(list: &[usize]) -> Result<Buffer, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, list.len());
+    joined(&mut out, b)?;
+    for i in 0..list.len() {
+        let mut b = Buffer::new();
+        put_uint(&mut b, list[i] as u64);
+        joined(&mut out, b)?;
+    }
+    Ok(long(out))
+}
+
+/// The columns in increasing order, once each.
+fn columns(used: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..used.len() {
+        if used[i] {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+fn set(i: usize, used: &mut [bool]) {
+    if i < used.len() {
+        used[i] = true;
+    }
+}
+
+fn set_bits(active: &[Bit], used: &mut [bool]) {
+    for i in 0..active.len() {
+        set(active[i].column, &mut used);
+    }
+}
+
+/// What is wrong when a model is not one that its learner makes.
+fn known<T>(r: Result<T, Failure>) -> Result<T, Error> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(f) => Err(f.kind),
+    }
+}
+
+/// Append the bit tree from node `k` on.
+fn put_branch(t: &Tree, k: usize, fuel: usize, out: &mut Vec<u8>) -> Result<(), Error>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || k >= t.nodes.len() {
+        return Err(Error::Shape);
+    }
+    let mut b = Buffer::new();
+    match t.nodes[k] {
+        TreeNode::Leaf(x) => {
+            put_bool(&mut b, x);
+            joined(&mut out, b)
+        }
+        TreeNode::Split { test, low, high } => {
+            put_map(&mut b, 4);
+            put_count(&mut b, "bit", test.bit as u64);
+            put_count(&mut b, "column", test.column as u64);
+            put_key(&mut b, "high");
+            joined(&mut out, b)?;
+            put_branch(&t, high, fuel - 1, &mut out)?;
+            let mut b = Buffer::new();
+            put_key(&mut b, "low");
+            joined(&mut out, b)?;
+            put_branch(&t, low, fuel - 1, &mut out)
+        }
+    }
+}
+
+fn trees(e: &mut Entries, f: &Forest, used: &mut [bool]) -> Result<(), Error>
+    uses alloc
+{
+    let active = known(f.active())?;
+    set_bits(&active, &mut used);
+    add_text(&mut e, "family", "bit-tree")?;
+    add_uint(&mut e, "used_bits", active.len() as u64)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, f.trees.len());
+    joined(&mut out, b)?;
+    for i in 0..f.trees.len() {
+        // A tree has at most 32 levels of splits, and a leaf.
+        put_branch(&f.trees[i], 0, 64, &mut out)?;
+    }
+    add(&mut e, "trees", long(out))
+}
+
+fn put_wire(b: &mut Buffer, w: Wire)
+    uses alloc
+{
+    match w {
+        Wire::Input(x) => {
+            put_map(&mut b, 2);
+            put_count(&mut b, "bit", x.bit as u64);
+            put_count(&mut b, "column", x.column as u64);
+        }
+        Wire::Value(x) => put_bool(&mut b, x),
+        Wire::Node(i) => {
+            put_map(&mut b, 1);
+            put_count(&mut b, "node", i as u64);
+        }
+    }
+}
+
+fn wires(list: &[Wire], out: &mut Vec<u8>) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_list(&mut b, list.len());
+    joined(&mut out, b)?;
+    for i in 0..list.len() {
+        let mut b = Buffer::new();
+        put_wire(&mut b, list[i]);
+        joined(&mut out, b)?;
+    }
+    Ok(())
+}
+
+fn tables(g: &Graph) -> Result<Buffer, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, g.tables.len());
+    joined(&mut out, b)?;
+    for i in 0..g.tables.len() {
+        let mut b = Buffer::new();
+        let n = g.tables[i].len();
+        put_list(&mut b, n);
+        for k in 0..n {
+            if k < g.tables[i].len() {
+                put_bool(&mut b, g.tables[i][k]);
+            }
+        }
+        joined(&mut out, b)?;
+    }
+    Ok(long(out))
+}
+
+fn nodes(g: &Graph) -> Result<Buffer, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, g.nodes.len());
+    joined(&mut out, b)?;
+    for i in 0..g.nodes.len() {
+        let mut b = Buffer::new();
+        put_map(&mut b, 2);
+        put_key(&mut b, "pins");
+        joined(&mut out, b)?;
+        wires(&g.nodes[i].pins, &mut out)?;
+        let mut b = Buffer::new();
+        put_count(&mut b, "table", g.nodes[i].table as u64);
+        joined(&mut out, b)?;
+    }
+    Ok(long(out))
+}
+
+fn graph(e: &mut Entries, g: &Graph, used: &mut [bool]) -> Result<(), Error>
+    uses alloc
+{
+    let active = known(g.active())?;
+    set_bits(&active, &mut used);
+    add_text(&mut e, "family", "graph")?;
+    add_uint(&mut e, "used_bits", active.len() as u64)?;
+    let mut own = none();
+    let depth = known(g.depth())?;
+    add_uint(&mut own, "depth", depth as u64)?;
+    let counts = numbers(&g.parent_counts)?;
+    add(&mut own, "parent_counts", counts)?;
+    let list = tables(&g)?;
+    add(&mut own, "tables", list)?;
+    let list = nodes(&g)?;
+    add(&mut own, "nodes", list)?;
+    let mut out: Vec<u8> = vec_new();
+    wires(&g.outputs, &mut out)?;
+    add(&mut own, "outputs", long(out))?;
+    let mut b = Buffer::new();
+    put_entries(&own, &mut b);
+    add(&mut e, "graph", b)
+}
+
+fn put_block(x: &Block, out: &mut Vec<u8>) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match x {
+        Block::Flat => {
+            put_map(&mut b, 1);
+            put_key(&mut b, "flat");
+            put_bool(&mut b, true);
+        }
+        Block::Table(list) => {
+            put_map(&mut b, 1);
+            put_key(&mut b, "entries");
+            put_list(&mut b, list.len());
+            joined(&mut out, b)?;
+            for i in 0..list.len() {
+                let mut b = Buffer::new();
+                put_big(&mut b, list[i]);
+                joined(&mut out, b)?;
+            }
+            return Ok(());
+        }
+        Block::Split { axis, cut, low, high, delta } => {
+            put_map(&mut b, 5);
+            put_count(&mut b, "axis", axis as u64);
+            put_count(&mut b, "cut", cut);
+            put_key(&mut b, "delta");
+            put_big(&mut b, delta);
+            put_count(&mut b, "high", high as u64);
+            put_count(&mut b, "low", low as u64);
+        }
+    }
+    joined(&mut out, b)
+}
+
+fn memory(e: &mut Entries, m: &learn_memory_model::Model, used: &mut [bool]) -> Result<(), Error>
+    uses alloc
+{
+    let mut own = none();
+    let mut b = Buffer::new();
+    put_list(&mut b, m.axes.len());
+    for i in 0..m.axes.len() {
+        let a = m.axes[i];
+        set(a.column, &mut used);
+        put_map(&mut b, 2);
+        put_count(&mut b, "column", a.column as u64);
+        put_count(&mut b, "width", a.width as u64);
+    }
+    add(&mut own, "axes", b)?;
+    let mut b = Buffer::new();
+    put_big(&mut b, m.base);
+    add(&mut own, "base", b)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, m.blocks.len());
+    joined(&mut out, b)?;
+    for i in 0..m.blocks.len() {
+        put_block(&m.blocks[i], &mut out)?;
+    }
+    add(&mut own, "blocks", long(out))?;
+    add_uint(&mut own, "root", m.root as u64)?;
+    add_uint(&mut own, "reused", m.reused as u64)?;
+    let mut b = Buffer::new();
+    put_entries(&own, &mut b);
+    add(&mut e, "memory", b)?;
+    add_text(&mut e, "family", "memory")?;
+    add_uint(&mut e, "additional_queries", m.queries as u64)
+}
+
+fn instructions(p: &learn_induction_program::Program, used: &mut [bool]) -> Result<Buffer, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, p.code.len());
+    joined(&mut out, b)?;
+    for i in 0..p.code.len() {
+        let mut step = none();
+        let args = numbers(&p.code[i].args)?;
+        add(&mut step, "args", args)?;
+        let mut name = Buffer::new();
+        p.code[i].op.name(&mut name);
+        add_text(&mut step, "op", &name.data)?;
+        add_uint(&mut step, "width", p.code[i].width as u64)?;
+        match p.code[i].op {
+            Op::Field(j) => {
+                set(j, &mut used);
+                add_uint(&mut step, "column", j as u64)?;
+            }
+            Op::Literal(x) => add_uint(&mut step, "value", x)?,
+            _ => {}
+        }
+        let mut b = Buffer::new();
+        put_entries(&step, &mut b);
+        joined(&mut out, b)?;
+    }
+    Ok(long(out))
+}
+
+fn report_search(e: &mut Entries, s: Stats) -> Result<(), Error>
+    uses alloc
+{
+    if s.ranking == Ranking::Size {
+        add_text(&mut e, "ranking", "size")?;
+        let mut empty = Buffer::new();
+        put_null(&mut empty);
+        add(&mut e, "cost_table_digest", empty)?;
+    } else {
+        if s.ranking == Ranking::Learned {
+            add_text(&mut e, "ranking", "learned")?;
+        } else {
+            add_text(&mut e, "ranking", "adaptive")?;
+        }
+        let mut table = Buffer::new();
+        learn_induction_search::put_costs(&mut table);
+        let bytes = table.finish()?;
+        let mut digest = Buffer::new();
+        digest.text("sha256:");
+        cmd_sha256::put_hash("", &bytes, &mut digest);
+        let hash = digest.finish()?;
+        add_text(&mut e, "cost_table_digest", &hash)?;
+    }
+    let mut results = none();
+    add_uint(&mut results, "work", s.work as u64)?;
+    add_uint(&mut results, "work_limit", 16777216)?;
+    add_uint(&mut results, "candidates", s.candidates as u64)?;
+    add_uint(&mut results, "peak_classes", s.peak_classes as u64)?;
+    add_uint(&mut results, "rounds", s.rounds as u64)?;
+    add_uint(&mut results, "fallbacks", s.fallbacks as u64)?;
+    if s.ranking == Ranking::Adaptive {
+        if s.size_work > s.work {
+            return Err(Error::Shape);
+        }
+        add_uint(&mut results, "size_work", s.size_work as u64)?;
+        add_uint(&mut results, "learned_work", (s.work - s.size_work) as u64)?;
+        if s.selected_size {
+            add_text(&mut results, "selected", "size")?;
+        } else {
+            add_text(&mut results, "selected", "learned")?;
+        }
+    }
+    let mut report = Buffer::new();
+    put_entries(&results, &mut report);
+    add(&mut e, "search", report)
+}
+
+fn report_checks(e: &mut Entries, c: Coverage, digest: &[u8], n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut fields = none();
+    match c.mode {
+        Checks::Off => {
+            return Err(Error::Shape);
+        }
+        Checks::Boundary => {
+            add_text(&mut fields, "mode", "boundary")?;
+        }
+        Checks::Auto => {
+            add_text(&mut fields, "mode", "auto")?;
+        }
+        Checks::Exhaustive => {
+            add_text(&mut fields, "mode", "exhaustive")?;
+        }
+        Checks::Opaque => {
+            add_text(&mut fields, "mode", "opaque")?;
+        }
+        Checks::Bit => {
+            add_text(&mut fields, "mode", "bit")?;
+        }
+        Checks::Feedback => {
+            add_text(&mut fields, "mode", "feedback")?;
+        }
+        Checks::Guided => {
+            add_text(&mut fields, "mode", "guided")?;
+        }
+    }
+    add_uint(&mut fields, "checked", c.checked as u64)?;
+    add_uint(&mut fields, "queries", c.queries as u64)?;
+    add_uint(&mut fields, "found", c.found as u64)?;
+    add_uint(&mut fields, "corrections", c.corrections as u64)?;
+    add_uint(&mut fields, "refits", c.refits as u64)?;
+    let mut flag = Buffer::new();
+    put_bool(&mut flag, c.exhaustive);
+    add(&mut fields, "exhaustive", flag)?;
+    if c.grid_side > 0 {
+        add_uint(&mut fields, "grid_side", c.grid_side as u64)?;
+    }
+    if c.mode == Checks::Bit {
+        add_uint(&mut fields, "feedback_bits", c.feedback_queries as u64)?;
+    }
+    let feedback = c.mode == Checks::Bit || c.mode == Checks::Feedback;
+    if feedback {
+        add_uint(&mut fields, "feedback_queries", c.feedback_queries as u64)?;
+        add_uint(&mut fields, "feedback_found", c.feedback_found as u64)?;
+    }
+    if c.mode == Checks::Opaque || feedback {
+        add_uint(&mut fields, "opaque_queries", c.opaque_queries as u64)?;
+        add_uint(&mut fields, "opaque_found", c.opaque_found as u64)?;
+        add_uint(&mut fields, "range_guards", c.range_guards as u64)?;
+        add_uint(&mut fields, "shift_guards", c.shift_guards as u64)?;
+        if c.query_limit != 65536 {
+            add_uint(&mut fields, "query_limit", c.query_limit as u64)?;
+        }
+    }
+    if n > 0 {
+        add_text(&mut fields, "probe_values_digest", &digest)?;
+        add_uint(&mut fields, "probe_values", n as u64)?;
+        add_uint(&mut fields, "value_queries", c.value_queries as u64)?;
+        add_uint(&mut fields, "value_found", c.value_found as u64)?;
+    }
+    if c.mode == Checks::Guided {
+        add_uint(&mut fields, "guidance_values", c.guidance_values as u64)?;
+        add_uint(&mut fields, "guided_queries", c.guided_queries as u64)?;
+        add_uint(&mut fields, "guided_found", c.guided_found as u64)?;
+    }
+    let mut report = Buffer::new();
+    put_entries(&fields, &mut report);
+    add(&mut e, "counterexamples", report)
+}
+
+fn program(e: &mut Entries, p: &learn_induction_program::Program, used: &mut [bool]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let code = instructions(&p, &mut used)?;
+    add(&mut e, "program", code)?;
+    let mut b = Buffer::new();
+    put_list(&mut b, p.rounds.len());
+    for i in 0..p.rounds.len() {
+        let r = p.rounds[i];
+        put_map(&mut b, 4);
+        put_count(&mut b, "candidates", r.candidates as u64);
+        put_count(&mut b, "classes", r.classes as u64);
+        put_count(&mut b, "instructions", r.instructions as u64);
+        put_count(&mut b, "witnesses", r.witnesses as u64);
+    }
+    add(&mut e, "refinement", b)?;
+    add_text(&mut e, "family", "program")?;
+    add_uint(&mut e, "additional_queries", p.queries as u64)
+}
+
+fn terms(m: &learn_representation_model::Model) -> Result<Buffer, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, m.terms.len());
+    joined(&mut out, b)?;
+    for i in 0..m.terms.len() {
+        let mut b = Buffer::new();
+        put_map(&mut b, 2);
+        put_key(&mut b, "coefficient");
+        put_big(&mut b, m.terms[i].coefficient);
+        put_key(&mut b, "factors");
+        let n = m.terms[i].factors.len();
+        put_list(&mut b, n);
+        for k in 0..n {
+            if k < m.terms[i].factors.len() {
+                let pair = m.terms[i].factors[k];
+                put_list(&mut b, 2);
+                put_uint(&mut b, pair.0 as u64);
+                put_uint(&mut b, pair.1 as u64);
+            }
+        }
+        joined(&mut out, b)?;
+    }
+    Ok(long(out))
+}
+
+fn expansion(e: &mut Entries, m: &learn_representation_model::Model, used: &mut [bool]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut own = none();
+    let mut b = Buffer::new();
+    put_list(&mut b, m.axes.len());
+    for i in 0..m.axes.len() {
+        set(m.axes[i].column, &mut used);
+        put_map(&mut b, 2);
+        put_count(&mut b, "column", m.axes[i].column as u64);
+        put_key(&mut b, "scales");
+        let n = m.axes[i].scales.len();
+        put_list(&mut b, n);
+        for k in 0..n {
+            if k < m.axes[i].scales.len() {
+                put_uint(&mut b, m.axes[i].scales[k]);
+            }
+        }
+    }
+    add(&mut own, "axes", b)?;
+    let list = terms(&m)?;
+    add(&mut own, "terms", list)?;
+    let mut b = Buffer::new();
+    put_big(&mut b, m.intercept);
+    add(&mut own, "intercept", b)?;
+    let mut b = Buffer::new();
+    put_entries(&own, &mut b);
+    add(&mut e, "representation", b)?;
+    add_text(&mut e, "family", "numeric-expansion")?;
+    add_uint(&mut e, "additional_queries", m.queries as u64)
+}
+
+/// The parameters of a numeric model, and the columns that it reads.
+fn scalars(
+    e: &mut Entries,
+    m: &learn_model::Model,
+    features: &[usize],
+    used: &mut [bool],
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, entries(&m));
+    for place in 0..LAST + 1 {
+        put_parameters(&mut b, &m, place);
+    }
+    add_all(&mut e, b)?;
+    let mut own: Vec<bool> = vec_new();
+    for i in 0..features.len() {
+        push(&mut own, false)?;
+    }
+    mark(&m, &mut own);
+    for i in 0..features.len() {
+        if i < own.len() && own[i] {
+            set(features[i], &mut used);
+        }
+    }
+    Ok(())
+}
+
+fn put_metrics(b: &mut Buffer, key: &[u8], x: Option<Metrics>)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    match x {
+        Some(m) => {
+            put_map(&mut b, 2);
+            put_count(&mut b, "exact", m.exact as u64);
+            put_count(&mut b, "max_error", m.max_error);
+        }
+        None => put_null(&mut b),
+    }
+}
+
+fn put_maybe(b: &mut Buffer, key: &[u8], x: Option<usize>)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    match x {
+        Some(n) => put_uint(&mut b, n as u64),
+        None => put_null(&mut b),
+    }
+}
+
+fn put_trial(b: &mut Buffer, t: &Trial)
+    uses alloc
+{
+    put_map(&mut b, if t.depth_limit == None { 8 } else { 9 });
+    put_maybe(&mut b, "capacity", t.capacity);
+    put_maybe(&mut b, "cost", t.cost);
+    match t.depth_limit {
+        Some(depth) => put_count(&mut b, "depth_limit", depth as u64),
+        None => {}
+    }
+    put_key(&mut b, "family");
+    let mut name = Buffer::new();
+    t.family.name(&mut name);
+    put_text(&mut b, &name.data);
+    put_count(&mut b, "refit_rows", t.refit_rows as u64);
+    put_key(&mut b, "rejection");
+    match t.rejection {
+        Some(why) => put_text(&mut b, &why),
+        None => put_null(&mut b),
+    }
+    put_metrics(&mut b, "score", t.score);
+    put_maybe(&mut b, "size", t.size);
+    put_metrics(&mut b, "validation_before_refit", t.validation);
+}
+
+/// What the search among numeric models and bit trees adds to the report.
+fn searched(e: &mut Entries, r: &Report) -> Result<(), Error>
+    uses alloc
+{
+    if r.selected >= r.trials.len() {
+        return Err(Error::Shape);
+    }
+    let refit = r.trials[r.selected].refit_rows;
+    add_uint(&mut e, "training_rows", r.training_rows as u64)?;
+    add_uint(&mut e, "validation_rows", r.validation_rows as u64)?;
+    add_uint(&mut e, "refit_rows", refit as u64)?;
+    let list = numbers(&r.numeric_columns)?;
+    add(&mut e, "numeric_columns", list)?;
+    add_uint(&mut e, "selected_trial", r.selected as u64)?;
+    let mut b = Buffer::new();
+    put_list(&mut b, r.trials.len());
+    for i in 0..r.trials.len() {
+        put_trial(&mut b, &r.trials[i]);
+    }
+    add(&mut e, "trials", b)
+}
+
+/// Rows that the learner asked for beside the samples.
+fn asked(m: &Model) -> usize {
+    match m {
+        Model::Expansion(x) => x.queries,
+        Model::Program(x) => x.queries,
+        Model::Ranked(x) => x.program.queries,
+        Model::Memory(x) => x.queries,
+        _ => 0,
+    }
+}
+
+fn architecture(m: &Model, automatic: bool, b: &mut Buffer)
+    uses alloc
+{
+    match m {
+        Model::Program(_) => b.text("induced"),
+        Model::Ranked(_) => b.text("induced"),
+        Model::Expansion(_) => b.text("learned"),
+        Model::Memory(_) => b.text("learned"),
+        Model::Graph(_) => b.text("discovered"),
+        _ => if automatic {
+            b.text("auto");
+        } else {
+            b.text("bit-tree");
+        },
+    }
+}
+
+/// The entries that depend on the kind of the model.
+fn particular(e: &mut Entries, m: &Model, search: &Option<Report>, used: &mut [bool]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    match m {
+        Model::Numeric { model, columns, inputs, output } => {
+            let mut name = Buffer::new();
+            put_searched(&search, &mut name);
+            add_text(&mut e, "family", &name.data)?;
+            scalars(&mut e, &model, &columns, &mut used)
+        }
+        Model::BitTree(f) => trees(&mut e, &f, &mut used),
+        Model::Graph(g) => graph(&mut e, &g, &mut used),
+        Model::Expansion(x) => expansion(&mut e, &x, &mut used),
+        Model::Program(x) => program(&mut e, &x, &mut used),
+        Model::Ranked(x) => {
+            report_search(&mut e, x.stats)?;
+            match x.coverage {
+                Some(c) => {
+                    report_checks(&mut e, c, &x.probe_digest, x.probe_count)?;
+                }
+                None => {}
+            }
+            program(&mut e, &x.program, &mut used)
+        }
+        Model::Memory(x) => memory(&mut e, &x, &mut used),
+    }
+}
+
+fn collected(
+    l: &Layout,
+    names: &[Vec<u8>],
+    m: &Model,
+    search: &Option<Report>,
+    samples: usize,
+) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut used: Vec<bool> = vec_new();
+    let mut bits: u64 = 0;
+    for i in 0..l.widths.len() {
+        push(&mut used, false)?;
+        bits = bits +% l.widths[i] as u64;
+    }
+    let mut e = none();
+    particular(&mut e, &m, &search, &mut used)?;
+    let active = columns(&used)?;
+    let list = numbers(&active)?;
+    add(&mut e, "active_columns", list)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_list(&mut b, active.len());
+    joined(&mut out, b)?;
+    let count = active.len();
+    for i in 0..count
+        invariant count == active.len()
+    {
+        let mut b = Buffer::new();
+        let k = active[i];
+        if k < names.len() {
+            put_text(&mut b, &names[k]);
+        } else {
+            put_null(&mut b);
+        }
+        joined(&mut out, b)?;
+    }
+    add(&mut e, "active_features", long(out))?;
+    let mut automatic = false;
+    match search {
+        Some(r) => {
+            automatic = true;
+            searched(&mut e, &r)?;
+        }
+        None => add_uint(&mut e, "training_rows", samples as u64)?,
+    }
+    let mut b = Buffer::new();
+    architecture(&m, automatic, &mut b);
+    add_text(&mut e, "architecture", &b.data)?;
+    add_uint(&mut e, "max_error", 0)?;
+    add_uint(&mut e, "observations", (samples +% asked(&m)) as u64)?;
+    add_uint(&mut e, "scalar_coordinates", l.widths.len() as u64)?;
+    add_uint(&mut e, "input_bits", bits)?;
+    add_uint(&mut e, "output_bits", l.answer as u64)?;
+    Ok(e)
+}
+
+pub fn put_record_model(
+    l: &Layout,
+    names: &[Vec<u8>],
+    m: &Model,
+    search: &Option<Report>,
+    samples: usize,
+    b: &mut Buffer,
+) {
+    let made = collected(&l, &names, &m, &search, samples);
+    match made {
+        Ok(e) => put_entries(&e, &mut b),
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+pub fn put_record_family(m: &Model, search: &Option<Report>, b: &mut Buffer) {
+    match m {
+        Model::Numeric { model, columns, inputs, output } => {
+            put_searched(&search, &mut b);
+            match divisor(&model) {
+                Some(d) => if d >= 0 {
+                    b.text(" with divisor ");
+                    b.sint(d);
+                },
+                None => {}
+            }
+        }
+        Model::BitTree(_) => b.text("bit-tree"),
+        Model::Graph(_) => b.text("graph"),
+        Model::Expansion(_) => b.text("numeric-expansion"),
+        Model::Program(_) => b.text("program"),
+        Model::Ranked(_) => b.text("program"),
+        Model::Memory(_) => b.text("memory"),
+    }
+}
+
+/// Append the family of the selected trial.
+fn put_searched(search: &Option<Report>, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match search {
+        Some(r) => if r.selected < r.trials.len() {
+            let mut name = Buffer::new();
+            r.trials[r.selected].family.name(&mut name);
+            b.text(&name.data);
+        },
+        None => b.text("model"),
+    }
+}

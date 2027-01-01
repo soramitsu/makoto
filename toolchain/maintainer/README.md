@@ -38,7 +38,7 @@ sh toolchain/maintainer/websocket-test.sh "$BIN/makoto-seed" "$BIN/makoto-checke
 
 The [Kasumi client](kasumi-package-test.sh) runs offline against the
 current source closure. It checks 43 modules, 43 specification files
-and seven proof files, runs 22 tests and checks 1,031 proposals. A
+and five proof files, runs 22 tests and checks 1,034 proposals. A
 separate executable exercises the public client API in both modes.
 Set `OPENSSL_PREFIX` when OpenSSL is outside the compiler search path.
 
@@ -175,7 +175,7 @@ production dependencies, update export pins or prove the libraries.
   implementation](locale/) implements only the interface exercised by
   `ue_language`. It has its own identity. Its rules come from the local
   `ue_language.spec.mkt` and the reference models in
-  `libraries/serde_urlencoded/conformance/compare.py`. The
+  `libraries/serde_urlencoded/conformance/reference`. The
   [language fixture](locale-test.sh) first checks refusal without that
   sibling. It copies the implementation inside the isolated directory and
   runs 17 checks with the original consumer and language parser.
@@ -380,7 +380,7 @@ without a remote endpoint.
 The [Actix transport client](actix-transport-test.sh) adds socket
 types and a retained server to the server tests. The [full Actix
 test](actix-package-test.sh) checks 26 locked modules, binary output
-from 17 offline tests and 482 checked proposals. A separate client
+from 17 offline tests and 490 checked proposals. A separate client
 exercises connection state and HTTP parsing. Use the same OpenSSL
 settings as the [local transport tests](#local-transport-tests).
 

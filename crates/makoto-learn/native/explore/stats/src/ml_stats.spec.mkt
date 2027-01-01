@@ -1,0 +1,117 @@
+use ml_error::Error;
+
+/// What all statistics packages share: how missing values are treated, which of two estimates is
+/// meant, and the smallest and largest value.
+///
+/// Functions come in pairs. `f(xs)` takes finite data and answers `Error::Domain` when an
+/// element is a NaN or an infinity. `f_present(xs)` takes a NaN as a missing value. It computes
+/// exactly what `f` computes from the other values in their order, and it reports how many
+/// values it used and how many were missing. An infinity stays an error there, because it is a
+/// value and not a gap. Both answer `Error::Domain` when too few values remain for the statistic
+/// to be defined, which includes no values at all.
+///
+/// A number comes back from `f_present` as a `Present` and a vector as a `PresentValues`. A
+/// result that is a record has the fields `used` and `missing` itself, and `f` sets them too.
+
+/// A number computed from the values that are not missing.
+#[derive(Copy)]
+pub struct Present {
+    pub value: f64,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// A vector computed from the values that are not missing.
+pub struct PresentValues {
+    pub values: Vec<f64>,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// Whether the data are a sample or everything there is. A function with this argument says what
+/// it computes for each.
+#[derive(Copy)]
+pub enum Estimate {
+    /// The usual estimate of the population's value: the divisor `n - 1` for a variance, and
+    /// the bias-corrected forms of skewness and kurtosis.
+    Sample,
+    /// The value of the statistic for the data themselves, with the divisor `n`.
+    Population,
+}
+
+/// The smallest and the largest value. A zero is positive in both.
+#[derive(Copy)]
+pub struct Extent {
+    pub low: f64,
+    pub high: f64,
+}
+
+/// The extent of finite data. This is the pass that checks the data for most functions here.
+pub fn extent(xs: &[f64]) -> Result<Extent, Error>;
+
+/// The values of `xs` that are not NaN, in their order. `Error::Domain` for an infinity. No
+/// values at all are not an error here.
+pub fn present(xs: &[f64]) -> Result<PresentValues, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.used == p.values.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => p.used <= xs.len(),
+        Err(_) => true,
+    };
+
+/// Copy the values of `xs` that are not NaN to the front of `out` and return their number.
+/// `out` must be at least as long as `xs`, or the result is `Error::Shape`. With it the
+/// functions that work in place serve data with missing values without an allocation.
+pub fn gather(xs: &[f64], out: &mut [f64]) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures match result {
+        Ok(n) => n <= out.len(),
+        Err(_) => true,
+    };
+
+/// The pairs `(xs[i], ys[i])` in which neither number is missing, as two vectors of the same
+/// length.
+pub struct PresentPairs {
+    pub first: Vec<f64>,
+    pub second: Vec<f64>,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// The pairs without a NaN, in their order. `Error::Shape` when the lengths differ and
+/// `Error::Domain` for an infinity.
+pub fn present_pairs(xs: &[f64], ys: &[f64]) -> Result<PresentPairs, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.first.len() == p.used,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => p.second.len() == p.used,
+        Err(_) => true,
+    };
+
+/// `value` with the counts of `p`.
+pub fn noted(value: f64, p: &PresentValues) -> Present;
+
+/// The smallest value.
+pub fn minimum(xs: &[f64]) -> Result<f64, Error>;
+
+pub fn minimum_present(xs: &[f64]) -> Result<Present, Error>
+    uses alloc;
+
+/// The largest value.
+pub fn maximum(xs: &[f64]) -> Result<f64, Error>;
+
+pub fn maximum_present(xs: &[f64]) -> Result<Present, Error>
+    uses alloc;
+
+/// The largest value less the smallest, rounded once. Infinite when that exceeds the largest
+/// number.
+pub fn range(xs: &[f64]) -> Result<f64, Error>;
+
+pub fn range_present(xs: &[f64]) -> Result<Present, Error>
+    uses alloc;

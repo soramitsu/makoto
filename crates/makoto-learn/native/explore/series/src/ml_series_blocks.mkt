@@ -1,0 +1,107 @@
+use ml_real::NAN;
+use ml_series::magnitude;
+use ml_series_parts::{Task, fold, task};
+use ml_stats::gather;
+use ml_stats_quantile::{Method, quantile_in_place};
+use ml_vec::{filled, push};
+
+pub fn blocks(size: usize) -> Blocks {
+    Blocks { size: size, offset: 0, least: size }
+}
+
+/// The quantile of the values in a block, for which `own` has room.
+fn quantile_of(block: &[f64], least: usize, p: f64, own: &mut [f64]) -> Result<f64, Error>
+    ensures own.len() == old(own).len()
+{
+    let n = gather(&block, &mut own)?;
+    if n == 0 || n < least {
+        return Ok(NAN);
+    }
+    quantile_in_place(&mut own[0..n], p, Method::Linear)
+}
+
+fn measure_of(block: &[f64], t: Task, own: &mut [f64]) -> Result<f64, Error>
+    ensures own.len() == old(own).len()
+{
+    match t.measure {
+        Measure::Median => quantile_of(&block, t.least, 0.5, &mut own),
+        Measure::Quantile(p) => quantile_of(&block, t.least, p, &mut own),
+        _ => Ok(fold(&block, t)),
+    }
+}
+
+/// Whether a probability of the measure is one.
+fn sound(m: Measure) -> bool {
+    match m {
+        Measure::Quantile(p) => p >= 0.0 && p <= 1.0,
+        _ => true,
+    }
+}
+
+pub fn aggregate(xs: &[f64], b: Blocks, m: Measure) -> Result<Vec<f64>, Error> {
+    let t = task(m, b.least, magnitude(&xs)?);
+    if b.size == 0 || b.offset >= b.size || !sound(m) {
+        return Err(Error::Domain);
+    }
+    let n = xs.len();
+    let mut own = filled(if b.size < n { b.size } else { n }, 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    let mut start: usize = 0;
+    let mut room = b.size - b.offset;
+    while start < n
+        decreases n - start
+    {
+        let end = if room > 0 && room < n - start { start + room } else { n };
+        let v = measure_of(&xs[start..end], t, &mut own)?;
+        push(&mut out, v)?;
+        start = end;
+        room = b.size;
+    }
+    Ok(out)
+}
+
+/// Copy every `period`-th value from `start` on, and return their number.
+fn pick(xs: &[f64], start: usize, period: usize, own: &mut [f64]) -> usize
+    requires period > 0
+    ensures own.len() == old(own).len()
+    ensures result <= own.len()
+{
+    let mut count: usize = 0;
+    let mut i = start;
+    while i < xs.len() && count < own.len()
+        invariant own.len() == old(own).len()
+        invariant count <= own.len()
+        decreases own.len() - count
+    {
+        own[count] = xs[i];
+        count = count + 1;
+        i = if period < xs.len() - i { i + period } else { xs.len() };
+    }
+    count
+}
+
+pub fn by_place(xs: &[f64], period: usize, least: usize, m: Measure) -> Result<Vec<f64>, Error> {
+    let t = task(m, least, magnitude(&xs)?);
+    if period == 0 || period > xs.len() || !sound(m) {
+        return Err(Error::Domain);
+    }
+    let most = xs.len() / period +% 1;
+    let mut row = filled(most, 0.0)?;
+    let mut own = filled(most, 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    for start in 0..period {
+        let count = pick(&xs, start, period, &mut row);
+        let v = place_of(&row, count, t, &mut own)?;
+        push(&mut out, v)?;
+    }
+    Ok(out)
+}
+
+fn place_of(row: &[f64], count: usize, t: Task, own: &mut [f64]) -> Result<f64, Error>
+    ensures own.len() == old(own).len()
+{
+    if count > row.len() {
+        return Err(Error::Shape);
+    }
+    measure_of(&row[0..count], t, &mut own)
+}

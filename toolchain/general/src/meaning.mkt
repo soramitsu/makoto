@@ -1,0 +1,272 @@
+use arena::get;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+
+// What a path in an expression or a pattern denotes. The answer is one of
+// the sorts below. TARGET is the item, the variant or the variable, and
+// TARGET_TYPE the type that the path went through.
+
+pub const LOCAL: usize = 1;
+pub const CONSTANT: usize = 2;
+pub const VARIANT: usize = 3;
+pub const FUNCTION: usize = 4;
+pub const LIMIT: usize = 5;
+pub const SIZE: usize = 6;
+pub const RECORD: usize = 7;
+pub const EMPTY: usize = 8;
+pub const BUILT_IN: usize = 9;
+
+fn answer(m: &mut [usize], sort: usize, target: usize, through: usize) -> usize {
+    set_global(&mut m, arena::TARGET, target);
+    set_global(&mut m, arena::TARGET_TYPE, through);
+    return sort;
+}
+
+// The member of a trait or of a trait that it extends.
+fn inherited(m: &[usize], of: usize, name: usize, fuel: usize) -> usize decreases fuel {
+    if fuel == 0 || of == 0 { return 0; }
+    let own: usize = names::find(&m, of, name);
+    if own != 0 { return own; }
+    let mut bound: usize = tree::first(&m, tree::second(&m, get(&m, of, names::NODE)));
+    let mut left: usize = 256;
+    while bound != 0 && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let found: usize = inherited(&m, get(&m, bound, tree::TYPE), name, fuel - 1);
+        if found != 0 { return found; }
+        bound = tree::next(&m, bound);
+    }
+    return 0;
+}
+
+// Whether a trait is another one or extends it.
+fn extends(m: &[usize], of: usize, wanted: usize, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 || of == 0 { return false; }
+    if of == wanted { return true; }
+    let mut bound: usize = tree::first(&m, tree::second(&m, get(&m, of, names::NODE)));
+    let mut left: usize = 256;
+    while bound != 0 && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let found: bool = extends(&m, get(&m, bound, tree::TYPE), wanted, fuel - 1);
+        if found { return true; }
+        bound = tree::next(&m, bound);
+    }
+    return false;
+}
+
+// The bounds of a type parameter. `Self` in a trait has the trait itself,
+// which `through` returns.
+fn bounds(m: &[usize], param: usize) -> usize {
+    let item: usize = get(&m, param, types::A);
+    let name: usize = get(&m, param, types::B);
+    return tree::first(&m, scope::declared(&m, item, name));
+}
+
+fn itself(m: &[usize], param: usize) -> usize {
+    let item: usize = get(&m, param, types::A);
+    if get(&m, item, names::KIND) == tree::TRAIT && get(&m, item, names::TYPE) == param { return item; }
+    return 0;
+}
+
+// Whether a type has the trait: an implementation for a type of the program,
+// a bound for a parameter.
+pub fn satisfies(m: &[usize], t: usize, wanted: usize) -> bool {
+    let at: usize = types::resolve(&m, t);
+    if get(&m, at, types::TAG) != types::PARAM { return names::find(&m, wanted, at) != 0; }
+    let own: bool = extends(&m, itself(&m, at), wanted, 64);
+    if own { return true; }
+    let mut bound: usize = bounds(&m, at);
+    let mut fuel: usize = 256;
+    while bound != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let found: bool = extends(&m, get(&m, bound, tree::TYPE), wanted, 64);
+        if found { return true; }
+        bound = tree::next(&m, bound);
+    }
+    return false;
+}
+
+fn of_parameter(m: &[usize], param: usize, name: usize) -> usize {
+    let own: usize = inherited(&m, itself(&m, param), name, 64);
+    if own != 0 { return own; }
+    let mut bound: usize = bounds(&m, param);
+    let mut fuel: usize = 256;
+    while bound != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let found: usize = inherited(&m, get(&m, bound, tree::TYPE), name, 64);
+        if found != 0 { return found; }
+        bound = tree::next(&m, bound);
+    }
+    return 0;
+}
+
+// The member that an implementation of some trait gives to a type. A body
+// that the trait itself provides counts when the implementation has none.
+fn implemented(m: &[usize], t: usize, name: usize) -> usize {
+    let mut of: usize = global(&m, arena::TRAITS);
+    let mut fuel: usize = m.len();
+    while of != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let given: usize = names::find(&m, of, t);
+        if given != 0 {
+            let member: usize = names::find(&m, given, name);
+            if member != 0 { return member; }
+            let default: usize = names::find(&m, of, name);
+            if default != 0 { return default; }
+        }
+        of = get(&m, of, names::USES);
+    }
+    return 0;
+}
+
+// The function `name` that belongs to a type: one of its own first, then one
+// of a trait.
+pub fn associated(m: &mut [usize], t: usize, name: usize, node: usize) -> usize {
+    let at: usize = types::resolve(&m, t);
+    let tag: usize = get(&m, at, types::TAG);
+    let mut found: usize = 0;
+    if tag == types::PARAM {
+        found = of_parameter(&m, at, name);
+    } else {
+        if tag == types::DATA {
+            found = names::find(&m, get(&m, at, types::A), name);
+            let near: bool = get(&m, found, names::MODULE) == global(&m, arena::HOME);
+            if found != 0 && !near && !tree::has(get(&m, found, names::FLAGS), tree::PUBLIC) { blame(&mut m, faults::PRIVATE, node); }
+        }
+        if found == 0 { found = implemented(&m, at, name); }
+    }
+    if found == 0 { blame(&mut m, faults::UNKNOWN, node); return 0; }
+    return answer(&mut m, FUNCTION, found, at);
+}
+
+// The VARIANT node with a name in an enumeration, or zero.
+pub fn variant(m: &[usize], item: usize, name: usize) -> usize {
+    let mut node: usize = tree::second(&m, get(&m, item, names::NODE));
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, node, tree::B) == name { return node; }
+        node = tree::next(&m, node);
+    }
+    return 0;
+}
+
+fn direct(m: &mut [usize], item: usize, node: usize) -> usize {
+    let kind: usize = get(&m, item, names::KIND);
+    if kind == tree::CONST { return answer(&mut m, CONSTANT, item, 0); }
+    if kind == tree::STRUCT { return answer(&mut m, RECORD, item, 0); }
+    if kind == tree::FN || kind == tree::SPEC_FN || kind == tree::LEMMA || kind == tree::AXIOM {
+        return answer(&mut m, FUNCTION, item, 0);
+    }
+    blame(&mut m, if item == 0 { faults::UNKNOWN } else { faults::KIND }, node);
+    return 0;
+}
+
+// `Some`, `None`, `Ok` and `Err` need no enumeration in front of them.
+fn known(m: &mut [usize], word: usize) -> usize {
+    let mut owner: usize = 0;
+    if word == words::SOME || word == words::NONE { owner = words::OPTION; }
+    if word == words::OK || word == words::ERR { owner = words::RESULT_TYPE; }
+    if owner == 0 { return 0; }
+    let core: usize = scanner::word_name(&m, words::CORE);
+    let item: usize = names::find(&m, core, scanner::word_name(&m, owner));
+    let found: usize = variant(&m, item, scanner::word_name(&m, word));
+    return answer(&mut m, VARIANT, found, 0);
+}
+
+// A variable does not hide a function from a call: there are no variables
+// that can be called.
+fn alone(m: &mut Vec<usize>, node: usize, name: usize) -> usize uses alloc {
+    let bound: usize = local::find(&m, name);
+    let up: usize = tree::up(&m, node);
+    let called: bool = tree::kind(&m, up) == tree::CALL && tree::first(&m, up) == node;
+    if bound != 0 && !called { return answer(&mut m, LOCAL, bound, 0); }
+    let word: usize = get(&m, name, scanner::CODE);
+    if word >= words::SOME && word <= words::ERR { return known(&mut m, word); }
+    let param: usize = scope::parameter(&mut m, name);
+    if param != 0 {
+        if get(&m, global(&m, arena::PARAMETER), tree::A) != 1 { blame(&mut m, faults::KIND, node); }
+        return answer(&mut m, SIZE, param, 0);
+    }
+    if word == words::SELF_TYPE && types::tag(&m, global(&m, arena::OWN)) == types::DATA {
+        let mine: usize = global(&m, arena::OWN);
+        let part1: usize = types::first(&m, mine);
+        return answer(&mut m, RECORD, part1, mine);
+    }
+    let item: usize = scope::path(&mut m, node);
+    return direct(&mut m, item, node);
+}
+
+// `T::name` for a type `T` that is already known.
+fn through(m: &mut [usize], t: usize, name: usize, node: usize) -> usize {
+    let word: usize = get(&m, name, scanner::CODE);
+    let at: usize = types::base(&m, t);
+    let tag: usize = get(&m, at, types::TAG);
+    if (word == words::MIN || word == words::MAX) && types::machine(tag) {
+        return answer(&mut m, LIMIT, if word == words::MAX { 1 } else { 0 }, at);
+    }
+    if tag == types::DATA {
+        let found: usize = variant(&m, get(&m, at, types::A), name);
+        if get(&m, get(&m, at, types::A), names::KIND) == tree::ENUM && found != 0 { return answer(&mut m, VARIANT, found, at); }
+    }
+    return associated(&mut m, t, name, node);
+}
+
+fn member(m: &mut Vec<usize>, node: usize, item: usize, name: usize) -> usize uses alloc {
+    let kind: usize = get(&m, item, names::KIND);
+    if kind == tree::ENUM {
+        let found: usize = variant(&m, item, name);
+        if found != 0 { return answer(&mut m, VARIANT, found, 0); }
+    }
+    if kind == tree::ALIAS {
+        let part1: usize = get(&m, item, names::TYPE);
+        return through(&mut m, part1, name, node);
+    }
+    if kind == tree::TRAIT {
+        let found: usize = inherited(&m, item, name, 64);
+        let token: usize = get(&m, node, tree::AT);
+        let any: usize = types::variable(&mut m, types::ANY, token);
+        if found == 0 { blame(&mut m, faults::UNKNOWN, node); }
+        return answer(&mut m, FUNCTION, found, any);
+    }
+    if kind != tree::STRUCT && kind != tree::ENUM { blame(&mut m, if item == 0 { faults::UNKNOWN } else { faults::KIND }, node); return 0; }
+    if scope::generic_count(&m, item) != 0 { blame(&mut m, faults::UNSUPPORTED, node); return 0; }
+    let whole: usize = types::make(&mut m, types::DATA, item, 0);
+    return associated(&mut m, whole, name, node);
+}
+
+// The sort of a path, or zero after a fault.
+pub fn of(m: &mut Vec<usize>, node: usize) -> usize {
+    let a: usize = get(&m, node, tree::A);
+    let b: usize = get(&m, node, tree::B);
+    let c: usize = get(&m, node, tree::C);
+    if b == 0 { return alone(&mut m, node, a); }
+    let word: usize = get(&m, a, scanner::CODE);
+    let own: bool = names::leads(&m, global(&m, arena::HOME), a);
+    if c == 0 && !own {
+        if word == words::SEQ && get(&m, b, scanner::CODE) == words::EMPTY { return answer(&mut m, EMPTY, 0, 0); }
+        let mut t: usize = 0;
+        let plain: usize = types::named(word);
+        if plain != 0 { t = types::scalar(&mut m, plain); }
+        if word == words::SELF_TYPE { t = global(&m, arena::OWN); }
+        if t == 0 { t = scope::parameter(&mut m, a); }
+        if t != 0 { return through(&mut m, t, b, node); }
+    }
+    let item: usize = scope::path(&mut m, node);
+    let used: usize = global(&m, arena::SEGMENTS);
+    if used == 2 && c == 0 { return direct(&mut m, item, node); }
+    if used == 1 && c != 0 { blame(&mut m, faults::KIND, node); return 0; }
+    return member(&mut m, node, item, if used == 2 { c } else { b });
+}

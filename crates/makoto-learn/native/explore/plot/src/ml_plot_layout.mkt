@@ -1,0 +1,333 @@
+use ml_geometry::Rect;
+use ml_label::{Anchor, Baseline, Label};
+use ml_plot::Panel;
+use ml_plot_cell::cell_in;
+use ml_plot_rim::{Rim, Track, near_side, rim};
+use ml_plot_names::broken_in;
+use ml_plot_plan::{Role, duplicate, straight_spot, thick, write};
+use ml_plot_theme::{Theme, heavy};
+use ml_plot_ticks::fall;
+use ml_real::max;
+use ml_vec::{filled, push};
+
+/// The room around the plots of all columns and rows.
+struct Tracks {
+    cols: Vec<Track>,
+    rows: Vec<Track>,
+}
+
+fn none() -> Track {
+    Track { deep: 0.0, name: 0.0, other: 0.0, far: 0.0 }
+}
+
+/// The greater of all parts.
+fn larger(a: Track, b: Track) -> Track {
+    Track {
+        deep: max(a.deep, b.deep),
+        name: max(a.name, b.name),
+        other: max(a.other, b.other),
+        far: max(a.far, b.far),
+    }
+}
+
+fn cleared(n: usize) -> Result<Vec<Track>, Error>
+    uses alloc
+{
+    let mut out: Vec<Track> = vec_new();
+    let low = Track { deep: 0.0, name: -1e300, other: 0.0, far: 0.0 };
+    for i in 0..n {
+        push(&mut out, low)?;
+    }
+    Ok(out)
+}
+
+/// The space between two columns, and between two rows.
+fn space(t: &Theme, rows: bool) -> f64 {
+    if rows { 1.2 * t.size } else { 1.5 * t.size }
+}
+
+fn track(all: &[Track], i: usize) -> Track {
+    if i < all.len() { all[i] } else { none() }
+}
+
+/// The length of the plots along one direction, when their tracks and spaces are taken away.
+fn plot_length(all: &[Track], room: f64, gap: f64) -> f64 {
+    let mut left = room;
+    for i in 0..all.len() {
+        left = left - near_side(all[i]) - all[i].far;
+        if i > 0 {
+            left = left - gap;
+        }
+    }
+    left / all.len() as% f64
+}
+
+/// Two ends of a plot.
+#[derive(Copy)]
+struct Stretch {
+    from: f64,
+    to: f64,
+}
+
+/// The ends of a plot that covers `count` tracks from `first` on. Columns are counted from the left, where
+/// the axis is, and rows from the top, where it is not.
+fn stretch(all: &[Track], first: usize, count: usize, long: f64, gap: f64, rows: bool) -> Stretch {
+    let mut at: f64 = 0.0;
+    let mut out = Stretch { from: 0.0, to: long };
+    for i in 0..all.len() {
+        let before = if rows { all[i].far } else { near_side(all[i]) };
+        let after = if rows { near_side(all[i]) } else { all[i].far };
+        at = at + before;
+        if i == first {
+            out.from = at;
+        }
+        at = at + long;
+        if i >= first && i < first +% count {
+            out.to = at;
+        }
+        at = at + after + gap;
+    }
+    out
+}
+
+/// The rooms for the plots of all panels, below `top`.
+fn rooms(t: &Theme, panels: &[Panel], tracks: &Tracks, top: f64) -> Result<Vec<Rect>, Error>
+    uses alloc
+{
+    let mut out: Vec<Rect> = vec_new();
+    let wide = plot_length(&tracks.cols, t.width - 2.0 * t.margin, space(&t, false));
+    let high = plot_length(&tracks.rows, top - t.margin, space(&t, true));
+    if !(wide >= 2.0 * t.small) || !(high >= 2.0 * t.small) {
+        return Err(Error::Limit);
+    }
+    for i in 0..panels.len() {
+        let across = stretch(
+            &tracks.cols,
+            panels[i].col,
+            panels[i].cols,
+            wide,
+            space(&t, false),
+            false,
+        );
+        let down = stretch(
+            &tracks.rows,
+            panels[i].row,
+            panels[i].rows,
+            high,
+            space(&t, true),
+            true,
+        );
+        push(
+            &mut out,
+            Rect {
+                left: t.margin + across.from,
+                right: t.margin + across.to,
+                top: top - down.from,
+                bottom: top - down.to,
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// The tracks that the cells need.
+fn wanted(f: &Figure, needs: &[Need], cells: &[Cell], rooms: &[Rect], tracks: &Tracks) -> Result<
+    Tracks,
+    Error,
+>
+    uses alloc
+{
+    let mut out = Tracks { cols: cleared(f.cols)?, rows: cleared(f.rows)? };
+    for i in 0..cells.len() {
+        if i < needs.len() && i < rooms.len() && i < f.panels.len() {
+            let at = rim_at(&tracks, &f.panels, i);
+            let r = rim(&f, &cells[i], &needs[i], rooms[i], at);
+            // What is under or left of a panel belongs to the track where its axis stands.
+            let last: usize = f.panels[i].row +% f.panels[i].rows -% 1;
+            let right: usize = f.panels[i].col +% f.panels[i].cols -% 1;
+            raise(
+                &mut out.cols,
+                f.panels[i].col,
+                Track { deep: r.col.deep, name: r.col.name, other: r.col.other, far: 0.0 },
+            );
+            raise(&mut out.cols, right, only_far(r.col.far));
+            raise(
+                &mut out.rows,
+                last,
+                Track { deep: r.row.deep, name: r.row.name, other: r.row.other, far: 0.0 },
+            );
+            raise(&mut out.rows, f.panels[i].row, only_far(r.row.far));
+        }
+    }
+    Ok(out)
+}
+
+fn only_far(x: f64) -> Track {
+    Track { deep: 0.0, name: -1e300, other: 0.0, far: x }
+}
+
+fn raise(all: &mut [Track], i: usize, t: Track) {
+    if i < all.len() {
+        all[i] = larger(all[i], t);
+    }
+}
+
+/// The tracks around a panel.
+fn rim_at(tracks: &Tracks, panels: &[Panel], i: usize) -> Rim {
+    if i >= panels.len() {
+        return Rim { col: none(), row: none() };
+    }
+    let mut col = track(&tracks.cols, panels[i].col);
+    let mut row = track(&tracks.rows, panels[i].row +% panels[i].rows -% 1);
+    col.far = track(&tracks.cols, panels[i].col +% panels[i].cols -% 1).far;
+    row.far = track(&tracks.rows, panels[i].row).far;
+    Rim { col: col, row: row }
+}
+
+/// Whether tracks have the room that is wanted, and not much more.
+fn agree(have: &[Track], want: &[Track], exact: bool) -> bool {
+    if have.len() != want.len() {
+        return false;
+    }
+    let mut good = true;
+    for i in 0..have.len() {
+        let a = have[i];
+        let b = want[i];
+        let near = near_side(a) - near_side(b);
+        let far = a.far - b.far;
+        let deep = a.deep - b.deep;
+        if !(near >= -1e-6) || !(far >= -1e-6) || !(deep >= -1e-6) {
+            good = false;
+        }
+        if exact && (near > 0.25 || far > 0.25 || deep > 0.25) {
+            good = false;
+        }
+    }
+    good
+}
+
+fn grown(have: &[Track], want: &[Track]) -> Result<Vec<Track>, Error>
+    uses alloc
+{
+    let mut out: Vec<Track> = vec_new();
+    for i in 0..have.len() {
+        let w = track(&want, i);
+        push(
+            &mut out,
+            Track {
+                deep: raised(have[i].deep, w.deep),
+                name: raised(have[i].name, w.name),
+                other: raised(have[i].other, w.other),
+                far: raised(have[i].far, w.far),
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// More than what is missing: a text that is wider than its plot needs further room when all plots of the
+/// row have become narrower, and would come to its end by ever smaller steps.
+fn raised(have: f64, want: f64) -> f64 {
+    if want > have { have + 1.5 * (want - have) + 0.05 } else { have }
+}
+
+pub fn layout(f: &Figure, needs: &[Need], keys: &[Key]) -> Result<Layout, Error> {
+    let none: Vec<Loaded> = vec_new();
+    layout_in(&none, &f, &needs, &keys)
+}
+
+pub fn layout_in(fonts: &[Loaded], f: &Figure, needs: &[Need], keys: &[Key]) -> Result<
+    Layout,
+    Error,
+> {
+    let t = f.theme;
+    let mut top = t.height - t.margin;
+    let heading = headed(&fonts, &f, top)?;
+    if heading.len() > 0 {
+        top = heading[heading.len() - 1].spot.at.y
+            - heading[heading.len() - 1].label.descent
+            - 0.8 * t.size;
+    }
+    let mut tracks = Tracks { cols: cleared(f.cols)?, rows: cleared(f.rows)? };
+    let first = guess(&t);
+    for i in 0..f.cols {
+        raise(&mut tracks.cols, i, first);
+    }
+    for i in 0..f.rows {
+        raise(&mut tracks.rows, i, first);
+    }
+    for pass in 0..40u32 {
+        let places = rooms(&t, &f.panels, &tracks, top)?;
+        let cells = all_cells(&fonts, &f, &needs, &keys, &tracks, &places)?;
+        let want = wanted(&f, &needs, &cells, &places, &tracks)?;
+        let early = pass < 4;
+        if agree(&tracks.cols, &want.cols, early) && agree(&tracks.rows, &want.rows, early) {
+            return Ok(Layout { cells: cells, heading: heading });
+        }
+        if early {
+            tracks = want;
+        } else {
+            // From here on the room only grows, so that this ends.
+            let cols = grown(&tracks.cols, &want.cols)?;
+            let rows = grown(&tracks.rows, &want.rows)?;
+            tracks = Tracks { cols: cols, rows: rows };
+        }
+    }
+    Err(Error::Limit)
+}
+
+/// The room around a usual panel, to begin with.
+fn guess(t: &Theme) -> Track {
+    Track { deep: 2.0 * t.small, name: 1.5 * t.size, other: 0.0, far: 0.5 * t.size }
+}
+
+fn all_cells(
+    fonts: &[Loaded],
+    f: &Figure,
+    needs: &[Need],
+    keys: &[Key],
+    tracks: &Tracks,
+    places: &[Rect],
+) -> Result<Vec<Cell>, Error>
+    uses alloc
+{
+    let mut out: Vec<Cell> = vec_new();
+    for i in 0..f.panels.len() {
+        if i < places.len() && i < keys.len() {
+            let at = rim_at(&tracks, &f.panels, i);
+            push(&mut out, cell_in(&fonts, &f, i, &needs, &keys[i], places[i], at, &places)?)?;
+        }
+    }
+    Ok(out)
+}
+
+fn headed(fonts: &[Loaded], f: &Figure, top: f64) -> Result<Vec<Written>, Error>
+    uses alloc
+{
+    let t = f.theme;
+    let mut out: Vec<Written> = vec_new();
+    if f.heading.len() == 0 {
+        return Ok(out);
+    }
+    let lines = broken_in(
+        &fonts,
+        &f.heading,
+        heavy(&t),
+        1.1 * t.size,
+        t.width - 2.0 * t.margin,
+        4,
+    )?;
+    put_lines(&mut out, &lines, &t, top)?;
+    Ok(out)
+}
+
+fn put_lines(out: &mut Vec<Written>, lines: &[Label], t: &Theme, top: f64) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..lines.len() {
+        let y = top - lines[0].ascent - fall(&lines, 0, i, 1.1 * t.size);
+        let spot = straight_spot(t.margin, y, Anchor::Left, Baseline::Base);
+        write(&mut out, Role::Heading, duplicate(&lines[i])?, spot)?;
+    }
+    Ok(())
+}

@@ -1,0 +1,77 @@
+use ml_eigen::Values;
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_qr::least_of;
+
+/// The singular value decomposition of a matrix of any shape, `A = U D V^T`, with `m` rows, `n`
+/// columns and `k` the smaller of the two.
+///
+/// 1. A matrix with more columns than rows is transposed. The matrix is multiplied by the power
+///    of two that brings its largest element to at least 1/2 and below 1.
+/// 2. `ml_reflect::reduce` factors it as `Q R`, also when it is square.
+/// 3. `ml_bidiagonal::reduce` turns `R` into a bidiagonal matrix, and
+///    `ml_bidiagonal::diagonalize` finds its singular values.
+/// 4. The values are put in falling order. Equal ones keep the order in which the iteration left
+///    them. Each column of `V` gets the sign that `ml_linalg::points_down` asks for, and the
+///    column of `U` changes with it.
+///
+/// The result is exact for a matrix that differs from `A` by a small multiple of `m 2^-53` times
+/// its norm. So the error of every singular value is a small multiple of `2^-53` times the
+/// largest one, and values below that are noise: they show that the rank is smaller, not by how
+/// much the matrix misses it. The columns of `U` and `V` are orthonormal also where the values
+/// are zero, but they are arbitrary there.
+///
+/// `Error::Domain` for an infinity or a NaN in the matrix, and when a singular value overflows.
+
+pub struct Svd {
+    /// `m` rows and `k` columns.
+    pub u: Matrix,
+    /// The `k` singular values, the largest first. None is negative.
+    pub values: Vec<f64>,
+    /// `n` rows and `k` columns. The columns are the principal directions of the rows of `A`.
+    pub v: Matrix,
+    /// The sweeps of the iteration.
+    pub iterations: usize,
+    /// False when the iteration stopped at its limit. Then the values are approximations.
+    pub converged: bool,
+    /// The norm of what the iteration left beside the diagonal, relative to that of the matrix.
+    /// 0 when it converged.
+    pub off_diagonal: f64,
+}
+
+/// `s` fits a matrix with `m` rows and `n` columns. There are `s.values.len()` values.
+pub spec fn thin(s: Svd, m: int, n: int) -> bool {
+    shaped(s.u, m, s.values.len())
+        && shaped(s.v, n, s.values.len())
+        && least_of(s.values.len(), m, n)
+}
+
+/// The thin decomposition.
+pub fn decompose(a: &Matrix) -> Result<Svd, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => thin(r, a.rows as int, a.cols as int),
+        Err(_) => true,
+    };
+
+/// The singular values alone, to the same bits.
+pub fn values(a: &Matrix) -> Result<Values, Error>
+    uses alloc;
+
+/// The number of leading values above `tolerance` times the first one. With
+/// `ml_linalg::rank_tolerance(m, n)` this is the usual numerical rank.
+pub fn rank(values: &[f64], tolerance: f64) -> usize
+    ensures result <= values.len();
+
+/// The Moore-Penrose inverse, `V D^+ U^T`, with `n` rows and `m` columns. Singular values of at
+/// most `tolerance` times the largest are taken as zero.
+///
+/// `Error::Domain` for a tolerance that is negative or a NaN, when the iteration did not
+/// converge, and when an element overflows. To solve a least squares problem,
+/// `ml_least_squares` is faster and as accurate.
+pub fn pseudo_inverse(a: &Matrix, tolerance: f64) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => shaped(x, a.cols as int, a.rows as int),
+        Err(_) => true,
+    };

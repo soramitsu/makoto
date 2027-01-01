@@ -1,0 +1,309 @@
+// What a client may write, seen from the server's side (RFC 9113): the
+// preface and SETTINGS first, odd growing stream numbers, whole header blocks
+// that decode to the request, DATA only on open streams and within both
+// windows, frames within the agreed size, windows below 2^31, and an
+// acknowledgement for every SETTINGS and PING.
+use frames::word;
+use headers::Coder;
+use std::bytes::append;
+use lists::equal;
+
+const MOST_WINDOW: i64 = 2147483647;
+/// Streams 1 to 127.
+const SLOTS: usize = 64;
+
+pub struct Peer {
+    /// Bytes that do not make a frame yet.
+    text: Vec<u8>,
+    preface: bool,
+    settings: bool,
+    table: tables::Table,
+    pub frame_limit: usize,
+    /// SETTINGS_INITIAL_WINDOW_SIZE of the server and of the client.
+    pub server_window: i64,
+    client_window: i64,
+    /// The windows of the connection, from the client and to it.
+    sending: i64,
+    pub receiving: i64,
+    known: [bool; 64],
+    sends: [i64; 64],
+    receives: [i64; 64],
+    ended: [bool; 64],
+    reset: [bool; 64],
+    last: u32,
+    /// The stream of an open header block, or 0.
+    block_stream: u32,
+    block_flags: u8,
+    block: Vec<u8>,
+    /// The server's PINGs and SETTINGS without an acknowledgement.
+    pub pings: Vec<u64>,
+    pub unanswered: i64,
+    /// The request that the next header block must hold, and its stream or 0.
+    want_stream: u32,
+    want_end: bool,
+    want: Vec<u8>,
+    pub resets: u32,
+    pub reset_stream: u32,
+    pub reset_code: u32,
+    /// DATA frames above 16384 bytes.
+    pub large: u32,
+    pub errors: u32,
+    pub message: Vec<u8>,
+}
+
+pub fn peer() -> Peer uses alloc {
+    let text: Vec<u8> = vec_new();
+    let block: Vec<u8> = vec_new();
+    let pings: Vec<u64> = vec_new();
+    let want: Vec<u8> = vec_new();
+    let message: Vec<u8> = vec_new();
+    let table = tables::table(4096);
+    return Peer {
+        text: text, preface: false, settings: false, table: table, frame_limit: 16384,
+        server_window: 65535, client_window: 65535, sending: 65535, receiving: 65535,
+        known: [false; 64], sends: [0i64; 64], receives: [0i64; 64], ended: [false; 64], reset: [false; 64],
+        last: 0, block_stream: 0, block_flags: 0, block: block, pings: pings, unanswered: 0,
+        want_stream: 0, want_end: false, want: want, resets: 0, reset_stream: 0, reset_code: 0, large: 0,
+        errors: 0, message: message,
+    };
+}
+
+/// Note a fault of the client. The first message is kept.
+fn fail(p: &mut Peer, message: &[u8]) uses alloc {
+    p.errors += 1;
+    if p.message.len() == 0 {
+        let kept = append(&mut p.message, &message);
+    }
+}
+
+/// The place of a stream that the client opened, or SLOTS.
+fn slot(p: &Peer, stream: u32) -> usize {
+    let i = (stream / 2) as usize;
+    if stream % 2 == 1 && i < SLOTS && p.known[i] { i } else { SLOTS }
+}
+
+pub fn receive_window(p: &Peer, stream: u32) -> i64 {
+    let i = slot(&p, stream);
+    if i == SLOTS { 0 } else if p.receives[i] < p.receiving { p.receives[i] } else { p.receiving }
+}
+
+/// The next header block must be this request.
+pub fn expect(p: &mut Peer, stream: u32, end: bool, fields: &[u8]) uses alloc {
+    let mut want: Vec<u8> = vec_new();
+    let copied = append(&mut want, &fields);
+    let prior = mem_replace(&mut p.want, want);
+    p.want_stream = stream;
+    p.want_end = end;
+}
+
+fn eight(data: &[u8]) -> u64 { word(&data, 0) as u64 * 4294967296 + word(&data, 4) as u64 }
+
+/// The place of a PING among those without an answer, or their number.
+fn ping_place(p: &Peer, value: u64) -> usize {
+    for i in 0usize..p.pings.len() {
+        if p.pings[i] == value { return i; }
+    }
+    p.pings.len()
+}
+
+fn server_settings(p: &mut Peer, payload: &[u8]) {
+    p.unanswered += 1;
+    for i in 0usize..payload.len() / 6 {
+        let key = payload[6 * i] as u32 * 256 + payload[6 * i + 1] as u32;
+        let value = word(&payload, 6 * i + 2) as i64;
+        if key == 4 {
+            for k in 0usize..SLOTS { p.sends[k] += value - p.server_window; }
+            p.server_window = value;
+        } else if key == 5 {
+            p.frame_limit = value as usize;
+        }
+    }
+}
+
+/// Note a frame of the server once the client has read it.
+pub fn served(p: &mut Peer, data: &[u8]) uses alloc {
+    let f = frames::read(&data, 0);
+    if !f.ok {
+        fail(&mut p, b"the client read part of a frame");
+        return;
+    }
+    apply(&mut p, f, &data[f.start..f.end]);
+}
+
+fn apply(p: &mut Peer, f: frames::Frame, payload: &[u8]) uses alloc {
+    let i = slot(&p, f.stream);
+    if f.kind == frames::SETTINGS && f.flags % 2 == 0 { server_settings(&mut p, &payload); }
+    else if f.kind == frames::WINDOW && payload.len() == 4 {
+        let more = (word(&payload, 0) % 2147483648) as i64;
+        if f.stream == 0 { p.sending += more; }
+        else if i < SLOTS { p.sends[i] += more; }
+    } else if f.kind == frames::PING && f.flags % 2 == 0 {
+        if payload.len() == 8 {
+            let value = eight(&payload);
+            let room = vec_try_reserve(&mut p.pings, 1);
+            if room { vec_push(&mut p.pings, value); }
+        }
+    } else if f.kind == frames::DATA {
+        p.receiving -= payload.len() as i64;
+        if i < SLOTS { p.receives[i] -= payload.len() as i64; }
+    } else if f.kind == frames::RESET && i < SLOTS { p.reset[i] = true; }
+}
+
+/// Check bytes that the client wrote.
+pub fn wrote(p: &mut Peer, coder: &Coder, data: &[u8]) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let a = append(&mut text, &p.text);
+    let b = append(&mut text, &data);
+    let mut at: usize = 0;
+    if !p.preface && text.len() >= 24 {
+        if !equal(&text[0..24], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") { fail(&mut p, b"no connection preface"); }
+        p.preface = true;
+        at = 24;
+    }
+    if p.preface {
+        let mut f = frames::read(&text, at);
+        while f.ok
+            decreases text.len() - at
+        {
+            frame(&mut p, &coder, f, &text[f.start..f.end]);
+            at = f.end;
+            f = frames::read(&text, at);
+        }
+    }
+    let mut rest: Vec<u8> = vec_new();
+    let c = append(&mut rest, &text[at..text.len()]);
+    let prior = mem_replace(&mut p.text, rest);
+}
+
+fn first_settings(p: &mut Peer, f: frames::Frame, payload: &[u8]) uses alloc {
+    if f.kind != frames::SETTINGS || f.flags % 2 == 1 { fail(&mut p, b"the first frame is not SETTINGS"); }
+    p.settings = true;
+    if payload.len() % 6 != 0 { fail(&mut p, b"the length of SETTINGS"); }
+    for i in 0usize..payload.len() / 6 {
+        let key = payload[6 * i] as u32 * 256 + payload[6 * i + 1] as u32;
+        let value = word(&payload, 6 * i + 2) as i64;
+        if key == 2 && value != 0 { fail(&mut p, b"push is not off"); }
+        if key == 4 {
+            if value > MOST_WINDOW { fail(&mut p, b"the initial window is too large"); }
+            p.client_window = value;
+        }
+    }
+}
+
+fn frame(p: &mut Peer, coder: &Coder, f: frames::Frame, payload: &[u8]) uses alloc {
+    if payload.len() > p.frame_limit { fail(&mut p, b"a frame above the server's limit"); }
+    if !p.settings {
+        first_settings(&mut p, f, &payload);
+        return;
+    }
+    if p.block_stream > 0 && (f.kind != frames::CONTINUATION || f.stream != p.block_stream) {
+        fail(&mut p, b"a frame inside a header block");
+        p.block_stream = 0;
+    }
+    if f.kind == frames::HEADERS { open(&mut p, &coder, f, &payload); }
+    else if f.kind == frames::CONTINUATION {
+        if p.block_stream == 0 { fail(&mut p, b"CONTINUATION outside a header block"); }
+        else { fragment(&mut p, &coder, f, &payload); }
+    }
+    else if f.kind == frames::DATA { data(&mut p, f, payload.len()); }
+    else if f.kind == frames::SETTINGS {
+        if f.flags % 2 == 0 { fail(&mut p, b"a second SETTINGS"); }
+        else if payload.len() > 0 { fail(&mut p, b"a SETTINGS acknowledgement with a payload"); }
+        else {
+            p.unanswered -= 1;
+            if p.unanswered < 0 { fail(&mut p, b"an acknowledgement without SETTINGS"); }
+        }
+    }
+    else if f.kind == frames::PING { ping(&mut p, f, &payload); }
+    else if f.kind == frames::WINDOW { window(&mut p, f, &payload); }
+    else if f.kind == frames::RESET {
+        let i = slot(&p, f.stream);
+        if payload.len() != 4 || i == SLOTS { fail(&mut p, b"a bad RST_STREAM"); }
+        else {
+            p.resets += 1;
+            p.reset_stream = f.stream;
+            p.reset_code = word(&payload, 0);
+            p.reset[i] = true;
+        }
+    }
+    else if f.kind == frames::GOAWAY {
+        if f.stream != 0 || payload.len() < 8 { fail(&mut p, b"a bad GOAWAY"); }
+    }
+    else { fail(&mut p, b"a frame that no client sends"); }
+}
+
+fn open(p: &mut Peer, coder: &Coder, f: frames::Frame, payload: &[u8]) uses alloc {
+    let i = (f.stream / 2) as usize;
+    if f.stream % 2 != 1 || f.stream <= p.last || i >= SLOTS {
+        fail(&mut p, b"the stream of a request");
+        return;
+    }
+    p.last = f.stream;
+    p.known[i] = true;
+    p.sends[i] = p.server_window;
+    p.receives[i] = p.client_window;
+    p.ended[i] = false;
+    p.reset[i] = false;
+    if (f.flags & (frames::PADDED | frames::WITH_PRIORITY)) != 0 { fail(&mut p, b"a request with padding or priority"); }
+    p.block_stream = f.stream;
+    p.block_flags = f.flags;
+    let empty: Vec<u8> = vec_new();
+    let prior = mem_replace(&mut p.block, empty);
+    fragment(&mut p, &coder, f, &payload);
+}
+
+/// Add to the open header block. Check the request after the last part.
+fn fragment(p: &mut Peer, coder: &Coder, f: frames::Frame, payload: &[u8]) uses alloc {
+    let added = append(&mut p.block, &payload);
+    if (f.flags & frames::END_HEADERS) == 0 { return; }
+    let stream = p.block_stream;
+    p.block_stream = 0;
+    let end = p.block_flags % 2 == 1;
+    let empty: Vec<u8> = vec_new();
+    let block = mem_replace(&mut p.block, empty);
+    let read = headers::decode(&coder, &mut p.table, 1073741824, &block);
+    let same = match read { Some(list) => equal(&list, &p.want), None => false };
+    if p.want_stream != stream || p.want_end != end || !same { fail(&mut p, b"a header block is not the request"); }
+    p.want_stream = 0;
+    if end { p.ended[(stream / 2) as usize] = true; }
+}
+
+fn data(p: &mut Peer, f: frames::Frame, size: usize) uses alloc {
+    let i = slot(&p, f.stream);
+    if i == SLOTS || p.ended[i] || p.reset[i] {
+        fail(&mut p, b"DATA on a stream that is not open");
+        return;
+    }
+    p.sending -= size as i64;
+    p.sends[i] -= size as i64;
+    if p.sending < 0 { fail(&mut p, b"DATA beyond the connection's window"); }
+    if p.sends[i] < 0 { fail(&mut p, b"DATA beyond the stream's window"); }
+    if f.flags % 2 == 1 { p.ended[i] = true; }
+    if size > 16384 { p.large += 1; }
+}
+
+fn ping(p: &mut Peer, f: frames::Frame, payload: &[u8]) uses alloc {
+    if payload.len() != 8 || f.stream != 0 {
+        fail(&mut p, b"a bad PING");
+        return;
+    }
+    if f.flags % 2 == 0 { return; }
+    let i = ping_place(&p, eight(&payload));
+    if i < p.pings.len() { let answered = vec_remove(&mut p.pings, i); }
+    else { fail(&mut p, b"an answer to a PING never sent"); }
+}
+
+fn window(p: &mut Peer, f: frames::Frame, payload: &[u8]) uses alloc {
+    let more = if payload.len() == 4 { (word(&payload, 0) % 2147483648) as i64 } else { 0 };
+    if more == 0 { fail(&mut p, b"a WINDOW_UPDATE without an increment"); }
+    let i = slot(&p, f.stream);
+    if f.stream == 0 {
+        p.receiving += more;
+        if p.receiving > MOST_WINDOW { fail(&mut p, b"the connection's window is above 2^31-1"); }
+    } else if i == SLOTS {
+        fail(&mut p, b"WINDOW_UPDATE for an unknown stream");
+    } else {
+        p.receives[i] += more;
+        if p.receives[i] > MOST_WINDOW { fail(&mut p, b"a stream's window is above 2^31-1"); }
+    }
+}

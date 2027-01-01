@@ -1,0 +1,222 @@
+use cmd_measure::measure;
+use learn_failure::{cloned, hushed, plain, put};
+use learn_minimize::{IndexObjective, Objective, minimize, minimize_pool};
+use learn_minimize_big_types::Observation;
+use learn_minimize_block_model::Surrogate;
+
+/// `n` as an offset, or 0 when it is none.
+fn offset(n: BigInt) -> u128 {
+    if n >= 0 && n <= 340282366920938463463374607431768211455 { n as u128 } else { 0 }
+}
+
+/// The function over the offsets from `low`. Its costs are offsets from `floor`.
+struct Line {
+    meter: Meter,
+    low: Vec<BigInt>,
+    floor: BigInt,
+}
+
+/// The numbers at some offsets.
+fn moved(low: &[BigInt], x: &[u128]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for j in 0..x.len() {
+        if j < low.len() {
+            put(&mut out, low[j] + x[j] as BigInt)?;
+        }
+    }
+    Ok(out)
+}
+
+fn cost(s: &mut Line, x: &[u128]) -> Result<u128, Failure>
+    uses io, alloc
+{
+    let at = moved(&s.low, &x)?;
+    let y = measure(&mut s.meter, &at, None)?;
+    Ok(offset(y - s.floor))
+}
+
+impl Objective for Line {
+    fn measure(&mut self, x: &[u128]) -> Result<u128, Failure>
+        uses io, alloc
+    {
+        let r = cost(&mut self, &x);
+        match r {
+            Ok(y) => Ok(y),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Line::measure(
+    Line { meter: Meter { state: None }, low: [], floor: 0 } => Line {
+        meter: Meter { state: None },
+        low: [],
+        floor: 0,
+    },
+    [],
+) == Err(Failure { kind: Error::Shape, text: [] });
+example Line::measure(
+    Line { meter: Meter { state: None }, low: [], floor: 0 } => Line {
+        meter: Meter { state: None },
+        low: [],
+        floor: 0,
+    },
+    [],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The function over numbered inputs.
+struct Listed {
+    meter: Meter,
+    floor: BigInt,
+}
+
+fn numbered(s: &mut Listed, index: usize) -> Result<u128, Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let y = measure(&mut s.meter, &none, Some(index))?;
+    Ok(offset(y - s.floor))
+}
+
+impl IndexObjective for Listed {
+    fn measure(&mut self, index: usize) -> Result<u128, Failure>
+        uses io, alloc
+    {
+        let r = numbered(&mut self, index);
+        match r {
+            Ok(y) => Ok(y),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Listed::measure(
+    Listed { meter: Meter { state: None }, floor: 0 } => Listed {
+        meter: Meter { state: None },
+        floor: 0,
+    },
+    0,
+) == Err(Failure { kind: Error::Shape, text: [] });
+example Listed::measure(
+    Listed { meter: Meter { state: None }, floor: 0 } => Listed {
+        meter: Meter { state: None },
+        floor: 0,
+    },
+    0,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+fn shifted(target: Option<BigInt>, floor: BigInt) -> Option<u128> {
+    match target {
+        Some(n) => Some(offset(n - floor)),
+        None => None,
+    }
+}
+
+/// The measurements of a search in their own units. `low` gives the inputs their units.
+fn observed(model: &Surrogate, low: &[BigInt], floor: BigInt) -> Result<Vec<Observation>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Observation> = vec_new();
+    for i in 0..model.observations.len() {
+        let x = moved(&low, &model.observations[i].input)?;
+        let y = floor + model.observations[i].value as BigInt;
+        let one = Observation { input: x, value: y, index: model.observations[i].index };
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// The first observation with the least value.
+fn lowest(all: &[Observation]) -> usize {
+    let mut best: usize = 0;
+    for i in 0..all.len() {
+        if best < all.len() && all[i].value < all[best].value {
+            best = i;
+        }
+    }
+    best
+}
+
+fn finished(r: learn_minimize::Minimum, low: &[BigInt], floor: BigInt) -> Result<Minimum, Failure>
+    uses alloc
+{
+    let all = observed(&r.model, &low, floor)?;
+    let best = lowest(&all);
+    Ok(
+        Minimum {
+            best: best,
+            observations: all,
+            stop: r.stop,
+            reused: 0,
+            descent: None,
+            guidance: None,
+        },
+    )
+}
+
+pub fn over_box(
+    m: Meter,
+    bounds: &[Bound],
+    floor: BigInt,
+    budget: usize,
+    target: Option<BigInt>,
+) -> Result<Minimum, Failure> {
+    if budget == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut low: Vec<BigInt> = vec_new();
+    let mut spans: Vec<u128> = vec_new();
+    for j in 0..bounds.len() {
+        let end = bounds[j];
+        let a: BigInt = match end.0 {
+            Some(n) => n,
+            None => 0,
+        };
+        let b: BigInt = match end.1 {
+            Some(n) => n,
+            None => a,
+        };
+        put(&mut low, a)?;
+        put(&mut spans, offset(b - a))?;
+    }
+    let own = cloned::<BigInt>(&low)?;
+    let mut line = Line { meter: m, low: own, floor: floor };
+    let r = minimize(&spans, budget, shifted(target, floor), &mut line)?;
+    finished(r, &low, floor)
+}
+
+/// The offsets of a row.
+fn offsets(row: &[BigInt], least: &[BigInt]) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u128> = vec_new();
+    for j in 0..row.len() {
+        if j < least.len() {
+            put(&mut out, offset(row[j] - least[j]))?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn over_rows(
+    m: Meter,
+    rows: &[Vec<BigInt>],
+    least: &[BigInt],
+    floor: BigInt,
+    budget: usize,
+    target: Option<BigInt>,
+) -> Result<Minimum, Failure> {
+    if budget == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut all: Vec<Vec<u128>> = vec_new();
+    for i in 0..rows.len() {
+        let one = offsets(&rows[i], &least)?;
+        put(&mut all, one)?;
+    }
+    let mut listed = Listed { meter: m, floor: floor };
+    let r = minimize_pool(&all, budget, shifted(target, floor), &mut listed)?;
+    finished(r, &least, floor)
+}

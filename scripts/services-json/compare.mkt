@@ -1,0 +1,321 @@
+// Prepare the inputs of the services JSON comparison and check the replies.
+//
+//   compare documents RECORDS         the documents of serde_json's corpus
+//   compare cases RECEIPT             the documents of the typed receipt cases
+//   compare records OPERATIONS DOCUMENTS   the client's records
+//   compare generic DOCUMENTS LABELS REFERENCE CLIENT REPORT \
+//       INPUTS KASUMI NIUE REFERENCE_DIGEST SEED [KAMOTSU]
+//   compare typed RECEIPT REFERENCE CLIENT REPORT \
+//       INPUTS KASUMI NIUE REFERENCE_DIGEST FIXTURE SEED [KAMOTSU]
+//
+// The first three write to standard output. A document has its big-endian u32
+// length before it. A record has an operation, a u16 length of names, a u32
+// length of the document, the names and the document.
+//
+// REFERENCE and CLIENT are the lines of the two programs. The last two commands
+// print the counts and write a new REPORT, which repeats the words after it.
+// Exit status 1 reports a difference and 2 a wrong command.
+use reply_text::Span;
+use reply_text::is;
+use reply_text::lines;
+use reply_text::number;
+use reply_text::put;
+use reply_text::quote;
+use std::file_args::path_argument;
+
+const LIMIT: usize = 268435456;
+
+fn complain(words: &[u8]) uses io {
+    eprint_bytes(&words);
+    eprint_bytes(b"\n");
+}
+
+fn usage() -> u8 uses io {
+    complain(b"usage: compare documents | cases | records | generic | typed ... (see the head of compare.mkt)");
+    2
+}
+
+fn word(index: usize) -> Vec<u8> uses alloc, env {
+    let none: Vec<u8> = vec_new();
+    let text = match path_argument(index) { Some(found) => found, None => { return none; }, };
+    text
+}
+
+// Whether the command has exactly this many words, the program included.
+fn ends_at(count: usize) -> bool uses env {
+    let mut tail = [0u8; 8];
+    let last = os_arg(count - 1, &mut tail);
+    let next = os_arg(count, &mut tail);
+    last != -2 && next == -2
+}
+
+fn read(index: usize, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let path = word(index);
+    let data = match std::fs::read(&path, LIMIT) {
+        Ok(found) => found,
+        Err(_) => {
+            eprint_bytes(b"cannot read ");
+            complain(&path);
+            return false;
+        },
+    };
+    put(&mut out, &data);
+    true
+}
+
+fn show(text: &[u8]) -> u8 uses io {
+    print_bytes(&text);
+    0
+}
+
+fn size_at(text: &[u8], at: usize, width: usize) -> usize {
+    let mut size = 0usize;
+    for i in 0usize..width { size = size * 256 + (text[at + i] as usize); }
+    size
+}
+
+// serde_json's corpus has several operations for each document. The document of
+// every `v` record, in order, is the corpus of the services.
+fn documents(records: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut at = 0usize;
+    while at < records.len() {
+        if records.len() - at < 7 { return false; }
+        let names = size_at(&records, at + 1, 2);
+        let size = size_at(&records, at + 3, 4);
+        let start = at + 7;
+        if names > records.len() - start || size > records.len() - start - names { return false; }
+        let end = start + names + size;
+        if records[at] == 118 {
+            if names != 0 { return false; }
+            reply_text::length(&mut out, size);
+            put(&mut out, &records[start..end]);
+        }
+        at = end;
+    }
+    true
+}
+
+fn records(operations: &[u8], text: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut found: Vec<Span> = vec_new();
+    let whole = reply_text::frames(&text, &mut found);
+    if !whole { return false; }
+    for i in 0usize..found.len() {
+        let document = found[i];
+        for k in 0usize..operations.len() {
+            let head = [operations[k], 0u8, 0u8];
+            put(&mut out, &head);
+            reply_text::length(&mut out, document.end - document.start);
+            put(&mut out, &text[document.start..document.end]);
+        }
+    }
+    true
+}
+
+// ---- Reports ----------------------------------------------------------------
+
+fn name(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    if out.len() > 1 { put(&mut out, b","); }
+    quote(&mut out, &words);
+    put(&mut out, b":");
+}
+
+fn text_member(out: &mut Vec<u8>, words: &[u8], argument: usize) uses alloc, env {
+    let value = word(argument);
+    if value.len() == 0 { return; }
+    name(&mut out, &words);
+    quote(&mut out, &value);
+}
+
+fn write_report(index: usize, members: &[u8]) -> bool uses alloc, env, fs, io {
+    let mut whole: Vec<u8> = vec_new();
+    put(&mut whole, &members);
+    put(&mut whole, b"}");
+    let shown = match std::json_text::indented(&whole, 2) {
+        Some(found) => found,
+        None => { complain(b"cannot write the report"); return false; },
+    };
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, &shown);
+    put(&mut text, b"\n");
+    let path = word(index);
+    match std::fs::write_new(&path, &text) {
+        Ok(_) => true,
+        Err(_) => {
+            eprint_bytes(b"cannot create ");
+            complain(&path);
+            false
+        },
+    }
+}
+
+fn generic() -> u8 uses alloc, env, fs, io {
+    if !ends_at(12) && !ends_at(13) { return usage(); }
+    let mut text: Vec<u8> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    let mut reference: Vec<u8> = vec_new();
+    let mut client: Vec<u8> = vec_new();
+    if !read(2, &mut text) || !read(3, &mut names) || !read(4, &mut reference) || !read(5, &mut client) { return 1; }
+    let mut found: Vec<Span> = vec_new();
+    let mut labels: Vec<Span> = vec_new();
+    let whole = reply_text::frames(&text, &mut found);
+    let complete = lines(&names, &mut labels);
+    if !whole || !complete || labels.len() != found.len() { complain(b"changed corpus"); return 1; }
+
+    let mut tally = writer_replies::empty();
+    let mut rows: Vec<u8> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    let same = writer_replies::compare(&text, &found, &names, &labels, &reference, &client, &mut tally, &mut rows, &mut problem);
+    if !same { complain(&problem); return 1; }
+    let mut list: Vec<u8> = vec_new();
+    put(&mut list, b"[");
+    put(&mut list, &rows);
+    put(&mut list, b"]");
+    let digest = std::sha256::hex(&list);
+    let mut counts: Vec<u8> = vec_new();
+    writer_replies::put_counts(&mut counts, &tally);
+
+    // The names are in alphabetical order.
+    let mut report: Vec<u8> = vec_new();
+    put(&mut report, b"{");
+    name(&mut report, b"affected_documents");
+    number(&mut report, tally.affected as u64);
+    name(&mut report, b"counts");
+    put(&mut report, &counts);
+    name(&mut report, b"differences");
+    put(&mut report, &list);
+    name(&mut report, b"differences_sha256");
+    quote(&mut report, &digest);
+    name(&mut report, b"documents");
+    number(&mut report, found.len() as u64);
+    text_member(&mut report, b"inputs_sha256", 7);
+    text_member(&mut report, b"kamotsu", 12);
+    text_member(&mut report, b"kasumi", 8);
+    text_member(&mut report, b"niue_payments", 9);
+    text_member(&mut report, b"reference_sha256", 10);
+    text_member(&mut report, b"seed", 11);
+    if !write_report(6, &report) { return 1; }
+
+    let shown = match std::json_text::spaced(&counts) { Some(spread) => spread, None => { return 1; }, };
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line, &shown);
+    put(&mut line, b"\n");
+    number(&mut line, tally.rows as u64);
+    put(&mut line, b" differences on ");
+    number(&mut line, tally.affected as u64);
+    put(&mut line, b" documents, sha256 ");
+    put(&mut line, &digest);
+    put(&mut line, b"\n");
+    show(&line)
+}
+
+fn load_cases(c: &mut receipt_cases::Cases) -> bool uses alloc, env, fs, io {
+    let mut raw: Vec<u8> = vec_new();
+    if !read(2, &mut raw) { return false; }
+    let known = receipt_cases::derive(&raw, &mut c);
+    if !known { complain(b"unexpected receipt layout"); }
+    known
+}
+
+fn cases() -> u8 uses alloc, env, fs, io {
+    if !ends_at(3) { return usage(); }
+    let mut c = receipt_cases::no_cases();
+    if !load_cases(&mut c) { return 1; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..receipt_cases::count(&c) {
+        let row = receipt_cases::row(&c, i);
+        reply_text::length(&mut out, row.body - row.document);
+        put(&mut out, &c.text[row.document..row.body]);
+    }
+    show(&out)
+}
+
+fn typed() -> u8 uses alloc, env, fs, io {
+    if !ends_at(12) && !ends_at(13) { return usage(); }
+    let mut c = receipt_cases::no_cases();
+    let mut reference: Vec<u8> = vec_new();
+    let mut client: Vec<u8> = vec_new();
+    if !load_cases(&mut c) || !read(3, &mut reference) || !read(4, &mut client) { return 1; }
+    let mut counts = receipt_replies::none();
+    let mut results: Vec<u8> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    let same = receipt_replies::compare(&c, &reference, &client, &mut counts, &mut results, &mut problem);
+    if !same { complain(&problem); return 1; }
+    if counts.written != 18 || counts.read != 122 || counts.range != 10 { complain(b"unexpected counts"); return 1; }
+
+    let mut report: Vec<u8> = vec_new();
+    put(&mut report, b"{");
+    text_member(&mut report, b"niue", 8);
+    text_member(&mut report, b"kasumi", 7);
+    text_member(&mut report, b"fixture", 10);
+    text_member(&mut report, b"inputs", 6);
+    name(&mut report, b"counts");
+    put(&mut report, b"{\"written\":");
+    number(&mut report, counts.written);
+    put(&mut report, b",\"read\":");
+    number(&mut report, counts.read);
+    put(&mut report, b",\"range\":");
+    number(&mut report, counts.range);
+    put(&mut report, b"}");
+    name(&mut report, b"results");
+    put(&mut report, b"[");
+    put(&mut report, &results);
+    put(&mut report, b"]");
+    text_member(&mut report, b"seed", 11);
+    text_member(&mut report, b"reference_sha256", 9);
+    text_member(&mut report, b"kamotsu", 12);
+    if !write_report(5, &report) { return 1; }
+
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line, b"typed Niue receipts: ");
+    number(&mut line, receipt_cases::count(&c) as u64);
+    put(&mut line, b" agree, ");
+    number(&mut line, counts.written);
+    put(&mut line, b" canonical payloads, ");
+    number(&mut line, counts.read);
+    put(&mut line, b" reader refusals, ");
+    number(&mut line, counts.range);
+    put(&mut line, b" writer range refusals\n");
+    show(&line)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let command = word(1);
+    if is(&command, b"generic") { return generic(); }
+    if is(&command, b"typed") { return typed(); }
+    if is(&command, b"cases") { return cases(); }
+    let mut text: Vec<u8> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    if is(&command, b"documents") {
+        if !ends_at(3) { return usage(); }
+        if !read(2, &mut text) { return 1; }
+        if !documents(&text, &mut out) { complain(b"malformed corpus records"); return 1; }
+        return show(&out);
+    }
+    if is(&command, b"records") {
+        if !ends_at(4) { return usage(); }
+        let operations = word(2);
+        if !read(3, &mut text) { return 1; }
+        if !records(&operations, &text, &mut out) { complain(b"malformed documents"); return 1; }
+        return show(&out);
+    }
+    usage()
+}
+
+#[test]
+fn documents_of_records() uses alloc {
+    // Three records for `1`, one with names and one for an empty document.
+    let stream = b"v\0\0\0\0\0\x011c\0\0\0\0\0\x011r\0\0\0\0\0\x011x\0\x02\0\0\0\x02ab{}v\0\0\0\0\0\0";
+    let mut out: Vec<u8> = vec_new();
+    assert documents(&stream, &mut out);
+    assert is(&out, b"\0\0\0\x011\0\0\0\0");
+    let mut again: Vec<u8> = vec_new();
+    assert records(b"vt", &out, &mut again);
+    assert is(&again, b"v\0\0\0\0\0\x011t\0\0\0\0\0\x011v\0\0\0\0\0\0t\0\0\0\0\0\0");
+    for size in 1usize..stream.len() {
+        // Only the end of a record may end the stream.
+        let mut part: Vec<u8> = vec_new();
+        assert documents(&stream[0..size], &mut part) == (size == 8 || size == 16 || size == 24 || size == 35);
+    }
+    let mut none: Vec<u8> = vec_new();
+    assert !records(b"v", b"\0\0\0\x02a", &mut none);
+}

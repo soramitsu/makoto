@@ -1,0 +1,60 @@
+use ml_error::Error;
+use ml_path::Path;
+
+/// The two tables with TrueType outlines, as places in a file.
+#[derive(Copy)]
+pub struct Glyf {
+    /// Where `glyf` begins and how long it is.
+    pub at: u32,
+    pub len: u32,
+    /// Where `loca` begins, and whether its entries have 32 bits.
+    pub loca: u32,
+    pub long: bool,
+    pub glyphs: u16,
+}
+
+/// The most parts that a glyph may be put together from, parts of parts included.
+pub const MOST_PARTS: u32 = 1024;
+/// The most points of a glyph with all its parts.
+pub const MOST_POINTS: usize = 100000;
+/// How deep the parts of a glyph may have parts themselves.
+pub const DEEPEST_PART: u32 = 8;
+
+/// The bytes of a glyph in a file, from `from` up to `to`.
+#[derive(Copy)]
+pub struct Place {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// Where a glyph lies in the file `d`, or `None` for a glyph without an outline, or with places
+/// that make no sense.
+pub fn place(d: &[u8], t: &Glyf, g: u16) -> Option<Place>
+    ensures match result {
+        Some(p) => p.from < p.to && p.to <= d.len(),
+        None => true,
+    };
+
+example place([], Glyf { at: 0, len: 0, loca: 0, long: false, glyphs: 1 }, 0) == None;
+example place([], Glyf { at: 0, len: 0, loca: 0, long: false, glyphs: 1 }, 0) != Some(Place {
+    from: 0,
+    to: 9,
+});
+
+/// Add the outline of a glyph to `out` in font units. The quadratic curves of the font become the
+/// cubic curves with the same points: each inner control point is at two thirds of the way from
+/// an end to the control point of the quadratic curve, rounded once to the nearest `f64`.
+///
+/// `Error::Format` holds the position in the file of a glyph that is malformed. `Error::Limit`
+/// means a glyph beyond `MOST_PARTS`, `MOST_POINTS` or `DEEPEST_PART`, as every glyph is that has
+/// itself as a part.
+pub fn add_glyph(d: &[u8], t: &Glyf, g: u16, out: &mut Path) -> Result<(), Error>
+    uses alloc;
+
+/// The bytes of the entry of one part in a glyph that is put together, by the flags at its
+/// beginning.
+pub fn entry_size(flags: u16) -> usize
+    ensures 6 <= result && result <= 16;
+
+example entry_size(0) == 6;
+example entry_size(0) != 20;

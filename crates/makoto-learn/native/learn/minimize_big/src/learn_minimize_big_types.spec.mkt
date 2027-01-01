@@ -1,0 +1,115 @@
+use learn_failure::{Failure, silent};
+use learn_minimize_big_shared::Stop;
+use ml_error::Error;
+
+/// An inclusive interval, possibly unbounded on either side: its least and its greatest value.
+pub type Bound = (Option<BigInt>, Option<BigInt>);
+
+pub struct Observation {
+    pub input: Vec<BigInt>,
+    pub value: BigInt,
+    /// Original pool index, even when several rows have the same features.
+    pub index: Option<usize>,
+}
+
+/// Evidence that an objective may decrease forever: on some open side the best input is also the
+/// farthest one measured, after at least four improvements that each doubled its distance from
+/// the start. This does not prove that no minimum exists.
+pub struct Descent {
+    /// The largest number of such improvements along one coordinate.
+    pub steps: usize,
+    /// The coordinates that were still falling.
+    pub axes: Vec<usize>,
+}
+
+/// The work of a guide. None of its values enter the result.
+pub struct Guidance {
+    /// Calls to the guide, including repeated inputs.
+    pub evaluations: usize,
+    /// The guide's own minimizer, unless it rejected its first input or seems to decrease
+    /// forever.
+    pub start: Option<Vec<BigInt>>,
+    /// Inputs measured because the guide ranked them first.
+    pub proposals: usize,
+    /// How many of these improved the best measurement.
+    pub improvements: usize,
+}
+
+pub struct Minimum {
+    /// Index of the first lowest measurement in `observations`.
+    pub best: usize,
+    pub observations: Vec<Observation>,
+    pub stop: Stop,
+    /// How many observations came from `Search::prior`.
+    pub reused: usize,
+    pub descent: Option<Descent>,
+    /// What the guide did, if there was one.
+    pub guidance: Option<Guidance>,
+}
+
+/// The function to minimize over coordinates. Rust takes two closures, `measure` and the
+/// optional `guide`, which here are two methods of one value.
+pub trait Objective {
+    /// The value at `x`, which has one coordinate for each bound. A failure ends the search.
+    fn measure(&mut self, x: &[BigInt]) -> Result<BigInt, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+
+    /// A cheap approximation of the objective on the same inputs, or nothing where it does not
+    /// apply. A search consults it only when `Search::guide` is set. No search asks about an
+    /// input without coordinates.
+    fn guide(&mut self, x: &[BigInt]) -> Option<BigInt>
+        uses io, alloc
+        ensures x.len() == 0 ==> result == None
+    {
+        None
+    }
+}
+
+/// The function to minimize over a list of candidates, by their index.
+pub trait IndexObjective {
+    /// The value of candidate `index`. A failure ends the search.
+    fn measure(&mut self, index: usize) -> Result<BigInt, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+
+    /// A cheap approximation of the objective, or nothing where it does not apply. A search
+    /// consults it only when `Candidates::guide` is set. No list has a row `usize::MAX`.
+    fn guide(&mut self, index: usize) -> Option<BigInt>
+        uses io, alloc
+        ensures index == usize::MAX ==> result == None
+    {
+        None
+    }
+}
+
+/// The function with the same value everywhere, for examples. Its guide knows nothing.
+pub struct Constant {
+    pub value: BigInt,
+}
+
+example Constant::measure(Constant { value: 5 } => Constant { value: 5 }, [1BigInt]) == Ok(5);
+example Constant::measure(Constant { value: 5 } => Constant { value: 5 }, [1BigInt]) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Constant::guide(Constant { value: 5 } => Constant { value: 5 }, []) == None;
+example Constant::guide(Constant { value: 5 } => Constant { value: 5 }, []) != Some(5);
+
+/// `Constant` for a list of candidates. A type that implemented both traits would have two
+/// methods of each name.
+pub struct Level {
+    pub value: BigInt,
+}
+
+example Level::measure(Level { value: 5 } => Level { value: 5 }, 1) == Ok(5);
+example Level::measure(Level { value: 5 } => Level { value: 5 }, 1) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Level::guide(Level { value: 5 } => Level { value: 5 }, usize::MAX) == None;
+example Level::guide(Level { value: 5 } => Level { value: 5 }, usize::MAX) != Some(5);

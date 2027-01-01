@@ -7,8 +7,11 @@ under driver/. Archives from the earlier compiled control stay readable.
 """
 
 import argparse
+import atexit
+from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,23 +23,37 @@ HERE = Path(__file__).resolve().parent
 NAME = "niue_fee_reconciliation"
 
 
+@lru_cache(maxsize=1)
+def tools():
+    """Keep the readers that native.sh builds for the time of this process."""
+    work = tempfile.TemporaryDirectory(prefix="benchmark-readers-")
+    atexit.register(work.cleanup)
+    return work.name
+
+
+def native(*args, data=b""):
+    """Run one Makoto reader. The argument "-" stands for the given data."""
+    env = dict(os.environ)
+    env.setdefault("BENCHMARK_TOOLS", tools())
+    result = subprocess.run(["sh", HERE / "native.sh", *args], input=data, capture_output=True, env=env)
+    if result.returncode or not result.stdout:
+        raise ValueError(result.stderr.decode().strip() or "invalid Core inputs")
+    return result.stdout
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
 def check_timing(path, manifest, *, mutations=False):
     """Replay saved trials, including in-memory manifests during a run."""
     files = [path / name for name in ("trials.csv", "measurement.log")]
     for file in files:
         if not file.is_file() or file.is_symlink():
             raise ValueError(f"missing or indirect {file.name}")
-    # The offline P4 kit places the checker and its launcher next to run.py.
-    package = "replay"
-    if not (HERE / package / "Kamotsu.toml").is_file():
-        native = str(HERE.parents[3] / "formal/native")
-        if native not in sys.path:
-            sys.path.insert(0, native)
-        package = "reconciliation/replay"
-    from core_binding import run_checker
     data = json.dumps(manifest, allow_nan=False).encode()
     flags = ["--mutations"] if mutations else []
-    report = json.loads(run_checker(package, [], [data], trailing=[*files, *flags], binary="timing_replay"))
+    report = json.loads(native("replay", "-", *files, *flags, data=data))
     if not mutations:
         report["totals"] = tuple(report["totals"])
     return report

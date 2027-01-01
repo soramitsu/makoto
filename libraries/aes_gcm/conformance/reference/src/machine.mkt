@@ -1,0 +1,316 @@
+// Edit and inspect the C that the Makoto compiler writes for ../../bench, and
+// the assembly that a C compiler makes from it. Generated functions are named
+// f_NUMBER_NAME, or body_NUMBER_NAME inside a wrapper that checks a contract.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::starts_with;
+
+fn line_end(text: &[u8], at: usize) -> usize
+    requires at <= text.len()
+    ensures at <= result && result <= text.len()
+{
+    let mut end = at;
+    while end < text.len() && text[end] != 10
+        decreases text.len() - end
+    {
+        end += 1;
+    }
+    end
+}
+
+fn next_line(text: &[u8], end: usize) -> usize {
+    if end < text.len() { end + 1 } else { end }
+}
+
+fn letter(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+// Start and end of the name in the first f_NUMBER_NAME or body_NUMBER_NAME
+// of a line. Both are 0 if there is none.
+fn name(line: &[u8]) -> (usize, usize) {
+    let mut at: usize = 0;
+    while at < line.len()
+        decreases line.len() - at
+    {
+        let first = at == 0 || !letter(line[at - 1]);
+        let mark = if first && starts_with(&line[at..line.len()], b"f_") { 2usize }
+            else if first && starts_with(&line[at..line.len()], b"body_") { 5 }
+            else if first && starts_with(&line[at..line.len()], b"_f_") { 3 } else { 0 };
+        if mark > 0 {
+            let mut i = at + mark;
+            while i < line.len() && line[i] >= 48 && line[i] <= 57
+                decreases line.len() - i
+            {
+                i += 1;
+            }
+            if i > at + mark && i < line.len() && line[i] == 95 {
+                let mut end = i + 1;
+                while end < line.len() && letter(line[end])
+                    decreases line.len() - end
+                {
+                    end += 1;
+                }
+                return (i + 1, end);
+            }
+        }
+        at += 1;
+    }
+    (0, 0)
+}
+
+fn definition(line: &[u8]) -> bool {
+    let n = name(&line);
+    n.1 > 0 && ends_with(&line, b") {") && line[n.1] == 40
+}
+
+fn wiping(line: &[u8]) -> bool {
+    let n = name(&line);
+    starts_with(&line, b"f_") && n.1 > 0 && equal(&line[n.0..n.1], b"wipe16")
+}
+
+fn done(out: &mut Writer) -> bool uses io, alloc {
+    let text = take(&mut out);
+    match text {
+        Some(v) => {
+            print_bytes(&v);
+            true
+        },
+        None => false,
+    }
+}
+
+// Which of the examined functions a name is. 4 and 5 compare the tag.
+fn examined(name: &[u8]) -> usize {
+    if equal(&name, b"apply_keystream") { return 0; }
+    if equal(&name, b"tag_into") { return 1; }
+    if equal(&name, b"seal_core") { return 2; }
+    if equal(&name, b"open_core") { return 3; }
+    if equal(&name, b"tag_matches") { return 4; }
+    if equal(&name, b"equal_range") { return 5; }
+    6
+}
+
+fn put_name(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut out, b"apply_keystream"); }
+    if i == 1 { put(&mut out, b"tag_into"); }
+    if i == 2 { put(&mut out, b"seal_core"); }
+    if i == 3 { put(&mut out, b"open_core"); }
+    if i == 4 { put(&mut out, b"tag_matches"); }
+    if i == 5 { put(&mut out, b"equal_range"); }
+}
+
+/// Write the C with the six examined functions kept out of line. Each must
+/// have exactly one definition.
+pub fn isolate(text: &[u8]) -> bool uses io, alloc {
+    let mut out = writer();
+    let mut seen = [0usize; 6];
+    let mut at: usize = 0;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let end = line_end(&text, at);
+        if definition(&text[at..end]) && !starts_with(&text[at..end], b"static ") {
+            let n = name(&text[at..end]);
+            let which = examined(&text[at + n.0..at + n.1]);
+            if which < 6 {
+                seen[which] = seen[which] + 1;
+                put(&mut out, b"__attribute__((noinline,used)) ");
+            }
+        }
+        let next = next_line(&text, end);
+        put(&mut out, &text[at..next]);
+        at = next;
+    }
+    for i in 0usize..6 { if seen[i] != 1 { return false; } }
+    done(&mut out)
+}
+
+/// Write the C without its calls of wipe16, as a negative control.
+pub fn unwiped(text: &[u8]) -> bool uses io, alloc {
+    let mut out = writer();
+    let mut removed: usize = 0;
+    let mut at: usize = 0;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let end = line_end(&text, at);
+        let next = next_line(&text, end);
+        if wiping(&text[at..end]) { removed += 1; } else { put(&mut out, &text[at..next]); }
+        at = next;
+    }
+    if removed == 0 { return false; }
+    done(&mut out)
+}
+
+// The buffer in a line like `m_bytes ID = (m_bytes){buf_NAME,v_NAME.len};`.
+fn put_buffer(out: &mut Writer, line: &[u8]) uses alloc {
+    let start = find(&line, b"{buf_", 0);
+    if start >= line.len() { put(&mut out, b"?"); return; }
+    let mut end = start + 5;
+    while end < line.len() && letter(line[end])
+        decreases line.len() - end
+    {
+        end += 1;
+    }
+    put(&mut out, &line[start + 5..end]);
+}
+
+/// Print each wipe16 call with its buffer and the call before it.
+pub fn sites(text: &[u8]) -> bool uses io, alloc {
+    let mut out = writer();
+    // Positions of the function's name, the last call's name and the line
+    // before this one.
+    let mut inside = [0usize; 2];
+    let mut called = [0usize; 2];
+    let mut before: usize = 0;
+    let mut at: usize = 0;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let end = line_end(&text, at);
+        let n = name(&text[at..end]);
+        if wiping(&text[at..end]) {
+            put(&mut out, &text[inside[0]..inside[1]]);
+            put(&mut out, b" wipes ");
+            put_buffer(&mut out, &text[before..at]);
+            put(&mut out, b" after ");
+            put(&mut out, &text[called[0]..called[1]]);
+            put(&mut out, b"\n");
+        } else if n.1 > 0 {
+            called[0] = at + n.0;
+            called[1] = at + n.1;
+            if definition(&text[at..end]) {
+                inside[0] = called[0];
+                inside[1] = called[1];
+            }
+        }
+        before = at;
+        at = next_line(&text, end);
+    }
+    done(&mut out)
+}
+
+// The instruction in a line of assembly, without its indentation.
+fn instruction(line: &[u8]) -> usize {
+    let mut at: usize = 0;
+    while at < line.len() && (line[at] == 32 || line[at] == 9)
+        decreases line.len() - at
+    {
+        at += 1;
+    }
+    at
+}
+
+// A store of one zero byte, as a volatile byte loop compiles to.
+fn clearing(line: &[u8]) -> bool {
+    let i = instruction(&line);
+    stores_zero(&line[i..line.len()])
+}
+
+fn stores_zero(code: &[u8]) -> bool {
+    starts_with(&code, b"strb\twzr,") || starts_with(&code, b"sturb\twzr,") || starts_with(&code, b"movb\t$0,")
+}
+
+fn branching(line: &[u8]) -> bool {
+    let i = instruction(&line);
+    branches_on(&line[i..line.len()])
+}
+
+fn branches_on(code: &[u8]) -> bool {
+    starts_with(&code, b"b.") || starts_with(&code, b"cbz\t") || starts_with(&code, b"cbnz\t")
+        || starts_with(&code, b"tbz\t") || starts_with(&code, b"tbnz\t")
+        || (starts_with(&code, b"j") && !starts_with(&code, b"jmp"))
+}
+
+struct Counts {
+    each: [usize; 7],
+    seen: [usize; 6],
+    total: usize,
+}
+
+// Zero byte stores in each examined function and in the whole file.
+fn count(text: &[u8]) -> Counts {
+    let mut c = Counts { each: [0usize; 7], seen: [0usize; 6], total: 0 };
+    let mut inside: usize = 6;
+    let mut at: usize = 0;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let end = line_end(&text, at);
+        if starts_with(&text[at..end], b"_") {
+            inside = 6;
+            let n = name(&text[at..end]);
+            if n.1 > 0 && at + n.1 < end && text[at + n.1] == 58 { inside = examined(&text[at + n.0..at + n.1]); }
+            if inside < 6 { c.seen[inside] = c.seen[inside] + 1; }
+        } else if clearing(&text[at..end]) {
+            c.each[inside] = c.each[inside] + 1;
+            c.total = c.total + 1;
+        }
+        at = next_line(&text, end);
+    }
+    return c;
+}
+
+// List the conditional branches of one function, for reading.
+fn branches(out: &mut Writer, text: &[u8], which: usize) uses alloc {
+    let mut inside = false;
+    let mut at: usize = 0;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let end = line_end(&text, at);
+        if starts_with(&text[at..end], b"_") {
+            let n = name(&text[at..end]);
+            inside = n.1 > 0 && examined(&text[at + n.0..at + n.1]) == which;
+        } else if inside && branching(&text[at..end]) {
+            put(&mut out, b"  ");
+            put_name(&mut out, which);
+            put(&mut out, b" branches: ");
+            put(&mut out, &text[at + instruction(&text[at..end])..end]);
+            put(&mut out, b"\n");
+        }
+        at = next_line(&text, end);
+    }
+}
+
+const WIPES: [usize; 6] = [1, 2, 2, 2, 0, 0];
+
+/// Count the zero byte stores that vanish without the wipes. The first pair
+/// is the assembly with the examined functions out of line, with and without
+/// wipes. The second pair is the same for the unmodified C. Each wipe must
+/// account for 16 stores.
+pub fn compare(alone: &[u8], bare: &[u8], whole: &[u8], bare_whole: &[u8]) -> bool uses io, alloc {
+    let mut out = writer();
+    let with = count(&alone);
+    let without = count(&bare);
+    let mut same = true;
+    for i in 0usize..6 {
+        if with.seen[i] != 1 || without.seen[i] != 1 || with.each[i] < without.each[i] { return false; }
+        let stores = with.each[i] - without.each[i];
+        if stores != 16 * WIPES[i] { same = false; }
+        if i < 4 {
+            put(&mut out, b"  ");
+            put_name(&mut out, i);
+            put(&mut out, b": ");
+            number(&mut out, stores as u64);
+            put(&mut out, b" zero byte stores from its wipes\n");
+        } else { branches(&mut out, &alone, i); }
+    }
+    let all = count(&whole);
+    let others = count(&bare_whole);
+    if all.total < others.total { return false; }
+    let stores = all.total - others.total;
+    if stores < 112 { same = false; }
+    put(&mut out, b"  unmodified C: ");
+    number(&mut out, stores as u64);
+    put(&mut out, b" zero byte stores from the wipes\n");
+    done(&mut out) && same
+}

@@ -23,9 +23,9 @@ For `--retail`, `stage` authenticates the model, object and twelve runtime
 files. [The adapter](../sail_snapshot/src/observer.mkt) generates instrumented
 sources for the continuous or segmented observer. `manifest` measures the
 compiler inputs and executable. `check-build` requires the issued digest before
-the [Unicorn and packet observer](../regenerated_run.py) runs. Archive
-mode skips compilation and execution of the Sail recorder. The other
-modes work without Python.
+the [Unicorn and packet observer](../regenerated_run.sh) runs. Archive
+mode skips compilation and execution of the Sail recorder. No mode needs
+Python.
 
 The independent replay checks the seven printed dependency reports
 before linking the five Lean modules. `history` authenticates the independently

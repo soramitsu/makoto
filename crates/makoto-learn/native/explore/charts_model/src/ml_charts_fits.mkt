@@ -1,0 +1,417 @@
+use ml_buffer::Buffer;
+use ml_charts_data::{drawn_rows, numbers};
+use ml_charts_labels::label_points;
+use ml_charts_page::{blank, page_width, plain_name, tell, tell_all, title_from, x_named, y_named};
+use ml_charts_quantiles::{quantile_options, quantiles_on};
+use ml_charts_text::{count, counted, number};
+use ml_plot::Place;
+use ml_plot_theme::{Pattern, column, hue};
+use ml_real::{is_finite, max, min};
+use ml_shapes::Marker;
+use ml_stats_lowess::{FRACTION, ROUNDS, SKIP, lowess};
+use ml_stats_order::order;
+use ml_vec::push;
+
+pub fn fit_options() -> FitOptions {
+    FitOptions { theme: column(), most_points: 1000, stated: true }
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The elements that are kept.
+fn chosen(xs: &[f64], keep: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < keep.len() && keep[i] {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Which observations have both numbers.
+fn whole(xs: &[f64], ys: &[f64]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, is_finite(xs[i]) && is_finite(at(&ys, i)))?;
+    }
+    Ok(out)
+}
+
+/// Points in one colour, paler where there are many.
+fn cloud(f: &mut Figure, xs: &[f64], ys: &[f64], most: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let there = whole(&xs, &ys)?;
+    let u = chosen(&xs, &there)?;
+    let v = chosen(&ys, &there)?;
+    let n = u.len();
+    let keep = drawn_rows(n, most)?;
+    let a = chosen(&u, &keep)?;
+    let b = chosen(&v, &keep)?;
+    let t = f.theme;
+    f.scatter(&a, &b);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    let drawn = a.len();
+    f.size(t.marker * max(0.45, f64_sqrt(f64_sqrt(60.0 / max(drawn as% f64, 60.0)))));
+    f.fade(if drawn <= 60 { 1.0 } else { if drawn <= 1000 { 0.7 } else { 0.45 } });
+    Ok(n)
+}
+
+fn sound(r: &Fit) -> bool {
+    let k = r.grid.len();
+    let one = r.low.len() == r.high.len() && (r.low.len() == 0 || r.low.len() == k);
+    let two = r.new_low.len() == r.new_high.len() && (r.new_low.len() == 0 || r.new_low.len() == k);
+    r.x.len() == r.y.len() && r.fitted.len() == k && one && two
+}
+
+pub fn fit_on(f: &mut Figure, r: &Fit, level: f64, o: FitOptions) -> Result<(), Error> {
+    if !sound(&r) {
+        return Err(Error::Shape);
+    }
+    x_named(&mut f, &r.x_name);
+    y_named(&mut f, &r.y_name);
+    if r.x.len() == 0 && r.grid.len() == 0 {
+        blank(&mut f, "No observations");
+        return Ok(());
+    }
+    let t = f.theme;
+    let line = hue(&t, 1);
+    if r.low.len() > 0 {
+        f.band(&r.grid, &r.low, &r.high);
+        f.color(line);
+        f.fade(0.22);
+    }
+    let n = cloud(&mut f, &r.x, &r.y, o.most_points)?;
+    if r.new_low.len() > 0 {
+        f.line(&r.grid, &r.new_low);
+        f.color(line);
+        f.dash(Pattern::Dashed);
+        f.width(0.75 * t.line);
+        f.line(&r.grid, &r.new_high);
+        f.color(line);
+        f.dash(Pattern::Dashed);
+        f.width(0.75 * t.line);
+    }
+    f.line(&r.grid, &r.fitted);
+    f.front();
+    f.color(line);
+    f.width(1.3 * t.line);
+    if o.stated {
+        let mut b = Buffer::new();
+        b.text("\\it{n} = ");
+        count(&mut b, n);
+        if n > o.most_points {
+            b.text(", ");
+            count(&mut b, o.most_points);
+            b.text(" shown");
+        }
+        if r.low.len() > 0 || r.new_low.len() > 0 {
+            b.text(", ");
+            number(&mut b, 100.0 * level, 3);
+            b.text("% interval");
+            if r.low.len() > 0 && r.new_low.len() > 0 {
+                b.byte(115);
+            }
+        }
+        title_from(&mut f, b);
+    }
+    tell_fit(&mut f, &r, n, level, o);
+    Ok(())
+}
+
+fn tell_fit(f: &mut Figure, r: &Fit, n: usize, level: f64, o: FitOptions)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Regression of ");
+    plain_name(&mut b, &r.y_name);
+    b.text(" on ");
+    plain_name(&mut b, &r.x_name);
+    b.text(": ");
+    counted(&mut b, n, "observation");
+    if n > o.most_points {
+        b.text(", of which a random sample of ");
+        count(&mut b, o.most_points);
+        b.text(" is drawn");
+    }
+    b.byte(46);
+    if r.low.len() > 0 {
+        b.text(" The band is the ");
+        number(&mut b, 100.0 * level, 3);
+        b.text("% interval of the mean.");
+    }
+    if r.new_low.len() > 0 {
+        b.text(" The dashed lines are the ");
+        number(&mut b, 100.0 * level, 3);
+        b.text("% interval of a new observation.");
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn fit(r: &Fit, level: f64, o: FitOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    fit_on(&mut f, &r, level, o)?;
+    Ok(f)
+}
+
+/// The smooth trend of a panel, from ten observations on.
+fn trend(f: &mut Figure, xs: &[f64], ys: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    let there = whole(&xs, &ys)?;
+    let u = chosen(&xs, &there)?;
+    let v = chosen(&ys, &there)?;
+    if u.len() < 10 {
+        return Ok(());
+    }
+    let s = lowess(&u, &v, FRACTION, ROUNDS, SKIP)?;
+    let t = f.theme;
+    f.line(&s.xs, &s.values);
+    f.front();
+    f.color(hue(&t, 1));
+    f.width(1.1 * t.line);
+    Ok(())
+}
+
+fn zero(f: &mut Figure, at_height: f64)
+    uses alloc
+{
+    let quiet = f.theme.quiet;
+    f.level(at_height);
+    f.color(quiet);
+    f.dash(Pattern::Dashed);
+}
+
+/// Cook's distance of an observation.
+fn cook(r: &Residuals, i: usize) -> f64 {
+    let s = at(&r.standardized, i);
+    let h = at(&r.leverage, i);
+    s * s * h / ((1.0 - h) * r.coefficients as% f64)
+}
+
+/// The three observations with the largest distances.
+fn striking(r: &Residuals) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut sizes: Vec<f64> = vec_new();
+    for i in 0..r.fitted.len() {
+        let d = cook(&r, i);
+        push(&mut sizes, if is_finite(d) { 0.0 - d } else { 1.0 })?;
+    }
+    let all = order(&sizes)?;
+    leading(&all, 3)
+}
+
+fn leading(all: &[usize], most: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..all.len() {
+        if i < most {
+            push(&mut out, all[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Write the numbers of the striking observations beside their points in panel `n`.
+fn name_points(f: &mut Figure, panel: usize, few: &[usize], xs: &[f64], ys: &[f64]) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+{
+    let mut us: Vec<f64> = vec_new();
+    let mut vs: Vec<f64> = vec_new();
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    for i in 0..few.len() {
+        let mut b = Buffer::new();
+        b.uint(few[i] as u64 +% 1);
+        push(&mut us, at(&xs, few[i]))?;
+        push(&mut vs, at(&ys, few[i]))?;
+        push(&mut texts, b.finish()?)?;
+    }
+    f.panel(panel / 2, panel % 2);
+    label_points(&mut f, panel, &us, &vs, &texts)
+}
+
+/// The leverages and residuals at which Cook's distance is `d`.
+fn contour(f: &mut Figure, r: &Residuals, d: f64, most: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut hs: Vec<f64> = vec_new();
+    let mut up: Vec<f64> = vec_new();
+    let mut down: Vec<f64> = vec_new();
+    let k = r.coefficients as% f64;
+    for i in 0..60usize {
+        let h = most * (0.02 + 0.98 * i as% f64 / 59.0);
+        let s = f64_sqrt(d * k * (1.0 - h) / h);
+        push(&mut hs, h)?;
+        push(&mut up, s)?;
+        push(&mut down, 0.0 - s)?;
+    }
+    let t = f.theme;
+    f.line(&hs, &up);
+    f.color(t.quiet);
+    f.dash(Pattern::Dotted);
+    f.line(&hs, &down);
+    f.color(t.quiet);
+    f.dash(Pattern::Dotted);
+    Ok(())
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if is_finite(xs[i]) {
+            most = max(most, f64_abs(xs[i]));
+        }
+    }
+    most
+}
+
+fn roots(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, f64_sqrt(f64_abs(xs[i])))?;
+    }
+    Ok(out)
+}
+
+pub fn diagnostics(r: &Residuals, o: FitOptions) -> Result<Figure, Error> {
+    let n = r.fitted.len();
+    if r.residuals.len() != n || r.standardized.len() != n || r.leverage.len() != n {
+        return Err(Error::Shape);
+    }
+    if r.coefficients == 0 {
+        return Err(Error::Domain);
+    }
+    let mut t = o.theme;
+    // Four panels need the width of a page.
+    t.width = page_width(&t);
+    t.height = 0.76 * t.width;
+    let mut f = Figure::new(t);
+    f.panels(2, 2);
+    f.letters();
+    if n == 0 {
+        f.panel(0, 0);
+        blank(&mut f, "No observations");
+        return Ok(f);
+    }
+    let few = striking(&r)?;
+    f.panel(0, 0);
+    f.x_label("Fitted value");
+    f.y_label("Residual");
+    zero(&mut f, 0.0);
+    let used = cloud(&mut f, &r.fitted, &r.residuals, o.most_points)?;
+    trend(&mut f, &r.fitted, &r.residuals)?;
+    f.panel(0, 1);
+    let mut q = quantile_options();
+    q.stated = false;
+    let s = numbers("Standardized residual", &r.standardized)?;
+    quantiles_on(&mut f, &s, q)?;
+    f.about = vec_new();
+    f.panel(1, 0);
+    f.x_label("Fitted value");
+    f.y_label("√|Standardized residual|");
+    let up = roots(&r.standardized)?;
+    cloud(&mut f, &r.fitted, &up, o.most_points)?;
+    trend(&mut f, &r.fitted, &up)?;
+    f.panel(1, 1);
+    f.x_label("Leverage");
+    f.y_label("Standardized residual");
+    zero(&mut f, 0.0);
+    let far = 1.06 * largest(&r.leverage);
+    let high = 1.15 * largest(&r.standardized);
+    contour(&mut f, &r, 0.5, min(far, 0.999))?;
+    contour(&mut f, &r, 1.0, min(far, 0.999))?;
+    cloud(&mut f, &r.leverage, &r.standardized, o.most_points)?;
+    if far > 0.0 && high > 0.0 {
+        f.x_range(0.0, far);
+        f.y_range(0.0 - high, high);
+    }
+    // The heading takes room from the panels, and the numbers must know where these are.
+    if o.stated {
+        let mut b = Buffer::new();
+        counted(&mut b, used, "observation");
+        if used > o.most_points {
+            b.text(", ");
+            count(&mut b, o.most_points);
+            b.text(" shown");
+        }
+        let text = b.finish()?;
+        f.heading(&text);
+    }
+    let first = name_points(&mut f, 0, &few, &r.fitted, &r.residuals)?;
+    let third = name_points(&mut f, 2, &few, &r.fitted, &up)?;
+    let last = name_points(&mut f, 3, &few, &r.leverage, &r.standardized)?;
+    tell(
+        &mut f,
+        "Diagnostics of a regression: residuals over fitted values, quantiles of the standardized residuals against the normal ones with a pointwise 95% band, roots of their magnitudes over the fitted values, and over the leverage. Red curves are locally weighted regressions (LOWESS). Dotted lines are where Cook's distance is 0.5 and 1.",
+    );
+    tell(&mut f, "The numbers name the three observations with the largest of these distances.");
+    let lost: usize = first +% third +% last;
+    if lost > 0 {
+        let mut b = Buffer::new();
+        counted(&mut b, lost, "number");
+        b.text(" had no room.");
+        tell_all(&mut f, b);
+    }
+    Ok(f)
+}
+
+pub fn learning_on(
+    f: &mut Figure,
+    sizes: &[f64],
+    scores: &[Scores],
+    what: &[u8],
+    o: FitOptions,
+) -> Result<(), Error> {
+    f.x_label("Training rows");
+    f.y_label(&what);
+    if sizes.len() == 0 || scores.len() == 0 {
+        blank(&mut f, "No scores");
+        return Ok(());
+    }
+    let n = sizes.len();
+    f.legend(Place::Auto);
+    for i in 0..scores.len() {
+        let bands = scores[i].low.len() == n && scores[i].high.len() == n;
+        if scores[i].mean.len() != n || !bands && scores[i].low.len() +% scores[i].high.len() > 0 {
+            return Err(Error::Shape);
+        }
+        f.series(&scores[i].name);
+        if bands {
+            f.band(&sizes, &scores[i].low, &scores[i].high);
+        }
+        f.line(&sizes, &scores[i].mean);
+        f.scatter(&sizes, &scores[i].mean);
+    }
+    let mut b = Buffer::new();
+    b.text("Learning curve: ");
+    plain_name(&mut b, &what);
+    b.text(" over the number of training rows, at ");
+    counted(&mut b, n, "size");
+    b.byte(46);
+    tell_all(&mut f, b);
+    Ok(())
+}
+
+pub fn learning(sizes: &[f64], scores: &[Scores], what: &[u8], o: FitOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let mut f = Figure::new(o.theme);
+    learning_on(&mut f, &sizes, &scores, &what, o)?;
+    Ok(f)
+}

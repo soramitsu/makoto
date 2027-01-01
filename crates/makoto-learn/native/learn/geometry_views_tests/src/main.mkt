@@ -1,0 +1,121 @@
+// The adaptive search on pools: unit tests and seeded cases. `verify.py` compares the lines with
+// `recorded/cases.txt`, which `differential` writes from the Rust originals.
+mod draw;
+mod learn_failure;
+mod learn_geometry;
+mod learn_geometry_blend;
+mod learn_geometry_views;
+mod learn_oblique_queries;
+mod learn_oblique_views;
+mod learn_sample;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_text;
+mod parts;
+mod shown;
+mod teachers;
+mod views_checks;
+
+use draw::pool;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::status;
+use parts::{chosen, mine};
+use teachers::answers;
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e.kind) as u64);
+            println();
+            status(e.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, alloc
+{
+    let part = chosen();
+    views_checks::run(&mut r, mine(part, 0))?;
+    let mut state: u64 = 20260918;
+    for i in 0..250u64 {
+        views(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..120u64 {
+        cuts(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}
+
+/// A refused search: how many labels it asked for and its message.
+fn ended(calls: usize, e: &Failure)
+    uses io
+{
+    print_str(" after ");
+    print_uint(calls as u64);
+    print_str(": ");
+    print_bytes(&e.text);
+    println();
+}
+
+fn views(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let p = pool(&mut state, 8)?;
+    if !on {
+        return Ok(());
+    }
+    print_str("views ");
+    print_uint(i);
+    let mut teacher = answers(&p.answers)?;
+    let done = learn_geometry_views::probe(&p.rows, p.budget, &mut teacher);
+    match done {
+        Ok(t) => {
+            shown::samples(&p, &teacher.calls, &t.samples, &t.views);
+            println();
+        }
+        Err(e) => ended(teacher.calls.len(), &e),
+    }
+    Ok(())
+}
+
+fn cuts(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let p = pool(&mut state, 7)?;
+    if !on {
+        return Ok(());
+    }
+    print_str("cuts ");
+    print_uint(i);
+    let mut teacher = answers(&p.answers)?;
+    let done = learn_oblique_views::probe(&p.rows, p.budget, &mut teacher);
+    match done {
+        Ok(t) => {
+            let mut name = Buffer::new();
+            t.cuts.stop.name(&mut name);
+            print_str(" ");
+            print_bytes(&name.data);
+            print_str(" ");
+            print_uint(t.cuts.refinements as u64);
+            print_str(" left");
+            for k in 0..t.cuts.remaining.len() {
+                print_str(" ");
+                print_uint(t.cuts.remaining[k] as u64);
+            }
+            shown::samples(&p, &teacher.calls, &t.cuts.samples, &t.views);
+            println();
+        }
+        Err(e) => ended(teacher.calls.len(), &e),
+    }
+    Ok(())
+}

@@ -1,0 +1,226 @@
+use ml_date_moment::count;
+use ml_date_text::{bit, moment_in, reading};
+use ml_vec::filled;
+
+pub fn unseen(rows: usize) -> Found {
+    Found {
+        verdict: Verdict::Empty,
+        order: Order::YearFirst,
+        orders: 0,
+        present: 0,
+        unread: 0,
+        first_unread: rows,
+        year_first: 0,
+        day_first: 0,
+        month_first: 0,
+        clock_only: 0,
+        clocks: 0,
+        zoned: 0,
+        short: 0,
+        coarse: 0,
+        digits: 0,
+        differ: 0,
+        common: 15,
+    }
+}
+
+/// `n` or nothing.
+fn when(yes: bool, n: usize) -> usize {
+    if yes { n } else { 0 }
+}
+
+fn is_coarse(d: Detail) -> bool {
+    match d {
+        Detail::Nothing => false,
+        Detail::Day => false,
+        _ => true,
+    }
+}
+
+/// The pairs of orders that give different days, as in `Found`.
+fn differing(r: Reading) -> u8 {
+    let a = r.orders & 3 == 3 && r.year_first != r.day_first;
+    let b = r.orders & 5 == 5 && r.year_first != r.month_first;
+    let c = r.orders & 6 == 6 && r.day_first != r.month_first;
+    (if a { 1u8 } else { 0 }) | (if b { 2u8 } else { 0 }) | (if c { 4u8 } else { 0 })
+}
+
+pub fn noted(f: Found, r: Reading, row: usize, count: usize) -> Found {
+    let mut g = f;
+    if count == 0 {
+        return g;
+    }
+    g.present = f.present +% count;
+    if r.orders == 0 {
+        g.unread = f.unread +% count;
+        g.first_unread = if row < f.first_unread { row } else { f.first_unread };
+        return g;
+    }
+    g.year_first = f.year_first +% when(r.orders & 1 != 0, count);
+    g.day_first = f.day_first +% when(r.orders & 2 != 0, count);
+    g.month_first = f.month_first +% when(r.orders & 4 != 0, count);
+    g.clock_only = f.clock_only +% when(r.orders & 8 != 0, count);
+    g.clocks = f.clocks +% when(r.clock, count);
+    g.zoned = f.zoned +% when(r.zoned, count);
+    g.short = f.short +% when(r.short, count);
+    g.coarse = f.coarse +% when(is_coarse(r.detail), count);
+    g.digits = if r.digits > f.digits { r.digits } else { f.digits };
+    g.common = f.common & r.orders;
+    g.differ = f.differ | differing(r);
+    g
+}
+
+/// The order that reads the most texts.
+fn leader(f: Found) -> Order {
+    if f.year_first >= f.day_first
+        && f.year_first >= f.month_first
+        && f.year_first >= f.clock_only {
+        return Order::YearFirst;
+    }
+    if f.day_first >= f.month_first && f.day_first >= f.clock_only {
+        return Order::DayFirst;
+    }
+    if f.month_first >= f.clock_only { Order::MonthFirst } else { Order::ClockOnly }
+}
+
+/// Whether two of the common orders gave different days.
+fn doubtful(f: Found) -> bool {
+    if f.common & 3 == 3 && f.differ & 1 != 0 {
+        return true;
+    }
+    if f.common & 5 == 5 && f.differ & 2 != 0 {
+        return true;
+    }
+    f.common & 6 == 6 && f.differ & 4 != 0
+}
+
+pub fn concluded(f: Found) -> Found {
+    let mut g = f;
+    if f.present == 0 {
+        g.orders = 0;
+        g.verdict = Verdict::Empty;
+        return g;
+    }
+    if f.unread == f.present {
+        g.orders = 0;
+        g.verdict = Verdict::Nothing;
+        return g;
+    }
+    // An order that reads every text reads the most.
+    g.order = leader(f);
+    g.orders = f.common;
+    if f.common == 0 {
+        g.verdict = Verdict::Mixed;
+    } else if doubtful(f) {
+        g.verdict = Verdict::Ambiguous;
+    } else {
+        g.verdict = Verdict::Clear;
+    }
+    g
+}
+
+/// The reading of the text at `at`.
+fn read_at(bytes: &[u8], at: Span, century: i32) -> Reading {
+    if at.start > at.end || at.end > bytes.len() {
+        return reading(&bytes[0..0], century);
+    }
+    reading(&bytes[at.start..at.end], century)
+}
+
+pub fn infer(bytes: &[u8], spans: &[Span], valid: &[bool], century: i32) -> Result<Found, Error> {
+    if spans.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    let mut f = unseen(spans.len());
+    for i in 0..spans.len() {
+        if valid[i] {
+            f = noted(f, read_at(&bytes, spans[i], century), i, 1);
+        }
+    }
+    Ok(concluded(f))
+}
+
+pub fn zones_mixed(f: &Found) -> bool {
+    f.zoned > 0 && f.zoned < f.present -% f.unread
+}
+
+pub fn form_of(f: &Found, century: i32) -> Form {
+    let unit = if f.clocks == 0 {
+        Unit::Day
+    } else if f.digits == 0 {
+        Unit::Second
+    } else if f.digits <= 3 {
+        Unit::Milli
+    } else if f.digits <= 6 {
+        Unit::Micro
+    } else {
+        Unit::Nano
+    };
+    Form { order: f.order, century: century, local: false, unit: unit }
+}
+
+pub fn read(bytes: &[u8], spans: &[Span], valid: &[bool], form: &Form) -> Result<Times, Error> {
+    if spans.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    let mut counts = filled(spans.len(), 0i64)?;
+    let mut known = filled(spans.len(), false)?;
+    let lost = read_all(&bytes, &spans, &valid, &form, &mut counts, &mut known);
+    Ok(
+        Times {
+            unit: form.unit,
+            counts: counts,
+            valid: known,
+            refused: lost.count,
+            first_refused: lost.first,
+        },
+    )
+}
+
+/// How many texts could not be read, and the first of them.
+#[derive(Copy)]
+struct Lost {
+    count: usize,
+    first: usize,
+}
+
+fn read_all(
+    bytes: &[u8],
+    spans: &[Span],
+    valid: &[bool],
+    form: &Form,
+    counts: &mut [i64],
+    known: &mut [bool],
+) -> Lost
+    requires valid.len() == spans.len()
+    requires counts.len() == spans.len() && known.len() == spans.len()
+    ensures counts.len() == old(counts).len() && known.len() == old(known).len()
+{
+    let mut lost = Lost { count: 0, first: spans.len() };
+    for i in 0..spans.len()
+        invariant counts.len() == old(counts).len() && known.len() == old(known).len()
+    {
+        if valid[i] {
+            match read_one(read_at(&bytes, spans[i], form.century), &form) {
+                Some(n) => {
+                    counts[i] = n;
+                    known[i] = true;
+                }
+                None => {
+                    if lost.count == 0 {
+                        lost.first = i;
+                    }
+                    lost.count = lost.count +% 1;
+                }
+            }
+        }
+    }
+    lost
+}
+
+fn read_one(r: Reading, form: &Form) -> Option<i64> {
+    match moment_in(r, form.order, form.local) {
+        Some(m) => count(m, form.unit),
+        None => None,
+    }
+}

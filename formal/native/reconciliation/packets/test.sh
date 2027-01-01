@@ -3,7 +3,10 @@
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/packets.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+# macOS /bin/sh ends with status 0 after an unset variable when an EXIT trap
+# is set. Only a run that reached its end counts as success.
+finished=
+trap 'status=$?; rm -rf "$tmp"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
@@ -18,8 +21,10 @@ matches() {
     test "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2"
 }
 refuse() {
-    if "$checker" "$@" > out 2> err || [ -s out ]; then
-        echo "unexpected output for $*" >&2
+    code=0
+    "$checker" "$@" > out 2> err || code=$?
+    if [ "$code" != 1 ] || [ -s out ]; then
+        echo "unexpected status $code or output for $*" >&2
         exit 1
     fi
     grep -q 'invalid packet' err
@@ -37,14 +42,14 @@ for stage in retry operands inner effects integrated concrete closure semantics;
     done
     # Check each stage independently so a recipe edit can be reviewed in isolation.
     case "$stage" in
-        retry) matches trace e393754581842b1479c622d574c066b414d8c5bb4dddecc26c739943af9b59bd ;;
-        operands) matches trace b35d8f06f353ff3f83f9114aed919f75f9efc17324399b67680b7447c081bdb0 ;;
-        inner) matches trace 86c30b100889452664179f33974c37a031eb2c185b3de407c1a3f3627ac8a559 ;;
-        effects) matches trace 1d55223e798c32b3f9aa3e08748328fb6458cd999f9006b3cea13788cb77463e ;;
-        integrated) matches trace 8a0db0f16681d2838b01244af84f4fec688ee828f0b6d153b4059286014e43c9 ;;
-        concrete) matches trace bd91bdfc477fa91ab51061937504b3b55581f4fb14c5c2be72568ac9322a052c ;;
-        closure) matches trace 8c867fdf9bff61eaffc31293ecbb879c862c1e7cf6526306e7b16918217b4b9a ;;
-        semantics) matches trace f2f2e0811e524df97107b6d28d10e0f84d5f41b6220608d0eeebdffadc5f115a ;;
+        retry) matches trace 242bbfb03bb2dd4a8ecebaab06bb7069531a781d95d08fd0434323a4b0f72be5 ;;
+        operands) matches trace 17ebcccf237085f05e00f7e0cfb8c2906e6f1f3d5b078326a3462bc4d7eb986a ;;
+        inner) matches trace 351dee82c19bea589568cb1e857aca3661c3c587c37258d29d665c2b62dc07be ;;
+        effects) matches trace 563aa1192223532230aeda332adff97935713f419139aa85534d1f4e220d47e5 ;;
+        integrated) matches trace 65e625f4ec7c2dd8e2ede253a15b524f85909708aee43b23b5f8cd4fc15bc328 ;;
+        concrete) matches trace 6864c2059c628c6f973bbb0304712c31162c6f70c756a2c92a48cfc36488a75d ;;
+        closure) matches trace 5ab88033bef6eb4acf4d0415f0cbca50a940deef029c49f49862332bb1f11bf8 ;;
+        semantics) matches trace 968677e3c7a59636861577d96c4b23e2c19713bf317d8d6fb8b7f54ba2f1df0c ;;
         *) exit 1 ;;
     esac
     jq '.[0] |= .[1:]' "$here/$stage.json" > short
@@ -153,3 +158,4 @@ bad_bank first '1s/W 23 3/R 23 3/'
 bad_bank first '1s/R 23 0/R 23 3/'
 bad_bank last "\$d"
 echo 'Matched eight schedules, source bindings and three 2,573-row inventories.'
+finished=yes

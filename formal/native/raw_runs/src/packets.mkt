@@ -298,20 +298,6 @@ pub fn full_check(folder: &[u8], root: &[u8], assets: &[u8], fresh: bool, preser
     finish(out)
 }
 
-fn complete(folder: &[u8], saved: &[u8], report_text: &[u8], digest: &[u8], summary: Writer, fresh: bool)
-    -> Option<Vec<u8>> uses alloc,fs {
-    let mut out = summary;
-    if fresh {
-        store(&folder,b"report.json",&report_text)?;
-        put(&mut out,&digest);
-        put(&mut out,b"\n");
-    } else {
-        if !equal(&saved,&report_text) { return None; }
-        put(&mut out,b"No Rust or Lean execution.\n");
-    }
-    finish(out)
-}
-
 fn add_log(fields: &mut Vec<u8>, folder: &[u8], saved: &[u8], key: &[u8], file: &[u8]) -> Option<()> uses alloc,fs {
     let lines = logs(&folder,&saved,&key,&file)?;
     add(&mut fields,&key,&lines,false)
@@ -450,21 +436,6 @@ pub fn goal_check(folder: &[u8], root: &[u8], assets: &[u8], fresh: bool) -> Opt
     finish(out)
 }
 
-// The reports on programs of the former Rust generators.
-fn published_calls(family: &[u8], digest: &[u8], snapshot: bool) -> bool {
-    if snapshot {
-        if equal(&family,b"values") { return equal(&digest,b"419af83f78556adff99f24c66eb34962ab8ef8983451c3c2b9bd773b62837782"); }
-        if equal(&family,b"loans") { return equal(&digest,b"f81cf35a43da8acd3e22122dfd0b7e40f739774aa74432a5b2541d4c08769dd8"); }
-        if equal(&family,b"slices") { return equal(&digest,b"651a825d6fbe21926a89e9ef1f57bd97b369896ca620a0ff1c4d482108207b80"); }
-        if equal(&family,b"vectors") { return equal(&digest,b"27a345a526bf002082f4b322d36028586682f162dd18f802e0e42cebe45e4618"); }
-        return false;
-    }
-    if equal(&family,b"values") { return equal(&digest,b"72acf2c80cc2b332a6070dd003afad4dbbade0b5fdb1d8f4e0d412516e2cb917"); }
-    if equal(&family,b"loans") { return equal(&digest,b"c5bdef5d9511227dd81cbbb7bc8357047a9c5807b4df9641fa0cb60c268b89f0"); }
-    if equal(&family,b"slices") { return equal(&digest,b"f0bb7df821a008e86baf23e2288e92cbcbe966e139bfc8871ddb10666da28a6e"); }
-    equal(&family,b"vectors") && equal(&digest,b"05a10b8741c86eb727bfc31887d8c9bbdee5ff0d1bea700b873d1b9c61c5372f")
-}
-
 fn call_report(folder: &[u8], assets: &[u8], family: &[u8], source: &[u8], saved: &[u8],
                out: &mut Writer) -> Option<Vec<u8>> uses alloc,fs {
     let raw_config = load(&assets,b"plans.json")?;
@@ -514,25 +485,13 @@ fn call_report(folder: &[u8], assets: &[u8], family: &[u8], source: &[u8], saved
     object(&fields)
 }
 
-pub fn call_check(folder: &[u8], root: &[u8], assets: &[u8], family: &[u8], fresh: bool, former: bool, snapshot: bool)
-    -> Option<Vec<u8>> {
+pub fn call_check(folder: &[u8], root: &[u8], assets: &[u8], family: &[u8], fresh: bool) -> Option<Vec<u8>> {
     if folder.len() == 0 || family.len() == 0 { return None; }
-    let source = call_inputs(&root,&assets,&family,former)?;
+    let source = call_inputs(&root,&assets,&family)?;
+    let earlier = earlier_report(&folder,fresh)?;
     let mut out = writer();
-    if !former {
-        let earlier = earlier_report(&folder,fresh)?;
-        let doc = call_report(&folder,&assets,&family,&source,&earlier,&mut out)?;
-        settled(&folder,&root,&family,&doc,fresh)?;
-        ending(&mut out,&doc,fresh);
-        return finish(out);
-    }
-    let saved: Vec<u8> = if fresh { vec_new() } else { load(&folder,b"report.json")? };
-    let earlier: Vec<u8> = if fresh { vec_new() } else { compact(&saved)? };
     let doc = call_report(&folder,&assets,&family,&source,&earlier,&mut out)?;
-    let pretty = indented(&doc,2)?;
-    let report_text = concat(&pretty,b"\n")?;
-    let digest = hex(&report_text);
-    if !published_calls(&family,&digest,snapshot) { return None; }
-    if snapshot { put(&mut out,b"Source snapshot 99ee3e40, separate from the published call archives.\n"); }
-    complete(&folder,&saved,&report_text,&digest,out,fresh)
+    settled(&folder,&root,&family,&doc,fresh)?;
+    ending(&mut out,&doc,fresh);
+    finish(out)
 }

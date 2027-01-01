@@ -1,0 +1,247 @@
+use ml_log::log2;
+use ml_real::power_of_two;
+use ml_stats::{Estimate, extent};
+use ml_stats_moments::{Moments, moments, skewness_of, standard_deviation_of};
+use ml_stats_quantile::{Method, quantiles};
+use ml_stats_sums::{larger, number, unit};
+use ml_sum::{pair_add, pair_div, two_product};
+use ml_vec::filled;
+
+/// `(24 sqrt(pi))^(1/3)`.
+const SCOTT: f64 = 3.490830212250248;
+
+/// The smallest whole number not below `x`, at least 1 and at most one more than `MOST_BINS`.
+fn up(x: f64) -> usize {
+    if x > MOST_BINS as f64 {
+        return MOST_BINS + 1;
+    }
+    if x > 1.0 { f64_ceil(x) as% usize } else { 1 }
+}
+
+/// The cube root of a count, by the cube root of `ml_pow`.
+fn root3(n: usize) -> f64 {
+    ml_pow::cbrt(n as% f64)
+}
+
+fn sturges(n: usize) -> usize {
+    up(f64_ceil(log2(n as% f64)) + 1.0)
+}
+
+fn square_root(n: usize) -> usize {
+    up(f64_sqrt(n as% f64))
+}
+
+fn doane(m: Moments) -> Result<usize, Error> {
+    let n = m.used as% f64;
+    if m.used < 3 {
+        return Ok(sturges(m.used));
+    }
+    let g = skewness_of(m, Estimate::Population)?;
+    let t = f64_sqrt(6.0 * (n - 2.0) / ((n + 1.0) * (n + 3.0)));
+    Ok(up(1.0 + log2(n) + log2(1.0 + f64_abs(g) / t)))
+}
+
+/// `w / width` for data between two numbers whose difference may be too large for a number.
+fn widths(low: f64, high: f64, width: f64) -> f64 {
+    let f = power_of_two(0 -% unit(larger(low, high)));
+    (high * f - low * f) / (width * f)
+}
+
+fn scott(m: Moments) -> Result<usize, Error> {
+    let s = standard_deviation_of(m, Estimate::Sample)?;
+    Ok(up(widths(m.low, m.high, s) * root3(m.used) / SCOTT))
+}
+
+/// The number of bins for data that are not constant.
+fn bins_of(xs: &[f64], rule: Rule) -> Result<usize, Error>
+    uses alloc
+{
+    let n = xs.len();
+    match rule {
+        Rule::Count(k) => Ok(k),
+        Rule::Width(h) => {
+            let e = extent(&xs)?;
+            Ok(up(widths(e.low, e.high, h)))
+        }
+        Rule::SquareRoot => Ok(square_root(n)),
+        Rule::Sturges => Ok(sturges(n)),
+        Rule::Scott => {
+            let m = moments(&xs)?;
+            scott(m)
+        }
+        Rule::FreedmanDiaconis => spread_bins(&xs, true),
+        Rule::Doane => {
+            let m = moments(&xs)?;
+            doane(m)
+        }
+        Rule::Automatic => {
+            let k = spread_bins(&xs, false)?;
+            let s = sturges(n);
+            Ok(if k > s { k } else { s })
+        }
+    }
+}
+
+/// The number of Freedman and Diaconis. When half of the values are equal it is Scott's, or 1.
+fn spread_bins(xs: &[f64], instead: bool) -> Result<usize, Error>
+    uses alloc
+{
+    let e = extent(&xs)?;
+    let quarters = [0.25, 0.75];
+    let q = quantiles(&xs, &quarters, Method::Linear)?;
+    if q.len() == 2 && q[0] < q[1] {
+        // Scaled, as both differences can be too large for a number.
+        let f = power_of_two(0 -% unit(larger(e.low, e.high)));
+        let ratio = (e.high * f - e.low * f) / (q[1] * f - q[0] * f);
+        return Ok(up(ratio * root3(xs.len()) / 2.0));
+    }
+    if !instead {
+        return Ok(1);
+    }
+    let m = moments(&xs)?;
+    scott(m)
+}
+
+/// Edges at the numbers nearest to their places. True when they increase strictly.
+fn space(low: f64, high: f64, edges: &mut [f64]) -> bool
+    ensures edges.len() == old(edges).len()
+{
+    let n = edges.len();
+    if n < 2 {
+        return false;
+    }
+    let k = unit(larger(low, high));
+    let f = power_of_two(0 -% k);
+    let bins = number(n - 1);
+    let mut before = low;
+    edges[0] = low;
+    for i in 1..n {
+        let a = two_product(low * f, (n - 1 - i) as% f64);
+        let b = two_product(high * f, i as% f64);
+        let x = if i == n - 1 {
+            high
+        } else {
+            ml_real::pair_ldexp(pair_div(pair_add(a, b), bins), k) + 0.0
+        };
+        edges[i] = x;
+        if x <= before {
+            return false;
+        }
+        before = x;
+    }
+    true
+}
+
+pub fn equal_edges(low: f64, high: f64, bins: usize) -> Result<Vec<f64>, Error> {
+    if !(low < high) || low - low != 0.0 || high - high != 0.0 || bins == 0 {
+        return Err(Error::Domain);
+    }
+    let mut k = bins;
+    for _halving in 0..64u32 {
+        let mut edges = filled(k +% 1, 0.0)?;
+        let good = space(low, high, &mut edges);
+        if good {
+            return Ok(edges);
+        }
+        k = k / 2;
+        if k == 0 {
+            break;
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub fn bin_edges(xs: &[f64], rule: Rule) -> Result<Edges, Error> {
+    let e = extent(&xs)?;
+    let mut counted = false;
+    match rule {
+        Rule::Count(k) => {
+            counted = true;
+            if k == 0 {
+                return Err(Error::Domain);
+            }
+        }
+        Rule::Width(h) => {
+            if !(h > 0.0) || h - h != 0.0 {
+                return Err(Error::Domain);
+            }
+        }
+        _ => {}
+    }
+    if e.low == e.high {
+        let c = e.low;
+        let far = f64_abs(c) > 1099511627776.0;
+        let d = if far { f64_abs(c) / 1048576.0 } else { 0.5 };
+        let bins: usize = match rule {
+            Rule::Count(k) => k,
+            _ => 1,
+        };
+        // Next to the overflow limit the bin ends at the largest number.
+        let low = if c - d < -ml_real::LARGEST { -ml_real::LARGEST } else { c - d };
+        let high = if c + d > ml_real::LARGEST { ml_real::LARGEST } else { c + d };
+        let edges = equal_edges(low, high, bins)?;
+        return Ok(Edges { edges: edges, capped: false });
+    }
+    let k = bins_of(&xs, rule)?;
+    let capped = !counted && k > MOST_BINS;
+    let edges = equal_edges(e.low, e.high, if capped { MOST_BINS } else { k })?;
+    Ok(Edges { edges: edges, capped: capped })
+}
+
+pub fn are_edges(edges: &[f64]) -> bool {
+    let n = edges.len();
+    if n < 2 {
+        return false;
+    }
+    if edges[0] - edges[0] != 0.0 || edges[n - 1] - edges[n - 1] != 0.0 {
+        return false;
+    }
+    for i in 1..n {
+        // Also false for a NaN.
+        if !(edges[i - 1] < edges[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The bin of a value that lies between the first and the last edge.
+fn search(edges: &[f64], x: f64) -> usize
+    requires edges.len() >= 2
+    ensures result + 1 < edges.len()
+{
+    let mut lo: usize = 0;
+    let mut hi = edges.len() - 1;
+    // `edges[lo] <= x`, and `x < edges[hi]` unless `hi` is the last edge.
+    while hi - lo > 1
+        invariant lo < hi && hi < edges.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if edges[mid] <= x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn place(edges: &[f64], x: f64) -> Placement {
+    let last = edges.len() - 1;
+    let low = edges[0];
+    let high = edges[last];
+    if x < low {
+        return Placement::Below;
+    }
+    if x >= high {
+        return if x == high { Placement::Bin(last - 1) } else { Placement::Above };
+    }
+    // Halves, as the width of the data can be too large for a number.
+    let guess = (0.5 * x - 0.5 * low) / (0.5 * high - 0.5 * low) * (last as% f64);
+    let g = guess as% usize;
+    if g < last && edges[g] <= x && x < edges[g + 1] {
+        return Placement::Bin(g);
+    }
+    Placement::Bin(search(&edges, x))
+}

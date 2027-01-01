@@ -1,0 +1,259 @@
+use learn_extrema_types::{Direction, Observation, Reader, Report};
+use learn_extrema_uniform::Times;
+use learn_failure::Failure;
+use ml_error::Error;
+
+// Learn a fixed-budget allocation from repeatable patterns in past recordings.
+
+/// Time coordinates available before any measurements on the new recording.
+#[derive(Copy)]
+pub enum RegionFeature {
+    /// Equal fractions of recording duration.
+    Position(usize),
+    /// Remainders modulo the period, aligned to time zero.
+    Phase(usize),
+}
+
+/// The number of bins of a coordinate.
+pub fn bins(feature: RegionFeature) -> usize
+    ensures match feature {
+        RegionFeature::Position(n) => result == n,
+        RegionFeature::Phase(n) => result == n,
+    };
+
+example bins(RegionFeature::Phase(16)) == 16;
+example bins(RegionFeature::Phase(16)) != 64;
+
+/// The bin of time `t` in a recording of `len` times.
+pub fn bin(feature: RegionFeature, t: usize, len: usize) -> usize
+    requires t < len
+    ensures match feature {
+        RegionFeature::Position(n) => n > 0 ==> result < n,
+        RegionFeature::Phase(n) => n > 0 ==> result < n,
+    };
+
+example bin(RegionFeature::Phase(16), 23, 512) == 7;
+example bin(RegionFeature::Phase(16), 23, 512) != 16;
+
+/// The times `first + stride * j` for `0 <= j < size`.
+#[derive(Copy)]
+pub struct Bin {
+    pub first: usize,
+    pub stride: usize,
+    pub size: usize,
+}
+
+/// The times of bin `i` in a recording of `len` times.
+pub fn times_of(feature: RegionFeature, i: usize, len: usize) -> Bin
+    ensures match feature {
+        RegionFeature::Position(_) => result.stride == 1,
+        RegionFeature::Phase(n) => result.stride == n && result.first == i,
+    };
+
+example times_of(RegionFeature::Phase(16), 7, 23) == Bin { first: 7, stride: 16, size: 1 };
+example times_of(RegionFeature::Phase(16), 7, 23) != Bin { first: 7, stride: 1, size: 1 };
+
+/// Coordinate `i` of the six that a fit tries: 16 or 64 positions, and the periods 16, 64, 256 and
+/// 1024. A larger `i` gives the last one.
+pub fn candidate(i: usize) -> RegionFeature
+    ensures i == 0
+        ==> match result {
+            RegionFeature::Position(n) => n == 16,
+            RegionFeature::Phase(_) => false,
+        };
+
+example candidate(0) == RegionFeature::Position(16);
+example candidate(0) != RegionFeature::Position(64);
+
+/// Opt-in two-stratum sampler. Training uses whole past recordings. Only the length, learned bin
+/// membership and requested measurements are needed at run time. A preference for a time region is
+/// empirical and may hurt on a new recording.
+pub struct RegionModel {
+    pub direction: Direction,
+    pub feature: RegionFeature,
+    pub preferred: Vec<bool>,
+    /// Mean share of weighted tail events in the preferred bins minus their time share, during
+    /// training validation. Selection biases this upward.
+    pub validation_gain: f64,
+    pub preferred_eighths: usize,
+}
+
+/// A fitted coordinate with one mask for each training recording, fitted without that recording.
+pub struct Candidate {
+    pub model: RegionModel,
+    pub omitted: Vec<Vec<bool>>,
+}
+
+/// The calls that go to a group of `size` times when `other` remain, out of `cap` calls.
+pub fn allocation(cap: usize, size: usize, other: usize, eighths: usize) -> usize
+    requires eighths <= 8
+    ensures size == 0 && cap <= other ==> result == 0;
+
+example allocation(8, 0, 9, 4) == 0;
+example allocation(8, 0, 9, 4) != 1;
+
+/// A search in progress, for callers that act on each count. Ask `next` for a time and answer with
+/// `tell`.
+pub struct RegionRun {
+    pub len: usize,
+    pub seed: u64,
+    /// The preferred bins with their draws, and later the others.
+    pub stratum: Stratum,
+    /// The draws from the others, and their seed, until their turn comes.
+    pub rest: usize,
+    pub rest_seed: u64,
+    pub best: Observation,
+    pub calls: usize,
+    /// The time that `next` gave out and `tell` has not received.
+    pub current: Option<usize>,
+    pub halted: bool,
+}
+
+/// Bins that are sampled together, without the empty ones, and the draws left.
+pub struct Stratum {
+    /// The number of times in the bins before each one.
+    pub starts: Vec<usize>,
+    pub bins: Vec<Bin>,
+    pub times: Times,
+    pub left: usize,
+}
+
+impl RegionModel {
+    /// Fit separately for maxima and minima. For each candidate, learn the preferred quarter of
+    /// bins from all but one row. Choose the candidate with the highest mean excess tail mass on
+    /// omitted rows, then refit. Requires two or more nonempty recordings aligned to the same
+    /// origin.
+    pub fn fit(direction: Direction, training: &[Vec<u16>]) -> Result<RegionModel, Failure>
+        uses alloc;
+
+    /// Fit the preferred bins for a fixed time coordinate, bypassing feature selection. Supports
+    /// 16 or 64 positions and periods 16, 64, 256 or 1024.
+    pub fn fit_feature(
+        direction: Direction,
+        training: &[Vec<u16>],
+        feature: RegionFeature,
+    ) -> Result<RegionModel, Failure>
+        uses alloc;
+
+    /// Inspect the fitted allocation without measuring a new count.
+    pub fn prefers(&self, time: usize, len: usize) -> bool;
+
+    /// Number of preferred probes planned before any physical-limit stop.
+    pub fn preferred_calls(&self, len: usize, budget: usize) -> usize;
+
+    /// Begin the search. Invalid settings fail here.
+    pub fn begin(&self, len: usize, budget: usize, seed: Option<u64>) -> Result<RegionRun, Failure>
+        uses alloc;
+}
+
+/// Spend the fitted share (half by default) on the preferred quarter of bins, reallocating if
+/// either group is exhausted. Both groups are sampled without replacement. No draw is uniform
+/// over the whole row.
+pub fn search<T: Reader>(
+    model: &RegionModel,
+    len: usize,
+    budget: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Report, Failure>
+    uses io, alloc;
+
+/// The time to measure now, or `None` when the search is over. The model is that of `begin`.
+pub fn next(run: &mut RegionRun, model: &RegionModel) -> Result<Option<usize>, Failure>
+    uses alloc;
+
+/// Take the count of the time that `next` gave out. The result says whether it is the best so far.
+pub fn tell(run: &mut RegionRun, model: &RegionModel, count: u16) -> Result<bool, Failure>
+    uses alloc;
+
+/// The report of a search with at least one call.
+pub fn report(run: &RegionRun) -> Result<Report, Failure>;
+
+/// A copy of a mask.
+pub fn same_marks(mask: &[bool]) -> Result<Vec<bool>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == mask.len(),
+        Err(_) => true,
+    };
+
+example same_marks([true]) == Ok([true]);
+example same_marks([true]) != Ok([]);
+
+/// All six candidates, fitted without the training recording `omit`. `usize::MAX` omits none.
+pub fn candidates(direction: Direction, training: &[Vec<u16>], omit: usize) -> Result<
+    Vec<Candidate>,
+    Failure,
+>
+    uses alloc;
+
+/// For nested validation, the mask at position `i` uses every row except row `i`. This also handles
+/// the two-row case without duplicating a row.
+pub fn omitted_masks(direction: Direction, training: &[Vec<u16>], feature: RegionFeature) -> Result<
+    Vec<Vec<bool>>,
+    Failure,
+>
+    uses alloc
+    ensures training.len() < 2 ==> is_err(result);
+
+example omitted_masks(Direction::Max, [], RegionFeature::Phase(16)) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            114,
+            101,
+            103,
+            105,
+            111,
+            110,
+            32,
+            102,
+            105,
+            116,
+            116,
+            105,
+            110,
+            103,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            97,
+            116,
+            32,
+            108,
+            101,
+            97,
+            115,
+            116,
+            32,
+            116,
+            119,
+            111,
+            32,
+            116,
+            114,
+            97,
+            105,
+            110,
+            105,
+            110,
+            103,
+            32,
+            114,
+            101,
+            99,
+            111,
+            114,
+            100,
+            105,
+            110,
+            103,
+            115,
+        ],
+    },
+);
+example omitted_masks(Direction::Max, [], RegionFeature::Phase(16)) != Ok([]);

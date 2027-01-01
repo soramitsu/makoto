@@ -1,0 +1,447 @@
+use ml_buffer::Buffer;
+use ml_json::{Document, Kind, Layout, at_path, integer, key, kind, parse, sound, text, write};
+use ml_json_scan::Limits;
+use ml_json_table::{Options, Report, Shape, options, read, report};
+use ml_json_text::Wrong;
+use ml_table::{Column, Table, Values};
+use ml_text::{Span, equal, parse_sint, split};
+use ml_texts::span;
+use ml_vec::copied;
+
+/// A line of a request, and where its words are.
+struct Line {
+    text: Vec<u8>,
+    words: Vec<Span>,
+}
+
+fn word(l: &Line, i: usize) -> Span
+    ensures result.start <= result.end && result.end <= l.text.len()
+{
+    if i >= l.words.len() {
+        return Span { start: 0, end: 0 };
+    }
+    let at = l.words[i];
+    if at.start > at.end || at.end > l.text.len() {
+        return Span { start: 0, end: 0 };
+    }
+    at
+}
+
+/// Word `i` as a number, or 0.
+fn number(l: &Line, i: usize) -> usize {
+    let at = word(&l, i);
+    match parse_sint(&l.text[at.start..at.end]) {
+        Ok(n) => if n > 0 { n as usize } else { 0 },
+        Err(_) => 0,
+    }
+}
+
+fn is_set(l: &Line, i: usize) -> bool {
+    number(&l, i) == 1
+}
+
+fn is_word(l: &Line, i: usize, name: &[u8]) -> bool {
+    let at = word(&l, i);
+    equal(&l.text[at.start..at.end], &name)
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= 97 { b -% 87 } else { b -% 48 }
+}
+
+/// Word `i` from hexadecimal. A `-` stands for no bytes.
+fn bytes(l: &Line, i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let at = word(&l, i);
+    let mut b = Buffer::new();
+    let mut k: usize = at.start;
+    while k < at.end && at.end - k >= 2 && at.end <= l.text.len()
+        decreases at.end - k
+    {
+        b.byte(nibble(l.text[k]) *% 16 +% nibble(l.text[k + 1]));
+        k = k + 2;
+    }
+    b.finish()
+}
+
+pub fn answers(requests: &[u8]) -> Result<Vec<u8>, Error> {
+    if requests.len() == 0 {
+        return Ok(vec_new());
+    }
+    let lines = split(&requests, 10)?;
+    let mut b = Buffer::new();
+    for i in 0..lines.len() {
+        let at = if i < lines.len() { lines[i] } else { Span { start: 0, end: 0 } };
+        if at.start < at.end && at.end <= requests.len() {
+            let line = copied::<u8>(&requests[at.start..at.end])?;
+            let words = split(&line, 32)?;
+            let l = Line { text: line, words: words };
+            answer(&mut b, &l)?;
+            b.byte(10);
+        }
+    }
+    b.finish()
+}
+
+fn answer(b: &mut Buffer, l: &Line) -> Result<(), Error>
+    uses alloc
+{
+    if l.words.len() < 2 {
+        return Err(Error::Shape);
+    }
+    let data = bytes(&l, l.words.len() - 1)?;
+    if is_word(&l, 0, "table") {
+        return put_read(&mut b, &l, &data);
+    }
+    if is_word(&l, 0, "write") {
+        return put_written(&mut b, &l, &data);
+    }
+    let doc = is_word(&l, 0, "doc");
+    let limits = Limits {
+        depth: if doc { number(&l, 1) } else { 512 },
+        extended: doc && is_set(&l, 2),
+    };
+    let mut d = sound();
+    let parsed = parse(&data, &limits, &mut d);
+    match parsed {
+        Ok(tree) => {
+            if doc {
+                put_nodes(&mut b, &tree);
+            } else if is_word(&l, 0, "lay") {
+                let layout = Layout { indent: number(&l, 1), ascii: is_set(&l, 2) };
+                let mut out = Buffer::new();
+                write(&mut out, &tree, 0, layout);
+                let laid = out.finish()?;
+                put_hex(&mut b, &laid);
+            } else {
+                let path = bytes(&l, 1)?;
+                match at_path(&tree, 0, &path) {
+                    Some(n) => b.uint(n as u64),
+                    None => b.text("none"),
+                }
+            }
+        }
+        Err(e) => put_fault(&mut b, e, d.what, d.position, d.line, d.column, 0),
+    }
+    Ok(())
+}
+
+fn put_hex(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    for i in 0..s.len() {
+        b.hex(s[i] as u64, 2);
+    }
+}
+
+fn put_part(b: &mut Buffer, s: &[u8], at: Span)
+    uses alloc
+{
+    if at.start <= at.end && at.end <= s.len() {
+        put_hex(&mut b, &s[at.start..at.end]);
+    }
+}
+
+/// `bad` with the fault, its position, line, character and row. The position in the error has to
+/// be the same.
+fn put_fault(
+    b: &mut Buffer,
+    e: Error,
+    what: Wrong,
+    position: usize,
+    line: usize,
+    column: usize,
+    row: usize,
+)
+    uses alloc
+{
+    let same = match e {
+        Error::Format(p) => p == position,
+        _ => false,
+    };
+    if !same {
+        b.text("other error");
+        return;
+    }
+    b.text("bad ");
+    put_wrong(&mut b, what);
+    b.byte(32);
+    b.uint(position as u64);
+    b.byte(32);
+    b.uint(line as u64);
+    b.byte(32);
+    b.uint(column as u64);
+    b.byte(32);
+    b.uint(row as u64);
+}
+
+fn put_wrong(b: &mut Buffer, w: Wrong)
+    uses alloc
+{
+    match w {
+        Wrong::Ends => b.text("Ends"),
+        Wrong::Value => b.text("Value"),
+        Wrong::Word => b.text("Word"),
+        Wrong::Number => b.text("Number"),
+        Wrong::OpenString => b.text("OpenString"),
+        Wrong::Control => b.text("Control"),
+        Wrong::Escape => b.text("Escape"),
+        Wrong::Surrogate => b.text("Surrogate"),
+        Wrong::Utf8 => b.text("Utf8"),
+        Wrong::Utf16 => b.text("Utf16"),
+        Wrong::Comma => b.text("Comma"),
+        Wrong::Key => b.text("Key"),
+        Wrong::Colon => b.text("Colon"),
+        Wrong::After => b.text("After"),
+        Wrong::Deep => b.text("Deep"),
+        Wrong::Repeated => b.text("Repeated"),
+        Wrong::Table => b.text("Table"),
+        Wrong::Record => b.text("Record"),
+        Wrong::Array => b.text("Array"),
+        Wrong::Uneven => b.text("Uneven"),
+        Wrong::Absent => b.text("Absent"),
+        _ => b.text("Nothing"),
+    }
+}
+
+/// Every node: its key, its kind, what it holds, and the node behind it.
+fn put_nodes(b: &mut Buffer, d: &Document)
+    uses alloc
+{
+    b.text("ok");
+    for i in 0..d.nodes.len() {
+        b.byte(32);
+        put_part(&mut b, &d.bytes, key(&d, i));
+        match kind(&d, i) {
+            Kind::Null => b.text(":n"),
+            Kind::False => b.text(":f"),
+            Kind::True => b.text(":t"),
+            Kind::Number => {
+                match integer(&d, i) {
+                    Some(v) => {
+                        b.text(":i");
+                        b.sint(v);
+                    }
+                    None => {
+                        b.text(":r");
+                        b.hex(f64_to_bits(d.nodes[i].value), 16);
+                    }
+                }
+                b.byte(47);
+                put_part(&mut b, &d.bytes, text(&d, i));
+            }
+            Kind::Text => {
+                b.text(":s");
+                put_part(&mut b, &d.bytes, text(&d, i));
+            }
+            Kind::Array => {
+                b.text(":a");
+                b.uint(d.nodes[i].count as u64);
+                b.byte(47);
+                b.uint(d.nodes[i].next as u64);
+            }
+            Kind::Object => {
+                b.text(":o");
+                b.uint(d.nodes[i].count as u64);
+                b.byte(47);
+                b.uint(d.nodes[i].next as u64);
+            }
+        }
+    }
+}
+
+fn shape_of(n: usize) -> Shape {
+    if n == 1 {
+        return Shape::Records;
+    }
+    if n == 2 {
+        return Shape::Lines;
+    }
+    if n == 3 {
+        return Shape::Columns;
+    }
+    if n == 4 { Shape::Rows } else { Shape::Detect }
+}
+
+fn number_of(s: Shape) -> u64 {
+    match s {
+        Shape::Records => 1,
+        Shape::Lines => 2,
+        Shape::Columns => 3,
+        Shape::Rows => 4,
+        _ => 0,
+    }
+}
+
+fn put_read(b: &mut Buffer, l: &Line, data: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut o = options();
+    o.shape = shape_of(number(&l, 1));
+    o.header = is_set(&l, 2);
+    o.infer = is_set(&l, 3);
+    o.flatten = is_set(&l, 4);
+    o.categories = number(&l, 5);
+    o.limits = Limits { depth: number(&l, 6), extended: is_set(&l, 7) };
+    o.path = bytes(&l, 8)?;
+    o.missing = bytes(&l, 9)?;
+    let mut r = report();
+    let done = read(&data, &o, &mut r);
+    match done {
+        Ok(t) => {
+            put_report(&mut b, &r);
+            put_table(&mut b, &t);
+        }
+        Err(e) => {
+            let d = r.defect;
+            put_fault(&mut b, e, d.what, d.position, d.line, d.column, d.row);
+        }
+    }
+    Ok(())
+}
+
+fn put_report(b: &mut Buffer, r: &Report)
+    uses alloc
+{
+    b.text("ok ");
+    b.uint(number_of(r.shape));
+    b.byte(32);
+    b.uint(r.rows as u64);
+    b.byte(32);
+    b.uint(r.nested as u64);
+    b.byte(32);
+    b.uint(r.hollow as u64);
+    for i in 0..r.columns.len() {
+        let n = r.columns[i];
+        b.byte(32);
+        b.uint(n.numbers as u64);
+        b.byte(44);
+        b.uint(n.booleans as u64);
+        b.byte(44);
+        b.uint((n.words +% n.codes) as u64);
+        b.byte(44);
+        b.uint(n.missing as u64);
+    }
+    b.text(" |");
+}
+
+fn put_table(b: &mut Buffer, t: &Table)
+    uses alloc
+{
+    b.uint(t.rows as u64);
+    for i in 0..t.columns.len() {
+        b.byte(32);
+        put_column(&mut b, &t.columns[i]);
+    }
+}
+
+fn is_valid(c: &Column, i: usize) -> bool {
+    i < c.valid.len() && c.valid[i]
+}
+
+/// The name, the kind and the cells of a column. Missing cells are empty.
+fn put_column(b: &mut Buffer, c: &Column)
+    uses alloc
+{
+    put_hex(&mut b, &c.name);
+    match c.values {
+        Values::Real(x) => {
+            b.text(":r");
+            for i in 0..x.len() {
+                b.byte(44);
+                if is_valid(&c, i) {
+                    b.hex(f64_to_bits(x[i]), 16);
+                }
+            }
+        }
+        Values::Integer(x) => {
+            b.text(":i");
+            for i in 0..x.len() {
+                b.byte(44);
+                if is_valid(&c, i) {
+                    b.sint(x[i]);
+                }
+            }
+        }
+        Values::Boolean(x) => {
+            b.text(":b");
+            for i in 0..x.len() {
+                b.byte(44);
+                if is_valid(&c, i) {
+                    b.byte(if x[i] { 49 } else { 48 });
+                }
+            }
+        }
+        Values::Text(x) => {
+            b.text(":s");
+            for i in 0..x.spans.len() {
+                b.byte(44);
+                if is_valid(&c, i) {
+                    b.byte(39);
+                    put_part(&mut b, &x.bytes, span(&x, i));
+                }
+            }
+        }
+        Values::Category(x) => {
+            b.text(":c");
+            for i in 0..x.codes.len() {
+                b.byte(44);
+                if is_valid(&c, i) {
+                    b.byte(39);
+                    put_part(&mut b, &x.labels.bytes, span(&x.labels, x.codes[i] as usize));
+                }
+            }
+        }
+    }
+}
+
+fn same(a: &Table, c: &Table) -> Result<bool, Error>
+    uses alloc
+{
+    let mut x = Buffer::new();
+    put_table(&mut x, &a);
+    let mut y = Buffer::new();
+    put_table(&mut y, &c);
+    let first = x.finish()?;
+    let second = y.finish()?;
+    Ok(equal(&first, &second))
+}
+
+/// Read a table, write it, and read that. The answer is the text and whether the table is the
+/// same.
+fn put_written(b: &mut Buffer, l: &Line, data: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut o = options();
+    o.shape = Shape::Columns;
+    o.limits = Limits { depth: 512, extended: true };
+    let mut r = report();
+    let t = read(&data, &o, &mut r)?;
+    let mut w = ml_json_write::layout();
+    w.shape = shape_of(number(&l, 1));
+    w.ascii = is_set(&l, 2);
+    w.extended = is_set(&l, 3);
+    match ml_json_write::write(&t, &w) {
+        Ok(out) => {
+            put_hex(&mut b, &out);
+            o.shape = w.shape;
+            o.header = true;
+            let mut again = report();
+            let done = read(&out, &o, &mut again);
+            match done {
+                Ok(u) => {
+                    let whole = same(&t, &u)?;
+                    if whole {
+                        b.text(" same");
+                    } else {
+                        b.text(" other");
+                    }
+                }
+                Err(_) => b.text(" unreadable"),
+            }
+        }
+        Err(_) => b.text("refused"),
+    }
+    Ok(())
+}

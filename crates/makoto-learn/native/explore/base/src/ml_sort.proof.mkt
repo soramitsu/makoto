@@ -1,0 +1,146 @@
+lemma extend<T: Key>(s: Seq<T>, lo: int, k: int, x: T)
+    requires 0 <= lo && lo <= k && k < s.len()
+    requires run(s, lo, k)
+    requires lo < k ==> T::le(s[k - 1], x)
+    ensures run(s.update(k, x), lo, k + 1)
+{
+    let t = s.update(k, x);
+    assert forall |i in lo..k| T::le(t[i], t[i + 1]) by {
+        if i + 1 < k {
+            assert t[i] == s[i];
+            assert t[i + 1] == s[i + 1];
+        } else {
+            assert t[i] == s[k - 1];
+            assert t[i + 1] == x;
+        }
+    };
+}
+
+lemma step<T: Key>(a: Seq<T>, lo: int, hi: int, j: int)
+    requires 0 <= lo && hi <= a.len()
+    requires run(a, lo, hi)
+    requires lo <= j && j + 1 < hi
+    ensures T::le(a[j], a[j + 1])
+{}
+
+lemma kept<T: Key>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= a.len() && a.len() == b.len()
+    requires run(a, lo, hi)
+    requires forall |q in lo..hi| b[q] == a[q]
+    ensures run(b, lo, hi)
+{
+    assert forall |i in lo..hi - 1| T::le(b[i], b[i + 1]) by {
+        assert b[i] == a[i];
+        assert b[i + 1] == a[i + 1];
+        assert T::le(a[i], a[i + 1]);
+    };
+}
+
+/// Adjacent order gives the order of any two positions.
+lemma ordered<T: Key>(a: Seq<T>, i: int, j: int)
+    requires run(a, 0, a.len())
+    requires 0 <= i && i <= j && j < a.len()
+    ensures T::le(a[i], a[j])
+    decreases j - i
+{
+    if i == j {
+        T::le_total(a[i], a[i]);
+    } else {
+        ordered(a, i, j - 1);
+        step(a, 0, a.len(), j - 1);
+        T::le_trans(a[i], a[j - 1], a[j]);
+    }
+}
+
+lemma above<T: Key>(a: Seq<T>, x: T, m: int)
+    requires run(a, 0, a.len()) && 0 <= m && m < a.len() && T::le(x, a[m])
+    ensures forall |i in m..a.len()| T::le(x, a[i])
+{
+    assert forall |i in m..a.len()| T::le(x, a[i]) by {
+        ordered(a, m, i);
+        T::le_trans(x, a[m], a[i]);
+    };
+}
+
+lemma not_above<T: Key>(a: Seq<T>, x: T, m: int)
+    requires run(a, 0, a.len()) && 0 <= m && m < a.len() && !T::le(x, a[m])
+    ensures forall |i in 0..m + 1| !T::le(x, a[i])
+{
+    assert forall |i in 0..m + 1| !T::le(x, a[i]) by {
+        ordered(a, i, m);
+        if T::le(x, a[i]) {
+            T::le_trans(x, a[i], a[m]);
+        }
+    };
+}
+
+lemma below<T: Key>(a: Seq<T>, x: T, m: int)
+    requires run(a, 0, a.len()) && 0 <= m && m < a.len() && T::le(a[m], x)
+    ensures forall |i in 0..m + 1| T::le(a[i], x)
+{
+    assert forall |i in 0..m + 1| T::le(a[i], x) by {
+        ordered(a, i, m);
+        T::le_trans(a[i], a[m], x);
+    };
+}
+
+lemma not_below<T: Key>(a: Seq<T>, x: T, m: int)
+    requires run(a, 0, a.len()) && 0 <= m && m < a.len() && !T::le(a[m], x)
+    ensures forall |i in m..a.len()| !T::le(a[i], x)
+{
+    assert forall |i in m..a.len()| !T::le(a[i], x) by {
+        ordered(a, m, i);
+        if T::le(a[i], x) {
+            T::le_trans(a[m], a[i], x);
+        }
+    };
+}
+
+// The same four facts for a sequence of indices into `keys`.
+
+lemma stored_within(s: Seq<usize>, k: int, x: usize, bound: int)
+    requires within(s, bound) && 0 <= k && k < s.len() && x < bound
+    ensures within(s.update(k, x), bound)
+{}
+
+lemma extend_by<T: Key>(s: Seq<usize>, keys: Seq<T>, lo: int, k: int, x: usize)
+    requires 0 <= lo && lo <= k && k < s.len() && x < keys.len()
+    requires within(s, keys.len())
+    requires run_by(s, keys, lo, k)
+    requires lo < k ==> T::le(keys[s[k - 1] as int], keys[x as int])
+    ensures within(s.update(k, x), keys.len())
+    ensures run_by(s.update(k, x), keys, lo, k + 1)
+{
+    stored_within(s, k, x, keys.len());
+    let t = s.update(k, x);
+    assert forall |i in lo..k| T::le(keys[t[i] as int], keys[t[i + 1] as int]) by {
+        if i + 1 < k {
+            assert t[i] == s[i];
+            assert t[i + 1] == s[i + 1];
+        } else {
+            assert t[i] == s[k - 1];
+            assert t[i + 1] == x;
+        }
+    };
+}
+
+lemma step_by<T: Key>(a: Seq<usize>, keys: Seq<T>, lo: int, hi: int, j: int)
+    requires 0 <= lo && hi <= a.len() && within(a, keys.len())
+    requires run_by(a, keys, lo, hi)
+    requires lo <= j && j + 1 < hi
+    ensures T::le(keys[a[j] as int], keys[a[j + 1] as int])
+{}
+
+lemma kept_by<T: Key>(a: Seq<usize>, b: Seq<usize>, keys: Seq<T>, lo: int, hi: int)
+    requires 0 <= lo && lo <= hi && hi <= a.len() && a.len() == b.len()
+    requires within(a, keys.len()) && within(b, keys.len())
+    requires run_by(a, keys, lo, hi)
+    requires forall |q in lo..hi| b[q] == a[q]
+    ensures run_by(b, keys, lo, hi)
+{
+    assert forall |i in lo..hi - 1| T::le(keys[b[i] as int], keys[b[i + 1] as int]) by {
+        assert b[i] == a[i];
+        assert b[i + 1] == a[i + 1];
+        step_by(a, keys, lo, hi, i);
+    };
+}

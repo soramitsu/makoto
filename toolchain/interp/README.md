@@ -9,6 +9,17 @@ validate the program first. Build and check them after
 sh toolchain/interp/check.sh target/toolchain/makoto-seed
 ```
 
+The [build script](build.sh) uses the supplied seed or checked compiler
+to build a private copy of the [Makoto emitter](../src/emit.mkt) with
+the [line flush change](compiler.patch). The pinned seed buffers redirected
+output. In `core-run`, `println()` flushes standard output and checks for
+write errors. The [pipe test](check.sh) waits for [`talk`](cases/talk.core.json)
+to print `first` before sending input. This exercises the same executable
+build as the package driver, with default buffering.
+
+The build needs `patch` and a C11 compiler for the host. Set `HOST_CC` to
+select that compiler when cross-compiling. `CC` builds the target program.
+
 The stored answers in [cases](cases) come from the Rust compiler and its
 tests, or were worked out by hand from the specification. No answer comes
 from this interpreter.

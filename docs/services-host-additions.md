@@ -703,9 +703,9 @@ Requested for p256's entries: a library marks a function so that its C definitio
   `#[clear_registers]` on the line before each of `secret_valid_entry`, `public_key_entry`,
   `sign_entry`, `nonce_entry` and `sign_rfc6979_entry` in `src/p256.mkt`, built with a
   toolchain that has D-212. The frozen toolchain refuses the attribute. In
-  `conformance/stack_residue.py`, the assertion that its own `zero_call_used_regs`
-  variant changed the C must accept C that already carries the attribute. Otherwise the
-  script stops before measuring. With both changes, its "registers after the calls"
+  `conformance/ct/src/variant.mkt`, the copy that clears the registers must accept C that
+  already carries the attribute. Otherwise `conformance/ct/residue.sh` stops before
+  measuring. With both changes, its "registers after the calls"
   report goes from 6 secret words to 0 in release.
 
 ## Findings written up, not changed

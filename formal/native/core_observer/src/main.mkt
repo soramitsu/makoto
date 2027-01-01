@@ -1,0 +1,759 @@
+// Report what the independent Core and ARM64 evaluators compute for a
+// linked routine. The readers of these reports own every projection,
+// comparison and proof. Keys are printed in the order of the retired
+// Python observer.
+use word_terms::Word;
+use word_terms::boolean;
+use word_terms::num;
+use word_terms::var;
+use word_terms::name;
+use word_terms::binders;
+use word_terms::variables;
+use word_terms::lines;
+use word_terms::widths;
+use word_terms::proposition;
+use core_value::Model;
+use core_value::Outcome;
+use core_value::model;
+use core_value::refuse;
+use core_value::refusal;
+use core_value::outcomes;
+use core_value::either;
+use core_value::buffer;
+use core_value::term;
+use core_value::join_bytes;
+use core_state::State;
+use core_state::state;
+use core_state::peek;
+use core_state::place;
+use core_state::BUFFER;
+use core_state::GUARD;
+use core_layout::Program;
+use core_layout::Observer;
+use core_layout::program;
+use core_layout::empty_layout;
+use core_layout::field_at;
+use core_layout::layout;
+use core_layout::observer;
+use core_layout::start;
+use core_calls::calls;
+use core_calls::payload_function;
+use core_source::inputs;
+use core_source::plain_result;
+use core_source::run_source;
+use core_source::contract_domain;
+use core_arm::Constants;
+use core_arm::Machine;
+use core_arm::machine;
+use core_arm::next;
+use core_arm::execute;
+use core_arm::leave;
+use core_arm::reject;
+use core_arm::run_machine;
+use core_arm::DONE;
+use core_arm::FETCH;
+use core_arm::RETURN;
+use core_arm::CALL;
+use core_goal::Goal;
+use core_goal::Range;
+use core_goal::ranges;
+use core_goal::range;
+use core_goal::constants;
+use core_goal::qualified;
+use core_goal::equivalence;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::canonical_u64;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::byte_pool::ordered;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+struct Library {
+    core: Program,
+    image: Vec<u8>,
+    rows: Vec<Range>,
+    text: Constants,
+}
+
+fn library() -> Option<Library> uses env, fs, alloc {
+    let raw = read_argument(2,268435456)?;
+    let image = read_argument(3,268435456)?;
+    let table = read_argument(4,16777216)?;
+    let core = program(&raw)?;
+    let rows = ranges(&table)?;
+    let text = constants(&image)?;
+    Some(Library { core:core,image:image,rows:rows,text:text })
+}
+
+fn index(n: u64) -> Option<usize> {
+    if n > 0xffffffff { return None; }
+    Some(n as usize)
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let body = encode(&text)?;
+    put(&mut out,&body);
+    Some(())
+}
+
+fn word_name(out: &mut Writer, m: &Model, w: Word) -> Option<()> uses alloc {
+    let text = name(&m.terms,w)?;
+    quoted(&mut out,&text)?;
+    Some(())
+}
+
+fn flag(out: &mut Writer, on: bool) uses alloc {
+    if on { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+// Print the listed columns of a table. One column prints a flat list.
+fn columns(out: &mut Writer, table: &[u8], first: usize, second: Option<usize>) -> Option<()> uses alloc {
+    let rows = array_offsets(&table,0)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        match second {
+            Some(other) => {
+                put(&mut out,b"[");
+                put_json(&mut out,&table,item(&table,rows[i],first))?;
+                put(&mut out,b",");
+                put_json(&mut out,&table,item(&table,rows[i],other))?;
+                put(&mut out,b"]");
+            },
+            None => { put_json(&mut out,&table,item(&table,rows[i],first))?; },
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn variable_names(out: &mut Writer, m: &Model) -> Option<()> uses alloc {
+    let table = variables(&m.terms)?;
+    columns(&mut out,&table,0,None)?;
+    Some(())
+}
+
+fn parameters(out: &mut Writer, m: &Model) -> Option<()> uses alloc {
+    let text = binders(&m.terms)?;
+    quoted(&mut out,&text)?;
+    Some(())
+}
+
+fn memories(out: &mut Writer, m: &Model) -> Option<()> uses alloc {
+    let ids = ordered(&m.terms.extra_memories)?;
+    put(&mut out,b"[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let key = entry(&m.terms.extra_memories,ids[i])?;
+        quoted(&mut out,&key)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn texts(out: &mut Writer, rows: &[Vec<u8>]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&rows[i])?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn no_observer() -> Observer {
+    let none = empty_layout();
+    Observer { option:0,aggregated:false,aggregate:none,recorded:false,record:none }
+}
+
+fn body(l: &Library, id: usize) -> Option<Vec<u8>> uses alloc {
+    let at = range(&l.rows,id as u64)?;
+    if at.start > l.image.len() || at.size > l.image.len()-at.start { return None; }
+    copy(&l.image[at.start..at.start+at.size])
+}
+
+fn goal(m: &mut Model, l: &Library, id: usize) -> Option<Goal> uses alloc {
+    let key = qualified(&l.core,id)?;
+    let scoped = equal(&key,b"payload::put_le") || equal(&key,b"payload::get_le");
+    equivalence(&mut m,&l.core,id,&l.image,&l.rows,&l.text,scoped)
+}
+
+// The eight-lane UTF-8 predicate in Core, before any lane is separated.
+fn block(m: &mut Model, core: &Program) -> Option<Vec<u8>> uses alloc {
+    let mut found: Option<usize> = None;
+    for i in 0usize..core.fns.len() {
+        let key = qualified(&core,i)?;
+        if equal(&key,b"simdutf8::utf8_block") {
+            match found { Some(_) => { return None; }, None => {}, }
+            found = Some(i);
+        }
+    }
+    let id = found?;
+    let mut s = state()?;
+    let e = inputs(&mut m,&core,id,&mut s)?;
+    let mut c = calls();
+    let plain = plain_result();
+    let answers = run_source(&mut m,&core,&mut c,id,e.env,e.domain,&plain)?;
+    let mut paths: Vec<Outcome> = vec_new();
+    for i in 0usize..answers.len() {
+        if i >= answers.len() || answers[i].value.tag != 1 { return None; }
+        let room = vec_try_reserve(&mut paths,1);
+        if !room { return None; }
+        vec_push(&mut paths,Outcome { guard:answers[i].guard,value:answers[i].value.word });
+    }
+    let done = outcomes(&mut m,&paths,1)?;
+    let mut out = writer();
+    put(&mut out,b"{\"binders\":");
+    parameters(&mut out,&m)?;
+    put(&mut out,b",\"current\":");
+    word_name(&mut out,&m,peek(&s,0).word)?;
+    put(&mut out,b",\"lines\":");
+    let table = widths(&m.terms)?;
+    put(&mut out,&table);
+    put(&mut out,b",\"previous\":");
+    word_name(&mut out,&m,peek(&s,1).word)?;
+    put(&mut out,b",\"result\":");
+    word_name(&mut out,&m,done.value)?;
+    put(&mut out,b",\"returns\":");
+    word_name(&mut out,&m,done.guard)?;
+    put(&mut out,b",\"unfinished\":");
+    word_name(&mut out,&m,m.unfinished)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// One equivalence claim, without the auxiliary definitions of its proof.
+fn claim(out: &mut Writer, m: &mut Model, l: &Library, id: usize) -> Option<()> uses alloc {
+    let g = goal(&mut m,&l,id)?;
+    put(&mut out,b"{\"id\":");
+    number(&mut out,id as u64);
+    put(&mut out,b",\"args\":");
+    parameters(&mut out,&m)?;
+    put(&mut out,b",\"claim\":");
+    let text = proposition(&m.terms,g.claim)?;
+    quoted(&mut out,&text)?;
+    put(&mut out,b",\"vars\":");
+    let table = variables(&m.terms)?;
+    number(&mut out,count(&table,0)? as u64);
+    put(&mut out,b",\"variables\":");
+    variable_names(&mut out,&m)?;
+    put(&mut out,b",\"memory\":");
+    flag(&mut out,m.terms.memory);
+    put(&mut out,b",\"memories\":");
+    let common = if m.terms.memory { 1u64 } else { 0u64 };
+    number(&mut out,common +% (size(&m.terms.extra_memories) as u64));
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn total(counts: &[u32]) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..counts.len() { n = n +% (counts[i] as u64); }
+    n
+}
+
+// Loop visits, returns and buffer stores of the machine paths. The
+// domain repeats the arguments, which gives the same terms again.
+fn trace(out: &mut Writer, m: &mut Model, l: &Library, id: usize, stores: bool) -> Option<()> uses alloc {
+    let at = range(&l.rows,id as u64)?;
+    let g = goal(&mut m,&l,id)?;
+    let mut s = state()?;
+    let e = inputs(&mut m,&l.core,id,&mut s)?;
+    let domain = contract_domain(&mut m,&l.core,id,e.env,e.domain)?;
+    put(&mut out,b"{\"binders\":");
+    parameters(&mut out,&m)?;
+    put(&mut out,b",\"vars\":");
+    variable_names(&mut out,&m)?;
+    put(&mut out,b",\"memory\":");
+    flag(&mut out,m.terms.memory);
+    put(&mut out,b",\"extra\":");
+    memories(&mut out,&m)?;
+    put(&mut out,b",\"excluded\":");
+    texts(&mut out,&g.machine.rejected)?;
+    if stores {
+        let mut coverage = boolean(false);
+        for i in 0usize..g.machine.visits.len() {
+            if i >= g.machine.visits.len() { return None; }
+            coverage = either(&mut m,coverage,g.machine.visits[i].guard)?;
+        }
+        put(&mut out,b",\"fid\":");
+        number(&mut out,id as u64);
+        put(&mut out,b",\"start\":");
+        number(&mut out,at.address);
+        put(&mut out,b",\"roots\":[");
+        word_name(&mut out,&m,domain)?;
+        put(&mut out,b",");
+        word_name(&mut out,&m,coverage)?;
+        put(&mut out,b"],\"events\":");
+        accesses(&mut out,&m,&g.machine)?;
+        put(&mut out,b",\"visits\":");
+        visited(&mut out,&g.machine,at.address)?;
+        put(&mut out,b",\"returns\":");
+        number(&mut out,g.machine.visits.len() as u64);
+    } else {
+        put(&mut out,b",\"pc\":");
+        number(&mut out,at.address);
+        put(&mut out,b",\"domain\":");
+        word_name(&mut out,&m,domain)?;
+        put(&mut out,b",\"returns\":[");
+        for i in 0usize..g.machine.visits.len() {
+            if i >= g.machine.visits.len() { return None; }
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,total(&g.machine.visits[i].counts));
+            put(&mut out,b",");
+            word_name(&mut out,&m,g.machine.visits[i].guard)?;
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b",\"lines\":");
+    let table = lines(&m.terms)?;
+    put(&mut out,&table);
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Each distinct store once, in execution order.
+fn accesses(out: &mut Writer, m: &Model, x: &Machine) -> Option<()> uses alloc {
+    let mut seen = std::byte_pool::pool();
+    put(&mut out,b"[");
+    for i in 0usize..x.stores.len() {
+        if i >= x.stores.len() { return None; }
+        let one = x.stores[i];
+        let mut row = writer();
+        put(&mut row,b"[");
+        number(&mut row,one.address);
+        put(&mut row,b",");
+        word_name(&mut row,&m,one.guard)?;
+        put(&mut row,b",");
+        word_name(&mut row,&m,one.index)?;
+        put(&mut row,b",");
+        number(&mut row,one.count);
+        put(&mut row,b",");
+        word_name(&mut row,&m,one.capacity)?;
+        put(&mut row,b"]");
+        let text = finish(row)?;
+        let before = size(&seen);
+        std::byte_pool::intern(&mut seen,&text)?;
+        if size(&seen) != before {
+            if before > 0 { put(&mut out,b","); }
+            put(&mut out,&text);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The addresses on accepted paths.
+fn visited(out: &mut Writer, x: &Machine, address: u64) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    let mut any = false;
+    for pc in 0usize..x.words.len() {
+        let mut hit = false;
+        for i in 0usize..x.visits.len() {
+            if i >= x.visits.len() { return None; }
+            if pc < x.visits[i].counts.len() && x.visits[i].counts[pc] != 0 { hit = true; }
+        }
+        if hit {
+            if any { put(&mut out,b","); }
+            any = true;
+            number(&mut out,address +% (pc as u64) *% 4);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn roots(out: &mut Writer, m: &Model, found: Outcome) -> Option<()> uses alloc {
+    put(&mut out,b"\"vars\":");
+    variable_names(&mut out,&m)?;
+    put(&mut out,b",\"lines\":");
+    let table = widths(&m.terms)?;
+    put(&mut out,&table);
+    put(&mut out,b",\"roots\":[[");
+    word_name(&mut out,&m,found.guard)?;
+    put(&mut out,b",");
+    word_name(&mut out,&m,found.value)?;
+    put(&mut out,b"]]");
+    Some(())
+}
+
+// X0 of a routine whose every path is in the checked fragment.
+fn primitive(out: &mut Writer, m: &mut Model, l: &Library, id: usize) -> Option<()> uses alloc {
+    let at = range(&l.rows,id as u64)?;
+    let code = body(&l,id)?;
+    let mut s = state()?;
+    let e = inputs(&mut m,&l.core,id,&mut s)?;
+    let mut x = machine(&mut m,&code,at.address,s,e.domain)?;
+    let mut c = calls();
+    let o = no_observer();
+    let paths = run_machine(&mut m,&mut x,&l.text,&mut c,false,&o,false,64,false)?;
+    if paths.len() == 0 || x.rejected.len() != 0 {
+        refuse(&mut m,b"partial primitive machine model");
+        return None;
+    }
+    let found = outcomes(&mut m,&paths,64)?;
+    put(&mut out,b"{");
+    roots(&mut out,&m,found)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+// An arbitrary byte of the buffer after frame::write_word, starting at
+// the fixed header offset or at an arbitrary one.
+fn stored_word(out: &mut Writer, m: &mut Model, l: &Library, id: usize, arbitrary: bool) -> Option<()> uses alloc {
+    let at = range(&l.rows,id as u64)?;
+    let code = body(&l,id)?;
+    let capacity = var(&mut m.terms,b"cap",64,0)?;
+    let value = var(&mut m.terms,b"val",64,0)?;
+    let mut base = num(23,64);
+    if arbitrary { base = var(&mut m.terms,b"off",64,0)?; }
+    let lent = buffer(&mut m,capacity,true,b"initialBytes")?;
+    let mut s = state()?;
+    place(&mut s,BUFFER,lent)?;
+    place(&mut s,0,lent)?;
+    place(&mut s,1,term(base))?;
+    place(&mut s,2,term(value))?;
+    let mut x = machine(&mut m,&code,at.address,s,boolean(true))?;
+    let mut c = calls();
+    let o = no_observer();
+    let paths = run_machine(&mut m,&mut x,&l.text,&mut c,false,&o,true,8,true)?;
+    if paths.len() == 0 {
+        refuse(&mut m,b"no native word return");
+        return None;
+    }
+    let found = outcomes(&mut m,&paths,8)?;
+    put(&mut out,b"{\"arbitrary\":");
+    flag(&mut out,arbitrary);
+    put(&mut out,b",");
+    roots(&mut out,&m,found)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Every byte of the indirect result, from the most significant one.
+fn whole_slot(m: &mut Model, s: &State) -> Option<Word> uses alloc {
+    if !s.flow.slotted { return None; }
+    let mut bytes: Vec<Word> = vec_new();
+    for i in 0usize..s.slot.len() {
+        if i >= s.slot.len() || s.slot[i].tag != 1 { return None; }
+        let room = vec_try_reserve(&mut bytes,1);
+        if !room { return None; }
+        vec_push(&mut bytes,s.slot[i].word);
+    }
+    join_bytes(&mut m,&bytes)
+}
+
+fn mark(seen: &mut Vec<bool>, counts: &[u32]) {
+    for i in 0usize..counts.len() {
+        if i < seen.len() && counts[i] != 0 { seen[i] = true; }
+    }
+}
+
+// An indirect aggregate with its padding, and the instructions reached.
+fn initializer(out: &mut Writer, m: &mut Model, l: &Library, id: usize) -> Option<()> uses alloc {
+    if id >= l.core.fns.len() { return None; }
+    let at = range(&l.rows,id as u64)?;
+    let code = body(&l,id)?;
+    let ret = field(&l.core.doc,l.core.fns[id],b"ret");
+    let mut s = state()?;
+    let e = inputs(&mut m,&l.core,id,&mut s)?;
+    let shape = layout(&mut m,&l.core,ret)?;
+    let o = observer(&mut m,&l.core,ret)?;
+    start(&mut m,&mut s,&o)?;
+    if shape.size > 4096 { return None; }
+    let bits = shape.size as u32 *% 8;
+    let mut x = machine(&mut m,&code,at.address,s,e.domain)?;
+    let mut seen: Vec<bool> = vec_new();
+    for i in 0usize..x.words.len() {
+        let room = vec_try_reserve(&mut seen,1);
+        if !room { return None; }
+        vec_push(&mut seen,false);
+    }
+    let mut paths: Vec<Outcome> = vec_new();
+    let mut left = usize::MAX;
+    let mut done = false;
+    while left > 0 && !done decreases left {
+        left = left-1;
+        let event = next(&mut m,&mut x)?;
+        if event.kind == DONE { done = true; }
+        else if event.kind == RETURN {
+            let value = whole_slot(&mut m,&x.state)?;
+            let room = vec_try_reserve(&mut paths,1);
+            if !room { return None; }
+            vec_push(&mut paths,Outcome { guard:peek(&x.state,GUARD).word,value:value });
+            mark(&mut seen,&x.state.counts);
+            leave(&mut x);
+        } else if event.kind == FETCH {
+            let step = execute(&mut m,&mut x,&l.text);
+            match step {
+                Some(after) => {
+                    if after.kind == CALL {
+                        refuse(&mut m,b"call");
+                        reject(&mut m,&mut x)?;
+                    }
+                },
+                None => { reject(&mut m,&mut x)?; },
+            }
+        } else { return None; }
+    }
+    if !done { return None; }
+    if paths.len() == 0 || x.rejected.len() != 0 {
+        refuse(&mut m,b"partial encoder initializer");
+        return None;
+    }
+    let found = outcomes(&mut m,&paths,bits)?;
+    put(&mut out,b"{\"layout\":[");
+    for i in 0usize..shape.count {
+        let f = field_at(&m,&shape,i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,f.at as u64);
+        put(&mut out,b",");
+        number(&mut out,f.size as u64);
+        put(&mut out,b",");
+        number(&mut out,f.bits as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"size\":");
+    number(&mut out,shape.size as u64);
+    put(&mut out,b",\"visited\":[");
+    let mut any = false;
+    for i in 0usize..seen.len() {
+        if seen[i] {
+            if any { put(&mut out,b","); }
+            any = true;
+            number(&mut out,i as u64);
+        }
+    }
+    put(&mut out,b"],\"words\":");
+    number(&mut out,x.words.len() as u64);
+    put(&mut out,b",");
+    roots(&mut out,&m,found)?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The equivalence of one routine with its bindings kept apart.
+fn scalar(out: &mut Writer, m: &mut Model, l: &Library, id: usize) -> Option<()> uses alloc {
+    let g = goal(&mut m,&l,id)?;
+    put(&mut out,b"{\"binders\":");
+    parameters(&mut out,&m)?;
+    put(&mut out,b",\"claim\":");
+    word_name(&mut out,&m,g.claim)?;
+    put(&mut out,b",\"vars\":");
+    let table = variables(&m.terms)?;
+    put(&mut out,&table);
+    put(&mut out,b",\"memory\":");
+    flag(&mut out,m.terms.memory);
+    put(&mut out,b",\"extra\":");
+    memories(&mut out,&m)?;
+    put(&mut out,b",\"lines\":");
+    let bound = widths(&m.terms)?;
+    columns(&mut out,&bound,0,Some(2))?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The payload functions whose own proofs an entry may rely on, when the
+// linked routine calls them.
+fn candidate(caller: &[u8], callee: &[u8]) -> bool {
+    if equal(&callee,b"read_word") {
+        return equal(&caller,b"payload::read_signed") || equal(&caller,b"payload::read_char") ||
+               equal(&caller,b"payload::read_nonzero") || equal(&caller,b"payload::read_tag");
+    }
+    if equal(&callee,b"get_prefix") { return equal(&caller,b"payload::read_tag"); }
+    if equal(&callee,b"put_prefix") { return equal(&caller,b"payload::write_tag") || equal(&caller,b"encoder::write_tag"); }
+    equal(&callee,b"write_wide") && equal(&caller,b"encoder::write_wide")
+}
+
+fn links(code: &[u8], address: u64, target: u64) -> bool {
+    let mut i = 0usize;
+    while i < code.len() && code.len()-i >= 4 decreases code.len()-i {
+        let w = load32(&code,i);
+        if (w & 0xfc000000) == 0x94000000 {
+            let raw = (w & 0x3ffffff) as u64;
+            let far = if raw >= 0x2000000 { raw -% 0x4000000 } else { raw };
+            if address +% (i as u64) +% (far *% 4) == target { return true; }
+        }
+        i = i+4;
+    }
+    false
+}
+
+fn callee(out: &mut Writer, l: &Library, caller: &[u8], code: &[u8], address: u64, wanted: &[u8], first: bool)
+    -> Option<bool> uses alloc
+{
+    if !candidate(&caller,&wanted) { return Some(false); }
+    let target = payload_function(&l.core,&wanted);
+    // A program without this function has no such call.
+    if target == None { return Some(false); }
+    let id = target?;
+    let at = range(&l.rows,id as u64)?;
+    if !links(&code,address,at.address) { return Some(false); }
+    if !first { put(&mut out,b","); }
+    quoted(&mut out,&wanted)?;
+    Some(true)
+}
+
+// Certified callees of every linked function, as {"function":[callee]}.
+fn entries(l: &Library) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..l.rows.len() {
+        if i >= l.rows.len() { return None; }
+        let at = l.rows[i];
+        let id = index(at.id)?;
+        let key = qualified(&l.core,id)?;
+        let code = body(&l,id)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,at.id);
+        put(&mut out,b",");
+        quoted(&mut out,&key)?;
+        put(&mut out,b",");
+        number(&mut out,at.address);
+        put(&mut out,b",[");
+        let mut first = true;
+        let a = callee(&mut out,&l,&key,&code,at.address,b"read_word",first)?;
+        if a { first = false; }
+        let b = callee(&mut out,&l,&key,&code,at.address,b"get_prefix",first)?;
+        if b { first = false; }
+        let c = callee(&mut out,&l,&key,&code,at.address,b"put_prefix",first)?;
+        if c { first = false; }
+        let d = callee(&mut out,&l,&key,&code,at.address,b"write_wide",first)?;
+        if d { first = false; }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Place other code at the address of an entry. The rest of the image,
+// including the constant tables, keeps its bytes.
+fn replaced(l: &mut Library, id: usize, address: u64, code: &[u8]) -> Option<()> uses alloc {
+    let first = l.image.len();
+    let room = vec_try_reserve(&mut l.image,code.len());
+    if !room { return None; }
+    vec_extend_from_slice(&mut l.image,&code);
+    let mut hits = 0u32;
+    for i in 0usize..l.rows.len() {
+        if i < l.rows.len() && l.rows[i].id == id as u64 {
+            if l.rows[i].address != address { return None; }
+            l.rows[i] = Range { id:id as u64,address:address,start:first,size:code.len() };
+            hits = hits +% 1;
+        }
+    }
+    if hits != 1 { return None; }
+    Some(())
+}
+
+fn observed(m: &mut Model, l: &Library, kind: &[u8], id: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if equal(&kind,b"progress") { trace(&mut out,&mut m,&l,id,false)?; }
+    else if equal(&kind,b"stores") { trace(&mut out,&mut m,&l,id,true)?; }
+    else if equal(&kind,b"scalar") { scalar(&mut out,&mut m,&l,id)?; }
+    else if equal(&kind,b"claim") { claim(&mut out,&mut m,&l,id)?; }
+    else if equal(&kind,b"primitive") { primitive(&mut out,&mut m,&l,id)?; }
+    else if equal(&kind,b"header-word") { stored_word(&mut out,&mut m,&l,id,false)?; }
+    else if equal(&kind,b"frame-word") { stored_word(&mut out,&mut m,&l,id,true)?; }
+    else if equal(&kind,b"initializer") { initializer(&mut out,&mut m,&l,id)?; }
+    else { return None; }
+    finish(out)
+}
+
+fn explained(m: &mut Model, found: Option<Vec<u8>>) -> Option<Vec<u8>> uses alloc, io {
+    match found {
+        Some(text) => { return Some(text); },
+        None => {},
+    }
+    let why = refusal(&mut m);
+    if why.len() != 0 {
+        eprint_bytes(&why);
+        eprint_bytes(b"\n");
+    }
+    None
+}
+
+// The requested functions in order, each with its own terms.
+fn listed(l: &Library, kind: &[u8], ids: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let rows = array_offsets(&ids,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = index(unsigned(&ids,rows[i])?)?;
+        let mut m = model(false);
+        let one = observed(&mut m,&l,&kind,id);
+        let text = explained(&mut m,one)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// usage: core_observer block CORE
+//        core_observer entries CORE IMAGE RANGES
+//        core_observer KIND CORE IMAGE RANGES IDS [ADDRESS CODE]
+// IDS is a JSON list of function numbers. With ADDRESS and CODE it has
+// one, and CODE takes the place of this entry's instructions.
+fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let kind = path_argument(1)?;
+    let mut probe = [0u8;1];
+    if equal(&kind,b"block") {
+        let end = os_arg(3,&mut probe);
+        if end != -2 { return None; }
+        let raw = read_argument(2,268435456)?;
+        let core = program(&raw)?;
+        let mut m = model(false);
+        let one = block(&mut m,&core);
+        return explained(&mut m,one);
+    }
+    let mut l = library()?;
+    if equal(&kind,b"entries") {
+        let end = os_arg(5,&mut probe);
+        if end != -2 { return None; }
+        return entries(&l);
+    }
+    let plan = read_argument(5,1048576)?;
+    let ids = compact(&plan)?;
+    let more = os_arg(6,&mut probe);
+    if more != -2 {
+        let end = os_arg(8,&mut probe);
+        if end != -2 || count(&ids,0)? != 1 { return None; }
+        let digits = path_argument(6)?;
+        let address = canonical_u64(&digits)?;
+        let code = read_argument(7,16777216)?;
+        let id = index(unsigned(&ids,item(&ids,0,0))?)?;
+        replaced(&mut l,id,address,&code)?;
+    }
+    listed(&l,&kind,&ids)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"invalid symbolic observation\n"); 1 },
+    }
+}

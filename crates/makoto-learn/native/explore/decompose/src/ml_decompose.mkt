@@ -1,0 +1,225 @@
+use ml_decompose_centre::{Prepared, apply, nothing, prepare, restore};
+use ml_decompose_svd::{Factors, SMALL, accurate, automatic, fast, head};
+use ml_linalg::least;
+use ml_matrix::{copied, is_valid, transposed};
+use ml_matrix_columns::{divide_columns, scale_columns};
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::filled;
+
+pub fn defaults() -> Config {
+    Config {
+        components: 0,
+        centre: true,
+        scale: false,
+        population: false,
+        solver: Solver::Automatic,
+        tolerance: 5.684341886080802e-14,
+    }
+}
+
+/// The solver that `solver` stands for.
+fn chosen(solver: Solver, rows: usize, cols: usize) -> Solver {
+    match solver {
+        Solver::Automatic => if least(rows, cols) <= SMALL {
+            Solver::Accurate
+        } else {
+            Solver::Fast
+        },
+        _ => solver,
+    }
+}
+
+fn factors(table: &Matrix, solver: Solver, tolerance: f64) -> Result<Factors, Error>
+    uses alloc
+{
+    match solver {
+        Solver::Automatic => automatic(&table, tolerance),
+        Solver::Accurate => accurate(&table, tolerance),
+        Solver::Fast => fast(&table, tolerance),
+    }
+}
+
+/// `values[k]^2 / divisor`, its share of `all`, and the running sum of the shares.
+fn describe(
+    values: &[f64],
+    divisor: f64,
+    all: f64,
+    variances: &mut [f64],
+    ratios: &mut [f64],
+    running: &mut [f64],
+)
+    ensures variances.len() == old(variances).len()
+    ensures ratios.len() == old(ratios).len()
+    ensures running.len() == old(running).len()
+{
+    let n = values.len();
+    if variances.len() != n || ratios.len() != n || running.len() != n {
+        return;
+    }
+    let root = f64_sqrt(divisor);
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for k in 0..n {
+        let deviation = values[k] / root;
+        variances[k] = deviation * deviation;
+        ratios[k] = variances[k] / all;
+        accumulate(&mut s, variances[k]);
+        let share = total(s) / all;
+        running[k] = if share > 1.0 { 1.0 } else { share };
+    }
+}
+
+fn divisor_for(rows: usize, population: bool) -> Result<f64, Error> {
+    if rows == 0 || (rows == 1 && !population) {
+        return Err(Error::Domain);
+    }
+    Ok(if population { rows as% f64 } else { (rows - 1) as% f64 })
+}
+
+/// Assemble the result for `count` components.
+fn assembled(
+    p: Prepared,
+    f: Factors,
+    count: usize,
+    divisor: f64,
+    scaled: bool,
+    solver: Solver,
+) -> Result<Pca, Error>
+    uses alloc
+{
+    let (rows, cols) = (p.table.rows, p.table.cols);
+    let mut own = p;
+    if count > f.values.len() {
+        return Err(Error::Shape);
+    }
+    let values = head(&f.values, count)?;
+    let loadings = block(&f.v, 0, 0, cols, count)?;
+    let mut scores = block(&f.u, 0, 0, rows, count)?;
+    scale_columns(&mut scores, &values)?;
+    let mut variances = filled(count, 0.0)?;
+    let mut ratios = filled(count, 0.0)?;
+    let mut running = filled(count, 0.0)?;
+    describe(&values, divisor, own.total, &mut variances, &mut ratios, &mut running);
+    let centring = mem_replace(&mut own.centring, nothing());
+    let spread = mem_replace(&mut own.spread, vec_new());
+    Ok(
+        Pca {
+            rows: rows,
+            cols: cols,
+            centring: centring,
+            scaled: scaled,
+            divisor: divisor,
+            loadings: loadings,
+            scores: scores,
+            values: values,
+            variances: variances,
+            ratios: ratios,
+            running: running,
+            total_variance: own.total,
+            spread: spread,
+            rank: f.values.len(),
+            constant: own.constant,
+            solver: solver,
+            iterations: f.iterations,
+            converged: f.converged,
+            off_diagonal: f.off_diagonal,
+        },
+    )
+}
+
+/// `p`, if its parts fit together.
+fn checked(p: Pca, n: usize, m: usize) -> Result<Pca, Error>
+    ensures match result {
+        Ok(q) => pca_of(q, n as int, m as int, q.values.len()),
+        Err(_) => true,
+    }
+{
+    let k = p.values.len();
+    if !is_valid(&p.loadings) || p.loadings.rows != m || p.loadings.cols != k {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&p.scores) || p.scores.rows != n || p.scores.cols != k {
+        return Err(Error::Shape);
+    }
+    if p.variances.len() != k || p.ratios.len() != k || p.running.len() != k {
+        return Err(Error::Shape);
+    }
+    if p.centring.centre.len() != m || p.centring.rest.len() != m || p.centring.scale.len() != m {
+        return Err(Error::Shape);
+    }
+    if p.spread.len() != m {
+        return Err(Error::Shape);
+    }
+    Ok(p)
+}
+
+fn fitted(x: &Matrix, config: &Config) -> Result<Pca, Error>
+    uses alloc
+{
+    let divisor = divisor_for(x.rows, config.population)?;
+    let p = prepare(&x, config.centre, config.scale, divisor)?;
+    let solver = chosen(config.solver, x.rows, x.cols);
+    let f = factors(&p.table, solver, config.tolerance)?;
+    let all = f.values.len();
+    let count = if config.components == 0 { all } else { least(config.components, all) };
+    assembled(p, f, count, divisor, config.scale, solver)
+}
+
+pub fn fit(x: &Matrix, config: &Config) -> Result<Pca, Error> {
+    let p = fitted(&x, &config)?;
+    checked(p, x.rows, x.cols)
+}
+
+pub fn transform(p: &Pca, x: &Matrix) -> Result<Matrix, Error> {
+    let t = apply(&p.centring, &x)?;
+    multiply(&t, &p.loadings)
+}
+
+pub fn inverse(p: &Pca, scores: &Matrix) -> Result<Matrix, Error> {
+    let v = transposed(&p.loadings)?;
+    let t = multiply(&scores, &v)?;
+    restore(&p.centring, &t)
+}
+
+/// `out[k] = values[k] / sqrt(divisor)`.
+fn deviations(values: &[f64], divisor: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let root = f64_sqrt(divisor);
+    let n = values.len();
+    if out.len() != n {
+        return;
+    }
+    for k in 0..n {
+        out[k] = values[k] / root;
+    }
+}
+
+fn same_rows(m: Matrix, rows: usize) -> Result<Matrix, Error>
+    ensures match result {
+        Ok(r) => r.rows == rows,
+        Err(_) => true,
+    }
+{
+    if m.rows != rows {
+        return Err(Error::Shape);
+    }
+    Ok(m)
+}
+
+pub fn whiten(p: &Pca, scores: &Matrix) -> Result<Matrix, Error> {
+    let mut d = filled(p.values.len(), 0.0)?;
+    deviations(&p.values, p.divisor, &mut d);
+    let mut w = copied(&scores)?;
+    divide_columns(&mut w, &d)?;
+    same_rows(w, scores.rows)
+}
+
+pub fn colour(p: &Pca, whitened: &Matrix) -> Result<Matrix, Error> {
+    let mut d = filled(p.values.len(), 0.0)?;
+    deviations(&p.values, p.divisor, &mut d);
+    let mut s = copied(&whitened)?;
+    scale_columns(&mut s, &d)?;
+    same_rows(s, whitened.rows)
+}

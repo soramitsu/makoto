@@ -1,0 +1,243 @@
+#[derive(Copy)]
+struct Rotation {
+    c: f64,
+    s: f64,
+    r: f64,
+}
+
+fn rotation(a: f64, b: f64) -> Rotation {
+    let r = f64_sqrt(a * a + b * b);
+    if r > 0.0 {
+        Rotation { c: a / r, s: b / r, r: r }
+    } else {
+        Rotation { c: 1.0, s: 0.0, r: 0.0 }
+    }
+}
+
+/// Whether the part of `own` from `size` on is 0, so that `row` ends no earlier than it.
+fn ends_with_zeros(own: &[f64], size: usize) -> bool {
+    let mut good = true;
+    for k in 0..own.len() {
+        if k >= size && own[k] != 0.0 {
+            good = false;
+        }
+    }
+    good
+}
+
+/// Turn `own` and the part of `row` from `k` on, so that `row[k]` becomes 0.
+fn turn(own: &mut [f64], row: &mut [f64], k: usize, g: Rotation)
+    ensures own.len() == old(own).len()
+    ensures row.len() == old(row).len()
+{
+    for j in 0..own.len()
+        invariant own.len() == old(own).len() && row.len() == old(row).len()
+    {
+        if j >= row.len() || k >= row.len() - j {
+            break;
+        }
+        let a = own[j];
+        let b = row[k + j];
+        own[j] = g.c * a + g.s * b;
+        row[k + j] = g.c * b - g.s * a;
+    }
+}
+
+/// Whether row `i` of the triangle lies in a table of this length.
+fn inside(i: usize, width: usize, length: usize) -> bool
+    ensures result ==> i * width + width <= length
+    ensures result ==> width > 0
+{
+    if width == 0 || i >= length / width {
+        return false;
+    }
+    match ml_vec::product(i, width) {
+        Some(a) => a <= length && length - a >= width,
+        None => false,
+    }
+}
+
+pub fn insert(
+    r: &mut [f64],
+    z: &mut [f64],
+    width: usize,
+    row: &mut [f64],
+    at: usize,
+    value: f64,
+) -> f64 {
+    let mut left = value;
+    let size = row.len();
+    for k in 0..size
+        invariant r.len() == old(r).len() && z.len() == old(z).len()
+        invariant row.len() == old(row).len() && size == row.len()
+    {
+        let i = at +% k;
+        if i >= z.len() || !inside(i, width, r.len()) {
+            return if row[k] == 0.0 { left } else { 0.0 / 0.0 };
+        }
+        if row[k] != 0.0 {
+            let a = i * width;
+            let g = rotation(r[a], row[k]);
+            if !ends_with_zeros(&r[a..a + width], size - k) {
+                return 0.0 / 0.0;
+            }
+            turn(&mut r[a..a + width], &mut row, k, g);
+            let before = z[i];
+            z[i] = g.c * before + g.s * left;
+            left = g.c * left - g.s * before;
+        }
+    }
+    left
+}
+
+pub fn solve(r: &[f64], z: &[f64], width: usize, c: &mut [f64]) {
+    let n = c.len();
+    if z.len() < n {
+        return;
+    }
+    for j in 0..n
+        invariant n == c.len() && z.len() >= n && c.len() == old(c).len()
+    {
+        let i = n - 1 - j;
+        if !inside(i, width, r.len()) {
+            break;
+        }
+        let a = i * width;
+        c[i] = back(&r[a..a + width], &c, i, z[i]);
+    }
+}
+
+/// `(value - own[1] c[i + 1] - ..) / own[0]`.
+fn back(own: &[f64], c: &[f64], i: usize, value: f64) -> f64 {
+    if own.len() == 0 {
+        return value;
+    }
+    let mut v = value;
+    for k in 0..own.len() {
+        if k > 0 && i < c.len() && k < c.len() - i {
+            v = v - own[k] * c[i + k];
+        }
+    }
+    v / own[0]
+}
+
+pub fn inverse_column(r: &[f64], width: usize, k: usize, u: &mut [f64]) {
+    for i in 0..u.len() {
+        u[i] = 0.0;
+    }
+    if k >= u.len() {
+        return;
+    }
+    for j in 0..k + 1
+        invariant u.len() == old(u).len() && k < u.len()
+    {
+        let i = k - j;
+        if !inside(i, width, r.len()) {
+            break;
+        }
+        let a = i * width;
+        u[i] = back(&r[a..a + width], &u, i, if j == 0 { 1.0 } else { 0.0 });
+    }
+}
+
+pub fn add_products(u: &[f64], k: usize, width: usize, p: &mut [f64]) {
+    for i in 0..u.len()
+        invariant p.len() == old(p).len()
+    {
+        if i > k || !inside(i, width, p.len()) {
+            break;
+        }
+        let a = i * width;
+        add_row(&mut p[a..a + width], &u, i);
+    }
+}
+
+fn add_row(own: &mut [f64], u: &[f64], i: usize)
+    ensures own.len() == old(own).len()
+{
+    for d in 0..own.len() {
+        if i < u.len() && d < u.len() - i {
+            own[d] = own[d] + u[i] * u[i + d];
+        }
+    }
+}
+
+pub fn squared_image(r: &[f64], width: usize, u: &[f64], k: usize) -> f64 {
+    let mut s = 0.0;
+    for i in 0..u.len() {
+        if i > k || !inside(i, width, r.len()) {
+            break;
+        }
+        let a = i * width;
+        let v = product(&r[a..a + width], &u, i);
+        s = s + v * v;
+    }
+    s
+}
+
+fn product(own: &[f64], u: &[f64], i: usize) -> f64 {
+    let mut s = 0.0;
+    for d in 0..own.len() {
+        if i < u.len() && d < u.len() - i {
+            s = s + own[d] * u[i + d];
+        }
+    }
+    s
+}
+
+pub fn quadratic(p: &[f64], width: usize, row: &[f64], at: usize) -> Quadratic {
+    let mut q = Quadratic { value: 0.0, size: 0.0 };
+    for k in 0..row.len() {
+        let i = at +% k;
+        if !inside(i, width, p.len()) {
+            break;
+        }
+        let a = i * width;
+        q = across(q, &p[a..a + width], &row, k);
+    }
+    q
+}
+
+/// Add the part of a quadratic form in row `k` from the diagonal on, the other elements twice.
+fn across(q: Quadratic, own: &[f64], row: &[f64], k: usize) -> Quadratic {
+    let mut value = q.value;
+    let mut size = q.size;
+    for d in 0..own.len() {
+        if k < row.len() && d < row.len() - k {
+            let v = (if d == 0 { 1.0 } else { 2.0 }) * own[d] * row[k] * row[k + d];
+            value = value + v;
+            size = size + f64_abs(v);
+        }
+    }
+    Quadratic { value: value, size: size }
+}
+
+pub fn inverse_quadratic(r: &[f64], width: usize, row: &[f64], at: usize) -> f64 {
+    // The last elements of the solution of `R^T v = row`, the newest first.
+    let mut last: [f64; 6] = [0.0; 6];
+    let mut s = 0.0;
+    if width == 0 || width > 6 || at > r.len() / width {
+        return 0.0 / 0.0;
+    }
+    for i in at..r.len() / width {
+        let mut v = if i - at < row.len() { row[i - at] } else { 0.0 };
+        for k in 1..6usize {
+            if k < width && k <= i {
+                let from = (i - k) *% width +% k;
+                if from < r.len() {
+                    v = v - r[from] * last[k - 1];
+                }
+            }
+        }
+        let own = i *% width;
+        if own < r.len() {
+            v = v / r[own];
+        }
+        for k in 0..5usize {
+            last[5 - k] = last[4 - k];
+        }
+        last[0] = v;
+        s = s + v * v;
+    }
+    s
+}

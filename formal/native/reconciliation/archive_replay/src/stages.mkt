@@ -1,0 +1,300 @@
+// Assemble the report of each retained stage. The proof reader supplies
+// the coverage, and the image readers supply the machine record.
+use fields::at;
+use fields::collect;
+use fields::count;
+use fields::expect;
+use fields::get;
+use fields::length;
+use fields::list;
+use fields::size;
+use fields::sum;
+use fields::values;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json_edit::overlay;
+use std::json_edit::set_member;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::member_offsets;
+use std::json_value::string;
+
+
+fn pinned(archives: &[u8], stage: &[u8], name: &[u8]) -> usize {
+    let row = std::json::field(&archives,0,&stage);
+    if row >= archives.len() { return archives.len(); }
+    std::json::field(&archives,row,&name)
+}
+
+pub fn identity(stage: &[u8], archives: &[u8], info: &[u8]) -> Option<Vec<u8>> {
+    let wanted = std::json_value::encoded(&archives,pinned(&archives,&stage,b"fingerprint"))?;
+    let actual = std::json_value::encoded(&info,at(&info,b"/fingerprint"))?;
+    let label = concat(&stage,b" evidence")?;
+    expect(&label,&actual,&wanted)?;
+    std::json_value::encoded(&info,at(&info,b"/files"))
+}
+
+fn refuse(reason: &[u8]) -> Option<Vec<u8>> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn output(files: &mut Vec<u8>, name: &[u8], ending: &[u8]) -> Option<()> uses alloc {
+    let file = concat(&name,&ending)?;
+    add(&mut files,&file,b"0",false)
+}
+
+pub fn inventory(stage: &[u8], previous: &[u8], tree: &[u8], sources: &[u8]) -> Option<Vec<u8>> {
+    let names = member_offsets(&sources,0)?;
+    let mut fresh: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&sources,names[i].key)?;
+        output(&mut fresh,&name,b".lean")?;
+        output(&mut fresh,&name,b".olean")?;
+        output(&mut fresh,&name,b".log")?;
+    }
+    let additions = object(&fresh)?;
+    let former = std::json_members::sorted_keys(&previous)?;
+    let mut inherited: Vec<u8> = vec_new();
+    let rows = std::json_value::array_offsets(&former,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let file = string(&former,rows[i])?;
+        add(&mut inherited,&file,b"0",false)?;
+    }
+    let base = object(&inherited)?;
+    let joined = match std::json_edit::disjoint_union(&base,&additions) {
+        Some(doc) => doc,
+        None => { return refuse(b"shadows a qualified module"); },
+    };
+    let report = concat(&stage,b"-report.json")?;
+    let all = set_member(&joined,0,&report,b"0")?;
+    let wanted = std::json_members::sorted_keys(&all)?;
+    let actual = std::json_members::sorted_keys(&tree)?;
+    if !equal(&wanted,&actual) {
+        if equal(&stage,b"capture") { return refuse(b"driver proof inventory"); }
+        return refuse(b"generator proof inventory");
+    }
+    std::decimal::digits(rows.len() as u64)
+}
+
+pub fn request(stage: &[u8], archives: &[u8], inputs: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    collect(&mut out,&inputs,b"prior=/0/combined modules=/1/modules machine=/2 controls=/3")?;
+    add_value(&mut out,b"expected",&archives,pinned(&archives,&stage,b"combined"))?;
+    let doc = object(&out)?;
+    std::json_order::sorted_ascii(&doc)
+}
+
+// Selected counts and identities of the measured driver.
+fn driver(out: &mut Vec<u8>, machine: &[u8]) -> Option<()> uses alloc {
+    let mut parts: Vec<u8> = vec_new();
+    let mut total = length(&machine,b"/words")?;
+    count(&mut parts,b"columns",Some(total))?;
+    let growth = member_offsets(&machine,at(&machine,b"/growth"))?;
+    for i in 0usize..growth.len() {
+        if i >= growth.len() { return None; }
+        let name = string(&machine,growth[i].key)?;
+        let n = size(&machine,std::json::field(&machine,growth[i].value,b"words"))?;
+        if n > u64::MAX-total { return None; }
+        total += n;
+        count(&mut parts,&name,Some(n))?;
+    }
+    let setup = length(&machine,b"/main/setup")?;
+    let dispatch = length(&machine,b"/main/dispatch")?;
+    if setup > u64::MAX-total || dispatch > u64::MAX-total-setup { return None; }
+    count(&mut parts,b"setup",Some(setup))?;
+    count(&mut parts,b"dispatch",Some(dispatch))?;
+    count(&mut out,b"words",Some(total+setup+dispatch))?;
+    let words = object(&parts)?;
+    add(&mut out,b"word_counts",&words,false)?;
+    let mut entry = std::byte_writer::writer();
+    std::byte_writer::put(&mut entry,b"0x");
+    let method = get(&machine,b"/main/method")?;
+    std::byte_writer::hexadecimal(&mut entry,method,1);
+    let closure = std::byte_writer::finish(entry)?;
+    add(&mut out,b"closure",&closure,true)?;
+    count(&mut out,b"rebased_slots",length(&machine,b"/vtables/rebases"))?;
+    collect(&mut out,&machine,b"receipt_bytes=/receipts/bytes rejected_bits=/rejected_bits image_sha256=/files/measure")
+}
+
+fn generator(out: &mut Vec<u8>, machine: &[u8]) -> Option<()> uses alloc {
+    count(&mut out,b"words",length(&machine,b"/words"))?;
+    count(&mut out,b"table_lanes",length(&machine,b"/table"))?;
+    collect(&mut out,&machine,b"rejected_bits=/rejected_bits rejected_data_bits=/rejected_data_bits image_sha256=/image_sha256")?;
+    collect(&mut out,&machine,b"entry=/start exit=/end seed=/seed")
+}
+
+pub fn measured(stage: &[u8], machine: &[u8], former: &[u8]) -> Option<Vec<u8>> {
+    if machine.len() == 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if equal(&stage,b"capture") {
+        driver(&mut out,&machine)?;
+        return object(&out);
+    }
+    generator(&mut out,&machine)?;
+    let doc = object(&out)?;
+    let own = list(&doc,b"/image_sha256")?;
+    let prior = list(&former,b"/driver/image_sha256")?;
+    expect(b"capture image",&own,&prior)?;
+    Some(doc)
+}
+
+pub fn helper(machine: &[u8], report: &[u8]) -> Option<Vec<u8>> {
+    let known = list(&report,b"/machine/storage/functions/push_row")?;
+    let row = std::json::item(&known,0,0);
+    let names = b"start words fields pushes";
+    let mut first = 0usize;
+    for i in 0usize..names.len() {
+        if names[i] != 32 && i+1 != names.len() { continue; }
+        let last = if names[i] == 32 { i } else { i+1 };
+        if first >= last || last > names.len() { return None; }
+        let name = std::bytes::copy(&names[first..last])?;
+        let actual = std::json_value::encoded(&machine,std::json::field(&machine,0,&name))?;
+        let wanted = std::json_value::encoded(&known,std::json::field(&known,row,&name))?;
+        let label = concat(b"inherited helper ",&name)?;
+        expect(&label,&actual,&wanted)?;
+        first = i+1;
+    }
+    std::decimal::digits(4)
+}
+
+pub fn inputs(generator: &[u8], machine: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    collect(&mut out,&generator,b"setup=/machine/setup body=/machine/body table=/machine/table")?;
+    collect(&mut out,&machine,b"start=/start words=/words")?;
+    let doc = object(&out)?;
+    std::json_order::sorted_ascii(&doc)
+}
+
+fn bounded(out: &mut Vec<u8>, machine: &[u8], details: &[u8]) -> Option<()> uses alloc {
+    collect(&mut out,&details,b"project_sha256=/0 allocation=/1")?;
+    let mut edits: Vec<u8> = vec_new();
+    collect(&mut edits,&machine,b"caller=/caller_rejected_bits")?;
+    let storage = values(&machine,at(&machine,b"/storage/rejected_bits"))?;
+    count(&mut edits,b"storage",sum(&storage,0))?;
+    let retry = values(&machine,at(&machine,b"/retry/rejected_bits"))?;
+    count(&mut edits,b"retry",sum(&retry,0))?;
+    let doc = object(&edits)?;
+    add(&mut out,b"single_bit_controls",&doc,false)
+}
+
+pub fn repeated(record: &[u8], report: &[u8], tools: &[u8]) -> Option<Vec<u8>> {
+    if report.len() > 0 {
+        match bound(&record,&report,&tools) {
+            Some(checked) => { return Some(checked); },
+            None => {},
+        }
+    }
+    eprint_bytes(b"different fresh record\n");
+    None
+}
+
+fn bound(record: &[u8], report: &[u8], tools: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let digest = std::sha256::hex(&report);
+    let archived = string(&record,at(&record,b"/archived_report_sha256"))?;
+    if !equal(&archived,&digest) { return None; }
+    let object_id = string(&tools,at(&tools,b"/kernel_object_sha256"))?;
+    let linked = string(&record,at(&record,b"/kernel_object_sha256"))?;
+    if !equal(&linked,&object_id) { return None; }
+    // The driver and its transcript have no pin. Require a digest of each.
+    let driver = string(&record,at(&record,b"/driver_sha256"))?;
+    let transcript = string(&record,at(&record,b"/transcript_sha256"))?;
+    if !hashed(&driver) || !hashed(&linked) || !hashed(&transcript) { return None; }
+    if size(&record,0)? != 4 { return None; }
+    std::json_order::sorted_ascii(&record)
+}
+
+fn hashed(text: &[u8]) -> bool {
+    text.len() == 64 && std::hex::is_lowercase(&text)
+}
+
+// The fields that one stage adds to its proof coverage.
+fn current(stage: &[u8], machine: &[u8], observed: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if equal(&stage,b"boundary") {
+        bounded(&mut out,&machine,&observed)?;
+    } else if equal(&stage,b"refill") {
+        let mut coverage: Vec<u8> = vec_new();
+        count(&mut coverage,b"setup",length(&machine,b"/setup"))?;
+        count(&mut coverage,b"body",length(&machine,b"/body"))?;
+        count(&mut coverage,b"table",length(&machine,b"/table"))?;
+        collect(&mut coverage,&machine,b"rejected_bits=/rejected_bits rejected_data_bits=/rejected_data_bits")?;
+        let doc = object(&coverage)?;
+        add(&mut out,b"coverage",&doc,false)?;
+        add(&mut out,b"observation",&observed,false)?;
+    } else if equal(&stage,b"push") {
+        collect(&mut out,&machine,b"entry=/start single_bit_controls=/rejected_bits normal_words=/paths/success_words")?;
+        collect(&mut out,&machine,b"combined_words=/paths/combined_words unvisited=/paths/unvisited lengths=/paths/success")?;
+        count(&mut out,b"words",length(&machine,b"/words"))?;
+        add(&mut out,b"observation",&observed,false)?;
+    } else if equal(&stage,b"bridge") || equal(&stage,b"lifetime") {
+        add(&mut out,b"machine",&machine,false)?;
+        add(&mut out,b"observation",&observed,false)?;
+    }
+    object(&out)
+}
+
+fn part(doc: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    std::json_value::encoded(&doc,std::json::item(&doc,0,index))
+}
+
+pub fn summary(stage: &[u8], archives: &[u8], inputs: &[u8]) -> Option<Vec<u8>> {
+    if inputs.len() == 0 { return None; }
+    let former = part(&inputs,0)?;
+    let coverage = part(&inputs,1)?;
+    let machine = part(&inputs,2)?;
+    let observed = part(&inputs,3)?;
+    let extra = part(&inputs,4)?;
+    let native = equal(&stage,b"refill") || equal(&stage,b"push") || equal(&stage,b"bridge") || equal(&stage,b"lifetime");
+    let additions = current(&stage,&machine,&observed)?;
+    let mut own = overlay(&coverage,&additions)?;
+    if equal(&stage,b"capture") || equal(&stage,b"seed") {
+        let counts = measured(&stage,&machine,&former)?;
+        own = overlay(&own,&counts)?;
+    }
+    let current_fields = at(&extra,b"/current");
+    if current_fields < extra.len() {
+        let fresh = std::json_value::encoded(&extra,current_fields)?;
+        own = overlay(&own,&fresh)?;
+    }
+    let mut out: Vec<u8> = vec_new();
+    collect(&mut out,&extra,b"files=/files")?;
+    add_value(&mut out,b"combined",&archives,pinned(&archives,&stage,b"combined"))?;
+    collect(&mut out,&former,b"source=/source")?;
+    if equal(&stage,b"capture") {
+        add(&mut out,b"driver",&own,false)?;
+        collect(&mut out,&former,b"previous_pairs=/timing/pairs previous_correctness=/correctness")?;
+        add(&mut out,b"observation",&observed,false)?;
+    } else {
+        collect(&mut out,&former,b"previous_pairs=/previous_pairs")?;
+    }
+    if equal(&stage,b"seed") {
+        add(&mut out,b"generator",&own,false)?;
+        collect(&mut out,&former,b"previous_correctness=/previous_correctness previous_probe=/observation")?;
+        add(&mut out,b"observation",&observed,false)?;
+    } else if equal(&stage,b"projection") {
+        add(&mut out,b"projection",&own,false)?;
+        add(&mut out,b"study",&observed,false)?;
+        collect(&mut out,&extra,b"load=/load")?;
+    } else if equal(&stage,b"boundary") {
+        add(&mut out,b"boundary",&own,false)?;
+        collect(&mut out,&former,b"projection=/projection study_cases=/study/cases object_sha256=/study/object_sha256")?;
+    } else if native {
+        add(&mut out,&stage,&own,false)?;
+    }
+    let mut doc = object(&out)?;
+    if native { doc = overlay(&former,&doc)?; }
+    if equal(&stage,b"refill") { doc = std::json_members::omit_fields(&doc,0,b"[\"projection\"]")?; }
+    let result_fields = at(&extra,b"/result");
+    if result_fields < extra.len() {
+        let fresh = std::json_value::encoded(&extra,result_fields)?;
+        doc = overlay(&doc,&fresh)?;
+    }
+    std::json_order::sorted_ascii(&doc)
+}

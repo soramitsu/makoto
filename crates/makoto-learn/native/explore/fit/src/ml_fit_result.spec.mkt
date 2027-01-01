@@ -1,0 +1,99 @@
+use ml_fit_family::Family;
+
+/// The result of a fit.
+
+/// What the search of the greatest likelihood found.
+#[derive(Copy)]
+pub enum Outcome {
+    /// The estimates have the greatest likelihood. Where no formula gives them, that is the
+    /// highest maximum which the search reached from its starts, and the likelihood there curves
+    /// down in every direction. Nothing proves that there is no higher one elsewhere.
+    Maximum,
+    /// The likelihood of this family has no greatest value: at some parameters at the end of
+    /// their range it is infinite. The estimates are the highest of its other maxima, which is
+    /// what the method of the greatest likelihood means for the family.
+    LocalMaximum,
+    /// The likelihood is greatest where a parameter lies at an end of its range, 0, 1 or infinity.
+    /// That parameter has no standard error, and those of the others are for the family that is
+    /// left.
+    AtEnd,
+    /// There is no maximum, or the data cannot come from the family.
+    Without(Reason),
+    /// The search ended early. The estimates are the best parameters it saw, without errors.
+    Stopped,
+}
+
+#[derive(Copy)]
+pub enum Reason {
+    /// An observation lies outside the range of the family, or at its end, where the density is 0
+    /// or infinite.
+    Impossible,
+    /// All observations are equal, and the likelihood grows without limit as the distribution
+    /// contracts to them.
+    AllEqual,
+    /// Half or more of the observations are equal, and the likelihood of a Cauchy distribution
+    /// grows without limit as it contracts to them.
+    Tied,
+    /// The truncated range allows a single number, whatever the parameters are.
+    Flat,
+    /// The likelihood rises as long as the parameter of this index grows, as far as the search
+    /// could follow it. Other parameters may move with it. The first degrees of freedom of an F
+    /// distribution are reported here also when the likelihood approaches a limit.
+    Grows(usize),
+    /// The likelihood rises as long as the parameter of this index falls.
+    Falls(usize),
+    /// This package estimates the family only from numbers that were all seen, without a
+    /// truncated range.
+    NotOffered,
+}
+
+/// Where the standard errors come from.
+#[derive(Copy)]
+pub enum Basis {
+    /// From the second derivatives of the likelihood at the estimates.
+    Observed,
+    /// From their expected values, because the likelihood has a corner at the maximum: the
+    /// Laplace distribution.
+    Expected,
+    /// From the distribution of the least and the greatest observation, for the ends of the
+    /// uniform distribution and the scale of the Pareto distribution. The error of the shape of
+    /// the Pareto distribution is as in `Observed`.
+    Extremes,
+    /// There are none.
+    Absent,
+}
+
+/// The first `parameters(family)` numbers of `estimates`, `errors` and `start` belong to the
+/// parameters in the order of `Family`. Without estimates they are NaN, and so is an error that
+/// does not exist. `covariance` has three rows of three numbers.
+#[derive(Copy)]
+pub struct Fit {
+    pub family: Family,
+    pub outcome: Outcome,
+    pub estimates: [f64; 3],
+    pub errors: [f64; 3],
+    pub covariance: [f64; 9],
+    pub basis: Basis,
+    /// The logarithm of the likelihood at the estimates.
+    pub ln_likelihood: f64,
+    /// `2 k - 2 ln_likelihood` for `k` parameters. Of two fits to the same data, the smaller is
+    /// better.
+    pub aic: f64,
+    /// `k ln(weight) - 2 ln_likelihood`.
+    pub bic: f64,
+    /// The number of observations of positive weight, and the sum of the weights.
+    pub used: usize,
+    pub weight: f64,
+    /// Where the search began, and how many steps it took. No steps for a closed form.
+    pub start: [f64; 3],
+    pub steps: usize,
+    /// The length of the last step in standard errors.
+    pub distance: f64,
+}
+
+/// A result without estimates.
+pub fn without(family: Family, reason: Reason, used: usize, weight: f64) -> Fit;
+
+/// `f` with its estimates `p`, their covariances `c`, the logarithm of the likelihood `level`, and
+/// what follows from them.
+pub fn completed(f: Fit, p: [f64; 3], c: [f64; 9], level: f64) -> Fit;

@@ -1,0 +1,874 @@
+// Checks of `ml_cluster_mixture` and `ml_cluster_normal`.
+//
+// The program records single steps from random mixtures in `cases.txt`, and `verify.py` works them out
+// again with 60 digits. It also fits many mixtures and looks at how the objective changes, and it
+// fits large samples of known mixtures. Without a directory it prints a few cases for the
+// interpreter.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_cluster;
+mod ml_cluster_bounds;
+mod ml_cluster_centres;
+mod ml_cluster_expect;
+mod ml_cluster_frame;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_lanes;
+mod ml_cluster_lloyd;
+mod ml_cluster_means;
+mod ml_cluster_mixture;
+mod ml_cluster_moments;
+mod ml_cluster_normal;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_ratio;
+mod ml_cluster_samples;
+mod ml_cluster_seeds;
+mod ml_cluster_silhouette;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_text;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster_mixture::{Fit, Plan, fit, fit_from, usual};
+use ml_cluster_normal::{Covariance, Mixture, shares};
+use ml_cluster_samples::{clumps, grid, pick, scattered};
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_matrix_parts::take_rows;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_text::parse_uint;
+use ml_vec::{copied, extend, filled, push};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            let mut g = seeded(61);
+            steps(&mut b, 400, 40, &mut g)?;
+            fits(&mut b, 200, 80, &mut g)?;
+            refusals(&mut r)?;
+            edges(&mut r)?;
+            rises(&mut r)?;
+            recoveries(&mut r)?;
+            symmetries(&mut r)?;
+            let text = b.finish()?;
+            let mut path = copied(&directory)?;
+            extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            let mut g = seeded(61);
+            steps(&mut b, 8, 10, &mut g)?;
+            fits(&mut b, 4, 12, &mut g)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+fn form_of(i: usize) -> Covariance {
+    match i % 4 {
+        0 => Covariance::Full,
+        1 => Covariance::Tied,
+        2 => Covariance::Diagonal,
+        _ => Covariance::Spherical,
+    }
+}
+
+/// `x x^T + d I` for a random `x` in columns of different units, or its parts for the other forms.
+fn covariances_of(form: Covariance, count: usize, cols: usize, g: &mut Rng) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for c in 0..count {
+        let x = scattered(1, cols, &mut g)?;
+        let u = pick(&mut g, 4);
+        let d = 0.25 + 0.25 * u as% f64;
+        match form {
+            Covariance::Full => {
+                push_table(&mut v, &x.data, d)?;
+            }
+            Covariance::Tied => {
+                if c == 0 {
+                    push_table(&mut v, &x.data, d)?;
+                }
+            }
+            Covariance::Diagonal => {
+                push_squares(&mut v, &x.data, d)?;
+            }
+            Covariance::Spherical => {
+                push(&mut v, d)?;
+            }
+        }
+    }
+    Ok(v)
+}
+
+fn push_squares(v: &mut Vec<f64>, x: &[f64], d: f64) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..x.len() {
+        push(&mut v, x[j] * x[j] + d)?;
+    }
+    Ok(())
+}
+
+fn push_table(v: &mut Vec<f64>, x: &[f64], d: f64) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..x.len() {
+        for j in 0..x.len() {
+            push(&mut v, x[i] * x[j] + (if i == j { d } else { 0.0 }))?;
+        }
+    }
+    Ok(())
+}
+
+/// A random mixture whose means are rows of `m`.
+fn random_mixture(m: &Matrix, form: Covariance, count: usize, g: &mut Rng) -> Result<Mixture, Error>
+    uses alloc
+{
+    if count > m.rows {
+        return Err(Error::Domain);
+    }
+    let mut weights: Vec<f64> = vec_new();
+    let mut w: f64 = 0.5;
+    for c in 0..count {
+        // 1/2, 1/4, .., and the last one twice.
+        if c +% 1 == count {
+            w = 2.0 * w;
+        }
+        push(&mut weights, w)?;
+        w = 0.5 * w;
+    }
+    let chosen = ml_random::sample(m.rows, count, &mut g)?;
+    let means = take_rows(&m, &chosen)?;
+    let covariances = covariances_of(form, count, m.cols, &mut g)?;
+    Ok(Mixture { form: form, weights: weights, means: means, covariances: covariances })
+}
+
+fn put_mixture(b: &mut Buffer, prefix: &[u8], m: &Mixture)
+    uses alloc
+{
+    b.text(&prefix);
+    floats(&mut b, "weights", &m.weights);
+    b.text(&prefix);
+    floats(&mut b, "means", &m.means.data);
+    b.text(&prefix);
+    floats(&mut b, "covariances", &m.covariances);
+}
+
+fn put_fit(b: &mut Buffer, f: &Fit)
+    uses alloc
+{
+    put_mixture(&mut b, "", &f.mixture);
+    floats(&mut b, "log_likelihoods", &f.log_likelihoods);
+    floats(&mut b, "objectives", &f.objectives);
+    floats(&mut b, "shares", &f.shares.data);
+    counts(&mut b, "labels", &f.clusters.labels);
+    count(&mut b, "parameters", f.parameters);
+    let criteria = [f.bic, f.aic];
+    floats(&mut b, "criteria", &criteria);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+}
+
+fn some_rows(i: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut owner = filled(rows, 0usize)?;
+    if i % 3 == 0 {
+        return clumps(rows, cols, 3, 1.0, &mut owner, &mut g);
+    }
+    if i % 3 == 1 {
+        return scattered(rows, cols, &mut g);
+    }
+    grid(rows, cols, 5, &mut g)
+}
+
+/// One step from a random mixture.
+fn steps(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        let extra = pick(&mut g, most);
+        let rows = extra +% 6;
+        let c = pick(&mut g, 3);
+        let cols = c +% 1;
+        let m = some_rows(i / 4, rows, cols, &mut g)?;
+        let k = pick(&mut g, 4);
+        let form = form_of(i);
+        let start = random_mixture(&m, form, k +% 1, &mut g)?;
+        let mut plan = usual(k +% 1, form);
+        plan.steps = 1;
+        plan.ridge = if i % 5 == 0 { 0.0 } else { 0.001 };
+        b.text("case step\n");
+        count(&mut b, "form", i % 4);
+        count(&mut b, "cols", cols);
+        let settings = [plan.ridge, plan.tolerance];
+        floats(&mut b, "settings", &settings);
+        floats(&mut b, "rows", &m.data);
+        put_mixture(&mut b, "start_", &start);
+        let f = fit_from(&m, &start, plan)?;
+        put_fit(&mut b, &f);
+    }
+    Ok(())
+}
+
+/// Whole fits.
+fn fits(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        let extra = pick(&mut g, most);
+        let rows = extra +% 10;
+        let c = pick(&mut g, 3);
+        let cols = c +% 1;
+        let mut owner = filled(rows, 0usize)?;
+        let m = clumps(rows, cols, 3, 1.0, &mut owner, &mut g)?;
+        let k = pick(&mut g, 4);
+        let form = form_of(i);
+        let mut plan = usual(k +% 1, form);
+        plan.runs = 3;
+        plan.ridge = 0.0001;
+        let f = fit(&m, plan, &mut g)?;
+        b.text("case fit\n");
+        count(&mut b, "form", i % 4);
+        count(&mut b, "cols", cols);
+        let settings = [plan.ridge, plan.tolerance];
+        floats(&mut b, "settings", &settings);
+        floats(&mut b, "rows", &m.data);
+        put_fit(&mut b, &f);
+        count(&mut b, "run", f.run);
+        floats(&mut b, "finals", &f.finals);
+    }
+    Ok(())
+}
+
+// Refusals and special cases
+
+fn is_domain<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Domain),
+    }
+}
+
+/// Set every other number to `x`.
+fn set_odd(xs: &mut [f64], x: f64) {
+    for t in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        if t % 2 == 1 {
+            xs[t] = x;
+        }
+    }
+}
+
+fn refuse(r: &mut Report, name: &[u8], m: &Matrix, plan: Plan)
+    uses io, alloc
+{
+    let mut g = seeded(7);
+    let x = fit(&m, plan, &mut g);
+    r.expect(&name, is_domain(x));
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(62);
+    let m = scattered(10, 2, &mut g)?;
+    for i in 0..4usize {
+        let good = usual(2, form_of(i));
+        let mut plan = good;
+        plan.count = 0;
+        refuse(&mut r, "no components are refused", &m, plan);
+        plan.count = 11;
+        refuse(&mut r, "more components than rows are refused", &m, plan);
+        plan = good;
+        plan.runs = 0;
+        refuse(&mut r, "no runs are refused", &m, plan);
+        plan = good;
+        plan.tolerance = NAN;
+        refuse(&mut r, "the tolerance NaN is refused", &m, plan);
+        plan = good;
+        plan.ridge = -1.0;
+        refuse(&mut r, "a negative ridge is refused", &m, plan);
+        let mut bad = scattered(10, 2, &mut g)?;
+        if bad.data.len() > 3 {
+            bad.data[3] = NAN;
+        }
+        refuse(&mut r, "a NaN is refused", &bad, good);
+        if bad.data.len() > 3 {
+            bad.data[3] = INFINITY;
+        }
+        refuse(&mut r, "an infinity is refused", &bad, good);
+        let flat = zeros(10, 2)?;
+        refuse(&mut r, "equal rows are refused", &flat, good);
+        let one = zeros(1, 2)?;
+        refuse(&mut r, "one row is refused", &one, usual(1, form_of(i)));
+    }
+    let mut line = scattered(10, 2, &mut g)?;
+    set_odd(&mut line.data, 3.0);
+    refuse(&mut r, "a constant column is refused", &line, usual(2, Covariance::Diagonal));
+    let round = fit(&line, usual(2, Covariance::Spherical), &mut g)?;
+    r.expect("a spherical mixture can have a constant column", round.mixture.weights.len() == 2);
+    // Two clusters of equal rows leave no variance without a ridge.
+    let mut places = zeros(10, 1)?;
+    set_odd(&mut places.data, 1.0);
+    let mut plain = usual(2, Covariance::Full);
+    plain.ridge = 0.0;
+    refuse(&mut r, "a point without a ridge is refused", &places, plain);
+    let kept = fit(&places, usual(2, Covariance::Full), &mut g)?;
+    r.expect("a point with a ridge is a component", kept.converged);
+    sums(&mut r, &mut g)
+}
+
+/// Rows of `(b, a + b, a)` with whole numbers, of which `b` is large beside `a`.
+fn with_sum(rows: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for _row in 0..rows {
+        let first = pick(&mut g, 19);
+        let second = pick(&mut g, 19);
+        let small = first as% f64 - 9.0;
+        let large = 10.0 * (second as% f64 - 9.0);
+        push(&mut v, large)?;
+        push(&mut v, small + large)?;
+        push(&mut v, small)?;
+    }
+    ml_matrix::from_vec(v, rows, 3)
+}
+
+/// A column that is the sum of two others makes every covariance matrix singular.
+fn sums(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut refused: usize = 0;
+    let mut kept: usize = 0;
+    for i in 0..60usize {
+        let m = with_sum(200, &mut g)?;
+        let form = if i % 2 == 0 { Covariance::Full } else { Covariance::Tied };
+        let mut plan = usual(1 +% i % 3, form);
+        plan.runs = 1;
+        let a = fit(&m, plan, &mut g);
+        match a {
+            Ok(_) => {
+                kept = kept +% 1;
+            }
+            Err(_) => {}
+        }
+        plan.ridge = 0.0;
+        let q = fit(&m, plan, &mut g);
+        if is_domain(q) {
+            refused = refused +% 1;
+        }
+    }
+    r.expect("dependent columns without a ridge are refused", refused == 60);
+    r.expect("dependent columns with a ridge have a mixture", kept == 60);
+    Ok(())
+}
+
+fn are_all(xs: &[usize], x: usize) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] != x {
+            return false;
+        }
+    }
+    true
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(63);
+    for i in 0..4usize {
+        let m = scattered(12, 2, &mut g)?;
+        let whole = fit(&m, usual(1, form_of(i)), &mut g)?;
+        r.expect("one component has all rows", are_all(&whole.clusters.labels, 0));
+        r.expect("one component is found in one step", whole.iterations <= 2 && whole.converged);
+        let each = fit(&m, usual(12, form_of(i)), &mut g)?;
+        r.expect("there can be as many components as rows", each.mixture.weights.len() == 12);
+        // Three places for five components.
+        let few = scattered(3, 2, &mut g)?;
+        let mut chosen: Vec<usize> = vec_new();
+        for t in 0..30usize {
+            push(&mut chosen, t % 3)?;
+        }
+        let again = take_rows(&few, &chosen)?;
+        let more = fit(&again, usual(5, form_of(i)), &mut g)?;
+        let mut weight: f64 = 0.0;
+        for t in 0..more.mixture.weights.len() {
+            weight = weight + more.mixture.weights[t];
+        }
+        r.expect("components without rows weigh nothing", f64_abs(weight - 1.0) < 1e-14);
+        let mut h = seeded(5);
+        let mut k = seeded(5);
+        let one = fit(&m, usual(3, form_of(i)), &mut h)?;
+        let two = fit(&m, usual(3, form_of(i)), &mut k)?;
+        r.expect(
+            "the same seed gives the same bits",
+            same_floats(&one.mixture.covariances, &two.mixture.covariances)
+                && same_floats(&one.mixture.means.data, &two.mixture.means.data),
+        );
+    }
+    Ok(())
+}
+
+/// The largest fall from one number to the next, for each row.
+fn largest_fall(xs: &[f64], rows: usize) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 1..(if xs.len() < 1 { 1 } else { xs.len() }) {
+        if i < xs.len() {
+            let fall = (xs[i - 1] - xs[i]) / rows as% f64;
+            if fall > most {
+                most = fall;
+            }
+        }
+    }
+    most
+}
+
+/// Print a bound for a number, with two digits and a power of ten.
+fn print_fall(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    let mut y = x;
+    let mut e: usize = 0;
+    for _s in 0..300u32 {
+        if !(y > 0.0) || y >= 10.0 {
+            break;
+        }
+        y = 10.0 * y;
+        e = e +% 1;
+    }
+    b.text(" at most ");
+    b.uint(if x == 0.0 { 0 } else { f64_floor(y + 1.0) as% u64 });
+    b.text("e-");
+    b.uint(e as% u64);
+    b.byte(10);
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+/// The objective never falls, and without a ridge neither does the log likelihood.
+fn rises(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(64);
+    let mut objective: f64 = 0.0;
+    let mut likelihood: f64 = 0.0;
+    let mut plain: f64 = 0.0;
+    let mut singular: usize = 0;
+    let mut fitted: usize = 0;
+    let mut took: usize = 0;
+    for i in 0..2000usize {
+        let extra = pick(&mut g, 200);
+        let c = pick(&mut g, 4);
+        let m = some_rows(i / 4, extra +% 20, c +% 1, &mut g)?;
+        let k = pick(&mut g, 6);
+        let mut plan = usual(k +% 1, form_of(i));
+        plan.runs = 1;
+        let a = fit(&m, plan, &mut g)?;
+        let x = largest_fall(&a.objectives, m.rows);
+        let y = largest_fall(&a.log_likelihoods, m.rows);
+        objective = if x > objective { x } else { objective };
+        likelihood = if y > likelihood { y } else { likelihood };
+        fitted = fitted +% 1;
+        took = took +% a.iterations;
+        plan.ridge = 0.0;
+        let q = fit(&m, plan, &mut g);
+        match q {
+            Ok(f) => {
+                let z = largest_fall(&f.log_likelihoods, m.rows);
+                plain = if z > plain { z } else { plain };
+                fitted = fitted +% 1;
+                took = took +% f.iterations;
+            }
+            Err(_) => {
+                singular = singular +% 1;
+            }
+        }
+    }
+    let mut b = Buffer::new();
+    count(&mut b, "fits", fitted);
+    count(&mut b, "steps", took);
+    count(&mut b, "singular without a ridge", singular);
+    let text = b.finish()?;
+    print_bytes(&text);
+    print_fall("largest fall of the objective for a row", objective)?;
+    print_fall("largest fall of the log likelihood for a row", likelihood)?;
+    print_fall("largest fall of the log likelihood without a ridge", plain)?;
+    r.expect("the objective does not fall", objective <= 1e-12);
+    r.expect("the log likelihood does not fall without a ridge", plain <= 1e-12);
+    Ok(())
+}
+
+/// The true mixture in two columns: three components far from each other.
+fn weight_of(c: usize) -> f64 {
+    match c {
+        0 => 0.5,
+        1 => 0.3,
+        _ => 0.2,
+    }
+}
+
+fn place_of(c: usize) -> [f64; 2] {
+    match c {
+        0 => [0.0, 0.0],
+        1 => [12.0, 3.0],
+        _ => [-4.0, 14.0],
+    }
+}
+
+/// The true covariances of a component as `[a, b, b, d]`.
+fn truth(form: Covariance, c: usize) -> [f64; 4] {
+    match form {
+        Covariance::Full => match c {
+            0 => [2.0, 0.8, 0.8, 1.0],
+            1 => [1.0, -0.5, -0.5, 1.5],
+            _ => [0.5, 0.0, 0.0, 2.0],
+        },
+        Covariance::Tied => [1.5, 0.6, 0.6, 1.0],
+        Covariance::Diagonal => match c {
+            0 => [2.0, 0.0, 0.0, 1.0],
+            1 => [0.25, 0.0, 0.0, 1.5],
+            _ => [1.0, 0.0, 0.0, 0.5],
+        },
+        Covariance::Spherical => match c {
+            0 => [2.0, 0.0, 0.0, 2.0],
+            1 => [0.5, 0.0, 0.0, 0.5],
+            _ => [1.0, 0.0, 0.0, 1.0],
+        },
+    }
+}
+
+fn sampled(rows: usize, form: Covariance, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut data: Vec<f64> = vec_new();
+    for _i in 0..rows {
+        let u = ml_draw::uniform(&mut g);
+        let c: usize = if u < 0.5 { 0 } else { if u < 0.8 { 1 } else { 2 } };
+        let s = truth(form, c);
+        let x = ml_draw::normal(&mut g);
+        let y = ml_draw::normal(&mut g);
+        let a = f64_sqrt(s[0]);
+        let b = s[1] / a;
+        let m = place_of(c);
+        push(&mut data, m[0] + a * x)?;
+        push(&mut data, m[1] + b * x + f64_sqrt(s[3] - b * b) * y)?;
+    }
+    ml_matrix::from_vec(data, rows, 2)
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+/// The largest error of the estimates in units of their standard errors, those of a sample whose
+/// components are known, because these components hardly overlap.
+fn worst(f: &Fit, form: Covariance, rows: usize) -> f64 {
+    let mut most: f64 = 0.0;
+    for c in 0..3usize {
+        // The true component is the one whose mean is nearest.
+        let x = at(&f.mixture.means.data, 2 *% c);
+        let y = at(&f.mixture.means.data, 2 *% c +% 1);
+        let t: usize = if y > 8.0 { 2 } else { if x > 6.0 { 1 } else { 0 } };
+        let s = truth(form, t);
+        let w = weight_of(t);
+        let n = w * rows as% f64;
+        let m = place_of(t);
+        let one = f64_abs(at(&f.mixture.weights, c) - w) / f64_sqrt(w * (1.0 - w) / rows as% f64);
+        let two = f64_abs(x - m[0]) / f64_sqrt(s[0] / n);
+        let three = f64_abs(y - m[1]) / f64_sqrt(s[3] / n);
+        let four = worst_covariance(&f.mixture.covariances, form, c, s, rows as% f64, n);
+        most = larger(larger(most, one), larger(larger(two, three), four));
+    }
+    most
+}
+
+fn larger(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { if b >= a { b } else { NAN } }
+}
+
+/// The standard error of a variance `v` is `v sqrt(2 / n)`, and that of a covariance
+/// `sqrt((a d + b^2) / n)`. A spherical variance comes from twice as many numbers.
+fn worst_covariance(v: &[f64], form: Covariance, c: usize, s: [f64; 4], rows: f64, n: f64) -> f64 {
+    let mixed = s[0] * s[3] + s[1] * s[1];
+    match form {
+        Covariance::Full => larger(
+            larger(
+                f64_abs(at(&v, 4 *% c) - s[0]) / (s[0] * f64_sqrt(2.0 / n)),
+                f64_abs(at(&v, 4 *% c +% 1) - s[1]) / f64_sqrt(mixed / n),
+            ),
+            f64_abs(at(&v, 4 *% c +% 3) - s[3]) / (s[3] * f64_sqrt(2.0 / n)),
+        ),
+        Covariance::Tied => larger(
+            larger(
+                f64_abs(at(&v, 0) - s[0]) / (s[0] * f64_sqrt(2.0 / rows)),
+                f64_abs(at(&v, 1) - s[1]) / f64_sqrt(mixed / rows),
+            ),
+            f64_abs(at(&v, 3) - s[3]) / (s[3] * f64_sqrt(2.0 / rows)),
+        ),
+        Covariance::Diagonal => larger(
+            f64_abs(at(&v, 2 *% c) - s[0]) / (s[0] * f64_sqrt(2.0 / n)),
+            f64_abs(at(&v, 2 *% c +% 1) - s[3]) / (s[3] * f64_sqrt(2.0 / n)),
+        ),
+        Covariance::Spherical => f64_abs(at(&v, c) - s[0]) / (s[0] * f64_sqrt(1.0 / n)),
+    }
+}
+
+/// Large samples of a known mixture. With 4 forms and 25 samples there are 1,300 estimates. The
+/// largest of so many normal numbers is above 4.5 with a probability below 0.01.
+fn recoveries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(65);
+    let mut most: f64 = 0.0;
+    let mut right: usize = 0;
+    for i in 0..100usize {
+        let form = form_of(i);
+        let m = sampled(10000, form, &mut g)?;
+        let mut plan = usual(3, form);
+        plan.runs = 2;
+        plan.tolerance = 1e-9;
+        let f = fit(&m, plan, &mut g)?;
+        most = larger(most, worst(&f, form, 10000));
+        // With the ridge far below the variances, the number of components has the least
+        // criterion where the sample was made.
+        if i < 12 {
+            let fewer = fit(&m, usual(2, form), &mut g)?;
+            let more = fit(&m, usual(4, form), &mut g)?;
+            if f.bic < fewer.bic && f.bic < more.bic {
+                right = right +% 1;
+            }
+        }
+    }
+    print_fall("largest error of an estimate in standard errors", most)?;
+    r.expect("the estimates are within 4.5 standard errors", most < 4.5);
+    r.expect("the Bayesian criterion finds the number of components", right == 12);
+    Ok(())
+}
+
+/// The labels `x` for the rows in another order.
+fn picked(x: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < x.len() {
+            out[i] = x[order[i]];
+        }
+    }
+}
+
+/// The largest difference relative to `scale`.
+fn largest_difference(a: &[f64], b: &[f64], scale: f64) -> f64 {
+    let mut most: f64 = if a.len() == b.len() { 0.0 } else { INFINITY };
+    for i in 0..a.len() {
+        most = larger(most, f64_abs(a[i] - at(&b, i)) / scale);
+    }
+    most
+}
+
+fn round_all(xs: &mut [f64]) {
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[i] = f64_floor(xs[i]);
+    }
+}
+
+/// Another unit, another origin and another order of the rows.
+fn symmetries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(66);
+    let mut unit_kept: bool = true;
+    let mut origin_kept: bool = true;
+    let mut order_kept: bool = true;
+    let mut most: f64 = 0.0;
+    for i in 0..200usize {
+        let mut owner = filled(60, 0usize)?;
+        let m = clumps(60, 2, 3, 1.0, &mut owner, &mut g)?;
+        let form = form_of(i);
+        let plan = usual(3, form);
+        let mut h = seeded(i as% u64);
+        let f = fit(&m, plan, &mut h)?;
+        // A unit of its own for each column, or the same one for a spherical mixture.
+        let units = [4.0, if i % 4 == 3 { 4.0 } else { 0.125 }];
+        let mut scaled = ml_matrix::copied(&m)?;
+        ml_matrix_columns::scale_columns(&mut scaled, &units)?;
+        let mut h2 = seeded(i as% u64);
+        let f2 = fit(&scaled, plan, &mut h2)?;
+        unit_kept = unit_kept && same_counts(&f.clusters.labels, &f2.clusters.labels);
+        most = larger(most, largest_difference(&f.shares.data, &f2.shares.data, 1.0));
+        // Whole numbers with few ties, which move without rounding.
+        let mut whole = ml_matrix::copied(&m)?;
+        let fine = [1024.0, 1024.0];
+        ml_matrix_columns::scale_columns(&mut whole, &fine)?;
+        round_all(&mut whole.data);
+        let mut far = ml_matrix::copied(&whole)?;
+        let away = [-1048576.0, 524288.0];
+        ml_matrix_columns::centre(&mut far, &away)?;
+        let mut h3 = seeded(i as% u64);
+        let f3 = fit(&whole, plan, &mut h3)?;
+        let mut h4 = seeded(i as% u64);
+        let f4 = fit(&far, plan, &mut h4)?;
+        let moved = largest_difference(&f3.shares.data, &f4.shares.data, 1.0);
+        origin_kept = origin_kept && moved < 1e-7;
+        let start = random_mixture(&m, form, 3, &mut g)?;
+        let order = ml_random::permutation(60, &mut g)?;
+        let m2 = take_rows(&m, &order)?;
+        let f5 = fit_from(&m, &start, plan)?;
+        let f6 = fit_from(&m2, &start, plan)?;
+        let shuffled = take_rows(&f5.shares, &order)?;
+        let turned = largest_difference(&shuffled.data, &f6.shares.data, 1.0);
+        order_kept = order_kept && turned < 1e-7;
+        let _again = shares(&f5.mixture, &m2)?;
+    }
+    print_fall("largest change of a share with the units", most)?;
+    r.expect("the units do not matter", unit_kept);
+    r.expect("the origin does not matter", origin_kept);
+    r.expect("the order of the rows does not matter from a given start", order_kept);
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the task, the numbers of
+/// rows, columns and components, and the form.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let task = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let components = number(5)?;
+    let form = number(6)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let m = clumps(rows, cols, components, 3.0, &mut owner, &mut g)?;
+    let mut plan = usual(components, form_of(form));
+    plan.runs = 1;
+    if task == 0 {
+        println();
+        return Ok(());
+    }
+    if task == 1 {
+        plan.steps = 0;
+    }
+    let f = fit(&m, plan, &mut g)?;
+    let mut b = Buffer::new();
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

@@ -1,0 +1,282 @@
+use ml_infer::Reference;
+use ml_infer_tail::{next_to_one, normal, put, put_rest};
+use ml_normal::sf_quantile;
+use ml_stats_kendall::exact;
+use ml_stats_sums::{difference, plain};
+use ml_sum::{pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_vec::{fill, filled, product};
+
+/// `2^64`.
+const TWO_64: f64 = 18446744073709551616.0;
+
+pub fn wide(v: u128) -> Pair {
+    let high = exact((v >> 64) as% u64);
+    pair_add(Pair { hi: high.hi * TWO_64, lo: high.lo * TWO_64 }, exact(v as% u64))
+}
+
+/// Multiply by `1 - x^k` and divide by `1 - x^i`, up to the last power that is kept.
+fn quotient(v: &mut [u128], k: usize, i: usize)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    if k < n {
+        for back in 0..n - k
+            invariant v.len() == n
+        {
+            let s = n - 1 - back;
+            v[s] = v[s] -% v[s - k];
+        }
+    }
+    if i < n {
+        for s in i..n
+            invariant v.len() == n
+        {
+            v[s] = v[s] +% v[s - i];
+        }
+    }
+}
+
+pub fn choices(v: &mut [u128], m: usize, n: usize) {
+    fill(&mut v, 0u128);
+    set_first(&mut v);
+    if m == 0 {
+        return;
+    }
+    let small = if m < n { m } else { n };
+    let large = if m < n { n } else { m };
+    for i in 0..small {
+        quotient(&mut v, large +% i +% 1, i +% 1);
+    }
+}
+
+fn set_first(v: &mut [u128])
+    ensures v.len() == old(v).len()
+    ensures v.len() > 0 ==> v[0] == 1
+{
+    if v.len() > 0 {
+        v[0] = 1;
+    }
+}
+
+/// `to[i] += times * from[i]`.
+fn add_times(to: &mut [u128], from: &[u128], times: u128)
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len() {
+        if i >= from.len() {
+            break;
+        }
+        to[i] = to[i] +% times *% from[i];
+    }
+}
+
+/// `to[i + shift] += times * from[i]`.
+fn add_shifted(to: &mut [u128], from: &[u128], shift: usize, times: u128)
+    ensures to.len() == old(to).len()
+{
+    let end = to.len();
+    if shift < end {
+        add_times(&mut to[shift..end], &from, times);
+    }
+}
+
+/// A table with a row of counts for each number of chosen places.
+#[derive(Copy)]
+struct Shape {
+    rows: usize,
+    width: usize,
+}
+
+/// Fill `next` with the counts after one more group of `size` places, given those for the
+/// `before` places of the earlier groups.
+fn add_group(last: &[u128], next: &mut [u128], s: Shape, before: usize, size: usize)
+    ensures next.len() == old(next).len()
+{
+    fill(&mut next, 0u128);
+    for j in 0..s.rows {
+        if j > before {
+            break;
+        }
+        // The number of ways to choose `k` of the group.
+        let mut ways: u128 = 1;
+        for k in 0..s.rows - j {
+            if k > size {
+                break;
+            }
+            let from = j *% s.width;
+            let to = (j + k) *% s.width;
+            let from_end = from +% s.width;
+            let to_end = to +% s.width;
+            let shift = k *% (2 *% (before - j) +% (size - k));
+            if from <= from_end && from_end <= last.len() && to <= to_end && to_end <= next.len() {
+                add_shifted(&mut next[to..to_end], &last[from..from_end], shift, ways);
+            }
+            ways = ways *% ((size - k) as u128) / ((k as u128) + 1);
+        }
+    }
+}
+
+/// Add the groups one after another. `a` and `b` take turns.
+fn add_groups(a: &mut [u128], b: &mut [u128], s: Shape, sizes: &[usize])
+    ensures a.len() == old(a).len()
+    ensures b.len() == old(b).len()
+{
+    let mut before: usize = 0;
+    for g in 0..sizes.len()
+        invariant a.len() == old(a).len()
+        invariant b.len() == old(b).len()
+    {
+        if g % 2 == 0 {
+            add_group(&a, &mut b, s, before, sizes[g]);
+        } else {
+            add_group(&b, &mut a, s, before, sizes[g]);
+        }
+        before = before +% sizes[g];
+    }
+}
+
+pub fn tied_choices(v: &mut [u128], sizes: &[usize], m: usize) -> Result<(), Error> {
+    let mut all: usize = 0;
+    for g in 0..sizes.len() {
+        if sizes[g] > 0xFFFF || all > 0xFFFF {
+            return Err(Error::Limit);
+        }
+        all = all +% sizes[g];
+    }
+    if m > all || all > 0xFFFF {
+        return Err(Error::Limit);
+    }
+    let s = Shape { rows: m + 1, width: v.len() };
+    let size: usize = match product(s.rows, s.width) {
+        Some(p) => p,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut a = filled(size, 0u128)?;
+    let mut b = filled(size, 0u128)?;
+    set_first(&mut a);
+    add_groups(&mut a, &mut b, s, &sizes);
+    // In the last row all places are chosen.
+    if sizes.len() % 2 == 0 {
+        take(&mut v, &a, size -% s.width);
+    } else {
+        take(&mut v, &b, size -% s.width);
+    }
+    Ok(())
+}
+
+/// Copy the elements from `start` on.
+fn take(to: &mut [u128], from: &[u128], start: usize)
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len() {
+        let at = start +% i;
+        if at < from.len() {
+            to[i] = from[at];
+        }
+    }
+}
+
+/// Count the subsets with and without a further weight.
+fn add_weight(v: &mut [u128], w: usize)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    if w >= n {
+        return;
+    }
+    for back in 0..n - w
+        invariant v.len() == n
+    {
+        let s = n - 1 - back;
+        v[s] = v[s] +% v[s - w];
+    }
+}
+
+pub fn subsets(v: &mut [u128], weights: &[usize]) {
+    fill(&mut v, 0u128);
+    set_first(&mut v);
+    if weights.len() == 0 {
+        return;
+    }
+    for i in 0..weights.len() {
+        add_weight(&mut v, weights[i]);
+    }
+}
+
+/// Twice the distance from the middle of a list of `n` elements.
+fn distance(n: usize, i: usize) -> usize {
+    let a = 2 *% i;
+    let b = n -% 1;
+    if a > b { a -% b } else { b -% a }
+}
+
+/// The share of the counts that are as extreme as the one at `at`, or of the others.
+fn share(counts: &[u128], at: usize, side: Alternative, others: bool) -> Tail {
+    let mut all: u128 = 0;
+    let mut part: u128 = 0;
+    let far = distance(counts.len(), at);
+    for i in 0..counts.len() {
+        all = all +% counts[i];
+        let extreme = match side {
+            Alternative::Less => i <= at,
+            Alternative::Greater => i >= at,
+            Alternative::TwoSided => distance(counts.len(), i) >= far,
+        };
+        if extreme != others {
+            part = part +% counts[i];
+        }
+    }
+    Tail { log: plain(0.0), factor: pair_div(wide(part), wide(all)) }
+}
+
+pub fn exact_tail(counts: &[u128], at: usize, side: Alternative) -> Tail {
+    share(&counts, at, side, false)
+}
+
+pub fn put_exact(r: &mut Test, counts: &[u128], at: usize, side: Alternative) {
+    put(&mut r, exact_tail(&counts, at, side));
+    if next_to_one(&r) {
+        put_rest(&mut r, share(&counts, at, side, true));
+    }
+}
+
+pub fn reach(counts: &[u128], q: f64) -> usize {
+    let mut all: u128 = 0;
+    for i in 0..counts.len() {
+        all = all +% counts[i];
+    }
+    let most = pair_mul(wide(all), plain(q));
+    let mut part: u128 = 0;
+    for i in 0..counts.len() {
+        part = part +% counts[i];
+        if difference(wide(part), most).hi > 0.0 {
+            return i;
+        }
+    }
+    counts.len()
+}
+
+pub fn reach_of_normal(mean: Pair, variance: Pair, q: f64, half: bool) -> usize {
+    // The greatest `c` with `(c - 1 + 1/2 - mean) / sigma` at most the quantile.
+    let z = sf_quantile(q) * pair_sqrt(variance).hi;
+    let c = f64_floor(mean.hi - z + (if half { 0.5 } else { 1.0 }));
+    if c > 0.0 { c as% usize } else { 0 }
+}
+
+pub fn put_normal(r: &mut Test, d: Pair, variance: Pair, o: Options) {
+    let half = if o.continuity { 0.5 } else { 0.0 };
+    let moved = match o.alternative {
+        Alternative::Less => pair_add(d, plain(half)),
+        Alternative::Greater => difference(d, plain(half)),
+        Alternative::TwoSided => {
+            let far = if d.hi < 0.0 { Pair { hi: -d.hi, lo: -d.lo } } else { d };
+            let less = difference(far, plain(half));
+            if less.hi > 0.0 { less } else { plain(0.0) }
+        }
+    };
+    r.reference = Reference::Normal;
+    r.continuity = o.continuity;
+    put(&mut r, normal(pair_div(moved, pair_sqrt(variance)), o.alternative));
+}

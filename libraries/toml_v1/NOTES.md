@@ -1,7 +1,7 @@
 # toml_v1: TOML 1.0 as the Rust crate `toml` 0.8.23 reads it: working notes
 
 Status 2026-12-23, 19:37: DONE for the waiting tools. Nine modules prove (3418
-obligations), 183 of 183 examples agree natively, the harness agrees on 11448
+obligations), 183 of 183 examples agree natively, the harness agrees on 11310
 documents with both crates' texts, and the real crates agree with the harness's
 references. Nothing is running. What is not proved or not compared stands under
 "Not verified"; the choices for the owner under "For the owner".
@@ -19,9 +19,9 @@ contain them. `kamotsu` parses `Kamotsu.workspace.toml` with toml 0.8.23 /
 toml_edit 0.22.27 / winnow 0.7.15 and prints the crate's `Display`; the
 existing `niue-fi-core/backend/target/debug/iroha_admin` (2026-12-11) loads
 its file with toml 1.1.8 / toml_parser 1.1.5 and prints Iroha's whole error
-chain. `conformance/crates.py` runs both beside two Python transcriptions of
-the crates (`crate08_model.py`, `crate11_model.py`); `conformance/compare.py`
-then compares this library with the transcriptions, on far more documents.
+chain. Two Python transcriptions of the crates were compared with both
+programs. `conformance/compare.sh` compares this library with archived answers
+of the transcriptions, on far more documents.
 
 ## Versions to match (from the lock files, read 2026-12-23)
 
@@ -206,15 +206,29 @@ The library:
 - `run.sh $K --package $D/conformance build` (build.log): passed, 3480
   obligations of library and driver. The sha256 it prints (9e17a711) is not the
   file's (3dc444f8); two builds gave the same pair.
-- `python3.12 -I $D/conformance/compare.py --kamotsu $K --skip-build --random
-  6000 --seed 4711` (compare.log): 11448 documents agree (3332 cut, 2212 by
-  hand, 8 of Iroha, 145 of Niue, 5751 random) in the tree or the whole error
-  text of both versions, the residual class and the value at a path; 2
-  marker-key and 5 non-UTF-8 documents refused; every one of the 794 residual
-  documents has a reason from the list above; 34 of 34 broken references are
-  reported.
-The real crates against the references (`crates.py --kamotsu $K ...`; the runs of
-0.8.23 start kamotsu and go through run.sh):
+- `BIN=target/toolchain sh libraries/toml_v1/conformance/compare.sh`: 11310
+  documents agree (3332 cut, 2212 by hand, 8 of Iroha, 5751 random and 7 that the
+  crates never see) in the tree or the whole error text of both versions, the
+  residual class and the value at a path. The 7 are 2 with the marker key and 5
+  that are not UTF-8. Each residual document has a reason from the list above.
+  The lines of 34 transcriptions with one broken rule each are reported.
+- With `SANITIZE=1` the script adds AddressSanitizer and
+  UndefinedBehaviorSanitizer and leaves out one document, a float of 70 000
+  digits. That one takes hours with them, and both crates accept it. The other
+  11309 agree in both builds, among them every refusal, and neither sanitizer
+  found an error.
+
+The answers in `conformance/cases/` come from `corpus.py`, `crate08_model.py`,
+`crate11_model.py` and `compare.py` in `libraries/toml_v1/conformance` at
+revision 924fb0a69 (`--random 6000 --seed 4711`). They are transcriptions of
+the crate sources and share no code with this library. Python 3.12's `tomllib`
+was the second opinion on acceptance. The key values in Iroha's samples are
+replaced by zeros. An earlier run also compared 145 files of the Niue
+repository. They are not in the archive.
+
+The transcriptions were compared with the real crates by `crates.py` at that
+revision. Those runs need the Rust `kamotsu` and the `iroha_admin` of
+2026-12-11, so they are a record and not a command to repeat:
 - `--only 08 --random 1500` (crates08.log): 6708 documents, 4831 refused, 1877
   accepted; every verdict and whole text agrees.
 - `--only 08 --reports` (crates08r.log): 397 documents, 388 texts; all agree.
@@ -231,11 +245,12 @@ The real crates against the references (`crates.py --kamotsu $K ...`; the runs o
   are the crate's, or that a text is the crate's. That rests on the harness.
 - The values that the real 1.1.8 reads were not observed, only its verdicts and
   texts. For 0.8.23, serde says only "map" for a table or a date-time.
-- The final line feed of a 0.8.23 text: `crates.py` compares those texts without
-  it, because kamotsu prints its own after them. For 1.1.8 it is compared.
-- `crates.py` skips documents with the word `workspace` for 0.8.23 (kamotsu would
+- The final line feed of a 0.8.23 text: the runs with the real crates compared
+  those texts without it, because kamotsu prints its own after them. For 1.1.8 it
+  was compared.
+- Those runs skipped documents with the word `workspace` for 0.8.23 (kamotsu would
   read them as its own) and with `torii` or `extends` for 1.1.8 (`iroha_admin`
-  could open a connection). Those are compared with the references only.
+  could open a connection). Those are compared with the transcriptions only.
 - No real `client.toml`: the Niue repository tracks none (its hygiene check
   forbids it). The corpus has the shapes that Niue's scripts write and Iroha's 8
   sample files at 8ad73c5c.
@@ -253,8 +268,8 @@ The real crates against the references (`crates.py --kamotsu $K ...`; the runs o
 
 ## Where Python's `tomllib` differs from 0.8.23
 
-tomllib is only a second opinion on acceptance; `compare.py` counts the
-documents by reason and fails on one without a reason.
+tomllib is only a second opinion on acceptance. Each document where it differs
+is archived with its reason, and `compare.sh` counts them.
 - The crate accepts, tomllib refuses: a byte order mark at the start; second
   60; year 0; a dotted key through a table that only a deeper header made
   (`[a.b.c]`, `[a]`, `b.x.y = 1`; `[[a.b]]`, `[a]`, `b.c.d = 1`).

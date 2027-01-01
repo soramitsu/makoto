@@ -9,6 +9,7 @@ use symbols::atomic_state;
 use symbols::slot_option;
 use symbols::buffer_conversion;
 use symbols::vector_outcome;
+use symbols::message_result;
 use emit::gate_key;
 use emit::owned_element;
 use emit::entry_target;
@@ -49,6 +50,10 @@ use tokens::closing;
 // function has already mutated the slice before it reaches the loop.
 // Wrapper postconditions have a separate scope and lifetime.
 fn needs_prior(s: &[u8], name: usize, start: usize) -> bool {
+    return reads_entry(&s, name, start, false);
+}
+
+fn reads_entry(s: &[u8], name: usize, start: usize, view_only: bool) -> bool {
     let stop: usize = snapshot_end(&s, start);
     let mut p: usize = start;
     while p < stop && p < s.len()
@@ -58,7 +63,7 @@ fn needs_prior(s: &[u8], name: usize, start: usize) -> bool {
         if step <= p { return false; }
         if at(&s, p, b"old") && at(&s, step, b"(") {
             let arg: usize = next(&s, step);
-            if same_token(&s, arg, name) { return true; }
+            if same_token(&s, arg, name) && (!view_only || at(&s, next(&s, next(&s, arg)), b"@")) { return true; }
         }
         p = step;
     }
@@ -195,6 +200,21 @@ pub fn preserve(catalog: &[u64], s: &[u8], owner: usize, start: usize, capture: 
                 }
             }
         }
+        // The checked wrapper and the proof in its body have separate
+        // lifetimes. Length and capacity alone need no element copies.
+        if kind == 98 && reads_entry(&s, binding, start, true) {
+            if capture {
+                print_str("m_words prior_");
+                variable(&s, binding);
+                print_str(" = saved64(WORDS(slot_view(*");
+                variable(&s, binding);
+                print_str(")));\n");
+            } else {
+                print_str("free((void *)prior_");
+                variable(&s, binding);
+                print_str(".data);\n");
+            }
+        }
         if (kind == 49 || kind == 21 || kind == 17 || kind == 31 || kind == 14 || kind == 33 || kind == 37) && needs_prior(&s, binding, start) {
             if capture {
                 if kind == 14 || kind == 33 || kind == 37 { print_str("m_words prior_"); }
@@ -305,13 +325,16 @@ fn release_payload(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: u
     let wrapped = record_enum(kind) || owned_option(&catalog, &s, kind) || owned_outcome(&catalog, &s, kind) || (result_payload(kind, false) == 85 && owned_record_in(&catalog, &s, payload));
     if vector_outcome(&catalog, &s, kind) {
         if lookup_in(&catalog, &s, owner, stop, name) != name { return; }
-        if payload == 15 || payload == 56 {
+        if payload == 15 || payload == 56 || payload == 91 {
             print_str("if(");
             variable(&s, name);
             print_str(".some)free(");
             variable(&s, name);
             print_str(".value.data);\n");
-        } else {
+        }
+        // A signed vector and an owned message occupy alternative
+        // arms. Release only the storage selected by the tag.
+        if payload == 1 || (payload == 91 && message_result(&catalog, &s, kind)) {
             print_str("if(!");
             variable(&s, name);
             print_str(".some)storage_");

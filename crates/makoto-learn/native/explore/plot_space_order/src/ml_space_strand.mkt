@@ -1,0 +1,433 @@
+use ml_geometry::Rect;
+use ml_real::{clamp, max, min, order_key};
+use ml_sort::argsort;
+use ml_space_bins::{Bins, bins, column, entry, row};
+use ml_space_facet::corner_at;
+use ml_vec::push;
+
+/// The segment from place `at` to the next one.
+#[derive(Copy)]
+struct Segment {
+    thread: usize,
+    at: usize,
+}
+
+/// A place where a line meets something: `where` counts places from the first one of all lines, with a fraction.
+/// The line has to be painted after what has the depth `level` if `over`, and before it otherwise.
+struct Meetings {
+    thread: Vec<usize>,
+    along: Vec<f64>,
+    level: Vec<f64>,
+    over: Vec<bool>,
+}
+
+fn thread_at(all: &[Thread], i: usize) -> Thread {
+    if i < all.len() { all[i] } else { Thread { first: 0, count: 0, look: 0, slot: 0 } }
+}
+
+fn box_of(p: Place, q: Place, room: f64) -> Rect {
+    Rect {
+        left: min(p.x, q.x) - room,
+        bottom: min(p.y, q.y) - room,
+        right: max(p.x, q.x) + room,
+        top: max(p.y, q.y) + room,
+    }
+}
+
+/// A hair, so that upright and level segments have a box with an inside.
+const HAIR: f64 = 1e-6;
+
+/// The segments of all lines, and the boxes of these and then of the dots.
+struct Table {
+    segments: Vec<Segment>,
+    boxes: Vec<Rect>,
+}
+
+fn table(s: &Strokes) -> Result<Table, Error>
+    uses alloc
+{
+    let mut out = Table { segments: vec_new(), boxes: vec_new() };
+    for i in 0..s.threads.len() {
+        let t = s.threads[i];
+        for k in 1..max_of(t.count, 1) {
+            let at: usize = t.first +% k -% 1;
+            let p = corner_at(&s.places, at);
+            let q = corner_at(&s.places, at +% 1);
+            push(&mut out.segments, Segment { thread: i, at: at })?;
+            push(&mut out.boxes, box_of(p, q, HAIR))?;
+        }
+    }
+    for i in 0..s.dots.len() {
+        let d = s.dots[i];
+        push(&mut out.boxes, box_of(d.at, d.at, max(d.reach, HAIR)))?;
+    }
+    Ok(out)
+}
+
+fn max_of(a: usize, b: usize) -> usize
+    ensures result >= a && result >= b
+{
+    if a > b { a } else { b }
+}
+
+fn segment_at(all: &[Segment], i: usize) -> Segment {
+    if i < all.len() { all[i] } else { Segment { thread: 0, at: 0 } }
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.bottom < b.top && b.bottom < a.top
+}
+
+fn box_at(all: &[Rect], i: usize) -> Rect {
+    if i < all.len() { all[i] } else { Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 } }
+}
+
+/// Find all meetings of lines with each other and with dots.
+fn meetings(s: &Strokes) -> Result<Meetings, Error>
+    uses alloc
+{
+    let mut out = Meetings {
+        thread: vec_new(),
+        along: vec_new(),
+        level: vec_new(),
+        over: vec_new(),
+    };
+    if s.threads.len() == 0 || alike(&s.threads) && s.dots.len() == 0 {
+        return Ok(out);
+    }
+    let t = table(&s)?;
+    let b = bins(&t.boxes)?;
+    for i in 0..b.high {
+        for j in 0..b.wide {
+            meet_square(&s, &t, &b, i, j, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether all lines have one look, so that none has to be painted before another.
+fn alike(all: &[Thread]) -> bool {
+    for i in 0..all.len() {
+        if all[i].look != all[0].look {
+            return false;
+        }
+    }
+    true
+}
+
+fn meet_square(s: &Strokes, t: &Table, b: &Bins, i: usize, j: usize, out: &mut Meetings) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let k: usize = i *% b.wide +% j;
+    let from = entry(&b.starts, k);
+    let to = entry(&b.starts, k +% 1);
+    if from >= to {
+        return Ok(());
+    }
+    let lines = t.segments.len();
+    for m in from..to {
+        let one = entry(&b.items, m);
+        let p = box_at(&t.boxes, one);
+        for n in 0..m - from {
+            // The items of a square are in the order of their numbers, so `two` is a segment if `one` is.
+            let two = entry(&b.items, from +% n);
+            let q = box_at(&t.boxes, two);
+            if two < lines
+                && overlap(p, q)
+                && column(&b, max(p.left, q.left)) == j
+                && row(&b, max(p.bottom, q.bottom)) == i {
+                if one < lines {
+                    cross(
+                        &s,
+                        segment_at(&t.segments, one),
+                        segment_at(&t.segments, two),
+                        &mut out,
+                    )?;
+                } else {
+                    touch(&s, segment_at(&t.segments, two), one -% lines, &mut out)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn meet(out: &mut Meetings, thread: usize, along: f64, level: f64, over: bool) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out.thread, thread)?;
+    push(&mut out.along, along)?;
+    push(&mut out.level, level)?;
+    push(&mut out.over, over)
+}
+
+/// Record the crossing of two segments, if there is one.
+fn cross(s: &Strokes, a: Segment, b: Segment, out: &mut Meetings) -> Result<(), Error>
+    uses alloc
+{
+    let one = thread_at(&s.threads, a.thread);
+    let two = thread_at(&s.threads, b.thread);
+    if one.look == two.look || one.slot != two.slot {
+        return Ok(());
+    }
+    let p = corner_at(&s.places, a.at);
+    let q = corner_at(&s.places, a.at +% 1);
+    let u = corner_at(&s.places, b.at);
+    let v = corner_at(&s.places, b.at +% 1);
+    let dx = q.x - p.x;
+    let dy = q.y - p.y;
+    let ex = v.x - u.x;
+    let ey = v.y - u.y;
+    let d = dx * ey - dy * ex;
+    let t = ((u.x - p.x) * ey - (u.y - p.y) * ex) / d;
+    let w = ((u.x - p.x) * dy - (u.y - p.y) * dx) / d;
+    // Parallel segments give no number, which fails the test.
+    if !(t >= 0.0 && t <= 1.0 && w >= 0.0 && w <= 1.0) {
+        return Ok(());
+    }
+    let za = p.z + t * (q.z - p.z);
+    let zb = u.z + w * (v.z - u.z);
+    if za == zb {
+        return Ok(());
+    }
+    let level = za / 2.0 + zb / 2.0;
+    meet(&mut out, a.thread, a.at as% f64 + t, level, za > zb)?;
+    meet(&mut out, b.thread, b.at as% f64 + w, level, zb > za)
+}
+
+/// Record that a segment passes a dot, if it does.
+fn touch(s: &Strokes, a: Segment, dot: usize, out: &mut Meetings) -> Result<(), Error>
+    uses alloc
+{
+    let one = thread_at(&s.threads, a.thread);
+    if dot >= s.dots.len() {
+        return Ok(());
+    }
+    let d = s.dots[dot];
+    if d.slot != one.slot {
+        return Ok(());
+    }
+    let p = corner_at(&s.places, a.at);
+    let q = corner_at(&s.places, a.at +% 1);
+    let dx = q.x - p.x;
+    let dy = q.y - p.y;
+    let long = dx * dx + dy * dy;
+    let t = if long > 0.0 {
+        clamp(((d.at.x - p.x) * dx + (d.at.y - p.y) * dy) / long, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    let x = p.x + t * dx - d.at.x;
+    let y = p.y + t * dy - d.at.y;
+    if x * x + y * y > d.reach * d.reach {
+        return Ok(());
+    }
+    let z = p.z + t * (q.z - p.z);
+    // A line through the middle of a dot lies under it.
+    let over = z > d.at.z + 1e-6 * (1.0 + f64_abs(d.at.z));
+    meet(&mut out, a.thread, a.at as% f64 + t, d.at.z, over)
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn flag(xs: &[bool], i: usize) -> bool {
+    if i < xs.len() { xs[i] } else { false }
+}
+
+/// The depths that a part may have, open at both ends.
+#[derive(Copy)]
+struct Gap {
+    low: f64,
+    high: f64,
+}
+
+fn narrowed(g: Gap, level: f64, over: bool) -> Gap {
+    if over {
+        Gap { low: max(g.low, level), high: g.high }
+    } else {
+        Gap { low: g.low, high: min(g.high, level) }
+    }
+}
+
+/// A depth within a gap, `near` if that fits.
+fn chosen(g: Gap, near: f64) -> f64 {
+    if near > g.low && near < g.high {
+        return near;
+    }
+    if g.low > -1e300 && g.high < 1e300 {
+        return g.low / 2.0 + g.high / 2.0;
+    }
+    if g.low > -1e300 { g.low + 1.0 + f64_abs(g.low) } else { g.high - 1.0 - f64_abs(g.high) }
+}
+
+/// The parts under construction, with the depth of each stroke.
+struct Work {
+    places: Vec<Place>,
+    turns: Vec<Turn>,
+    keys: Vec<f64>,
+    cuts: usize,
+}
+
+/// The place at a position along the line, counted in places.
+fn place_along(places: &[Place], x: f64) -> Place {
+    let i: usize = f64_floor(x) as% usize;
+    let t = x - f64_floor(x);
+    let p = corner_at(&places, i);
+    if t == 0.0 {
+        return p;
+    }
+    let q = corner_at(&places, i +% 1);
+    Place { x: p.x + t * (q.x - p.x), y: p.y + t * (q.y - p.y), z: p.z + t * (q.z - p.z) }
+}
+
+/// Add the part of line `i` between two positions.
+fn add_part(w: &mut Work, s: &Strokes, i: usize, from: f64, to: f64, gap: Gap) -> Result<(), Error>
+    uses alloc
+{
+    let first = w.places.len();
+    let mut sum: f64 = 0.0;
+    push(&mut w.places, place_along(&s.places, from))?;
+    let next: usize = f64_floor(from) as% usize +% 1;
+    let end: usize = f64_ceil(to) as% usize;
+    if next < end {
+        for k in next..end {
+            push(&mut w.places, corner_at(&s.places, k))?;
+        }
+    }
+    push(&mut w.places, place_along(&s.places, to))?;
+    let count: usize = w.places.len() -% first;
+    for k in 0..count {
+        sum += corner_at(&w.places, first +% k).z;
+    }
+    push(&mut w.keys, chosen(gap, sum / count as% f64))?;
+    push(
+        &mut w.turns,
+        Turn {
+            slot: thread_at(&s.threads, i).slot,
+            stroke: Stroke::Part { thread: i, first: first, count: count },
+        },
+    )
+}
+
+/// Cut line `i`, whose meetings are `order[from..to]` along it.
+fn divide(
+    w: &mut Work,
+    s: &Strokes,
+    m: &Meetings,
+    order: &[usize],
+    i: usize,
+    from: usize,
+    to: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let t = thread_at(&s.threads, i);
+    if t.count == 0 {
+        return Ok(());
+    }
+    let whole = Gap { low: -1.0 / 0.0, high: 1.0 / 0.0 };
+    let mut gap = whole;
+    let mut start = t.first as% f64;
+    let mut last = start;
+    if from <= to {
+        for k in from..to {
+            let e = entry(&order, k);
+            let level = number(&m.level, e);
+            let over = flag(&m.over, e);
+            let along = number(&m.along, e);
+            let next = narrowed(gap, level, over);
+            if next.low < next.high {
+                gap = next;
+            } else {
+                let middle = last + (along - last) / 2.0;
+                add_part(&mut w, &s, i, start, middle, gap)?;
+                w.cuts = w.cuts +% 1;
+                start = middle;
+                gap = narrowed(whole, level, over);
+            }
+            last = along;
+        }
+    }
+    add_part(&mut w, &s, i, start, (t.first +% t.count -% 1) as% f64, gap)
+}
+
+/// The meetings sorted by line and then by the position along it.
+fn sorted(m: &Meetings) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    // Lines have their places one after the other, so the position alone gives this order.
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..m.along.len() {
+        push(&mut keys, order_key(m.along[i]))?;
+    }
+    argsort(&keys)
+}
+
+pub fn layered(s: Strokes) -> Result<Layers, Error> {
+    if s.places.len() > 1000000000000 {
+        return Err(Error::Limit);
+    }
+    let m = meetings(&s)?;
+    let order = sorted(&m)?;
+    let mut w = Work { places: vec_new(), turns: vec_new(), keys: vec_new(), cuts: 0 };
+    let mut at: usize = 0;
+    for i in 0..s.threads.len() {
+        let from = at;
+        let mut left = order.len();
+        while at < order.len() && entry(&m.thread, entry(&order, at)) == i && left > 0
+            decreases left
+        {
+            left = left - 1;
+            at = at +% 1;
+        }
+        divide(&mut w, &s, &m, &order, i, from, at)?;
+    }
+    for i in 0..s.dots.len() {
+        let d = dot_at(&s.dots, i);
+        push(&mut w.keys, d.at.z)?;
+        push(&mut w.turns, Turn { slot: d.slot, stroke: Stroke::Dot(i) })?;
+    }
+    ranked(w)
+}
+
+fn dot_at(all: &[Dot], i: usize) -> Dot {
+    if i < all.len() {
+        all[i]
+    } else {
+        Dot { at: Place { x: 0.0, y: 0.0, z: 0.0 }, reach: 0.0, slot: 0 }
+    }
+}
+
+fn turn_at(all: &[Turn], i: usize) -> Turn {
+    if i < all.len() { all[i] } else { Turn { slot: 0, stroke: Stroke::Dot(0) } }
+}
+
+/// Sort the strokes by slot and depth.
+fn ranked(w: Work) -> Result<Layers, Error>
+    uses alloc
+{
+    let mut own = w;
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..own.keys.len() {
+        push(&mut keys, order_key(number(&own.keys, i)))?;
+    }
+    let by_depth = argsort(&keys)?;
+    let mut slots: Vec<usize> = vec_new();
+    for i in 0..by_depth.len() {
+        push(&mut slots, turn_at(&own.turns, entry(&by_depth, i)).slot)?;
+    }
+    // The sort keeps the order of equal keys.
+    let by_slot = argsort(&slots)?;
+    let mut turns: Vec<Turn> = vec_new();
+    for i in 0..by_slot.len() {
+        push(&mut turns, turn_at(&own.turns, entry(&by_depth, entry(&by_slot, i))))?;
+    }
+    let cuts = own.cuts;
+    let places = mem_replace(&mut own.places, vec_new());
+    Ok(Layers { places: places, turns: turns, cuts: cuts })
+}

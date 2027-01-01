@@ -1,0 +1,74 @@
+use ml_infer::{Alternative, Kind};
+use ml_infer_t::{one_sample, paired, pooled, welch};
+
+#[derive(Copy)]
+enum Which {
+    One,
+    Paired,
+    Welch,
+    Pooled,
+}
+
+fn test(xs: &[f64], ys: &[f64], w: Which, o: Options) -> Result<Test, Error> {
+    match w {
+        Which::One => one_sample(&xs, o),
+        Which::Paired => paired(&xs, &ys, o),
+        Which::Welch => welch(&xs, &ys, o),
+        Which::Pooled => pooled(&xs, &ys, o),
+    }
+}
+
+fn judged(xs: &[f64], ys: &[f64], low: f64, high: f64, w: Which, o: Options) -> Result<
+    Test,
+    Error,
+> {
+    if !(low < high) || !(o.level > 0.5 && o.level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut p = o;
+    p.null = 0.0;
+    p.alternative = Alternative::TwoSided;
+    // Exact, since `level` is between 1/2 and 1.
+    p.level = 2.0 * o.level - 1.0;
+    let mut r = test(&xs, &ys, w, p)?;
+    p.null = low;
+    p.alternative = Alternative::Greater;
+    let above = test(&xs, &ys, w, p)?;
+    p.null = high;
+    p.alternative = Alternative::Less;
+    let below = test(&xs, &ys, w, p)?;
+    // Next to 1 the logarithms still differ when the probabilities do not.
+    let first: bool = above.ln_p >= below.ln_p;
+    let worse = if first { above } else { below };
+    r.kind = Kind::Equivalence;
+    r.statistic = worse.statistic;
+    r.p_value = worse.p_value;
+    r.ln_p = worse.ln_p;
+    r.alternative = worse.alternative;
+    Ok(r)
+}
+
+pub fn equivalent_one_sample(xs: &[f64], low: f64, high: f64, o: Options) -> Result<Test, Error> {
+    judged(&xs, &xs, low, high, Which::One, o)
+}
+
+pub fn equivalent_paired(xs: &[f64], ys: &[f64], low: f64, high: f64, o: Options) -> Result<
+    Test,
+    Error,
+> {
+    judged(&xs, &ys, low, high, Which::Paired, o)
+}
+
+pub fn equivalent_welch(xs: &[f64], ys: &[f64], low: f64, high: f64, o: Options) -> Result<
+    Test,
+    Error,
+> {
+    judged(&xs, &ys, low, high, Which::Welch, o)
+}
+
+pub fn equivalent_pooled(xs: &[f64], ys: &[f64], low: f64, high: f64, o: Options) -> Result<
+    Test,
+    Error,
+> {
+    judged(&xs, &ys, low, high, Which::Pooled, o)
+}

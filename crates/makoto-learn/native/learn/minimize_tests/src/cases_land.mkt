@@ -1,0 +1,358 @@
+use cases_look::{confirm, part, seen};
+use learn_failure::{hushed, refuse};
+use learn_minimize::{Objective, minimize};
+use learn_minimize_block_number::magnitude;
+use learn_minimize_neighbor::lost;
+use ml_error::Error;
+
+pub fn land(kind: u8, a: u128, b: u128) -> Land {
+    Land {
+        kind: kind,
+        a: a,
+        b: b,
+        scale: 0.035,
+        mark: vec_new(),
+        other: vec_new(),
+        fails: false,
+        fail_at: 0,
+        fail: vec_new(),
+        calls: 0,
+    }
+}
+
+fn apart(a: u128, b: u128) -> u128 {
+    if a < b { b - a } else { a - b }
+}
+
+fn nth(x: &[u128], i: usize) -> u128 {
+    if i < x.len() { x[i] } else { 0 }
+}
+
+/// How many coordinates equal `v`.
+fn many(x: &[u128], v: u128) -> u128 {
+    let mut n: u128 = 0;
+    for i in 0..x.len() {
+        if x[i] == v {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// In how many coordinates two points differ.
+fn unlike(x: &[u128], y: &[u128]) -> u128 {
+    let mut n: u128 = 0;
+    for i in 0..x.len() {
+        if x[i] != nth(&y, i) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn same(x: &[u128], y: &[u128]) -> bool {
+    x.len() == y.len() && unlike(&x, &y) == 0
+}
+
+fn ones(x: u128) -> u128 {
+    let mut n: u128 = 0;
+    for i in 0..128u32 {
+        n = n +% ((x >> i) & 1);
+    }
+    n
+}
+
+/// These costs are distinct integers even where they round to the same float.
+fn twist(x: &[u128]) -> u128 {
+    let mut n: u128 = u128::MAX;
+    for i in 0..x.len() {
+        if i > 0 {
+            n = n -% ones(nth(&x, i - 1) ^ x[i]);
+        }
+    }
+    n
+}
+
+/// Every step of six units along one axis climbs a ridge or stays on the plateau. The only better
+/// points are in the distant wells.
+fn barrier(x: &[u128], distance: u128, near: u128) -> u128 {
+    let mut n: usize = 0;
+    let mut d: u128 = 0;
+    for i in 0..x.len() {
+        if x[i] != 60 {
+            n = n +% 1;
+            d = apart(x[i], 60);
+        }
+    }
+    if n == 0 {
+        100
+    } else if n > 1 {
+        200
+    } else if d == distance {
+        1
+    } else if d == 6 {
+        near
+    } else {
+        200
+    }
+}
+
+/// The first local fit goes uphill. Each broad probe measures how many signs disagree with the
+/// direction to the well.
+fn direction(o: &Land, x: &[u128]) -> u128 {
+    if same(&x, &o.mark) {
+        return o.a -% 1;
+    }
+    if same(&x, &o.other) {
+        return o.a;
+    }
+    let mut most: u128 = 0;
+    let mut sum: u128 = 0;
+    let mut broad: usize = 0;
+    let mut wrong: u128 = 0;
+    for i in 0..x.len() {
+        let d: u128 = apart(x[i], nth(&o.other, i));
+        sum = sum +% d;
+        if d > most {
+            most = d;
+        }
+        if d == 32 {
+            broad = broad +% 1;
+        }
+        if apart(x[i], nth(&o.mark, i)) > 16 {
+            wrong = wrong +% 1;
+        }
+    }
+    if most == 64 {
+        o.a +% 80
+    } else if broad == 40 {
+        o.a +% 1 +% wrong
+    } else if sum == 6 {
+        o.a +% 1
+    } else {
+        o.a +% 10
+    }
+}
+
+/// Local probes climb the ridge. Each group has one broad probe that moves all of its coordinates
+/// into the lower well.
+fn groups(x: &[u128], target: u128) -> u128 {
+    let dims: u128 = x.len() as u128;
+    let center: u128 = 1u128 <<% 127;
+    let reached: u128 = many(&x, target);
+    let penalty: u128 = if many(&x, 0) +% many(&x, u128::MAX) == dims {
+        dims
+    } else if many(&x, center) +% reached == dims {
+        0
+    } else {
+        1
+    };
+    1 +% dims -% reached +% penalty
+}
+
+fn gains(x: &[u128], max: u128) -> u128 {
+    let ends: u128 = many(&x, 1) +% many(&x, max);
+    if many(&x, 1u128 <<% 127) == x.len() as u128 {
+        10
+    } else if 1 <= ends && ends <= 3 {
+        10 - ends
+    } else {
+        11
+    }
+}
+
+/// A shallow bowl masks a deeper well along the same direction.
+fn masked(x: &[u128], target: u128, center: u128) -> u128 {
+    let mut all: bool = true;
+    let mut sum: u128 = 2;
+    for i in 0..x.len() {
+        if i % 2 == 0 {
+            let d: u128 = apart(x[i], center);
+            sum = sum +% d *% d;
+            if x[i] != target {
+                all = false;
+            }
+        }
+    }
+    if all { 1 } else { sum }
+}
+
+fn corner(x: &[u128]) -> u128 {
+    let still: u128 = many(&x, 40_000);
+    let outer: u128 = many(&x, 0) +% many(&x, 80_000);
+    let near: u128 = many(&x, 36_000) +% many(&x, 44_000);
+    if still == 132 {
+        10_000
+    } else if outer == 132 {
+        11_000
+    } else if near == 1 && still == 131 {
+        9_990
+    } else if many(&x, 4_000) +% many(&x, 76_000) > 0 {
+        11_000 +% many(&x, 4_000)
+    } else {
+        10_100
+    }
+}
+
+/// `other` holds the cost of the middle `b` of the box, the cost with one coordinate at 0 and with
+/// one at the end `a`, the cost with 2 to 6 coordinates at an end, which falls by one with each
+/// coordinate, with 7 of them, and of all other points. In place of a cost, 0 selects that of the
+/// other points.
+fn ends(o: &Land, x: &[u128]) -> u128 {
+    let zeros: u128 = many(&x, 0);
+    let n: u128 = zeros +% many(&x, o.a);
+    let rest: u128 = nth(&o.other, 5);
+    let c: u128 = if many(&x, o.b) == x.len() as u128 {
+        nth(&o.other, 0)
+    } else if n == 1 {
+        if zeros > 0 { nth(&o.other, 1) } else { nth(&o.other, 2) }
+    } else if 2 <= n && n <= 6 && nth(&o.other, 3) > 0 {
+        nth(&o.other, 3) -% n
+    } else if n == 7 {
+        nth(&o.other, 4)
+    } else {
+        rest
+    };
+    if c == 0 { rest } else { c }
+}
+
+fn fine(o: &Land, x: &[u128]) -> u128 {
+    let changed: u128 = unlike(&x, &o.mark);
+    if changed == 0 {
+        return o.a;
+    }
+    if changed > 1 {
+        return o.a +% 100;
+    }
+    let mut place: usize = 0;
+    for i in 0..x.len() {
+        if x[i] != nth(&o.mark, i) {
+            place = i;
+        }
+    }
+    o.a +% 10 +% ((place % 4) as u128)
+}
+
+fn projected(o: &Land, x: &[u128]) -> u128 {
+    let center: u128 = 1u128 <<% 127;
+    let base: u128 = o.a;
+    let mut moved: usize = 0;
+    let mut end: bool = false;
+    for i in 0..x.len() {
+        if i % 2 == 0 {
+            if x[i] != center {
+                moved = moved +% 1;
+            }
+            if x[i] == 1 || x[i] == u128::MAX {
+                end = true;
+            }
+        }
+    }
+    let first: u128 = nth(&x, 0);
+    if moved == 0 {
+        base
+    } else if moved == 1 && end {
+        // Broad steps of one axis are rough, unlike the first probes.
+        base +% (if many(&x, 1) > 0 { 10 } else { 20 })
+    } else if moved == 320 && apart(first, center) == part(magnitude(u128::MAX), o.scale) {
+        // The balanced rows distinguish just one useful sign.
+        base +% (if first > center { 2 } else { 3 })
+    } else if moved > 8 && first > center && first != u128::MAX {
+        base -% 1
+    } else {
+        base +% 1
+    }
+}
+
+/// The sum is steep and the differences are shallow, so every step along an axis climbs a wall.
+fn valley(x: &[u128], span: u128) -> u128 {
+    let mut sum: u128 = 0;
+    let mut squares: u128 = 0;
+    for i in 0..x.len() {
+        let center: u128 = span / 5 *% (((i % 4) as u128) + 1);
+        // Two's complement in place of a signed number.
+        let v: u128 = (x[i] >> 24) -% (center >> 24);
+        sum = sum +% v;
+        squares = squares +% v *% v;
+    }
+    64 *% sum *% sum +% squares
+}
+
+fn noise(x: &[u128]) -> u128 {
+    let mut h: u128 = 7;
+    for i in 0..x.len() {
+        let v: u128 = x[i];
+        h = (h ^ v ^ (v >> 64)) *% 0x2545_f491_4f6c_dd1d_9e37_79b9 ^ (h >> 61);
+    }
+    h >> 1
+}
+
+pub fn height(o: &Land, x: &[u128]) -> u128 {
+    if o.kind == 0 {
+        0
+    } else if o.kind == TWIST {
+        twist(&x)
+    } else if o.kind == TRIGGER {
+        if same(&x, &o.mark) { o.a } else { o.b }
+    } else if o.kind == BARRIER {
+        barrier(&x, o.a, o.b)
+    } else if o.kind == DIRECTION {
+        direction(&o, &x)
+    } else if o.kind == GROUPS {
+        groups(&x, o.a)
+    } else if o.kind == GAINS {
+        gains(&x, o.a)
+    } else {
+        later(&o, &x)
+    }
+}
+
+fn later(o: &Land, x: &[u128]) -> u128 {
+    if o.kind == MASKED {
+        masked(&x, o.a, o.b)
+    } else if o.kind == CORNER {
+        corner(&x)
+    } else if o.kind == ENDS {
+        ends(&o, &x)
+    } else if o.kind == FINE {
+        fine(&o, &x)
+    } else if o.kind == PROJECTED {
+        projected(&o, &x)
+    } else if o.kind == UPHILL {
+        let y: u128 = projected(&o, &x);
+        if y < o.a { o.a +% 1 } else { y }
+    } else if o.kind == VALLEY {
+        valley(&x, o.a)
+    } else {
+        o.a +% noise(&x)
+    }
+}
+
+impl Objective for Land {
+    fn measure(&mut self, x: &[u128]) -> Result<u128, Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        if self.calls == self.fail_at || self.fails && same(&x, &self.mark) {
+            return Err(hushed(refuse(Error::Domain, &self.fail)));
+        }
+        Ok(height(&self, &x))
+    }
+}
+
+pub fn explore(
+    r: &mut Report,
+    spans: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    o: &mut Land,
+) -> Result<Look, Failure> {
+    let before: usize = o.calls;
+    let end = minimize(&spans, budget, at_most, &mut o)?;
+    let m = seen(end);
+    if budget == 0 {
+        return Err(lost());
+    }
+    confirm(&mut r, &m, &spans, budget, o.calls -% before);
+    Ok(m)
+}

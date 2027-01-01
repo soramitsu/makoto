@@ -1,0 +1,1152 @@
+use cmd_order::{same, sorted};
+use cmd_utf8::valid;
+use cmd_value::{
+    after,
+    contents,
+    count,
+    float_bits,
+    put_bool,
+    put_bytes,
+    put_float,
+    put_int,
+    put_key,
+    put_list,
+    put_map,
+    put_null,
+    put_number,
+    put_text,
+    put_uint,
+    signed,
+    tag,
+    unsigned,
+};
+use ml_text::{equal, is_digit};
+use ml_vec::{extend, pop, push};
+
+/// Lists and maps around a value, that one included, before `serde_json` gives up.
+const DEEP: usize = 128;
+const NOWHERE: Span = Span { start: 0, end: 0 };
+
+/// A list or map whose entries are being read.
+#[derive(Copy)]
+struct Open {
+    node: usize,
+    map: bool,
+}
+
+/// Where the next value stands, and its key in a map.
+#[derive(Copy)]
+struct Place {
+    at: usize,
+    key: Span,
+}
+
+fn no(reason: Reason, at: usize) -> Refusal {
+    Refusal { reason: reason, at: at, back: 0 }
+}
+
+/// A refusal at the byte that comes next, which its position counts.
+fn next(s: &[u8], reason: Reason, at: usize) -> Refusal {
+    no(reason, if at < s.len() { at + 1 } else { s.len() })
+}
+
+fn full() -> Refusal {
+    no(Reason::Memory, 0)
+}
+
+/// The first byte that is not blank.
+fn skip(s: &[u8], at: usize) -> usize
+    requires at <= s.len()
+    ensures at <= result && result <= s.len()
+{
+    for i in at..s.len() {
+        let c = s[i];
+        if c != 32 && c != 10 && c != 9 && c != 13 {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn keep<T>(v: &mut Vec<T>, x: T) -> Result<(), Refusal>
+    uses alloc
+{
+    let done = push(&mut v, x);
+    match done {
+        Ok(_) => Ok(()),
+        Err(_) => Err(full()),
+    }
+}
+
+pub fn parse(s: &[u8], most: usize) -> Result<Value, Refusal> {
+    whole(&s, most, false)
+}
+
+pub fn parse_any(s: &[u8], most: usize) -> Result<Value, Refusal> {
+    whole(&s, most, true)
+}
+
+/// Read one text. With `any` a number can lie outside the range of an `f64`.
+fn whole(s: &[u8], most: usize, any: bool) -> Result<Value, Refusal>
+    uses alloc
+    ensures most == 0 ==> is_err(result)
+{
+    if most == 0 {
+        return Err(no(Reason::Count, 0));
+    }
+    // The parts of the result are separate, because the interpreter copies a field to lend it.
+    let mut bytes: Vec<u8> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut open: Vec<Open> = vec_new();
+    let mut key: Option<Span> = None;
+    advance(&s, most, any, &mut bytes, &mut nodes, &mut open, &mut key)?;
+    Ok(Value { bytes: bytes, nodes: nodes })
+}
+
+/// Read values until the text ends or has an error. `key` is that of an entry without a value.
+fn advance(
+    s: &[u8],
+    most: usize,
+    any: bool,
+    bytes: &mut Vec<u8>,
+    nodes: &mut Vec<Node>,
+    open: &mut Vec<Open>,
+    key: &mut Option<Span>,
+) -> Result<(), Refusal>
+    uses alloc
+{
+    let mut place = Place { at: 0, key: NOWHERE };
+    for read in 0..most {
+        let end = value(&s, place, any, &mut bytes, &mut nodes, &mut open)?;
+        key = None;
+        let following = follow(&s, end, &mut bytes, &mut nodes, &mut open, &mut key)?;
+        match following {
+            Some(x) => {
+                place = x;
+            }
+            None => {
+                return Ok(());
+            }
+        }
+    }
+    Err(no(Reason::Count, 0))
+}
+
+pub fn start(s: &[u8], most: usize) -> Start {
+    let mut bytes: Vec<u8> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut key: Option<Span> = None;
+    let mut around: Vec<usize> = vec_new();
+    if most > 0 {
+        let mut open: Vec<Open> = vec_new();
+        // The caller knows the error already.
+        let done = advance(&s, most, false, &mut bytes, &mut nodes, &mut open, &mut key);
+        for i in 0..open.len() {
+            let kept = push(&mut around, open[i].node);
+        }
+    }
+    Start { value: Value { bytes: bytes, nodes: nodes }, open: around, key: key }
+}
+
+/// Read a value or the head of a list or map, and the end of an empty one is left for `follow`.
+fn value(
+    s: &[u8],
+    place: Place,
+    any: bool,
+    bytes: &mut Vec<u8>,
+    nodes: &mut Vec<Node>,
+    open: &mut Vec<Open>,
+) -> Result<usize, Refusal>
+    uses alloc
+{
+    if place.at > s.len() {
+        return Err(no(Reason::EndInValue, s.len()));
+    }
+    let at = skip(&s, place.at);
+    if at == s.len() {
+        return Err(no(Reason::EndInValue, at));
+    }
+    let c = s[at];
+    let index = nodes.len();
+    let mut node = Node { tag: 0, key: place.key, at: NOWHERE, count: 0, next: index +% 1 };
+    if c == 91 || c == 123 {
+        if open.len() >= DEEP - 1 {
+            return Err(next(&s, Reason::Depth, at));
+        }
+        node.tag = if c == 91 { 7 } else { 8 };
+        keep(&mut nodes, node)?;
+        keep(&mut open, Open { node: index, map: c == 123 })?;
+        return Ok(at + 1);
+    }
+    let start = bytes.len();
+    let mut end = at;
+    if c == 34 {
+        node.tag = 6;
+        end = string(&s, at + 1, &mut bytes)?;
+    } else if c == 45 || is_digit(c) {
+        let n = number(&s, at, any)?;
+        node.tag = n.tag;
+        end = n.end;
+        spell(&s, at, n, &mut bytes)?;
+    } else {
+        let w = word(&s, at)?;
+        node.tag = w.tag;
+        end = w.end;
+    }
+    node.at = Span { start: start, end: bytes.len() };
+    keep(&mut nodes, node)?;
+    Ok(end)
+}
+
+/// Find the value after the one that ends at `end`, and close the finished lists and maps on the
+/// way. There is none at the end of the text.
+fn follow(
+    s: &[u8],
+    end: usize,
+    bytes: &mut Vec<u8>,
+    nodes: &mut Vec<Node>,
+    open: &mut Vec<Open>,
+    key: &mut Option<Span>,
+) -> Result<Option<Place>, Refusal>
+    uses alloc
+{
+    let mut at = end;
+    for depth in 0..DEEP + 1 {
+        if at > s.len() {
+            return Err(no(Reason::EndInValue, s.len()));
+        }
+        at = skip(&s, at);
+        let top = pop(&mut open);
+        let mut around = match top {
+            Some(x) => x,
+            None => {
+                return if at == s.len() { Ok(None) } else { Err(next(&s, Reason::Trailing, at)) };
+            }
+        };
+        let first = first(&nodes, around.node);
+        let found = entry(&s, at, around.map, first);
+        let more = match found {
+            Ok(x) => x,
+            Err(e) => {
+                keep(&mut open, around)?;
+                return Err(e);
+            }
+        };
+        match more {
+            Some(from) => {
+                keep(&mut open, around)?;
+                let place = keyed(&s, from, around.map, &mut bytes, &mut key)?;
+                grow(&mut nodes, around.node);
+                return Ok(Some(place));
+            }
+            None => {
+                let last = nodes.len();
+                close(&mut nodes, around.node, last);
+                at = at +% 1;
+            }
+        }
+    }
+    Err(no(Reason::Depth, 0))
+}
+
+fn first(nodes: &[Node], k: usize) -> bool {
+    k < nodes.len() && nodes[k].count == 0
+}
+
+fn grow(nodes: &mut [Node], k: usize) {
+    if k < nodes.len() {
+        nodes[k].count = nodes[k].count +% 1;
+    }
+}
+
+fn close(nodes: &mut [Node], k: usize, end: usize) {
+    if k < nodes.len() {
+        nodes[k].next = end;
+    }
+}
+
+/// Where the next entry of a list or map starts, or none at its end.
+fn entry(s: &[u8], at: usize, map: bool, first: bool) -> Result<Option<usize>, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(x) => match x {
+            Some(i) => i < s.len(),
+            None => true,
+        },
+        Err(_) => true,
+    }
+{
+    if at == s.len() {
+        return Err(no(if map { Reason::EndInMap } else { Reason::EndInList }, at));
+    }
+    let end: u8 = if map { 125 } else { 93 };
+    if s[at] == end {
+        return Ok(None);
+    }
+    if first {
+        return Ok(Some(at));
+    }
+    if s[at] != 44 {
+        return Err(next(&s, if map { Reason::MapComma } else { Reason::ListComma }, at));
+    }
+    let from = skip(&s, at + 1);
+    if from == s.len() {
+        return Err(no(Reason::EndInValue, from));
+    }
+    if s[from] == end {
+        return Err(next(&s, Reason::TrailingComma, from));
+    }
+    Ok(Some(from))
+}
+
+/// Read the key of an entry of a map, and the colon after it.
+fn keyed(s: &[u8], at: usize, map: bool, bytes: &mut Vec<u8>, pending: &mut Option<Span>) -> Result<
+    Place,
+    Refusal,
+>
+    uses alloc
+{
+    if !map || at >= s.len() {
+        return Ok(Place { at: at, key: NOWHERE });
+    }
+    if s[at] != 34 {
+        return Err(next(&s, Reason::Key, at));
+    }
+    let start = bytes.len();
+    let end = string(&s, at + 1, &mut bytes)?;
+    let key = Span { start: start, end: bytes.len() };
+    pending = Some(key);
+    let colon = skip(&s, within(end, s.len()));
+    if colon == s.len() {
+        return Err(no(Reason::EndInMap, colon));
+    }
+    if s[colon] != 58 {
+        return Err(next(&s, Reason::Colon, colon));
+    }
+    Ok(Place { at: colon + 1, key: key })
+}
+
+/// A value without contents of its own.
+#[derive(Copy)]
+struct Word {
+    tag: u8,
+    end: usize,
+}
+
+fn word(s: &[u8], at: usize) -> Result<Word, Refusal>
+    requires at < s.len()
+{
+    let c = s[at];
+    if c == 110 {
+        let end = letters(&s, at + 1, "ull")?;
+        return Ok(Word { tag: 0, end: end });
+    }
+    if c == 102 {
+        let end = letters(&s, at + 1, "alse")?;
+        return Ok(Word { tag: 1, end: end });
+    }
+    if c == 116 {
+        let end = letters(&s, at + 1, "rue")?;
+        return Ok(Word { tag: 2, end: end });
+    }
+    Err(next(&s, Reason::Something, at))
+}
+
+fn letters(s: &[u8], from: usize, rest: &[u8]) -> Result<usize, Refusal>
+    requires from <= s.len()
+{
+    let mut at: usize = from;
+    for i in 0..rest.len()
+        invariant at <= s.len()
+    {
+        if at == s.len() {
+            return Err(no(Reason::EndInValue, at));
+        }
+        let c = s[at];
+        at = at + 1;
+        if c != rest[i] {
+            return Err(no(Reason::Word, at));
+        }
+    }
+    Ok(at)
+}
+
+/// Read a string whose opening quote stands before `from` and append its text. The result is the
+/// offset after the closing quote.
+fn string(s: &[u8], from: usize, out: &mut Vec<u8>) -> Result<usize, Refusal>
+    uses alloc
+    requires from <= s.len()
+{
+    let start = out.len();
+    let mut at: usize = from;
+    for part in 0..usize::MAX
+        invariant at <= s.len()
+    {
+        let run = plain(&s, at);
+        append(&mut out, &s[at..run])?;
+        if run == s.len() {
+            break;
+        }
+        let c = s[run];
+        if c == 34 {
+            check(&out, start, run + 1)?;
+            return Ok(run + 1);
+        }
+        if c != 92 {
+            return Err(no(Reason::Control, run + 1));
+        }
+        let end = escape(&s, run + 1, &mut out)?;
+        at = within(end, s.len());
+    }
+    Err(no(Reason::EndInText, s.len()))
+}
+
+fn within(at: usize, n: usize) -> usize
+    ensures result <= n
+{
+    if at < n { at } else { n }
+}
+
+/// The first byte from `at` on that a string cannot hold as it is.
+fn plain(s: &[u8], at: usize) -> usize
+    requires at <= s.len()
+    ensures at <= result && result <= s.len()
+{
+    for i in at..s.len() {
+        let c = s[i];
+        if c < 32 || c == 34 || c == 92 {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn append(out: &mut Vec<u8>, s: &[u8]) -> Result<(), Refusal>
+    uses alloc
+{
+    let done = extend(&mut out, &s);
+    match done {
+        Ok(_) => Ok(()),
+        Err(_) => Err(full()),
+    }
+}
+
+/// Refuse text that is not UTF-8. `end` is the offset after its closing quote.
+fn check(out: &[u8], start: usize, end: usize) -> Result<(), Refusal> {
+    if start > out.len() {
+        return Ok(());
+    }
+    let good = valid(&out[start..out.len()]);
+    let n: usize = out.len() - start;
+    if good < n {
+        return Err(Refusal { reason: Reason::Unicode, at: end, back: n - good });
+    }
+    Ok(())
+}
+
+/// Read the escape whose backslash stands before `at`.
+fn escape(s: &[u8], at: usize, out: &mut Vec<u8>) -> Result<usize, Refusal>
+    uses alloc
+    requires at <= s.len()
+{
+    if at == s.len() {
+        return Err(no(Reason::EndInText, at));
+    }
+    let c = s[at];
+    if c == 117 {
+        return unicode(&s, at + 1, &mut out);
+    }
+    let plain: u8 = match c {
+        34 => 34,
+        92 => 92,
+        47 => 47,
+        98 => 8,
+        102 => 12,
+        110 => 10,
+        114 => 13,
+        116 => 9,
+        _ => {
+            return Err(no(Reason::Escape, at + 1));
+        }
+    };
+    keep(&mut out, plain)?;
+    Ok(at + 1)
+}
+
+fn unicode(s: &[u8], at: usize, out: &mut Vec<u8>) -> Result<usize, Refusal>
+    uses alloc
+    requires at <= s.len()
+{
+    let a = hex(&s, at)?;
+    let end: usize = at + 4;
+    if 0xdc00 <= a && a <= 0xdfff {
+        return Err(no(Reason::Surrogate, end));
+    }
+    if a < 0xd800 || a > 0xdbff {
+        character(a, &mut out)?;
+        return Ok(end);
+    }
+    // The first half of a pair needs the second.
+    let from = expect(&s, end, 92)?;
+    let low = expect(&s, from, 117)?;
+    let b = hex(&s, low)?;
+    if b < 0xdc00 || b > 0xdfff {
+        return Err(no(Reason::Surrogate, low + 4));
+    }
+    character(0x10000 + ((a - 0xd800) * 1024) + (b - 0xdc00), &mut out)?;
+    Ok(low + 4)
+}
+
+fn expect(s: &[u8], at: usize, c: u8) -> Result<usize, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(i) => i == at + 1 && i <= s.len(),
+        Err(_) => true,
+    }
+{
+    if at == s.len() {
+        return Err(no(Reason::EndInText, at));
+    }
+    if s[at] != c {
+        return Err(no(Reason::HexEnd, at + 1));
+    }
+    Ok(at + 1)
+}
+
+/// The value of four hexadecimal digits.
+fn hex(s: &[u8], at: usize) -> Result<u32, Refusal>
+    requires at <= s.len()
+    ensures match result {
+        Ok(n) => n <= 0xffff && at + 4 <= s.len(),
+        Err(_) => true,
+    }
+{
+    if s.len() - at < 4 {
+        return Err(no(Reason::EndInText, s.len()));
+    }
+    let mut n: u32 = 0;
+    for i in 0..4usize {
+        let d = nibble(s[at + i]);
+        if d > 15 {
+            return Err(no(Reason::Escape, at + 4));
+        }
+        n = (n % 4096) * 16 + d;
+    }
+    if n > 0xffff {
+        return Err(no(Reason::Escape, at + 4));
+    }
+    Ok(n)
+}
+
+fn nibble(c: u8) -> u32
+    ensures result <= 16
+{
+    if 48 <= c && c <= 57 {
+        return (c - 48) as u32;
+    }
+    if 97 <= c && c <= 102 {
+        return (c - 87) as u32;
+    }
+    if 65 <= c && c <= 70 {
+        return (c - 55) as u32;
+    }
+    16
+}
+
+/// Append the character `n` in UTF-8.
+fn character(n: u32, out: &mut Vec<u8>) -> Result<(), Refusal>
+    uses alloc
+{
+    if n < 0x80 {
+        return keep_byte(&mut out, n);
+    }
+    if n < 0x800 {
+        keep_byte(&mut out, 0xc0 | (n / 64))?;
+    } else {
+        if n < 0x10000 {
+            keep_byte(&mut out, 0xe0 | (n / 4096))?;
+        } else {
+            keep_byte(&mut out, 0xf0 | (n / 262144))?;
+            keep_byte(&mut out, 0x80 | (n / 4096 % 64))?;
+        }
+        keep_byte(&mut out, 0x80 | (n / 64 % 64))?;
+    }
+    keep_byte(&mut out, 0x80 | (n % 64))
+}
+
+fn keep_byte(out: &mut Vec<u8>, n: u32) -> Result<(), Refusal>
+    uses alloc
+{
+    keep(&mut out, (n % 256) as u8)
+}
+
+/// A number: tag 4 or 3 with its magnitude, or tag 10.
+#[derive(Copy)]
+struct Number {
+    tag: u8,
+    size: u64,
+    end: usize,
+}
+
+/// The digits of a number so far. `size` holds the first ones, as many as fit, and the value is
+/// `size` times ten to the power `exponent`. `cut` tells that some did not fit.
+#[derive(Copy)]
+struct Digits {
+    size: u64,
+    exponent: i64,
+    cut: bool,
+    end: usize,
+}
+
+/// Append what a node keeps of a number.
+fn spell(s: &[u8], at: usize, n: Number, out: &mut Vec<u8>) -> Result<(), Refusal>
+    uses alloc
+{
+    if n.tag == 10 {
+        if at > n.end || n.end > s.len() {
+            return Ok(());
+        }
+        return append(&mut out, &s[at..n.end]);
+    }
+    let mut rest: u64 = if n.tag == 3 { 0 -% n.size } else { n.size };
+    for i in 0..8usize {
+        keep(&mut out, (rest % 256) as u8)?;
+        rest = rest / 256;
+    }
+    Ok(())
+}
+
+fn number(s: &[u8], at: usize, any: bool) -> Result<Number, Refusal>
+    requires at < s.len()
+{
+    let minus = s[at] == 45;
+    let from: usize = if minus { at + 1 } else { at };
+    if from == s.len() {
+        return Err(no(Reason::EndInValue, from));
+    }
+    if !is_digit(s[from]) {
+        return Err(no(Reason::Number, from + 1));
+    }
+    let whole = digits(&s, from, Digits { size: 0, exponent: 0, cut: false, end: from }, 0);
+    if s[from] == 48 && whole.end > from + 1 {
+        return Err(next(&s, Reason::Number, from + 1));
+    }
+    let end = whole.end;
+    if end < s.len() && (s[end] == 46 || s[end] == 101 || s[end] == 69) {
+        let done = fraction(&s, end, whole, any)?;
+        return Ok(Number { tag: 10, size: 0, end: done });
+    }
+    if whole.cut {
+        finite(whole, any)?;
+        return Ok(Number { tag: 10, size: 0, end: end });
+    }
+    if !minus {
+        return Ok(Number { tag: 4, size: whole.size, end: end });
+    }
+    // Minus zero is a float, as is an integer below the range.
+    if whole.size == 0 || whole.size > 9223372036854775808 {
+        return Ok(Number { tag: 10, size: 0, end: end });
+    }
+    Ok(Number { tag: 3, size: whole.size, end: end })
+}
+
+/// Read digits from `at` on. Each one adds `step` to the exponent, and one that is dropped adds
+/// one more.
+fn digits(s: &[u8], at: usize, start: Digits, step: i64) -> Digits
+    requires at <= s.len()
+    ensures at <= result.end && result.end <= s.len()
+{
+    let mut x = start;
+    for i in at..s.len() {
+        if !is_digit(s[i]) {
+            x.end = i;
+            return x;
+        }
+        let d: u64 = (s[i] - 48) as u64;
+        if x.cut || x.size > (u64::MAX - d) / 10 {
+            x.cut = true;
+            x.exponent = x.exponent +% 1;
+        } else {
+            x.size = x.size *% 10 +% d;
+        }
+        x.exponent = x.exponent +% step;
+    }
+    x.end = s.len();
+    x
+}
+
+/// Read the rest of a number from its point or `e` on.
+fn fraction(s: &[u8], at: usize, whole: Digits, any: bool) -> Result<usize, Refusal>
+    requires at < s.len()
+{
+    let mut x = whole;
+    x.end = at;
+    if s[at] == 46 {
+        x = after_point(&s, at + 1, whole)?;
+    }
+    let end = x.end;
+    if end < s.len() && (s[end] == 101 || s[end] == 69) {
+        return exponent(&s, end + 1, x, any);
+    }
+    finite(x, any)?;
+    Ok(end)
+}
+
+fn after_point(s: &[u8], at: usize, whole: Digits) -> Result<Digits, Refusal>
+    requires at <= s.len()
+{
+    let mut from = whole;
+    from.cut = false;
+    let x = digits(&s, at, from, -1);
+    if x.end == at {
+        if at == s.len() {
+            return Err(no(Reason::EndInValue, at));
+        }
+        return Err(next(&s, Reason::Number, at));
+    }
+    Ok(x)
+}
+
+fn exponent(s: &[u8], at: usize, x: Digits, any: bool) -> Result<usize, Refusal>
+    requires at <= s.len()
+{
+    let minus = at < s.len() && s[at] == 45;
+    let from: usize = if at < s.len() && (s[at] == 43 || s[at] == 45) { at + 1 } else { at };
+    if from == s.len() {
+        return Err(no(Reason::EndInValue, from));
+    }
+    if !is_digit(s[from]) {
+        return Err(no(Reason::Number, from + 1));
+    }
+    let mut n: i64 = 0;
+    for i in from..s.len()
+        invariant 0 <= n && n <= 2147483647
+    {
+        if !is_digit(s[i]) {
+            return scaled(x, minus, n, any, i);
+        }
+        n = n * 10 + (s[i] - 48) as i64;
+        if n > 2147483647 {
+            if x.size != 0 && !minus && !any {
+                return Err(no(Reason::Range, i + 1));
+            }
+            // The value is zero or of no interest, however many digits follow.
+            return Ok(run_end(&s, i));
+        }
+    }
+    scaled(x, minus, n, any, s.len())
+}
+
+fn scaled(x: Digits, minus: bool, n: i64, any: bool, end: usize) -> Result<usize, Refusal> {
+    let mut y = x;
+    y.exponent = if minus { x.exponent -% n } else { x.exponent +% n };
+    y.end = end;
+    finite(y, any)?;
+    Ok(end)
+}
+
+/// The end of the digits from `at` on.
+fn run_end(s: &[u8], at: usize) -> usize
+    requires at <= s.len()
+    ensures result <= s.len()
+{
+    for i in at..s.len() {
+        if !is_digit(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// The doubles nearest to 10^288 up to 10^308, as integers of 53 bits and powers of two.
+const TENS: [u64; 21] = [
+    7394076163542342,
+    4621297602213964,
+    5776622002767455,
+    7220777503459318,
+    4512985939662074,
+    5641232424577592,
+    7051540530721991,
+    8814425663402488,
+    5509016039626555,
+    6886270049533194,
+    8607837561916492,
+    5379898476197808,
+    6724873095247260,
+    8406091369059075,
+    5253807105661922,
+    6567258882077402,
+    8209073602596752,
+    5130671001622970,
+    6413338752028713,
+    8016673440035891,
+    5010420900022432,
+];
+const TWOS: [u32; 21] = [
+    904,
+    908,
+    911,
+    914,
+    918,
+    921,
+    924,
+    927,
+    931,
+    934,
+    937,
+    941,
+    944,
+    947,
+    951,
+    954,
+    957,
+    961,
+    964,
+    967,
+    971,
+];
+
+/// Refuse a number whose nearest double would be infinite. This follows `serde_json`, which
+/// multiplies the rounded digits by a rounded power of ten. `any` takes every number.
+fn finite(x: Digits, any: bool) -> Result<(), Refusal> {
+    if any || x.size == 0 || x.exponent < 288 {
+        return Ok(());
+    }
+    if x.exponent > 308 || overflows(x.size, (x.exponent - 288) as usize) {
+        return Err(no(Reason::Range, x.end));
+    }
+    Ok(())
+}
+
+/// Whether `size` times the power of ten number `k` rounds to infinity.
+fn overflows(size: u64, k: usize) -> bool
+    requires k <= 20
+{
+    // The nearest double of `size` is `m` times two to the power `e`, with ties to even.
+    let mut m: u64 = size;
+    let mut e: u32 = 0;
+    let mut odd = false;
+    let mut rest = false;
+    for i in 0..11u32
+        invariant e <= i
+    {
+        if m < 9007199254740992 {
+            break;
+        }
+        rest = rest || odd;
+        odd = m % 2 == 1;
+        m = m / 2;
+        e = e + 1;
+    }
+    if odd && (rest || m % 2 == 1) {
+        m = m +% 1;
+    }
+    // The limit is 2^1024 - 2^970, halfway between the largest double and the next power of two.
+    let p: u128 = (m as u128) *% (TENS[k] as u128);
+    let two: u32 = e + TWOS[k];
+    if two > 970 {
+        return p > (18014398509481983u128 >> ((two - 970) % 64));
+    }
+    p >= (18014398509481983u128 <<% ((970 - two) % 128))
+}
+
+fn reason(why: Reason, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match why {
+        Reason::EndInList => b.text("EOF while parsing a list"),
+        Reason::EndInMap => b.text("EOF while parsing an object"),
+        Reason::EndInText => b.text("EOF while parsing a string"),
+        Reason::EndInValue => b.text("EOF while parsing a value"),
+        Reason::Colon => b.text("expected `:`"),
+        Reason::ListComma => b.text("expected `,` or `]`"),
+        Reason::MapComma => b.text("expected `,` or `}`"),
+        Reason::Word => b.text("expected ident"),
+        Reason::Something => b.text("expected value"),
+        Reason::Escape => b.text("invalid escape"),
+        Reason::Number => b.text("invalid number"),
+        Reason::Range => b.text("number out of range"),
+        _ => late(why, &mut b),
+    }
+}
+
+/// The other half of `reason`.
+fn late(why: Reason, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match why {
+        Reason::Unicode => b.text("invalid unicode code point"),
+        Reason::Control => {
+            b.text("control character (\\u0000-\\u001F) found while parsing a string")
+        }
+        Reason::Key => b.text("key must be a string"),
+        Reason::Surrogate => b.text("lone leading surrogate in hex escape"),
+        Reason::TrailingComma => b.text("trailing comma"),
+        Reason::Trailing => b.text("trailing characters"),
+        Reason::HexEnd => b.text("unexpected end of hex escape"),
+        Reason::Depth => b.text("recursion limit exceeded"),
+        Reason::Count => b.text("too many values"),
+        _ => b.text("out of memory"),
+    }
+}
+
+pub fn explain(s: &[u8], why: Refusal, b: &mut Buffer) {
+    reason(why.reason, &mut b);
+    spot(&s, why.at, why.back, &mut b);
+}
+
+pub fn place(s: &[u8], at: usize, b: &mut Buffer) {
+    spot(&s, at, 0, &mut b);
+}
+
+fn spot(s: &[u8], at: usize, back: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let end: usize = if at < s.len() { at } else { s.len() };
+    let mut line: u64 = 1;
+    let mut start: usize = 0;
+    for i in 0..end
+        invariant start <= i
+        invariant end <= s.len()
+    {
+        if s[i] == 10 {
+            line = line +% 1;
+            start = i + 1;
+        }
+    }
+    let column: usize = end - start;
+    b.text(" at line ");
+    b.uint(line);
+    b.text(" column ");
+    b.uint((if column > back { column - back } else { 0 }) as u64);
+}
+
+pub fn member(v: &Value, k: usize, key: &[u8]) -> Option<usize> {
+    if tag(&v, k) != 8 {
+        return None;
+    }
+    let mut found: Option<usize> = None;
+    let mut i = k +% 1;
+    for entry in 0..count(&v, k)
+        invariant match found {
+            Some(x) => x < v.nodes.len(),
+            None => true,
+        }
+    {
+        if i < v.nodes.len() && named(&v, i, &key) {
+            found = Some(i);
+        }
+        i = after(&v, i);
+    }
+    found
+}
+
+/// Whether node `k` is an entry with the key `key`.
+fn named(v: &Value, k: usize, key: &[u8]) -> bool {
+    if k >= v.nodes.len() {
+        return false;
+    }
+    let x = v.nodes[k].key;
+    x.start <= x.end && x.end <= v.bytes.len() && equal(&v.bytes[x.start..x.end], &key)
+}
+
+/// A value that still has to be written, after its key or without one.
+#[derive(Copy)]
+struct Task {
+    node: usize,
+    keyed: bool,
+}
+
+pub fn put(v: &Value, k: usize, b: &mut Buffer) {
+    let mut left: Vec<Task> = vec_new();
+    add(&mut left, Task { node: k, keyed: false }, &mut b);
+    for written in 0..usize::MAX
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let next = pop(&mut left);
+        match next {
+            None => {
+                return;
+            }
+            Some(x) => {
+                if x.keyed {
+                    key(&v, x.node, &mut b);
+                }
+                let t = tag(&v, x.node);
+                if t == 7 || t == 8 {
+                    entries(&v, x.node, t == 8, &mut b, &mut left);
+                } else {
+                    leaf(&v, x.node, t, &mut b);
+                }
+            }
+        }
+    }
+}
+
+/// A refused reservation marks the message, so that it is not sent.
+fn add(left: &mut Vec<Task>, x: Task, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let done = push(&mut left, x);
+    match done {
+        Ok(_) => {}
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+fn key(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if k < v.nodes.len() {
+        let x = v.nodes[k].key;
+        if x.start <= x.end && x.end <= v.bytes.len() {
+            put_key(&mut b, &v.bytes[x.start..x.end]);
+        }
+    }
+}
+
+fn leaf(v: &Value, k: usize, t: u8, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if t == 1 || t == 2 {
+        put_bool(&mut b, t == 2);
+        return;
+    }
+    if t == 3 {
+        match signed(&v, k) {
+            Some(n) => {
+                put_int(&mut b, n);
+            }
+            None => {}
+        }
+        return;
+    }
+    if t == 4 {
+        match unsigned(&v, k) {
+            Some(n) => {
+                put_uint(&mut b, n);
+            }
+            None => {}
+        }
+        return;
+    }
+    if t == 5 {
+        match float_bits(&v, k) {
+            Some(bits) => {
+                put_float(&mut b, bits);
+            }
+            None => {}
+        }
+        return;
+    }
+    let x = match contents(&v, k) {
+        Some(x) => x,
+        None => {
+            put_null(&mut b);
+            return;
+        }
+    };
+    if t == 6 {
+        put_text(&mut b, &v.bytes[x.start..x.end]);
+    } else if t == 9 {
+        put_bytes(&mut b, &v.bytes[x.start..x.end]);
+    } else {
+        put_number(&mut b, &v.bytes[x.start..x.end]);
+    }
+}
+
+/// Write the head of a list or map and add its entries to `left`, the first one on top.
+fn entries(v: &Value, k: usize, map: bool, b: &mut Buffer, left: &mut Vec<Task>)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let gathered = if map { fields(&v, k) } else { items(&v, k) };
+    let nodes = match gathered {
+        Ok(x) => x,
+        Err(_) => {
+            b.full = true;
+            return;
+        }
+    };
+    let n = nodes.len();
+    if map {
+        put_map(&mut b, n);
+    } else {
+        put_list(&mut b, n);
+    }
+    for i in 0..n
+        invariant b.data.len() >= old(b).data.len()
+    {
+        add(&mut left, Task { node: nodes[n - 1 - i], keyed: map }, &mut b);
+    }
+}
+
+fn items(v: &Value, k: usize) -> Result<Vec<usize>, Refusal>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut i = k +% 1;
+    for entry in 0..count(&v, k) {
+        keep(&mut out, i)?;
+        i = after(&v, i);
+    }
+    Ok(out)
+}
+
+/// The entries of a map in the order of their keys, the last one for each key.
+fn fields(v: &Value, k: usize) -> Result<Vec<usize>, Refusal>
+    uses alloc
+{
+    let all = items(&v, k)?;
+    let keys = keys_of(&v, &all)?;
+    let order = sorted(&v.bytes, &keys);
+    match order {
+        Ok(x) => last_ones(&v.bytes, &all, &keys, &x),
+        Err(_) => Err(full()),
+    }
+}
+
+fn keys_of(v: &Value, nodes: &[usize]) -> Result<Vec<Span>, Refusal>
+    uses alloc
+{
+    let mut out: Vec<Span> = vec_new();
+    for i in 0..nodes.len() {
+        keep(&mut out, key_of(&v, nodes[i]))?;
+    }
+    Ok(out)
+}
+
+/// The last of the entries `all` for each key, in the order `order` of their keys.
+fn last_ones(bytes: &[u8], all: &[usize], keys: &[Span], order: &[usize]) -> Result<
+    Vec<usize>,
+    Refusal,
+>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        let a = order[i];
+        let left: usize = order.len() - i;
+        let last = left == 1 || !repeated(&bytes, &keys, a, order[i + 1]);
+        if last && a < all.len() {
+            keep(&mut out, all[a])?;
+        }
+    }
+    Ok(out)
+}
+
+fn key_of(v: &Value, k: usize) -> Span {
+    if k < v.nodes.len() { v.nodes[k].key } else { NOWHERE }
+}
+
+fn repeated(bytes: &[u8], keys: &[Span], a: usize, b: usize) -> bool {
+    a < keys.len() && b < keys.len() && same(&bytes, keys[a], keys[b])
+}

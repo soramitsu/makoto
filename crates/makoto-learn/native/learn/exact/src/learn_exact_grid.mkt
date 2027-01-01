@@ -1,0 +1,126 @@
+use learn_exact_model::dot;
+use learn_failure::{join, plain, put};
+use ml_error::Error;
+use ml_vec::row_fits;
+
+pub fn grid(data: Vec<BigInt>, rows: usize, cols: usize) -> Grid {
+    Grid { data: data, rows: rows, cols: cols }
+}
+
+pub fn cells(g: Grid) -> Vec<BigInt> {
+    let mut whole = g;
+    mem_replace(&mut whole.data, vec_new())
+}
+
+pub fn flat(rows: &[Vec<BigInt>], cols: usize) -> Result<Grid, Failure> {
+    let mut data: Vec<BigInt> = vec_new();
+    for i in 0..rows.len()
+        invariant data.len() == i * cols
+    {
+        if rows[i].len() != cols {
+            return Err(plain(Error::Shape));
+        }
+        join(&mut data, &rows[i])?;
+    }
+    Ok(grid(data, rows.len(), cols))
+}
+
+pub fn cell(g: &Grid, i: usize, j: usize) -> BigInt {
+    g.data[i * g.cols + j]
+}
+
+pub fn line(data: &[BigInt], rows: usize, cols: usize, i: usize) -> Result<Vec<BigInt>, Failure> {
+    proof {
+        row_fits(i as int, rows as int, cols as int);
+    }
+    let start: usize = i * cols;
+    let mut out: Vec<BigInt> = vec_new();
+    for j in 0..cols
+        invariant out.len() == j
+    {
+        put(&mut out, data[start + j])?;
+    }
+    Ok(out)
+}
+
+pub fn along(g: &Grid, i: usize, x: &[BigInt]) -> BigInt {
+    proof {
+        row_fits(i as int, g.rows as int, g.cols as int);
+    }
+    dot(&x, &g.data[i * g.cols..i * g.cols + g.cols])
+}
+
+pub fn crossings(g: &Grid, rows: &[usize], cols: &[usize]) -> Result<Grid, Failure> {
+    let mut data: Vec<BigInt> = vec_new();
+    for i in 0..rows.len()
+        invariant data.len() == i * cols.len()
+    {
+        if rows[i] >= g.rows {
+            return Err(plain(Error::Shape));
+        }
+        let line = row_at(&g, rows[i], &cols)?;
+        join(&mut data, &line)?;
+    }
+    Ok(grid(data, rows.len(), cols.len()))
+}
+
+/// Some cells of one row.
+fn row_at(g: &Grid, i: usize, cols: &[usize]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    requires full(g) && i < g.rows
+    ensures match result {
+        Ok(v) => v.len() == cols.len(),
+        Err(_) => true,
+    }
+{
+    let mut line: Vec<BigInt> = vec_new();
+    for k in 0..cols.len()
+        invariant line.len() == k
+    {
+        if cols[k] >= g.cols {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut line, cell(&g, i, cols[k]))?;
+    }
+    Ok(line)
+}
+
+/// Whole rows of a table with `count` rows of `cols` cells.
+fn lines(data: &[BigInt], count: usize, cols: usize, rows: &[usize]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    requires data.len() == count * cols
+    ensures match result {
+        Ok(v) => v.len() == rows.len() * cols,
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..rows.len()
+        invariant out.len() == i * cols
+    {
+        if rows[i] >= count {
+            return Err(plain(Error::Shape));
+        }
+        let row = line(&data, count, cols, rows[i])?;
+        join(&mut out, &row)?;
+    }
+    Ok(out)
+}
+
+pub fn chosen(g: &Grid, rows: &[usize]) -> Result<Grid, Failure> {
+    let data = lines(&g.data, g.rows, g.cols, &rows)?;
+    Ok(grid(data, rows.len(), g.cols))
+}
+
+pub fn picked(values: &[BigInt], at: &[usize]) -> Result<Vec<BigInt>, Failure> {
+    let mut out: Vec<BigInt> = vec_new();
+    for k in 0..at.len()
+        invariant out.len() == k
+    {
+        if at[k] >= values.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut out, values[at[k]])?;
+    }
+    Ok(out)
+}

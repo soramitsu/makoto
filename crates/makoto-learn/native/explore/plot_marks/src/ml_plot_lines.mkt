@@ -1,0 +1,349 @@
+use ml_bounds::{common, union};
+use ml_clip::{clip_line, clip_polygon};
+use ml_geometry::{Point, Rect, rect};
+use ml_paint::{Fill, Rule, Style, fill, line};
+use ml_path::{Path, Verb};
+use ml_plot_lone::{draw_lone, sound};
+use ml_plot_model::Kind;
+use ml_plot_reduce::gathered;
+use ml_plot_scale::Scale;
+use ml_plot_stage::{
+    block,
+    color_of,
+    foot,
+    laid,
+    pattern_of,
+    spots,
+    width_of,
+    x_at,
+    x_end,
+    y_at,
+    y_end,
+};
+use ml_plot_theme::ruled;
+use ml_real::max;
+use ml_simplify::simplified;
+use ml_vec::push;
+
+/// Two points of a line that are closer than this along the page share a column.
+const COLUMN: f64 = 0.06;
+/// How far a simplified line may be from the data, in points.
+const SLACK: f64 = 0.03;
+
+pub fn pen_of(m: &Mark, on: &Stage, t: &Theme) -> Stroke {
+    ruled(color_of(&m, &on, &t, 1.0), width_of(&m, t.line), pattern_of(&m, &on))
+}
+
+pub fn draw_line(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let at = spots(&on, &m.x, &m.y)?;
+    if let Kind::Steps = m.kind {
+        let steps = stepped(&at, on.turned)?;
+        return trail(&mut s, &steps, &steps, &m, &on, &t);
+    }
+    let few = gathered(&at, COLUMN)?;
+    trail(&mut s, &few, &at, &m, &on, &t)
+}
+
+/// Draw the line through `few`, and a dot for each value of `all` that the line does not show.
+fn trail(s: &mut Scene, few: &[Point], all: &[Point], m: &Mark, on: &Stage, t: &Theme) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut path = Path::new();
+    clip_line(&mut path, &few, on.plot);
+    let short = shortened(&path)?;
+    let p = pen_of(&m, &on, &t);
+    s.draw(&short, line(p));
+    draw_lone(&mut s, &all, &on, p.width, p.color)
+}
+
+/// The corners of a line that keeps each value until the next.
+fn stepped(at: &[Point], turned: bool) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..at.len() {
+        if i > 0 {
+            let a = at[i - 1];
+            let b = at[i];
+            // A NaN on either side leaves the gap that it should.
+            let corner = if turned { Point { x: a.x, y: b.y } } else { Point { x: b.x, y: a.y } };
+            push(&mut out, corner)?;
+        }
+        push(&mut out, at[i])?;
+    }
+    Ok(out)
+}
+
+/// The lines of a path of moves and lines, each simplified.
+fn shortened(path: &Path) -> Result<Path, Error>
+    uses alloc
+{
+    let mut out = Path::new();
+    parts(&path.verbs, &path.points, &mut out)?;
+    out.full = out.full || path.full;
+    Ok(out)
+}
+
+fn parts(verbs: &[Verb], points: &[Point], out: &mut Path) -> Result<(), Error>
+    uses alloc
+{
+    if verbs.len() != points.len() {
+        return Err(Error::Shape);
+    }
+    let mut from: usize = 0;
+    for i in 0..points.len()
+        invariant from <= i
+    {
+        let begins = match verbs[i] {
+            Verb::Move => true,
+            _ => false,
+        };
+        if begins && i > from {
+            let few = simplified(&points[from..i], SLACK)?;
+            out.polyline(&few);
+            from = i;
+        }
+    }
+    let few = simplified(&points[from..points.len()], SLACK)?;
+    out.polyline(&few);
+    Ok(())
+}
+
+pub fn draw_area(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let band = match m.kind {
+        Kind::Band => true,
+        _ => false,
+    };
+    let above = if band { ends(&on, &m.x, &m.u, &m.y)? } else { spots(&on, &m.x, &m.y)? };
+    let mut below: Vec<Point> = vec_new();
+    if band {
+        below = ends(&on, &m.x, &m.y, &m.u)?;
+    } else {
+        // Where the scale has no place for the base, the area stands on the lower end of the axis.
+        let floor = foot(&on, m.at);
+        for i in 0..m.x.len() {
+            push(&mut below, laid(&on, x_at(&on, m.x[i]), floor))?;
+        }
+    }
+    let mut path = Path::new();
+    strips(&above, &below, &on, width_of(&m, t.line), &mut path)?;
+    s.draw(&path, fill(color_of(&m, &on, &t, if band { 0.2 } else { 0.25 })));
+    if !band {
+        let few = gathered(&above, COLUMN)?;
+        let mut opaque = ml_plot_model::mark(m.kind, m.panel, m.series);
+        opaque.look = m.look;
+        opaque.look.weight = None;
+        return trail(&mut s, &few, &above, &opaque, &on, &t);
+    }
+    Ok(())
+}
+
+/// The places of one end of the intervals of a band, whose other ends are `others`. An end below a
+/// logarithmic axis lies far outside of the page if the other one has a place.
+fn ends(on: &Stage, xs: &[f64], ys: &[f64], others: &[f64]) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    if xs.len() != ys.len() || xs.len() != others.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..xs.len() {
+        let other = y_at(&on, others[i]);
+        let y = if other == other { y_end(&on, ys[i]) } else { y_at(&on, ys[i]) };
+        push(&mut out, laid(&on, x_at(&on, xs[i]), y))?;
+    }
+    Ok(out)
+}
+
+/// Add the polygons between two lines, one for each run without a gap.
+fn strips(above: &[Point], below: &[Point], on: &Stage, width: f64, path: &mut Path) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if above.len() != below.len() {
+        return Err(Error::Shape);
+    }
+    let n = above.len();
+    let mut from: usize = 0;
+    for i in 0..n
+        invariant from <= i
+    {
+        if !sound(above[i]) || !sound(below[i]) {
+            if from < i {
+                strip(&above[from..i], &below[from..i], &on, width, &mut path)?;
+            }
+            from = i + 1;
+        }
+    }
+    if from < n {
+        strip(&above[from..n], &below[from..n], &on, width, &mut path)?;
+    }
+    Ok(())
+}
+
+fn strip(above: &[Point], below: &[Point], on: &Stage, width: f64, path: &mut Path) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if let Some(r) = bar(&above, &below, on.turned, width) {
+        if let Some(q) = common(r, on.plot) {
+            path.rect(q);
+        }
+        return Ok(());
+    }
+    let upper = simplified(&above, SLACK)?;
+    let lower = simplified(&below, SLACK)?;
+    let mut ring: Vec<Point> = vec_new();
+    ml_vec::extend(&mut ring, &upper)?;
+    backward(&mut ring, &lower)?;
+    clip_polygon(&mut path, &ring, on.plot)
+}
+
+/// The bar as wide as a line that stands for a run whose strip is too narrow to see, as that between
+/// two single points is.
+fn bar(above: &[Point], below: &[Point], turned: bool, width: f64) -> Option<Rect> {
+    if above.len() == 0 || below.len() == 0 {
+        return None;
+    }
+    let mut r = rect(above[0].x, above[0].y, below[0].x, below[0].y);
+    for i in 0..above.len() {
+        r = union(r, rect(above[i].x, above[i].y, above[i].x, above[i].y));
+    }
+    for i in 0..below.len() {
+        r = union(r, rect(below[i].x, below[i].y, below[i].x, below[i].y));
+    }
+    let wide = r.right - r.left;
+    let high = r.top - r.bottom;
+    // The length along the axis of `x`.
+    let long = if turned { high } else { wide };
+    if !(long < 0.5 * width) {
+        return None;
+    }
+    let across = 0.5 * max(width - wide, 0.0);
+    let up = 0.5 * max(width - high, 0.0);
+    Some(Rect {
+        left: r.left - across,
+        bottom: r.bottom - up,
+        right: r.right + across,
+        top: r.top + up,
+    })
+}
+
+/// Add points in reverse.
+fn backward(ring: &mut Vec<Point>, points: &[Point]) -> Result<(), Error>
+    uses alloc
+{
+    let n = points.len();
+    for i in 0..n {
+        push(&mut ring, points[n - 1 - i])?;
+    }
+    Ok(())
+}
+
+pub fn draw_segments(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let from = spots(&on, &m.x, &m.y)?;
+    let to = spots(&on, &m.u, &m.v)?;
+    let mut path = Path::new();
+    pairs(&from, &to, on.plot, &mut path)?;
+    s.draw(&path, line(pen_of(&m, &on, &t)));
+    Ok(())
+}
+
+fn pairs(from: &[Point], to: &[Point], plot: Rect, path: &mut Path) -> Result<(), Error>
+    uses alloc
+{
+    if from.len() != to.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..from.len() {
+        let two = [from[i], to[i]];
+        clip_line(&mut path, &two, plot);
+    }
+    Ok(())
+}
+
+pub fn draw_polygon(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let at = spots(&on, &m.x, &m.y)?;
+    let mut path = Path::new();
+    clip_polygon(&mut path, &at, on.plot)?;
+    let edge = ruled(color_of(&m, &on, &t, 1.0), width_of(&m, 0.75 * t.line), pattern_of(&m, &on));
+    let inside = Fill { color: color_of(&m, &on, &t, 0.2), rule: Rule::NonZero };
+    s.draw(&path, Style { fill: Some(inside), stroke: None });
+    s.draw(&path, line(edge));
+    Ok(())
+}
+
+pub fn draw_rule(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let mut path = Path::new();
+    let r = on.plot;
+    match m.kind {
+        Kind::Level => {
+            let y = y_at(&on, m.at);
+            let two = [laid(&on, x_at(&on, on.x.from), y), laid(&on, x_at(&on, on.x.to), y)];
+            clip_line(&mut path, &two, r);
+        }
+        Kind::Upright => {
+            let x = x_at(&on, m.at);
+            let two = [laid(&on, x, y_at(&on, on.y.from)), laid(&on, x, y_at(&on, on.y.to))];
+            clip_line(&mut path, &two, r);
+        }
+        _ => {
+            let slope = if m.u.len() > 0 { m.u[0] } else { 0.0 };
+            let at = sloped(&on, m.at, slope)?;
+            clip_line(&mut path, &at, r);
+        }
+    }
+    let p = ruled(color_of(&m, &on, &t, 1.0), width_of(&m, 0.75 * t.line), pattern_of(&m, &on));
+    s.draw(&path, line(p));
+    Ok(())
+}
+
+/// The line `a + b x` over the whole axis, with many points where a scale bends it.
+fn sloped(on: &Stage, a: f64, b: f64) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let even = is_even(on.x.scale) && is_even(on.y.scale);
+    let parts: usize = if even { 1 } else { 200 };
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..parts + 1 {
+        let x = ml_plot_scale::value(&on.x, i as% f64 / parts as% f64);
+        push(&mut out, laid(&on, x_at(&on, x), y_at(&on, a + b * x)))?;
+    }
+    Ok(out)
+}
+
+fn is_even(scale: Scale) -> bool {
+    match scale {
+        Scale::Log => false,
+        Scale::SymLog(_) => false,
+        Scale::Sqrt => false,
+        _ => true,
+    }
+}
+
+pub fn draw_span(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    if m.u.len() < 2 {
+        return Err(Error::Shape);
+    }
+    let a0 = x_at(&on, on.x.from);
+    let a1 = x_at(&on, on.x.to);
+    let b0 = y_at(&on, on.y.from);
+    let b1 = y_at(&on, on.y.to);
+    let part = match m.kind {
+        Kind::LevelSpan => block(&on, a0, a1, y_end(&on, m.u[0]), y_end(&on, m.u[1])),
+        _ => block(&on, x_end(&on, m.u[0]), x_end(&on, m.u[1]), b0, b1),
+    };
+    if let Some(r) = part {
+        let mut path = Path::new();
+        path.rect(r);
+        s.draw(&path, fill(color_of(&m, &on, &t, 0.15)));
+    }
+    Ok(())
+}

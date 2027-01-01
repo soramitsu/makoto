@@ -1,0 +1,248 @@
+use ml_buffer::Buffer;
+use ml_font_encoding::{Glyph, glyph};
+use ml_font_face::Face;
+use ml_geometry::{level, point, turn};
+use ml_label::{Anchor, Baseline, Label, plain};
+use ml_markup::{escape, markup};
+use ml_paint::grey;
+use ml_random::{Rng, below, seeded};
+
+/// A sheet that is being filled, column by column.
+struct Filling {
+    scene: Scene,
+    text: Buffer,
+    count: usize,
+    rows: usize,
+    wide: f64,
+}
+
+fn filling(labels: usize, rows: usize, wide: f64) -> Filling {
+    let columns = if rows > 0 { (labels +% rows) / rows } else { 1 };
+    Filling {
+        scene: Scene::new(columns as% f64 * wide, rows as% f64 * 14.0 + 10.0),
+        text: Buffer::new(),
+        count: 0,
+        rows: rows,
+        wide: wide,
+    }
+}
+
+/// Add a label below the last one.
+fn put(f: &mut Filling, l: &Label)
+    uses alloc
+{
+    let rows = if f.rows > 0 { f.rows } else { 1 };
+    let x = (f.count / rows) as% f64 * f.wide + 5.0;
+    let y = (rows - 1 - f.count % rows) as% f64 * 14.0 + 10.0;
+    f.scene.label(&l, point(x, y), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    f.text.text(&l.text);
+    f.text.byte(10);
+    f.count = f.count +% 1;
+}
+
+fn done(f: Filling) -> Result<Sheet, Error> {
+    let mut all = f;
+    let lines = mem_replace(&mut all.text, Buffer::new());
+    let scene = mem_replace(&mut all.scene, Scene::new(1.0, 1.0));
+    let text = lines.finish()?;
+    Ok(Sheet { scene: scene, text: text })
+}
+
+pub fn singles() -> Result<Sheet, Error> {
+    let mut f = filling(190, 48, 60.0);
+    for i in 0..95usize {
+        let c = (32 +% i % 95) as u8;
+        let alone = [c];
+        let l = plain(Face::Helvetica, 10.0, &alone, false)?;
+        put(&mut f, &l);
+        let between = [120, c, 121];
+        let m = plain(Face::HelveticaOblique, 10.0, &between, false)?;
+        put(&mut f, &m);
+    }
+    done(f)
+}
+
+/// Sign `i` of the 33 characters of ASCII that are neither letters nor digits.
+fn sign(i: usize) -> u8 {
+    let k = (i % 33) as u8;
+    if k < 16 { 32 + k } else if k < 23 { k + 42 } else if k < 29 { k + 68 } else { k + 94 }
+}
+
+pub fn pairs() -> Result<Sheet, Error> {
+    let mut f = filling(1089, 121, 60.0);
+    for i in 0..33usize {
+        for j in 0..33usize {
+            let two = [97, sign(i), sign(j), 98];
+            let l = plain(Face::TimesRoman, 10.0, &two, false)?;
+            put(&mut f, &l);
+        }
+    }
+    done(f)
+}
+
+fn put_scalar(b: &mut Buffer, c: u32)
+    uses alloc
+{
+    if c < 0x80 {
+        b.byte((c % 128) as u8);
+    } else if c < 0x800 {
+        b.byte((0xC0 | (c >> 6) % 32) as u8);
+        b.byte((0x80 | c % 64) as u8);
+    } else {
+        b.byte((0xE0 | (c >> 12) % 16) as u8);
+        b.byte((0x80 | (c >> 6) % 64) as u8);
+        b.byte((0x80 | c % 64) as u8);
+    }
+}
+
+/// Whether LaTeX without further packages lacks the character, or a scene draws it as another.
+fn is_apart(c: u32) -> bool {
+    // Therefore, the two halves of an integral, and the lozenge.
+    c == 0x2234 || c == 0x2320 || c == 0x2321 || c == 0x25CA
+}
+
+pub fn signs() -> Result<Sheet, Error> {
+    let mut f = filling(360, 60, 60.0);
+    for i in 0..10200usize {
+        let c = (i % 10200) as u32;
+        if c >= 0xA0 && !is_apart(c) {
+            if glyph(Face::Helvetica, c) != Glyph::Missing {
+                let mut b = Buffer::new();
+                b.byte(120);
+                put_scalar(&mut b, c);
+                b.byte(121);
+                let l = plain(Face::Helvetica, 10.0, &b.data, false)?;
+                put(&mut f, &l);
+            }
+        }
+    }
+    done(f)
+}
+
+fn name(b: &mut Buffer, k: u64)
+    uses alloc
+{
+    match k {
+        0 => b.text("\\alpha "),
+        1 => b.text("\\beta "),
+        2 => b.text("\\mu m"),
+        3 => b.text("\\Delta "),
+        4 => b.text("\\le "),
+        5 => b.text("\\times "),
+        6 => b.text("\\pm "),
+        7 => b.text("\\infty "),
+        8 => b.text("\\rightarrow "),
+        9 => b.text("\\partial "),
+        10 => b.text("é"),
+        11 => b.text("ï"),
+        12 => b.text("Ł"),
+        13 => b.text("ß"),
+        14 => b.text("“"),
+        _ => b.text("–"),
+    }
+}
+
+/// Add a word, and return whether it can carry a script.
+fn word(b: &mut Buffer, g: &mut Rng)
+    uses alloc
+{
+    let n = below(&mut g, 4);
+    for i in 0..n +% 1 {
+        let k = below(&mut g, 8);
+        if k < 3 {
+            let c = below_byte(&mut g, 26);
+            b.byte(97 +% c);
+        } else if k == 3 {
+            let c = below_byte(&mut g, 10);
+            b.byte(48 +% c);
+        } else if k < 6 {
+            let m = below_byte(&mut g, 33);
+            let c = [sign(m as usize)];
+            escape(&mut b, &c);
+        } else {
+            let j = below(&mut g, 16);
+            name(&mut b, j);
+        }
+    }
+}
+
+fn below_byte(g: &mut Rng, n: u64) -> u8
+    requires n >= 1
+{
+    let k = below(&mut g, n);
+    (k % 256) as u8
+}
+
+/// A script, a face or a pair of scripts.
+fn part(b: &mut Buffer, g: &mut Rng, depth: usize) -> Result<(), Error>
+    uses alloc
+    decreases depth
+{
+    let k = below(&mut g, 7);
+    match k {
+        0 => b.text("x^{"),
+        1 => b.text("x_{"),
+        2 => b.text("\\it{"),
+        3 => b.text("\\bf{"),
+        4 => b.text("x_{"),
+        5 => b.text("x^{"),
+        _ => b.text("\\rm{"),
+    }
+    b.byte(97);
+    word(&mut b, &mut g);
+    if depth > 0 {
+        part(&mut b, &mut g, depth - 1)?;
+    }
+    b.byte(125);
+    if k == 4 || k == 5 {
+        if k == 4 {
+            b.text("^{");
+        } else {
+            b.text("_{");
+        }
+        b.byte(98);
+        word(&mut b, &mut g);
+        b.byte(125);
+    }
+    Ok(())
+}
+
+pub fn random(n: usize) -> Result<Sheet, Error> {
+    let mut f = filling(n, 200, 260.0);
+    let mut g = seeded(20261225);
+    for i in 0..n {
+        let mut b = Buffer::new();
+        let parts = below(&mut g, 3);
+        for j in 0..parts +% 1 {
+            b.byte(97);
+            word(&mut b, &mut g);
+            let depth = below(&mut g, 3);
+            part(&mut b, &mut g, (depth % 3) as usize)?;
+        }
+        let bold = below(&mut g, 4);
+        let face = if bold == 0 { Face::HelveticaBold } else { Face::Helvetica };
+        let l = markup(face, 9.0, &b.data)?;
+        put(&mut f, &l);
+    }
+    done(f)
+}
+
+pub fn anchors() -> Result<Sheet, Error> {
+    let mut scene = Scene::new(480.0, 180.0);
+    let mut text = Buffer::new();
+    let l = plain(Face::Helvetica, 10.0, "HEH", false)?;
+    for i in 0..8usize {
+        for j in 0..3usize {
+            let at = point(i as% f64 * 60.0 + 30.0, j as% f64 * 60.0 + 30.0);
+            let anchor = match j {
+                0 => Anchor::Left,
+                1 => Anchor::Center,
+                _ => Anchor::Right,
+            };
+            scene.label(&l, at, anchor, Baseline::Base, turn(i as% f64 * 45.0), grey(0.0));
+            text.text("HEH\n");
+        }
+    }
+    let told = text.finish()?;
+    Ok(Sheet { scene: scene, text: told })
+}

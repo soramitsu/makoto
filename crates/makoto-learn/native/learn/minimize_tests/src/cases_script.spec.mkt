@@ -1,0 +1,64 @@
+use learn_failure::{Failure, silent};
+use learn_minimize::Objective;
+use ml_error::Error;
+
+// Objectives whose cost depends on the number of the call only. Many Rust tests steer the search
+// with such a table, `match call { 1 => 1000, 2..=11 => 1001, .. }`.
+
+/// The costs of the calls `from` to `to`: `base + call * factor % modulus - fall * (call - from)`.
+#[derive(Copy)]
+pub struct Piece {
+    pub from: u128,
+    pub to: u128,
+    pub base: u128,
+    pub factor: u128,
+    pub modulus: u128,
+    pub fall: u128,
+    /// Fail instead.
+    pub fails: bool,
+}
+
+/// The first piece that holds a call gives its cost, plus `offset` modulo 2^128.
+pub struct Table {
+    pub pieces: Vec<Piece>,
+    pub offset: u128,
+}
+
+/// A table that counts the calls. Every call fails without one.
+pub struct Script {
+    pub table: Option<Table>,
+    pub calls: usize,
+}
+
+/// Read a script: words `CALLS=COST` with spaces between them.
+///
+/// `CALLS` is a number, a range `A-B` with both ends, or `*`. `COST` is a number and then any of
+/// `%M` for `call % M`, `*K` to multiply the call first, and `/S` to lower the cost by `S` with
+/// each call after the first of the range. `!` fails with "bad data". A letter in place of a
+/// number is a parameter, `a` the first one. A range with the end below its start holds no call.
+/// The word `+N` sets the offset. An empty text is refused.
+pub fn script(s: &[u8], p: &[u128]) -> Result<Script, Failure>
+    uses alloc
+    ensures match result {
+        Ok(o) => o.calls == 0 && s.len() > 0,
+        Err(f) => s.len() == 0 ==> f.text.len() == 0,
+    };
+
+example script("", []) == Err(Failure { kind: Error::Domain, text: [] });
+example script("", []) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The cost of a call, or nothing where the table fails or has no piece.
+pub fn cost(t: &Table, call: usize) -> Option<u128>
+    ensures t.pieces.len() == 0 ==> result == None;
+
+example cost(Table { pieces: [], offset: 0 }, 3) == None;
+example cost(Table { pieces: [], offset: 0 }, 3) != Some(1);
+
+example Script::measure(
+    Script { table: None, calls: 0 } => Script { table: None, calls: 1 },
+    [1],
+) == Err(Failure { kind: Error::Domain, text: [] });
+example Script::measure(
+    Script { table: None, calls: 0 } => Script { table: None, calls: 1 },
+    [1],
+) != Err(Failure { kind: Error::Memory, text: [65] });

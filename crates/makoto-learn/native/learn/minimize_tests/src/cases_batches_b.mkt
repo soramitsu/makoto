@@ -1,0 +1,434 @@
+use cases_look::{
+    Look,
+    begins,
+    best_of,
+    between,
+    delayed,
+    equal_points,
+    even,
+    exact,
+    faded,
+    part,
+    play,
+    ring,
+    row,
+};
+use learn_failure::{made};
+
+pub fn batches_b_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    a_late_burst_requires_a_full_window_without_a_new_record(&mut r)?;
+    a_reversed_burst_regroups_when_progress_slows_or_after_one_more_window(&mut r)?;
+    rough_joint_fits_recover_around_a_measured_winner(&mut r)?;
+    after_a_preview_recheck_opposing_centers_and_probe_winners(&mut r)?;
+    a_weak_joint_fit_waits_for_three_strict_center_losses(&mut r)?;
+    an_isolated_axis_gain_can_mask_a_rough_window(&mut r)?;
+    sparse_reversals_use_the_measured_centers_after_four_batches(&mut r)?;
+    sparse_recovery_compares_measured_fits_across_a_deferred_center(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+fn late_burst(
+    r: &mut Report,
+    early: bool,
+    wins: u128,
+    last: u128,
+    quarters: usize,
+    scale: f64,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let p: [u128; 4] = [if early { 132 } else { 0 }, 197 -% wins, 971 +% wins, last];
+    let m = play(
+        &mut r,
+        &spans,
+        400,
+        None,
+        "1=1000 2-11=1001 12-13=997 129-a=979/1 b-196=c/1 320=971 321=d *=980%10",
+        &p,
+    )?;
+    let good = delayed(&m, quarters, scale)?;
+    r.expect("a_late_burst_requires_a_full_window_without_a_new_record", good);
+    Ok(())
+}
+
+fn a_late_burst_requires_a_full_window_without_a_new_record(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // A tie leaves the final window empty.
+    late_burst(&mut r, false, 4, 971, 3, 0.035)?;
+    // One new record prevents the switch.
+    late_burst(&mut r, false, 4, 970, 0, 0.035)?;
+    late_burst(&mut r, false, 3, 971, 0, 0.035)?;
+    // The earlier sustained sweep takes priority.
+    late_burst(&mut r, true, 4, 971, 2, 0.045)
+}
+
+fn reversed_burst(
+    r: &mut Report,
+    burst: u128,
+    next: u128,
+    recent: u128,
+    last: u128,
+    first: f64,
+    later: f64,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(545, pow2(48))?;
+    let p: [u128; 4] = [burst, next, recent, last];
+    // With 545 movable axes it takes 18 batches to reach half a probe for each axis. The review is
+    // after call 384 + 18 * 17 = 690, and the longer one after four more batches.
+    let m = play(
+        &mut r,
+        &spans,
+        774,
+        None,
+        "1=1000 2-11=1001 12-13=997 14-384=980%10 486=990 503=a 520=b 622=970 690=c 758=d *=1001%17",
+        &p,
+    )?;
+    let a = row(&m, 689)?;
+    let b = row(&m, 757)?;
+    let x: u128 = faded(m.span, first, if first == 0.035 { 2.0 } else { 4.0 }, 306, 545);
+    let y: u128 = faded(m.span, later, if later == 0.035 { 2.0 } else { 4.0 }, 374, 545);
+    let good: bool = ring(&m, 690, 706, &a, x) && ring(&m, 758, 774, &b, y);
+    r.expect("a_reversed_burst_regroups_when_progress_slows_or_after_one_more_window", good);
+    Ok(())
+}
+
+fn a_reversed_burst_regroups_when_progress_slows_or_after_one_more_window(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    reversed_burst(&mut r, 987, 988, 966, 964, 0.04, 0.04)?;
+    // Exactly half the preceding gain.
+    reversed_burst(&mut r, 987, 988, 965, 964, 0.035, 0.06)?;
+    // The latest center ties the winner.
+    reversed_burst(&mut r, 987, 988, 965, 965, 0.035, 0.04)?;
+    // Insufficient burst.
+    reversed_burst(&mut r, 988, 989, 966, 964, 0.035, 0.035)?;
+    // No reversal.
+    reversed_burst(&mut r, 987, 987, 966, 964, 0.035, 0.035)
+}
+
+fn rough_fit(r: &mut Report, d: usize, gain: u128, start: usize, scale: f64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(d, pow2(48))?;
+    let p: [u128; 2] = [1000 -% gain, if gain > 80 { 20 } else { 0 }];
+    let m = play(
+        &mut r,
+        &spans,
+        start +% 16,
+        None,
+        "1=1000 2-11=1010 12=a b=900 21=975 31=1006 68=1006 85=950 *=995",
+        &p,
+    )?;
+    let winner: usize = best_of(&m, start);
+    let center = row(&m, winner)?;
+    let good: bool = winner != 0 && ring(&m, start, start +% 16, &center, part(m.span, scale));
+    r.expect("rough_joint_fits_recover_around_a_measured_winner", good);
+    Ok(())
+}
+
+fn rough_joint_fits_recover_around_a_measured_winner(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    rough_fit(&mut r, 320, 90, 64, 0.015)?;
+    rough_fit(&mut r, 640, 90, 64, 0.05)?;
+    rough_fit(&mut r, 640, 10, 96, 0.05)?;
+    rough_fit(&mut r, 640, 11, 128, 0.05)
+}
+
+fn rechecked(r: &mut Report, second: u128, third: u128, count: u128, cap: usize) -> Result<
+    Look,
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(640, pow2(48))?;
+    let p: [u128; 5] = [
+        if count == 1 { 992 } else { 989 },
+        80 +% count,
+        second,
+        97 +% count,
+        third,
+    ];
+    play(
+        &mut r,
+        &spans,
+        cap,
+        None,
+        "1=1000 2-11=1001 12=998 14=980 65=990 81=a 82-b=997 97=c 98=995 99-d=998 114=e *=1001%7",
+        &p,
+    )
+}
+
+fn preview_recheck(
+    r: &mut Report,
+    second: u128,
+    third: u128,
+    count: u128,
+    at: usize,
+    regroup: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let full = rechecked(&mut r, second, third, count, at +% 16)?;
+    let short = rechecked(&mut r, second, third, count, at)?;
+    let decay = if regroup { 4.0 } else { 2.0 };
+    let radius: u128 = faded(full.span, 0.035, decay, at -% 64, 640);
+    let center = row(&full, at -% 1)?;
+    let good: bool = begins(&short, &full, at) && ring(&full, at, at +% 16, &center, radius);
+    r.expect("after_a_preview_recheck_opposing_centers_and_probe_winners", good);
+    Ok(())
+}
+
+fn after_a_preview_recheck_opposing_centers_and_probe_winners(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Strict reversal across all three batches of probes.
+    preview_recheck(&mut r, 985, 997, 1, 166, true)?;
+    // A tie with the winner of the third batch is insufficient.
+    preview_recheck(&mut r, 985, 995, 1, 166, false)?;
+    // Sparse and worsening winners.
+    preview_recheck(&mut r, 990, 987, 1, 404, true)?;
+    // Exactly half improved.
+    preview_recheck(&mut r, 990, 987, 8, 404, false)?;
+    // The third winner retreats after a majority.
+    preview_recheck(&mut r, 990, 987, 9, 404, true)
+}
+
+fn center_losses(r: &mut Report, wins: u128, first: u128, last: u128, decay: f64) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let p: [u128; 3] = [64 +% wins, first, last];
+    // Call 12 gains as much as the largest response of a probe. The review is after call
+    // 64 + 17 * 17 = 353, half a probe for each axis.
+    let m = play(
+        &mut r,
+        &spans,
+        369,
+        None,
+        "1=1000 2-11=1001 12=999 14=980 65-a=990 81-84=989 97=989 98=992 114=988 302=b 319=981 336=982 353=c *=1001%7",
+        &p,
+    )?;
+    let center = row(&m, 352)?;
+    let good: bool = exact(&m, 353, 369, &center, faded(m.span, 0.035, decay, 289, 544));
+    r.expect("a_weak_joint_fit_waits_for_three_strict_center_losses", good);
+    Ok(())
+}
+
+fn a_weak_joint_fit_waits_for_three_strict_center_losses(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    center_losses(&mut r, 3, 980, 983, 4.0)?;
+    // Only two strict losses.
+    center_losses(&mut r, 3, 981, 983, 2.0)?;
+    // The last center recovered.
+    center_losses(&mut r, 3, 980, 981, 2.0)?;
+    // A quarter of the first probes won.
+    center_losses(&mut r, 4, 980, 983, 2.0)
+}
+
+fn isolated_gain(
+    r: &mut Report,
+    second: u128,
+    high: u128,
+    joint: u128,
+    last: u128,
+    restart: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(352, u64::MAX as u128)?;
+    // The large common offset makes all costs equal as floats.
+    let p: [u128; 5] = [u128::MAX - 2_000, 1000 -% second, joint, high, last];
+    let m = play(&mut r, &spans, 80, None, "+a 4=980 7=b 12=c 14=992 15=d 64=e *=1000", &p)?;
+    let center = row(&m, 3)?;
+    let balanced: bool = even(&m, 64, 80, &center, part(m.span, 0.035));
+    let good: bool = balanced == restart && equal_points(&m.end.input, &center);
+    r.expect("an_isolated_axis_gain_can_mask_a_rough_window", good);
+    Ok(())
+}
+
+fn an_isolated_axis_gain_can_mask_a_rough_window(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    isolated_gain(&mut r, 8, 1040, 981, 999, true)?;
+    // No other response.
+    isolated_gain(&mut r, 0, 1040, 981, 999, false)?;
+    // The winner is only twice the runner-up.
+    isolated_gain(&mut r, 10, 1040, 981, 999, false)?;
+    // The range equals four changes of the runner-up.
+    isolated_gain(&mut r, 8, 1024, 981, 999, false)?;
+    // The joint trial ties the winner.
+    isolated_gain(&mut r, 8, 1040, 980, 999, false)?;
+    // A later trial ties the winner.
+    isolated_gain(&mut r, 8, 1040, 981, 980, false)
+}
+
+/// The costs of `sparse_reversals_use_the_measured_centers_after_four_batches`, with call `change`
+/// at `value`.
+fn reversal(r: &mut Report, deferred: usize, change: u128, value: u128) -> Result<Look, Failure>
+    uses io, alloc
+{
+    let spans = made(576, pow2(48))?;
+    let p: [u128; 2] = [change, value];
+    if deferred == 0 {
+        return play(
+            &mut r,
+            &spans,
+            148,
+            None,
+            "a=b 65=975 66=991 67=994 81=983 82=978 98=990 99=973 115=979 132=970 1=1000 2-11=1001 12=999 14=980 *=1001%7",
+            &p,
+        );
+    }
+    if deferred == 1 {
+        return play(
+            &mut r,
+            &spans,
+            148,
+            None,
+            "a=b 65=990 81=992 97=998 98=994 114=995 132=990 1=1000 2-11=1001 12=999 14=980 *=1001%7",
+            &p,
+        );
+    }
+    play(
+        &mut r,
+        &spans,
+        147,
+        None,
+        "a=b 65=990 97=992 113=995 131=989 1=1000 2-11=1001 12=999 14=980 *=1001%7",
+        &p,
+    )
+}
+
+/// Change one response, or none for call 0, to remove a trigger.
+fn reversed(r: &mut Report, deferred: usize, change: u128, value: u128) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The first skipped check is spent during batch four. The second remains reserved for a later
+    // blend. Both affect the indices of the fits.
+    let at: usize = if deferred == 2 { 131 } else { 132 };
+    let regroup: bool = change == 0;
+    let m = reversal(&mut r, deferred, change, value)?;
+    let scale = if regroup && deferred == 2 { 0.045 } else { 0.035 };
+    let decay = if regroup { 4.0 } else { 2.0 };
+    let radius: u128 = faded(m.span, scale, decay, 68, 576);
+    let center = if regroup && deferred == 1 {
+        between(&m, at -% 1, 13)?
+    } else {
+        row(&m, at -% 1)?
+    };
+    r.expect(
+        "sparse_reversals_use_the_measured_centers_after_four_batches",
+        ring(&m, at, at +% 16, &center, radius),
+    );
+    Ok(())
+}
+
+fn sparse_reversals_use_the_measured_centers_after_four_batches(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The second fit reverses. The fourth must set a record.
+    reversed(&mut r, 0, 0, 0)?;
+    reversed(&mut r, 0, 98, 983)?;
+    reversed(&mut r, 0, 132, 973)?;
+    reversed(&mut r, 0, 82, 975)?;
+    reversed(&mut r, 0, 68, 997)?;
+    // Three deteriorating winners. Keep half the displacement toward the prior winner only if no
+    // new record intervenes.
+    reversed(&mut r, 1, 0, 0)?;
+    reversed(&mut r, 1, 98, 992)?;
+    reversed(&mut r, 1, 114, 994)?;
+    reversed(&mut r, 1, 132, 979)?;
+    // Neither initial fit was measured. Require all second probes to lose to the middle and the
+    // third fit to lose to its own probes.
+    reversed(&mut r, 2, 0, 0)?;
+    reversed(&mut r, 2, 81, 1000)?;
+    reversed(&mut r, 2, 113, 992)?;
+    reversed(&mut r, 2, 131, 979)
+}
+
+fn recovery(r: &mut Report, deferred: bool, fourth: u128, sixth: u128, regroup: bool) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(640, pow2(48))?;
+    let shift: u128 = if deferred { 1 } else { 0 };
+    let at: usize = if deferred { 165 } else { 166 };
+    let p: [u128; 8] = [
+        u128::MAX - 2_000,
+        if deferred { 0 } else { 82 },
+        114 - shift,
+        128 - shift,
+        132 - shift,
+        fourth,
+        166 - shift,
+        sixth,
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        at +% 16,
+        None,
+        "+a 1=1000 2-13=1001 14=980 65=990 66=999 81=994 b=998 c=987 d=988 e=f g=h *=1002%7",
+        &p,
+    )?;
+    let scale = if regroup { 0.045 } else { 0.035 };
+    let step: u128 = faded(m.span, scale, if regroup { 4.0 } else { 2.0 }, 102, 640);
+    let center = row(&m, at -% 1)?;
+    r.expect(
+        "sparse_recovery_compares_measured_fits_across_a_deferred_center",
+        ring(&m, at, at +% 16, &center, step),
+    );
+    Ok(())
+}
+
+fn sparse_recovery_compares_measured_fits_across_a_deferred_center(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    for k in 0..2usize {
+        let deferred: bool = k == 1;
+        recovery(&mut r, deferred, 989, 985, true)?;
+        // Ties the preview of the fourth batch.
+        recovery(&mut r, deferred, 988, 985, false)?;
+        // No gain over the first probe.
+        recovery(&mut r, deferred, 989, 990, false)?;
+        // Already caught up to the local winner.
+        recovery(&mut r, deferred, 989, 980, false)?;
+    }
+    Ok(())
+}

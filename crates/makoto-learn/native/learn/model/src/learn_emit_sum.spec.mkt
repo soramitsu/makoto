@@ -1,0 +1,124 @@
+use learn_failure::Failure;
+use learn_sample::{Bounds, Linear};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Parts of the emitter. Callers of the library need only `learn_emit`.
+//
+// A model that cannot be lowered safely stops these functions with `Error::Domain`. The public
+// `emit` turns that into `None`, which is what the Rust library returns.
+
+/// An expression under construction. `range` holds every value it can take for inputs in their
+/// declared ranges, and all of its partial sums fit an `i64`. `cost` counts pieces of text, so
+/// memory runs out long before it could wrap.
+pub struct Sum {
+    pub text: Buffer,
+    pub range: Bounds,
+    pub cost: usize,
+}
+
+/// The failure that stands for unsafe arithmetic or a malformed model.
+pub fn unsafe_model() -> Failure
+    ensures result.kind == Error::Domain && result.text.len() == 0;
+
+example unsafe_model() == Failure { kind: Error::Domain, text: [] };
+example unsafe_model() != Failure { kind: Error::Memory, text: [] };
+
+/// `x`, or `unsafe_model` in place of `None`.
+pub fn fitting(x: Option<i64>) -> Result<i64, Failure>
+    ensures match x {
+        Some(v) => result == Ok(v),
+        None => is_err(result),
+    };
+
+example fitting(Some(3)) == Ok(3);
+example fitting(None) != Ok(3);
+
+/// The identifier `{prefix}{tag}{i}`.
+pub fn named(prefix: &[u8], tag: &[u8], i: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() > 0,
+        Err(_) => true,
+    };
+
+example named("q", "h", 2) == Ok([113, 104, 50]);
+example named("q", "h", 2) != Ok([]);
+
+/// Append text that was built in another buffer, together with its failure.
+pub fn paste(out: &mut Buffer, from: &Buffer)
+    uses alloc
+    ensures from.full ==> out.full
+    ensures old(out).full ==> out.full;
+
+example paste(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 66], full: false },
+    Buffer { data: [66], full: false },
+);
+example paste(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 66], full: false },
+    Buffer { data: [66], full: true },
+) forbids ();
+
+/// Add `value * weight` to a sum, where `value` is the text of an operand within `bounds`.
+pub fn product(sum: &mut Sum, value: &[u8], bounds: Bounds, weight: i64) -> Result<(), Failure>
+    uses alloc
+    ensures weight == 0 ==> is_ok(result) && sum.cost == old(sum).cost;
+
+example product(
+    Sum {
+        text: Buffer { data: [120], full: false },
+        range: Bounds { min: 0, max: 1 },
+        cost: 0,
+    } => Sum {
+        text: Buffer { data: [120, 32, 45, 32, 121], full: false },
+        range: Bounds { min: -1, max: 1 },
+        cost: 1,
+    },
+    [121],
+    Bounds { min: 0, max: 1 },
+    -1,
+) == Ok(());
+example product(
+    Sum {
+        text: Buffer { data: [120], full: false },
+        range: Bounds { min: 0, max: 1 },
+        cost: 0,
+    } => Sum {
+        text: Buffer { data: [120], full: false },
+        range: Bounds { min: 0, max: 1 },
+        cost: 1,
+    },
+    [121],
+    Bounds { min: 0, max: 1 },
+    0,
+) != Ok(());
+
+/// The text of an affine function. Differences are written directly, with the negative weights
+/// last, and the partial sums are checked in that order.
+pub fn linear(form: &Linear, features: &[Vec<u8>], inputs: &[Bounds]) -> Result<Sum, Failure>
+    uses alloc
+    ensures form.weights.len() != inputs.len() ==> is_err(result);
+
+example linear(Linear { bias: 0, weights: [] }, [], []) == Ok(
+    Sum {
+        text: Buffer { data: [48, 105, 54, 52], full: false },
+        range: Bounds { min: 0, max: 0 },
+        cost: 0,
+    },
+);
+example linear(Linear { bias: 0, weights: [7] }, [], []) != Ok(
+    Sum { text: Buffer { data: [], full: false }, range: Bounds { min: 0, max: 0 }, cost: 0 },
+);
+
+/// `a + weight * b`, coefficient by coefficient.
+pub fn plus_scaled(a: &Linear, b: &Linear, weight: i64) -> Result<Linear, Failure>
+    uses alloc
+    ensures a.weights.len() != b.weights.len() ==> is_err(result);
+
+example plus_scaled(Linear { bias: 1, weights: [2] }, Linear { bias: 3, weights: [4] }, 2) == Ok(
+    Linear { bias: 7, weights: [10] },
+);
+example plus_scaled(Linear { bias: 1, weights: [2] }, Linear { bias: 3, weights: [] }, 2) != Ok(
+    Linear { bias: 7, weights: [2] },
+);

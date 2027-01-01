@@ -1,0 +1,121 @@
+use ml_erf::normal_quantile_middle;
+use ml_extended::Tail;
+use ml_draw::fill_normal;
+use ml_infer::{Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_spread::{common_unit, spread};
+use ml_infer_tail::put;
+use ml_normal::sf_quantile;
+use ml_real::{NAN, power_of_two};
+use ml_stats::{Extent, extent, present};
+use ml_stats_order::{sort, sorted};
+use ml_stats_sums::{ZERO, collect, deviation, number, settled};
+use ml_sum::{Pair, pair_div, pair_mul, two_product};
+use ml_vec::filled;
+
+fn put_scores(v: &mut [f64])
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    for i in 0..n / 2 {
+        // `8 i - 3` over `8 n + 2` for the place `i` from the end. Both are exact.
+        let q = (8.0 * (i as% f64) + 5.0) / (8.0 * (n as% f64) + 2.0);
+        // Near the middle the distance of `q` from one half decides.
+        let m = if q < 0.1 {
+            sf_quantile(q)
+        } else {
+            let far = pair_div(number(2 *% (n -% 1 -% 2 *% i)), number(4 *% n +% 1));
+            let z = normal_quantile_middle(far);
+            z.hi + z.lo
+        };
+        v[i] = -m;
+        v[n - 1 - i] = m;
+    }
+}
+
+pub fn normal_scores(n: usize) -> Result<Vec<f64>, Error> {
+    let mut v = filled(n, 0.0)?;
+    put_scores(&mut v);
+    Ok(v)
+}
+
+fn sum_of_squares(m: &[f64]) -> Pair {
+    let mut s = ZERO;
+    for i in 0..m.len() {
+        collect(&mut s, two_product(m[i], m[i]));
+    }
+    settled(s)
+}
+
+/// The square of the correlation of sorted values with the scores.
+fn straightness(xs: &[f64], e: Extent, scores: &[f64], squares: Pair) -> f64 {
+    let factor = power_of_two(0 -% common_unit(e, 0.0));
+    let v = spread(&xs, factor);
+    let mut s = ZERO;
+    for i in 0..xs.len() {
+        if i < scores.len() {
+            let d = deviation(factor * xs[i], v.mean);
+            let p = two_product(scores[i], d.hi);
+            collect(&mut s, Pair { hi: p.hi, lo: p.lo + scores[i] * d.lo });
+        }
+    }
+    let both = settled(s);
+    let w = pair_div(pair_mul(both, both), pair_mul(v.squares, squares));
+    let x = w.hi + w.lo;
+    if x > 1.0 { 1.0 } else { x }
+}
+
+fn ties(v: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..v.len() {
+        let before = i > 0 && v[i - 1] == v[i];
+        let after = i + 1 < v.len() && v[i + 1] == v[i];
+        if before || after {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn shapiro_francia(xs: &[f64], draws: usize, r: &mut Rng) -> Result<Test, Error> {
+    let e = extent(&xs)?;
+    let n = xs.len();
+    if n < 3 || e.low == e.high || draws == 0 {
+        return Err(Error::Domain);
+    }
+    let scores = normal_scores(n)?;
+    let squares = sum_of_squares(&scores);
+    let v = sorted(&xs)?;
+    let w = straightness(&v, e, &scores, squares);
+    let mut one = filled(n, 0.0)?;
+    let mut count: usize = 0;
+    for _k in 0..draws {
+        fill_normal(&mut one, &mut r);
+        sort(&mut one);
+        let f = extent(&one)?;
+        if straightness(&one, f, &scores, squares) <= w {
+            count = count +% 1;
+        }
+    }
+    let mut o = options();
+    o.level = NAN;
+    let mut t = blank(Kind::ShapiroFrancia, o);
+    t.reference = Reference::Simulated;
+    t.statistic = w;
+    t.effect = w;
+    t.effect_kind = Effect::StraightnessW;
+    t.first = n;
+    let share = pair_div(number(count +% 1), number(draws +% 1));
+    put(&mut t, Tail { log: ZERO, factor: share });
+    t.tied = ties(&v);
+    if t.tied > 0 {
+        t.caution = Caution::Ties;
+    }
+    Ok(t)
+}
+
+pub fn shapiro_francia_present(xs: &[f64], draws: usize, r: &mut Rng) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let mut t = shapiro_francia(&p.values, draws, &mut r)?;
+    t.missing = p.missing;
+    Ok(t)
+}

@@ -1,0 +1,88 @@
+use learn_minimize_block_cycles::{Change, Cycle, State};
+use learn_minimize_block_model::Place;
+
+// Reviews of a projection search that waited for 256 or 384 measurements. `best` is the row of
+// the incumbent.
+
+/// A productive local search can go quiet well before the planned switch: Rust `review_wait`,
+/// asked at 256 measurements when the start is planned for 384. Require a fading third window and
+/// an entire fourth window without a record. Keep half the displacement from the midpoint. An
+/// answer also moves the start to 256.
+pub fn review_wait(costs: &[u128], best: usize) -> Option<Change>
+    ensures best < 128 ==> result == None;
+
+example review_wait([], 0) == None;
+example review_wait([], 0) != Some(Change {
+    center: None,
+    cycle: Cycle { radius: 35, stride: 120, period: 16 },
+});
+
+/// The answer of `start_delayed`.
+#[derive(Copy)]
+pub struct Launch {
+    /// The new center, or none to keep the planned one.
+    pub center: Option<Place>,
+    /// The new cycle, or none to keep the planned directions.
+    pub cycle: Option<Cycle>,
+    /// Take the cycle only if its second batch still moves some coordinate. A rounded one-unit
+    /// move can disappear as soon as the radius shrinks. The test needs floats, so it is left to
+    /// the caller.
+    pub tentative: bool,
+}
+
+/// Review a delayed start once, before the first joint probe: Rust `start_delayed`. Record both
+/// the size and frequency of improvements in each 64-call window. Missing a record is distinct
+/// from setting several small ones.
+///
+/// There are 256 or 384 costs, as many as the start says.
+pub fn start_delayed(costs: &[u128], best: usize) -> Launch
+    ensures costs.len() < 256 ==> result.center == None;
+
+example start_delayed([], 5) == Launch { center: None, cycle: None, tentative: false };
+example start_delayed([], 5) != Launch {
+    center: Some(Place { from: 0, to: 5, halvings: 1 }),
+    cycle: None,
+    tentative: false,
+};
+
+/// The answer of `regroup_delayed`.
+#[derive(Copy)]
+pub struct Regroup {
+    pub change: Option<Change>,
+    /// Finish one more window before changing directions: Rust sets `extend_review`.
+    pub extend: bool,
+}
+
+/// Review delayed searches at complete batch boundaries: Rust `regroup_delayed`.
+///
+/// `axes` is the number of movable axes, `period` that of the present cycle or 0 while the
+/// directions are random, and `extended` whether an earlier answer had `extend`.
+pub fn regroup_delayed(
+    costs: &[u128],
+    s: State,
+    best: usize,
+    axes: usize,
+    period: usize,
+    extended: bool,
+) -> Regroup
+    ensures costs.len() == 0 ==> result.change == None;
+
+example regroup_delayed(
+    [],
+    State { start: 384, batch: 2, preview: false, deferred: false },
+    0,
+    600,
+    0,
+    false,
+) == Regroup { change: None, extend: false };
+example regroup_delayed(
+    [],
+    State { start: 384, batch: 2, preview: false, deferred: false },
+    0,
+    600,
+    0,
+    false,
+) != Regroup {
+    change: Some(Change { center: None, cycle: Cycle { radius: 35, stride: 120, period: 16 } }),
+    extend: false,
+};

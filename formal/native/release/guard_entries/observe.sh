@@ -65,8 +65,10 @@ fi
 if [ "$mode" = units ]; then
     units=${MAKOTO_GUARD_UNITS:-$(literal_build release/guard_units)}
     "$entries" unit-jobs >requests
+    MAKOTO_CLOSED_FIXTURES=${MAKOTO_CLOSED_FIXTURES:-$(literal_build closed_fixtures)}
+    export MAKOTO_CLOSED_FIXTURES
     observe() {
-        "${PYTHON:-python3}" -IB "$native/package_closed.py" --fixture-trace "$1" image core "$2"
+        bash "$native/fixture_trace.sh" "$1" image core "$2"
     }
     observe units requests >traces
     "$entries" unit-edit >edit

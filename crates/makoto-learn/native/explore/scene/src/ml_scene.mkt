@@ -1,0 +1,667 @@
+use ml_buffer::Buffer;
+use ml_geometry::{drawable, swing};
+use ml_label::Font;
+use ml_paint::{Fill, Stroke, clamped, cleaned, same};
+use ml_path::complete;
+use ml_scene_text::put_mended;
+use ml_vec::{extend, pop, product, push};
+
+impl Scene {
+    pub fn new(width: f64, height: f64) -> Scene {
+        let fits = width > 0.0 && width <= LARGEST_PAGE && height > 0.0 && height <= LARGEST_PAGE;
+        Scene {
+            page: Page { width: width, height: height, background: None },
+            title: vec_new(),
+            about: vec_new(),
+            items: vec_new(),
+            verbs: vec_new(),
+            points: vec_new(),
+            styles: vec_new(),
+            painted: vec_new(),
+            symbols: vec_new(),
+            runs: vec_new(),
+            sizes: vec_new(),
+            colors: vec_new(),
+            images: vec_new(),
+            samples: vec_new(),
+            texts: vec_new(),
+            letters: vec_new(),
+            glyphs: vec_new(),
+            spans: vec_new(),
+            groups: vec_new(),
+            open: vec_new(),
+            fault: if fits { None } else { Some(Error::Domain) },
+        }
+    }
+
+    /// Record the first failure.
+    fn note(&mut self, done: Result<(), Error>) {
+        if let Err(e) = done {
+            if self.fault == None {
+                self.fault = Some(e);
+            }
+        }
+    }
+
+    pub fn background(&mut self, color: Rgba) {
+        match clamped(color) {
+            Some(c) => {
+                self.page.background = Some(Rgba { r: c.r, g: c.g, b: c.b, a: 1.0 });
+            }
+            None => self.note(Err(Error::Domain)),
+        }
+    }
+
+    pub fn describe(&mut self, title: &[u8], about: &[u8]) {
+        let named = keep_text(&mut self.title, &title);
+        self.note(named);
+        let told = keep_text(&mut self.about, &about);
+        self.note(told);
+    }
+
+    pub fn draw(&mut self, path: &Path, style: Style) {
+        let done = self.add_path(&path, style);
+        self.note(done);
+    }
+
+    fn add_path(&mut self, path: &Path, style: Style) -> Result<(), Error>
+        uses alloc
+    {
+        let Some(s) = cleaned(style) else {
+            return Err(Error::Domain);
+        };
+        if path.verbs.len() == 0 || shows_nothing(&s) {
+            return check(&path);
+        }
+        let reach = self.store(&path)?;
+        let k = self.keep_style(&s)?;
+        push(&mut self.painted, Painted { path: reach, style: k })?;
+        let row: usize = self.painted.len() -% 1;
+        push(&mut self.items, Item::Path(row))
+    }
+
+    /// Check a path and copy it into the tables.
+    fn store(&mut self, path: &Path) -> Result<Reach, Error>
+        uses alloc
+    {
+        check(&path)?;
+        let verb = self.verbs.len();
+        let point = self.points.len();
+        extend(&mut self.verbs, &path.verbs)?;
+        extend(&mut self.points, &path.points)?;
+        Ok(
+            Reach {
+                verb: verb,
+                verb_end: self.verbs.len(),
+                point: point,
+                point_end: self.points.len(),
+            },
+        )
+    }
+
+    /// The row of a style. Items that follow each other in one style share a row.
+    fn keep_style(&mut self, s: &Style) -> Result<usize, Error>
+        uses alloc
+    {
+        let n = self.styles.len();
+        if n > 0 {
+            if same(&self.styles[n - 1], &s) {
+                return Ok(n - 1);
+            }
+        }
+        push(&mut self.styles, s)?;
+        Ok(n)
+    }
+
+    pub fn symbol(&mut self, path: &Path) -> usize {
+        let index = self.symbols.len();
+        let stored = self.store(&path);
+        match stored {
+            Ok(reach) => {
+                let done = push(&mut self.symbols, reach);
+                self.note(done);
+            }
+            Err(e) => self.note(Err(e)),
+        }
+        index
+    }
+
+    pub fn marks(&mut self, symbol: usize, at: &[Point], style: Style) {
+        let sizes: [f64; 0] = [];
+        let colors: [Rgba; 0] = [];
+        self.varied(symbol, &at, &sizes, &colors, style);
+    }
+
+    pub fn varied(
+        &mut self,
+        symbol: usize,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+        style: Style,
+    ) {
+        let done = self.add_marks(symbol, &at, &sizes, &colors, style);
+        self.note(done);
+    }
+
+    fn add_marks(
+        &mut self,
+        symbol: usize,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+        style: Style,
+    ) -> Result<(), Error>
+        uses alloc
+    {
+        if symbol >= self.symbols.len()
+            || (sizes.len() > 0 && sizes.len() != at.len())
+            || (colors.len() > 0 && colors.len() != at.len()) {
+            return Err(Error::Shape);
+        }
+        if !points_drawable(&at) || !sizes_drawable(&sizes) {
+            return Err(Error::Domain);
+        }
+        let Some(s) = cleaned(style) else {
+            return Err(Error::Domain);
+        };
+        if at.len() == 0 || shows_nothing(&s) {
+            return Ok(());
+        }
+        let point = self.points.len();
+        let size = self.sizes.len();
+        let color = self.colors.len();
+        extend(&mut self.points, &at)?;
+        extend(&mut self.sizes, &sizes)?;
+        for i in 0..colors.len() {
+            let Some(c) = clamped(colors[i]) else {
+                return Err(Error::Domain);
+            };
+            push(&mut self.colors, c)?;
+        }
+        let k = self.keep_style(&s)?;
+        push(
+            &mut self.runs,
+            Run {
+                symbol: symbol,
+                style: k,
+                point: point,
+                point_end: self.points.len(),
+                size: size,
+                size_end: self.sizes.len(),
+                color: color,
+                color_end: self.colors.len(),
+            },
+        )?;
+        let row: usize = self.runs.len() -% 1;
+        push(&mut self.items, Item::Marks(row))
+    }
+
+    pub fn label(
+        &mut self,
+        label: &Label,
+        at: Point,
+        anchor: Anchor,
+        baseline: Baseline,
+        turn: Turn,
+        color: Rgba,
+    ) {
+        let drop: f64 = match baseline {
+            Baseline::Base => 0.0,
+            Baseline::Middle => -0.5 * label.cap,
+            Baseline::Top => -label.ascent,
+            Baseline::Bottom => label.descent,
+        };
+        let step = swing(turn, 0.0, drop);
+        let text = Text {
+            at: Point { x: at.x + step.x, y: at.y + step.y },
+            anchor: anchor,
+            turn: turn,
+            color: color,
+            width: label.width,
+            spans: label.spans.len(),
+            missing: label.missing,
+        };
+        let done = self.add_label(&label, &text);
+        self.note(done);
+    }
+
+    fn add_label(&mut self, label: &Label, text: &Text) -> Result<(), Error>
+        uses alloc
+    {
+        let Some(color) = clamped(text.color) else {
+            return Err(Error::Domain);
+        };
+        let turn = text.turn;
+        if !point_drawable(text.at) || !(f64_abs(turn.cos) <= 1.0) || !(f64_abs(turn.sin) <= 1.0) {
+            return Err(Error::Domain);
+        }
+        if !drawable(label.width) || !spans_drawable(&label.spans) {
+            return Err(Error::Domain);
+        }
+        if label.spans.len() == 0 || color.a == 0.0 {
+            return Ok(());
+        }
+        let span = self.spans.len();
+        let glyph = self.glyphs.len();
+        let letter = self.letters.len();
+        extend(&mut self.spans, &label.spans)?;
+        extend(&mut self.glyphs, &label.glyphs)?;
+        extend(&mut self.letters, &label.text)?;
+        let mut kept = text;
+        kept.color = color;
+        push(
+            &mut self.texts,
+            Written {
+                text: kept,
+                span: span,
+                span_end: self.spans.len(),
+                glyph: glyph,
+                glyph_end: self.glyphs.len(),
+                letter: letter,
+                letter_end: self.letters.len(),
+            },
+        )?;
+        let row: usize = self.texts.len() -% 1;
+        push(&mut self.items, Item::Text(row))
+    }
+
+    pub fn image(&mut self, image: Image, samples: &[u8]) {
+        let done = self.add_image(image, &samples);
+        self.note(done);
+    }
+
+    fn add_image(&mut self, image: Image, samples: &[u8]) -> Result<(), Error>
+        uses alloc
+    {
+        let r = image.place;
+        if !drawable(r.left) || !drawable(r.bottom) || !drawable(r.right) || !drawable(r.top) {
+            return Err(Error::Domain);
+        }
+        if !holds(image, samples.len()) {
+            return Err(Error::Shape);
+        }
+        if !(r.left < r.right) || !(r.bottom < r.top) {
+            return Ok(());
+        }
+        let sample = self.samples.len();
+        extend(&mut self.samples, &samples)?;
+        push(
+            &mut self.images,
+            Picture { image: image, sample: sample, sample_end: self.samples.len() },
+        )?;
+        let row: usize = self.images.len() -% 1;
+        push(&mut self.items, Item::Image(row))
+    }
+
+    pub fn begin(&mut self, transform: Affine, opacity: f64) {
+        let none = Path::new();
+        let done = self.add_group(transform, opacity, &none, None);
+        self.note(done);
+    }
+
+    pub fn begin_clip(&mut self, transform: Affine, opacity: f64, clip: &Path, rule: Rule) {
+        let done = self.add_group(transform, opacity, &clip, Some(rule));
+        self.note(done);
+    }
+
+    fn add_group(
+        &mut self,
+        transform: Affine,
+        opacity: f64,
+        clip: &Path,
+        rule: Option<Rule>,
+    ) -> Result<(), Error>
+        uses alloc
+    {
+        // The row is on the stack even when the group is refused, so that its `end` matches.
+        let row = self.groups.len();
+        push(&mut self.open, row)?;
+        if self.open.len() > DEEPEST {
+            return Err(Error::Limit);
+        }
+        if !map_drawable(transform) || !(opacity >= 0.0) || !(opacity <= 1.0) {
+            return Err(Error::Domain);
+        }
+        let path = self.store(&clip)?;
+        let group = Group { transform: transform, opacity: opacity, clip: rule };
+        push(&mut self.groups, Clipped { group: group, path: path })?;
+        push(&mut self.items, Item::Group(row))
+    }
+
+    pub fn end(&mut self) {
+        let last = pop(&mut self.open);
+        let done = match last {
+            Some(row) => push(&mut self.items, Item::End(row)),
+            None => Err(Error::Shape),
+        };
+        self.note(done);
+    }
+
+    pub fn fault(&self) -> Option<Error> {
+        self.fault
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn needs_fonts(&self) -> bool {
+        some_loaded(&self.spans)
+    }
+
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// Put a copy of `s` in the place of `v`.
+fn replace(v: &mut Vec<u8>, s: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    v = vec_new();
+    extend(&mut v, &s)
+}
+
+fn shows_nothing(s: &Style) -> bool {
+    match s.fill {
+        Some(_) => false,
+        None => match s.stroke {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+/// Whether a path can enter a scene.
+fn check(path: &Path) -> Result<(), Error> {
+    if path.full {
+        return Err(Error::Memory);
+    }
+    if !complete(&path.verbs, &path.points) {
+        return Err(Error::Shape);
+    }
+    if !points_drawable(&path.points) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+fn point_drawable(p: Point) -> bool {
+    drawable(p.x) && drawable(p.y)
+}
+
+fn points_drawable(points: &[Point]) -> bool {
+    for i in 0..points.len() {
+        if !point_drawable(points[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sizes_drawable(sizes: &[f64]) -> bool {
+    for i in 0..sizes.len() {
+        if !(sizes[i] >= 0.0) || !drawable(sizes[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Put a text in the place of another, with U+FFFD for bytes that are not UTF-8.
+fn keep_text(to: &mut Vec<u8>, text: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_mended(&mut b, &text);
+    let all = b.finish()?;
+    replace(&mut to, &all)?;
+    Ok(())
+}
+
+fn some_loaded(spans: &[Span]) -> bool {
+    for i in 0..spans.len() {
+        match spans[i].font {
+            Font::Loaded(_) => {
+                return true;
+            }
+            Font::Standard(_) => {}
+        }
+    }
+    false
+}
+
+fn spans_drawable(spans: &[Span]) -> bool {
+    for i in 0..spans.len() {
+        let s = spans[i];
+        if !drawable(s.x) || !drawable(s.y) || !drawable(s.width) {
+            return false;
+        }
+        if !(s.size > 0.0) || !drawable(s.size) {
+            return false;
+        }
+    }
+    true
+}
+
+fn map_drawable(m: Affine) -> bool {
+    drawable(m.a)
+        && drawable(m.b)
+        && drawable(m.c)
+        && drawable(m.d)
+        && drawable(m.e)
+        && drawable(m.f)
+}
+
+/// Whether an image has a sample and `n` bytes of them.
+fn holds(image: Image, n: usize) -> bool {
+    if image.width == 0 || image.height == 0 {
+        return false;
+    }
+    let Some(cells) = product(image.width, image.height) else {
+        return false;
+    };
+    let channels: usize = match image.pixels {
+        Pixels::Rgb => 3,
+        Pixels::Rgba => 4,
+    };
+    match product(cells, channels) {
+        Some(bytes) => bytes == n,
+        None => false,
+    }
+}
+
+pub fn play<D: Device>(s: &Scene, d: &mut D) -> Result<(), Error> {
+    if let Some(e) = s.fault {
+        return Err(e);
+    }
+    if s.open.len() > 0 {
+        return Err(Error::Shape);
+    }
+    d.start(&s.page, &s.title, &s.about);
+    for i in 0..s.symbols.len() {
+        let r = s.symbols[i];
+        if within(r, s.verbs.len(), s.points.len()) {
+            d.symbol(i, &s.verbs[r.verb..r.verb_end], &s.points[r.point..r.point_end]);
+        }
+    }
+    for i in 0..s.items.len() {
+        match s.items[i] {
+            Item::Path(k) => play_path(&s, i, k, &mut d),
+            Item::Marks(k) => play_marks(&s, i, k, &mut d),
+            Item::Image(k) => play_image(&s, i, k, &mut d),
+            Item::Text(k) => play_text(&s, i, k, &mut d),
+            Item::Group(k) => play_group(&s, i, k, &mut d),
+            Item::End(k) => {
+                if k < s.groups.len() {
+                    d.end_group(&s.groups[k].group);
+                }
+            }
+        }
+    }
+    d.finish(&s.page);
+    Ok(())
+}
+
+// The ranges in the tables are right by construction. The tests below are what tells the
+// checker so.
+
+fn within(r: Reach, verbs: usize, points: usize) -> bool
+    ensures result ==> r.verb <= r.verb_end && r.verb_end <= verbs
+    ensures result ==> r.point <= r.point_end && r.point_end <= points
+{
+    r.verb <= r.verb_end && r.verb_end <= verbs && r.point <= r.point_end && r.point_end <= points
+}
+
+/// `from..to` is a range of `n` elements.
+fn ranges(from: usize, to: usize, n: usize) -> bool
+    ensures result == (from <= to && to <= n)
+{
+    from <= to && to <= n
+}
+
+fn play_path<D: Device>(s: &Scene, item: usize, k: usize, d: &mut D)
+    uses alloc
+{
+    if k >= s.painted.len() {
+        return;
+    }
+    let p = s.painted[k];
+    let r = p.path;
+    if p.style < s.styles.len() && within(r, s.verbs.len(), s.points.len()) {
+        d.path(
+            item,
+            &s.styles[p.style],
+            &s.verbs[r.verb..r.verb_end],
+            &s.points[r.point..r.point_end],
+        );
+    }
+}
+
+fn play_marks<D: Device>(s: &Scene, item: usize, k: usize, d: &mut D)
+    uses alloc
+{
+    if k >= s.runs.len() {
+        return;
+    }
+    let r = s.runs[k];
+    if r.style >= s.styles.len()
+        || !ranges(r.point, r.point_end, s.points.len())
+        || !ranges(r.size, r.size_end, s.sizes.len())
+        || !ranges(r.color, r.color_end, s.colors.len()) {
+        return;
+    }
+    send_marks(
+        item,
+        r.symbol,
+        &s.styles[r.style],
+        &s.points[r.point..r.point_end],
+        &s.sizes[r.size..r.size_end],
+        &s.colors[r.color..r.color_end],
+        &mut d,
+    );
+}
+
+fn send_marks<D: Device>(
+    item: usize,
+    symbol: usize,
+    style: &Style,
+    at: &[Point],
+    sizes: &[f64],
+    colors: &[Rgba],
+    d: &mut D,
+)
+    uses alloc
+{
+    if sizes.len() != 0 && sizes.len() != at.len() {
+        return;
+    }
+    if colors.len() != 0 && colors.len() != at.len() {
+        return;
+    }
+    d.marks(item, symbol, &style, &at, &sizes, &colors);
+}
+
+fn play_image<D: Device>(s: &Scene, item: usize, k: usize, d: &mut D)
+    uses alloc
+{
+    if k >= s.images.len() {
+        return;
+    }
+    let p = s.images[k];
+    let m = p.image;
+    if ranges(p.sample, p.sample_end, s.samples.len()) && m.width >= 1 && m.height >= 1 {
+        d.image(item, &m, &s.samples[p.sample..p.sample_end]);
+    }
+}
+
+fn play_text<D: Device>(s: &Scene, item: usize, k: usize, d: &mut D)
+    uses alloc
+{
+    if k >= s.texts.len() {
+        return;
+    }
+    let w = s.texts[k];
+    if ranges(w.span, w.span_end, s.spans.len())
+        && ranges(w.glyph, w.glyph_end, s.glyphs.len())
+        && ranges(w.letter, w.letter_end, s.letters.len()) {
+        d.text(item, &w.text);
+        play_spans(
+            &w.text,
+            &s.spans[w.span..w.span_end],
+            &s.glyphs[w.glyph..w.glyph_end],
+            &s.letters[w.letter..w.letter_end],
+            &mut d,
+        );
+        d.end_text(&w.text);
+    }
+}
+
+fn play_spans<D: Device>(text: &Text, spans: &[Span], glyphs: &[Glyph], letters: &[u8], d: &mut D)
+    uses alloc
+{
+    for i in 0..spans.len() {
+        let p = spans[i];
+        if ranges(p.start, p.end, glyphs.len()) && ranges(p.from, p.to, letters.len()) {
+            d.span(&text, &p, &glyphs[p.start..p.end], &letters[p.from..p.to]);
+        }
+    }
+}
+
+fn play_group<D: Device>(s: &Scene, item: usize, k: usize, d: &mut D)
+    uses alloc
+{
+    if k >= s.groups.len() {
+        return;
+    }
+    let g = s.groups[k];
+    let r = g.path;
+    if within(r, s.verbs.len(), s.points.len()) {
+        d.group(item, &g.group, &s.verbs[r.verb..r.verb_end], &s.points[r.point..r.point_end]);
+    }
+}
+
+pub fn origin(text: &Text) -> Point {
+    let back: f64 = match text.anchor {
+        Anchor::Left => 0.0,
+        Anchor::Center => -0.5 * text.width,
+        Anchor::Right => -text.width,
+    };
+    let step = swing(text.turn, back, 0.0);
+    Point { x: text.at.x + step.x, y: text.at.y + step.y }
+}
+
+pub fn paint_mark(style: &Style, color: Rgba) -> Style {
+    let mut out = style;
+    if let Some(f) = style.fill {
+        out.fill = Some(Fill { color: color, rule: f.rule });
+        return out;
+    }
+    if let Some(s) = style.stroke {
+        let mut t: Stroke = s;
+        t.color = color;
+        out.stroke = Some(t);
+    }
+    out
+}

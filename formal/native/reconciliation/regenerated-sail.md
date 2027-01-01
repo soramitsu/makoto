@@ -44,7 +44,7 @@ the results before applying any semantic reader.
 The [inventory test](compiler_views/test.sh) exercises selection,
 whole-model classification, renaming and failed captures. Build Kamotsu
 from this checkout and run `sh "$d/compiler_views/test.sh"`.
-The [host bindings](regenerated_tokens.py) pass complete function bytes
+The [host bindings](regenerated_host.sh) pass complete function bytes
 to Makoto. The reader uses `std::c_tokens::numbered_pairs` to track each
 name's first use. The helper reader then checks the renamed body against
 the original tokens, preserving comments and spacing in the rewrite.
@@ -78,7 +78,7 @@ resets, uses and reverse-order destruction. It checks the model hooks
 and rejects references elsewhere. This checks structure and separation.
 It assumes the runtime implements its allocation and integer operations.
 
-The separate [helper comparison](regenerated_binding.py)
+The separate [helper comparison](helper_bindings/README.md)
 checked 56 bodies, 2,584 name changes, 932 distinct scratch cells and
 55 relocated assertions. The 15 rejection cases include changes to
 reachable labels and scope, a new path into an omitted failure call,
@@ -186,7 +186,7 @@ checks the boot and dispatch imports, tokenizes each branch enumeration
 and the recorder, and regenerates the Lean witness from the saved tokens.
 The [proof inventory](recorder_checks/proofs.json) lists the declarations
 and expected axiom groups for the callback modules. Projection and
-replay invoke the checker through the [token reader](regenerated_tokens.py).
+replay invoke the checker through the [shared host](regenerated_host.sh).
 Replay checks the digest of the 23-entry inventory.
 
 Set `bundle` to the `qualification-field-20261220` directory inside
@@ -195,12 +195,12 @@ write fresh files. Use absolute paths for local inputs and outputs.
 
 ```sh
 gzip -dc "$snapshot" > "$work/archived.c"
-"$py" -OB "$d/regenerated_projection.py" --handlers --bundle "$bundle" --new "$new" \
+sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --old --model "$work/archived.c" --out "$work/handler-old.json"
-"$py" -OB "$d/regenerated_projection.py" --handlers --bundle "$bundle" --new "$new" \
+sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --model "$c" --out "$work/handler-new.json"
 export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
-"$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
+sh "$d/regenerated_projection.sh" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" --complete \
   --step-inputs "$packet/arm64/replay" \
   --out "$work/projection"
@@ -210,8 +210,8 @@ sh "$d/regenerated_replay.sh" --bundle "$bundle" \
 sh "$d/branch_readback/test.sh"
 sh "$d/emulator_readback/test.sh"
 MAKOTO_TEST_REGENERATED="$work/replay" MAKOTO_TEST_SAIL_C="$c" \
-  "$py" -OB "$d/regenerated_tokens.py" --controls
-python3.12 -OBS "$d/regenerated_binding.py" --controls \
+  sh "$d/regenerated_controls.sh" --controls
+sh "$d/regenerated_binding.sh" --controls \
   --old-base "$old/src/v8_base.sail" --new-base "$new/src/v8_base.sail" \
   --archive "$work/archived.c" --model "$c"
 export MAKOTO_ARM94="$new" MAKOTO_ARM94_OLD="$old"
@@ -243,7 +243,7 @@ with the compressed baseline and its matching runtime to check the
 earlier model.
 
 ```sh
-"$py" -OB "$d/regenerated_run.py" --branch-probe --bundle "$bundle" --model "$c" \
+sh "$d/branch_probe.sh" --branch-probe --bundle "$bundle" --model "$c" \
   --runtime "$build/lib" --gmp "$gmp" --out "$work/probe-new.json"
 ```
 
@@ -318,7 +318,7 @@ or out-of-range step. [BranchTransfer](BranchTransfer.lean) specializes
 the result to the fixed retail entry, terminal PC, return kind, 96 output
 bytes and preservation of surrounding memory.
 
-The [address reader](translation_flow.py) separately interprets the
+The [address reader](translation_tables/src/flow.mkt) separately interprets the
 AArch64_TranslateAddress wrapper. It enumerates four access classes,
 both settings of profiling at entry and at exit, RME, the initial fault,
 three possible debug outcomes and a granule denial. The [Lean
@@ -333,7 +333,7 @@ regime, context and announcement actions to leave that state unchanged.
 two outcome definitions and the Sail and C wrapper tokens. It checks
 that both notifications return unit without changing the state.
 
-[The context reader](translation_context.py) follows the
+[The context reader](translation_tables/src/context.mkt) follows the
 regime selector, S1 TLB context dispatch, all four context builders and
 `AArch64_GetTranslationStartInfo`. It tracks the origins of the eight
 descriptor fields and the VMID, ASID and CnP values. Unspecified fields

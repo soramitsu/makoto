@@ -1,0 +1,70 @@
+use cmd_host::{entry, request};
+use cmd_value::{put_key, put_map, put_text};
+use ml_buffer::Buffer;
+use ml_vec::push;
+
+const SYNTAX: u8 = 13;
+/// Bytes of one token.
+const SIZE: usize = 9;
+
+/// The number in the four bytes from `at` on, or 0 when they are not there.
+fn word(s: &[u8], at: usize) -> usize {
+    if at >= s.len() || s.len() - at < 4 {
+        return 0;
+    }
+    (s[at] as usize)
+        | (s[at + 1] as usize) << 8
+        | (s[at + 2] as usize) << 16
+        | (s[at + 3] as usize) << 24
+}
+
+fn kind(n: u8) -> Kind {
+    match n {
+        0 => Kind::Name,
+        1 => Kind::Keyword,
+        2 => Kind::Integer,
+        3 => Kind::Float,
+        4 => Kind::Label,
+        5 => Kind::Text,
+        6 => Kind::Bytes,
+        7 => Kind::Mark,
+        _ => Kind::Malformed,
+    }
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Vec<Token>, Error> {
+    let mut out: Vec<Token> = vec_new();
+    let mut from: usize = 0;
+    while bytes.len() - from >= SIZE
+        invariant from <= bytes.len() && out.len() <= from
+        decreases bytes.len() - from
+    {
+        let token = Token {
+            kind: kind(bytes[from]),
+            at: Span { start: word(&bytes, from + 1), end: word(&bytes, from + 5) },
+        };
+        let added = push(&mut out, token);
+        match added {
+            Ok(_) => {}
+            Err(_) => {
+                return Err(Error::Memory);
+            }
+        }
+        from += SIZE;
+    }
+    Ok(out)
+}
+
+pub fn tokens(source: &[u8]) -> Result<Vec<Token>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "tokens");
+    put_text(&mut b, &source);
+    let v = request(SYNTAX, b)?;
+    let bytes = entry(&v, "tokens")?;
+    let made = decode(&bytes);
+    match made {
+        Ok(t) => Ok(t),
+        Err(_) => Err(Error::Memory),
+    }
+}

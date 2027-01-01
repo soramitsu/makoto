@@ -1,0 +1,143 @@
+use ml_draw::uniform_between;
+use ml_exp::exp;
+use ml_paint::hex;
+use ml_plot_theme::column;
+use ml_random::seeded;
+use ml_trig::{cos, sin};
+use ml_vec::push;
+
+const WHOLE: f64 = 6.283185307179586;
+
+pub fn sized(width: f64, height: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = height;
+    t
+}
+
+pub fn steps(from: f64, to: f64, n: usize) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let t = if n > 1 { i as% f64 / (n - 1) as% f64 } else { 0.0 };
+        push(&mut out, from + t * (to - from))?;
+    }
+    Ok(out)
+}
+
+fn height(kind: usize, x: f64, y: f64) -> f64 {
+    if kind == 0 {
+        return x * x - y * y;
+    }
+    if kind == 1 {
+        return sin(2.0 * x) * cos(1.5 * y);
+    }
+    exp(0.0 - x * x - y * y) - 0.5 * exp(0.0 - (x - 1.0) * (x - 1.0) - (y + 1.0) * (y + 1.0))
+}
+
+pub fn hills(kind: usize, x: &[f64], y: &[f64], tilt: f64) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..y.len() {
+        for j in 0..x.len() {
+            push(&mut out, height(kind, x[j], y[i]) + tilt * x[j])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn ring(a: f64, b: f64, at: f64, rows: usize, cols: usize) -> Result<Grid, Error> {
+    let mut g = Grid { x: vec_new(), y: vec_new(), z: vec_new(), cols: cols +% 1 };
+    for i in 0..rows +% 1 {
+        let t = i as% f64 / rows as% f64;
+        let p = if a > 0.0 { WHOLE * t } else { WHOLE / 2.0 * t - WHOLE / 4.0 };
+        for j in 0..cols +% 1 {
+            let q = WHOLE * j as% f64 / cols as% f64;
+            let r = a + b * cos(p);
+            push(&mut g.x, at + r * cos(q))?;
+            push(&mut g.y, r * sin(q))?;
+            push(&mut g.z, b * sin(p))?;
+        }
+    }
+    Ok(g)
+}
+
+pub fn scattered(seed: u64, n: usize, spread: f64) -> Result<Grid, Error> {
+    let mut r = seeded(seed);
+    let mut g = Grid { x: vec_new(), y: vec_new(), z: vec_new(), cols: 0 };
+    for i in 0..n {
+        let a = uniform_between(&mut r, 0.0 - spread, spread);
+        let b = uniform_between(&mut r, 0.0 - spread, spread);
+        let c = uniform_between(&mut r, 0.0 - spread, spread);
+        push(&mut g.x, a)?;
+        push(&mut g.y, b)?;
+        push(&mut g.z, c)?;
+    }
+    Ok(g)
+}
+
+pub fn figure(kind: usize, azimuth: f64, elevation: f64, eye: f64) -> Result<Space, Error> {
+    let mut s = Space::new(sized(252.0, 187.2));
+    s.stand(azimuth, elevation);
+    if eye > 0.0 {
+        s.eye(eye);
+    }
+    s.labels("First", "Second", "Third");
+    if kind < 3 {
+        let x = steps(-2.0, 2.0, 17)?;
+        let y = steps(-1.5, 2.0, 15)?;
+        let z = hills(kind, &x, &y, 0.0)?;
+        s.surface(&x, &y, &z);
+        if kind == 2 {
+            let levels = [-0.3, 0.0, 0.3, 0.6];
+            s.floor_lines(&levels);
+            s.range(2, -1.0, 1.0);
+        }
+        return Ok(s);
+    }
+    if kind == 3 {
+        let a = ring(1.0, 0.35, 0.0, 14, 24)?;
+        let b = ring(0.0, 0.8, 0.7, 12, 20)?;
+        s.series("Ring");
+        s.sheet(&a.x, &a.y, &a.z, a.cols);
+        s.series("Ball");
+        s.sheet(&b.x, &b.y, &b.z, b.cols);
+        s.equal_units();
+        return Ok(s);
+    }
+    if kind == 4 {
+        let x = [0.0, 1.0, 2.0, 0.0, 1.0, 2.0];
+        let y = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let z = [3.0, -2.0, 4.0, 1.0, 5.0, 2.5];
+        s.bars(&x, &y, &z);
+        s.names(0, "Low|Middle|High");
+        s.names(1, "One|Two");
+        return Ok(s);
+    }
+    if kind == 5 {
+        let a = scattered(7, 50, 1.0)?;
+        let b = scattered(8, 50, 1.0)?;
+        s.scatter(&a.x, &a.y, &a.z);
+        s.values(&b.x);
+        let areas = steps(1.0, 9.0, 50)?;
+        s.sizes(&areas);
+        s.drops();
+        s.line(&b.x, &b.y, &b.z);
+        s.color(hex(0x888888));
+        s.width(0.5);
+        return Ok(s);
+    }
+    if kind == 6 {
+        let x = steps(-2.0, 2.0, 15)?;
+        let z = hills(1, &x, &x, 0.0)?;
+        let a = scattered(9, 60, 1.0)?;
+        s.surface(&x, &x, &z);
+        s.fade(0.6);
+        s.scatter(&a.x, &a.y, &a.z);
+        s.title("Points before and behind");
+        return Ok(s);
+    }
+    let x = steps(-2.0, 2.0, 15)?;
+    let z = hills(0, &x, &x, 0.0)?;
+    s.wire(&x, &x, &z);
+    s.note("Middle", 0.0, 0.0, 0.0);
+    Ok(s)
+}

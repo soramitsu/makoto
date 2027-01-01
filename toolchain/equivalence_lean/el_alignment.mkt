@@ -1,0 +1,217 @@
+// Which steps of two loops belong together. Rust's equivalence/lean/
+// alignment.rs.
+//
+// Everything here is a guess and proves nothing. An expansion keeps the rest
+// of the loop in the goal, and a group has to be proved with its real steps
+// and the guard after them. A wrong guess leaves a goal that Lean refuses.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use core_types::append;
+use el_layout::Layouts;
+use el_tree::pop;
+
+// `fuel` is the number of visits of the head plus one, or 0 when it is not a
+// small constant. `width` counts the steps of the counter in one iteration,
+// and `prefix` those before the loop. `inside` counts the loops in it.
+#[derive(Copy)]
+pub struct Hint { pub fuel: u64, pub width: u64, pub prefix: u64, pub inside: u64 }
+
+const MOST: u64 = 4096;
+
+// The value of an integer constant that is a usize.
+fn literal(p: &Image, o: u64) -> Option<u64> {
+    if tag(&p,o) != core_ids::OPERAND_CONST { return None; }
+    let c = payload(&p,o);
+    if tag(&p,c) != core_ids::CONSTVAL_INT { return None; }
+    let id = get(&p,payload(&p,c),core_ids::CONSTINT_VALUE) as usize;
+    let value = std::decimal::parse_u128(&p.bytes[p.starts[id]..p.starts[id+1]])?;
+    if value > 18446744073709551615u128 { return None; }
+    Some(value as u64)
+}
+
+// How far the counter moves in the assignment `s`. `before` is the statement
+// before it, or 0.
+fn moved(p: &Image, before: u64, s: u64) -> u64 {
+    if before == 0 { return 1; }
+    let src = get(&p,payload(&p,get(&p,s,core_ids::STMT_KIND)),core_ids::STMTASSIGN_SRC);
+    let rv = el_layout::bound_binary(&p,before);
+    if rv == 0 || tag(&p,src) != core_ids::OPERAND_COPY { return 1; }
+    let op = get(&p,rv,core_ids::RVBINARY_OP);
+    if op != core_ids::BINOP_ADD && op != core_ids::BINOP_SUB && op != core_ids::BINOP_ADDWRAP && op != core_ids::BINOP_SUBWRAP { return 1; }
+    if get(&p,payload(&p,get(&p,before,core_ids::STMT_KIND)),core_ids::STMTLET_DST) != payload(&p,src) { return 1; }
+    let value = literal(&p,get(&p,rv,core_ids::RVBINARY_RHS));
+    match value { Some(n) => { if n <= MOST { return n; } }, None => {}, }
+    1
+}
+
+// The steps of the counter in the first `end` statements of a block, without
+// those in loops.
+fn updates(p: &Image, block: u64, end: usize, local: u64) -> u64 uses alloc {
+    let mut total = 0u64;
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,end as u64);
+    append(&mut todo,block);
+    // No program has more blocks than cells.
+    let mut steps = p.cells.len()+1;
+    while todo.len() > 1 && steps > 0
+        decreases steps
+    {
+        steps -= 1;
+        let list = pop(&mut todo);
+        let count = pop(&mut todo);
+        for i in 0usize..count as usize {
+            let s = item(&p,list,i);
+            let k = tag(&p,get(&p,s,core_ids::STMT_KIND));
+            let r = payload(&p,get(&p,s,core_ids::STMT_KIND));
+            if k == core_ids::STMTKIND_ASSIGN && get(&p,get(&p,r,core_ids::STMTASSIGN_PLACE),core_ids::PLACE_LOCAL) == local {
+                total += moved(&p,if i > 0 { item(&p,list,i-1) } else { 0u64 },s);
+            } else if k == core_ids::STMTKIND_IF {
+                let yes = get(&p,r,core_ids::STMTIF_THEN_BLOCK);
+                let no = get(&p,r,core_ids::STMTIF_ELSE_BLOCK);
+                append(&mut todo,len(&p,yes) as u64);
+                append(&mut todo,yes);
+                append(&mut todo,len(&p,no) as u64);
+                append(&mut todo,no);
+            } else if k == core_ids::STMTKIND_SWITCH {
+                let arms = get(&p,r,core_ids::STMTSWITCH_ARMS);
+                for j in 0usize..len(&p,arms) {
+                    let body = get(&p,item(&p,arms,j),core_ids::SWITCHARM_BODY);
+                    append(&mut todo,len(&p,body) as u64);
+                    append(&mut todo,body);
+                }
+            }
+        }
+    }
+    total
+}
+
+// The number that a local starts with, from the last plain let of it.
+fn initial(p: &Image, block: u64, end: usize, local: u64) -> Option<u64> {
+    let mut i = end;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let kind = get(&p,item(&p,block,i),core_ids::STMT_KIND);
+        if tag(&p,kind) != core_ids::STMTKIND_LET { continue; }
+        let r = payload(&p,kind);
+        let rv = get(&p,r,core_ids::STMTLET_RV);
+        if get(&p,r,core_ids::STMTLET_DST) != local || tag(&p,rv) != core_ids::RVALUE_USE { continue; }
+        let value = literal(&p,payload(&p,rv));
+        match value { Some(n) => { return Some(n); }, None => {}, }
+    }
+    None
+}
+
+// The hint for the loop with the record `r` after `end` statements of a
+// block.
+pub fn infer(ls: &Layouts, p: &Image, lp: u64, block: u64, end: usize, r: u64, inside: u64) -> Hint uses alloc {
+    let head = get(&p,r,core_ids::STMTWHILE_HEAD);
+    let body = get(&p,r,core_ids::STMTWHILE_BODY);
+    let mut i = len(&p,head);
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        let rv = el_layout::bound_binary(&p,item(&p,head,i));
+        if rv == 0 { continue; }
+        let op = get(&p,rv,core_ids::RVBINARY_OP);
+        if !core_types::is_comparison(op) { continue; }
+        let found = el_layout::guard(&ls,&p,lp,rv);
+        let g = match found { Some(g) => g, None => { continue; }, };
+        let down = (op == core_ids::BINOP_GT || op == core_ids::BINOP_GE) != g.turned;
+        // A last look at the guard, and one more visit if the bound itself
+        // is reached. A large or unknown count is left to induction.
+        let more = if op == core_ids::BINOP_LE || op == core_ids::BINOP_GE { 2u64 } else { 1u64 };
+        let upper = if down { initial(&p,block,end,g.local) } else { literal(&p,g.bound) };
+        let fuel = match upper { Some(n) => { if n <= MOST-more { n+more+1 } else { 0u64 } }, None => 0u64, };
+        let steps = updates(&p,body,len(&p,body),g.local);
+        let prefix = updates(&p,block,end,g.local);
+        return Hint { fuel: fuel, width: if steps == 0 { 1u64 } else { steps }, prefix: prefix, inside: inside };
+    }
+    Hint { fuel: 0, width: 1, prefix: 0, inside: inside }
+}
+
+// ---- Plans -----------------------------------------------------------------
+
+// A plan is a list of steps with ACTION numbers each. EXPAND_LEFT and
+// EXPAND_RIGHT: a loop and its fuel. PAIR: a left and a right loop, how many
+// more steps each side takes, and how many it is ahead.
+pub const ACTION: usize = 7;
+pub const EXPAND_LEFT: u64 = 0;
+pub const EXPAND_RIGHT: u64 = 1;
+pub const PAIR: u64 = 2;
+
+fn act(out: &mut Vec<u64>, kind: u64, i: u64, j: u64, more: [u64; 4]) uses alloc {
+    append(&mut out,kind);
+    append(&mut out,i);
+    append(&mut out,j);
+    for k in 0usize..4 { append(&mut out,more[k]); }
+}
+
+fn divisor(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0
+        decreases y
+    {
+        let rest = x%y;
+        x = y;
+        y = rest;
+    }
+    x
+}
+
+fn beyond(a: u64, b: u64) -> u64 { if a > b { a-b } else { 0 } }
+
+fn same(a: Hint, b: Hint) -> bool { a.fuel == b.fuel && a.width == b.width && a.prefix == b.prefix && a.inside == b.inside }
+
+// The loops of each body are in postorder, so a loop only refers to what is
+// already proved. None when the plan would be that of a comparison without a
+// history, or when the loops do not pair up.
+pub fn plan(left: &[Hint], right: &[Hint], traced: bool) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut changed = false;
+    let mut equal = left.len() == right.len();
+    if equal { for k in 0usize..left.len() { if !same(left[k],right[k]) { equal = false; } } }
+    if traced && equal { return None; }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len() || j < right.len()
+        decreases (left.len()-i)+(right.len()-j)
+    {
+        if traced && i < left.len() && left[i].fuel > 0 {
+            act(&mut out,EXPAND_LEFT,i as u64,left[i].fuel-1,[0u64; 4]);
+            i += 1;
+            changed = true;
+            continue;
+        }
+        if traced && j < right.len() && right[j].fuel > 0 {
+            act(&mut out,EXPAND_RIGHT,j as u64,right[j].fuel-1,[0u64; 4]);
+            j += 1;
+            changed = true;
+            continue;
+        }
+        if i >= left.len() || j >= right.len() { return None; }
+        let mut more = [0u64; 4];
+        if traced {
+            let a = left[i];
+            let b = right[j];
+            let common = divisor(a.width,b.width);
+            more[0] = b.width/common-1;
+            more[1] = a.width/common-1;
+            more[2] = beyond(b.prefix,a.prefix);
+            more[3] = beyond(a.prefix,b.prefix);
+            for k in 0usize..4 { if more[k] != 0 { changed = true; } }
+        }
+        act(&mut out,PAIR,i as u64,j as u64,more);
+        i += 1;
+        j += 1;
+    }
+    if traced && !changed { return None; }
+    Some(out)
+}

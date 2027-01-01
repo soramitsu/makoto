@@ -41,11 +41,26 @@ pub fn codes(c: &Cohort, minimum: bool) -> Vec<u64> uses alloc {
     let mut out = zeros(c.ranks.len());
     for r in 0usize..c.count {
         let base = c.starts[r];
-        let len = c.starts[r + 1] - base;
-        let mut sorted = zeros(len);
-        for i in 0usize..len { sorted[i] = c.ranks[base + i]; }
-        heap::sort(&mut sorted);
-        for i in 0usize..len { out[base + i] = lag::code(minimum, &sorted, c.ranks[base + i]); }
+        let end = c.starts[r + 1];
+        let len = end - base;
+        let mut table: Vec<u64> = vec_new();
+        if score::rank_counts(&c.ranks[base..end], &mut table) {
+            // Visit the best ranks first. As in lag::code, only strictly
+            // better samples count, so assign a code before adding the ties.
+            let mut better = 0u64;
+            for i in 0usize..len {
+                let slot = if minimum { i } else { len - 1 - i };
+                let count = table[slot];
+                if count > 0 {
+                    let rank = 200 * better / (len as u64);
+                    table[slot] = if minimum { 4 + rank } else { 251 - rank };
+                    better += count;
+                }
+            }
+            for i in base..end { out[i] = table[(c.ranks[i] - 1) as usize]; }
+        } else {
+            for i in base..end { out[i] = lag::code(minimum, &table, c.ranks[i]); }
+        }
     }
     out
 }

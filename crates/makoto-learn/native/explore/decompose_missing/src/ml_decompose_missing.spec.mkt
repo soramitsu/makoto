@@ -1,0 +1,89 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_random::Rng;
+
+/// Probabilistic principal components (Tipping and Bishop) of data with gaps. A gap is a NaN.
+///
+/// The model says that a row is `W z + mean + e`, where `z` has `q` independent standard normal
+/// numbers and every element of `e` is normal with the variance `noise`. So the data have the
+/// covariance `C = W W^T + noise I`. The parameters are those with the largest likelihood of the
+/// numbers that are there, found by the EM algorithm of `ml_decompose_missing_step`. That is
+/// right when a gap does not depend on the number that it hides, given the numbers that remain.
+///
+/// Without gaps the largest likelihood has a closed form: with the variances `l_k` of
+/// `ml_decompose` for the divisor `n`, `noise` is the mean of those after the first `q`, and `W`
+/// has the columns `sqrt(l_k - noise)` times the loadings. The start `Components` is this form
+/// for the data with column means in the gaps, so data without gaps are solved at once.
+
+#[derive(Copy)]
+pub enum Start {
+    /// The components of the data with column means in the gaps.
+    Components,
+    /// Random weights.
+    Random,
+}
+
+#[derive(Copy)]
+pub struct Config {
+    /// The number of components `q`, at least 1.
+    pub components: usize,
+    pub start: Start,
+    /// The iteration ends when the log likelihood rises by less than this for each number that
+    /// is there. It rises slowly near its end, so the parameters are less exact than this.
+    pub tolerance: f64,
+    /// The most iterations.
+    pub limit: usize,
+}
+
+/// The start `Components`, the tolerance 1e-12 and at most 5000 iterations.
+pub fn defaults(components: usize) -> Config;
+
+pub struct Fit {
+    pub mean: Vec<f64>,
+    /// A row for each column of the data and a column for each component: the directions of the
+    /// columns of `W`, turned so that they are orthogonal, of norm 1. The leading element of each
+    /// is positive, as `ml_decompose` states the rule.
+    pub loadings: Matrix,
+    /// The norms of the columns of `W` after that turn, the largest first.
+    pub sizes: Vec<f64>,
+    /// The variance of the model along each component: `sizes[k]^2 + noise`.
+    pub variances: Vec<f64>,
+    /// The variance in every other direction.
+    pub noise: f64,
+    /// The expectation of `z` for each row, given its numbers. 0 for a row of gaps.
+    pub latent: Matrix,
+    /// The data with the expectation of each missing number in its place.
+    pub filled: Matrix,
+    /// The number of gaps.
+    pub gaps: usize,
+    /// The log likelihood of the numbers that are there: that of the start, and that after each
+    /// iteration. It does not fall, except by rounding in the last element, and then the result
+    /// is that of the element before.
+    pub likelihood: Vec<f64>,
+    /// The largest fall from one element to the next, or 0.
+    pub fall: f64,
+    pub iterations: usize,
+    /// False when the iteration stopped at `limit`, or because `noise` fell below `2^-40` of the
+    /// mean variance of a column. In the second case the likelihood has no largest value,
+    /// because `q` components give the data back without an error, and `bounded` is false too.
+    /// False as well when one of the two singular value decompositions stopped at its limit: that
+    /// of the start, or that which turns the weights at the end.
+    pub converged: bool,
+    pub bounded: bool,
+}
+
+/// Fit the model to the rows of `x`. `g` is used by the start `Random` only.
+///
+/// `Error::Domain` for an infinity, a column without any number, no components, or as many
+/// components as the `rank` of `ml_decompose` for the data with column means in the gaps, or more.
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Fit, Error>
+    uses alloc;
+
+/// The expectation of `z` for new rows, which may have gaps too.
+pub fn transform(f: &Fit, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc;
+
+/// New rows with the expectation of each missing number in its place, given those that are there.
+/// The numbers that are there stay as they are.
+pub fn fill_gaps(f: &Fit, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc;

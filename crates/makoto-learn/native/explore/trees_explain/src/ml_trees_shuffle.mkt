@@ -1,0 +1,264 @@
+use ml_log::ln;
+use ml_matrix_cells::{read_column, write_column};
+use ml_matrix_parts::take_rows;
+use ml_random::{next, permutation, seeded};
+use ml_real::NAN;
+use ml_sum::{Pair, accumulate, total};
+use ml_trees_model::{features, predict};
+use ml_vec::{filled, identity, push, row_fits};
+
+/// 2^-53.
+const FAINT: f64 = 1.1102230246251565e-16;
+
+/// The error of one row with the predictions `p`, which are not empty.
+fn one(measure: Measure, p: &[f64], y: f64) -> f64 {
+    if p.len() == 0 {
+        return NAN;
+    }
+    match measure {
+        Measure::Squared => (y - p[0]) * (y - p[0]),
+        Measure::Absolute => f64_abs(y - p[0]),
+        Measure::Wrong => if largest(&p) == y as% usize { 0.0 } else { 1.0 },
+        Measure::LogLoss => log_loss(&p, y as% usize),
+    }
+}
+
+fn largest(p: &[f64]) -> usize {
+    let mut best: usize = 0;
+    for k in 0..p.len() {
+        if best < p.len() && p[k] > p[best] {
+            best = k;
+        }
+    }
+    best
+}
+
+fn log_loss(p: &[f64], k: usize) -> f64 {
+    if k >= p.len() {
+        return NAN;
+    }
+    if p[k] < FAINT { -ln(FAINT) } else { -ln(p[k]) }
+}
+
+fn is_labelled(measure: Measure) -> bool {
+    match measure {
+        Measure::Squared => false,
+        Measure::Absolute => false,
+        Measure::Wrong => true,
+        Measure::LogLoss => true,
+    }
+}
+
+/// Whether every label has a column.
+fn labels_fit(y: &[f64], cols: usize) -> bool {
+    for i in 0..y.len() {
+        if !(y[i] >= 0.0 && y[i] < cols as% f64) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mean_error(
+    measure: Measure,
+    p: &[f64],
+    rows: usize,
+    cols: usize,
+    y: &[f64],
+    weights: &[f64],
+) -> f64
+    requires p.len() == rows * cols && y.len() == rows
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let w = if i < weights.len() { weights[i] } else { 1.0 };
+        let e = one(measure, &p[i * cols..i * cols + cols], y[i]);
+        accumulate(&mut s, w * e);
+        accumulate(&mut all, w);
+    }
+    total(s) / total(all)
+}
+
+pub fn error_of(measure: Measure, p: &Matrix, y: &[f64], weights: &[f64]) -> Result<f64, Error> {
+    if y.len() != p.rows || p.cols == 0 || (weights.len() != 0 && weights.len() != p.rows) {
+        return Err(Error::Shape);
+    }
+    if p.data.len() as u128 != (p.rows as u128) * (p.cols as u128) {
+        return Err(Error::Shape);
+    }
+    if is_labelled(measure) && !labels_fit(&y, p.cols) {
+        return Err(Error::Domain);
+    }
+    Ok(mean_error(measure, &p.data, p.rows, p.cols, &y, &weights))
+}
+
+fn gather(v: &[f64], order: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < v.len() {
+            out[i] = v[order[i]];
+        }
+    }
+}
+
+/// Write `v` to column `j`.
+fn put_column(x: &mut Matrix, j: usize, v: &[f64]) {
+    if x.data.len() as u128 == (x.rows as u128) * (x.cols as u128) && j < x.cols {
+        if v.len() == x.rows {
+            write_column(&mut x.data, x.rows, x.cols, j, &v);
+        }
+    }
+}
+
+fn get_column(x: &Matrix, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = filled(x.rows, 0.0)?;
+    if x.data.len() as u128 == (x.rows as u128) * (x.cols as u128) && j < x.cols {
+        read_column(&x.data, x.rows, x.cols, j, &mut v);
+    }
+    Ok(v)
+}
+
+/// Append the mean and the standard deviation of the rises for a column.
+fn summarize(rises: &[f64], s: &mut Shuffled) -> Result<(), Error>
+    uses alloc
+{
+    let mut sum = Pair { hi: 0.0, lo: 0.0 };
+    let mut n = 0.0;
+    for k in 0..rises.len() {
+        accumulate(&mut sum, rises[k]);
+        n = n + 1.0;
+    }
+    let mean = total(sum) / n;
+    let mut squares = Pair { hi: 0.0, lo: 0.0 };
+    for k in 0..rises.len() {
+        accumulate(&mut squares, (rises[k] - mean) * (rises[k] - mean));
+    }
+    push(&mut s.mean, mean)?;
+    push(&mut s.spread, if n > 1.0 { f64_sqrt(total(squares) / (n - 1.0)) } else { NAN })
+}
+
+/// Shuffle one column and append the rises of the error.
+fn one_column(
+    m: &Model,
+    changed: &mut Matrix,
+    j: usize,
+    y: &[f64],
+    weights: &[f64],
+    measure: Measure,
+    base: f64,
+    repeats: usize,
+    own: &mut Rng,
+) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let v = get_column(&changed, j)?;
+    let mut mixed = filled(v.len(), 0.0)?;
+    let mut rises: Vec<f64> = vec_new();
+    for k in 0..repeats {
+        let order = permutation(v.len(), &mut own)?;
+        gather(&v, &order, &mut mixed);
+        put_column(&mut changed, j, &mixed);
+        let p = predict(&m, &changed)?;
+        let e = error_of(measure, &p, &y, &weights)?;
+        push(&mut rises, e - base)?;
+    }
+    put_column(&mut changed, j, &v);
+    Ok(rises)
+}
+
+fn shuffle(
+    m: &Model,
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    measure: Measure,
+    repeats: usize,
+    r: &mut Rng,
+) -> Result<Shuffled, Error>
+    uses alloc
+{
+    if repeats == 0 {
+        return Err(Error::Domain);
+    }
+    if x.cols != features(&m) {
+        return Err(Error::Shape);
+    }
+    let p = predict(&m, &x)?;
+    let base = error_of(measure, &p, &y, &weights)?;
+    let seed = next(&mut r);
+    let mut own = seeded(seed);
+    let every = identity(x.rows)?;
+    let mut changed = take_rows(&x, &every)?;
+    let mut s = Shuffled {
+        base: base,
+        repeats: repeats,
+        rises: vec_new(),
+        mean: vec_new(),
+        spread: vec_new(),
+    };
+    for j in 0..x.cols {
+        let rises = one_column(
+            &m,
+            &mut changed,
+            j,
+            &y,
+            &weights,
+            measure,
+            base,
+            repeats,
+            &mut own,
+        )?;
+        summarize(&rises, &mut s)?;
+        ml_vec::extend(&mut s.rises, &rises)?;
+    }
+    Ok(s)
+}
+
+pub fn shuffle_values(
+    m: &Model,
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    measure: Measure,
+    repeats: usize,
+    r: &mut Rng,
+) -> Result<Shuffled, Error> {
+    if is_labelled(measure) {
+        return Err(Error::Domain);
+    }
+    shuffle(&m, &x, &y, &weights, measure, repeats, &mut r)
+}
+
+fn put_labels(labels: &[usize], y: &mut [f64]) {
+    for i in 0..y.len() {
+        if i < labels.len() {
+            y[i] = labels[i] as% f64;
+        }
+    }
+}
+
+pub fn shuffle_classes(
+    m: &Model,
+    x: &Matrix,
+    labels: &[usize],
+    weights: &[f64],
+    measure: Measure,
+    repeats: usize,
+    r: &mut Rng,
+) -> Result<Shuffled, Error> {
+    if !is_labelled(measure) {
+        return Err(Error::Domain);
+    }
+    let mut y = filled(labels.len(), 0.0)?;
+    put_labels(&labels, &mut y);
+    shuffle(&m, &x, &y, &weights, measure, repeats, &mut r)
+}

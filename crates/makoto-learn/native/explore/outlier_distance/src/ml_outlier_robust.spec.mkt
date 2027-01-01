@@ -1,0 +1,90 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_outlier::{Cut, Flagged, covers};
+use ml_outlier_search::Search;
+use ml_random::Rng;
+
+/// Mahalanobis distances from an estimate that outliers cannot carry away: the minimum
+/// covariance determinant (MCD) with a reweighting step.
+///
+/// 1. Each column is moved by its median and divided by a power of two near its median absolute
+///    deviation (`ml_outlier_units::prepared`). That changes the determinants of all sets of
+///    rows by the same factor.
+/// 2. `ml_outlier_search::search` finds a set of `h` rows with a small determinant. Its mean is
+///    the raw centre. Its covariance, with divisor `h`, times `consistency(h / n, p)` is the raw
+///    covariance.
+/// 3. The rows whose squared distance under the raw estimate is at most the 97.5 % point of the
+///    chi-squared distribution with `p` degrees of freedom are kept. Their mean is the centre.
+///    Their covariance, with the usual divisor of one less than their number, times
+///    `consistency(0.975, p)` is the covariance.
+/// 4. The score is the distance under this second estimate, not squared.
+///
+/// `consistency` makes the covariances right for normal data in the limit of many rows. For few
+/// rows they stay too small, and the distances too large: more clean rows are flagged than the
+/// probability of the cut says. Published tables of factors that correct for this are not
+/// included. `../outlier/README.md` has the shares that were measured.
+///
+/// The search is random. The same generator state gives the same result. `agreeing` out of
+/// `followed` says how certain the search is.
+
+pub struct Robust {
+    pub flagged: Flagged,
+    pub centre: Vec<f64>,
+    pub covariance: Matrix,
+    /// The rows that made the second estimate.
+    pub kept: usize,
+    /// The distances, centre and covariance of the raw estimate.
+    pub raw_scores: Vec<f64>,
+    pub raw_centre: Vec<f64>,
+    pub raw_covariance: Matrix,
+    /// The `h` rows that were found, in increasing order, and the logarithm of the determinant
+    /// of their covariance with divisor `h`, in the units of the data and without a factor. Its
+    /// error grows with the square of the condition number of the scaled columns, as does that of
+    /// the scores.
+    pub subset: Vec<usize>,
+    pub log_determinant: f64,
+    /// `consistency(h / n, p)` and `consistency(0.975, p)`.
+    pub raw_factor: f64,
+    pub factor: f64,
+    /// From `ml_outlier_search::Found`.
+    pub followed: usize,
+    pub agreeing: usize,
+    pub steps: usize,
+    pub converged: bool,
+}
+
+/// `share / P(p + 2, q)`, where `P(k, x)` is the chi-squared distribution function with `k`
+/// degrees of freedom and `q` the point with `P(p, q) = share`. The covariance of the `share` of
+/// normal rows that are closest to the mean is the true one divided by this. 1 for a share of 1.
+pub fn consistency(share: f64, p: usize) -> f64;
+
+/// The robust distance of every row.
+///
+/// `Error::Domain` when there is no such distance:
+/// - a NaN or an infinity in the table, no column, or a column of equal values,
+/// - not `p < h <= n`, or no starts in `config`,
+/// - `h` rows, or the rows kept in step 3, that lie on a hyperplane. This happens when a
+///   column has the same value in `h` rows, such as a count that is mostly 0, or when columns
+///   depend on each other. `ml_outlier_units::separate` decides this for the `h` rows, and before
+///   it `ml_outlier_subsets::ellipsoid` for every set, from the pivots of the covariance. Pivots
+///   are squares, so there a column also counts as dependent when those before it explain it up to
+///   a part of about `sqrt(h 2^-52)` of its standard deviation, 3e-7 for 500 rows.
+///   `ml_outlier_distance::mahalanobis` accepts such a column.
+///
+/// The function does not go on in the space of fewer dimensions that is left. Leave out the
+/// column first, as `ml_outlier_columns::independent_columns` does for the survey.
+pub fn robust(x: &Matrix, config: &Search, cut: Cut, r: &mut Rng) -> Result<Robust, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, x.rows as int),
+        Err(_) => true,
+    };
+
+/// The same for the rows without a NaN. The other rows get the score NaN, here and in
+/// `raw_scores`, and count as missing. `subset` has the numbers of rows of `x`.
+pub fn robust_present(x: &Matrix, config: &Search, cut: Cut, r: &mut Rng) -> Result<Robust, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, x.rows as int),
+        Err(_) => true,
+    };

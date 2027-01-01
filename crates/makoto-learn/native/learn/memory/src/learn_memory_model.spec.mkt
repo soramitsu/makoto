@@ -1,0 +1,103 @@
+use learn_failure::Failure;
+
+// Nonparametric response memory on anonymous scalar fields. A block stores observed answers, or
+// two references to smaller blocks. Blocks can recur at different input origins and output
+// levels. No program is searched during fit.
+
+/// One field that changes the answer.
+#[derive(Copy)]
+pub struct Axis {
+    pub column: usize,
+    pub width: u32,
+}
+
+/// The answers over a box of inputs, relative to the answer at its lowest corner.
+pub enum Block {
+    /// The same answer everywhere.
+    Flat,
+    /// One entry for each point, last axis varying fastest.
+    Table(Vec<i128>),
+    /// Two boxes, below `cut` and from it on, counted from the low end of `axis`. The upper one
+    /// starts `delta` above the lower one. Both are earlier blocks.
+    Split { axis: usize, cut: u64, low: usize, high: usize, delta: i128 },
+}
+
+/// A fitted memory.
+pub struct Model {
+    pub axes: Vec<Axis>,
+    pub output: u32,
+    pub blocks: Vec<Block>,
+    /// The block of the whole domain, and the answer at its lowest corner.
+    pub root: usize,
+    pub base: i128,
+    /// The number of questions that the teacher answered.
+    pub queries: usize,
+    /// How often a region had the shape and the sampled differences of an earlier one.
+    pub reused: usize,
+}
+
+impl Model {
+    /// The fitted memory answers directly. No teacher or renderer is involved. The answer is
+    /// `None` when a field is missing or exceeds its width.
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(y) => match y {
+                Some(_) => 1 <= self.output && self.output <= 64,
+                None => true,
+            },
+            Err(_) => true,
+        };
+
+    /// The answer for the values of the axes alone, in their order.
+    pub fn lookup(&self, values: &[u64]) -> Result<Option<u64>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(y) => match y {
+                Some(_) => 1 <= self.output && self.output <= 64,
+                None => true,
+            },
+            Err(_) => true,
+        };
+}
+
+/// `Model::lookup` over the parts of a memory: its axes, the width of the answer, the blocks,
+/// and the block and the lowest answer of the whole domain. The modules that write a memory as
+/// source work on these parts, because the checker cannot follow an example with both a whole
+/// `Model` and a `Failure`.
+pub fn seek(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    values: &[u64],
+) -> Result<Option<u64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(y) => match y {
+            Some(_) => 1 <= output && output <= 64,
+            None => true,
+        },
+        Err(_) => true,
+    };
+
+example seek([], 8, [], 0, 5, []) == Ok(None);
+example seek([], 0, [], 0, 5, []) != Ok(Some(5));
+
+example Model::predict(
+    Model { axes: [], output: 8, blocks: [], root: 0, base: 5, queries: 1, reused: 0 },
+    [4],
+) == Ok(None);
+example Model::predict(
+    Model { axes: [], output: 0, blocks: [], root: 0, base: 5, queries: 1, reused: 0 },
+    [4],
+) != Ok(Some(5));
+example Model::lookup(
+    Model { axes: [], output: 8, blocks: [], root: 0, base: 5, queries: 1, reused: 0 },
+    [],
+) == Ok(None);
+example Model::lookup(
+    Model { axes: [], output: 0, blocks: [], root: 0, base: 5, queries: 1, reused: 0 },
+    [],
+) != Ok(Some(5));

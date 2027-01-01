@@ -1,0 +1,212 @@
+use cmd_draft::{join, put};
+use cmd_path::{Part, ending, halves, operands, pick, placed, saved};
+use cmd_rule::{At, Reads, Write, bind, branch, give};
+use cmd_site::Pair;
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// `a` if `first` holds, or `z`.
+fn either(first: bool, a: At, z: At) -> At {
+    if first { a } else { z }
+}
+
+/// Bind the test of the last exit.
+fn tested(d: &mut Draft, s: Site) -> usize
+    uses alloc
+{
+    bind(&mut d, "learn_test", s.condition)
+}
+
+/// Return `value` when the bound test holds, or the last value.
+fn decided(d: &mut Draft, s: Site, value: usize) -> usize
+    uses alloc
+{
+    let name = put(&mut d, "learn_test");
+    let yes = give(&mut d, value);
+    branch(&mut d, name, yes, s.no)
+}
+
+/// Run `steps`, write and return `value` when the test holds, or write and return the last value.
+fn written(d: &mut Draft, s: Site, steps: usize, value: usize) -> usize
+    uses alloc
+{
+    let last = give(&mut d, value);
+    let yes = cat(&mut d, [steps, s.store, last]);
+    let fail = cat(&mut d, [s.store, s.no]);
+    branch(&mut d, s.condition, yes, fail)
+}
+
+pub fn pivot_cached(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    pivoted(&mut d, s, false);
+}
+
+pub fn pivot_fill(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    pivoted(&mut d, s, true);
+}
+
+fn pivoted(d: &mut Draft, s: Site, fill: bool)
+    uses alloc
+{
+    for early in 0usize..2 {
+        for k in 0usize..2 {
+            let local = if k == 0 { 1 - early } else { early };
+            if fill {
+                if k == 0 {
+                    fills(&mut d, s, early, local);
+                }
+            } else {
+                cached(&mut d, s, early, local, At::After);
+                cached(&mut d, s, early, local, At::Return);
+            }
+        }
+    }
+}
+
+/// The operand `early` crosses the match, the first arm reads the other one at `late`, and the
+/// second arm reads the operand `local` itself. The arms read the second argument at `one` and
+/// `two`.
+fn staged(d: &mut Draft, s: Site, early: usize, late: At, local: usize, one: At, two: At) -> Reads
+    uses alloc
+{
+    let list = halves(
+        Some(s),
+        [either(early == 0, At::Match, late), either(early == 1, At::Match, late)],
+        [either(local == 0, At::Before, At::Return), either(local == 1, At::Before, At::Return)],
+    );
+    let all = [list[0], list[1], pick(Some(s), Part::Second, one, two)];
+    saved(&mut d, Some(s), &all, "learn_payload")
+}
+
+/// The second arm with these reads.
+fn second_arm(d: &mut Draft, s: Site, x: Reads) -> usize
+    uses alloc
+{
+    let tail = ending(&mut d, Some(s), Write::After, s.condition, s.store, x.returns[1]);
+    cat(&mut d, [s.read, s.call, x.after[1], tail])
+}
+
+fn fills(d: &mut Draft, s: Site, early: usize, local: usize)
+    uses alloc
+{
+    let site = Some(s);
+    let pair = staged(&mut d, s, early, At::After, local, At::Before, At::After);
+    let end = ending(&mut d, site, Write::Branches, s.condition, s.store, pair.returns[0]);
+    let left = cat(&mut d, [s.read, s.call, pair.after[0], pair.before[0], end]);
+    let fill = pair.before[1];
+    let load = pair.after[1];
+    let tail = ending(&mut d, site, Write::After, s.condition, s.store, pair.returns[1]);
+    let rest = cat(&mut d, [s.read, s.call, tail]);
+    let forward = cat(&mut d, [fill, load]);
+    let reverse = cat(&mut d, [load, fill]);
+    let pres = [fill, load, forward, reverse, 0, 0];
+    let mids = [load, fill, 0, 0, forward, reverse];
+    for i in 0usize..6 {
+        let ends = Pair { first: left, second: rest };
+        placed(&mut d, site, "split-fill", pair.shared, ends, pres[i], mids[i]);
+    }
+    let test = tested(&mut d, s);
+    let exit = decided(&mut d, s, pair.returns[1]);
+    let before = cat(&mut d, [s.read, load, s.call, tail]);
+    let behind = cat(&mut d, [s.read, s.call, test, load, s.store, exit]);
+    for i in 0usize..2 {
+        let pre = if i == 0 { fill } else { 0 };
+        let mid = if i == 0 { 0 } else { fill };
+        let a = Pair { first: left, second: before };
+        placed(&mut d, site, "fill-order", pair.shared, a, pre, mid);
+        let z = Pair { first: left, second: behind };
+        placed(&mut d, site, "fill-order", pair.shared, z, pre, mid);
+    }
+}
+
+fn cached(d: &mut Draft, s: Site, early: usize, local: usize, second: At)
+    uses alloc
+{
+    let site = Some(s);
+    let pair = staged(&mut d, s, early, At::After, local, At::Before, second);
+    let save = pair.shared;
+    let fill = pair.before[1];
+    let right = second_arm(&mut d, s, pair);
+    let other = pair.after[0];
+    let tag = pair.before[0];
+    let end = ending(&mut d, site, Write::Branches, s.condition, s.store, pair.returns[0]);
+    let left = cat(&mut d, [s.read, s.call, other, tag, end]);
+    let plain = Pair { first: left, second: right };
+    placed(&mut d, site, "refill-field", save, plain, 0, fill);
+    placed(&mut d, site, "refill-field", save, plain, fill, 0);
+    if second == At::After {
+        let lifted = staged(&mut d, s, early, At::After, local, At::Match, second);
+        let rest = cat(&mut d, [other, end]);
+        let bare = cat(&mut d, [s.read, s.call, rest]);
+        let own = second_arm(&mut d, s, lifted);
+        for i in 0usize..2 {
+            let pre = if i == 0 { 0 } else { fill };
+            let mid = if i == 0 { fill } else { 0 };
+            for k in 0usize..3 {
+                let arm = moved(&mut d, s, k, tag, rest);
+                let ends = Pair { first: arm, second: right };
+                placed(&mut d, site, "advance-field", save, ends, pre, mid);
+            }
+            let ends = Pair { first: bare, second: own };
+            placed(&mut d, site, "advance-field", lifted.shared, ends, pre, mid);
+        }
+    }
+    let late = staged(&mut d, s, early, At::Return, local, At::Before, second);
+    let last = ending(&mut d, site, Write::Branches, s.condition, s.store, late.returns[0]);
+    let list = halves(
+        site,
+        [either(early == 0, At::Match, At::Return), either(early == 1, At::Match, At::Return)],
+        [At::Return; 2],
+    );
+    let expr = operands(&mut d, site, &list, "learn_payload");
+    let two = [
+        pick(site, Part::First, At::After, At::After),
+        pick(site, Part::Second, At::Before, At::Before),
+    ];
+    let made_value = saved(&mut d, site, &two, "learn_arg");
+    let calc = bind(&mut d, "learn_arg0", expr.returns[0]);
+    let hit = written(&mut d, s, calc, made_value.returns[0]);
+    for k in 0usize..3 {
+        let arm = moved(&mut d, s, k, tag, last);
+        placed(&mut d, site, "return-operand", save, Pair { first: arm, second: right }, 0, fill);
+    }
+    for k in 0usize..3 {
+        let arm = moved(&mut d, s, k, made_value.before[0], hit);
+        placed(&mut d, site, "success-operand", save, Pair { first: arm, second: right }, 0, fill);
+    }
+}
+
+/// The first arm with `tag` after the call, before it, or before the read.
+fn moved(d: &mut Draft, s: Site, at: usize, tag: usize, rest: usize) -> usize
+    uses alloc
+{
+    if at == 0 {
+        return cat(&mut d, [s.read, s.call, tag, rest]);
+    }
+    if at == 1 {
+        return cat(&mut d, [s.read, tag, s.call, rest]);
+    }
+    cat(&mut d, [tag, s.read, s.call, rest])
+}

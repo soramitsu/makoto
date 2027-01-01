@@ -1,0 +1,518 @@
+use ml_buffer::Buffer;
+use ml_date_column::{Found, Verdict, form_of, infer, read, zones_mixed};
+use ml_date_moment::{Moment, Unit, count, days, moment, of_days};
+use ml_date_scan::Detail;
+use ml_date_shift::{Duration, MonthEnd, add, add_months, apart, parse_duration, write_duration};
+use ml_date_steps::{Every, Step, Toward, begins, edges, period, rounded};
+use ml_date_text::{Order, Reading, moment_in, reading};
+use ml_date_write::{Style, Zone, put_moment, put_period};
+use ml_text::{Span, equal, parse_sint, split};
+use ml_vec::push;
+
+/// A line of a request, and where its words are.
+struct Line {
+    text: Vec<u8>,
+    words: Vec<Span>,
+}
+
+fn word(l: &Line, i: usize) -> Span
+    ensures result.start <= result.end && result.end <= l.text.len()
+{
+    if i >= l.words.len() {
+        return Span { start: 0, end: 0 };
+    }
+    let at = l.words[i];
+    if at.start > at.end || at.end > l.text.len() {
+        return Span { start: 0, end: 0 };
+    }
+    at
+}
+
+/// Word `i` as a number, or 0.
+fn integer(l: &Line, i: usize) -> i64 {
+    let at = word(&l, i);
+    match parse_sint(&l.text[at.start..at.end]) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+fn is_word(l: &Line, i: usize, name: &[u8]) -> bool {
+    let at = word(&l, i);
+    equal(&l.text[at.start..at.end], &name)
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= 97 { b -% 87 } else { b -% 48 }
+}
+
+/// Append the bytes that a hexadecimal word stands for.
+fn unhex(out: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    let mut i: usize = 0;
+    while i < s.len() && s.len() - i >= 2
+        decreases s.len() - i
+    {
+        out.byte(nibble(s[i]) *% 16 +% nibble(s[i + 1]));
+        i = i + 2;
+    }
+}
+
+/// Word `i` as bytes.
+fn bytes(l: &Line, i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let at = word(&l, i);
+    let mut b = Buffer::new();
+    unhex(&mut b, &l.text[at.start..at.end]);
+    b.finish()
+}
+
+pub fn answers(requests: &[u8]) -> Result<Vec<u8>, Error> {
+    if requests.len() == 0 {
+        return Ok(vec_new());
+    }
+    let lines = split(&requests, 10)?;
+    let mut b = Buffer::new();
+    for i in 0..lines.len() {
+        let at = if i < lines.len() { lines[i] } else { Span { start: 0, end: 0 } };
+        if at.start < at.end && at.end <= requests.len() {
+            let text = ml_vec::copied::<u8>(&requests[at.start..at.end])?;
+            let words = split(&text, 32)?;
+            let l = Line { text: text, words: words };
+            answer(&mut b, &l)?;
+            b.byte(10);
+        }
+    }
+    b.finish()
+}
+
+fn answer(b: &mut Buffer, l: &Line) -> Result<(), Error>
+    uses alloc
+{
+    if is_word(&l, 0, "read") {
+        return answer_read(&mut b, &l);
+    }
+    if is_word(&l, 0, "column") {
+        return answer_column(&mut b, &l);
+    }
+    if is_word(&l, 0, "month") {
+        put_number(&mut b, add_months(integer(&l, 1), integer(&l, 2), rule(integer(&l, 3))));
+        return Ok(());
+    }
+    if is_word(&l, 0, "duration") {
+        let s = bytes(&l, 1)?;
+        put_duration(&mut b, parse_duration(&s));
+        return Ok(());
+    }
+    if is_word(&l, 0, "edges") {
+        answer_edges(&mut b, &l);
+        return Ok(());
+    }
+    if is_word(&l, 0, "round") || is_word(&l, 0, "period") {
+        answer_steps(&mut b, &l);
+        return Ok(());
+    }
+    answer_other(&mut b, &l);
+    Ok(())
+}
+
+fn answer_other(b: &mut Buffer, l: &Line)
+    uses alloc
+{
+    if is_word(&l, 0, "apart") {
+        match apart(integer(&l, 1), integer(&l, 2)) {
+            Ok(a) => put_two(&mut b, a.months, a.days),
+            Err(e) => put_error(&mut b, e),
+        }
+        return;
+    }
+    if is_word(&l, 0, "span") {
+        let d = Duration { months: integer(&l, 1), days: integer(&l, 2), nanos: integer(&l, 3) };
+        let r = write_duration(&mut b, d);
+        put_refusal(&mut b, r);
+        return;
+    }
+    if is_word(&l, 0, "add") {
+        let m = Moment { day: integer(&l, 1), nano: integer(&l, 2) };
+        let d = Duration { months: integer(&l, 3), days: integer(&l, 4), nanos: integer(&l, 5) };
+        put_result(&mut b, add(m, d, rule(integer(&l, 6))));
+        return;
+    }
+    if is_word(&l, 0, "put") {
+        let s = Style {
+            order: order(integer(&l, 1)),
+            separator: integer(&l, 2) as% u8,
+            named: integer(&l, 3) != 0,
+            gap: integer(&l, 4) as% u8,
+            seconds: integer(&l, 5) != 0,
+            places: integer(&l, 6) as% usize,
+            zone: zone(integer(&l, 7)),
+        };
+        let r = put_moment(&mut b, integer(&l, 9), unit(integer(&l, 8)), &s);
+        put_refusal(&mut b, r);
+        return;
+    }
+    if is_word(&l, 0, "units") {
+        answer_units(&mut b, &l);
+        return;
+    }
+    b.byte(63);
+}
+
+/// `units UNIT COUNT`: the moment, its count again, the bits of its days, and the count from
+/// those.
+fn answer_units(b: &mut Buffer, l: &Line)
+    uses alloc
+{
+    let u = unit(integer(&l, 1));
+    let n: i64 = integer(&l, 2);
+    let m = moment(n, u);
+    put_two(&mut b, m.day, m.nano);
+    b.byte(32);
+    put_option(&mut b, count(m, u));
+    b.byte(32);
+    let x: f64 = days(n, u);
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+    put_option(&mut b, of_days(x, u));
+}
+
+fn put_option(b: &mut Buffer, n: Option<i64>)
+    uses alloc
+{
+    match n {
+        Some(x) => b.sint(x),
+        None => b.byte(45),
+    }
+}
+
+fn put_two(b: &mut Buffer, x: i64, y: i64)
+    uses alloc
+{
+    b.sint(x);
+    b.byte(32);
+    b.sint(y);
+}
+
+fn put_error(b: &mut Buffer, e: Error)
+    uses alloc
+{
+    match e {
+        Error::Format(at) => {
+            b.text("format ");
+            b.uint(at as u64);
+        }
+        Error::Domain => b.text("domain"),
+        Error::Limit => b.text("limit"),
+        Error::Shape => b.text("shape"),
+        _ => b.text("other"),
+    }
+}
+
+fn put_refusal(b: &mut Buffer, r: Result<(), Error>)
+    uses alloc
+{
+    match r {
+        Ok(_) => {}
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn put_number(b: &mut Buffer, r: Result<i64, Error>)
+    uses alloc
+{
+    match r {
+        Ok(n) => b.sint(n),
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn put_result(b: &mut Buffer, r: Result<Moment, Error>)
+    uses alloc
+{
+    match r {
+        Ok(m) => put_two(&mut b, m.day, m.nano),
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn put_duration(b: &mut Buffer, r: Result<Duration, Error>)
+    uses alloc
+{
+    match r {
+        Ok(d) => {
+            put_two(&mut b, d.months, d.days);
+            b.byte(32);
+            b.sint(d.nanos);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn rule(n: i64) -> MonthEnd {
+    if n == 0 {
+        return MonthEnd::Last;
+    }
+    if n == 1 { MonthEnd::Spill } else { MonthEnd::Refuse }
+}
+
+fn order(n: i64) -> Order {
+    if n == 1 {
+        return Order::YearFirst;
+    }
+    if n == 2 {
+        return Order::DayFirst;
+    }
+    if n == 4 { Order::MonthFirst } else { Order::ClockOnly }
+}
+
+fn unit(n: i64) -> Unit {
+    if n == 0 {
+        return Unit::Day;
+    }
+    if n == 1 {
+        return Unit::Second;
+    }
+    if n == 2 {
+        return Unit::Milli;
+    }
+    if n == 3 { Unit::Micro } else { Unit::Nano }
+}
+
+fn unit_number(u: Unit) -> i64 {
+    match u {
+        Unit::Day => 0,
+        Unit::Second => 1,
+        Unit::Milli => 2,
+        Unit::Micro => 3,
+        Unit::Nano => 4,
+    }
+}
+
+/// 10000 stands for no zone and 20000 for UTC.
+fn zone(n: i64) -> Zone {
+    if n == 10000 {
+        return Zone::Unknown;
+    }
+    if n == 20000 { Zone::Utc } else { Zone::Ahead(n) }
+}
+
+fn every(n: i64) -> Every {
+    if n == 0 {
+        return Every::Second;
+    }
+    if n == 1 {
+        return Every::Minute;
+    }
+    if n == 2 {
+        return Every::Hour;
+    }
+    if n == 3 {
+        return Every::Day;
+    }
+    if n == 4 {
+        return Every::Week;
+    }
+    if n == 5 {
+        return Every::Month;
+    }
+    if n == 6 { Every::Quarter } else { Every::Year }
+}
+
+fn toward(n: i64) -> Toward {
+    if n == 0 {
+        return Toward::Down;
+    }
+    if n == 1 { Toward::Up } else { Toward::Near }
+}
+
+/// `round COUNT EVERY SHIFT TOWARD DAY NANO` and `period COUNT EVERY SHIFT NUMBER`.
+fn answer_steps(b: &mut Buffer, l: &Line)
+    uses alloc
+{
+    let s = Step { count: integer(&l, 1), every: every(integer(&l, 2)), shift: integer(&l, 3) };
+    if is_word(&l, 0, "period") {
+        put_result(&mut b, begins(integer(&l, 4), s));
+        b.byte(32);
+        let r = put_period(&mut b, integer(&l, 4), s);
+        put_refusal(&mut b, r);
+        return;
+    }
+    let m = Moment { day: integer(&l, 5), nano: integer(&l, 6) };
+    put_number(&mut b, period(m, s));
+    b.byte(32);
+    put_result(&mut b, rounded(m, s, toward(integer(&l, 4))));
+}
+
+/// `edges COUNT EVERY SHIFT UNIT LOW HIGH MOST`.
+fn answer_edges(b: &mut Buffer, l: &Line)
+    uses alloc
+{
+    let s = Step { count: integer(&l, 1), every: every(integer(&l, 2)), shift: integer(&l, 3) };
+    match edges(integer(&l, 5), integer(&l, 6), unit(integer(&l, 4)), s, integer(&l, 7) as% usize) {
+        Ok(v) => {
+            for i in 0..v.len() {
+                b.sint(v[i]);
+                b.byte(32);
+            }
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn detail(d: Detail) -> u64 {
+    match d {
+        Detail::Nothing => 0,
+        Detail::Quarter => 1,
+        Detail::Month => 2,
+        Detail::Week => 3,
+        Detail::Day => 4,
+    }
+}
+
+/// `read CENTURY TEXT`: what the text says, and the moment in each order, in UTC and local.
+fn answer_read(b: &mut Buffer, l: &Line) -> Result<(), Error>
+    uses alloc
+{
+    let s = bytes(&l, 2)?;
+    let r = reading(&s, integer(&l, 1) as% i32);
+    if !r.found {
+        b.text("lost ");
+        b.uint(r.next as u64);
+        return Ok(());
+    }
+    b.uint(r.orders as u64);
+    b.byte(32);
+    b.uint(detail(r.detail));
+    let flags: [bool; 3] = [r.short, r.clock, r.zoned];
+    for i in 0..3usize {
+        b.byte(32);
+        b.byte(if flags[i] { 49 } else { 48 });
+    }
+    b.byte(32);
+    b.uint(r.digits as u64);
+    b.byte(32);
+    b.sint(r.offset);
+    let orders: [i64; 4] = [1, 2, 4, 8];
+    for i in 0..4usize {
+        put_moment_in(&mut b, r, orders[i]);
+    }
+    Ok(())
+}
+
+fn put_moment_in(b: &mut Buffer, r: Reading, o: i64)
+    uses alloc
+{
+    b.byte(32);
+    match moment_in(r, order(o), false) {
+        Some(m) => put_two(&mut b, m.day, m.nano),
+        None => b.byte(45),
+    }
+    b.byte(32);
+    match moment_in(r, order(o), true) {
+        Some(m) => put_two(&mut b, m.day, m.nano),
+        None => b.byte(45),
+    }
+}
+
+fn verdict(v: Verdict) -> u64 {
+    match v {
+        Verdict::Empty => 0,
+        Verdict::Nothing => 1,
+        Verdict::Clear => 2,
+        Verdict::Ambiguous => 3,
+        Verdict::Mixed => 4,
+    }
+}
+
+fn order_number(o: Order) -> u64 {
+    match o {
+        Order::YearFirst => 1,
+        Order::DayFirst => 2,
+        Order::MonthFirst => 4,
+        Order::ClockOnly => 8,
+    }
+}
+
+/// Texts in one block, and which of them are present.
+struct Block {
+    bytes: Vec<u8>,
+    spans: Vec<Span>,
+    valid: Vec<bool>,
+}
+
+/// The words from the third on.
+fn block(l: &Line) -> Result<Block, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut spans: Vec<Span> = vec_new();
+    let mut valid: Vec<bool> = vec_new();
+    for i in 0..l.words.len() {
+        if i >= 2 {
+            let start: usize = b.data.len();
+            let at = word(&l, i);
+            let missing = is_word(&l, i, "-");
+            if !missing {
+                unhex(&mut b, &l.text[at.start..at.end]);
+            }
+            push(&mut spans, Span { start: start, end: b.data.len() })?;
+            push(&mut valid, !missing)?;
+        }
+    }
+    Ok(Block { bytes: b.finish()?, spans: spans, valid: valid })
+}
+
+/// `column CENTURY TEXTS`: what `infer` found, and the column read in the form that it gives.
+fn answer_column(b: &mut Buffer, l: &Line) -> Result<(), Error>
+    uses alloc
+{
+    let t = block(&l)?;
+    let century: i32 = integer(&l, 1) as% i32;
+    let f = infer(&t.bytes, &t.spans, &t.valid, century)?;
+    put_found(&mut b, &f);
+    let form = form_of(&f, century);
+    let x = read(&t.bytes, &t.spans, &t.valid, &form)?;
+    b.text(" | ");
+    put_two(&mut b, unit_number(x.unit), x.refused as% i64);
+    b.byte(32);
+    b.uint(x.first_refused as u64);
+    for i in 0..x.counts.len() {
+        b.byte(32);
+        if i < x.valid.len() && x.valid[i] {
+            b.sint(x.counts[i]);
+        } else {
+            b.byte(45);
+        }
+    }
+    Ok(())
+}
+
+fn put_found(b: &mut Buffer, f: &Found)
+    uses alloc
+{
+    let all: [u64; 15] = [
+        verdict(f.verdict),
+        order_number(f.order),
+        f.orders as u64,
+        f.present as u64,
+        f.unread as u64,
+        f.first_unread as u64,
+        f.year_first as u64,
+        f.day_first as u64,
+        f.month_first as u64,
+        f.clock_only as u64,
+        f.clocks as u64,
+        f.zoned as u64,
+        f.short as u64,
+        f.coarse as u64,
+        f.digits as u64,
+    ];
+    for i in 0..15usize {
+        b.uint(all[i]);
+        b.byte(32);
+    }
+    b.byte(if zones_mixed(&f) { 49 } else { 48 });
+}

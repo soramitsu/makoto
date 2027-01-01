@@ -1,0 +1,1147 @@
+use learn_failure::{cloned, made, plain, put};
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_case_check::{
+    append,
+    column,
+    concat,
+    dot,
+    given,
+    given_rows,
+    is_empty,
+    leaf,
+    no_bytes,
+    no_rows,
+    pair,
+    same_bytes,
+    some,
+};
+use learn_sequence_decoder::Decoder;
+use learn_sequence_feedback::{
+    GraphFit,
+    Stopper,
+    TreeFit,
+    fit_graph_until,
+    fit_tree_until,
+    next_until,
+};
+use learn_sequence_guard::{Always, DEFAULT_LIMIT, GuardedRows, collect};
+use learn_sequence_predicate::{GraphModel, TreeModel};
+use learn_sequence_predicate_fit::{fit_graph, fit_tree};
+use learn_sequence_rule::{Operand, channel, constant, encoded};
+use learn_sequence_test::{INDEX, Test, at_most, bit, equal};
+use learn_sequence_tree::{MAX_DEPTH, Predicate, branch};
+use learn_sequence_tree_fit::{Decision, fit};
+
+const MOST: usize = 18446744073709551615;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    graph_learns_two_distinct_stop_bytes_and_never_hits_below_both(&mut r)?;
+    tree_learns_disjunction_and_restarts_in_forests(&mut r)?;
+    capped_sequences_do_not_imply_terminal_states(&mut r)?;
+    arbitrary_callback_sees_full_index_and_runs_exactly_once_per_checked_row(&mut r)?;
+    every_three_input_truth_table_and_byte_parity(&mut r)?;
+    bits_context_comparisons_and_wrapping_positions(&mut r)?;
+    malformed_predicates_and_mismatched_samples_are_rejected(&mut r)?;
+    fitting_uses_custom_stop_on_predictions_and_full_index(&mut r)?;
+    custom_tree_fit_accepts_censored_runs_including_zero_limits(&mut r)?;
+    translated_bounds_include_the_last_reachable_phase_and_fall_back_on_swaps(&mut r)
+}
+
+fn first_graph(models: Vec<GraphModel>) -> Result<GraphModel, Failure>
+    uses alloc
+{
+    let mut own = models;
+    if own.len() > 0 {
+        let one = vec_remove(&mut own, 0);
+        return Ok(one);
+    }
+    Err(plain(Error::Domain))
+}
+
+fn first_tree(models: Vec<TreeModel>) -> Result<TreeModel, Failure>
+    uses alloc
+{
+    let mut own = models;
+    if own.len() > 0 {
+        let one = vec_remove(&mut own, 0);
+        return Ok(one);
+    }
+    Err(plain(Error::Domain))
+}
+
+fn closing(stop: bool) -> Result<Predicate, Failure>
+    uses alloc
+{
+    learn_sequence_tree::leaf(stop)
+}
+
+/// A tree that stops if the test passes.
+fn guard(test: Test) -> Result<Predicate, Failure>
+    uses alloc
+{
+    let yes = closing(true)?;
+    let no = closing(false)?;
+    branch(test, &yes, &no)
+}
+
+/// Whether two trees, one of which may not exist, are the same.
+fn is_guard(p: &Predicate, test: Test) -> Result<bool, Failure>
+    uses alloc
+{
+    let wanted = guard(test)?;
+    Ok(p.same(&wanted))
+}
+
+/// Whether the tree has these two alternatives.
+fn either(p: &Predicate, a: Test, b: Test) -> Result<bool, Failure>
+    uses alloc
+{
+    match p.any_of()? {
+        Some(tests) => {
+            if tests.len() != 2 {
+                return Ok(false);
+            }
+            let first: Test = tests[0];
+            let second: Test = tests[1];
+            Ok(first.same(a) && second.same(b))
+        }
+        None => Ok(false),
+    }
+}
+
+/// The bytes from `x` down to 3 or 7, and at most `cap` of them.
+fn countdown(x: u8, cap: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..cap {
+        let step: u8 = if i < 255 { i as% u8 } else { 255 };
+        let v: u8 = if x > step { x - step } else { 0 };
+        if v == 3 || v == 7 {
+            break;
+        }
+        put(&mut out, v)?;
+    }
+    Ok(out)
+}
+
+fn rows_of(bytes: &[u8]) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..bytes.len() {
+        let one = made(1, bytes[i])?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn graph_model() -> Result<GraphModel, Failure>
+    uses alloc
+{
+    let last: [u8; 6] = [12, 12, 12, 0, 255, 254];
+    let caps: [usize; 6] = [0, 1, 2, 257, 257, 255];
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    let mut limits: Vec<usize> = vec_new();
+    for i in 0..19usize {
+        let mut x: u8 = i as% u8;
+        let mut n: usize = 16;
+        if i >= 13 {
+            if i - 13 < 6 {
+                x = last[i - 13];
+                n = caps[i - 13];
+            }
+        }
+        let g = dot(x)?;
+        put(&mut graphs, g)?;
+        let bytes = countdown(x, n)?;
+        let ys = rows_of(&bytes)?;
+        put(&mut labels, ys)?;
+        put(&mut limits, n)?;
+    }
+    let given_limits: Option<Vec<usize>> = Some(limits);
+    first_graph(fit_graph(&graphs, &labels, 1, 0, 1, 1, 1, &given_limits)?)
+}
+
+/// The accepted rows on demand.
+fn streamed(model: &GraphModel, g: &Graph, limit: Option<usize>) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+{
+    match model.stream(&g, limit)? {
+        Some(x) => {
+            let mut rows: GuardedRows = x;
+            let out = collect(&mut rows, &model.decoder, &model.predicate);
+            Ok(out)
+        }
+        None => Ok(None),
+    }
+}
+
+/// Whether there is a prediction of `n` bytes.
+fn long(y: &Option<Vec<u8>>, n: usize) -> bool {
+    match y {
+        Some(v) => v.len() == n,
+        None => false,
+    }
+}
+
+fn graph_learns_two_distinct_stop_bytes_and_never_hits_below_both(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let model = graph_model()?;
+    let found = either(
+        &model.predicate,
+        equal(channel(0), constant(7)),
+        equal(channel(0), constant(3)),
+    )?;
+    r.expect("seven or three", found);
+    let caps: [usize; 4] = [0, 1, 8, 257];
+    let mut whole = true;
+    let mut lazy = true;
+    for x in 0..256usize {
+        let input = dot(x as% u8)?;
+        for k in 0..4usize {
+            let expected = countdown(x as% u8, caps[k])?;
+            let flat = model.predict_flat(&input, Some(caps[k]))?;
+            whole = whole && given(&flat, &expected);
+            let rows = streamed(&model, &input, Some(caps[k]))?;
+            lazy = lazy && given(&rows, &expected);
+        }
+    }
+    r.expect("the bytes for every input", whole);
+    r.expect("the rows for every input", lazy);
+    let mut g = dot(5)?;
+    let again: [usize; 2] = [0, 0];
+    put(&mut g.edges, again)?;
+    let rows = model.predict(&g, None)?;
+    let three: [u8; 3] = [10, 9, 8];
+    let wanted = rows_of(&three)?;
+    r.expect("a doubled input", given_rows(&rows, &wanted));
+    let one = dot(1)?;
+    let y1 = model.predict_flat(&one, None)?;
+    r.expect("the default limit", long(&y1, DEFAULT_LIMIT));
+    let two = dot(2)?;
+    let y2 = model.predict_flat(&two, Some(65537))?;
+    let far = countdown(2, 65537)?;
+    r.expect("a larger limit", given(&y2, &far));
+    let y3 = model.predict_flat(&two, Some(MOST))?;
+    r.expect("too many bytes", no_bytes(&y3));
+    let high = dot(255)?;
+    let y4 = model.predict_flat(&high, Some(MOST))?;
+    r.expect("a stop within any limit", long(&y4, 248));
+    Ok(())
+}
+
+fn transfer(a: u8, b: u8, cap: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let from: u8 = if a > 2 { a - 2 } else { 0 };
+    let to: u8 = if b < 9 { 9 - b } else { 0 };
+    let n: u8 = if from < to { from } else { to };
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        if (i as usize) < cap {
+            let one = pair(a -% i, b +% i)?;
+            put(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+const LEFT: [u8; 26] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    6,
+    7,
+    9,
+    10,
+    16,
+    30,
+    3,
+    2,
+    2,
+    4,
+    20,
+    255,
+    255,
+    14,
+    14,
+    14,
+    15,
+    9,
+    255,
+    20,
+    51,
+];
+const RIGHT: [u8; 26] = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    4,
+    4,
+    0,
+    0,
+    6,
+    8,
+    8,
+    9,
+    9,
+    10,
+    8,
+    9,
+    2,
+    2,
+    2,
+    4,
+    3,
+    7,
+    255,
+    6,
+];
+const CAPS: [usize; 8] = [0, 1, 2, 12, 8, 257, 255, 1025];
+
+/// Learned from clipped root totals, including truncated runs.
+fn transfers() -> Result<TreeModel, Failure>
+    uses alloc
+{
+    let mut nodes: Vec<Node> = vec_new();
+    let mut roots: Vec<usize> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    let mut limits: Vec<usize> = vec_new();
+    for i in 0..26usize {
+        let mut n: usize = 16;
+        if i >= 18 {
+            if i - 18 < 8 {
+                n = CAPS[i - 18];
+            }
+        }
+        append(&mut nodes, LEFT[i] as i64, RIGHT[i] as i64)?;
+        put(&mut roots, i)?;
+        let ys = transfer(LEFT[i], RIGHT[i], n)?;
+        put(&mut labels, ys)?;
+        put(&mut limits, n)?;
+    }
+    let given_limits: Option<Vec<usize>> = Some(limits);
+    first_tree(fit_tree(&nodes, &roots, &labels, 2, 2, &given_limits)?)
+}
+
+fn link(nodes: &mut [Node], at: usize, child: usize, below: usize) {
+    if at < nodes.len() {
+        if child < nodes[at].children.len() {
+            nodes[at].children[child] = Some(below);
+        }
+    }
+}
+
+/// Stops at the first row with a certain position and checks every question.
+struct Exact {
+    /// The first row.
+    a: u8,
+    b: u8,
+    last: usize,
+    calls: usize,
+    right: bool,
+}
+
+impl Stopper for Exact {
+    fn stop(&mut self, row: &[u8], context: &[u8], index: usize) -> Result<Option<bool>, Failure>
+        uses io, alloc
+    {
+        let step: u8 = index as% u8;
+        let first: [u8; 2] = [self.a, self.b];
+        let now: [u8; 2] = [self.a -% step, self.b +% step];
+        self.right = self.right && same_bytes(&context, &first) && same_bytes(&row, &now);
+        self.right = self.right && self.calls == index;
+        self.calls = self.calls +% 1;
+        Ok(Some(index == self.last))
+    }
+}
+
+example Exact::stop(
+    Exact { a: 13, b: 1, last: 4, calls: 0, right: true } => Exact {
+        a: 13,
+        b: 1,
+        last: 4,
+        calls: 1,
+        right: true,
+    },
+    [13, 1],
+    [13, 1],
+    0,
+) == Ok(Some(false));
+example Exact::stop(
+    Exact { a: 13, b: 1, last: 4, calls: 0, right: true } => Exact {
+        a: 13,
+        b: 1,
+        last: 4,
+        calls: 1,
+        right: true,
+    },
+    [13, 1],
+    [13, 1],
+    0,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+fn tree_learns_disjunction_and_restarts_in_forests(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let model = transfers()?;
+    let found = either(
+        &model.predicate,
+        at_most(constant(9), channel(1)),
+        at_most(channel(0), constant(2)),
+    )?;
+    r.expect("nine or two", found);
+    let mut whole = true;
+    let mut lazy = true;
+    for a in 0..256usize {
+        for b in 0..256usize {
+            let input = leaf(a as% i64, b as% i64)?;
+            let rows = transfer(a as% u8, b as% u8, 16)?;
+            let expected = concat(&rows)?;
+            let flat = model.predict_flat(&input, None)?;
+            whole = whole && given(&flat, &expected);
+            match model.stream(&input, None)? {
+                Some(x) => {
+                    let mut all: GuardedRows = x;
+                    let out = collect(&mut all, &model.decoder, &model.predicate);
+                    lazy = lazy && given(&out, &expected);
+                }
+                None => {
+                    lazy = false;
+                }
+            }
+        }
+    }
+    r.expect("the bytes for every pair", whole);
+    r.expect("the rows for every pair", lazy);
+    let mut forest: Vec<Node> = vec_new();
+    append(&mut forest, 10, 0)?;
+    append(&mut forest, 3, 1)?;
+    append(&mut forest, 8, 1)?;
+    append(&mut forest, 2, 8)?;
+    link(&mut forest, 1, 1, 0);
+    let roots: [usize; 3] = [1, 2, 3];
+    let caps: [usize; 3] = [1, 12, 9];
+    let limits = some(&caps)?;
+    let first = pair(13, 1)?;
+    let rows = transfer(8, 1, 12)?;
+    let second = concat(&rows)?;
+    match model.predict_forest_flat(&forest, &roots, &limits)? {
+        Some(all) => {
+            r.expect(
+                "three trees",
+                all.len() == 3
+                    && same_bytes(&all[0], &first)
+                    && same_bytes(&all[1], &second)
+                    && all[2].len() == 0,
+            );
+        }
+        None => r.expect("three trees", false),
+    }
+    let few = some(&caps[0..2])?;
+    let none = model.predict_forest_flat(&forest, &roots, &few)?;
+    r.expect("two limits", no_rows(&none));
+    let mut two: Vec<Node> = vec_new();
+    append(&mut two, 10, 0)?;
+    append(&mut two, 3, 1)?;
+    link(&mut two, 1, 1, 0);
+    match model.stream(&two, Some(1024))? {
+        Some(x) => {
+            let mut all: GuardedRows = x;
+            let mut own = Exact { a: 13, b: 1, last: 4, calls: 0, right: true };
+            let n = counted(&mut all, &model.decoder, 2, &mut own)?;
+            r.expect("rows until the callback stops", n == 4 && own.right && own.calls == 5);
+        }
+        None => r.expect("rows until the callback stops", false),
+    }
+    Ok(())
+}
+
+/// Take all rows and count them.
+fn counted<S: Stopper>(
+    rows: &mut GuardedRows,
+    decoder: &Decoder,
+    width: usize,
+    stopper: &mut S,
+) -> Result<usize, Failure>
+    uses io, alloc
+{
+    let mut n: usize = 0;
+    for k in 0..5000usize {
+        let one = next_until(&mut rows, &decoder, width, &mut stopper)?;
+        match one {
+            Some(_) => {
+                n = n +% 1;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn sevens(labels: &[Vec<Vec<u8>>], caps: &[usize]) -> Result<Vec<GraphModel>, Failure>
+    uses alloc
+{
+    let mut inputs: Vec<Graph> = vec_new();
+    for i in 0..2usize {
+        let g = dot(7)?;
+        put(&mut inputs, g)?;
+    }
+    let limits = some(&caps)?;
+    fit_graph(&inputs, &labels, 1, 0, 1, 1, 1, &limits)
+}
+
+/// The number of models, and 9 for a refusal.
+fn found(y: Result<Vec<GraphModel>, Failure>) -> usize {
+    match y {
+        Ok(models) => models.len(),
+        Err(_) => 9,
+    }
+}
+
+fn capped_sequences_do_not_imply_terminal_states(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut ys: Vec<Vec<Vec<u8>>> = vec_new();
+    let mut nothing: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..2usize {
+        let one = column(i, 7)?;
+        put(&mut ys, one)?;
+        put(&mut nothing, vec_new())?;
+    }
+    let a: [usize; 2] = [0, 1];
+    let b: [usize; 2] = [1, 2];
+    let c: [usize; 2] = [0, 2];
+    let d: [usize; 2] = [0, 0];
+    r.expect("only limits", found(sevens(&ys, &a)) == 0);
+    r.expect("two lengths", found(sevens(&ys, &b)) == 0);
+    r.expect("one observed end", found(sevens(&ys, &c)) == 1);
+    r.expect("past the limit", found(sevens(&ys, &d)) == 9);
+    r.expect("one limit", found(sevens(&ys, &d[0..1])) == 9);
+    let empty = first_graph(sevens(&nothing, &a)?)?;
+    r.expect("always", empty.predicate.is_leaf(true));
+    let g = dot(64)?;
+    let flat = empty.predict_flat(&g, Some(MOST))?;
+    r.expect("no rows", is_empty(&flat));
+    Ok(())
+}
+
+/// Counts the questions about a countdown from 7.
+struct Count {
+    last: usize,
+    calls: usize,
+    right: bool,
+}
+
+impl Stopper for Count {
+    fn stop(&mut self, row: &[u8], context: &[u8], index: usize) -> Result<Option<bool>, Failure>
+        uses io, alloc
+    {
+        let first: [u8; 1] = [7];
+        let mut now: [u8; 1] = [0];
+        if index < 7 {
+            now[0] = 7 -% (index as% u8);
+        }
+        self.right = self.right && self.calls == index && same_bytes(&context, &first);
+        self.right = self.right && same_bytes(&row, &now);
+        self.calls = self.calls +% 1;
+        Ok(Some(index == self.last))
+    }
+}
+
+example Count::stop(
+    Count { last: 300, calls: 0, right: true } => Count { last: 300, calls: 1, right: true },
+    [7],
+    [7],
+    0,
+) == Ok(Some(false));
+example Count::stop(
+    Count { last: 300, calls: 0, right: true } => Count { last: 300, calls: 1, right: true },
+    [7],
+    [7],
+    0,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The number of rows with a function of the caller.
+fn accepted<S: Stopper>(
+    model: &GraphModel,
+    g: &Graph,
+    limit: Option<usize>,
+    stopper: &mut S,
+) -> Result<usize, Failure>
+    uses io, alloc
+{
+    match model.stream(&g, limit)? {
+        Some(x) => {
+            let mut rows: GuardedRows = x;
+            let n = counted(&mut rows, &model.decoder, 1, &mut stopper)?;
+            Ok(n)
+        }
+        None => Ok(MOST),
+    }
+}
+
+fn arbitrary_callback_sees_full_index_and_runs_exactly_once_per_checked_row(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let model = graph_model()?;
+    let input = dot(7)?;
+    let mut own = Count { last: 300, calls: 0, right: true };
+    let n = accepted(&model, &input, None, &mut own)?;
+    r.expect("300 rows and 301 calls", n == 300 && own.calls == 301 && own.right);
+    let mut unused = Count { last: 0, calls: 0, right: true };
+    let none = accepted(&model, &input, Some(0), &mut unused)?;
+    r.expect("no calls", none == 0 && unused.calls == 0);
+    let mut never = Always { answer: false };
+    let two = accepted(&model, &input, Some(2), &mut never)?;
+    r.expect("the limit", two == 2);
+    Ok(())
+}
+
+fn decision(row: &[u8], context: &[u8], index: usize, stop: bool) -> Result<Decision, Failure>
+    uses alloc
+{
+    let a = cloned(&row)?;
+    let b = cloned(&context)?;
+    Ok(Decision { row: a, context: b, index: index, stop: stop })
+}
+
+fn backwards(samples: &[Decision]) -> Result<Vec<Decision>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Decision> = vec_new();
+    let n: usize = samples.len();
+    for i in 0..n {
+        let k: usize = n - 1 - i;
+        if k < samples.len() {
+            let one = decision(
+                &samples[k].row,
+                &samples[k].context,
+                samples[k].index,
+                samples[k].stop,
+            )?;
+            put(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a tree decides every sample as observed.
+fn explains(p: &Predicate, samples: &[Decision]) -> bool {
+    for i in 0..samples.len() {
+        match p.evaluate(&samples[i].row, &samples[i].context, samples[i].index) {
+            Some(stop) => {
+                if stop != samples[i].stop {
+                    return false;
+                }
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn odd(x: usize) -> bool {
+    let mut n: usize = 0;
+    for k in 0..8u32 {
+        n = n +% ((x >> k) & 1);
+    }
+    n % 2 == 1
+}
+
+/// The rows of one byte, each with the answer of a rule.
+fn bytes_with(rule: u8) -> Result<Vec<Decision>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Decision> = vec_new();
+    for i in 0..256usize {
+        let row: [u8; 1] = [i as% u8];
+        let stop = if rule == 0 { odd(i) } else { (i >> 3) & 1 != 0 };
+        let one = decision(&row, &row[0..0], 0, stop)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn every_three_input_truth_table_and_byte_parity(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut good = true;
+    let mut stable = true;
+    for truth in 0..256usize {
+        let mut samples: Vec<Decision> = vec_new();
+        for i in 0..8u32 {
+            let row: [u8; 3] = [(i & 1) as% u8, ((i >> 1) & 1) as% u8, (i >> 2) as% u8];
+            let one = decision(&row, &row[0..0], 0, (truth >> i) & 1 != 0)?;
+            put(&mut samples, one)?;
+        }
+        let p = fit(&samples)?;
+        good = good && explains(&p, &samples);
+        let other = backwards(&samples)?;
+        let q = fit(&other)?;
+        stable = stable && q.same(&p);
+    }
+    r.expect("every truth table", good);
+    r.expect("in either order", stable);
+    let samples = bytes_with(0)?;
+    let p = fit(&samples)?;
+    r.expect("the parity of a byte", explains(&p, &samples));
+    Ok(())
+}
+
+fn compared(same: bool) -> Result<Predicate, Failure>
+    uses alloc
+{
+    let mut data: Vec<Decision> = vec_new();
+    for a in 0..16u8 {
+        for b in 0..16u8 {
+            let row: [u8; 1] = [a];
+            let context: [u8; 1] = [b];
+            let one = decision(&row, &context, 0, if same { a == b } else { a <= b })?;
+            put(&mut data, one)?;
+        }
+    }
+    fit(&data)
+}
+
+fn bits_context_comparisons_and_wrapping_positions(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let samples = bytes_with(1)?;
+    let p = fit(&samples)?;
+    let one = is_guard(&p, bit(channel(0), 3))?;
+    r.expect("a bit", one);
+    let same = compared(true)?;
+    let two = is_guard(&same, equal(channel(0), encoded(0)))?;
+    r.expect("equal to the context", two);
+    let below = compared(false)?;
+    let three = is_guard(&below, at_most(channel(0), encoded(0)))?;
+    r.expect("at most the context", three);
+    let mut data: Vec<Decision> = vec_new();
+    let zero: [u8; 1] = [0];
+    for i in 0..512usize {
+        let sample = decision(&zero, &zero[0..0], i, i % 256 == 17)?;
+        put(&mut data, sample)?;
+    }
+    let mut model = graph_model()?;
+    model.predicate = fit(&data)?;
+    let four = is_guard(&model.predicate, equal(INDEX, constant(17)))?;
+    r.expect("a position", four);
+    match model.predicate.evaluate(&zero, &zero[0..0], 273) {
+        Some(stop) => r.expect("a wrapped position", stop),
+        None => r.expect("a wrapped position", false),
+    }
+    let start = dot(0)?;
+    let flat = model.predict_flat(&start, Some(MOST))?;
+    let zeros = made(17, 0u8)?;
+    r.expect("17 rows", given(&flat, &zeros));
+    if data.len() > 273 {
+        data[273].stop = false;
+    }
+    match fit(&data) {
+        Ok(_) => r.expect("a conflict", false),
+        Err(_) => r.expect("a conflict", true),
+    }
+    // The same position byte occurs twice on a trajectory. Check the row too before stopping, and
+    // require a real position wrap.
+    let inner = guard(equal(INDEX, constant(17)))?;
+    let no = closing(false)?;
+    model.predicate = branch(equal(channel(0), constant(0)), &inner, &no)?;
+    let high = dot(200)?;
+    let y1 = model.predict_flat(&high, Some(65537))?;
+    r.expect("273 rows", long(&y1, 273));
+    model.predicate = guard(bit(encoded(0), 0))?;
+    let two_input = dot(2)?;
+    let y2 = model.predict_flat(&two_input, Some(65537))?;
+    let wanted = countdown(2, 65537)?;
+    r.expect("a bit of the context", given(&y2, &wanted));
+    Ok(())
+}
+
+fn unfit(samples: &[Decision]) -> bool
+    uses alloc
+{
+    match fit(&samples) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn undecided(x: Option<bool>) -> bool {
+    match x {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// `n` tests of the position on one path.
+fn chain(n: usize) -> Result<Predicate, Failure>
+    uses alloc
+{
+    let yes = closing(true)?;
+    let mut p = closing(false)?;
+    for k in 0..n {
+        p = branch(bit(INDEX, 0), &yes, &p)?;
+    }
+    Ok(p)
+}
+
+fn malformed_predicates_and_mismatched_samples_are_rejected(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let five: [u8; 2] = [5, 6];
+    let mut list: Vec<Decision> = vec_new();
+    r.expect("no decisions", unfit(&list));
+    let first = decision(&five[0..1], &five[0..0], 0, true)?;
+    put(&mut list, first)?;
+    let wide = decision(&five, &five[0..0], 0, true)?;
+    put(&mut list, wide)?;
+    r.expect("another row width", unfit(&list));
+    let deeper = decision(&five[0..1], &five[0..1], 0, true)?;
+    if list.len() > 1 {
+        list[1] = deeper;
+    }
+    r.expect("another context width", unfit(&list));
+    let mut narrow: Vec<Decision> = vec_new();
+    let nothing = decision(&five[0..0], &five[0..0], 0, true)?;
+    put(&mut narrow, nothing)?;
+    r.expect("no channels", unfit(&narrow));
+    let zero: [u8; 1] = [0];
+    let high = guard(bit(INDEX, 8))?;
+    r.expect("bit 8", undecided(high.evaluate(&zero, &zero[0..0], 0)));
+    let past = guard(at_most(encoded(1), channel(0)))?;
+    let yes = closing(true)?;
+    let p = branch(bit(INDEX, 0), &yes, &past)?;
+    r.expect("an unreachable operand", undecided(p.evaluate(&zero, &zero, 1)));
+    let mut model = graph_model()?;
+    model.predicate = guard(equal(channel(1), constant(3)))?;
+    r.expect("no such channel", !model.valid());
+    let g = dot(4)?;
+    let none = model.predict_flat(&g, None)?;
+    r.expect("no prediction", no_bytes(&none));
+    let longest = chain(MAX_DEPTH)?;
+    r.expect("twelve tests", longest.valid(0, 1));
+    let longer = chain(MAX_DEPTH + 1)?;
+    r.expect("thirteen tests", !longer.valid(0, 1));
+    let mut full = closing(false)?;
+    for k in 0..9usize {
+        full = branch(bit(INDEX, 0), &full, &full)?;
+    }
+    r.expect("too many nodes", !full.valid(0, 1));
+    Ok(())
+}
+
+/// Stops at once for the context 0, and otherwise before row 257.
+struct Late {
+    calls: usize,
+    right: bool,
+}
+
+impl Stopper for Late {
+    fn stop(&mut self, row: &[u8], context: &[u8], index: usize) -> Result<Option<bool>, Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        if context.len() != 1 || !same_bytes(&row, &context) {
+            self.right = false;
+            return Ok(Some(index == 257));
+        }
+        self.right = self.right && (context[0] != 12 || index < 3);
+        Ok(Some(context[0] == 0 || index == 257))
+    }
+}
+
+example Late::stop(
+    Late { calls: 0, right: true } => Late { calls: 1, right: true },
+    [7],
+    [7],
+    0,
+) == Ok(Some(false));
+example Late::stop(
+    Late { calls: 0, right: true } => Late { calls: 1, right: true },
+    [7],
+    [7],
+    0,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Gives one answer, or none.
+struct Fixed {
+    answer: Option<bool>,
+}
+
+impl Stopper for Fixed {
+    fn stop(&mut self, row: &[u8], context: &[u8], index: usize) -> Result<Option<bool>, Failure>
+        uses io, alloc
+    {
+        Ok(self.answer)
+    }
+}
+
+example Fixed::stop(Fixed { answer: None } => Fixed { answer: None }, [7], [7], 0) == Ok(None);
+example Fixed::stop(Fixed { answer: None } => Fixed { answer: None }, [7], [7], 0) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+fn three(ys: &[Vec<u8>], labels: &[Vec<Vec<u8>>]) -> Result<bool, Failure>
+    uses alloc
+{
+    if ys.len() != labels.len() {
+        return Ok(false);
+    }
+    for i in 0..ys.len() {
+        if i < labels.len() {
+            let wanted = concat(&labels[i])?;
+            if !same_bytes(&ys[i], &wanted) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The number of fits for one input with one row, using a fixed answer.
+fn rejected(answer: Option<bool>) -> Result<usize, Failure>
+    uses io, alloc
+{
+    let mut inputs: Vec<Graph> = vec_new();
+    let g = dot(2)?;
+    put(&mut inputs, g)?;
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    let ys = column(1, 2)?;
+    put(&mut labels, ys)?;
+    let none: Option<Vec<usize>> = None;
+    let mut fixed = Fixed { answer: answer };
+    let fits = fit_graph_until(&inputs, &labels, 1, 0, 1, 1, 1, &none, &mut fixed)?;
+    Ok(fits.len())
+}
+
+/// The unchanging row and low byte of the index alias on positions 1 and 257. A learned byte
+/// predicate cannot tell these apart.
+fn fitting_uses_custom_stop_on_predictions_and_full_index(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let xs: [u8; 3] = [0, 7, 12];
+    let counts: [usize; 3] = [0, 257, 3];
+    let mut inputs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..3usize {
+        let g = dot(xs[i])?;
+        put(&mut inputs, g)?;
+        let ys = column(counts[i], xs[i])?;
+        put(&mut labels, ys)?;
+    }
+    let caps: [usize; 3] = [1, 300, 3];
+    let limits = some(&caps)?;
+    let mut own = Late { calls: 0, right: true };
+    let mut fits = fit_graph_until(&inputs, &labels, 1, 0, 1, 1, 1, &limits, &mut own)?;
+    r.expect("262 calls", own.calls == 262 && own.right);
+    if fits.len() == 0 {
+        r.expect("a fit", false);
+        return Ok(());
+    }
+    let fit_one = vec_remove(&mut fits, 0);
+    let as_expected = three(&fit_one.predictions, &labels)?;
+    r.expect("the accepted rows", as_expected);
+    let model = installed(fit_one)?;
+    let g = dot(3)?;
+    let mut last = Late { calls: 0, right: true };
+    let n = accepted(&model, &g, None, &mut last)?;
+    r.expect("257 rows", n == 257);
+    let a = rejected(None)?;
+    let b = rejected(Some(true))?;
+    let c = rejected(Some(false))?;
+    r.expect("rejected candidates", a == 0 && b == 0 && c == 0);
+    Ok(())
+}
+
+/// The fit in a model with a false leaf.
+fn installed(fitted: GraphFit) -> Result<GraphModel, Failure>
+    uses alloc
+{
+    let never = closing(false)?;
+    let mut own = fitted;
+    let empty = learn_sequence_decoder::Head { weights: vec_new(), bias: 0 };
+    let nothing = Decoder { length: empty, initial: vec_new(), transition: vec_new() };
+    let decoder = mem_replace(&mut own.decoder, nothing);
+    let blank = learn_hidden_graph::MultiNetwork {
+        node_weights: vec_new(),
+        edge_weights: vec_new(),
+        layers: vec_new(),
+        readout: vec_new(),
+        bias: vec_new(),
+    };
+    let network = mem_replace(&mut own.network, blank);
+    Ok(GraphModel { network: network, decoder: decoder, predicate: never })
+}
+
+/// Notes the positions it was asked about, and never stops.
+struct Noting {
+    seen: Vec<u8>,
+    right: bool,
+}
+
+impl Stopper for Noting {
+    fn stop(&mut self, row: &[u8], context: &[u8], index: usize) -> Result<Option<bool>, Failure>
+        uses io, alloc
+    {
+        if context.len() == 2 {
+            let step: u8 = index as% u8;
+            let now: [u8; 2] = [context[0] -% step, context[1] +% step];
+            self.right = self.right && same_bytes(&row, &now);
+        } else {
+            self.right = false;
+        }
+        let noted = put(&mut self.seen, index as% u8);
+        match noted {
+            Ok(_) => Ok(Some(false)),
+            Err(e) => Err(learn_failure::hushed(e)),
+        }
+    }
+}
+
+example Noting::stop(
+    Noting { seen: [], right: true } => Noting { seen: [1], right: true },
+    [2, 7],
+    [3, 6],
+    1,
+) == Ok(Some(false));
+example Noting::stop(
+    Noting { seen: [], right: true } => Noting { seen: [1], right: true },
+    [2, 7],
+    [3, 6],
+    1,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+fn custom_tree_fit_accepts_censored_runs_including_zero_limits(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let left: [u8; 3] = [3, 7, 20];
+    let right: [u8; 3] = [6, 4, 1];
+    let caps: [usize; 3] = [0, 2, 4];
+    let roots: [usize; 3] = [0, 1, 2];
+    let mut inputs: Vec<Node> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    let mut nothing: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..3usize {
+        append(&mut inputs, left[i] as i64, right[i] as i64)?;
+        let ys = transfer(left[i], right[i], caps[i])?;
+        put(&mut labels, ys)?;
+        put(&mut nothing, vec_new())?;
+    }
+    let limits = some(&caps)?;
+    let mut own = Noting { seen: vec_new(), right: true };
+    let fits = fit_tree_until(&inputs, &roots, &labels, 2, 2, &limits, &mut own)?;
+    let order: [u8; 6] = [0, 1, 0, 1, 2, 3];
+    r.expect("the questions", own.right && same_bytes(&own.seen, &order));
+    let first = predicted(&fits, &labels)?;
+    r.expect("the accepted rows", first);
+    let zeros: [usize; 3] = [0, 0, 0];
+    let none = some(&zeros)?;
+    let mut idle = Noting { seen: vec_new(), right: true };
+    let empty = fit_tree_until(&inputs, &roots, &nothing, 2, 2, &none, &mut idle)?;
+    let second = predicted(&empty, &nothing)?;
+    r.expect("no rows and no questions", second && idle.seen.len() == 0);
+    let few = some(&zeros[0..1])?;
+    let refused = fit_tree_until(&inputs, &roots, &nothing, 2, 2, &few, &mut idle);
+    match refused {
+        Ok(_) => r.expect("one limit", false),
+        Err(_) => r.expect("one limit", idle.seen.len() == 0),
+    }
+    Ok(())
+}
+
+fn predicted(fits: &[TreeFit], labels: &[Vec<Vec<u8>>]) -> Result<bool, Failure>
+    uses alloc
+{
+    if fits.len() == 0 {
+        return Ok(false);
+    }
+    three(&fits[0].predictions, &labels)
+}
+
+/// Change the only transition head.
+fn step(model: &mut GraphModel, bias: i32, weight: i32) {
+    if model.decoder.transition.len() > 0 {
+        model.decoder.transition[0].bias = bias;
+        if model.decoder.transition[0].weights.len() > 1 && weight != 9 {
+            model.decoder.transition[0].weights[1] = weight;
+        }
+    }
+}
+
+/// `n` bytes that alternate between 255 and 0.
+fn swings(n: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..n {
+        put(&mut out, if i % 2 == 0 { 255 } else { 0 })?;
+    }
+    Ok(out)
+}
+
+fn translated_bounds_include_the_last_reachable_phase_and_fall_back_on_swaps(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut model = graph_model()?;
+    let input = dot(255)?;
+    let inner = guard(equal(INDEX, constant(254)))?;
+    let no = closing(false)?;
+    model.predicate = branch(equal(channel(0), constant(0)), &inner, &no)?;
+    let caps: [usize; 7] = [254, 255, 256, 509, 510, 511, MOST];
+    for k in 0..7usize {
+        let n: usize = caps[k];
+        let flat = model.predict_flat(&input, Some(n))?;
+        r.expect("up to 510 rows", long(&flat, if n < 510 { n } else { 510 }));
+        match streamed(&model, &input, Some(n))? {
+            Some(rows) => r.expect("the same rows", given(&flat, &rows)),
+            None => r.expect("the same rows", false),
+        }
+    }
+    // A decrement of two can jump over an equality target.
+    step(&mut model, -2, 9);
+    model.predicate = guard(equal(channel(0), constant(6)))?;
+    let y1 = model.predict_flat(&input, Some(4096))?;
+    r.expect("a missed target", long(&y1, 4096));
+    let ten = dot(10)?;
+    let y2 = model.predict_flat(&ten, None)?;
+    let two: [u8; 2] = [10, 8];
+    r.expect("a hit", given(&y2, &two));
+    // The recurrence x' = 255 - x requires the full state and position.
+    step(&mut model, 255, -1);
+    model.predicate = guard(equal(INDEX, constant(5)))?;
+    let y3 = model.predict_flat(&input, None)?;
+    let five = swings(5)?;
+    r.expect("five swings", given(&y3, &five));
+    model.predicate = guard(equal(channel(0), constant(19)))?;
+    let y4 = model.predict_flat(&input, Some(65537))?;
+    let many = swings(65537)?;
+    r.expect("many swings", given(&y4, &many));
+    Ok(())
+}

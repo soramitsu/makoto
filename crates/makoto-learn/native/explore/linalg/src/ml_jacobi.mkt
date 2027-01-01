@@ -1,0 +1,231 @@
+use ml_arrange::{opposite, raise, triangle_exponent};
+use ml_eigen::arranged;
+use ml_matrix::{copied, identity, is_valid};
+use ml_matrix_cells::{cell_fits, read_diagonal, swap_columns, swap_rows};
+use ml_pow::hypot;
+use ml_real::LEAST_NORMAL;
+use ml_tridiagonal::{Progress, share};
+use ml_vec::{filled, row_fits};
+use ml_vector::norm;
+
+/// The unit roundoff, `2^-53`.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+/// The sweeps after which the method stops.
+const LIMIT: usize = 60;
+
+/// Copy the elements below the diagonal to their places above it.
+fn mirror(a: &mut [f64], n: usize)
+    requires a.len() == n * n
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n {
+        for j in 0..i {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                cell_fits(j as int, i as int, n as int, n as int);
+            }
+            a[j * n + i] = a[i * n + j];
+        }
+    }
+}
+
+/// `x = x - s (y + r x)` and `y = y + s (x - r y)`.
+fn turn(x: &mut [f64], y: &mut [f64], s: f64, r: f64)
+    ensures x.len() == old(x).len()
+    ensures y.len() == old(y).len()
+{
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for i in 0..n {
+        let a = x[i];
+        let b = y[i];
+        x[i] = a - s * (b + r * a);
+        y[i] = b + s * (a - r * b);
+    }
+}
+
+fn turn_rows(a: &mut [f64], n: usize, p: usize, q: usize, s: f64, r: f64)
+    requires a.len() == n * n && p < q && q < n
+    ensures a.len() == old(a).len()
+{
+    proof {
+        row_fits(p as int, q as int, n as int);
+        row_fits(q as int, n as int, n as int);
+    }
+    turn(&mut a[p * n..p * n + n], &mut a[q * n..q * n + n], s, r);
+}
+
+/// Copy row `p` over column `p`.
+fn repeat_row(a: &mut [f64], n: usize, p: usize)
+    requires a.len() == n * n && p < n
+    ensures a.len() == old(a).len()
+{
+    for k in 0..n {
+        proof {
+            cell_fits(p as int, k as int, n as int, n as int);
+            cell_fits(k as int, p as int, n as int, n as int);
+        }
+        a[k * n + p] = a[p * n + k];
+    }
+}
+
+/// The first row from `p` on with the largest diagonal element, by magnitude.
+fn largest_from(a: &[f64], n: usize, p: usize) -> usize
+    requires a.len() == n * n && p < n
+    ensures p <= result && result < n
+{
+    let mut at = p;
+    let mut best = -1.0;
+    for i in p..n
+        invariant p <= at && at < n
+    {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        let size = f64_abs(a[i * n + i]);
+        if size > best {
+            best = size;
+            at = i;
+        }
+    }
+    at
+}
+
+/// Make the element of the pair zero, unless it counts as zero, which it also does up to
+/// `floor`. Whether there was anything to do. `definite` becomes false when the pair shows that
+/// the matrix is not positive definite.
+fn rotate(
+    a: &mut [f64],
+    z: &mut [f64],
+    n: usize,
+    p: usize,
+    q: usize,
+    floor: f64,
+    definite: &mut bool,
+) -> bool
+    requires a.len() == n * n && z.len() == n * n && p < q && q < n
+    ensures a.len() == old(a).len()
+    ensures z.len() == old(z).len()
+{
+    proof {
+        cell_fits(p as int, p as int, n as int, n as int);
+        cell_fits(p as int, q as int, n as int, n as int);
+        cell_fits(q as int, p as int, n as int, n as int);
+        cell_fits(q as int, q as int, n as int, n as int);
+    }
+    let x = a[p * n + p];
+    let y = a[q * n + q];
+    let g = a[p * n + q];
+    let size = f64_abs(g);
+    let most = f64_sqrt(f64_abs(x)) * f64_sqrt(f64_abs(y));
+    if size <= UNIT * f64_sqrt(n as% f64) * most || size <= floor || size < LEAST_NORMAL {
+        return false;
+    }
+    if !(x > 0.0 && y > 0.0 && size < most) {
+        definite = false;
+    }
+    let h = (y - x) / (2.0 * g);
+    let far = 1.0 / (f64_abs(h) + hypot(h, 1.0));
+    let t = if h >= 0.0 { far } else { -far };
+    let c = 1.0 / hypot(t, 1.0);
+    let s = t * c;
+    let r = s / (1.0 + c);
+    turn_rows(&mut a, n, p, q, s, r);
+    turn_rows(&mut z, n, p, q, s, r);
+    a[p * n + p] = x - t * g;
+    a[q * n + q] = y + t * g;
+    a[p * n + q] = 0.0;
+    a[q * n + p] = 0.0;
+    repeat_row(&mut a, n, p);
+    repeat_row(&mut a, n, q);
+    true
+}
+
+/// One sweep. Whether there was a rotation.
+fn sweep(a: &mut [f64], z: &mut [f64], n: usize, floor: f64, definite: &mut bool) -> bool
+    requires a.len() == n * n && z.len() == n * n
+    ensures a.len() == old(a).len()
+    ensures z.len() == old(z).len()
+{
+    let mut turned = false;
+    for p in 0..n {
+        let at = largest_from(&a, n, p);
+        swap_rows(&mut a, n, n, p, at);
+        swap_columns(&mut a, n, n, p, at);
+        swap_rows(&mut z, n, n, p, at);
+        for q in p + 1..n {
+            let here = rotate(&mut a, &mut z, n, p, q, floor, &mut definite);
+            turned = turned || here;
+        }
+    }
+    turned
+}
+
+/// The norm of the elements beside the diagonal relative to that of all. The squares are added
+/// row by row.
+fn off_diagonal(a: &[f64], n: usize) -> f64
+    requires a.len() == n * n
+{
+    let mut on = 0.0;
+    let mut off = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let x = a[i * n + j];
+            if i == j {
+                on = on + x * x;
+            } else {
+                off = off + x * x;
+            }
+        }
+    }
+    share(f64_sqrt(on), f64_sqrt(off))
+}
+
+fn iterate(a: &mut [f64], z: &mut [f64], n: usize) -> Progress
+    requires a.len() == n * n && z.len() == n * n
+    ensures a.len() == old(a).len()
+    ensures z.len() == old(z).len()
+{
+    let noise = UNIT * norm(&a);
+    let mut definite = true;
+    for k in 0..LIMIT {
+        let floor = if definite { 0.0 } else { noise };
+        let turned = sweep(&mut a, &mut z, n, floor, &mut definite);
+        if !turned {
+            return Progress { sweeps: k, converged: true, off_diagonal: off_diagonal(&a, n) };
+        }
+    }
+    Progress { sweeps: LIMIT, converged: false, off_diagonal: off_diagonal(&a, n) }
+}
+
+/// Decompose the scaled matrix `a` of any size. `d` receives the eigenvalues.
+fn solve(a: &mut [f64], n: usize, z: &mut [f64], d: &mut [f64]) -> Progress
+    requires a.len() == n * n && z.len() == n * n && d.len() == n
+    ensures z.len() == old(z).len()
+    ensures d.len() == old(d).len()
+{
+    mirror(&mut a, n);
+    let progress = iterate(&mut a, &mut z, n);
+    read_diagonal(&a, n, n, &mut d);
+    progress
+}
+
+pub fn decompose(a: &Matrix) -> Result<Eigen, Error> {
+    if !is_valid(&a) || a.rows != a.cols {
+        return Err(Error::Shape);
+    }
+    let n = a.rows;
+    let exponent = triangle_exponent(&a.data, n)?;
+    let mut work = copied(&a)?;
+    raise(&mut work.data, opposite(exponent));
+    let mut z = identity(n)?;
+    let mut d = filled(n, 0.0)?;
+    let progress = solve(&mut work.data, n, &mut z.data, &mut d);
+    arranged(&d, &z.data, exponent, progress)
+}

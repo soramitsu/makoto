@@ -1,0 +1,106 @@
+use ml_sort::sort_with;
+use ml_vec::row_fits;
+
+const SLOTS: usize = 1024;
+
+pub fn color_at(pixels: &[u8], at: usize, channels: usize) -> u32 {
+    let first: u32 = pixels[at] as u32;
+    if channels == 1 {
+        return 0xff000000 + first * 0x010101;
+    }
+    let rgb: u32 = first * 65536 + (pixels[at + 1] as u32) * 256 + (pixels[at + 2] as u32);
+    if channels == 3 {
+        return 0xff000000 + rgb;
+    }
+    (pixels[at + 3] as u32) * 16777216 + rgb
+}
+
+/// The slot that holds `color`, or the first empty one on its probe sequence. At most a
+/// quarter of the slots are taken, so there is one.
+fn slot_of(p: &Palette, color: u32) -> usize
+    ensures result < SLOTS
+{
+    let start: usize = (((color *% 0x9e3779b1) >> 22) & 1023) as usize;
+    for k in 0..SLOTS {
+        let s: usize = (start + k) % SLOTS;
+        let at: usize = p.slots[s] as usize;
+        if at == 0 || (at <= COLORS && p.colors[at - 1] == color) {
+            return s;
+        }
+    }
+    start
+}
+
+pub fn index_of(p: &Palette, color: u32) -> usize {
+    let at: usize = p.slots[slot_of(&p, color)] as usize;
+    if at >= 1 && at <= COLORS { at - 1 } else { 0 }
+}
+
+/// Add a colour that may be known. The result is false when there is no room for it.
+fn add(p: &mut Palette, color: u32) -> bool
+    requires p.count <= COLORS
+    ensures p.count <= COLORS && p.count >= old(p).count
+    ensures result ==> p.count >= 1
+{
+    let s = slot_of(&p, color);
+    if p.slots[s] > 0 {
+        return p.count >= 1;
+    }
+    if p.count == COLORS {
+        return false;
+    }
+    p.colors[p.count] = color;
+    p.count = p.count + 1;
+    p.slots[s] = p.count as u16;
+    true
+}
+
+pub fn gather(pixels: &[u8], channels: usize) -> Option<Palette> {
+    let mut p = Palette { colors: [0; 256], count: 0, slots: [0; 1024] };
+    let n: usize = pixels.len() / channels;
+    let mut last: u32 = 0;
+    for i in 0..n
+        invariant p.count <= COLORS && (i > 0 ==> p.count >= 1)
+    {
+        proof {
+            row_fits(i as int, n as int, channels as int);
+        }
+        let color = color_at(&pixels, i * channels, channels);
+        // Runs of one colour are common.
+        if i == 0 || color != last {
+            let ok = add(&mut p, color);
+            if !ok {
+                return None;
+            }
+            last = color;
+        }
+    }
+    if p.count == 0 {
+        return None;
+    }
+    Some(sorted(&p))
+}
+
+/// The same colours in ascending order.
+fn sorted(p: &Palette) -> Palette
+    requires 1 <= p.count && p.count <= COLORS
+    ensures 1 <= result.count && result.count <= COLORS
+{
+    let n: usize = p.count;
+    let mut keys: [u64; 256] = [0; 256];
+    for i in 0..n {
+        keys[i] = p.colors[i] as u64;
+    }
+    let mut spare: [u64; 256] = [0; 256];
+    sort_with::<u64>(&mut keys[0..n], &mut spare[0..n]);
+    let mut q = Palette { colors: [0; 256], count: 0, slots: [0; 1024] };
+    for i in 0..n
+        invariant q.count <= COLORS && (i > 0 ==> q.count >= 1)
+    {
+        let ok = add(&mut q, keys[i] as% u32);
+        if !ok {
+            return Palette { colors: p.colors, count: n, slots: p.slots };
+        }
+    }
+    q
+}

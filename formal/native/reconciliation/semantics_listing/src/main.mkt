@@ -1,0 +1,636 @@
+// Work on complete clang listings for the proofs about compiled bodies.
+// Keep the selected functions unchanged, edit one function for a control,
+// and count what each decoder can reach.
+mod listing;
+mod rows;
+mod graph;
+mod cut;
+
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::join;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::get;
+use std::json_object::unique_names;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use cut::Cut;
+use cut::closed;
+use cut::listed;
+use cut::render;
+use graph::Graph;
+use graph::above;
+use graph::below;
+use graph::graph;
+use listing::Listing;
+use listing::index;
+use rows::Top;
+use rows::top;
+
+// The model, sail.c and sail_failure.c in that order.
+struct Inputs {
+    texts: Vec<Vec<u8>>,
+    lists: Vec<Listing>,
+}
+
+fn say(head: &[u8], detail: &[u8]) uses io {
+    eprint_bytes(&head);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+}
+
+fn push_text(rows: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,text);
+    Some(())
+}
+
+fn push_list(rows: &mut Vec<Listing>, l: Listing) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,l);
+    Some(())
+}
+
+fn push(rows: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,n);
+    Some(())
+}
+
+fn push_mark(rows: &mut Vec<bool>, value: bool) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,value);
+    Some(())
+}
+
+fn load(first: usize) -> Option<Inputs> uses alloc,env,fs,io {
+    if first > 16 { return None; }
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    let mut lists: Vec<Listing> = vec_new();
+    for i in 0usize..3usize {
+        let text = match read_argument(first+i,536870912) {
+            Some(x) => x,
+            None => { say(b"listing input",b""); return None; },
+        };
+        let l = index(&text)?;
+        push_text(&mut texts,text)?;
+        push_list(&mut lists,l)?;
+    }
+    Some(Inputs { texts: texts, lists: lists })
+}
+
+fn document(position: usize) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    match read_argument(position,16777216) {
+        Some(raw) => match compact(&raw) {
+            Some(doc) => if unique_names(&doc) { return Some(doc); },
+            None => (),
+        },
+        None => (),
+    }
+    say(b"JSON input",b"");
+    None
+}
+
+fn member(doc: &[u8], at: usize, name: &[u8]) -> Option<usize> uses alloc,io {
+    match std::json_object::index(&doc,at) {
+        Some(table) => match get(&table,&name) { Some(n) => { return Some(n); }, None => (), },
+        None => (),
+    }
+    say(b"missing field ",&name);
+    None
+}
+
+fn strings(doc: &[u8], at: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let items = array_offsets(&doc,at)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        push_text(&mut out,string(&doc,items[i])?)?;
+    }
+    Some(out)
+}
+
+// A list of names below two fields of the plan.
+fn planned(plan: &[u8], section: &[u8], name: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let at = member(&plan,0,&section)?;
+    let list = member(&plan,at,&name)?;
+    strings(&plan,list)
+}
+
+// The file that holds a runtime helper, or an empty name.
+fn helper_file(plan: &[u8], section: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let at = member(&plan,0,&section)?;
+    let table = std::json_object::index(&plan,member(&plan,at,b"helpers")?)?;
+    match get(&table,&name) {
+        Some(value) => string(&plan,value),
+        None => Some(vec_new()),
+    }
+}
+
+fn helper_names(plan: &[u8], section: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let at = member(&plan,0,&section)?;
+    let rows = member_offsets(&plan,member(&plan,at,b"helpers")?)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        push_text(&mut out,string(&plan,rows[i].key)?)?;
+    }
+    Some(out)
+}
+
+fn file_of(t: usize) -> Option<Vec<u8>> uses alloc {
+    if t == 0 { return std::bytes::copy(b"armv9"); }
+    if t == 1 { return std::bytes::copy(b"sail.c"); }
+    std::bytes::copy(b"sail_failure.c")
+}
+
+fn save(folder: &[u8], t: usize, text: &[u8], c: &Cut) -> Option<()> uses alloc,fs,io {
+    let data = render(&text,&c)?;
+    let file = file_of(t)?;
+    let name = concat(&file,b".ll")?;
+    match std::path::join(&folder,&name) {
+        Ok(path) => match std::fs::write_new(&path,&data) { Ok(_) => { return Some(()); }, Err(_) => (), },
+        Err(_) => (),
+    }
+    say(b"cannot write ",&name);
+    None
+}
+
+// The rows that the body proofs need: one structure, the symbols and the
+// strings of the image. The runtime files need two globals of their own.
+fn kept_rows(packet: &[u8], t: usize) -> Option<Vec<Vec<u8>>> uses alloc,io {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if t > 0 {
+        push_text(&mut out,std::bytes::copy(b"@__stderrp")?)?;
+        push_text(&mut out,std::bytes::copy(b"@.str.1")?)?;
+        return Some(out);
+    }
+    push_text(&mut out,std::bytes::copy(b"%struct.zProcState")?)?;
+    let summary = member(&packet,0,b"summary")?;
+    let symbols = array_offsets(&packet,member(&packet,summary,b"symbols")?)?;
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let pair = array_offsets(&packet,symbols[i])?;
+        if pair.len() != 2 { return None; }
+        let name = string(&packet,pair[0])?;
+        push_text(&mut out,concat(b"@",&name)?)?;
+    }
+    let names = strings(&packet,member(&packet,summary,b"strings")?)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        push_text(&mut out,concat(b"",&names[i])?)?;
+    }
+    Some(out)
+}
+
+fn narrow_bodies(plan: &[u8], packet: &[u8], x: &Inputs, folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let summary = member(&packet,0,b"summary")?;
+    let functions = strings(&packet,member(&packet,summary,b"functions")?)?;
+    for t in 0usize..x.texts.len() {
+        if t >= x.lists.len() { return None; }
+        let file = file_of(t)?;
+        let mut names: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..functions.len() {
+            if i >= functions.len() { return None; }
+            let owner = helper_file(&plan,b"bodies",&functions[i])?;
+            if t == 0 || equal(&owner,&file) { push_text(&mut names,concat(b"",&functions[i])?)?; }
+        }
+        let lines = top(&x.texts[t])?;
+        let keys = kept_rows(&packet,t)?;
+        let c = listed(&x.texts[t],&x.lists[t],&lines,&names,&keys)?;
+        save(&folder,t,&x.texts[t],&c)?;
+    }
+    Some(())
+}
+
+// A node for each name. Names outside the listings get a new, empty node.
+fn nodes(g: &Graph, names: &[Vec<u8>]) -> Option<Vec<usize>> uses alloc,io {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..names.len() {
+        match locate(&g.names,&names[i]) {
+            Some(id) => { push(&mut out,id)?; },
+            None => { say(b"unknown function ",&names[i]); return None; },
+        }
+    }
+    Some(out)
+}
+
+fn extend(out: &mut Vec<Vec<u8>>, more: &[Vec<u8>]) -> Option<()> uses alloc {
+    for i in 0usize..more.len() { push_text(&mut out,std::bytes::copy(&more[i])?)?; }
+    Some(())
+}
+
+fn narrow_flags(plan: &[u8], x: &Inputs, folder: &[u8]) -> Option<()> uses alloc,fs,io {
+    let g = graph(&x.texts,&x.lists)?;
+    let mut names = planned(&plan,b"flags",b"decoders")?;
+    let targets = planned(&plan,b"bodies",b"targets")?;
+    let decoders = planned(&plan,b"bodies",b"decoders")?;
+    let helpers = helper_names(&plan,b"bodies")?;
+    extend(&mut names,&targets)?;
+    extend(&mut names,&decoders)?;
+    extend(&mut names,&helpers)?;
+    let roots = nodes(&g,&names)?;
+    let wanted = below(&g,&roots)?;
+    let mut marks: Vec<bool> = vec_new();
+    for i in 0usize..g.first.len() { push_mark(&mut marks,false)?; }
+    for i in 0usize..wanted.len() {
+        if i >= wanted.len() || wanted[i] >= marks.len() { return None; }
+        marks[wanted[i]] = true;
+    }
+    for t in 0usize..x.texts.len() {
+        if t >= x.lists.len() { return None; }
+        let mut kept: Vec<bool> = vec_new();
+        for f in 0usize..x.lists[t].spans.len() {
+            let name = entry(&x.lists[t].names,f)?;
+            let id = locate(&g.names,&name)?;
+            if id >= marks.len() { return None; }
+            push_mark(&mut kept,marks[id])?;
+        }
+        let lines = top(&x.texts[t])?;
+        let c = closed(&x.texts[t],&x.lists[t],&lines,&kept)?;
+        save(&folder,t,&x.texts[t],&c)?;
+    }
+    Some(())
+}
+
+// The definition that a control edits: its listing and its position.
+fn target(plan: &[u8], section: &[u8], x: &Inputs, name: &[u8]) -> Option<[usize;2]> uses alloc,io {
+    if x.lists.len() != 3 { return None; }
+    let flags = equal(&section,b"flags");
+    let mut owner = helper_file(&plan,b"bodies",&name)?;
+    if flags { owner = helper_file(&plan,b"flags",&name)?; }
+    if flags {
+        for t in 0usize..x.lists.len() {
+            let file = file_of(t)?;
+            match locate(&x.lists[t].names,&name) {
+                Some(id) => if t == 0 || equal(&owner,&file) { return Some([t,id]); },
+                None => (),
+            }
+        }
+        say(b"control function ",&name);
+        return None;
+    }
+    if owner.len() > 0 {
+        let t = if equal(&owner,b"sail.c") { 1usize } else { 2usize };
+        match locate(&x.lists[t].names,&name) { Some(id) => { return Some([t,id]); }, None => (), }
+        say(b"control function ",&name);
+        return None;
+    }
+    // A part of the name of one of the five bodies is enough.
+    let targets = planned(&plan,b"bodies",b"targets")?;
+    let mut count = 0usize;
+    let mut found = 0usize;
+    match locate(&x.lists[0].names,&name) { Some(id) => { found = id; count = 1; }, None => (), }
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        if find(&targets[i],&name,0) >= targets[i].len() || equal(&targets[i],&name) { continue; }
+        match locate(&x.lists[0].names,&targets[i]) {
+            Some(id) => { found = id; if count < 2 { count += 1; } },
+            None => (),
+        }
+    }
+    if count != 1 {
+        say(b"control function ",&name);
+        return None;
+    }
+    Some([0,found])
+}
+
+// Replace the first match inside one definition.
+fn edited(text: &[u8], first: usize, last: usize, left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if first > last || last > text.len() { return None; }
+    let from = find(&text[first..last],&left,0);
+    if left.len() == 0 || from >= last-first || last-first-from < left.len() {
+        say(b"missing control ",&left);
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,&text[0..first+from]);
+    put(&mut out,&right);
+    put(&mut out,&text[first+from+left.len()..text.len()]);
+    finish(out)
+}
+
+fn change(plan: &[u8], section: &[u8], kind: &[u8], at: usize, x: &Inputs, output: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs,io {
+    let group = member(&plan,0,&section)?;
+    let rows = array_offsets(&plan,member(&plan,group,&kind)?)?;
+    if at >= rows.len() { say(b"control number",b""); return None; }
+    let row = array_offsets(&plan,rows[at])?;
+    if row.len() < 3 { return None; }
+    let name = string(&plan,row[0])?;
+    let left = string(&plan,row[1])?;
+    let right = string(&plan,row[2])?;
+    let place = target(&plan,&section,&x,&name)?;
+    let t = place[0];
+    if t >= x.texts.len() || t >= x.lists.len() || place[1] >= x.lists[t].spans.len() { return None; }
+    let span = x.lists[t].spans[place[1]];
+    if span[0] > span[1] || span[1] > x.texts[t].len() { return None; }
+    let data = edited(&x.texts[t],span[0],span[1],&left,&right)?;
+    match std::fs::write_new(&output,&data) {
+        Ok(_) => (),
+        Err(_) => { say(b"cannot write ",&output); return None; },
+    }
+    let file = file_of(t)?;
+    concat(&file,b"\n")
+}
+
+// Every quoted decoder name in a table of the proofs, in order.
+fn decoder_names(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = find(&text,b"\"zdecode_",0);
+    while p < text.len()
+        decreases text.len()-p
+    {
+        if text.len()-p < 10 { break; }
+        let first = p+1;
+        let mut end = first;
+        while end < text.len() && (text[end] == 95 || (text[end] >= 48 && text[end] <= 57)
+                || (text[end] >= 65 && text[end] <= 90) || (text[end] >= 97 && text[end] <= 122))
+            invariant first <= end
+            decreases text.len()-end
+        {
+            end += 1;
+        }
+        // At least one byte follows the common prefix.
+        if end < text.len() && text[end] == 34 && end-first > 8 {
+            push_text(&mut out,concat(b"",&text[first..end])?)?;
+        }
+        let next = find(&text,b"\"zdecode_",first);
+        if next <= p { return None; }
+        p = next;
+    }
+    Some(out)
+}
+
+struct Row {
+    title: Vec<u8>,
+    added: usize,
+    done: usize,
+}
+
+fn count_done(g: &Graph, missing: &[bool], names: &[usize]) -> Option<usize> uses alloc {
+    let blocked = above(&g,&missing)?;
+    let mut done = 0usize;
+    for i in 0usize..names.len() {
+        if names[i] >= blocked.len() || done > 1048576 { return None; }
+        if !blocked[names[i]] { done += 1; }
+    }
+    Some(done)
+}
+
+fn push_row(rows: &mut Vec<Row>, row: Row) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+fn python_rows(rows: &[Row]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i > 0 { put(&mut out,b", "); }
+        let title = std::unicode::quoted(&rows[i].title)?;
+        put(&mut out,b"[");
+        put(&mut out,&title);
+        put(&mut out,b", ");
+        number(&mut out,rows[i].added as u64);
+        put(&mut out,b", ");
+        number(&mut out,rows[i].done as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Library functions below each decoder. Each group of the plan is added
+// to the modelled ones, and the decoders without a missing one counted.
+fn census(plan: &[u8], g: &Graph, names: &[usize]) -> Option<Vec<Row>> uses alloc,io {
+    let mut missing: Vec<bool> = vec_new();
+    for i in 0usize..g.bodies.len() { push_mark(&mut missing,g.bodies[i][0] == 0)?; }
+    let mut known = planned(&plan,b"flags",b"outside")?;
+    push_text(&mut known,std::bytes::copy(b"fprintf")?)?;
+    push_text(&mut known,std::bytes::copy(b"exit")?)?;
+    for i in 0usize..known.len() {
+        if i >= known.len() { return None; }
+        match locate(&g.names,&known[i]) {
+            Some(id) => if id < missing.len() { missing[id] = false; },
+            None => (),
+        }
+    }
+    let mut out: Vec<Row> = vec_new();
+    let first = above(&g,&missing)?;
+    let mut done: Vec<usize> = vec_new();
+    for i in 0usize..names.len() {
+        if names[i] >= first.len() { return None; }
+        if !first[names[i]] { push(&mut done,names[i])?; }
+    }
+    push_row(&mut out,Row { title: std::bytes::copy(b"modelled")?, added: 0, done: done.len() })?;
+    let group = member(&plan,0,b"flags")?;
+    let library = array_offsets(&plan,member(&plan,group,b"library")?)?;
+    for i in 0usize..library.len() {
+        if i >= library.len() { return None; }
+        let pair = array_offsets(&plan,library[i])?;
+        if pair.len() != 2 { return None; }
+        let title = string(&plan,pair[0])?;
+        let row = strings(&plan,pair[1])?;
+        let mut absent: Vec<Vec<u8>> = vec_new();
+        for k in 0usize..row.len() {
+            if k >= row.len() { return None; }
+            let mut found = false;
+            match locate(&g.names,&row[k]) {
+                Some(id) => {
+                    if id >= g.bodies.len() || id >= missing.len() { return None; }
+                    if g.bodies[id][0] == 0 { found = true; missing[id] = false; }
+                },
+                None => (),
+            }
+            if !found { push_text(&mut absent,concat(b"",&row[k])?)?; }
+        }
+        if absent.len() > 0 {
+            let text = join(&absent,b" ")?;
+            say(b"library function ",&text);
+            return None;
+        }
+        let total = count_done(&g,&missing,&names)?;
+        push_row(&mut out,Row { title: title, added: row.len(), done: total })?;
+    }
+    // The modelled functions complete exactly the decoders with proofs.
+    let mut expected = planned(&plan,b"flags",b"decoders")?;
+    let earlier = planned(&plan,b"bodies",b"decoders")?;
+    extend(&mut expected,&earlier)?;
+    let proved = nodes(&g,&expected)?;
+    let mut same = proved.len() == done.len() && out.len() > 0 && names.len() == 3909;
+    for i in 0usize..proved.len() {
+        let mut count = 0usize;
+        for k in 0usize..done.len() {
+            if i >= proved.len() || k >= done.len() { return None; }
+            if proved[i] == done[k] && count < 2 { count += 1; }
+        }
+        if count != 1 { same = false; }
+    }
+    if out.len() > 0 { if out[out.len()-1].done != names.len() { same = false; } }
+    if !same {
+        let text = python_rows(&out)?;
+        say(b"decoder counts ",&text);
+        return None;
+    }
+    Some(out)
+}
+
+fn put_string(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let quoted = std::json_string::encode(&text)?;
+    put(&mut out,&quoted);
+    Some(())
+}
+
+// What each decoder calls, directly or not. Defined functions keep the
+// order of discovery. The library functions are sorted.
+fn reach(out: &mut Writer, plan: &[u8], packet: &[u8], g: &Graph) -> Option<()> uses alloc,io {
+    let names = planned(&plan,b"flags",b"decoders")?;
+    let roots = nodes(&g,&names)?;
+    let mut all = pool();
+    for i in 0usize..roots.len() {
+        if i >= roots.len() || i >= names.len() { return None; }
+        let start = [roots[i]];
+        let order = below(&g,&start)?;
+        let mut library = pool();
+        if i > 0 { put(&mut out,b","); }
+        put_string(&mut out,&names[i])?;
+        put(&mut out,b":{\"functions\":[");
+        let mut first = true;
+        for k in 0usize..order.len() {
+            if k >= order.len() || order[k] >= g.bodies.len() { return None; }
+            let name = entry(&g.names,order[k])?;
+            let body = g.bodies[order[k]];
+            if body[0] == 0 {
+                intern(&mut library,&name)?;
+                continue;
+            }
+            intern(&mut all,&name)?;
+            if !first { put(&mut out,b","); }
+            first = false;
+            put_string(&mut out,&name)?;
+        }
+        put(&mut out,b"],\"library\":[");
+        let sorted = ordered(&library)?;
+        for k in 0usize..sorted.len() {
+            if k >= sorted.len() { return None; }
+            if k > 0 { put(&mut out,b","); }
+            let name = entry(&library,sorted[k])?;
+            put_string(&mut out,&name)?;
+        }
+        put(&mut out,b"]}");
+    }
+    let summary = member(&packet,0,b"summary")?;
+    let functions = strings(&packet,member(&packet,summary,b"functions")?)?;
+    let mut image = pool();
+    let mut same = true;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        intern(&mut image,&functions[i])?;
+        match locate(&all,&functions[i]) { Some(_) => (), None => { same = false; }, }
+    }
+    if !same || size(&image) != size(&all) {
+        say(b"reached functions",b"");
+        return None;
+    }
+    Some(())
+}
+
+fn facts(plan: &[u8], packet: &[u8], table: &[u8], x: &Inputs) -> Option<Vec<u8>> uses alloc,io {
+    let g = graph(&x.texts,&x.lists)?;
+    let listed = decoder_names(&table)?;
+    let names = nodes(&g,&listed)?;
+    let mut out = writer();
+    put(&mut out,b"{\"reach\":{");
+    reach(&mut out,&plan,&packet,&g)?;
+    put(&mut out,b"},\"census\":[");
+    let counts = census(&plan,&g,&names)?;
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_string(&mut out,&counts[i].title)?;
+        put(&mut out,b",");
+        number(&mut out,counts[i].added as u64);
+        put(&mut out,b",");
+        number(&mut out,counts[i].done as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"narrow") {
+        let kind = path_argument(2)?;
+        let plan = document(3)?;
+        if equal(&kind,b"flags") {
+            let folder = path_argument(7)?;
+            let x = load(4)?;
+            narrow_flags(&plan,&x,&folder)?;
+            return Some(vec_new());
+        }
+        if !equal(&kind,b"bodies") { return None; }
+        let packet = document(4)?;
+        let folder = path_argument(8)?;
+        let x = load(5)?;
+        narrow_bodies(&plan,&packet,&x,&folder)?;
+        return Some(vec_new());
+    }
+    if equal(&mode,b"change") {
+        let section = path_argument(2)?;
+        let kind = path_argument(3)?;
+        let at = std::decimal::argument(4,4096)?;
+        let plan = document(5)?;
+        let output = path_argument(9)?;
+        let x = load(6)?;
+        return change(&plan,&section,&kind,at as usize,&x,&output);
+    }
+    if equal(&mode,b"facts") {
+        let plan = document(2)?;
+        let packet = document(3)?;
+        let table = read_argument(4,67108864)?;
+        let x = load(5)?;
+        return facts(&plan,&packet,&table,&x);
+    }
+    say(b"usage: semantics_listing narrow bodies PLAN PACKET MODEL SAIL FAILURE FOLDER",b"");
+    say(b"       semantics_listing narrow flags PLAN MODEL SAIL FAILURE FOLDER",b"");
+    say(b"       semantics_listing change SECTION KIND NUMBER PLAN MODEL SAIL FAILURE FILE",b"");
+    say(b"       semantics_listing facts PLAN PACKET TABLE MODEL SAIL FAILURE",b"");
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => {
+            // A check has no result. Silence would mean a failed run.
+            if data.len() == 0 { print_bytes(b"ok\n"); } else { print_bytes(&data); }
+            0
+        },
+        None => 1,
+    }
+}

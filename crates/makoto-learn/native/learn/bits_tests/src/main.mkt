@@ -1,0 +1,2184 @@
+mod learn_action;
+mod learn_bit_tree;
+mod learn_bit_tree_emit;
+mod learn_bits_words;
+mod learn_discover;
+mod learn_discover_emit;
+mod learn_discover_factor;
+mod learn_discover_support;
+mod learn_failure;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_random;
+mod ml_set;
+mod ml_sort;
+mod ml_text;
+mod ml_vec;
+
+use learn_action::{Action, ActionNode, Test};
+use learn_bit_tree::{Bit, Forest, Tree, TreeNode};
+use learn_bits_words::{lowest, ones};
+use learn_discover::{Graph, Wire};
+use learn_discover_emit::expression;
+use learn_failure::{Failure, closed, made, plain, put};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_random::split_mix;
+use ml_text::{equal, parse_uint};
+use ml_vec::extend;
+
+/// The Rust tests of `bit_tree`, `discover` and `action`, then, with a directory as argument 1,
+/// the reference lines that `differential/src/main.rs` writes for the original. Argument 2
+/// multiplies the number of random cases. With `speed fit` or `speed learn` for the arguments,
+/// run the workload of the speed comparison instead.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e.kind) as u64);
+            print_str(" ");
+            print_bytes(&e.text);
+            println();
+            1
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    let directory = match argument(1) {
+        Ok(d) => d,
+        Err(_) => {
+            return unit_tests(&mut r);
+        }
+    };
+    if equal(&directory, "speed") {
+        return speed();
+    }
+    unit_tests(&mut r)?;
+    let scale: u64 = match argument(2) {
+        Ok(text) => match parse_uint(&text) {
+            Ok(n) => n,
+            Err(_) => 1,
+        },
+        Err(_) => 1,
+    };
+    let text = reference(scale)?;
+    let mut path: Vec<u8> = directory;
+    let joined = extend(&mut path, "/reference.txt");
+    match joined {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(plain(e));
+        }
+    }
+    let written = write_file(&path, &text);
+    match written {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+// Small helpers
+
+/// A number below `n`.
+fn pick(g: &mut u64, n: u64) -> u64
+    requires n > 0
+    ensures result < n
+{
+    let x = split_mix(&mut g);
+    x % n
+}
+
+fn mask(width: u32) -> u64 {
+    if width == 0 || width > 64 {
+        return 0;
+    }
+    0xffffffffffffffff >> (64 - width)
+}
+
+fn item(s: &[u64], i: usize) -> u64 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+fn wide(s: &[u32], i: usize) -> u32 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+fn holds(row: &[u64], b: Bit) -> bool {
+    b.bit < 64 && (item(&row, b.column) >> b.bit) & 1 != 0
+}
+
+fn bytes(s: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    learn_failure::cloned(&s)
+}
+
+fn list(s: &[u64]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    learn_failure::cloned(&s)
+}
+
+fn pair(a: u64, b: u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut v = made(1, a)?;
+    put(&mut v, b)?;
+    Ok(v)
+}
+
+fn triple(a: u64, b: u64, c: u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut v = pair(a, b)?;
+    put(&mut v, c)?;
+    Ok(v)
+}
+
+/// The numbers in a text such as `0 1 16`.
+fn parsed(text: &[u8]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut v: Vec<u64> = vec_new();
+    let mut n: u64 = 0;
+    let mut open: bool = false;
+    for i in 0..text.len() {
+        if text[i] == 32 {
+            put(&mut v, n)?;
+            n = 0;
+        } else {
+            n = n *% 10 +% ((text[i] -% 48) as u64);
+            open = true;
+        }
+    }
+    if open {
+        put(&mut v, n)?;
+    }
+    Ok(v)
+}
+
+fn parsed_widths(text: &[u8]) -> Result<Vec<u32>, Failure>
+    uses alloc
+{
+    let numbers = parsed(&text)?;
+    let mut v: Vec<u32> = vec_new();
+    for i in 0..numbers.len() {
+        put(&mut v, (item(&numbers, i) & 0xffffffff) as u32)?;
+    }
+    Ok(v)
+}
+
+/// Rows of one column.
+fn column(s: &[u64]) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..s.len() {
+        put(&mut rows, made(1, s[i])?)?;
+    }
+    Ok(rows)
+}
+
+fn parsed_column(text: &[u8]) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let numbers = parsed(&text)?;
+    column(&numbers)
+}
+
+/// The numbers from 0 up to `n`, as rows of one column.
+fn numbers(n: u64) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for x in 0..n {
+        put(&mut rows, made(1, x)?)?;
+    }
+    Ok(rows)
+}
+
+fn names(s: &[u8]) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Vec<u8>> = vec_new();
+    for i in 0..s.len() {
+        put(&mut v, made(1, s[i])?)?;
+    }
+    Ok(v)
+}
+
+fn starts(text: &[u8], at: usize, part: &[u8]) -> bool {
+    for i in 0..part.len() {
+        let k: usize = at +% i;
+        if k >= text.len() || text[k] != part[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    for i in 0..text.len() {
+        if starts(&text, i, &part) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a model predicts every label.
+fn trees_agree(f: &Forest, rows: &[Vec<u64>], labels: &[u64]) -> bool {
+    for i in 0..rows.len() {
+        if f.predict(&rows[i]) != Some(item(&labels, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn graph_agrees(g: &Graph, rows: &[Vec<u64>], labels: &[u64]) -> Result<bool, Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        if g.predict(&rows[i])? != Some(item(&labels, i)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// The functions under test, with widths written as text
+
+fn trees_of(rows: &[Vec<u64>], w: &[u8], labels: &[u64], output_width: u32) -> Result<
+    Forest,
+    Failure,
+>
+    uses alloc
+{
+    let list = parsed_widths(&w)?;
+    learn_bit_tree::fit(&rows, &list, &labels, output_width)
+}
+
+fn graph_of(rows: &[Vec<u64>], w: &[u8], labels: &[u64], output_width: u32) -> Result<
+    Graph,
+    Failure,
+>
+    uses alloc
+{
+    let list = parsed_widths(&w)?;
+    learn_discover::learn(&rows, &list, &labels, output_width)
+}
+
+fn action_of(rows: &[Vec<u64>], w: &[u8], labels: &[u64]) -> Result<Action, Failure>
+    uses alloc
+{
+    let list = parsed_widths(&w)?;
+    learn_action::fit(&rows, &list, &labels)
+}
+
+/// The parents of the outputs, for labels written as text.
+fn parents_of(rows: &[Vec<u64>], w: &[u8], labels: &[u8], output_width: u32) -> Result<
+    Vec<Vec<Bit>>,
+    Failure,
+>
+    uses alloc
+{
+    let list = parsed_widths(&w)?;
+    let numbers = parsed(&labels)?;
+    learn_discover_support::infer(&rows, &list, &numbers, output_width)
+}
+
+/// The expression of a forest, for columns with one-letter names.
+fn forest_code(f: &Forest, letters: &[u8], w: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let labelled = names(&letters)?;
+    let list = parsed_widths(&w)?;
+    f.expression(&labelled, &list)
+}
+
+fn graph_code(g: &Graph, letters: &[u8], w: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let labelled = names(&letters)?;
+    let list = parsed_widths(&w)?;
+    expression(&g.tables, &g.nodes, &g.outputs, &labelled, &list)
+}
+
+// The Rust unit tests
+
+/// Both trees fit these rows. The additional probes distinguish the
+/// bounded tree from the first exact greedy tree on unobserved inputs.
+fn ranked_action(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut g: u64 = 6000071;
+    let mut c = counters(&mut g)?;
+    decide(&mut g, &mut c)?;
+    let fitted = learn_action::fit(&c.rows, &c.widths, &c.labels)?;
+    let text = action_text(&fitted, &c)?;
+    r.expect(
+        "ranked_action: complete tree and probes",
+        equal(
+            &text,
+            "(0>=18014398509481984 (0.8 51 0) (0>=576460752303423488 204 51)) p 51,0,51,51,-,",
+        ),
+    );
+    let inputs: [u64; 8] = [
+        0,
+        256,
+        18014398509481983,
+        18014398509481984,
+        18014398509482240,
+        576460752303423487,
+        576460752303423488,
+        u64::MAX,
+    ];
+    let expected: [u64; 8] = [51, 0, 0, 204, 204, 204, 51, 51];
+    for i in 0..8usize {
+        let row: [u64; 1] = [inputs[i]];
+        r.expect("ranked_action: held-out word", fitted.predict(&row) == Some(expected[i]));
+    }
+    Ok(())
+}
+
+fn unit_tests(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    cross_bit_predictions_on_unseen_words(&mut r)?;
+    balanced_interaction_and_partial_bitmap(&mut r)?;
+    one_output_can_depend_on_multiple_lower_bits(&mut r)?;
+    rejects_malformed_or_conflicting_observations(&mut r)?;
+    nested_bits(&mut r)?;
+    packed_identity_and_nonlocal_fallback(&mut r)?;
+    arbitrary_positions_and_different_parent_counts(&mut r)?;
+    rejects_unknown_assignments_and_conflicting_rows(&mut r)?;
+    all_three_input_functions_replay_without_a_gate_catalogue(&mut r)?;
+    wiring_depth_and_map_arity_follow_the_labels(&mut r)?;
+    aligned_parity_emits_word_xor(&mut r)?;
+    packed_lowering_uses_observed_alignment(&mut r)?;
+    wide_records_and_counter_boundaries(&mut r)?;
+    isolated_threshold_is_not_a_bit_test(&mut r)?;
+    ranked_action(&mut r)?;
+    raw_bit_across_a_packed_word_boundary(&mut r)?;
+    constants_conflicts_and_ranges(&mut r)
+}
+
+fn cross_bit_predictions_on_unseen_words(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // A bit in the last column controls a different output position.
+    // Train on even words, then vary a previously constant bit in both columns.
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for k in 0..128u64 {
+        for top in 0..2u64 {
+            let v: u64 = k *% 2;
+            put(&mut rows, pair(v, top <<% 63)?)?;
+            put(&mut labels, ((v >> 3) & 1) | (top <<% 6))?;
+        }
+    }
+    let forest = trees_of(&rows, "8 64", &labels, 8)?;
+    let active = forest.active()?;
+    let a: Bit = Bit { column: 0, bit: 3 };
+    let b: Bit = Bit { column: 1, bit: 63 };
+    r.expect(
+        "cross_bit_predictions_on_unseen_words: active",
+        active.len() == 2 && active[0] == a && active[1] == b,
+    );
+    let mut ok: bool = true;
+    for i in 0..256u64 {
+        let y: u64 = (i >> 3) & 1;
+        let row = pair(i, 1)?;
+        if forest.predict(&row) != Some(y) {
+            ok = false;
+        }
+        let row = pair(i, 0xffffffffffffffff)?;
+        if forest.predict(&row) != Some(64 | y) {
+            ok = false;
+        }
+    }
+    r.expect("cross_bit_predictions_on_unseen_words: predictions", ok);
+    let short = made(1, 1u64)?;
+    r.expect("cross_bit_predictions_on_unseen_words: short row", forest.predict(&short) == None);
+    Ok(())
+}
+
+fn balanced_interaction_and_partial_bitmap(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = numbers(4)?;
+    let labels = parsed("0 1 1 0")?;
+    let forest = trees_of(&rows, "2", &labels, 1)?;
+    let active = forest.active()?;
+    r.expect("balanced_interaction_and_partial_bitmap: active", active.len() == 2);
+    r.expect("balanced_interaction_and_partial_bitmap: rows", trees_agree(&forest, &rows, &labels));
+    let zeros = made(65, 0u64)?;
+    let ones = made(65, 0xffffffffffffffffu64)?;
+    let rows = column(&zeros)?;
+    let constant = trees_of(&rows, "1", &ones, 64)?;
+    let unseen = made(1, 1u64)?;
+    r.expect(
+        "balanced_interaction_and_partial_bitmap: constant",
+        constant.predict(&unseen) == Some(0xffffffffffffffff),
+    );
+    let none = constant.active()?;
+    r.expect("balanced_interaction_and_partial_bitmap: no bits", none.len() == 0);
+    Ok(())
+}
+
+fn one_output_can_depend_on_multiple_lower_bits(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for x in 0..8u64 {
+        for y in 0..8u64 {
+            put(&mut rows, pair(x, y)?)?;
+            put(&mut labels, x + y)?;
+        }
+    }
+    let forest = trees_of(&rows, "3 3", &labels, 4)?;
+    r.expect("one_output_can_depend_on_multiple_lower_bits", trees_agree(&forest, &rows, &labels));
+    Ok(())
+}
+
+/// Whether `fit` refuses these observations.
+fn refused(rows: &[u8], widths: &[u8], labels: &[u8], output_width: u32) -> Result<bool, Failure>
+    uses alloc
+{
+    let table = parsed_column(&rows)?;
+    let numbers = parsed(&labels)?;
+    match trees_of(&table, &widths, &numbers, output_width) {
+        Ok(_) => Ok(false),
+        Err(e) => Ok(e.text.len() > 0),
+    }
+}
+
+fn rejects_malformed_or_conflicting_observations(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    r.expect("rejects_malformed: no rows", refused("", "1", "", 1)?);
+    r.expect("rejects_malformed: width 0", refused("0", "0", "0", 1)?);
+    r.expect("rejects_malformed: output width", refused("0", "1", "0", 65)?);
+    r.expect("rejects_malformed: row length", refused("0", "1 1", "0", 1)?);
+    r.expect("rejects_malformed: input range", refused("2", "1", "0", 1)?);
+    r.expect("rejects_malformed: output range", refused("1", "1", "2", 1)?);
+    r.expect("rejects_malformed: conflict", refused("0 0", "1", "0 1", 1)?);
+    Ok(())
+}
+
+fn nested_bits(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let no = leaf(false)?;
+    let yes = leaf(true)?;
+    let inner = Tree::split(Bit { column: 1, bit: 7 }, &yes, &no)?;
+    let branch = Tree::split(Bit { column: 0, bit: 0 }, &no, &inner)?;
+    let mut trees: Vec<Tree> = vec_new();
+    for i in 0..8usize {
+        if i == 2 {
+            put(&mut trees, branch.copied()?)?;
+        } else {
+            put(&mut trees, leaf(i == 6)?)?;
+        }
+    }
+    let f = Forest { trees: trees };
+    let mut labels: Vec<Vec<u8>> = vec_new();
+    put(&mut labels, bytes("flag")?)?;
+    put(&mut labels, bytes("v")?)?;
+    let widths: [u32; 2] = [1, 8];
+    let text = f.expression(&labels, &widths)?;
+    r.expect(
+        "mixed Boolean and word tests skip zero terms",
+        equal(&text, "(if flag { (if (v & 128) != 0 { 0u8 } else { 4u8 }) } else { 0u8 }) | 64u8"),
+    );
+    for flag in 0..2u64 {
+        for v in 0..256u64 {
+            let row = pair(flag, v)?;
+            let expected: u64 = if flag == 1 && v < 128 { 68 } else { 64 };
+            r.expect("mixed predictor", f.predict(&row) == Some(expected));
+        }
+    }
+    Ok(())
+}
+
+fn packed_identity_and_nonlocal_fallback(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = numbers(256)?;
+    let mut labels: Vec<u64> = vec_new();
+    let mut swapped: Vec<u64> = vec_new();
+    for v in 0..256u64 {
+        put(&mut labels, v)?;
+        put(&mut swapped, (v >> 7) | ((v & 1) <<% 7))?;
+    }
+    let forest = trees_of(&rows, "8", &labels, 8)?;
+    let text = forest_code(&forest, "v", "8")?;
+    r.expect("packed_identity_and_nonlocal_fallback: identity", equal(&text, "v"));
+    let bad = match forest_code(&forest, "v", "") {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("packed_identity_and_nonlocal_fallback: layout", bad);
+    let model = trees_of(&rows, "8", &swapped, 8)?;
+    r.expect("same: two forests", !forest.same(&model) && model.same(&model));
+    let text = forest_code(&model, "v", "8")?;
+    r.expect(
+        "packed_identity_and_nonlocal_fallback: high to low",
+        contains(&text, "(v & 128) != 0 { 1u8 }"),
+    );
+    r.expect(
+        "packed_identity_and_nonlocal_fallback: low to high",
+        contains(&text, "(v & 1) != 0 { 128u8 }"),
+    );
+    Ok(())
+}
+
+fn arbitrary_positions_and_different_parent_counts(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..68u64 {
+        let high: u64 = i & 1;
+        put(&mut rows, pair(i & 2, high <<% 63)?)?;
+        put(&mut labels, 4 | high | (i & 2 & (high <<% 1)))?;
+    }
+    let a: Bit = Bit { column: 0, bit: 1 };
+    let b: Bit = Bit { column: 1, bit: 63 };
+    let w = parsed_widths("8 64")?;
+    let found = learn_discover_support::infer(&rows, &w, &labels, 3)?;
+    let ok = found.len() == 3
+        && found[0].len() == 1
+        && found[0][0] == b
+        && found[1].len() == 2
+        && found[1][0] == a
+        && found[1][1] == b
+        && found[2].len() == 0;
+    r.expect("arbitrary_positions_and_different_parent_counts", ok);
+    Ok(())
+}
+
+fn rejects_unknown_assignments_and_conflicting_rows(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = numbers(3)?;
+    let message = match parents_of(&rows, "2", "0 1 1", 1) {
+        Ok(_) => vec_new(),
+        Err(e) => bytes(&e.text)?,
+    };
+    r.expect(
+        "rejects_unknown_assignments_and_conflicting_rows: unknown",
+        contains(&message, "incomplete coverage"),
+    );
+    let rows = parsed_column("0 0")?;
+    let refused = match parents_of(&rows, "1", "0 1", 1) {
+        Ok(_) => false,
+        Err(e) => e.text.len() > 0,
+    };
+    r.expect("rejects_unknown_assignments_and_conflicting_rows: conflict", refused);
+    Ok(())
+}
+
+fn all_three_input_functions_replay_without_a_gate_catalogue(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = numbers(8)?;
+    let mut ok: bool = true;
+    for code in 0..256u64 {
+        let mut labels: Vec<u64> = vec_new();
+        for x in 0..8u32 {
+            put(&mut labels, (code >> x) & 1)?;
+        }
+        let g = graph_of(&rows, "8", &labels, 8)?;
+        if !graph_agrees(&g, &rows, &labels)? {
+            ok = false;
+        }
+    }
+    r.expect("all_three_input_functions_replay_without_a_gate_catalogue", ok);
+    Ok(())
+}
+
+fn first_node(w: Wire) -> bool {
+    match w {
+        Wire::Node(k) => k == 0,
+        _ => false,
+    }
+}
+
+/// How many nodes read node 0.
+fn readers(g: &Graph) -> usize {
+    let mut n: usize = 0;
+    for i in 0..g.nodes.len() {
+        let mut found: bool = false;
+        for j in 0..g.nodes[i].pins.len() {
+            if first_node(g.nodes[i].pins[j]) {
+                found = true;
+            }
+        }
+        if found {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn wiring_depth_and_map_arity_follow_the_labels(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = numbers(16)?;
+    let mut wired: Vec<u64> = vec_new();
+    let mut majority: Vec<u64> = vec_new();
+    let mut shared: Vec<u64> = vec_new();
+    for x in 0..16u64 {
+        put(&mut wired, ((x >> 3) & 1) | ((x & 1) <<% 6))?;
+        put(&mut majority, if ones(x & 7) >= 2 { 1 } else { 0 })?;
+        // The two output bits depend on the same hidden signal. It should
+        // have one producer, even though its two consumers use different pins.
+        let h: u64 = if x & 3 == 3 { 1 } else { 0 };
+        put(&mut shared, (h & (x >> 2)) | ((h & (x >> 3)) <<% 5))?;
+    }
+    let g = graph_of(&rows, "8", &wired, 8)?;
+    r.expect("wiring_depth: no nodes", g.depth()? == 0 && g.nodes.len() == 0);
+    let text = graph_code(&g, "x", "8")?;
+    r.expect("wiring_depth: text", contains(&text, "x & 8") && contains(&text, "64u8"));
+    let g = graph_of(&rows, "8", &majority, 8)?;
+    r.expect("wiring_depth: majority depth", g.depth()? == 1);
+    r.expect("wiring_depth: majority arity", g.nodes.len() > 0 && g.nodes[0].pins.len() == 3);
+    let other = graph_of(&rows, "8", &shared, 8)?;
+    r.expect("same: two graphs", !g.same(&other) && other.same(&other));
+    let g = other;
+    r.expect("wiring_depth: shared depth", g.depth()? == 2);
+    r.expect("wiring_depth: shared nodes", g.nodes.len() == 3);
+    r.expect("wiring_depth: shared tables", g.tables.len() == 1);
+    r.expect("wiring_depth: shared readers", readers(&g) == 2);
+    Ok(())
+}
+
+fn aligned_parity_emits_word_xor(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for x in 0..256u64 {
+        for bit in 0..8u32 {
+            let m: u64 = 1 <<% bit;
+            put(&mut rows, pair(x, m)?)?;
+            put(&mut labels, x ^ m)?;
+        }
+    }
+    let g = graph_of(&rows, "8 8", &labels, 8)?;
+    let text = graph_code(&g, "ab", "8 8")?;
+    r.expect("aligned_parity_emits_word_xor", equal(&text, "(a ^ b)"));
+    Ok(())
+}
+
+fn draw(state: &mut u64) -> u64 {
+    state = state ^ (state <<% 13);
+    state = state ^ (state >> 7);
+    state = state ^ (state <<% 17);
+    state & 255
+}
+
+fn packed_lowering_uses_observed_alignment(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 9857;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..512u64 {
+        let a = draw(&mut state);
+        let b = draw(&mut state);
+        put(&mut rows, triple(a, b, i & 1)?)?;
+        put(&mut labels, if i & 1 == 1 { b & !a } else { b })?;
+    }
+    let g = graph_of(&rows, "8 8 1", &labels, 8)?;
+    r.expect("packed_lowering_uses_observed_alignment: depth", g.depth()? == 2);
+    r.expect("packed_lowering_uses_observed_alignment: tables", g.tables.len() == 2);
+    r.expect("packed_lowering_uses_observed_alignment: nodes", g.nodes.len() == 16);
+    let text = graph_code(&g, "abf", "8 8 1")?;
+    r.expect(
+        "packed_lowering_uses_observed_alignment: text",
+        equal(&text, "if f { (b & (!a)) } else { b }"),
+    );
+    Ok(())
+}
+
+/// One record of the test below: 64 noise columns, then three.
+fn noisy(noise: u64, a: u64, b: u64, c: u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row = made(64, noise)?;
+    put(&mut row, a)?;
+    put(&mut row, b)?;
+    put(&mut row, c)?;
+    Ok(row)
+}
+
+fn wide_records_and_counter_boundaries(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    let boundary: u64 = 4294967296;
+    let noises: [u64; 2] = [0, 0xffffffffffffffff];
+    let values: [u64; 5] = [0, 4294967295, 4294967296, 8589934592, 0xffffffffffffffff];
+    let flags: [u64; 2] = [0, 128];
+    for i in 0..2usize {
+        for j in 0..5usize {
+            for k in 0..2usize {
+                put(&mut rows, noisy(noises[i], flags[k], values[j], noises[i])?)?;
+                put(&mut labels, if values[j] >= boundary { 17 } else { flags[k] })?;
+            }
+        }
+    }
+    let mut w = made(64, 64u32)?;
+    put(&mut w, 8)?;
+    put(&mut w, 64)?;
+    put(&mut w, 64)?;
+    let model = learn_action::fit(&rows, &w, &labels)?;
+    let probes: [u64; 4] = [10, 4294967294, 4294967297, 9223372036854775808];
+    let mut ok: bool = true;
+    for i in 0..4usize {
+        let x: u64 = probes[i];
+        let row = noisy(x, 255, x, 0)?;
+        if model.predict(&row) != Some(if x >= boundary { 17 } else { 128 }) {
+            ok = false;
+        }
+    }
+    r.expect("wide_records_and_counter_boundaries: predictions", ok);
+    let empty: Vec<u64> = vec_new();
+    r.expect("wide_records_and_counter_boundaries: empty row", model.predict(&empty) == None);
+    Ok(())
+}
+
+/// Whether a model is one test with two leaves.
+fn single(a: &Action, test: Test, low: u64, high: u64) -> bool {
+    a.nodes.len() == 3
+        && a.nodes[0] == ActionNode::Split { test: test, low: 1, high: 2 }
+        && a.nodes[1] == ActionNode::Leaf(low)
+        && a.nodes[2] == ActionNode::Leaf(high)
+}
+
+fn isolated_threshold_is_not_a_bit_test(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = parsed_column("0 7 8 16 18446744073709551615")?;
+    let labels = parsed("1 1 255 255 255")?;
+    let model = action_of(&rows, "64", &labels)?;
+    r.expect(
+        "isolated_threshold_is_not_a_bit_test",
+        single(&model, Test::AtLeast { column: 0, value: 8 }, 1, 255),
+    );
+    Ok(())
+}
+
+fn raw_bit_across_a_packed_word_boundary(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let values: [u64; 4] = [0, 4611686018427387904, 9223372036854775808, 0xffffffffffffffff];
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..4usize {
+        put(&mut rows, triple(2, values[i], 253)?)?;
+    }
+    let mut labels = parsed("1 0 1 0")?;
+    let other = action_of(&rows, "2 64 8", &labels)?;
+    labels = parsed("0 1 0 1")?;
+    let model = action_of(&rows, "2 64 8", &labels)?;
+    r.expect("same: two actions", !model.same(&other) && other.same(&other));
+    r.expect(
+        "raw_bit_across_a_packed_word_boundary",
+        single(&model, Test::Bit(Bit { column: 1, bit: 62 }), 0, 1),
+    );
+    Ok(())
+}
+
+fn no_action(rows: &[Vec<u64>], w: &[u8], labels: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    let numbers = parsed(&labels)?;
+    match action_of(&rows, &w, &numbers) {
+        Ok(_) => Ok(false),
+        Err(e) => Ok(e.text.len() > 0),
+    }
+}
+
+fn constants_conflicts_and_ranges(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = parsed_column("0 0")?;
+    let labels = parsed("7 7")?;
+    let model = action_of(&rows, "1", &labels)?;
+    r.expect(
+        "constants_conflicts_and_ranges: constant",
+        model.nodes.len() == 1 && model.nodes[0] == ActionNode::Leaf(7),
+    );
+    let none: Vec<Vec<u64>> = vec_new();
+    r.expect("constants_conflicts_and_ranges: conflict", no_action(&rows, "64", "0 1")?);
+    r.expect("constants_conflicts_and_ranges: labels", no_action(&rows, "1", "256 256")?);
+    r.expect("constants_conflicts_and_ranges: no rows", no_action(&none, "64", "")?);
+    let mut long: Vec<Vec<u64>> = vec_new();
+    put(&mut long, pair(2, 0)?)?;
+    r.expect("constants_conflicts_and_ranges: range", no_action(&long, "1 64", "0")?);
+    Ok(())
+}
+
+// Text forms of the results, as in `differential/src/main.rs`
+
+fn emit(out: &mut Buffer, kind: &[u8], k: u64, text: &[u8])
+    uses alloc
+{
+    let mut h: u64 = 0xcbf29ce484222325;
+    for i in 0..text.len() {
+        h = (h ^ (text[i] as u64)) *% 0x100000001b3;
+    }
+    out.text(&kind);
+    out.byte(32);
+    out.uint(k);
+    out.byte(32);
+    out.uint(text.len() as u64);
+    out.byte(32);
+    out.uint(h);
+    out.byte(32);
+    let n: usize = if text.len() < 96 { text.len() } else { 96 };
+    out.text(&text[0..n]);
+    out.byte(10);
+}
+
+/// `((column.bit low high)`, with 0 and 1 for the leaves. The pointers are followed. A node out
+/// of its place in the order that `learn_bit_tree` describes is written as `?`.
+fn write_tree(s: &mut Buffer, nodes: &[TreeNode]) -> Result<(), Failure>
+    uses alloc
+{
+    // The nodes still to write, last first. `usize::MAX` stands for a space, and one less for
+    // a closing parenthesis.
+    let mut stack = made(1, 0usize)?;
+    let mut order: usize = 0;
+    for _ in 0..nodes.len() *% 3 +% 1 {
+        let top = pop_last(&mut stack);
+        let k: usize = match top {
+            Some(k) => k,
+            None => {
+                return Ok(());
+            }
+        };
+        if k == usize::MAX {
+            s.byte(32);
+        } else if k == usize::MAX - 1 {
+            s.byte(41);
+        } else if k >= nodes.len() || k != order {
+            s.byte(63);
+        } else {
+            order = order +% 1;
+            match nodes[k] {
+                TreeNode::Leaf(v) => {
+                    s.byte(if v { 49 } else { 48 });
+                }
+                TreeNode::Split { test, low, high } => {
+                    s.byte(40);
+                    s.uint(test.column as u64);
+                    s.byte(46);
+                    s.uint(test.bit as u64);
+                    s.byte(32);
+                    put(&mut stack, usize::MAX - 1)?;
+                    put(&mut stack, high)?;
+                    put(&mut stack, usize::MAX)?;
+                    put(&mut stack, low)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pop_last(stack: &mut Vec<usize>) -> Option<usize> {
+    let n: usize = stack.len();
+    if n == 0 {
+        return None;
+    }
+    let k: usize = stack[n - 1];
+    let gone = ml_vec::pop(&mut stack);
+    match gone {
+        Some(_) => Some(k),
+        None => None,
+    }
+}
+
+fn write_action(s: &mut Buffer, nodes: &[ActionNode]) -> Result<(), Failure>
+    uses alloc
+{
+    let mut stack = made(1, 0usize)?;
+    let mut order: usize = 0;
+    for _ in 0..nodes.len() *% 3 +% 1 {
+        let top = pop_last(&mut stack);
+        let k: usize = match top {
+            Some(k) => k,
+            None => {
+                return Ok(());
+            }
+        };
+        if k == usize::MAX {
+            s.byte(32);
+        } else if k == usize::MAX - 1 {
+            s.byte(41);
+        } else if k >= nodes.len() || k != order {
+            s.byte(63);
+        } else {
+            order = order +% 1;
+            match nodes[k] {
+                ActionNode::Leaf(v) => {
+                    s.uint(v);
+                }
+                ActionNode::Split { test, low, high } => {
+                    write_test(&mut s, test);
+                    put(&mut stack, usize::MAX - 1)?;
+                    put(&mut stack, high)?;
+                    put(&mut stack, usize::MAX)?;
+                    put(&mut stack, low)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_test(s: &mut Buffer, test: Test)
+    uses alloc
+{
+    s.byte(40);
+    match test {
+        Test::Bit(b) => {
+            s.uint(b.column as u64);
+            s.byte(46);
+            s.uint(b.bit as u64);
+        }
+        Test::AtLeast { column, value } => {
+            s.uint(column as u64);
+            s.text(">=");
+            s.uint(value);
+        }
+    }
+    s.byte(32);
+}
+
+fn write_bits(s: &mut Buffer, bits: &[Bit])
+    uses alloc
+{
+    for i in 0..bits.len() {
+        s.uint(bits[i].column as u64);
+        s.byte(46);
+        s.uint(bits[i].bit as u64);
+        s.byte(44);
+    }
+}
+
+fn write_answer(s: &mut Buffer, y: Option<u64>)
+    uses alloc
+{
+    match y {
+        Some(n) => {
+            s.uint(n);
+        }
+        None => {
+            s.byte(45);
+        }
+    }
+    s.byte(44);
+}
+
+fn write_expression(s: &mut Buffer, e: Result<Vec<u8>, Failure>)
+    uses alloc
+{
+    match e {
+        Ok(t) => {
+            s.text(" = ");
+            s.text(&t);
+        }
+        Err(f) => {
+            s.text(" ! ");
+            s.text(&f.text);
+        }
+    }
+}
+
+fn refusal(f: &Failure) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut s = Buffer::new();
+    s.text("! ");
+    s.text(&f.text);
+    closed(s)
+}
+
+fn write_trees(s: &mut Buffer, trees: &[Tree]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..trees.len() {
+        write_tree(&mut s, &trees[i].nodes)?;
+        s.byte(59);
+    }
+    Ok(())
+}
+
+fn forest_text(f: &Forest, c: &Case) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut s = Buffer::new();
+    write_trees(&mut s, &f.trees)?;
+    s.text(" a ");
+    let active = f.active()?;
+    write_bits(&mut s, &active);
+    s.text(" p ");
+    for i in 0..c.probes.len() {
+        write_answer(&mut s, f.predict(&c.probes[i]));
+    }
+    let copy = f.copied()?;
+    if !f.same(&copy) {
+        s.text("copy differs");
+    }
+    write_expression(&mut s, copy.expression(&c.names, &c.widths));
+    closed(s)
+}
+
+fn write_wire(s: &mut Buffer, w: Wire)
+    uses alloc
+{
+    match w {
+        Wire::Input(b) => {
+            s.byte(105);
+            s.uint(b.column as u64);
+            s.byte(46);
+            s.uint(b.bit as u64);
+        }
+        Wire::Value(v) => {
+            s.byte(118);
+            s.byte(if v { 49 } else { 48 });
+        }
+        Wire::Node(k) => {
+            s.byte(110);
+            s.uint(k as u64);
+        }
+    }
+}
+
+fn write_wiring(s: &mut Buffer, g: &Graph)
+    uses alloc
+{
+    for i in 0..g.tables.len() {
+        for j in 0..g.tables[i].len() {
+            s.byte(if g.tables[i][j] { 49 } else { 48 });
+        }
+        s.byte(44);
+    }
+    for i in 0..g.nodes.len() {
+        s.byte(32);
+        s.uint(g.nodes[i].table as u64);
+        s.byte(40);
+        for j in 0..g.nodes[i].pins.len() {
+            write_wire(&mut s, g.nodes[i].pins[j]);
+            s.byte(32);
+        }
+        s.byte(41);
+    }
+    s.text(" o ");
+    for i in 0..g.outputs.len() {
+        write_wire(&mut s, g.outputs[i]);
+        s.byte(32);
+    }
+    for i in 0..g.parent_counts.len() {
+        s.uint(g.parent_counts[i] as u64);
+        s.byte(44);
+    }
+}
+
+fn graph_text(g: &Graph, c: &Case) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut s = Buffer::new();
+    write_wiring(&mut s, &g);
+    s.text(" d");
+    s.uint(g.depth()? as u64);
+    s.text(" a ");
+    let active = g.active()?;
+    write_bits(&mut s, &active);
+    s.text(" p ");
+    for i in 0..c.probes.len() {
+        write_answer(&mut s, g.predict(&c.probes[i])?);
+    }
+    let copy = g.copied()?;
+    if !g.same(&copy) {
+        s.text("copy differs");
+    }
+    write_expression(
+        &mut s,
+        expression(&copy.tables, &copy.nodes, &copy.outputs, &c.names, &c.widths),
+    );
+    closed(s)
+}
+
+fn action_text(a: &Action, c: &Case) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut s = Buffer::new();
+    write_action(&mut s, &a.nodes)?;
+    s.text(" p ");
+    for i in 0..c.probes.len() {
+        write_answer(&mut s, a.predict(&c.probes[i]));
+    }
+    let copy = a.copied()?;
+    if !a.same(&copy) {
+        s.text("copy differs");
+    }
+    closed(s)
+}
+
+// Inputs
+
+struct Case {
+    widths: Vec<u32>,
+    rows: Vec<Vec<u64>>,
+    labels: Vec<u64>,
+    output_width: u32,
+    probes: Vec<Vec<u64>>,
+    names: Vec<Vec<u8>>,
+}
+
+fn native(i: u64) -> u32 {
+    let list: [u32; 5] = [1, 8, 16, 32, 64];
+    if i < 5 { list[i as usize] } else { 64 }
+}
+
+fn column_width(g: &mut u64, plain: bool) -> u32 {
+    if plain {
+        let i = pick(&mut g, 5);
+        return native(i);
+    }
+    let form = pick(&mut g, 4);
+    if form == 0 {
+        return 1;
+    }
+    if form == 2 {
+        return 64;
+    }
+    let extra = pick(&mut g, if form == 1 { 8 } else { 64 });
+    1 + extra as u32
+}
+
+/// `mode` selects dense words, sparse words, small numbers or powers of two.
+fn value(g: &mut u64, mode: u64, width: u32) -> u64 {
+    let mut x: u64 = split_mix(&mut g);
+    if mode == 1 {
+        let b = split_mix(&mut g);
+        let c = split_mix(&mut g);
+        x = x & b & c;
+    } else if mode == 2 {
+        x = x % 4;
+    } else if mode > 2 {
+        x = 1u64 <<% ((x % 64) as u32);
+    }
+    x & mask(width)
+}
+
+fn row(g: &mut u64, modes: &[u64], widths: &[u32]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut v: Vec<u64> = vec_new();
+    for i in 0..modes.len() {
+        let drawn = value(&mut g, modes[i], wide(&widths, i));
+        put(&mut v, drawn)?;
+    }
+    Ok(v)
+}
+
+fn inputs(g: &mut u64, plain: bool, most: u64) -> Result<Case, Failure>
+    uses alloc
+    requires 0 < most && most <= 65536
+{
+    let drawn = pick(&mut g, 4);
+    let columns: u64 = 1 + drawn;
+    let mut w: Vec<u32> = vec_new();
+    let mut modes: Vec<u64> = vec_new();
+    let mut labelled: Vec<Vec<u8>> = vec_new();
+    for i in 0..columns {
+        let drawn = column_width(&mut g, plain);
+        put(&mut w, drawn)?;
+        let drawn = pick(&mut g, 4);
+        put(&mut modes, drawn)?;
+        let mut name = bytes("x")?;
+        put(&mut name, 48 +% (i as u8))?;
+        put(&mut labelled, name)?;
+    }
+    let drawn = pick(&mut g, most);
+    let n: u64 = 1 + drawn;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for _ in 0..n {
+        let drawn = row(&mut g, &modes, &w)?;
+        put(&mut rows, drawn)?;
+    }
+    let mut probes: Vec<Vec<u64>> = vec_new();
+    let mut short: Vec<u64> = vec_new();
+    for i in 0..3u32 {
+        let v = row(&mut g, &modes, &w)?;
+        if i == 0 && v.len() > 0 {
+            short = list(&v[0..v.len() - 1])?;
+        }
+        put(&mut probes, v)?;
+    }
+    put(&mut probes, short)?;
+    Ok(
+        Case {
+            widths: w,
+            rows: rows,
+            labels: made(n as usize, 0u64)?,
+            output_width: 1,
+            probes: probes,
+            names: labelled,
+        },
+    )
+}
+
+fn some_bit(g: &mut u64, widths: &[u32]) -> Bit {
+    if widths.len() == 0 {
+        return Bit { column: 0, bit: 0 };
+    }
+    let drawn = pick(&mut g, widths.len() as u64);
+    let c: usize = drawn as usize;
+    if c >= widths.len() || widths[c] == 0 {
+        return Bit { column: 0, bit: 0 };
+    }
+    let drawn = pick(&mut g, widths[c] as u64);
+    Bit { column: c, bit: drawn as u32 }
+}
+
+/// Give output `out` a random function of up to three random input bits.
+fn local(g: &mut u64, widths: &[u32], rows: &[Vec<u64>], out: u32, labels: &mut [u64]) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let arity = pick(&mut g, 4);
+    let mut sources: Vec<Bit> = vec_new();
+    for _ in 0..arity {
+        let drawn = some_bit(&mut g, &widths);
+        put(&mut sources, drawn)?;
+    }
+    let table = split_mix(&mut g);
+    for i in 0..rows.len() {
+        let at: u32 = situation(&rows[i], &sources);
+        if i < labels.len() && at < 64 && out < 64 {
+            labels[i] = labels[i] | (((table >> at) & 1) <<% out);
+        }
+    }
+    Ok(())
+}
+
+fn situation(row: &[u64], sources: &[Bit]) -> u32 {
+    let mut at: u32 = 0;
+    for j in 0..sources.len() {
+        if j < 32 && holds(&row, sources[j]) {
+            at = at | (1u32 <<% (j as u32));
+        }
+    }
+    at
+}
+
+fn supervised(g: &mut u64, most: u64) -> Result<Case, Failure>
+    uses alloc
+    requires 0 < most && most <= 65536
+{
+    let outputs: [u32; 6] = [1, 3, 8, 8, 16, 64];
+    let drawn = pick(&mut g, 2);
+    let plain: bool = drawn == 0;
+    let mut c = inputs(&mut g, plain, most)?;
+    let drawn = pick(&mut g, 6);
+    c.output_width = outputs[drawn as usize];
+    for out in 0..c.output_width {
+        local(&mut g, &c.widths, &c.rows, out, &mut c.labels)?;
+    }
+    let drawn = pick(&mut g, 8);
+    if drawn == 0 && c.labels.len() > 0 {
+        let drawn = pick(&mut g, c.labels.len() as u64);
+        let i: usize = drawn as usize;
+        if i < c.labels.len() {
+            c.labels[i] = c.labels[i] ^ 1;
+        }
+    }
+    Ok(c)
+}
+
+fn operation(op: u64, odd: bool, a: u64, b: u64) -> u64 {
+    if op == 0 {
+        a & b
+    } else if op == 1 {
+        a | b
+    } else if op == 2 {
+        a ^ b
+    } else if op == 3 {
+        !a
+    } else if op == 4 {
+        if odd { b } else { a }
+    } else if op == 5 {
+        if odd { b } else { a & !b }
+    } else if op == 6 {
+        if odd { a | b } else { a ^ b }
+    } else if odd {
+        a & b
+    } else {
+        0
+    }
+}
+
+/// Word operations on two or three operands.
+fn parallel(g: &mut u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let drawn = pick(&mut g, 4);
+    let w: u32 = native(1 + drawn);
+    let op = pick(&mut g, 8);
+    let drawn = pick(&mut g, 400);
+    let n: u64 = 32 + drawn;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..n {
+        let drawn = split_mix(&mut g);
+        let a: u64 = drawn & mask(w);
+        let drawn = split_mix(&mut g);
+        let b: u64 = drawn & mask(w);
+        put(&mut rows, triple(a, b, i & 1)?)?;
+        put(&mut labels, operation(op, i & 1 == 1, a, b) & mask(w))?;
+    }
+    let mut probes: Vec<Vec<u64>> = vec_new();
+    for _ in 0..3u32 {
+        let f = pick(&mut g, 2);
+        let drawn = split_mix(&mut g);
+        let a: u64 = drawn & mask(w);
+        let drawn = split_mix(&mut g);
+        let b: u64 = drawn & mask(w);
+        put(&mut probes, triple(a, b, f)?)?;
+    }
+    put(&mut probes, made(1, 0u64)?)?;
+    let mut shape = made(2, w)?;
+    put(&mut shape, 1)?;
+    Ok(
+        Case {
+            widths: shape,
+            rows: rows,
+            labels: labels,
+            output_width: w,
+            probes: probes,
+            names: names("abf")?,
+        },
+    )
+}
+
+/// Every value of `width` bits, in one column, next to an irrelevant one.
+fn dense(g: &mut u64, width: u32) -> Result<Case, Failure>
+    uses alloc
+    requires width <= 16
+{
+    let n: u64 = 1 <<% width;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for x in 0..n {
+        let k = pick(&mut g, 256);
+        put(&mut rows, pair(x, k)?)?;
+    }
+    let mut probes: Vec<Vec<u64>> = vec_new();
+    for _ in 0..4u32 {
+        let a = pick(&mut g, 65536);
+        let b = pick(&mut g, 256);
+        put(&mut probes, pair(a, b)?)?;
+    }
+    Ok(
+        Case {
+            widths: parsed_widths("16 8")?,
+            rows: rows,
+            labels: made(n as usize, 0u64)?,
+            output_width: 8,
+            probes: probes,
+            names: names("mk")?,
+        },
+    )
+}
+
+fn hashed(x: u64) -> u64 {
+    let mut h: u64 = x;
+    split_mix(&mut h)
+}
+
+/// Functions of many bits: parity, majority, or a table of random bits.
+fn wide_function(
+    g: &mut u64,
+    rows: &[Vec<u64>],
+    labels: &mut [u64],
+    out: u32,
+    arity: u32,
+    form: u64,
+)
+    requires out < 64
+{
+    let salt = split_mix(&mut g);
+    for i in 0..rows.len()
+        invariant labels.len() == old(labels).len()
+    {
+        let x: u64 = item(&rows[i], 0) & mask(arity);
+        let v: u64 = if form == 0 {
+            (ones(x) as u64) & 1
+        } else if form == 1 {
+            if ones(x) *% 2 > arity { 1 } else { 0 }
+        } else {
+            hashed(salt ^ x) & 1
+        };
+        if i < labels.len() {
+            labels[i] = labels[i] | (v <<% out);
+        }
+    }
+}
+
+fn learned(c: &Case) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    match learn_discover::learn(&c.rows, &c.widths, &c.labels, c.output_width) {
+        Ok(g) => graph_text(&g, &c),
+        Err(e) => refusal(&e),
+    }
+}
+
+fn fitted(c: &Case) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    match learn_bit_tree::fit(&c.rows, &c.widths, &c.labels, c.output_width) {
+        Ok(f) => forest_text(&f, &c),
+        Err(e) => refusal(&e),
+    }
+}
+
+fn acted(c: &Case) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    match learn_action::fit(&c.rows, &c.widths, &c.labels) {
+        Ok(a) => action_text(&a, &c),
+        Err(e) => refusal(&e),
+    }
+}
+
+/// `fit_checked` on random row numbers. The crate does not export it, so the original line comes
+/// from `fit` on the chosen rows.
+fn chosen(g: &mut u64, c: &Case) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let n: u64 = c.rows.len() as u64;
+    if n == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let drawn = pick(&mut g, n);
+    let m: u64 = 1 +% drawn;
+    let mut indices: Vec<usize> = vec_new();
+    for _ in 0..m {
+        let drawn = pick(&mut g, n);
+        put(&mut indices, drawn as usize)?;
+    }
+    match learn_bit_tree::fit_checked(&c.rows, &c.widths, &c.labels, c.output_width, &indices) {
+        Ok(f) => forest_text(&f, &c),
+        Err(e) => refusal(&e),
+    }
+}
+
+/// A label that a small decision tree computes from bits and thresholds.
+fn decide(g: &mut u64, c: &mut Case) -> Result<(), Failure>
+    uses alloc
+{
+    let mut bits: Vec<Bit> = vec_new();
+    let mut least: Vec<u64> = vec_new();
+    for _ in 0..3u32 {
+        let b = some_bit(&mut g, &c.widths);
+        let drawn = pick(&mut g, 4);
+        let threshold: bool = drawn != 0;
+        let w: u32 = wide(&c.widths, b.column);
+        let mut shift: u64 = 0;
+        if w > 0 {
+            shift = pick(&mut g, w as u64);
+        }
+        put(&mut bits, b)?;
+        // Zero marks a test of one bit.
+        put(&mut least, if threshold { 1u64 <<% ((shift % 64) as u32) } else { 0 })?;
+    }
+    let mut leaves: Vec<u64> = vec_new();
+    for _ in 0..8u32 {
+        let drawn = pick(&mut g, 6);
+        put(&mut leaves, drawn * 51)?;
+    }
+    let shape = pick(&mut g, 3);
+    label_rows(&c.rows, &mut c.labels, &bits, &least, &leaves, shape);
+    Ok(())
+}
+
+fn label_rows(
+    rows: &[Vec<u64>],
+    labels: &mut [u64],
+    bits: &[Bit],
+    least: &[u64],
+    leaves: &[u64],
+    shape: u64,
+) {
+    for i in 0..rows.len()
+        invariant labels.len() == old(labels).len()
+    {
+        let at: usize = place(&rows[i], &bits, &least);
+        // One test, a chain of two, or a full tree.
+        let leaf: usize = if shape == 0 {
+            at & 1
+        } else if shape == 1 {
+            if at & 1 == 0 { 0 } else { at & 3 }
+        } else {
+            at
+        };
+        if i < labels.len() {
+            labels[i] = item(&leaves, leaf);
+        }
+    }
+}
+
+fn place(row: &[u64], bits: &[Bit], least: &[u64]) -> usize {
+    let mut at: usize = 0;
+    for j in 0..bits.len() {
+        let limit: u64 = item(&least, j);
+        let up: bool = if limit > 0 {
+            item(&row, bits[j].column) >= limit
+        } else {
+            holds(&row, bits[j])
+        };
+        if up && j < 32 {
+            at = at | (1usize <<% (j as u32));
+        }
+    }
+    at
+}
+
+/// A record whose 64-bit columns spread over all magnitudes.
+fn spread(g: &mut u64, widths: &[u32]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut v: Vec<u64> = vec_new();
+    for i in 0..widths.len() {
+        let x = split_mix(&mut g);
+        if widths[i] == 64 {
+            let drawn = pick(&mut g, 64);
+            put(&mut v, x >> (drawn as u32))?;
+        } else {
+            put(&mut v, x & mask(widths[i]))?;
+        }
+    }
+    Ok(v)
+}
+
+fn counters(g: &mut u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let drawn = pick(&mut g, 3);
+    let columns: u64 = 1 + drawn;
+    let mut w: Vec<u32> = vec_new();
+    for _ in 0..columns {
+        let drawn = pick(&mut g, 2);
+        let full: bool = drawn == 0;
+        if full {
+            put(&mut w, 64)?;
+        } else {
+            let drawn = pick(&mut g, 9);
+            put(&mut w, 1 + drawn as u32)?;
+        }
+    }
+    let drawn = pick(&mut g, 600);
+    let n: u64 = 1 + drawn;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for _ in 0..n {
+        let drawn = spread(&mut g, &w)?;
+        put(&mut rows, drawn)?;
+    }
+    let mut probes: Vec<Vec<u64>> = vec_new();
+    for _ in 0..4u32 {
+        let drawn = spread(&mut g, &w)?;
+        put(&mut probes, drawn)?;
+    }
+    put(&mut probes, vec_new())?;
+    Ok(
+        Case {
+            widths: w,
+            rows: rows,
+            labels: made(n as usize, 0u64)?,
+            output_width: 8,
+            probes: probes,
+            names: vec_new(),
+        },
+    )
+}
+
+/// More than 4096 distinct answers of the tests, so the search fits a subset. Three bits pick
+/// one of `cases` pairs of further bits.
+fn crowded(g: &mut u64, cases: u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut c = dense(&mut g, 13)?;
+    label_pairs(&c.rows, &mut c.labels, cases);
+    Ok(c)
+}
+
+fn label_pairs(rows: &[Vec<u64>], labels: &mut [u64], cases: u64) {
+    for i in 0..rows.len()
+        invariant labels.len() == old(labels).len()
+    {
+        let x: u64 = item(&rows[i], 0);
+        let s: u64 = x & 7;
+        if s < cases && s < 8 && i < labels.len() {
+            let pair: u64 = (x >> ((3 + 2 * s) as u32)) & 3;
+            labels[i] = if pair == 3 { 1u64 <<% (s as u32) } else { 0 };
+        }
+    }
+}
+
+// Trees made by hand
+
+fn leaf(v: bool) -> Result<Tree, Failure>
+    uses alloc
+{
+    Ok(Tree { nodes: made(1, TreeNode::Leaf(v))? })
+}
+
+fn random_tree(g: &mut u64, widths: &[u32], i: u32, columns: &[usize], loose: u64) -> Result<
+    Tree,
+    Failure,
+>
+    uses alloc
+    decreases columns.len()
+{
+    if columns.len() == 0 {
+        let drawn = pick(&mut g, 2);
+        return leaf(drawn == 1);
+    }
+    let drawn = pick(&mut g, 16);
+    if drawn == 0 {
+        let drawn = pick(&mut g, 2);
+        return leaf(drawn == 1);
+    }
+    let c: usize = columns[0];
+    let w: u32 = wide(&widths, c);
+    let own: u32 = if w == 1 { 0 } else { i };
+    let drawn = pick(&mut g, 100);
+    let astray: bool = drawn < loose;
+    let mut bit: u32 = own;
+    if astray && w > 0 {
+        let drawn = pick(&mut g, w as u64);
+        bit = drawn as u32;
+    }
+    let low = random_tree(&mut g, &widths, i, &columns[1..columns.len()], loose)?;
+    let high = random_tree(&mut g, &widths, i, &columns[1..columns.len()], loose)?;
+    Tree::split(Bit { column: c, bit: bit }, &low, &high)
+}
+
+/// The tree that all positions share, for a packed result.
+fn shaped_tree(widths: &[u32], i: u32, columns: &[usize], salt: u64) -> Result<Tree, Failure>
+    uses alloc
+    decreases columns.len()
+{
+    let mut h: u64 = salt;
+    let choice = split_mix(&mut h);
+    if columns.len() == 0 || choice % 5 == 0 {
+        return leaf(choice & 32 != 0);
+    }
+    let c: usize = columns[0];
+    let bit: u32 = if wide(&widths, c) == 1 { 0 } else { i };
+    let a = split_mix(&mut h);
+    let b = split_mix(&mut h);
+    let low = shaped_tree(&widths, i, &columns[1..columns.len()], a)?;
+    let high = shaped_tree(&widths, i, &columns[1..columns.len()], b)?;
+    Tree::split(Bit { column: c, bit: bit }, &low, &high)
+}
+
+fn tested_columns(k: u64) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    if k != 2 && k != 1 {
+        put(&mut v, 1)?;
+    }
+    if k != 4 {
+        put(&mut v, 0)?;
+    }
+    if k == 1 {
+        put(&mut v, 1)?;
+    }
+    if k != 4 {
+        put(&mut v, 2)?;
+    }
+    if k == 3 {
+        put(&mut v, 3)?;
+    }
+    Ok(v)
+}
+
+/// All trees but the last.
+fn shortened(trees: &[Tree]) -> Result<Vec<Tree>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Tree> = vec_new();
+    for i in 0..trees.len() {
+        if i +% 1 < trees.len() {
+            let t = trees[i].copied()?;
+            put(&mut v, t)?;
+        }
+    }
+    Ok(v)
+}
+
+fn handmade(g: &mut u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let drawn = pick(&mut g, 4);
+    let w: u32 = native(1 + drawn);
+    let drawn = pick(&mut g, 5);
+    let last: u32 = native(drawn);
+    let shape: [u32; 4] = [w, 1, w, last];
+    let drawn = pick(&mut g, 5);
+    let columns = tested_columns(drawn)?;
+    let style = pick(&mut g, 3);
+    let salt = split_mix(&mut g);
+    let mut trees: Vec<Tree> = vec_new();
+    for i in 0..w {
+        let t = if style == 0 {
+            shaped_tree(&shape, i, &columns, salt)?
+        } else {
+            random_tree(&mut g, &shape, i, &columns, if style == 1 { 0 } else { 20 })?
+        };
+        put(&mut trees, t)?;
+    }
+    let change = pick(&mut g, 12);
+    let first: u32 = if change == 1 { 7 } else if change == 2 { 1 } else { w };
+    let mut labelled = names("af")?;
+    put(&mut labelled, bytes("b.c")?)?;
+    if change != 0 {
+        put(&mut labelled, bytes("x9")?)?;
+    }
+    let f: Forest = Forest { trees: if change == 3 { shortened(&trees)? } else { trees } };
+    let mut s = Buffer::new();
+    write_trees(&mut s, &f.trees)?;
+    let stated: [u32; 4] = [first, 1, w, last];
+    write_expression(&mut s, f.expression(&labelled, &stated));
+    closed(s)
+}
+
+// Refusals
+
+fn refuse(
+    out: &mut Buffer,
+    k: u64,
+    rows: Vec<Vec<u64>>,
+    widths: Vec<u32>,
+    labels: Vec<u64>,
+    output_width: u32,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut probes = parsed_column("0 1")?;
+    put(&mut probes, vec_new())?;
+    let c: Case = Case {
+        widths: widths,
+        rows: rows,
+        labels: labels,
+        output_width: output_width,
+        probes: probes,
+        names: names("x")?,
+    };
+    let text = fitted(&c)?;
+    emit(&mut out, "refuse-fit", k, &text);
+    let text = learned(&c)?;
+    emit(&mut out, "refuse-learn", k, &text);
+    let text = acted(&c)?;
+    emit(&mut out, "refuse-action", k, &text);
+    Ok(())
+}
+
+/// Rows of one column.
+fn small(
+    out: &mut Buffer,
+    k: u64,
+    rows: &[u8],
+    w: &[u8],
+    labels: &[u8],
+    output_width: u32,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let table = parsed_column(&rows)?;
+    refuse(&mut out, k, table, parsed_widths(&w)?, parsed(&labels)?, output_width)
+}
+
+/// One row of `n` zeros.
+fn long(out: &mut Buffer, k: u64, n: usize, w: u32) -> Result<(), Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    put(&mut rows, made(n, 0u64)?)?;
+    refuse(&mut out, k, rows, made(n, w)?, made(1, 0u64)?, 1)
+}
+
+/// `n` rows of `columns` zeros, all with one label.
+fn tall(out: &mut Buffer, k: u64, n: usize, columns: usize, w: u32, y: u64) -> Result<(), Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for _ in 0..n {
+        put(&mut rows, made(columns, 0u64)?)?;
+    }
+    refuse(&mut out, k, rows, made(columns, w)?, made(n, y)?, 1)
+}
+
+/// Two rows, the second of another length.
+fn ragged(
+    out: &mut Buffer,
+    k: u64,
+    a: &[u8],
+    b: &[u8],
+    w: &[u8],
+    labels: &[u8],
+    output_width: u32,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    put(&mut rows, parsed(&a)?)?;
+    let numbers = parsed(&labels)?;
+    if numbers.len() > 1 {
+        put(&mut rows, parsed(&b)?)?;
+    }
+    refuse(&mut out, k, rows, parsed_widths(&w)?, numbers, output_width)
+}
+
+fn refusals(out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    small(&mut out, 0, "", "1", "", 1)?;
+    small(&mut out, 1, "0", "1", "", 1)?;
+    small(&mut out, 2, "0", "", "0", 1)?;
+    small(&mut out, 3, "0", "0", "0", 1)?;
+    small(&mut out, 4, "0", "65", "0", 1)?;
+    small(&mut out, 5, "0", "1", "0", 0)?;
+    small(&mut out, 6, "0", "1", "0", 65)?;
+    tall(&mut out, 7, 65537, 1, 1, 0)?;
+    tall(&mut out, 8, 65536, 1, 1, 1)?;
+    long(&mut out, 9, 2049, 64)?;
+    long(&mut out, 10, 2048, 64)?;
+    long(&mut out, 11, 131073, 1)?;
+    tall(&mut out, 12, 65536, 3, 64, 0)?;
+    small(&mut out, 13, "0", "1", "2", 1)?;
+    more_refusals(&mut out)
+}
+
+fn more_refusals(out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    small(&mut out, 14, "0", "1 1", "0", 1)?;
+    ragged(&mut out, 15, "0", "", "1", "0 0", 1)?;
+    small(&mut out, 16, "2", "1", "0", 1)?;
+    ragged(&mut out, 17, "2", "0 0", "1", "0 0", 1)?;
+    small(&mut out, 18, "0 0", "1", "0 1", 1)?;
+    small(&mut out, 19, "0 1 2", "2", "0 1 1", 1)?;
+    small(&mut out, 20, "0", "1", "256", 9)?;
+    small(&mut out, 21, "5 9", "64", "1 300", 9)?;
+    ragged(&mut out, 22, "2 0", "", "1 64", "0", 8)
+}
+
+// Runs into the budgets of the three searches
+
+fn scans(g: &mut u64, out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for _ in 0..4096u32 {
+        let mut v: Vec<u64> = vec_new();
+        for _ in 0..160u32 {
+            let drawn = split_mix(&mut g);
+            put(&mut v, drawn)?;
+        }
+        put(&mut rows, v)?;
+        let drawn = pick(&mut g, 2);
+        put(&mut labels, drawn)?;
+    }
+    let c: Case = Case {
+        widths: made(160, 64u32)?,
+        rows: rows,
+        labels: labels,
+        output_width: 1,
+        probes: vec_new(),
+        names: vec_new(),
+    };
+    let text = learned(&c)?;
+    emit(&mut out, "budget", 1, &text);
+    Ok(())
+}
+
+/// The first column only.
+fn first_column(rows: &[Vec<u64>]) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Vec<u64>> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut v, made(1, item(&rows[i], 0))?)?;
+    }
+    Ok(v)
+}
+
+/// Random maps of many inputs.
+fn costly(g: &mut u64, out: &mut Buffer, k: u64, outputs: u32, arity: u32) -> Result<(), Failure>
+    uses alloc
+    requires outputs <= 64 && arity <= 16
+{
+    let mut c = dense(&mut g, arity)?;
+    c.widths = parsed_widths("16")?;
+    c.names = names("m")?;
+    c.rows = first_column(&c.rows)?;
+    c.probes = first_column(&c.probes)?;
+    c.output_width = outputs;
+    for bit in 0..outputs {
+        wide_function(&mut g, &c.rows, &mut c.labels, bit, arity, 2);
+    }
+    let text = learned(&c)?;
+    emit(&mut out, "costly", k, &text);
+    Ok(())
+}
+
+fn budgets(out: &mut Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    // Too many splits.
+    let mut g: u64 = 77;
+    let mut c = dense(&mut g, 13)?;
+    for i in 0..c.labels.len() {
+        let y = pick(&mut g, 256);
+        if i < c.labels.len() {
+            c.labels[i] = y;
+        }
+    }
+    let text = fitted(&c)?;
+    emit(&mut out, "budget", 0, &text);
+    // Too many scans for the discovery.
+    scans(&mut g, &mut out)?;
+    // Too much text or work for one expression, from random maps of many inputs.
+    let mut k: u64 = 2;
+    for arity in 6..11u32 {
+        for shift in 0..4u32 {
+            costly(&mut g, &mut out, k, 8u32 <<% shift, arity)?;
+            k = k +% 1;
+        }
+    }
+    // Two inputs for each output give 16 tests and no exact tree. Three give too many tests.
+    hopeless(&mut g, &mut out, 0)?;
+    hopeless(&mut g, &mut out, 1)
+}
+
+fn hopeless(g: &mut u64, out: &mut Buffer, form: u64) -> Result<(), Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for _ in 0..500u32 {
+        let x = pick(&mut g, 256);
+        let y = pick(&mut g, 256);
+        let z = pick(&mut g, 256);
+        put(&mut rows, triple(x, y, z)?)?;
+        put(&mut labels, (x & y) | (if form == 1 { z } else { 0 }))?;
+    }
+    let c: Case = Case {
+        widths: parsed_widths("8 8 8")?,
+        rows: rows,
+        labels: labels,
+        output_width: 8,
+        probes: vec_new(),
+        names: vec_new(),
+    };
+    let text = acted(&c)?;
+    emit(&mut out, "tests", form, &text);
+    Ok(())
+}
+
+/// An exact tree over 13 tests with 8192 distinct answers. One bit picks one of two chains of
+/// six further bits, and a chain counts the clear bits before its first set one.
+///
+/// With `tied` as many distinct answers, but six inputs of each branch are equally good. The
+/// rows that the search happens to sample decide which one it tests first.
+fn nested(g: &mut u64, tied: bool) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut c = dense(&mut g, 13)?;
+    let turn = pick(&mut g, 13);
+    label_chains(&c.rows, &mut c.labels, turn, tied);
+    Ok(c)
+}
+
+fn chain_label(x: u64, tied: bool) -> u64 {
+    let half: u64 = if x & 1 == 1 { x >> 7 } else { (x >> 1) & 63 };
+    if tied {
+        return if half & (half >> 1) & 21 != 0 { 1 + (x & 1) } else { 0 };
+    }
+    let count: u64 = lowest(half | 64) as u64;
+    if x & 1 == 1 { (count +% 1) *% 8 } else { count }
+}
+
+fn label_chains(rows: &[Vec<u64>], labels: &mut [u64], turn: u64, tied: bool)
+    requires turn < 13
+{
+    for i in 0..rows.len()
+        invariant labels.len() == old(labels).len()
+    {
+        let r: u64 = item(&rows[i], 0);
+        let x: u64 = ((r >> (turn as u32)) | (r <<% ((13 - turn) as u32))) & 8191;
+        if i < labels.len() {
+            labels[i] = chain_label(x, tied);
+        }
+    }
+}
+
+// The reference file
+
+fn wide_case(g: &mut u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut c = dense(&mut g, 11)?;
+    let drawn = pick(&mut g, 3);
+    let outputs: u32 = 1 + drawn as u32;
+    for bit in 0..outputs {
+        let drawn = pick(&mut g, 8);
+        let arity: u32 = 4 + drawn as u32;
+        let form = pick(&mut g, 3);
+        wide_function(&mut g, &c.rows, &mut c.labels, bit, arity, form);
+    }
+    Ok(c)
+}
+
+/// The text of random case `k` of a kind, numbered in the order of `reference`.
+fn random_case(kind: u32, k: u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut g: u64 = (kind as u64) *% 1000000 +% k;
+    if kind == 1 {
+        let c = supervised(&mut g, 200)?;
+        return fitted(&c);
+    }
+    if kind == 2 {
+        let c = supervised(&mut g, 200)?;
+        return chosen(&mut g, &c);
+    }
+    if kind == 3 {
+        let c = supervised(&mut g, 400)?;
+        return learned(&c);
+    }
+    if kind == 4 {
+        let c = parallel(&mut g)?;
+        return learned(&c);
+    }
+    if kind == 5 {
+        let c = wide_case(&mut g)?;
+        return learned(&c);
+    }
+    if kind == 6 {
+        let mut c = counters(&mut g)?;
+        decide(&mut g, &mut c)?;
+        return acted(&c);
+    }
+    if kind >= 9 {
+        let c = nested(&mut g, kind == 10)?;
+        return acted(&c);
+    }
+    if kind == 7 {
+        let c = crowded(&mut g, k)?;
+        return acted(&c);
+    }
+    handmade(&mut g)
+}
+
+fn several(out: &mut Buffer, name: &[u8], kind: u32, count: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for k in 0..count {
+        let text = random_case(kind, k)?;
+        emit(&mut out, &name, k, &text);
+    }
+    Ok(())
+}
+
+fn reference(scale: u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out = Buffer::new();
+    refusals(&mut out)?;
+    budgets(&mut out)?;
+    several(&mut out, "fit", 1, 60 *% scale)?;
+    several(&mut out, "chosen", 2, 20 *% scale)?;
+    several(&mut out, "learn", 3, 60 *% scale)?;
+    several(&mut out, "parallel", 4, 40 *% scale)?;
+    several(&mut out, "wide", 5, 24 *% scale)?;
+    several(&mut out, "action", 6, 80 *% scale)?;
+    several(&mut out, "crowded", 7, 6)?;
+    several(&mut out, "nested", 9, 6)?;
+    several(&mut out, "tied", 10, 6 *% scale)?;
+    several(&mut out, "made", 8, 80 *% scale)?;
+    closed(out)
+}
+
+// Speed
+
+fn label_sums(rows: &[Vec<u64>], labels: &mut [u64]) {
+    for i in 0..rows.len()
+        invariant labels.len() == old(labels).len()
+    {
+        if i < labels.len() {
+            labels[i] = (item(&rows[i], 0) +% item(&rows[i], 1)) & 255;
+        }
+    }
+}
+
+fn speed() -> Result<(), Failure>
+    uses io, env, alloc
+{
+    let which = match argument(2) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut g: u64 = 4242;
+    let mut n: usize = 0;
+    if equal(&which, "fit") {
+        let mut c = dense(&mut g, 13)?;
+        label_sums(&c.rows, &mut c.labels);
+        for _ in 0..4u32 {
+            let text = fitted(&c)?;
+            n = n +% text.len();
+        }
+    } else {
+        let mut c = dense(&mut g, 12)?;
+        c.output_width = 64;
+        for bit in 0..64u32 {
+            wide_function(&mut g, &c.rows, &mut c.labels, bit, 9, 2);
+        }
+        let text = learned(&c)?;
+        n = text.len();
+    }
+    print_uint(n as u64);
+    print_str(" bytes");
+    println();
+    Ok(())
+}

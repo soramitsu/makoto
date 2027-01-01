@@ -5,6 +5,7 @@ Never import keys from the review tree or fall back to an unreviewed build.
 The unreviewed machine audit has its own policy and separate input files.
 """
 import argparse
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -17,22 +18,26 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 CONSOLE = runpy.run_path(str(HERE / "check-windows-release.py"))
 SERVICES = runpy.run_path(str(HERE / "check-windows-services.py"))
-from formal.native.windows import approval, receipt, release_bundle
-
-GATE = "windows/release_gate"
 
 COUNTS = {**CONSOLE["FIXTURES"], **SERVICES["FIXTURES"]}
+PROVIDER = ("crypto", "tls")
+MARKER = "operator.json"
+
+
+@lru_cache(maxsize=1)
+def release_counts():
+    return json.loads(CONSOLE["audit"]("release_bundle", "counts"))
 
 
 def qualify(args, root, name):
     pkg = root / name
     console = name in CONSOLE["FIXTURES"]
-    if console or name in release_bundle.PROVIDER:
+    if console or name in PROVIDER:
         source = CONSOLE["WINDOWS"] if name in CONSOLE["EXTRA"] else HERE.parent / "examples"
-        if name in release_bundle.PROVIDER:
+        if name in PROVIDER:
             source = HERE / "windows-crypto"
         excluded = ["target", ".git"]
-        if name in release_bundle.PROVIDER:
+        if name in PROVIDER:
             excluded.append("Kamotsu.lock")
         shutil.copytree(source / name, pkg, ignore=shutil.ignore_patterns(*excluded))
     policy = args.policies / ("console.toml" if console else f"{name}.toml")
@@ -64,7 +69,7 @@ def qualify(args, root, name):
         generation = CONSOLE["generation"](pkg)
         cert, binary = generation / f"{name}.ofuda", generation / f"{name}.exe"
         verified = approved("verify", "verify", cert, binary)
-        if (release["obligations"] != release_bundle.COUNTS[name] or verified["outcome"] != "accepted"
+        if (release["obligations"] != release_counts()[name] or verified["outcome"] != "accepted"
                 or any(verified[key] != release[key] for key in ("artifact", "ofuda"))
                 or SERVICES["pe_machine"](binary.read_bytes()) != args.machine):
             raise ValueError(f"{name} verification differs from the release")
@@ -78,33 +83,33 @@ def qualify(args, root, name):
         elif current != baseline:
             raise ValueError(f"{name} changed in the locked build")
     if args.export:
-        release_bundle.export(args.export, pkg, generation, verified,
-                              review=((pkg / "subject.json").read_bytes(), directory))
+        record = root / f"{name}.verdict"
+        record.write_text(json.dumps(verified), encoding="ascii")
+        CONSOLE["audit"]("release_bundle", "export", args.export, pkg, generation, record,
+                         "--subject", pkg / "subject.json", "--signatures", directory)
     if args.match:
         # An operator verification for another artifact cannot promote the
         # fixture archive. Compare all reproduced bytes, including the lock.
         with zipfile.ZipFile(args.match / (name + ".zip")) as bundle:
             names = sorted(p.relative_to(generation).as_posix() for p in generation.rglob("*") if p.is_file())
             try:
-                subject = receipt.run_checker(
-                    GATE, ["compare", pkg.as_posix(), generation.as_posix()],
-                    [receipt.encoded(names), bundle.read("subject.json"), bundle.read("Kamotsu.lock"),
-                     *(bundle.read(name) for name in names)])
+                subject = CONSOLE["gate"](
+                    ["compare", pkg, generation],
+                    [json.dumps(names, separators=(",", ":")).encode(), bundle.read("subject.json"),
+                     bundle.read("Kamotsu.lock"), *(bundle.read(name) for name in names)])
             except (KeyError, ValueError) as error:
                 raise ValueError(f"{name} operator release differs from archived release") from error
-            args.bound[name] = approval.record(name, subject, args.credentials)
+            args.bound[name] = json.loads(CONSOLE["audit_files"]("approval", ["record", name], [subject]))
     print(f"{name} {pin} passed signed verification and locked reproduction", flush=True)
 
 
 def unpack_approvals(path, directory):
-    receipt.run_checker(GATE, ["unpack", directory.as_posix()], [path.read_bytes()])
+    CONSOLE["gate"](["unpack", directory], [path.read_bytes()])
 
 
-def operator_inputs(root, inputs=None):
+def operator_inputs(root):
     """Materialize independently configured public policies and detached signatures."""
-    policies, signatures = inputs if inputs is not None else approval.operator_inputs()
-    receipt.run_checker(GATE, ["operator", root.as_posix()],
-                        [receipt.encoded(policies), receipt.encoded(signatures)])
+    CONSOLE["audit"]("approval", "materialize", root)
     return root / "policies", root / "signatures"
 
 
@@ -119,7 +124,7 @@ def main():
     inputs.add_argument("--approvals", type=Path, help="compact JSON collection of detached CI signatures")
     parser.add_argument("--export", type=Path, help="write complete signed and reproduced releases here")
     parser.add_argument("--match", type=Path, help="bind operator verification to an existing fixture export")
-    parser.add_argument("--group", choices=release_bundle.GROUPS, default="reviewed")
+    parser.add_argument("--group", choices=("reviewed", "provider"), default="reviewed")
     args = parser.parse_args()
     if os.name != "nt" or not __debug__:
         parser.error("use a Windows host with Python assertions enabled")
@@ -141,18 +146,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="makoto reviewed ") as tmp:
         root = Path(tmp)
         if args.operator_env:
-            args.credentials = approval.operator_inputs()
-            args.policies, args.reviews = operator_inputs(root, args.credentials)
+            args.policies, args.reviews = operator_inputs(root)
             args.bound = {}
         if args.approvals:
             args.reviews = root / "approvals"
             unpack_approvals(args.approvals, args.reviews)
         if args.group == "reviewed":
             SERVICES["prepare"](root)
-        for name in (COUNTS if args.group == "reviewed" else sorted(release_bundle.PROVIDER)):
+        for name in (COUNTS if args.group == "reviewed" else sorted(PROVIDER)):
             qualify(args, root, name)
         if args.match:
-            with (args.match / approval.MARKER).open("x", encoding="ascii") as f:
+            with (args.match / MARKER).open("x", encoding="ascii") as f:
                 json.dump(args.bound, f, sort_keys=True)
 
 

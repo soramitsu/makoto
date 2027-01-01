@@ -1,0 +1,175 @@
+use ml_error::Error;
+use ml_text::Span;
+
+/// Archives in the ZIP format, read with care: an archive from somewhere else can be made to fill
+/// the memory or to name files outside of its own directory.
+///
+/// Entries are stored or deflated. Encryption, archives in several volumes, and archives whose
+/// directory needs 64-bit counts are refused. Nothing may stand in front of the archive or behind
+/// it, no two entries may share bytes, and no two may have the same name, also when only the case
+/// of ASCII letters differs.
+
+/// What is wrong with an archive. The position is that of the header or data concerned.
+#[derive(Copy)]
+pub enum Wrong {
+    Nothing,
+    /// There is no record at the end of the data that closes an archive.
+    NoEnd,
+    /// The directory or a header lies outside of the data or is not one.
+    Header,
+    /// More entries than the bounds allow.
+    Many,
+    /// A name that is empty, begins with a slash, or has a backslash, a colon, a control character
+    /// or a part `..` in it.
+    Name,
+    /// Two entries have the same name.
+    Twice,
+    /// Two entries share bytes, or one runs into the directory.
+    Overlap,
+    Encrypted,
+    /// Neither stored nor deflated.
+    Method,
+    /// Several volumes, or a directory with 64-bit counts.
+    Volumes,
+    /// An entry is larger than the bounds allow, alone or together with those read before.
+    Large,
+    /// The data of an entry are malformed, or are longer or shorter than the directory says.
+    Data,
+    /// The checksum differs.
+    Checksum,
+    /// Nothing has this name.
+    Absent,
+}
+
+/// What a reader allows.
+#[derive(Copy)]
+pub struct Bounds {
+    /// The most entries. The time to compare their names grows with the square of it.
+    pub entries: usize,
+    /// The most bytes of one entry, and of all that are read from an archive, when expanded.
+    pub size: usize,
+    pub total: usize,
+}
+
+/// 4096 entries and 1 GiB.
+pub fn bounds() -> Bounds
+    ensures result.entries == 4096 && result.size == 1073741824 && result.total == 1073741824;
+
+example bounds() == Bounds { entries: 4096, size: 1073741824, total: 1073741824 };
+example bounds() != Bounds { entries: 4096, size: 1073741824, total: 0 };
+
+/// One file. `name` is in the bytes of the archive.
+#[derive(Copy)]
+pub struct Entry {
+    pub name: Span,
+    pub deflated: bool,
+    pub crc: u32,
+    pub size: usize,
+    /// Where its data are.
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct Archive {
+    pub entries: Vec<Entry>,
+    /// The most bytes of one entry.
+    pub most: usize,
+    /// How many bytes may still be expanded.
+    pub left: usize,
+}
+
+/// What is wrong, at which byte, and in which entry, counted from 1. The entry is 0 for a fault of
+/// the archive as a whole.
+#[derive(Copy)]
+pub struct Defect {
+    pub what: Wrong,
+    pub position: usize,
+    pub entry: usize,
+}
+
+pub fn sound() -> Defect
+    ensures result.position == 0;
+
+example sound() == Defect { what: Wrong::Nothing, position: 0, entry: 0 };
+example sound() != Defect { what: Wrong::Nothing, position: 1, entry: 0 };
+
+/// Whether data begin as an archive does.
+pub fn is_zip(s: &[u8]) -> bool
+    ensures s.len() < 4 ==> !result;
+
+example is_zip([80, 75, 3, 4]) == true;
+example is_zip([80]) != true;
+
+/// Read the directory and check every header. Nothing is expanded. A fault is `Error::Format` with
+/// the position, or `Error::Limit` for `Many`, and `d` says more.
+pub fn open(s: &[u8], bounds: Bounds, d: &mut Defect) -> Result<Archive, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => s.len() >= 22,
+        Err(e) => s.len() < 22
+            ==> match e {
+                Error::Format(p) => p == s.len(),
+                _ => false,
+            },
+    };
+
+example open([], Bounds { entries: 1, size: 1, total: 1 }, nothing() => no_end()) == Err(
+    Error::Format(0),
+);
+example open([], Bounds { entries: 1, size: 1, total: 1 }, nothing() => no_end()) != Err(
+    Error::Limit,
+);
+
+/// The defects of a sound archive and of data without an end record, for examples.
+pub spec fn nothing() -> Defect {
+    Defect { what: Wrong::Nothing, position: 0, entry: 0 }
+}
+
+pub spec fn no_end() -> Defect {
+    Defect { what: Wrong::NoEnd, position: 0, entry: 0 }
+}
+
+/// Whether a name can lead out of the directory that an archive is unpacked to, or is refused for
+/// another reason that `Wrong::Name` gives.
+pub fn is_unsafe(name: &[u8]) -> bool
+    ensures name.len() == 0 ==> result;
+
+example is_unsafe([46, 46, 47, 65]) == true;
+example is_unsafe([]) != false;
+
+/// Whether two names are the same apart from the case of ASCII letters.
+pub fn same_name(a: &[u8], b: &[u8]) -> bool
+    ensures a.len() != b.len() ==> !result;
+
+example same_name([65], [97]) == true;
+example same_name([65], []) != true;
+
+/// The entry with this name. The case of ASCII letters does not count.
+pub fn find(a: &Archive, s: &[u8], name: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < a.entries.len(),
+        None => true,
+    };
+
+example find(Archive { entries: [], most: 1, left: 1 }, [], [65]) == None;
+example find(Archive { entries: [], most: 1, left: 1 }, [], [65]) != Some(0);
+
+/// The expanded data of entry `i`, with their length and checksum checked. No more than the bounds
+/// allow is ever expanded, whatever the headers say. The errors are those of `open`, with
+/// `Error::Limit` for `Large`.
+pub fn extract(a: &mut Archive, s: &[u8], i: usize, d: &mut Defect) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures i >= old(a).entries.len() ==> is_err(result);
+
+example extract(
+    Archive { entries: [], most: 1, left: 1 } => Archive { entries: [], most: 1, left: 1 },
+    [],
+    0,
+    nothing() => nothing(),
+) == Err(Error::Domain);
+example extract(
+    Archive { entries: [], most: 1, left: 1 } => Archive { entries: [], most: 1, left: 1 },
+    [],
+    0,
+    nothing() => nothing(),
+) != Ok([]);

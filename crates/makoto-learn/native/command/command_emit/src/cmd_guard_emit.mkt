@@ -1,0 +1,800 @@
+use cmd_form::{copied, fill, item, joined, made, name, number, set, twin, words};
+use cmd_sequence_emit::translation;
+use learn_failure::{cloned, closed, plain, put};
+use learn_sequence_condition::Condition;
+use learn_sequence_program::Key;
+use learn_sequence_rule::Operand;
+use learn_sequence_test::Test;
+use ml_sort::argsort;
+
+/// What the text of a test reads.
+struct Names {
+    row: Vec<Vec<u8>>,
+    context: Vec<Vec<u8>>,
+    /// The position.
+    index: Vec<u8>,
+}
+
+fn put_operand(b: &mut Buffer, x: Operand, n: &Names)
+    uses alloc
+{
+    if x.kind == 0 {
+        b.uint(x.value as u64);
+        b.text("u8");
+    } else if x.kind == 1 {
+        if x.value < n.row.len() {
+            b.text(&n.row[x.value]);
+        }
+    } else if x.kind == 2 {
+        if x.value < n.context.len() {
+            b.text(&n.context[x.value]);
+        }
+    } else {
+        b.byte(40);
+        b.text(&n.index);
+        b.text(" as% u8)");
+    }
+}
+
+fn put_test(b: &mut Buffer, t: Test, n: &Names)
+    uses alloc
+{
+    if t.kind == 2 {
+        let bit: u64 = if t.bit < 8 { 1u64 << (t.bit as u32) } else { 0 };
+        b.byte(40);
+        put_operand(&mut b, t.a, &n);
+        b.text(" & ");
+        b.uint(bit);
+        b.text("u8) != 0");
+        return;
+    }
+    put_operand(&mut b, t.a, &n);
+    if t.kind == 1 {
+        b.text(" == ");
+    } else {
+        b.text(" <= ");
+    }
+    put_operand(&mut b, t.b, &n);
+}
+
+/// Append the position that a threshold names.
+fn put_threshold(b: &mut Buffer, t: Condition, n: &Names)
+    uses alloc
+{
+    if t.feature.kind < 4 {
+        b.byte(40);
+        put_operand(&mut b, t.feature, &n);
+        b.text(" as usize) + ");
+    }
+    b.uint(t.offset as u64);
+    b.text("usize");
+}
+
+/// Append the position that a sum of bytes names. The offset leaves room for the greatest bytes.
+fn put_deadline(b: &mut Buffer, t: Condition, n: &Names)
+    uses alloc
+{
+    for i in 0..12usize {
+        let mut w = words();
+        if i < 4 && i < n.context.len() {
+            name(&mut w, "x", &n.context[i]);
+        }
+        if i >= 4 && i - 4 < n.row.len() {
+            name(&mut w, "x", &n.row[i - 4]);
+        }
+        if t.weights[i] != 0 && w.keys.len() > 0 {
+            number(&mut w, "w", t.weights[i] as i64);
+            fill(&mut b, "({x} as usize) * {w}usize", &w);
+            b.text(" + ");
+        }
+    }
+    b.uint(t.offset as u64);
+    b.text("usize");
+}
+
+/// The value of a bit of the position.
+fn bit(i: usize) -> u64 {
+    if i < 64 { 1u64 << (i as u32) } else { 0 }
+}
+
+fn put_condition(b: &mut Buffer, t: Condition, n: &Names)
+    uses alloc
+{
+    if t.kind == 0 {
+        put_test(&mut b, t.byte, &n);
+    } else if t.kind == 1 {
+        b.byte(40);
+        put_operand(&mut b, t.feature, &n);
+        b.text(" % ");
+        b.uint(t.modulus as u64);
+        b.text("u8) == ");
+        b.uint(t.remainder as u64);
+        b.text("u8");
+    } else if t.kind == 5 {
+        b.byte(40);
+        b.text(&n.index);
+        b.text(" & ");
+        b.uint(bit(t.offset));
+        b.text("usize) != 0");
+    } else {
+        b.text(&n.index);
+        if t.kind == 2 {
+            b.text(" >= ");
+            put_deadline(&mut b, t, &n);
+        } else if t.kind == 3 {
+            b.text(" >= ");
+            put_threshold(&mut b, t, &n);
+        } else {
+            b.text(" == ");
+            b.uint(t.offset as u64);
+            b.text("usize");
+        }
+    }
+}
+
+/// Put the texts of the two subtrees behind the test.
+fn put_branch(b: &mut Buffer, check: Vec<u8>, yes: Vec<u8>, no: Vec<u8>)
+    uses alloc
+{
+    if ml_text::equal(&yes, "true") && ml_text::equal(&no, "false") {
+        b.text(&check);
+    } else if ml_text::equal(&yes, "false") && ml_text::equal(&no, "true") {
+        b.text("!(");
+        b.text(&check);
+        b.byte(41);
+    } else {
+        b.text("if ");
+        b.text(&check);
+        b.text(" { ");
+        b.text(&yes);
+        b.text(" } else { ");
+        b.text(&no);
+        b.text(" }");
+    }
+}
+
+/// The text of the subtree of a predicate at `at`. `fuel` bounds the branches on a path.
+fn decided(p: &Predicate, at: usize, n: &Names, fuel: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+    decreases fuel
+{
+    if at >= p.parts.len() || fuel == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let part = p.parts[at];
+    if part.kind == 0 {
+        return cloned::<u8>("false");
+    }
+    if part.kind == 1 {
+        return cloned::<u8>("true");
+    }
+    let mut check = Buffer::new();
+    put_test(&mut check, part.test, &n);
+    let check = closed(check)?;
+    let yes = decided(&p, at +% 1, &n, fuel - 1)?;
+    let no = decided(&p, part.no, &n, fuel - 1)?;
+    let mut b = Buffer::new();
+    put_branch(&mut b, check, yes, no);
+    closed(b)
+}
+
+/// The text of the subtree of a function at `at`.
+fn learned(f: &Function, at: usize, n: &Names, fuel: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+    decreases fuel
+{
+    if at >= f.steps.len() || fuel == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let step = f.steps[at];
+    if step.kind == 0 {
+        return cloned::<u8>("false");
+    }
+    if step.kind == 1 {
+        return cloned::<u8>("true");
+    }
+    let mut check = Buffer::new();
+    put_condition(&mut check, step.test, &n);
+    let check = closed(check)?;
+    let yes = learned(&f, at +% 1, &n, fuel - 1)?;
+    let no = learned(&f, step.no, &n, fuel - 1)?;
+    let mut b = Buffer::new();
+    put_branch(&mut b, check, yes, no);
+    closed(b)
+}
+
+/// The value of a key in a column. The columns are the position, the row and the context. Without
+/// a position the columns begin with the row.
+fn cell(k: Key, column: usize, position: bool) -> usize {
+    if position && column == 0 {
+        return k.index;
+    }
+    let i: usize = if position { column -% 1 } else { column };
+    if i < k.row.width {
+        return if i < 8 { k.row.bytes[i] as usize } else { 0 };
+    }
+    let j = i -% k.row.width;
+    if j < 4 { k.context[j] as usize } else { 0 }
+}
+
+/// Append the search for a state among the keys from `from` up to `to`. They ascend. A range with
+/// more than one key splits at the first column whose ends differ, and equal values stay together.
+/// A single key is compared in every column, so an unknown state never ends a sequence. Without a
+/// position a state gives its position, and any other state gives `limit`.
+fn put_lookup(
+    b: &mut Buffer,
+    keys: &[Key],
+    from: usize,
+    to: usize,
+    fields: &[Vec<u8>],
+    limit: &[u8],
+) -> Result<(), Failure>
+    uses alloc
+    requires from <= to && to <= keys.len()
+    decreases to - from
+{
+    let position = limit.len() == 0;
+    if from == to {
+        if position {
+            b.text("false");
+        } else {
+            b.text(&limit);
+        }
+        return Ok(());
+    }
+    if to - from == 1 {
+        put_only(&mut b, keys[from], &fields, &limit);
+        return Ok(());
+    }
+    let first = keys[from];
+    let last = keys[to - 1];
+    let mut column: usize = 0;
+    while column < fields.len() && cell(first, column, position) == cell(last, column, position)
+        invariant column <= fields.len()
+        decreases fields.len() - column
+    {
+        column = column + 1;
+    }
+    if column >= fields.len() {
+        return Err(plain(Error::Shape));
+    }
+    let middle = cell(keys[from + (to - from) / 2], column, position);
+    let mut pivot = middle;
+    if middle == cell(first, column, position) {
+        pivot = middle +% 1;
+    }
+    let mut split = from;
+    while split < to && cell(keys[split], column, position) < pivot
+        invariant from <= split && split <= to && to <= keys.len()
+        decreases to - split
+    {
+        split = split + 1;
+    }
+    if split <= from || split >= to {
+        return Err(plain(Error::Shape));
+    }
+    b.text("if ");
+    b.text(&fields[column]);
+    b.text(" < ");
+    b.uint(pivot as u64);
+    b.text(" { ");
+    put_lookup(&mut b, &keys, from, split, &fields, &limit)?;
+    b.text(" } else { ");
+    put_lookup(&mut b, &keys, split, to, &fields, &limit)?;
+    b.text(" }");
+    Ok(())
+}
+
+/// Append the comparison with one key.
+fn put_only(b: &mut Buffer, k: Key, fields: &[Vec<u8>], limit: &[u8])
+    uses alloc
+{
+    let position = limit.len() == 0;
+    if !position {
+        b.text("if ");
+    }
+    for i in 0..fields.len() {
+        if i > 0 {
+            b.text(" && ");
+        }
+        b.text(&fields[i]);
+        b.text(" == ");
+        b.uint(cell(k, i, position) as u64);
+    }
+    if !position {
+        b.text(" { ");
+        b.uint(k.index as u64);
+        b.text("usize } else { ");
+        b.text(&limit);
+        b.text(" }");
+    }
+}
+
+/// The columns of a table: the position, if there is one, the row, and the context.
+fn columns(n: &Names, position: bool) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if position {
+        let own = cloned::<u8>(&n.index)?;
+        put(&mut out, own)?;
+    }
+    for i in 0..n.row.len() {
+        let own = item(&n.row, i)?;
+        put(&mut out, own)?;
+    }
+    for i in 0..n.context.len() {
+        let own = item(&n.context, i)?;
+        put(&mut out, own)?;
+    }
+    Ok(out)
+}
+
+/// The truth value of the function.
+fn expression(f: &Function, n: &Names) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if f.steps.len() > 0 {
+        return learned(&f, 0, &n, 64);
+    }
+    let fields = columns(&n, true)?;
+    let mut b = Buffer::new();
+    put_lookup(&mut b, &f.keys, 0, f.keys.len(), &fields, "")?;
+    closed(b)
+}
+
+fn named(w: &Words, row: &[Vec<u8>], context: &[Vec<u8>], index: &[u8]) -> Result<Names, Failure>
+    uses alloc
+{
+    let a = copied(&row)?;
+    let b = copied(&context)?;
+    let c = made(&index, &w)?;
+    Ok(Names { row: a, context: b, index: c })
+}
+
+pub fn bare(name: &[u8]) -> usize {
+    let mut from: usize = 0;
+    for i in 0..name.len()
+        invariant from <= name.len()
+    {
+        if name[i] == 58 {
+            from = i + 1;
+        }
+    }
+    from
+}
+
+pub fn condition(g: &Guard, w: &Words, row: &[Vec<u8>], context: &[Vec<u8>]) -> Result<
+    Vec<u8>,
+    Failure,
+> {
+    if row.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let n = named(&w, &row, &context, "{p}index")?;
+    let mut w = twin(&w);
+    match g {
+        Guard::Simple(rule) => {
+            let mut b = Buffer::new();
+            b.text("if ");
+            put_operand(&mut b, learn_sequence_rule::channel(rule.channel), &n);
+            if rule.at_least {
+                b.text(" >= ");
+            } else {
+                b.text(" <= ");
+            }
+            put_operand(&mut b, rule.rhs, &n);
+            closed(b)
+        }
+        Guard::Custom(own) => {
+            let mut all = columns(&n, false)?;
+            let last = cloned::<u8>(&n.index)?;
+            put(&mut all, last)?;
+            let args = joined(&all)?;
+            let from = bare(&own);
+            name(&mut w, "name", &own[from..own.len()]);
+            name(&mut w, "args", &args);
+            made("let {p}halt = {name}({args}); if {p}halt", &w)
+        }
+        Guard::Decision(p) => {
+            let text = decided(&p, 0, &n, 512)?;
+            name(&mut w, "expr", &text);
+            made("let {p}halt = {expr}; if {p}halt", &w)
+        }
+        Guard::Learned(f) => {
+            let text = expression(&f, &n)?;
+            name(&mut w, "expr", &text);
+            made("let {p}halt = {expr}; if {p}halt", &w)
+        }
+    }
+}
+
+/// The first row that a comparison of a channel with a constant stops.
+#[derive(Copy)]
+struct Hit {
+    channel: usize,
+    threshold: usize,
+    decreasing: bool,
+    equality: bool,
+}
+
+/// When a channel that steps by one reaches the constant. A test for equality that lies behind the
+/// first row never passes.
+fn hit(t: Test, d: &Decoder) -> Option<Hit> {
+    if t.kind > 1 {
+        return None;
+    }
+    let straight = t.a.kind == 1 && t.b.kind == 0;
+    if !straight && (t.a.kind != 0 || t.b.kind != 1) {
+        return None;
+    }
+    let i = if straight { t.a.value } else { t.b.value };
+    let n = if straight { t.b.value } else { t.a.value };
+    if i >= d.transition.len() {
+        return None;
+    }
+    let bias = d.transition[i].bias;
+    let wanted: i32 = if straight { -1 } else { 1 };
+    if (bias != 1 && bias != -1) || (t.kind == 0 && bias != wanted) {
+        return None;
+    }
+    Some(Hit { channel: i, threshold: n, decreasing: bias < 0, equality: t.kind == 1 })
+}
+
+fn hits(p: &Predicate, d: &Decoder) -> Result<Option<Vec<Hit>>, Failure>
+    uses alloc
+{
+    if !d.indexable() {
+        return Ok(None);
+    }
+    let found = p.any_of()?;
+    let tests = match found {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut out: Vec<Hit> = vec_new();
+    for i in 0..tests.len() {
+        if i < tests.len() {
+            let own = hit(tests[i], &d);
+            match own {
+                Some(h) => {
+                    put(&mut out, h)?;
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Whether a step leaves every channel as it is.
+fn still(d: &Decoder) -> bool {
+    let width = d.length.weights.len();
+    for i in 0..d.initial.len() {
+        if i >= d.transition.len() {
+            return false;
+        }
+        if d.transition[i].bias != 0 || !translation(&d.transition[i], width +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The tests of which the first one that passes ends the sequence, if the first row gives the
+/// position of each. The channels that no test reads may change.
+fn events(f: &Function, d: &Decoder) -> Result<Option<Vec<Condition>>, Failure>
+    uses alloc
+{
+    let found = f.any_of()?;
+    match found {
+        Some(tests) => {
+            for i in 0..tests.len() {
+                if i < tests.len() && !tests[i].can_precompute(&d, d.length.weights.len()) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(tests))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn known(g: &Guard, d: &Decoder) -> Result<bool, Failure> {
+    if d.initial.len() == 0 {
+        return Ok(false);
+    }
+    match g {
+        Guard::Simple(rule) => {
+            let stride = rule.stride(&d);
+            return Ok(stride != None);
+        }
+        Guard::Decision(p) => {
+            let found = hits(&p, &d)?;
+            return Ok(
+                match found {
+                    Some(_) => true,
+                    None => false,
+                },
+            );
+        }
+        Guard::Learned(f) => {
+            if f.steps.len() == 0 {
+                return Ok(still(&d));
+            }
+            let found = events(&f, &d)?;
+            return Ok(
+                match found {
+                    Some(_) => true,
+                    None => false,
+                },
+            );
+        }
+        Guard::Custom(_) => {
+            return Ok(false);
+        }
+    }
+}
+
+/// Append the count for hits of single channels.
+fn put_hits(code: &mut Buffer, w: &Words, row: &[Vec<u8>], hits: &[Hit]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    set(&mut w, "count", "{limit}");
+    for i in 0..hits.len() {
+        let h = hits[i];
+        let value = item(&row, h.channel)?;
+        number(&mut w, "i", i as% i64);
+        number(&mut w, "n", h.threshold as% i64);
+        let target = made("{n}u8", &w)?;
+        if h.decreasing {
+            name(&mut w, "high", &value);
+            name(&mut w, "low", &target);
+        } else {
+            name(&mut w, "high", &target);
+            name(&mut w, "low", &value);
+        }
+        if h.equality {
+            set(&mut w, "unreachable", "{count}");
+        } else {
+            name(&mut w, "unreachable", "0usize");
+        }
+        set(&mut w, "next", "{p}until{i}");
+        fill(
+            &mut code,
+            "let {p}gap{i} = if {high} >= {low} {{({high} - {low}) as usize}} else {{{unreachable}}};
+            let {next} = if {p}gap{i} < {count} {{{p}gap{i}}} else {{{count}}};
+",
+            &w,
+        );
+        set(&mut w, "count", "{next}");
+    }
+    made("{count}", &w)
+}
+
+/// The first position of each state of a table, in the order of the rows and then of the contexts.
+/// The keys ascend by position.
+fn by_state(keys: &[Key]) -> Result<Vec<Key>, Failure>
+    uses alloc
+{
+    let mut contexts: Vec<u64> = vec_new();
+    for i in 0..keys.len() {
+        let mut x: u64 = 0;
+        let own = keys[i];
+        for j in 0..4usize {
+            x = x *% 256 +% (own.context[j] as u64);
+        }
+        put(&mut contexts, x)?;
+    }
+    let sorted = argsort::<u64>(&contexts);
+    let first = match sorted {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut rows: Vec<u64> = vec_new();
+    for i in 0..first.len() {
+        let mut x: u64 = 0;
+        if i < first.len() && first[i] < keys.len() {
+            let own = keys[first[i]];
+            for j in 0..8usize {
+                x = x *% 256 +% (own.row.bytes[j] as u64);
+            }
+        }
+        put(&mut rows, x)?;
+    }
+    let sorted = argsort::<u64>(&rows);
+    let second = match sorted {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut out: Vec<Key> = vec_new();
+    for i in 0..second.len() {
+        if i < second.len() && second[i] < first.len() && first[second[i]] < keys.len() {
+            let k = keys[first[second[i]]];
+            let n = out.len();
+            let again = n > 0 && same_state(out[n - 1], k);
+            if !again {
+                put(&mut out, k)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn same_state(a: Key, b: Key) -> bool {
+    a.context == b.context && a.row.same(b.row)
+}
+
+/// Append the count for a table whose states never change.
+fn put_table(code: &mut Buffer, w: &Words, keys: &[Key], n: &Names) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let states = by_state(&keys)?;
+    let fields = columns(&n, false)?;
+    let limit = made("{limit}", &w)?;
+    let mut b = Buffer::new();
+    put_lookup(&mut b, &states, 0, states.len(), &fields, &limit)?;
+    let text = closed(b)?;
+    name(&mut w, "hit", &text);
+    fill(
+        &mut code,
+        "let {p}deadline = {hit};
+                let {p}until=if {p}deadline<{limit} {{ {p}deadline }} else {{ {limit} }};
+",
+        &w,
+    );
+    made("{p}until", &w)
+}
+
+/// Append the count for the first of these events.
+fn put_events(code: &mut Buffer, w: &Words, tests: &[Condition], n: &Names) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&w);
+    set(&mut w, "n", "{limit}");
+    for i in 0..tests.len() {
+        let t = tests[i];
+        number(&mut w, "i", i as% i64);
+        let mut b = Buffer::new();
+        if t.kind == 0 || t.kind == 1 {
+            put_condition(&mut b, t, &n);
+            let test = closed(b)?;
+            name(&mut w, "test", &test);
+            set(&mut w, "hit", "if {test} {{0usize}} else {{{n}}}");
+        } else {
+            if t.kind == 2 {
+                put_deadline(&mut b, t, &n);
+            } else if t.kind == 3 {
+                put_threshold(&mut b, t, &n);
+            } else {
+                b.uint(if t.kind == 5 { bit(t.offset) } else { t.offset as u64 });
+                b.text("usize");
+            }
+            let text = closed(b)?;
+            name(&mut w, "hit", &text);
+        }
+        set(&mut w, "next", "{p}until{i}");
+        fill(
+            &mut code,
+            "let {p}hit{i} = {hit};
+            let {next}=if {p}hit{i}<{n} {{ {p}hit{i} }} else {{ {n} }};
+",
+            &w,
+        );
+        set(&mut w, "n", "{next}");
+    }
+    made("{n}", &w)
+}
+
+/// Append the count for two bytes that come closer by `stride` in each step. Neither is clipped
+/// before they meet.
+fn put_gap(code: &mut Buffer, w: &Words, rule: Stop, stride: usize, n: &Names) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let mut a = Buffer::new();
+    put_operand(&mut a, learn_sequence_rule::channel(rule.channel), &n);
+    let left = closed(a)?;
+    let mut b = Buffer::new();
+    put_operand(&mut b, rule.rhs, &n);
+    let right = closed(b)?;
+    if rule.at_least {
+        name(&mut w, "high", &right);
+        name(&mut w, "low", &left);
+    } else {
+        name(&mut w, "high", &left);
+        name(&mut w, "low", &right);
+    }
+    fill(
+        &mut code,
+        "if {high} <= {low} {{return {empty};}}
+            let {p}gap = ({high} - {low}) as usize;
+",
+        &w,
+    );
+    if stride == 1 {
+        set(&mut w, "until", "{p}gap");
+    } else {
+        set(&mut w, "until", "(({p}gap + 1) / 2)");
+    }
+    set(&mut w, "take", "{p}take");
+    fill(
+        &mut code,
+        "let {p}until = {until};
+            let {take} = if {p}until > {limit} {{ {limit} }} else {{ {p}until }};
+",
+        &w,
+    );
+    made("{take}", &w)
+}
+
+pub fn counted(
+    code: &mut Buffer,
+    g: &Guard,
+    w: &Words,
+    row: &[Vec<u8>],
+    context: &[Vec<u8>],
+    d: &Decoder,
+) -> Result<Option<Vec<u8>>, Failure> {
+    if row.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let n = named(&w, &row, &context, "0usize")?;
+    match g {
+        Guard::Simple(rule) => {
+            let stride = rule.stride(&d);
+            match stride {
+                Some(k) => {
+                    let text = put_gap(&mut code, &w, rule, k, &n)?;
+                    return Ok(Some(text));
+                }
+                None => {}
+            }
+        }
+        Guard::Decision(p) => {
+            let found = hits(&p, &d)?;
+            match found {
+                Some(all) => {
+                    let text = put_hits(&mut code, &w, &row, &all)?;
+                    return Ok(Some(text));
+                }
+                None => {}
+            }
+        }
+        Guard::Learned(f) => {
+            if f.steps.len() == 0 {
+                if still(&d) {
+                    let text = put_table(&mut code, &w, &f.keys, &n)?;
+                    return Ok(Some(text));
+                }
+                return Ok(None);
+            }
+            let found = events(&f, &d)?;
+            match found {
+                Some(all) => {
+                    let text = put_events(&mut code, &w, &all, &n)?;
+                    return Ok(Some(text));
+                }
+                None => {}
+            }
+        }
+        Guard::Custom(_) => {}
+    }
+    Ok(None)
+}

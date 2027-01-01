@@ -1,0 +1,131 @@
+//! Deterministic inputs at every scale up to a limit.
+//!
+//! Uniform draws from a wide range are almost all near its top. Draw the length of a number
+//! first, so that small values, word boundaries and values thousands of bits long all occur.
+//! Constants from the teacher add the neighborhoods where a rare branch is likely.
+
+use learn_failure::Failure;
+
+/// Inclusive endpoints. A missing one is genuinely open.
+#[derive(Copy)]
+pub struct Axis {
+    pub min: Option<BigInt>,
+    pub max: Option<BigInt>,
+}
+
+/// `n` lies between the endpoints that exist.
+pub spec fn on(a: Axis, n: int) -> bool {
+    (match a.min {
+        Some(lo) => lo <= n,
+        None => true,
+    })
+        && (match a.max {
+            Some(hi) => n <= hi,
+            None => true,
+        })
+}
+
+impl Axis {
+    pub fn contains(&self, n: BigInt) -> bool
+        ensures result == on(self, n as int);
+
+    /// Number of values, if finite.
+    pub fn len(&self) -> Option<BigInt>
+        ensures self.min == None || self.max == None ==> result == None;
+
+    pub fn is_empty(&self) -> bool
+        ensures self.min == None || self.max == None ==> !result;
+}
+
+example Axis::contains(Axis { min: Some(-3), max: Some(4) }, 4) == true;
+example Axis::contains(Axis { min: Some(-3), max: None }, -4) != true;
+example Axis::len(Axis { min: Some(-3), max: Some(4) }) == Some(8);
+example Axis::len(Axis { min: None, max: Some(4) }) != Some(8);
+example Axis::is_empty(Axis { min: Some(3), max: Some(2) }) == true;
+example Axis::is_empty(Axis { min: Some(3), max: None }) != true;
+
+/// A stream of rows, one coordinate for each axis. It holds its own copies of the axes and the
+/// anchors, because a field cannot hold a reference.
+pub struct Sampler {
+    pub axes: Vec<Axis>,
+    /// Magnitudes of interest, tried with nearby offsets on every axis.
+    pub anchors: Vec<BigInt>,
+    /// Longest magnitude drawn on an open side.
+    pub bits: u64,
+    pub state: u64,
+}
+
+impl Sampler {
+    /// Streams with different seeds are independent draws. `bits` below 8 counts as 8. A draw
+    /// of more than 2^32 bits, which the Rust crate attempts, is `Error::Limit`.
+    pub fn new(axes: &[Axis], anchors: &[BigInt], bits: u64, seed: u64) -> Result<Sampler, Failure>
+        uses alloc
+        ensures match result {
+            Ok(s) => s.axes.len() == axes.len(),
+            Err(_) => true,
+        }
+        ensures match result {
+            Ok(s) => s.state == seed && s.bits >= 8,
+            Err(_) => true,
+        };
+
+    /// The next row. An axis with exactly one value too few, `max + 1 == min`, is
+    /// `Error::Domain`. The Rust crate divides by zero there.
+    pub fn row(&mut self) -> Result<Vec<BigInt>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.len() == old(self).axes.len(),
+            Err(_) => true,
+        };
+
+    /// Zero, one and minus one moved into the axes, then the lower and the upper endpoints. Rows
+    /// may repeat.
+    pub fn corners(&self) -> Result<Vec<Vec<BigInt>>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.len() == 5,
+            Err(_) => true,
+        };
+}
+
+example Sampler::new([Axis { min: None, max: None }], [], 3, 7) == Ok(
+    Sampler { axes: [Axis { min: None, max: None }], anchors: [], bits: 8, state: 7 },
+);
+example Sampler::new([Axis { min: None, max: None }], [], 3, 7) != Ok(
+    Sampler { axes: [Axis { min: None, max: None }], anchors: [], bits: 3, state: 7 },
+);
+example Sampler::row(
+    Sampler { axes: [], anchors: [], bits: 8, state: 7 } => Sampler {
+        axes: [],
+        anchors: [],
+        bits: 8,
+        state: 7,
+    },
+) == Ok([]);
+example Sampler::row(
+    Sampler { axes: [], anchors: [], bits: 8, state: 7 } => Sampler {
+        axes: [],
+        anchors: [],
+        bits: 8,
+        state: 7,
+    },
+) != Ok([1]);
+example Sampler::corners(
+    Sampler { axes: [Axis { min: Some(1), max: None }], anchors: [], bits: 8, state: 7 },
+) == Ok([[1], [1], [1], [1], [1]]);
+example Sampler::corners(
+    Sampler { axes: [Axis { min: Some(1), max: None }], anchors: [], bits: 8, state: 7 },
+) != Ok([[1]]);
+
+/// The input and its neighbors one step away on each axis.
+pub fn stencil(axes: &[Axis], x: &[BigInt]) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= 1,
+        Err(_) => true,
+    };
+
+example stencil([Axis { min: Some(0), max: None }, Axis { min: None, max: None }], [0, 5]) == Ok(
+    [[0, 5], [1, 5], [0, 4], [0, 6]],
+);
+example stencil([Axis { min: Some(0), max: None }], [0]) != Ok([]);

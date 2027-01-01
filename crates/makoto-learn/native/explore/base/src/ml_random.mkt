@@ -1,0 +1,105 @@
+use ml_vec::{filled, identity};
+
+fn rotate(x: u64, k: u32) -> u64
+    requires 1 <= k && k <= 63
+    ensures result == rotated(x, k)
+{
+    (x <<% k) | (x >> (64 - k))
+}
+
+pub fn split_mix(state: &mut u64) -> u64 {
+    state = state +% 0x9e3779b97f4a7c15;
+    let mut z: u64 = state;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+pub fn seeded(seed: u64) -> Rng {
+    let mut state: u64 = seed;
+    let a = split_mix(&mut state);
+    let b = split_mix(&mut state);
+    let c = split_mix(&mut state);
+    let d = split_mix(&mut state);
+    Rng { a: a, b: b, c: c, d: d }
+}
+
+pub fn next(r: &mut Rng) -> u64 {
+    let out = rotate(r.a +% r.d, 23) +% r.a;
+    let t = r.b <<% 17;
+    r.c = r.c ^ r.a;
+    r.d = r.d ^ r.b;
+    r.b = r.b ^ r.c;
+    r.a = r.a ^ r.d;
+    r.c = r.c ^ t;
+    r.d = rotate(r.d, 45);
+    out
+}
+
+pub fn below(r: &mut Rng, n: u64) -> u64 {
+    // The accepted draws are the multiples of `n` that fit, so each remainder is equally likely.
+    let limit: u64 = u64::MAX - (u64::MAX % n);
+    let mut x = next(&mut r);
+    for tries in 0..128 {
+        if x < limit {
+            break;
+        }
+        x = next(&mut r);
+    }
+    x % n
+}
+
+pub fn shuffle(v: &mut [usize], r: &mut Rng, ghost bound: int) {
+    let n: usize = v.len();
+    if n < 2 {
+        return;
+    }
+    for k in 1..n
+        invariant v.len() == n
+        invariant within(v@, bound)
+        invariant distinct(old(v)@) ==> distinct(v@)
+    {
+        let i: usize = n - k;
+        let pick = below(&mut r, (i as u64) + 1);
+        let j: usize = pick as usize;
+        ghost let before = v@;
+        slice_swap(&mut v, i, j);
+        proof {
+            swapped_within(v@, before, i as int, j as int, bound);
+            if distinct(before) {
+                swapped_distinct(v@, before, i as int, j as int);
+            }
+        }
+    }
+}
+
+pub fn permutation(n: usize, r: &mut Rng) -> Result<Vec<usize>, Error> {
+    let mut v = identity(n)?;
+    shuffle(&mut v, &mut r, n as int);
+    Ok(v)
+}
+
+/// Copy the start of `all` over `out`.
+fn copy_prefix(out: &mut [usize], all: &[usize], ghost bound: int)
+    requires out.len() <= all.len() && distinct(all@) && within(all@, bound)
+    ensures out.len() == old(out).len()
+    ensures within(out@, bound)
+    ensures distinct(out@)
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+        invariant forall |k in 0..i| out[k] == all[k]
+    {
+        out[i] = all[i];
+    }
+    proof {
+        prefix(out@, all@, bound);
+    }
+}
+
+pub fn sample(n: usize, count: usize, r: &mut Rng) -> Result<Vec<usize>, Error> {
+    let all = permutation(n, &mut r)?;
+    let mut v = filled(count, 0usize)?;
+    copy_prefix(&mut v, &all, n as int);
+    Ok(v)
+}

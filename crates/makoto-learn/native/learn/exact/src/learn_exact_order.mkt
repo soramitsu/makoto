@@ -1,0 +1,167 @@
+use learn_exact_grid::cell;
+use learn_failure::{made, plain, put};
+use ml_error::Error;
+
+#[derive(Copy)]
+struct Item {
+    key: BigInt,
+    at: usize,
+}
+
+/// Merge the sorted parts before and after `middle`. Of equal keys, the earlier part goes first.
+fn merge(from: &[Item], middle: usize, to: &mut [Item])
+    requires from.len() == to.len() && middle <= from.len()
+{
+    let mut a: usize = 0;
+    let mut b: usize = middle;
+    for k in 0..to.len()
+        invariant a <= middle && middle <= b && b <= from.len()
+        invariant a + (b - middle) == k
+    {
+        let later: bool = if a == middle {
+            true
+        } else if b == from.len() {
+            false
+        } else {
+            from[b].key < from[a].key
+        };
+        if later {
+            to[k] = from[b];
+            b = b + 1;
+        } else {
+            to[k] = from[a];
+            a = a + 1;
+        }
+    }
+}
+
+fn copy(from: &[Item], to: &mut [Item])
+    requires from.len() == to.len()
+{
+    for k in 0..to.len() {
+        to[k] = from[k];
+    }
+}
+
+fn sort(items: &mut [Item], spare: &mut [Item])
+    requires items.len() == spare.len()
+    decreases items.len()
+{
+    let n: usize = items.len();
+    if n < 2 {
+        return;
+    }
+    let half: usize = n / 2;
+    sort(&mut items[0..half], &mut spare[0..half]);
+    sort(&mut items[half..n], &mut spare[half..n]);
+    merge(&items, half, &mut spare);
+    copy(&spare, &mut items);
+}
+
+pub fn sorted(order: &[usize], keys: &[BigInt]) -> Result<Vec<usize>, Failure> {
+    let mut items = made(order.len(), Item { key: 0, at: 0 })?;
+    for i in 0..order.len()
+        invariant items.len() == order.len()
+    {
+        if order[i] >= keys.len() {
+            return Err(plain(Error::Shape));
+        }
+        items[i] = Item { key: keys[order[i]], at: order[i] };
+    }
+    arranged(items)
+}
+
+/// The positions of the items, sorted by their keys.
+fn arranged(given: Vec<Item>) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == given.len(),
+        Err(_) => true,
+    }
+{
+    let mut items = given;
+    let mut spare = made(items.len(), Item { key: 0, at: 0 })?;
+    sort(&mut items, &mut spare);
+    let mut out = made(items.len(), 0usize)?;
+    for i in 0..out.len()
+        invariant out.len() == items.len()
+    {
+        out[i] = items[i].at;
+    }
+    Ok(out)
+}
+
+pub fn ranking(keys: &[BigInt]) -> Result<Vec<usize>, Failure> {
+    let mut items = made(keys.len(), Item { key: 0, at: 0 })?;
+    for i in 0..keys.len()
+        invariant items.len() == keys.len()
+    {
+        items[i] = Item { key: keys[i], at: i };
+    }
+    arranged(items)
+}
+
+/// The different keys of sorted items.
+fn changes(items: &[Item]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= items.len(),
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..items.len()
+        invariant out.len() <= i
+    {
+        if i == 0 || items[i].key != items[i - 1].key {
+            put(&mut out, items[i].key)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The cells in column `j` of some rows.
+fn read(g: &Grid, rows: &[usize], j: usize) -> Result<Vec<Item>, Failure>
+    uses alloc
+    requires full(g)
+{
+    let mut items: Vec<Item> = vec_new();
+    for k in 0..rows.len() {
+        if rows[k] >= g.rows || j >= g.cols {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut items, Item { key: cell(&g, rows[k], j), at: 0 })?;
+    }
+    Ok(items)
+}
+
+pub fn levels(g: &Grid, rows: &[usize], j: usize) -> Result<Vec<BigInt>, Failure> {
+    let mut items = read(&g, &rows, j)?;
+    let mut spare = made(items.len(), Item { key: 0, at: 0 })?;
+    sort(&mut items, &mut spare);
+    let out = changes(&items)?;
+    if out.len() > rows.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(out)
+}
+
+pub fn ends(values: &[BigInt]) -> (BigInt, BigInt) {
+    if values.len() == 0 {
+        return (0, 0);
+    }
+    let mut low: BigInt = values[0];
+    let mut high: BigInt = values[0];
+    for i in 0..values.len()
+        invariant low <= high
+        invariant forall |k in 0..i| low <= values[k] && values[k] <= high
+    {
+        if values[i] < low {
+            low = values[i];
+        }
+        if values[i] > high {
+            high = values[i];
+        }
+    }
+    (low, high)
+}

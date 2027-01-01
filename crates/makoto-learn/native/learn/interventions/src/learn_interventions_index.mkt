@@ -1,0 +1,135 @@
+use learn_failure::{join, made, put};
+
+impl Index {
+    pub fn new() -> Index {
+        Index { words: vec_new(), ends: vec_new(), slots: vec_new() }
+    }
+
+    pub fn find(&self, key: &[u64]) -> Option<usize> {
+        let at = probe(&self.words, &self.ends, &self.slots, &key);
+        if at >= self.slots.len() || self.slots[at] == 0 {
+            return None;
+        }
+        let i: usize = self.slots[at] - 1;
+        if i < self.ends.len() { Some(i) } else { None }
+    }
+
+    pub fn insert(&mut self, key: &[u64]) -> Result<Slot, Failure> {
+        // At most half of the slots are in use, so a search meets an unused one early.
+        if self.ends.len() >= self.slots.len() / 2 {
+            let mut wider = made(larger(self.slots.len()), 0usize)?;
+            rehash(&self.words, &self.ends, &mut wider);
+            self.slots = wider;
+        }
+        let at = probe(&self.words, &self.ends, &self.slots, &key);
+        if at < self.slots.len() && self.slots[at] > 0 {
+            let i: usize = self.slots[at] - 1;
+            if i < self.ends.len() {
+                return Ok(Slot::Found(i));
+            }
+        }
+        join(&mut self.words, &key)?;
+        let end: usize = self.words.len();
+        put(&mut self.ends, end)?;
+        let n: usize = self.ends.len();
+        occupy(&mut self.slots, at, n);
+        Ok(Slot::Added(n - 1))
+    }
+
+    pub fn word(&self, i: usize, k: usize) -> u64 {
+        if i >= self.ends.len() {
+            return 0;
+        }
+        let start: usize = begin(&self.ends, i);
+        let end: usize = self.ends[i];
+        if start > end || end > self.words.len() || k >= end - start {
+            return 0;
+        }
+        self.words[start + k]
+    }
+}
+
+fn larger(n: usize) -> usize {
+    if n < 8 {
+        return 16;
+    }
+    if n > usize::MAX / 4 { n } else { n * 4 }
+}
+
+fn occupy(slots: &mut [usize], at: usize, x: usize) {
+    if at < slots.len() {
+        slots[at] = x;
+    }
+}
+
+fn begin(ends: &[usize], i: usize) -> usize
+    requires i < ends.len()
+{
+    if i == 0 { 0 } else { ends[i - 1] }
+}
+
+fn hash(key: &[u64]) -> u64 {
+    let mut h: u64 = 0x243f6a8885a308d3;
+    for i in 0..key.len() {
+        h = (h ^ key[i]) *% 0x9e3779b97f4a7c15;
+        h = h ^ (h >> 32);
+    }
+    h
+}
+
+/// Whether sequence `i` equals `key`.
+fn holds(words: &[u64], ends: &[usize], i: usize, key: &[u64]) -> bool {
+    if i >= ends.len() {
+        return false;
+    }
+    let start: usize = begin(&ends, i);
+    let end: usize = ends[i];
+    if start > end || end > words.len() || end - start != key.len() {
+        return false;
+    }
+    for k in 0..key.len() {
+        if words[start + k] != key[k] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The slot that holds `key`, or the first unused one on its path.
+fn probe(words: &[u64], ends: &[usize], slots: &[usize], key: &[u64]) -> usize {
+    let n: usize = slots.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut at: usize = (hash(&key) % (n as u64)) as usize;
+    for tries in 0..n
+        invariant at < n
+    {
+        if slots[at] == 0 || holds(&words, &ends, slots[at] - 1, &key) {
+            return at;
+        }
+        at = if at + 1 < n { at + 1 } else { 0 };
+    }
+    n
+}
+
+/// Enter every sequence in an empty table.
+fn rehash(words: &[u64], ends: &[usize], slots: &mut [usize]) {
+    let n: usize = slots.len();
+    for i in 0..ends.len() {
+        let start: usize = begin(&ends, i);
+        let end: usize = ends[i];
+        if n > 0 && start <= end && end <= words.len() {
+            let mut at: usize = (hash(&words[start..end]) % (n as u64)) as usize;
+            for tries in 0..n
+                invariant at < n
+            {
+                if slots[at] == 0 {
+                    slots[at] = i + 1;
+                    break;
+                }
+                at = if at + 1 < n { at + 1 } else { 0 };
+            }
+        }
+    }
+}

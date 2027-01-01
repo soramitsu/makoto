@@ -1,6 +1,6 @@
 # Atomic decoder trials
 
-The [closure reader](../closure_execution.py) runs this package in four modes.
+The [closure reader](../closure_execution.sh) runs this package in four modes.
 
 * `corpus` emits the case list followed by the calls, schedule and initial
   memory in insertion order. There are 256 scalar trials and eight paired

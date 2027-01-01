@@ -1,0 +1,278 @@
+// Checks of `ml_model_smooth`.
+//
+// The program prints small problems with everything that the package says about them, and
+// `verify.py` computes the same from the definitions, in fractions or with 60 digits. With a
+// directory as its argument it goes on to larger problems and to the trials of planted curves.
+// With three arguments, `bench KIND ROWS`, it fits one curve, for measuring the time.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_log;
+mod ml_matrix_cells;
+mod ml_model_band;
+mod ml_model_choice;
+mod ml_model_isotonic;
+mod ml_model_local;
+mod ml_model_local_tree;
+mod ml_model_local_window;
+mod ml_model_penalized;
+mod ml_model_penalized_system;
+mod ml_model_points;
+mod ml_model_segments;
+mod ml_model_smooth;
+mod ml_model_smooth_pass;
+mod ml_model_smooth_piece;
+mod ml_model_tune;
+mod ml_normal;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_lowess;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod smooth_bench;
+mod smooth_data;
+mod smooth_show;
+mod smooth_trials;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_model_choice::Smoothing;
+use ml_model_isotonic::Direction;
+use ml_model_local::{LocalKernel, Width};
+use ml_real::{INFINITY, NAN};
+use ml_vec::push;
+use smooth_bench::bench;
+use smooth_data::{Data, SHAPES, drawn};
+use smooth_trials::{bias, coverage};
+use smooth_show::{show_data, show_isotonic, show_local, show_penalized, show_spline};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let mut second = [0u8; 1024];
+    let mut third = [0u8; 1024];
+    let more = os_arg(2, &mut second);
+    let last = os_arg(3, &mut third);
+    let done = if more > 0 && last > 0 {
+        bench(number(&second), number(&third), 0.2)
+    } else {
+        all(&mut r, length > 0, if more > 0 { number(&second) } else { 40 })
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The number that the digits at the start of `text` stand for.
+fn number(text: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..text.len() {
+        if text[i] < 48 || text[i] > 57 {
+            break;
+        }
+        n = n *% 10 +% (text[i] - 48) as usize;
+    }
+    n
+}
+
+fn all(r: &mut Report, full: bool, runs: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    small(4, 0, 3)?;
+    if full {
+        small(9, 1000, 1)?;
+        small(17, 2000, 1)?;
+        small(24, 3000, 1)?;
+        large()?;
+        // Few runs show that the trials work. The numbers of the README need 400.
+        if runs < 100 {
+            let one = [0.2];
+            coverage(runs, &one)?;
+            bias(runs, &one)?;
+        } else {
+            let three = [0.05, 0.2, 0.8];
+            coverage(runs, &three)?;
+            let two = [0.1, 0.4];
+            bias(runs, &two)?;
+        }
+    }
+    r.expect("the end is reached", true);
+    Ok(())
+}
+
+/// Problems of `n` rows in every arrangement, numbered from `first` on. Every `step`-th
+/// arrangement is used.
+fn small(n: usize, first: usize, step: usize) -> Result<(), Error>
+    uses io, alloc
+    requires step > 0
+{
+    for shape in 0..SHAPES {
+        if shape % step == 0 {
+            for weighing in 0..3usize {
+                let id = first +% 10 *% shape +% weighing;
+                let d = drawn(n, shape, weighing, id as u64)?;
+                show_data(id, &d)?;
+                let places = places_of(&d.xs)?;
+                splines(id, &d, &places)?;
+                penalized(id, &d, &places)?;
+                locals(id, &d, &places)?;
+                show_isotonic(id, &d, Direction::Rising)?;
+                show_isotonic(id, &d, Direction::Falling)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Problems with many rows, where the passes over all knots, the tree of the local polynomials and
+/// the default penalized spline are at work.
+fn large() -> Result<(), Error>
+    uses io, alloc
+{
+    let one = drawn(3000, 1, 1, 77)?;
+    show_data(9000, &one)?;
+    let few = [0.123, 0.5];
+    show_spline(9000, &one, Smoothing::Likelihood, &few)?;
+    show_spline(9000, &one, Smoothing::Penalty(1e-9), &few)?;
+    show_spline(9000, &one, Smoothing::Penalty(1e4), &few)?;
+    let two = drawn(700, 2, 1, 78)?;
+    show_data(9001, &two)?;
+    show_penalized(9001, &two, ml_model_penalized::defaults(), &few)?;
+    let flat = LocalKernel::Epanechnikov;
+    let round = LocalKernel::Biweight;
+    show_local(9001, &two, local(0, flat, Width::Fixed(0.4)), &few, 50)?;
+    show_local(9001, &two, local(1, flat, Width::Fixed(0.3)), &few, 50)?;
+    show_local(9001, &two, local(2, flat, Width::Fixed(2.0)), &few, 50)?;
+    show_local(9001, &two, local(1, round, Width::LeaveOneOut), &few, 50)?;
+    show_local(9001, &two, local(2, round, Width::Fixed(0.5)), &few, 50)
+}
+
+/// Places between, on and beyond the predictors.
+fn places_of(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..xs.len() {
+        if xs[i] < low {
+            low = xs[i];
+        }
+        if xs[i] > high {
+            high = xs[i];
+        }
+    }
+    let range = high - low;
+    push(&mut out, low - 0.25 * range)?;
+    push(&mut out, low)?;
+    push(&mut out, low + 0.01 * range)?;
+    push(&mut out, low + 0.37 * range)?;
+    push(&mut out, low + 0.5 * range)?;
+    push(&mut out, low + 0.93 * range)?;
+    push(&mut out, high)?;
+    push(&mut out, high + 0.5 * range)?;
+    if xs.len() > 2 {
+        push(&mut out, xs[2])?;
+    }
+    Ok(out)
+}
+
+fn splines(id: usize, d: &Data, places: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    show_spline(id, &d, Smoothing::Penalty(0.0), &places)?;
+    show_spline(id, &d, Smoothing::Penalty(INFINITY), &places)?;
+    show_spline(id, &d, Smoothing::Penalty(0.001), &places)?;
+    show_spline(id, &d, Smoothing::Freedom(2.25), &places)?;
+    show_spline(id, &d, Smoothing::Freedom(3.5), &places)?;
+    show_spline(id, &d, Smoothing::Generalized, &places)?;
+    show_spline(id, &d, Smoothing::LeaveOneOut, &places)?;
+    show_spline(id, &d, Smoothing::Likelihood, &places)
+}
+
+fn options(
+    segments: usize,
+    degree: usize,
+    order: usize,
+    choice: Smoothing,
+) -> ml_model_penalized::Options {
+    ml_model_penalized::Options { segments: segments, degree: degree, order: order, choice: choice }
+}
+
+fn penalized(id: usize, d: &Data, places: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    show_penalized(id, &d, options(5, 3, 2, Smoothing::Penalty(0.01)), &places)?;
+    show_penalized(id, &d, options(8, 3, 2, Smoothing::Penalty(INFINITY)), &places)?;
+    show_penalized(id, &d, options(7, 3, 2, Smoothing::Penalty(0.0)), &places)?;
+    show_penalized(id, &d, options(1, 1, 1, Smoothing::Penalty(1.0)), &places)?;
+    show_penalized(id, &d, options(9, 1, 1, Smoothing::Penalty(3.0)), &places)?;
+    show_penalized(id, &d, options(7, 2, 1, Smoothing::Freedom(2.5)), &places)?;
+    show_penalized(id, &d, options(6, 5, 3, Smoothing::Penalty(100.0)), &places)?;
+    show_penalized(id, &d, options(4, 4, 5, Smoothing::Penalty(1.0)), &places)?;
+    show_penalized(id, &d, options(12, 3, 2, Smoothing::Generalized), &places)?;
+    show_penalized(id, &d, options(12, 3, 2, Smoothing::LeaveOneOut), &places)?;
+    show_penalized(id, &d, options(12, 3, 2, Smoothing::Likelihood), &places)?;
+    show_penalized(id, &d, options(9, 3, 3, Smoothing::Likelihood), &places)
+}
+
+fn local(degree: usize, kernel: LocalKernel, width: Width) -> ml_model_local::Options {
+    ml_model_local::Options { degree: degree, kernel: kernel, width: width }
+}
+
+fn range_of(xs: &[f64]) -> f64 {
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..xs.len() {
+        if xs[i] < low {
+            low = xs[i];
+        }
+        if xs[i] > high {
+            high = xs[i];
+        }
+    }
+    high - low
+}
+
+fn locals(id: usize, d: &Data, places: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    let r = range_of(&d.xs);
+    let flat = LocalKernel::Epanechnikov;
+    let round = LocalKernel::Biweight;
+    show_local(id, &d, local(0, flat, Width::Fixed(0.3 * r)), &places, 1)?;
+    show_local(id, &d, local(1, flat, Width::Fixed(0.55 * r)), &places, 1)?;
+    show_local(id, &d, local(2, flat, Width::Fixed(1.5 * r)), &places, 1)?;
+    show_local(id, &d, local(1, round, Width::Fixed(0.4 * r)), &places, 1)?;
+    show_local(id, &d, local(2, round, Width::Fixed(0.8 * r)), &places, 1)?;
+    show_local(id, &d, local(2, round, Width::Fixed(1e-9 * r)), &places, 1)?;
+    show_local(id, &d, local(1, flat, Width::Fixed(INFINITY)), &places, 1)?;
+    show_local(id, &d, local(0, flat, Width::Freedom(2.5)), &places, 1)?;
+    show_local(id, &d, local(1, round, Width::Freedom(3.0)), &places, 1)?;
+    show_local(id, &d, local(1, flat, Width::LeaveOneOut), &places, 1)?;
+    show_local(id, &d, local(2, round, Width::LeaveOneOut), &places, 1)?;
+    show_local(id, &d, local(1, flat, Width::Generalized), &places, 1)
+}

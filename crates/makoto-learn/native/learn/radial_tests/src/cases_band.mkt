@@ -1,0 +1,428 @@
+use learn_failure::{hushed, made, put};
+use cases::{Table, band_outcome, below, next, numbers, pair, places, power, ranges, signed, square};
+use learn_radial_frontier::share;
+use learn_radial_subunit::{
+    MAX_BAND_PROBES,
+    MAX_CLIPPED_PROBES,
+    clipped_order,
+    probe_subunit,
+    probe_subunit_with_order,
+    subunit_order,
+};
+use learn_sample::Bounds;
+
+fn muted(done: Result<(), Failure>) -> Result<(), Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn listed(out: &mut Buffer, order: &[u16])
+    uses alloc
+{
+    let mut own = Buffer::new();
+    for i in 0..order.len() {
+        own.text(" ");
+        own.uint(order[i] as u64);
+    }
+    cases::text(&mut out, &own.data);
+}
+
+fn all_orders(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses alloc
+{
+    out.text("limits ");
+    out.uint(MAX_BAND_PROBES as u64);
+    out.text(" ");
+    out.uint(MAX_CLIPPED_PROBES as u64);
+    out.text("\n");
+    for i in 0..count {
+        let dx = below(&mut state, 256);
+        let dy = below(&mut state, 256);
+        let order = subunit_order([dx as u8, dy as u8], usize::MAX)?;
+        out.text("order ");
+        out.uint(i);
+        out.text(" ");
+        out.uint(dx);
+        out.text(" ");
+        out.uint(dy);
+        out.text(":");
+        listed(&mut out, &order);
+        out.text("\n");
+    }
+    let clipped = clipped_order(usize::MAX)?;
+    out.text("clipped:");
+    listed(&mut out, &clipped);
+    out.text("\n");
+    Ok(())
+}
+
+pub fn orders(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    if count == 0 {
+        return Ok(());
+    }
+    let done = all_orders(&mut out, &mut state, count);
+    muted(done)
+}
+
+/// A gap from the numbers that a case draws.
+fn gap(odd: bool, wide: u64, a: u64, b: u64) -> (u64, u64)
+    requires wide >= 2
+{
+    if !odd {
+        return (1 +% ((a <<% 31) | b) % (wide - 1), wide);
+    }
+    // whole * span = part * 2^20 + few
+    let whole: u64 = 2 * (a % 524288) + 1;
+    let few: u64 = 1 + b % 40;
+    let mut inverse: u64 = whole;
+    for _ in 0..5 {
+        inverse = inverse *% (2u64 -% whole *% inverse);
+    }
+    let rest: u64 = few *% inverse % 1048576;
+    let span: u64 = (wide >> 20) *% 1048576 +% rest +% 1048576;
+    let product: u128 = (whole as u128) *% (span as u128) -% (few as u128);
+    ((product / 1048576) as% u64, span)
+}
+
+/// Whether `s` is above the whole number that the exact quotient reaches.
+fn above(s: u64, part: u64, span: u64) -> bool {
+    if span == 0 {
+        return false;
+    }
+    let exact: u128 = (part as u128) *% 1048576 / (span as u128);
+    let least: u128 = if exact < 1 { 1 } else { exact };
+    (s as u128) > least
+}
+
+fn all_shares(out: &mut Buffer, state: &mut u64, blocks: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..blocks {
+        let mut found: Vec<usize> = vec_new();
+        let mut up: u64 = 0;
+        for _ in 0..1000 {
+            let bits = below(&mut state, 30);
+            let high = next(&mut state);
+            let low = next(&mut state);
+            let wide: u64 = (((high >> (bits as u32)) <<% 19) | (low >> 12)) % 9007199254740992 + 2;
+            let a = next(&mut state);
+            let b = next(&mut state);
+            let (part, span) = gap(i % 2 == 1, wide, a, b);
+            let s: u64 = share(part, span);
+            if above(s, part, span) {
+                up = up +% 1;
+            }
+            put(&mut found, s as usize)?;
+        }
+        out.text("share ");
+        out.uint(i);
+        out.text(":");
+        numbers(&mut out, &found);
+        out.text(" ");
+        out.uint(up);
+        out.text("\n");
+    }
+    Ok(())
+}
+
+pub fn shares(out: &mut Buffer, state: &mut u64, blocks: u64) -> Result<(), Failure> {
+    let done = all_shares(&mut out, &mut state, blocks);
+    muted(done)
+}
+
+/// The parameters of a thin band and what lies beside it. Kind 0 has a second band, 1 a wrong
+/// label now and then, 2 is a disk, 3 is constant, 4 has three labels, and the others are
+/// single thin bands.
+#[derive(Copy)]
+struct Thin {
+    kind: u64,
+    x: i64,
+    y: i64,
+    half: u64,
+    lo: i64,
+    hi: i64,
+    far: i64,
+    beyond: i64,
+}
+
+fn thin_label(t: Thin, place: usize) -> i64 {
+    let dx: i64 = ((place % 256) as i64) -% t.x;
+    let dy: i64 = ((place / 256 % 256) as i64) -% t.y;
+    let u: i64 = power(dx, t.half) +% power(dy, t.half);
+    let thin: bool = t.lo < u && u <= t.hi;
+    let inside: bool = match t.kind {
+        0 => thin || (t.far < u && u <= t.beyond),
+        1 => thin != (place % 199 == 0),
+        2 => u <= t.hi,
+        3 => false,
+        _ => thin,
+    };
+    if inside { -6 } else if t.kind == 4 && u > t.beyond { 2 } else { 1 }
+}
+
+/// `floor(t^degree / scale^degree)`.
+fn level(t: u64, scale: u64, half: u64) -> i64 {
+    let mut top: u128 = 1;
+    let mut unit: u128 = 1;
+    for _ in 0..2 * (half % 3) + 2 {
+        top = top *% (t as u128);
+        unit = unit *% (scale as u128);
+    }
+    if unit == 0 { 0 } else { (top / unit) as% i64 }
+}
+
+fn thin(state: &mut u64) -> (Thin, u64) {
+    let kind = below(&mut state, 16);
+    let x = below(&mut state, 256);
+    let y = below(&mut state, 256);
+    let half = below(&mut state, 3);
+    let fine = below(&mut state, 2);
+    let scale: u64 = if fine == 0 { 4 } else { 16 };
+    let more = below(&mut state, 120 * scale);
+    let outer: u64 = scale + more;
+    let narrow = below(&mut state, 2);
+    let width: u64 = if narrow == 0 { scale / 4 } else { scale / 2 };
+    let t = Thin {
+        kind: kind,
+        x: x as i64,
+        y: y as i64,
+        half: half,
+        lo: level(outer - width, scale, half),
+        hi: level(outer, scale, half),
+        far: level(outer + 4 * scale, scale, half),
+        beyond: level(outer + 5 * scale, scale, half),
+    };
+    (t, scale)
+}
+
+/// The first place on the band, or 0.
+fn first_inside(t: Thin) -> usize {
+    for p in 0..65536usize {
+        if thin_label(t, p) == -6 {
+            return p;
+        }
+    }
+    0
+}
+
+/// `start` and then every other place from 0 up, `count` in all.
+fn planned(start: usize, count: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut out = made(1, (start % 65536) as u16)?;
+    for p in 0..65536usize {
+        if p != start && out.len() < count {
+            put(&mut out, p as u16)?;
+        }
+    }
+    Ok(out)
+}
+
+fn thin_labels(t: Thin, place: &[usize], flip: bool) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut labels: Vec<i64> = vec_new();
+    for j in 0..place.len() {
+        let y: i64 = thin_label(t, place[j]);
+        put(&mut labels, if flip { 5i64 -% y } else { y })?;
+    }
+    Ok(labels)
+}
+
+fn band(out: &mut Buffer, state: &mut u64, i: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let left = signed(&mut state, 300);
+    let top = signed(&mut state, 300);
+    let s = below(&mut state, 32768);
+    let first = below(&mut state, 65536);
+    let rows = square([left, top], 65536, 2 * s + 1, first)?;
+    let place = places(65536, 2 * s + 1, first)?;
+    let drawn = thin(&mut state);
+    let (t, scale) = drawn;
+    let flip = below(&mut state, 2);
+    let way = below(&mut state, 4);
+    let dx = below(&mut state, 256);
+    let dy = below(&mut state, 256);
+    let more = below(&mut state, 700);
+    let budget: usize = 2 + (more as usize);
+    let labels = thin_labels(t, &place, flip == 1)?;
+    let mut teacher = Table {
+        cells: labels,
+        width: 1,
+        stop: usize::MAX,
+        counting: false,
+        asked: 0,
+    };
+    let inputs = ranges(left, left + 255, top, top + 255);
+    out.text("band ");
+    out.uint(i);
+    out.text(" ");
+    out.uint(t.kind);
+    out.text(" ");
+    out.uint(2u64 *% t.half +% 2);
+    out.text(" ");
+    out.uint(scale);
+    out.text(" ");
+    out.uint(way);
+    out.text(" ");
+    out.uint(2 + more);
+    out.text(": ");
+    if way == 0 {
+        let found = probe_subunit(&rows, &inputs, budget, &mut teacher);
+        band_outcome(&mut out, &found);
+        return Ok(());
+    }
+    let order = if way == 1 {
+        subunit_order([dx as u8, dy as u8], usize::MAX)?
+    } else if way == 2 {
+        clipped_order(usize::MAX)?
+    } else {
+        planned(first_inside(t), budget)?
+    };
+    let found = probe_subunit_with_order(&rows, &inputs, budget, &order, &mut teacher);
+    band_outcome(&mut out, &found);
+    Ok(())
+}
+
+fn all_bands(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..count {
+        band(&mut out, &mut state, i)?;
+    }
+    Ok(())
+}
+
+pub fn bands(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = all_bands(&mut out, &mut state, count);
+    muted(done)
+}
+
+/// One search along the order of the library, or along `order` when it is given. The teacher
+/// gives `width` zeros per row.
+fn case(
+    out: &mut Buffer,
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    order: Option<Vec<u16>>,
+    width: usize,
+    stop: usize,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut teacher = Table {
+        cells: made(65536, 0i64)?,
+        width: width,
+        stop: stop,
+        counting: false,
+        asked: 0,
+    };
+    match order {
+        Some(o) => {
+            let found = probe_subunit_with_order(&rows, &inputs, budget, &o, &mut teacher);
+            band_outcome(&mut out, &found);
+        }
+        None => {
+            let found = probe_subunit(&rows, &inputs, budget, &mut teacher);
+            band_outcome(&mut out, &found);
+        }
+    }
+    Ok(())
+}
+
+fn three(a: u16, b: u16, c: u16) -> Result<Option<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut v = made(1, a)?;
+    put(&mut v, b)?;
+    put(&mut v, c)?;
+    Ok(Some(v))
+}
+
+fn order_refusals(out: &mut Buffer, rows: &[Vec<i64>]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let whole = ranges(0, 255, 0, 255);
+    let any: usize = usize::MAX;
+    let one: [Bounds; 1] = [whole[0]];
+    case(&mut out, &rows, &one, 2, None, 1, any)?;
+    let wide = ranges(0, 256, 0, 255);
+    case(&mut out, &rows, &wide, 2, None, 1, any)?;
+    case(&mut out, &rows, &whole, 0, None, 1, any)?;
+    case(&mut out, &rows, &whole, 1, None, 1, any)?;
+    case(&mut out, &rows, &whole, MAX_BAND_PROBES + 1, None, 1, any)?;
+    let mut short = made(1, 1u16)?;
+    put(&mut short, 2)?;
+    case(&mut out, &rows, &whole, 3, Some(short), 1, any)?;
+    case(&mut out, &rows, &whole, 2, Some(vec_new()), 1, any)?;
+    case(&mut out, &rows, &whole, 3, three(1, 2, 1)?, 1, any)?;
+    case(&mut out, &rows, &whole, 2, three(1, 2, 1)?, 1, any)?;
+    let clipped = clipped_order(any)?;
+    case(&mut out, &rows, &whole, MAX_CLIPPED_PROBES + 1, Some(clipped), 1, any)?;
+    let mut long: Vec<u16> = vec_new();
+    for i in 0..65537u32 {
+        put(&mut long, (i % 65536) as u16)?;
+    }
+    case(&mut out, &rows, &whole, 2, Some(long), 1, any)?;
+    Ok(())
+}
+
+fn row_refusals(out: &mut Buffer, rows: &mut Vec<Vec<i64>>) -> Result<(), Failure>
+    uses io, alloc
+{
+    let whole = ranges(0, 255, 0, 255);
+    let any: usize = usize::MAX;
+    if rows.len() < 2 {
+        return Ok(());
+    }
+    case(&mut out, &rows[1..rows.len()], &whole, 2, None, 1, any)?;
+    let short = ranges(0, 254, 0, 255);
+    case(&mut out, &rows, &short, 2, None, 1, any)?;
+    let moved = ranges(1, 256, 0, 255);
+    case(&mut out, &rows, &moved, 2, None, 1, any)?;
+    case(&mut out, &rows, &whole, 2, None, 2, any)?;
+    case(&mut out, &rows, &whole, 2, None, 0, any)?;
+    case(&mut out, &rows, &whole, 2, None, 1, 0)?;
+    let mut counter = Table { cells: vec_new(), width: 1, stop: any, counting: true, asked: 0 };
+    let found = probe_subunit(&rows, &whole, 4, &mut counter);
+    band_outcome(&mut out, &found);
+    if rows.len() > 0 {
+        rows[0] = pair(1, 0)?;
+    }
+    case(&mut out, &rows, &whole, 2, None, 1, any)?;
+    if rows.len() > 0 {
+        rows[0] = pair(-1, 0)?;
+    }
+    case(&mut out, &rows, &whole, 2, None, 1, any)?;
+    if rows.len() > 0 {
+        rows[0] = made(1, 0i64)?;
+    }
+    case(&mut out, &rows, &whole, 2, None, 1, any)?;
+    Ok(())
+}
+
+fn all_refusals(out: &mut Buffer) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows = square([0, 0], 65536, 1, 0)?;
+    order_refusals(&mut out, &rows)?;
+    row_refusals(&mut out, &mut rows)?;
+    Ok(())
+}
+
+pub fn band_refusals(out: &mut Buffer, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    let done = all_refusals(&mut out);
+    muted(done)
+}

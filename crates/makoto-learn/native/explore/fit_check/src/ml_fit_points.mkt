@@ -1,0 +1,58 @@
+use ml_fit_law::{cdf, quantile};
+use ml_stats_order::sorted;
+use ml_vec::push;
+
+fn empty() -> Points {
+    Points { expected: vec_new(), seen: vec_new(), low: vec_new(), high: vec_new() }
+}
+
+fn checked(f: &Fit, level: f64) -> Result<(), Error> {
+    if level > 0.0 && level < 1.0 && f.estimates[0] == f.estimates[0] {
+        Ok(())
+    } else {
+        Err(Error::Domain)
+    }
+}
+
+/// The probabilities between which the `i`-th of `n` ordered uniform numbers lies.
+fn band(i: usize, n: usize, level: f64) -> [f64; 2] {
+    let a = i as% f64 + 1.0;
+    let b = n as% f64 - i as% f64;
+    let out = 0.5 * (1.0 - level);
+    [ml_beta_distribution::quantile(out, a, b), ml_beta_distribution::sf_quantile(out, a, b)]
+}
+
+pub fn quantile_points(f: &Fit, xs: &[f64], level: f64) -> Result<Points, Error> {
+    checked(&f, level)?;
+    let s = sorted(&xs)?;
+    let n = s.len();
+    let mut p = empty();
+    for i in 0..n {
+        if i < s.len() {
+            let b = band(i, n, level);
+            let at = (i as% f64 + 0.5) / (n as% f64);
+            push(&mut p.expected, quantile(f.family, f.estimates, at))?;
+            push(&mut p.seen, s[i])?;
+            push(&mut p.low, quantile(f.family, f.estimates, b[0]))?;
+            push(&mut p.high, quantile(f.family, f.estimates, b[1]))?;
+        }
+    }
+    Ok(p)
+}
+
+pub fn probability_points(f: &Fit, xs: &[f64], level: f64) -> Result<Points, Error> {
+    checked(&f, level)?;
+    let s = sorted(&xs)?;
+    let n = s.len();
+    let mut p = empty();
+    for i in 0..n {
+        if i < s.len() {
+            let b = band(i, n, level);
+            push(&mut p.expected, (i as% f64 + 0.5) / (n as% f64))?;
+            push(&mut p.seen, cdf(f.family, f.estimates, s[i]))?;
+            push(&mut p.low, b[0])?;
+            push(&mut p.high, b[1])?;
+        }
+    }
+    Ok(p)
+}

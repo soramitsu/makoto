@@ -1,0 +1,128 @@
+use learn_minimize_big_envelope::Interval;
+use learn_minimize_big_line::{Line, drawn};
+use learn_minimize_big_run::{Run, astray, idle, single};
+use learn_minimize_big_knots::Knot;
+use learn_minimize_big_shared::Halt;
+use learn_minimize_big_types::{Constant, Objective};
+
+/// A change of one coordinate.
+#[derive(Copy)]
+pub struct Move {
+    pub axis: usize,
+    pub size: BigInt,
+}
+
+/// A line `base + t * dir` with the measurements known to lie on it.
+pub struct Path {
+    pub base: Vec<BigInt>,
+    pub dir: Vec<Move>,
+    pub line: Line,
+}
+
+/// The line of `run::single`, for examples.
+pub spec fn still() -> Path {
+    Path { base: [0], dir: [Move { axis: 0, size: 1 }], line: drawn([Knot { t: 0, y: 5 }], 1, 0) }
+}
+
+/// A line without a direction, for examples.
+pub spec fn stuck() -> Path {
+    Path { base: [], dir: [], line: drawn([], 1, 0) }
+}
+
+/// The input at position `t`.
+pub fn place(base: &[BigInt], dir: &[Move], t: BigInt) -> Result<Vec<BigInt>, Halt>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == base.len(),
+        Err(_) => true,
+    };
+
+example place([5, 6], [Move { axis: 1, size: 2 }], 4) == Ok([5, 14]);
+example place([5, 6], [Move { axis: 1, size: 2 }], 4) != Ok([]);
+
+/// Add `d` to coordinate `j`.
+pub fn raise(x: &mut Vec<BigInt>, j: usize, d: BigInt) -> Result<(), Halt>
+    ensures x.len() == old(x).len();
+
+example raise([5, 6] => [5, 9], 1, 3) == Ok(());
+example raise([5, 6] => [5], 1, 3) != Ok(());
+
+/// The coordinate that a line along one axis moves.
+pub fn axis_of(p: &Path) -> Result<usize, Halt>
+    ensures p.dir.len() == 0 ==> is_err(result);
+
+example axis_of(still()) == Ok(0);
+example axis_of(stuck()) != Ok(0);
+
+/// The value to extrapolate toward. Without history, the target or zero supplies the scale. Later
+/// passes hope for a fraction of the last improvement.
+pub fn level(r: &Run) -> Result<BigInt, Halt>
+    ensures r.gain == None && r.target == None ==> result == Ok(0);
+
+example level(idle()) == Ok(0);
+example level(idle()) != Ok(4);
+
+/// The line through observation `from` along coordinate `j` with every measurement on it.
+pub fn axis(r: &Run, from: usize, j: usize) -> Result<Path, Halt>
+    uses alloc
+    ensures from >= r.observations.len() ==> is_err(result);
+
+example axis(single(), 0, 0) == Ok(still());
+example axis(idle(), 1, 0) != Ok(still());
+
+/// The line through observation `from` in a direction.
+pub fn along(r: &Run, from: usize, dir: Vec<Move>) -> Result<Path, Halt>
+    uses alloc
+    ensures from >= r.observations.len() ==> is_err(result);
+
+example along(single(), 0, [Move { axis: 0, size: 1 }]) == Ok(still());
+example along(idle(), 1, []) != Ok(stuck());
+
+/// The positions whose inputs are legal. The direction moves some coordinate.
+pub fn limits(r: &Run, base: &[BigInt], dir: &[Move]) -> Result<Interval, Halt>
+    ensures dir.len() == 0 ==> is_err(result);
+
+example limits(single(), [0], [Move { axis: 0, size: 1 }]) == Ok(Interval { lo: 0, hi: 0 });
+example limits(single(), [0], []) != Ok(Interval { lo: 0, hi: 0 });
+
+/// One measurement along the line, or false once its models are finished.
+pub fn step<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path) -> Result<bool, Halt>
+    uses io, alloc
+    ensures old(p).dir.len() == 0 ==> is_err(result);
+
+example step(
+    single() => single(),
+    Constant { value: 5 } => Constant { value: 5 },
+    still() => still(),
+) == Ok(false);
+example step(
+    idle() => idle(),
+    Constant { value: 5 } => Constant { value: 5 },
+    stuck() => stuck(),
+) != Ok(false);
+
+/// At most `effort` steps.
+pub fn follow<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path, effort: usize) -> Result<(), Halt>
+    uses io, alloc
+    ensures old(p).dir.len() == 0 && effort > 0 ==> is_err(result);
+
+example follow(
+    single() => single(),
+    Constant { value: 5 } => Constant { value: 5 },
+    still() => still(),
+    3,
+) == Ok(());
+example follow(
+    idle() => idle(),
+    Constant { value: 5 } => Constant { value: 5 },
+    stuck() => stuck(),
+    3,
+) != Ok(());
+
+/// Continue along the displacement from an earlier point to the best one.
+pub fn stride<O: Objective>(r: &mut Run, o: &mut O, from: usize, effort: usize) -> Result<(), Halt>
+    uses io, alloc
+    ensures old(r).axes.len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example stride(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, 0, 3) == Ok(());
+example stride(idle() => astray(), Constant { value: 5 } => Constant { value: 5 }, 0, 3) != Ok(());

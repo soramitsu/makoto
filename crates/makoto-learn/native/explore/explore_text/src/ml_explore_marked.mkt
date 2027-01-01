@@ -1,0 +1,346 @@
+use ml_explore_words::character;
+use ml_text::{equal, is_digit, is_letter};
+
+/// How many groups can be open.
+const DEPTH: usize = 16;
+
+// What a brace began.
+
+const PLAIN: u8 = 0;
+const BOLD: u8 = 1;
+const SLANTED: u8 = 2;
+const RAISED: u8 = 3;
+const LOWERED: u8 = 4;
+
+/// Markup on its way to HTML.
+struct Reader {
+    /// What the open braces began, and how many there are.
+    open: [u8; 16],
+    depth: usize,
+    /// The last byte that was shown, or 0.
+    last: u8,
+    /// Whether the markup has a mistake.
+    wrong: bool,
+    /// Whether to write plain text and not HTML.
+    plain: bool,
+}
+
+pub fn styled(b: &mut Buffer, text: &[u8]) {
+    let r = Reader { open: [0; 16], depth: 0, last: 0, wrong: false, plain: false };
+    let slip = through(&mut b, r, &text);
+    if slip != None {
+        b.full = true;
+    }
+}
+
+pub fn mistake(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 {
+        return None;
+    }
+    let mut b = Buffer::new();
+    let r = Reader { open: [0; 16], depth: 0, last: 0, wrong: false, plain: true };
+    through(&mut b, r, &text)
+}
+
+pub fn plain_of(text: &[u8]) -> Result<Vec<u8>, Error> {
+    if text.len() == 0 {
+        return Ok(vec_new());
+    }
+    let mut b = Buffer::new();
+    let r = Reader { open: [0; 16], depth: 0, last: 0, wrong: false, plain: true };
+    let slip = through(&mut b, r, &text);
+    if let Some(i) = slip {
+        return Err(Error::Format(i));
+    }
+    b.finish()
+}
+
+/// Read the text and return where the first mistake is.
+fn through(b: &mut Buffer, from: Reader, text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut r = from;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant b.data.len() >= old(b).data.len()
+        decreases text.len() - i
+    {
+        let n = step(&mut b, &mut r, &text, i);
+        if r.wrong {
+            return Some(i);
+        }
+        i = if n > i { n } else { i + 1 };
+    }
+    if r.depth > 0 { Some(text.len()) } else { None }
+}
+
+/// Append what stands at `i` and return the position after it.
+fn step(b: &mut Buffer, r: &mut Reader, text: &[u8], i: usize) -> usize
+    uses alloc
+    requires i < text.len()
+    ensures b.data.len() >= old(b).data.len()
+{
+    let c = text[i];
+    if c == 92 {
+        return command(&mut b, &mut r, &text, i +% 1);
+    }
+    if c == 94 || c == 95 {
+        let kind = if c == 94 { RAISED } else { LOWERED };
+        let open = i + 1 < text.len() && text[i + 1] == 123;
+        if !open {
+            return script(&mut b, &mut r, &text, i +% 1, kind);
+        }
+        return group(&mut b, &mut r, &text, i +% 1, kind);
+    }
+    if c == 123 {
+        return group(&mut b, &mut r, &text, i, PLAIN);
+    }
+    if c == 125 {
+        shut(&mut b, &mut r);
+        return i +% 1;
+    }
+    let next = if i + 1 < text.len() { text[i + 1] } else { 0 };
+    if c == 45 && next != 45 && begins(r.last) {
+        b.text("−");
+        r.last = 45;
+        return i +% 1;
+    }
+    let k = character(&text, i);
+    if k == 0 {
+        r.wrong = true;
+        return i +% 1;
+    }
+    show(&mut b, r.plain, &text[i..i + k]);
+    r.last = c;
+    i +% k
+}
+
+/// Append text without markup.
+fn show(b: &mut Buffer, plain: bool, text: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if plain {
+        b.text(&text);
+    } else {
+        plainly(&mut b, &text);
+    }
+}
+
+/// Whether a `-` after the byte `c` is a minus sign, by the rule of `ml_markup`.
+fn begins(c: u8) -> bool {
+    let joined = is_letter(c) || is_digit(c) || c == 41 || c == 93 || c == 125;
+    !joined && c != 46 && c != 45 && c < 128
+}
+
+/// Begin a group whose brace is at `i`.
+fn group(b: &mut Buffer, r: &mut Reader, text: &[u8], i: usize, kind: u8) -> usize
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if i >= text.len() || text[i] != 123 || r.depth >= DEPTH {
+        r.wrong = true;
+        return i;
+    }
+    r.open[r.depth] = kind;
+    r.depth = r.depth + 1;
+    tag(&mut b, r.plain, kind, false);
+    if kind == RAISED || kind == LOWERED {
+        r.last = 0;
+    }
+    i +% 1
+}
+
+/// Read a script without braces at `i`: a whole number with its sign, or one character.
+fn script(b: &mut Buffer, r: &mut Reader, text: &[u8], i: usize, kind: u8) -> usize
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if i >= text.len() {
+        r.wrong = true;
+        return i;
+    }
+    let c = text[i];
+    if c == 92 || c == 94 || c == 95 || c == 125 {
+        r.wrong = true;
+        return i;
+    }
+    let after = if i + 1 < text.len() { text[i + 1] } else { 0 };
+    let signed = (c == 43 || c == 45) && is_digit(after);
+    tag(&mut b, r.plain, kind, false);
+    let mut at = i;
+    if c == 45 {
+        b.text("−");
+        at = i +% 1;
+    } else if signed {
+        b.byte(c);
+        at = i +% 1;
+    }
+    if signed || is_digit(c) {
+        let end = digits(&text, at);
+        if at <= end && end <= text.len() {
+            show(&mut b, r.plain, &text[at..end]);
+        }
+        at = end;
+    } else if c != 45 {
+        let k = character(&text, i);
+        if k == 0 {
+            r.wrong = true;
+            return i;
+        }
+        show(&mut b, r.plain, &text[i..i + k]);
+        at = i +% k;
+    }
+    tag(&mut b, r.plain, kind, true);
+    r.last = c;
+    at
+}
+
+/// Where the digits from `i` on end.
+fn digits(text: &[u8], i: usize) -> usize
+    ensures result <= text.len() || result == i
+{
+    let mut k = i;
+    while k < text.len() && is_digit(text[k])
+        invariant k <= text.len() || k == i
+        decreases text.len() - k
+    {
+        k = k + 1;
+    }
+    k
+}
+
+fn shut(b: &mut Buffer, r: &mut Reader)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if r.depth == 0 || r.depth > DEPTH {
+        r.wrong = true;
+        return;
+    }
+    r.depth = r.depth - 1;
+    tag(&mut b, r.plain, r.open[r.depth], true);
+}
+
+/// The beginning or the end of a group.
+fn tag(b: &mut Buffer, plain: bool, kind: u8, end: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if plain {
+        if kind == RAISED && !end {
+            b.byte(94);
+        }
+        if kind == LOWERED && !end {
+            b.byte(95);
+        }
+        return;
+    }
+    if kind == PLAIN {
+        return;
+    }
+    b.byte(60);
+    if end {
+        b.byte(47);
+    }
+    if kind == BOLD {
+        b.text("b>");
+    } else if kind == SLANTED {
+        b.text("i>");
+    } else if kind == RAISED {
+        b.text("sup>");
+    } else {
+        b.text("sub>");
+    }
+}
+
+/// Append what a backslash before position `i` begins: a character that is meant as itself, a
+/// group in another style, or a sign with a name.
+fn command(b: &mut Buffer, r: &mut Reader, text: &[u8], i: usize) -> usize
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if i >= text.len() {
+        r.wrong = true;
+        return i;
+    }
+    if !is_letter(text[i]) {
+        show(&mut b, r.plain, &text[i..i + 1]);
+        r.last = text[i];
+        return i +% 1;
+    }
+    let end = letters(&text, i);
+    if equal(&text[i..end], "bf") {
+        return group(&mut b, &mut r, &text, end, BOLD);
+    }
+    if equal(&text[i..end], "it") {
+        return group(&mut b, &mut r, &text, end, SLANTED);
+    }
+    if equal(&text[i..end], "times") {
+        b.text("×");
+        r.last = 200;
+        return end;
+    }
+    r.wrong = true;
+    end
+}
+
+/// Where the letters from `i` on end.
+fn letters(text: &[u8], i: usize) -> usize
+    requires i <= text.len()
+    ensures i <= result && result <= text.len()
+{
+    let mut k = i;
+    while k < text.len() && is_letter(text[k])
+        invariant i <= k && k <= text.len()
+        decreases text.len() - k
+    {
+        k = k + 1;
+    }
+    k
+}
+
+pub fn plainly(b: &mut Buffer, text: &[u8]) {
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant b.data.len() >= old(b).data.len()
+        decreases text.len() - i
+    {
+        let k = character(&text, i);
+        if k == 0 {
+            b.text("�");
+            i = i + 1;
+        } else {
+            if k == 1 {
+                sign(&mut b, text[i]);
+            } else {
+                b.text(&text[i..i + k]);
+            }
+            i = i + k;
+        }
+    }
+}
+
+fn sign(b: &mut Buffer, c: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c == 38 {
+        b.text("&amp;");
+        return;
+    }
+    if c == 60 {
+        b.text("&lt;");
+        return;
+    }
+    if c == 62 {
+        b.text("&gt;");
+        return;
+    }
+    if c == 34 {
+        b.text("&quot;");
+        return;
+    }
+    b.byte(if c < 32 || c == 127 { 32 } else { c });
+}

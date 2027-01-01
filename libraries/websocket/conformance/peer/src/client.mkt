@@ -1,0 +1,548 @@
+// The server side of every case for the Makoto WebSocket client.
+use accept::accept_for;
+use accept::decoded_length;
+use frame::Conn;
+use frame::FIN;
+use frame::RSV1;
+use frame::attempt;
+use frame::close_code;
+use frame::closing;
+use frame::conn;
+use frame::expect_end;
+use frame::finish;
+use frame::frame;
+use frame::put;
+use frame::read_frame;
+use frame::same;
+use frame::send_close;
+use frame::send_frame;
+use frame::transmit;
+use frame::transmit_pieces;
+use frame::wrong;
+use http::field;
+use http::head_end;
+use http::read_head;
+use link::after;
+use link::receive;
+use link::send;
+use link::WAIT_MS;
+use random::Random;
+use random::bytes;
+use random::fraction;
+use random::random;
+use random::range;
+use run::Run;
+use run::begin;
+use run::begin_sized;
+use run::end;
+use text::numbered;
+use text::scalar;
+use text::append;
+use text::filled;
+
+/// The listening socket and the handshake keys seen so far, 24 bytes each.
+pub struct Host {
+    pub listener: i64,
+    pub port: u16,
+    pub keys: Vec<u8>,
+}
+
+/// One accepted connection and the masks of the client's frames, four bytes
+/// each.
+struct Session {
+    c: Conn,
+    key: [u8; 24],
+    masks: Vec<u8>,
+}
+
+/// The request exactly as tungstenite 0.26.2 writes it, apart from the key.
+fn expected_request(port: u16, key: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = numbered(b"GET /events HTTP/1.1\r\nHost: 127.0.0.1:", port as usize);
+    append(&mut out, b"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ");
+    append(&mut out, &key);
+    append(&mut out, b"\r\n\r\n");
+    return out;
+}
+
+fn seen(keys: &[u8], key: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < keys.len()
+        decreases keys.len() - at
+    {
+        let equal = same(&keys[at..at + 24], &key);
+        if equal { return true; }
+        at += 24;
+    }
+    false
+}
+
+/// Accept the client's next connection and check its request.
+fn accept(host: &mut Host) -> Session uses io, alloc, net, time {
+    let until = after(WAIT_MS);
+    let h = os_accept(host.listener, until);
+    if h < 0 { print_str("\t!the client has gone\n"); }
+    assert h >= 0;
+    let raw = read_head(h);
+    let mut c = conn(h, false, vec_new());
+    let mut key = [0u8; 24];
+    let at = field(&raw, b"sec-websocket-key");
+    if at[1] - at[0] == 24 {
+        for i in 0usize..24 { key[i] = raw[at[0] + i]; }
+    }
+    let want = expected_request(host.port, &key);
+    let exact = same(&raw, &want);
+    if !exact { wrong(&mut c, b"unexpected request"); }
+    let size = decoded_length(&key);
+    if size != Some(16) { wrong(&mut c, b"key is not 16 bytes"); }
+    let reused = seen(&host.keys, &key);
+    if reused { wrong(&mut c, b"reused handshake key"); }
+    append(&mut host.keys, &key);
+    return Session { c: c, key: key, masks: vec_new() };
+}
+
+/// A 101 with these field lines and then the accept value, unless `accept`
+/// is empty.
+fn response(status: &[u8], fields: &[u8], accept: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &status);
+    append(&mut out, b"\r\n");
+    append(&mut out, &fields);
+    if accept.len() > 0 {
+        append(&mut out, b"Sec-WebSocket-Accept: ");
+        append(&mut out, &accept);
+        append(&mut out, b"\r\n");
+    }
+    append(&mut out, b"\r\n");
+    return out;
+}
+
+fn good(key: &[u8]) -> Vec<u8> uses alloc {
+    let accept = accept_for(&key);
+    let out = response(b"HTTP/1.1 101 Switching Protocols",
+        b"Upgrade: websocket\r\nConnection: Upgrade\r\n", &accept);
+    return out;
+}
+
+fn open(host: &mut Host) -> Session uses io, alloc, net, time {
+    let mut s = accept(&mut host);
+    let wire = good(&s.key);
+    transmit(&mut s.c, &wire);
+    return s;
+}
+
+/// Which accept value a refused handshake carries.
+const RIGHT: u8 = 0;
+const WRONG: u8 = 1;
+const ABSENT: u8 = 2;
+
+/// Answer with a handshake that the client must refuse without sending
+/// anything more.
+fn refused(host: &mut Host, status: &[u8], fields: &[u8], kind: u8) uses io, alloc, net, time {
+    let mut s = accept(&mut host);
+    let mut value: Vec<u8> = vec_new();
+    if kind != ABSENT {
+        let mut key: Vec<u8> = vec_new();
+        append(&mut key, &s.key);
+        if kind == WRONG { append(&mut key, b"x"); }
+        let right = accept_for(&key);
+        append(&mut value, &right);
+    }
+    let wire = response(&status, &fields, &value);
+    transmit(&mut s.c, &wire);
+    let mut rest: Vec<u8> = vec_new();
+    let got = receive(s.c.h, &mut rest, WAIT_MS);
+    if got != 0 { wrong(&mut s.c, b"data after a refused handshake"); }
+    finish(&s.c);
+}
+
+/// Read one client frame, which must be masked and have no reserved bit.
+/// Return its first byte and leave its content in `data`.
+fn client_frame(s: &mut Session, data: &mut Vec<u8>) -> u8 uses io, alloc, net, time {
+    let f = read_frame(&mut s.c);
+    if s.c.bad { return 0; }
+    if !f.masked { wrong(&mut s.c, b"client frame without a mask"); }
+    if f.first / 16 % 8 != 0 { wrong(&mut s.c, b"reserved bit set"); }
+    append(&mut s.masks, &f.mask);
+    append(&mut data, &f.data);
+    f.first
+}
+
+/// The next frame is unfragmented, with this type and content.
+fn expect_frame(s: &mut Session, op: u8, data: &[u8]) uses io, alloc, net, time {
+    let mut got: Vec<u8> = vec_new();
+    let first = client_frame(&mut s, &mut got);
+    let equal = same(&got, &data);
+    if first != FIN + op || !equal { wrong(&mut s.c, b"unexpected frame"); }
+}
+
+/// The next frame is a close with this code. Zero stands for no code.
+fn expect_code(s: &mut Session, code: usize) uses io, alloc, net, time {
+    let mut got: Vec<u8> = vec_new();
+    let first = client_frame(&mut s, &mut got);
+    let found = close_code(&got);
+    if first != FIN + 8 || found != code { wrong(&mut s.c, b"unexpected close"); }
+}
+
+/// Send one message in `parts` frames and writes of `chunk` bytes, and read
+/// its echo.
+fn exchange(s: &mut Session, op: u8, data: &[u8], parts: usize, chunk: usize) uses io, alloc, net, time, rand {
+    let mut wire: Vec<u8> = vec_new();
+    if parts > 1 && data.len() > 1 {
+        let step = (data.len() + parts - 1) / parts;
+        let mut at = 0usize;
+        while at < data.len()
+            decreases data.len() - at
+        {
+            let next = if data.len() - at > step { at + step } else { data.len() };
+            let kind = if at == 0 { op } else { 0u8 };
+            let last = if next == data.len() { FIN } else { 0u8 };
+            put(&mut wire, last + kind, &data[at..next], false, 0);
+            at = next;
+        }
+    } else {
+        put(&mut wire, FIN + op, &data, false, 0);
+    }
+    transmit_pieces(&mut s.c, &wire, chunk);
+    let mut got: Vec<u8> = vec_new();
+    let mut first = client_frame(&mut s, &mut got);
+    if first % 16 != op { wrong(&mut s.c, b"unexpected echo type"); }
+    while first < FIN && !s.c.bad {
+        first = client_frame(&mut s, &mut got);
+    }
+    let equal = same(&got, &data);
+    if !equal { wrong(&mut s.c, b"unexpected echo"); }
+}
+
+/// Close from this side, check the echo of the close and the masks.
+fn goodbye(s: &mut Session) uses io, alloc, net, time, rand {
+    send_close(&mut s.c, 1000, b"srv");
+    expect_frame(&mut s, 8, b"\x03\xe8srv");
+    expect_end(&mut s.c, false);
+    let n = s.masks.len() / 4;
+    if n >= 3 {
+        for i in 0usize..n {
+            for k in 0usize..i {
+                let equal = same(&s.masks[4 * i..4 * i + 4], &s.masks[4 * k..4 * k + 4]);
+                if equal { wrong(&mut s.c, b"repeated mask"); }
+            }
+        }
+    }
+    finish(&s.c);
+}
+
+fn handshake_cases(r: &mut Run, host: &mut Host) uses io, alloc, net, time, rand {
+    let switching = b"HTTP/1.1 101 Switching Protocols";
+    let both = b"Upgrade: websocket\r\nConnection: Upgrade\r\n";
+    if begin(&mut r, b"handshake/good") {
+        let mut s = open(&mut host);
+        exchange(&mut s, 1, b"hello", 1, 0);
+        goodbye(&mut s);
+        end(b"close 1000 5");
+    }
+    if begin(&mut r, b"handshake/status-200") {
+        refused(&mut host, b"HTTP/1.1 200 OK", &both, RIGHT);
+        end(b"handshake -12");
+    }
+    if begin(&mut r, b"handshake/http-1.0") {
+        refused(&mut host, b"HTTP/1.0 101 Switching Protocols", &both, RIGHT);
+        end(b"handshake -11");
+    }
+    if begin(&mut r, b"handshake/bad-accept") {
+        refused(&mut host, &switching, &both, WRONG);
+        end(b"handshake -15");
+    }
+    if begin(&mut r, b"handshake/no-accept") {
+        refused(&mut host, &switching, &both, ABSENT);
+        end(b"handshake -15");
+    }
+    if begin(&mut r, b"handshake/no-upgrade") {
+        refused(&mut host, &switching, b"Connection: Upgrade\r\n", RIGHT);
+        end(b"handshake -13");
+    }
+    if begin(&mut r, b"handshake/upgrade-h2c") {
+        refused(&mut host, &switching, b"Upgrade: h2c\r\nConnection: Upgrade\r\n", RIGHT);
+        end(b"handshake -13");
+    }
+    if begin(&mut r, b"handshake/no-connection") {
+        refused(&mut host, &switching, b"Upgrade: websocket\r\n", RIGHT);
+        end(b"handshake -14");
+    }
+    // tungstenite compares the first Connection value with "Upgrade" and
+    // does not read a token list.
+    if begin(&mut r, b"handshake/connection-list") {
+        refused(&mut host, &switching, b"Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n", RIGHT);
+        end(b"handshake -14");
+    }
+    if begin(&mut r, b"handshake/extensions") {
+        refused(&mut host, &switching,
+            b"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n", RIGHT);
+        end(b"handshake -16");
+    }
+    if begin(&mut r, b"handshake/protocol") {
+        refused(&mut host, &switching,
+            b"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: chat\r\n", RIGHT);
+        end(b"handshake -17");
+    }
+    if begin(&mut r, b"handshake/names-and-values-any-case") {
+        let mut s = accept(&mut host);
+        let accept = accept_for(&s.key);
+        let mut fields: Vec<u8> = vec_new();
+        append(&mut fields, b"upgrade: WebSocket\r\nconnection: upgrade\r\nsec-websocket-accept: ");
+        append(&mut fields, &accept);
+        append(&mut fields, b"\r\n");
+        let wire = response(&switching, &fields, b"");
+        transmit(&mut s.c, &wire);
+        send_frame(&mut s.c, FIN + 8, b"");
+        expect_frame(&mut s, 8, b"");
+        expect_end(&mut s.c, false);
+        finish(&s.c);
+        end(b"close 0 0");
+    }
+    if begin(&mut r, b"handshake/frame-in-same-packet") {
+        let mut s = accept(&mut host);
+        let mut wire = good(&s.key);
+        put(&mut wire, FIN + 2, b"\x00\x01early", false, 0);
+        transmit(&mut s.c, &wire);
+        expect_frame(&mut s, 2, b"\x00\x01early");
+        send_close(&mut s.c, 1001, b"");
+        expect_code(&mut s, 1001);
+        expect_end(&mut s.c, false);
+        finish(&s.c);
+        end(b"close 1001 2");
+    }
+}
+
+fn frame_cases(r: &mut Run, host: &mut Host) uses io, alloc, net, time, rand {
+    let mut draws = random(5);
+    let sizes = [0usize, 1, 125, 126, 127, 65535, 65536, 70000];
+    if begin_sized(&mut r, b"frames/boundaries", 70000) {
+        let mut s = open(&mut host);
+        for i in 0usize..8 {
+            let data = bytes(&mut draws, sizes[i]);
+            exchange(&mut s, 2, &data, 1, 0);
+        }
+        goodbye(&mut s);
+        end(b"close 1000 5");
+    }
+    if begin_sized(&mut r, b"frames/fragmented-text", 5700) {
+        // "κόσμε €𐍈 " three hundred times.
+        let mut text: Vec<u8> = vec_new();
+        for i in 0usize..300 {
+            append(&mut text, b"\xce\xba\xcf\x8c\xcf\x83\xce\xbc\xce\xb5 \xe2\x82\xac\xf0\x90\x8d\x88 ");
+        }
+        let mut s = open(&mut host);
+        exchange(&mut s, 1, &text, 9, 0);
+        goodbye(&mut s);
+        end(b"close 1000 5");
+    }
+    if begin(&mut r, b"frames/byte-by-byte") {
+        let mut s = open(&mut host);
+        let full = [255u8; 300];
+        exchange(&mut s, 1, b"abc", 1, 1);
+        exchange(&mut s, 2, &full, 1, 1);
+        goodbye(&mut s);
+        end(b"close 1000 5");
+    }
+    if begin_sized(&mut r, b"frames/1MiB", 1048576) {
+        let data = bytes(&mut draws, 1048576);
+        let mut s = open(&mut host);
+        exchange(&mut s, 2, &data, 4, 0);
+        goodbye(&mut s);
+        end(b"close 1000 5");
+    }
+    if begin(&mut r, b"frames/ping-pong") {
+        let mut s = open(&mut host);
+        send_frame(&mut s.c, FIN + 9, b"kyc-status");
+        expect_frame(&mut s, 10, b"kyc-status");
+        send_frame(&mut s.c, 1, b"Hel");
+        send_frame(&mut s.c, FIN + 9, b"");
+        send_frame(&mut s.c, FIN, b"lo");
+        expect_frame(&mut s, 10, b"");
+        expect_frame(&mut s, 1, b"Hello");
+        send_close(&mut s.c, 3001, b"");
+        expect_code(&mut s, 3001);
+        expect_end(&mut s.c, false);
+        finish(&s.c);
+        end(b"close 3001 2");
+    }
+}
+
+fn shut(c: &mut Conn) uses io, net {
+    let status = os_shutdown(c.h, 1);
+    if status < 0 { wrong(&mut c, b"no half-close"); }
+}
+
+fn close_cases(r: &mut Run, host: &mut Host) uses io, alloc, net, time, rand {
+    if begin(&mut r, b"close/client-initiated") {
+        let mut s = open(&mut host);
+        send_frame(&mut s.c, FIN + 1, b"please close");
+        expect_frame(&mut s, 8, b"\x03\xe8bye");
+        // The client discards frames until our close arrives.
+        send_frame(&mut s.c, FIN + 1, b"ignored");
+        send_close(&mut s.c, 1000, b"");
+        expect_end(&mut s.c, false);
+        finish(&s.c);
+        end(b"closed 8 code 1000");
+    }
+    if begin(&mut r, b"close/client-initiated-peer-eof") {
+        let mut s = open(&mut host);
+        send_frame(&mut s.c, FIN + 1, b"please close");
+        expect_code(&mut s, 1000);
+        shut(&mut s.c);
+        let mut rest: Vec<u8> = vec_new();
+        let got = receive(s.c.h, &mut rest, WAIT_MS);
+        finish(&s.c);
+        end(b"closed -61 code 0");
+    }
+    // The error must report no length, whatever the header still needed.
+    if begin(&mut r, b"transport/eof-right-after-101") {
+        let mut s = open(&mut host);
+        shut(&mut s.c);
+        expect_end(&mut s.c, false);
+        finish(&s.c);
+        end(b"io -61 msgs 0 len 0");
+    }
+    if begin(&mut r, b"transport/eof-inside-extended-length") {
+        let data = [120u8; 300];
+        let wire = frame(FIN + 2, &data, false);
+        let mut s = open(&mut host);
+        transmit(&mut s.c, &wire[0..3]);
+        shut(&mut s.c);
+        expect_end(&mut s.c, false);
+        finish(&s.c);
+        end(b"io -61 msgs 0 len 0");
+    }
+}
+
+/// The client must fail the connection with this close code.
+fn malformed(host: &mut Host, wire: &[u8], code: usize) uses io, alloc, net, time {
+    let mut s = open(&mut host);
+    attempt(&mut s.c, &wire);
+    expect_code(&mut s, code);
+    expect_end(&mut s.c, true);
+    finish(&s.c);
+}
+
+fn bad_wire(r: &mut Run, host: &mut Host, name: &[u8], wire: &[u8], code: usize, want: &[u8])
+    uses io, alloc, net, time
+{
+    if begin(&mut r, &name) {
+        malformed(&mut host, &wire, code);
+        end(&want);
+    }
+}
+
+fn bad_frame(r: &mut Run, host: &mut Host, name: &[u8], first: u8, data: &[u8], code: usize, want: &[u8])
+    uses io, alloc, net, time, rand
+{
+    let wire = frame(first, &data, false);
+    bad_wire(&mut r, &mut host, &name, &wire, code, &want);
+}
+
+fn malformed_cases(r: &mut Run, host: &mut Host) uses io, alloc, net, time, rand {
+    let masked = frame(FIN + 1, b"x", true);
+    bad_wire(&mut r, &mut host, b"malformed/masked-server-frame", &masked, 1002, b"error -4");
+    bad_frame(&mut r, &mut host, b"malformed/rsv1", FIN + RSV1 + 1, b"x", 1002, b"error -1");
+    bad_frame(&mut r, &mut host, b"malformed/opcode-3", FIN + 3, b"", 1002, b"error -2");
+    bad_frame(&mut r, &mut host, b"malformed/opcode-11", FIN + 11, b"", 1002, b"error -2");
+    let ping = [112u8; 126];
+    bad_frame(&mut r, &mut host, b"malformed/ping-126", FIN + 9, &ping, 1002, b"error -6");
+    bad_frame(&mut r, &mut host, b"malformed/pong-not-fin", 10, b"p", 1002, b"error -5");
+    bad_frame(&mut r, &mut host, b"malformed/close-1-byte", FIN + 8, b"\x03", 1002, b"error -20");
+    let reserved = closing(1005, b"");
+    bad_frame(&mut r, &mut host, b"malformed/close-1005", FIN + 8, &reserved, 1002, b"error -21");
+    bad_frame(&mut r, &mut host, b"malformed/close-bad-utf8", FIN + 8, b"\x03\xe8\xc3", 1007, b"error -22");
+    bad_frame(&mut r, &mut host, b"malformed/text-bad-utf8", FIN + 1, b"\xed\xbf\xbf", 1007, b"error -34");
+    let mut split = frame(1, b"\xf0\x9f", false);
+    put(&mut split, FIN, b"\x90", false, 0);
+    bad_wire(&mut r, &mut host, b"malformed/utf8-across-fragments", &split, 1007, b"error -34");
+    bad_frame(&mut r, &mut host, b"malformed/continuation-first", FIN, b"x", 1002, b"error -31");
+    let mut inside = frame(2, b"x", false);
+    put(&mut inside, FIN + 1, b"y", false, 0);
+    bad_wire(&mut r, &mut host, b"malformed/data-inside-fragmented", &inside, 1002, b"error -32");
+    let mut wide: Vec<u8> = vec_new();
+    put(&mut wide, FIN + 2, b"abc", false, 16);
+    bad_wire(&mut r, &mut host, b"malformed/length-not-minimal", &wide, 1002, b"error -7");
+    let long = filled(113, 1048577);
+    let over = frame(FIN + 2, &long, false);
+    bad_wire(&mut r, &mut host, b"malformed/frame-over-limit", &over[0..20], 1009, b"error -9");
+    if begin_sized(&mut r, b"malformed/message-over-limit", 600000) {
+        let mut message = frame(2, &long[0..600000], false);
+        put(&mut message, FIN, &long[0..600000], false, 0);
+        malformed(&mut host, &message, 1009);
+        end(b"error -33");
+    }
+}
+
+const HALF: u64 = 4503599627370496;
+
+/// One to five random messages, each text or bytes.
+fn random_messages(draws: &mut Random, ops: &mut [u8; 5], ends: &mut [usize; 5]) -> Vec<u8> uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    let n = range(&mut draws, 1, 6);
+    for i in 0usize..5 { ops[i] = 0; }
+    for i in 0usize..n {
+        let any = range(&mut draws, 0, 300000);
+        let choices = [0usize, 1, 125, 126, 65535, 65536, any];
+        let pick = range(&mut draws, 0, 7);
+        let size = choices[pick];
+        let kind = fraction(&mut draws);
+        if kind < HALF {
+            ops[i] = 2;
+            let data = bytes(&mut draws, size);
+            append(&mut all, &data);
+        } else {
+            ops[i] = 1;
+            let limit = if size > 20000 { 20000usize } else { size };
+            for k in 0usize..limit {
+                let mut three = [0usize; 3];
+                three[0] = range(&mut draws, 0x20, 0x7f);
+                three[1] = range(&mut draws, 0xa0, 0xd800);
+                three[2] = range(&mut draws, 0x10000, 0x110000);
+                let which = range(&mut draws, 0, 3);
+                scalar(&mut all, three[which]);
+            }
+        }
+        ends[i] = all.len();
+    }
+    return all;
+}
+
+pub fn cases(r: &mut Run, host: &mut Host, key: u32, random_count: usize) uses io, alloc, net, time, rand {
+    handshake_cases(&mut r, &mut host);
+    frame_cases(&mut r, &mut host);
+    close_cases(&mut r, &mut host);
+    malformed_cases(&mut r, &mut host);
+    let mut draws = random(key);
+    let parts = [1usize, 1, 2, 5, 33];
+    let chunks = [0usize, 0, 7, 1000];
+    for k in 0usize..random_count {
+        let mut ops = [0u8; 5];
+        let mut ends = [0usize; 5];
+        let all = random_messages(&mut draws, &mut ops, &mut ends);
+        let part = range(&mut draws, 0, 5);
+        let chunk = range(&mut draws, 0, 4);
+        // The client echoes each message in one frame.
+        let mut largest = 0usize;
+        let mut from = 0usize;
+        for i in 0usize..5 {
+            if ops[i] != 0 {
+                if ends[i] - from > largest { largest = ends[i] - from; }
+                from = ends[i];
+            }
+        }
+        let name = numbered(b"random/echo-", k);
+        if begin_sized(&mut r, &name, largest) {
+            let mut s = open(&mut host);
+            let mut at = 0usize;
+            for i in 0usize..5 {
+                if ops[i] != 0 {
+                    exchange(&mut s, ops[i], &all[at..ends[i]], parts[part], chunks[chunk]);
+                    at = ends[i];
+                }
+            }
+            goodbye(&mut s);
+            end(b"close 1000 5");
+        }
+    }
+}

@@ -1,0 +1,262 @@
+use ml_text::equal;
+use ml_vec::{extend, push};
+
+pub fn draft() -> Draft {
+    let mut d = Draft {
+        bytes: vec_new(),
+        texts: vec_new(),
+        families: vec_new(),
+        bodies: vec_new(),
+        hashes: vec_new(),
+        full: false,
+    };
+    let start = d.bytes.len();
+    let empty = close(&mut d, start);
+    if empty != 0 {
+        d.full = true;
+    }
+    d
+}
+
+pub fn text(d: &Draft, i: usize) -> Span {
+    if i >= d.texts.len() {
+        return Span { start: 0, end: 0 };
+    }
+    let x = d.texts[i];
+    if x.start <= x.end && x.end <= d.bytes.len() { x } else { Span { start: 0, end: 0 } }
+}
+
+/// Add one byte to the text under construction, which is a vector of its own. The interpreter
+/// copies a vector that is a field each time it is lent. False when a reservation is refused.
+fn byte(line: &mut Vec<u8>, b: u8) -> bool
+    uses alloc
+{
+    let done = push(&mut line, b);
+    match done {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Add a finished text. The result is its number, or 0 when the draft is full.
+fn finish(d: &mut Draft, line: &[u8], good: bool) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    if d.full {
+        return 0;
+    }
+    let start: usize = d.bytes.len();
+    let done = extend(&mut d.bytes, &line);
+    match done {
+        Ok(_) => {}
+        Err(_) => {
+            d.full = true;
+        }
+    }
+    if !good {
+        d.full = true;
+    }
+    close(&mut d, start)
+}
+
+/// End the text that began at `start`. The result is its number, or 0 when the draft is full.
+fn close(d: &mut Draft, start: usize) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    if d.full {
+        return 0;
+    }
+    let number: usize = d.texts.len();
+    let end: usize = d.bytes.len();
+    let done = push(&mut d.texts, Span { start: start, end: end });
+    match done {
+        Ok(_) => number,
+        Err(_) => {
+            d.full = true;
+            0
+        }
+    }
+}
+
+pub fn put(d: &mut Draft, s: &[u8]) -> usize {
+    finish(&mut d, &s, true)
+}
+
+pub fn join(d: &mut Draft, parts: &[usize]) -> usize {
+    let mut line: Vec<u8> = vec_new();
+    let mut good = true;
+    for i in &parts {
+        let x = text(&d, i);
+        let done = extend(&mut line, &d.bytes[x.start..x.end]);
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                good = false;
+            }
+        }
+    }
+    finish(&mut d, &line, good)
+}
+
+pub fn cut(d: &mut Draft, i: usize, at: Span) -> usize {
+    if d.full {
+        return 0;
+    }
+    let x = text(&d, i);
+    let size: usize = x.end - x.start;
+    let mut y = Span { start: x.start, end: x.start };
+    if at.start <= at.end && at.end <= size {
+        y = Span { start: x.start + at.start, end: x.start + at.end };
+    }
+    let number: usize = d.texts.len();
+    let done = push(&mut d.texts, y);
+    match done {
+        Ok(_) => number,
+        Err(_) => {
+            d.full = true;
+            0
+        }
+    }
+}
+
+pub fn bare(d: &mut Draft, i: usize) -> usize {
+    let x = text(&d, i);
+    let size: usize = x.end - x.start;
+    if size == 0 {
+        return i;
+    }
+    cut(&mut d, i, Span { start: 0, end: size - 1 })
+}
+
+/// Where the lines of a block stand: at the start of one, or behind a return that may end one.
+#[derive(Copy)]
+struct Line {
+    fresh: bool,
+    held: bool,
+    /// Whether all reservations were granted.
+    good: bool,
+}
+
+/// Add the byte `b` to a line of the block `out`.
+fn moved(out: &mut Vec<u8>, line: Line, b: u8) -> Line
+    uses alloc
+{
+    let mut good = line.good;
+    if line.fresh {
+        for _ in 0usize..4 {
+            let ok = byte(&mut out, 32);
+            good = good && ok;
+        }
+    }
+    if b == 10 {
+        let ok = byte(&mut out, 10);
+        good = good && ok;
+        return Line { fresh: true, held: false, good: good };
+    }
+    if line.held {
+        let ok = byte(&mut out, 13);
+        good = good && ok;
+    }
+    if b != 13 {
+        let ok = byte(&mut out, b);
+        good = good && ok;
+    }
+    Line { fresh: false, held: b == 13, good: good }
+}
+
+pub fn block(d: &mut Draft, parts: &[usize]) -> usize {
+    let mut out: Vec<u8> = vec_new();
+    let first = byte(&mut out, 123);
+    let second = byte(&mut out, 10);
+    let mut line = Line { fresh: true, held: false, good: first && second };
+    for i in &parts {
+        let x = text(&d, i);
+        for k in x.start..x.end {
+            if k < d.bytes.len() {
+                let b = d.bytes[k];
+                line = moved(&mut out, line, b);
+            }
+        }
+    }
+    let mut good = line.good;
+    if line.held {
+        let ok = byte(&mut out, 13);
+        good = good && ok;
+    }
+    if !line.fresh {
+        let ok = byte(&mut out, 10);
+        good = good && ok;
+    }
+    let ok = byte(&mut out, 125);
+    good = good && ok;
+    finish(&mut d, &out, good)
+}
+
+/// A number that differs for almost all different texts.
+fn hash(s: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in &s {
+        h = (h ^ (b as u64)) *% 0x100000001b3;
+    }
+    h
+}
+
+/// Whether the texts `i` and `k` have the same bytes.
+fn same(d: &Draft, i: usize, k: usize) -> bool {
+    let x = text(&d, i);
+    let y = text(&d, k);
+    equal(&d.bytes[x.start..x.end], &d.bytes[y.start..y.end])
+}
+
+pub fn propose(d: &mut Draft, family: &[u8], parts: &[usize]) {
+    let body = block(&mut d, &parts);
+    let name = put(&mut d, &family);
+    offer(&mut d, name, body);
+}
+
+pub fn offer(d: &mut Draft, family: usize, body: usize) {
+    if d.full {
+        return;
+    }
+    let x = text(&d, body);
+    let h = hash(&d.bytes[x.start..x.end]);
+    for i in 0..d.hashes.len() {
+        if d.hashes[i] == h && i < d.bodies.len() && same(&d, d.bodies[i], body) {
+            return;
+        }
+    }
+    keep(&mut d, family, body, h);
+}
+
+/// Add a proposal whose text is new.
+fn keep(d: &mut Draft, name: usize, body: usize, h: u64)
+    uses alloc
+    ensures d.bodies.len() >= old(d).bodies.len()
+{
+    if d.full {
+        return;
+    }
+    let first = push(&mut d.families, name);
+    let second = push(&mut d.bodies, body);
+    let third = push(&mut d.hashes, h);
+    match first {
+        Ok(_) => {}
+        Err(_) => {
+            d.full = true;
+        }
+    }
+    match second {
+        Ok(_) => {}
+        Err(_) => {
+            d.full = true;
+        }
+    }
+    match third {
+        Ok(_) => {}
+        Err(_) => {
+            d.full = true;
+        }
+    }
+}

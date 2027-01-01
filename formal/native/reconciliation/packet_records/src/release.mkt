@@ -1,0 +1,216 @@
+// The regression folder of a semantics packet. The folder digests are data
+// in pins.json, and the populations are fixed here.
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::path::join;
+use support::by_id;
+use support::check;
+use support::closed;
+use support::frozen;
+use support::has;
+use support::json;
+use support::lines;
+use support::matches;
+use support::names;
+use support::pinned;
+use support::refuse;
+use support::text;
+
+fn under(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&root,&name) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn folder(pins: &[u8], root: &[u8], name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let digest = string(&pins,field(&pins,0,&name))?;
+    let path = under(&root,&name)?;
+    check(frozen(&path,4194304,&digest)?,b"changed release input")
+}
+
+pub fn inputs(pins: &[u8], root: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    folder(&pins,&root,b"regression")?;
+    folder(&pins,&root,b"loop")?;
+    Some(vec_new())
+}
+
+// The lists hold [path, digest] pairs. Exactly one digest may differ.
+fn toolchain(root: &[u8], repo: &[u8]) -> Option<()> uses alloc,fs,io {
+    let exec = b"crates/makoto-interp/src/exec.rs";
+    let prior = json(&root,b"regression/previous_sources.json",1048576)?;
+    let latest = json(&root,b"regression/toolchain_sources.json",1048576)?;
+    let before = pairs(&prior)?;
+    let after = pairs(&latest)?;
+    let left = member_offsets(&before,0)?;
+    let right = member_offsets(&after,0)?;
+    check(left.len() == 671 && right.len() == 671,b"unexpected toolchain difference")?;
+    let mut changed = 0usize;
+    for i in 0usize..left.len() {
+        if i >= left.len() || i >= right.len() { return None; }
+        let a = string(&before,left[i].key)?;
+        let b = string(&after,right[i].key)?;
+        check(equal(&a,&b),b"unexpected toolchain difference")?;
+        if !std::json_value::same_encoded(&before,left[i].value,&after,right[i].value) {
+            check(changed == 0 && equal(&a,&exec),b"unexpected toolchain difference")?;
+            changed = 1;
+        }
+    }
+    check(changed == 1,b"unexpected toolchain difference")?;
+    let original = string(&before,field(&before,0,&exec))?;
+    pinned(&root,b"core/exec.rs",1048576,&original)?;
+    let current = string(&after,field(&after,0,&exec))?;
+    pinned(&repo,&exec,1048576,&current)?;
+    Some(())
+}
+
+fn pairs(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,item(&doc,rows[i],0))?;
+        let digest = string(&doc,item(&doc,rows[i],1))?;
+        if item(&doc,rows[i],2) != doc.len() { return None; }
+        std::json_members::add(&mut members,&name,&digest,true)?;
+    }
+    std::json_members::object(&members)
+}
+
+fn cached(name: &[u8]) -> bool uses alloc {
+    if !std::bytes::ends_with(&name,b".pyc") { return false; }
+    std::bytes::starts_with(&name,b"__pycache__/") || has(&name,b"/__pycache__/")
+}
+
+fn frozen_sources(root: &[u8], repo: &[u8]) -> Option<()> uses alloc,fs,io {
+    let data = text(&root,b"regression/inputs.sha256",1048576)?;
+    let rows = lines(&data)?;
+    let mut seen = pool();
+    let mut count = 0usize;
+    for i in 0usize..rows.len()
+        invariant count <= i
+    {
+        if i >= rows.len() { return None; }
+        let row = copy(&rows[i])?;
+        let gap = find(&row,b"  ",0);
+        if gap > row.len() || row.len()-gap < 2 { return None; }
+        let digest = copy(&row[0..gap])?;
+        let name = copy(&row[gap+2..row.len()])?;
+        check(std::path::is_normal_relative(&name) && locate(&seen,&name) == None,b"source path")?;
+        if !cached(&name) {
+            let id = intern(&mut seen,&name)?;
+            pinned(&repo,&name,33554432,&digest)?;
+            count += 1;
+        }
+    }
+    check(count == 1449,b"frozen source count")
+}
+
+fn unset(doc: &[u8], pos: usize) -> bool {
+    is_value(&doc,pos,b"[]") || is_value(&doc,pos,b"{}") || is_value(&doc,pos,b"null")
+        || is_value(&doc,pos,b"false") || is_value(&doc,pos,b"0") || is_value(&doc,pos,b"\"\"")
+}
+
+fn logs(pins: &[u8], root: &[u8]) -> Option<()> uses alloc,fs,io {
+    let before = support::load(&root,b"regression/before.sha256",1024)?;
+    let after = support::load(&root,b"regression/after.sha256",1024)?;
+    check(equal(&before,&after),b"changed test compiler")?;
+    // This archived file records the original observer. Check its bytes
+    // without depending on an installed copy of the old driver.
+    let observer = string(&pins,field(&pins,0,b"observer"))?;
+    pinned(&root,b"regression/post_repair.py",1048576,&observer)?;
+    let post = text(&root,b"regression/post_repair.log",1048576)?;
+    let lean = support::load(&root,b"tasks/lean.txt",1048576)?;
+    let digest = std::sha256::hex(&lean);
+    check(has(&post,b"Matched 9363 ") && has(&post,&digest),b"different scheduler log")?;
+    let proofs = text(&root,b"regression/native_proofs.log",1048576)?;
+    check(has(&proofs,b"test result: ok. 38 passed; 0 failed"),b"native regression")?;
+    let signed = text(&root,b"regression/signed_norito.log",1048576)?;
+    check(has(&signed,b"test result: ok. 2 passed; 0 failed"),b"native regression")?;
+    let builds = json(&root,b"regression/signed-builds.json",1048576)?;
+    check(replayed(&builds),b"signed replay")
+}
+
+fn obligations(doc: &[u8], pos: usize) -> u64 {
+    match unsigned(&doc,field(&doc,pos,b"obligations")) { Some(n) => n, None => 0, }
+}
+
+fn replayed(doc: &[u8]) -> bool uses alloc {
+    let rows = match array_offsets(&doc,0) { Some(list) => list, None => { return false; }, };
+    if rows.len() != 2 { return false; }
+    let a = rows[0];
+    let b = rows[1];
+    obligations(&doc,a) == 2747 && obligations(&doc,b) == 2804
+        && unset(&doc,field(&doc,a,b"assumptions")) && unset(&doc,field(&doc,b,b"assumptions"))
+        && same(&doc,field(&doc,a,b"build"),field(&doc,b,b"build"))
+}
+
+struct Rows {
+    text: Vec<u8>,
+    count: usize,
+}
+
+fn coverage(root: &[u8], name: &[u8]) -> Option<Rows> uses alloc,fs,io {
+    let doc = json(&root,&name,2097152)?;
+    let list = field(&doc,0,b"obligations");
+    let total = array_offsets(&doc,list)?.len();
+    let rows = by_id(&doc,list);
+    let ready = unset(&doc,field(&doc,0,b"open"))
+        && unset(&doc,field(&doc,0,b"definition_admission_error"))
+        && matches(&doc,0,b"profile",b"makoto-linear/3");
+    let replays = unsigned(&doc,field(&doc,0,b"replayed"));
+    match rows {
+        Some(text) => {
+            check(ready && replays == Some(total as u64) && closed(&text),b"open goal")?;
+            Some(Rows { text: text, count: total })
+        },
+        None => { refuse(b"open goal")?; None },
+    }
+}
+
+fn goals(root: &[u8]) -> Option<()> uses alloc,fs,io {
+    let path = under(&root,b"regression/coverage")?;
+    let files = names(&path,b".json")?;
+    let mut others = 0usize;
+    let mut total = 0u64;
+    let mut current: Vec<u8> = vec_new();
+    for i in 0usize..files.len()
+        invariant others <= i
+    {
+        if i >= files.len() { return None; }
+        let report = coverage(&path,&files[i])?;
+        if equal(&files[i],b"norito.json") {
+            check(report.count == 2804,b"coverage regression")?;
+            current = copy(&report.text)?;
+        } else {
+            others += 1;
+            if total > 1000000 || report.count > 1000000 { return None; }
+            total += report.count as u64;
+        }
+    }
+    let prior = coverage(&root,b"regression/previous.json")?;
+    check(current.len() > 0 && equal(&current,&prior.text) && others == 7 && total == 317,
+        b"coverage regression")
+}
+
+pub fn regressions(pins: &[u8], root: &[u8], repo: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || repo.len() == 0 { return None; }
+    let log = support::load(&root,b"loop/loop.log",1048576)?;
+    check(std::bytes::occurrences(&log,b"Mutation rejected by LoopCut:") == 41,b"loop control count")?;
+    folder(&pins,&root,b"drop-review")?;
+    toolchain(&root,&repo)?;
+    frozen_sources(&root,&repo)?;
+    logs(&pins,&root)?;
+    goals(&root)?;
+    copy(b"Checked the interpreter change, 40 native tests, 317 fixture and 2,804 Norito rows.\n")
+}

@@ -1,0 +1,95 @@
+use ml_vec::{filled, push};
+
+pub fn divided(of: &[usize], k: usize) -> Result<Split, Error> {
+    let mut train: Vec<usize> = vec_new();
+    let mut test: Vec<usize> = vec_new();
+    for r in 0..of.len()
+        invariant within(train@, r as int)
+        invariant within(test@, r as int)
+        invariant distinct(train@)
+        invariant distinct(test@)
+        invariant apart(train@, test@)
+        invariant train.len() + test.len() == r
+        invariant test.len() == members(of@, k as int, r as int)
+    {
+        ghost let a = train@;
+        ghost let b = test@;
+        if of[r] == k {
+            push(&mut test, r)?;
+            proof {
+                joined(test@, b, r);
+                wider(a, r as int);
+                still_apart(a, test@, b, r);
+            }
+        } else {
+            push(&mut train, r)?;
+            proof {
+                joined(train@, a, r);
+                wider(b, r as int);
+                apart_swapped(a, b);
+                still_apart(b, train@, a, r);
+                apart_swapped(b, train@);
+            }
+        }
+    }
+    Ok(Split { train: train, test: test })
+}
+
+/// The two lists as a division.
+fn paired(train: Vec<usize>, test: Vec<usize>, ghost bound: int) -> Split
+    requires within(train@, bound) && within(test@, bound)
+    requires distinct(train@) && distinct(test@)
+    requires apart(train@, test@)
+    ensures clean(result, bound)
+{
+    Split { train: train, test: test }
+}
+
+/// `out[i] = rows[at[i]]`.
+fn pick(rows: &[usize], at: &[usize], out: &mut [usize])
+    requires within(at@, rows.len()) && out.len() == at.len()
+    ensures out.len() == at.len()
+    ensures forall |i in 0..at.len()| out[i] == rows[at[i] as int]
+{
+    for i in 0..at.len()
+        invariant out.len() == at.len()
+        invariant forall |k in 0..i| out[k] == rows[at[k] as int]
+    {
+        out[i] = rows[at[i]];
+    }
+}
+
+/// The rows at some positions, which are as many different rows.
+fn picked(rows: &[usize], at: &[usize], ghost bound: int) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires within(rows@, bound) && distinct(rows@)
+    requires within(at@, rows.len()) && distinct(at@)
+    ensures match result {
+        Ok(v) => v.len() == at.len() && forall |i in 0..at.len()| v[i] == rows[at[i] as int],
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, bound),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => distinct(v@),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(at.len(), 0usize)?;
+    pick(&rows, &at, &mut out);
+    proof {
+        chosen(out@, rows@, at@, bound);
+    }
+    Ok(out)
+}
+
+pub fn nested(rows: &[usize], s: &Split, ghost bound: int) -> Result<Split, Error> {
+    let train = picked(&rows, &s.train, bound)?;
+    let test = picked(&rows, &s.test, bound)?;
+    proof {
+        chosen_apart(train@, test@, rows@, s.train@, s.test@);
+    }
+    Ok(paired(train, test, bound))
+}

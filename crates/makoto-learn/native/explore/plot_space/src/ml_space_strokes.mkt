@@ -1,0 +1,368 @@
+use ml_plot_maps::{Ramp, ramp, shade};
+use ml_plot_model::Mark;
+use ml_plot_stage::color_of;
+use ml_real::{clamp, max};
+use ml_sort::argsort;
+use ml_space::Shape;
+use ml_space_camera::{Solid, View, nearness, seen, solid};
+use ml_space_facet::Place;
+use ml_space_light::hazed;
+use ml_space_mesh::{look_of, points_of};
+use ml_space_outline::shortened;
+use ml_space_room::{Room, ground, within};
+use ml_space_sight::{Stretch, sight, stretches};
+use ml_space_strand::{Dot, Thread};
+use ml_space_thin::picks;
+use ml_vec::{filled, push};
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn number_of(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+fn point_at(xs: &[Solid], i: usize) -> Solid {
+    if i < xs.len() { xs[i] } else { solid(0.0 / 0.0, 0.0, 0.0) }
+}
+
+fn is_whole(p: Solid) -> bool {
+    p.x - p.x == 0.0 && p.y - p.y == 0.0 && p.z - p.z == 0.0
+}
+
+fn is_equal(a: Solid, b: Solid) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Lines under construction: the last one can still grow.
+struct Pencil {
+    open: bool,
+    slot: usize,
+    lift: f64,
+}
+
+fn between(a: Place, b: Place, t: f64) -> Place {
+    if t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    Place { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y), z: a.z + t * (b.z - a.z) }
+}
+
+fn stretch_at(all: &[Stretch], i: usize) -> Stretch {
+    if i < all.len() { all[i] } else { Stretch { from: 0.0, to: 0.0, hidden: true, slot: 0 } }
+}
+
+/// Add the seen stretches of a segment to the last line, or to new ones.
+fn add_segment(
+    p: &mut Pens,
+    q: &mut Pencil,
+    o: &Order,
+    screen: &mut Screen,
+    a: Place,
+    b: Place,
+    body: usize,
+    look: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let all = stretches(&o, &mut screen, a, b, q.lift)?;
+    for i in 0..all.len() {
+        let part = stretch_at(&all, i);
+        if part.hidden {
+            q.open = false;
+        } else {
+            let end = between(a, b, part.to);
+            let last = p.strokes.threads.len();
+            if q.open && q.slot == part.slot && last > 0 {
+                push(&mut p.strokes.places, end)?;
+                p.strokes.threads[last - 1].count = p.strokes.threads[last - 1].count +% 1;
+            } else {
+                let first = p.strokes.places.len();
+                push(&mut p.strokes.places, between(a, b, part.from))?;
+                push(&mut p.strokes.places, end)?;
+                push(
+                    &mut p.strokes.threads,
+                    Thread { first: first, count: 2, look: look, slot: part.slot },
+                )?;
+                push(&mut p.threads, body)?;
+            }
+            q.open = true;
+            q.slot = part.slot;
+        }
+    }
+    Ok(())
+}
+
+/// Add the line through points of the box, cut off at its faces.
+fn add_line(
+    p: &mut Pens,
+    k: &Frame,
+    o: &Order,
+    screen: &mut Screen,
+    at: &[Solid],
+    body: usize,
+    look: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut q = Pencil { open: false, slot: 0, lift: LIFT * k.view.scale };
+    for i in 0..at.len() {
+        if i > 0 {
+            let a = at[i - 1];
+            let b = at[i];
+            if is_whole(a) && is_whole(b) {
+                match shortened(a, b, &k.room) {
+                    Some(x) => {
+                        if !is_equal(x.from, a) {
+                            q.open = false;
+                        }
+                        let from = seen(&k.view, x.from);
+                        let to = seen(&k.view, x.to);
+                        add_segment(&mut p, &mut q, &o, &mut screen, from, to, body, look)?;
+                        if !is_equal(x.to, b) {
+                            q.open = false;
+                        }
+                    }
+                    None => {
+                        q.open = false;
+                    }
+                }
+            } else {
+                q.open = false;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rows and columns of a sheet as lines.
+fn add_wire(
+    p: &mut Pens,
+    s: &Space,
+    k: &Frame,
+    o: &Order,
+    screen: &mut Screen,
+    body: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    if body >= s.bodies.len() || s.bodies[body].cols == 0 {
+        return Err(Error::Shape);
+    }
+    let cols = s.bodies[body].cols;
+    let rows = s.bodies[body].z.len() / cols;
+    let at = points_of(&s, &k.room, body)?;
+    let c = picks(rows, cols, s.most_cells)?;
+    for i in 0..c.rows.len() {
+        let mut row: Vec<Solid> = vec_new();
+        for j in 0..cols {
+            push(&mut row, point_at(&at, number_of(&c.rows, i) *% cols +% j))?;
+        }
+        add_line(&mut p, &k, &o, &mut screen, &row, body, body)?;
+    }
+    for j in 0..c.cols.len() {
+        let mut column: Vec<Solid> = vec_new();
+        for i in 0..rows {
+            push(&mut column, point_at(&at, i *% cols +% number_of(&c.cols, j)))?;
+        }
+        add_line(&mut p, &k, &o, &mut screen, &column, body, body)?;
+    }
+    Ok(())
+}
+
+pub fn size_in(s: &Space, body: usize) -> f64 {
+    if body >= s.bodies.len() {
+        return 1.0;
+    }
+    ml_space_look::size_in(&s.flat, s.bodies[body].mark, s.bodies[body].z.len())
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if xs[i] > most && xs[i] < 1.0 / 0.0 {
+            most = xs[i];
+        }
+    }
+    most
+}
+
+/// How far a point lies between the nearest and the farthest corner of the box, from 0 to 1.
+fn depth_of(v: &View, r: &Room, p: Solid) -> f64 {
+    let most = f64_abs(v.toward.x) * r.half.x
+        + f64_abs(v.toward.y) * r.half.y
+        + f64_abs(v.toward.z) * r.half.z;
+    clamp(0.5 - nearness(&v, p) / (2.0 * most), 0.0, 1.0)
+}
+
+/// The numbers of the points of a body that are drawn. Of more than `most_points`, only the nearest one is kept in each square of the page
+/// whose side is a third of the size of a mark.
+fn kept(s: &Space, k: &Frame, at: &[Solid], size: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    if at.len() <= s.most_points {
+        for i in 0..at.len() {
+            push(&mut out, i)?;
+        }
+        return Ok(out);
+    }
+    let t = s.flat.theme;
+    let step = max(size / 3.0, 0.25);
+    let wide: usize = clamp(f64_ceil(t.width / step), 1.0, 20000.0) as% usize;
+    let high: usize = clamp(f64_ceil(t.height / step), 1.0, 20000.0) as% usize;
+    let none: usize = at.len();
+    let mut best = filled(wide *% high, none)?;
+    for i in 0..at.len() {
+        let p = seen(&k.view, at[i]);
+        if within(&k.room, at[i]) {
+            let x: usize = clamp(p.x / step, 0.0, wide as% f64) as% usize;
+            let y: usize = clamp(p.y / step, 0.0, high as% f64) as% usize;
+            nearer(&mut best, y *% wide +% x, i, &at, &k.view);
+        }
+    }
+    for i in 0..best.len() {
+        let n = number_of(&best, i);
+        if n < none {
+            push(&mut out, n)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Let a square keep point `i` if it is nearer than the one that it has.
+fn nearer(best: &mut [usize], cell: usize, i: usize, at: &[Solid], v: &View) {
+    if cell < best.len() {
+        let old_one = best[cell];
+        if old_one >= at.len()
+            || nearness(&v, point_at(&at, i)) > nearness(&v, point_at(&at, old_one)) {
+            best[cell] = i;
+        }
+    }
+}
+
+/// The colour of point `i`, or `None` if its value is missing.
+fn color_in(m: &Mark, r: &Ramp, plain: Rgba, i: usize) -> Option<Rgba> {
+    if m.z.len() > 0 { shade(&r, number(&m.z, i)) } else { Some(plain) }
+}
+
+fn add_points(
+    p: &mut Pens,
+    s: &Space,
+    k: &Frame,
+    o: &Order,
+    screen: &mut Screen,
+    body: usize,
+    values: Range,
+) -> Result<(), Error>
+    uses alloc
+{
+    if body >= s.bodies.len() || s.bodies[body].mark >= s.flat.marks.len() {
+        return Err(Error::Shape);
+    }
+    let mark = s.bodies[body].mark;
+    let t = s.flat.theme;
+    let on = look_of(&s, mark, values);
+    let colors = ramp(&s.flat.marks[mark], &on)?;
+    let plain = color_of(&s.flat.marks[mark], &on, &t, 1.0);
+    let at = points_of(&s, &k.room, body)?;
+    let size = size_in(&s, body);
+    let most = largest(&s.flat.marks[mark].u);
+    let which = kept(&s, &k, &at, size)?;
+    p.points = p.points +% at.len();
+    let mut outside: usize = 0;
+    for i in 0..at.len() {
+        if !within(&k.room, at[i]) {
+            outside = outside +% 1;
+        }
+    }
+    p.missing = p.missing +% outside;
+    if at.len() > s.most_points {
+        p.covered = p.covered +% (at.len() -% outside -% which.len());
+    }
+    let mapped = s.flat.marks[mark].z.len() > 0;
+    for j in 0..which.len() {
+        let i = number_of(&which, j);
+        let q = point_at(&at, i);
+        if within(&k.room, q) {
+            let look = color_in(&s.flat.marks[mark], &colors, plain, i);
+            let mut scale: f64 = 1.0;
+            if s.flat.marks[mark].u.len() > 0 {
+                let u = number(&s.flat.marks[mark].u, i);
+                scale = if u > 0.0 && most > 0.0 { f64_sqrt(u / most) } else { 0.0 };
+            }
+            match look {
+                Some(c) => {
+                    let place = seen(&k.view, q);
+                    if k.view.far > 0.0 {
+                        scale = scale * k.view.far / (k.view.far - nearness(&k.view, q));
+                    }
+                    let shown = if s.haze && !mapped {
+                        hazed(c, t.paper, depth_of(&k.view, &k.room, q))
+                    } else {
+                        c
+                    };
+                    let v = sight(&o, &screen, place, LIFT * k.view.scale);
+                    if v.hidden {
+                        p.hidden = p.hidden +% 1;
+                    } else {
+                        if scale > 0.0 {
+                            push(
+                                &mut p.strokes.dots,
+                                Dot { at: place, reach: scale * size / 2.0, slot: v.slot },
+                            )?;
+                            push(&mut p.dots, body)?;
+                            push(&mut p.sizes, scale)?;
+                            push(&mut p.colors, shown)?;
+                        }
+                    }
+                }
+                None => {
+                    p.missing = p.missing +% 1;
+                }
+            }
+            if s.bodies[body].drops && scale > 0.0 {
+                let foot = [q, solid(q.x, q.y, ground(&k.room))];
+                add_line(&mut p, &k, &o, &mut screen, &foot, DROPS, DROPS)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn strokes(s: &Space, k: &Frame, o: &Order, screen: &mut Screen, values: Range) -> Result<
+    Pens,
+    Error,
+> {
+    let mut p = Pens {
+        strokes: Strokes { places: vec_new(), threads: vec_new(), dots: vec_new() },
+        threads: vec_new(),
+        dots: vec_new(),
+        sizes: vec_new(),
+        colors: vec_new(),
+        points: 0,
+        missing: 0,
+        hidden: 0,
+        covered: 0,
+    };
+    for i in 0..s.bodies.len() {
+        match s.bodies[i].shape {
+            Shape::Points => add_points(&mut p, &s, &k, &o, &mut screen, i, values)?,
+            Shape::Line => {
+                let at = points_of(&s, &k.room, i)?;
+                add_line(&mut p, &k, &o, &mut screen, &at, i, i)?;
+            }
+            Shape::Sheet => {
+                if s.bodies[i].bare && s.bodies[i].open {
+                    add_wire(&mut p, &s, &k, &o, &mut screen, i)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(p)
+}

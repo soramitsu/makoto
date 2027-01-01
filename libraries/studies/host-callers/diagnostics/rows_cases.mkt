@@ -1,0 +1,115 @@
+// Single State rows and their compact JSON requests. Each line holds the
+// table, its declared length, the key, its declared length and the request,
+// or a minus sign where the selection must be refused. The digest of these
+// lines was recorded from Python, with json.dumps writing the requests.
+mod random_bits;
+mod reference;
+use std::byte_writer::Writer;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::mt19937::seed;
+
+fn plain(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95
+}
+
+fn valid(table: &[u8], tn: usize, key: &[u8], kn: usize) -> bool {
+    if tn == 0 || tn > 256 || tn > table.len() || kn > 4096 || kn > key.len() { return false; }
+    for i in 0usize..tn { if !plain(table[i]) { return false; } }
+    true
+}
+
+fn emit(out: &mut Writer, table: &[u8], tn: usize, key: &[u8], kn: usize) uses io, alloc {
+    reference::field(&mut out, &table);
+    put(&mut out, b" ");
+    number(&mut out, tn as u64);
+    put(&mut out, b" ");
+    reference::field(&mut out, &key);
+    put(&mut out, b" ");
+    number(&mut out, kn as u64);
+    if valid(&table, tn, &key, kn) {
+        put(&mut out, b" {\"rows\":[{\"table\":\"");
+        put(&mut out, &table[0..tn]);
+        put(&mut out, b"\",\"key_hex\":\"");
+        hex_bytes(&mut out, &key[0..kn], false);
+        put(&mut out, b"\"}]}\n");
+    } else {
+        put(&mut out, b" -\n");
+    }
+    reference::flush(&mut out);
+}
+
+// Every byte at three places of a name, and every byte inside a key.
+fn octets(out: &mut Writer) uses io, alloc {
+    for b in 0usize..256 {
+        for at in 0usize..3 {
+            let mut name = [97u8, 95, 66, 47];
+            name[at] = b as u8;
+            emit(&mut out, &name, 3, b"\xff\0", 1);
+        }
+        let key = [0u8, b as u8, 255];
+        emit(&mut out, b"world.assets", 12, &key, 3);
+    }
+}
+
+fn limits(out: &mut Writer) uses io, alloc {
+    let letters = [65u8; 257];
+    let mut key = [33u8; 4097];
+    for i in 0usize..4096 { key[i] = (i % 256) as u8; }
+    let tables = [0usize, 1, 255, 256, 257, 258, usize::MAX];
+    let keys = [0usize, 1, 4095, 4096, 4097, 4098, usize::MAX];
+    for i in 0usize..7 {
+        for j in 0usize..7 { emit(&mut out, &letters, tables[i], &key, keys[j]); }
+    }
+}
+
+// A number below the bound, drawn like Random.randrange draws it.
+fn below(state: &mut [u32; 624], cursor: &mut [usize; 1], bits: usize, bound: usize) -> usize {
+    let mut raw = [0u8; 4];
+    let mut value: usize = bound;
+    while value >= bound {
+        random_bits::draw(&mut state, &mut cursor, bits, &mut raw);
+        value = raw[0] as usize + 256 * raw[1] as usize;
+    }
+    value
+}
+
+// The letters, the digits, an underscore and a dot.
+fn letter(n: u8) -> u8 {
+    if n < 26 { 65 + n } else if n < 52 { 71 + n } else if n < 62 { n - 4 } else if n == 62 { 95 } else { 46 }
+}
+
+// The bytes after both declared lengths must not matter. A length one past
+// the end must be refused.
+fn random(out: &mut Writer) uses io, alloc {
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 0x524f5753);
+    for i in 0usize..4096 {
+        let n = 1 + below(&mut state, &mut cursor, 9, 256);
+        let k = below(&mut state, &mut cursor, 10, 513);
+        let mut table = [47u8; 257];
+        let mut key = [255u8; 520];
+        for j in 0usize..n {
+            // Random.choices uses the top bits of the first of two words.
+            let mut words = [0u8; 8];
+            random_bits::draw(&mut state, &mut cursor, 64, &mut words);
+            table[j] = letter(words[3] / 4);
+        }
+        random_bits::draw(&mut state, &mut cursor, 8 * k, &mut key[0..k]);
+        key[k] = 255;
+        emit(&mut out, &table[0..n + 1], n, &key[0..k + 1], k);
+        emit(&mut out, &table[0..n], n + 1, &key[0..k], k);
+        emit(&mut out, &table[0..n], n, &key[0..k], k + 1);
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut out = writer();
+    octets(&mut out);
+    limits(&mut out);
+    random(&mut out);
+    0
+}

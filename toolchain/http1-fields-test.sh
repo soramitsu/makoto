@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 
-printf 'makoto-seed/1 sha256:8137a7ba7e1249c59b2654a8af54dc68aafc875ee96f7364d0ad0fde5ca6bab4\n' > "$tmp/lock"
+printf 'makoto-seed/1 sha256:c01b703f22c06e189b50c5be2699d2050fe3c2f10cadf2f614684246a3cae5be\n' > "$tmp/lock"
 "$package" locked "$library" "$tmp/lock" > "$tmp/input"
 "$derive" qualified "$tmp/input" "$here/http1-fields.qualification"
 
@@ -42,9 +42,9 @@ sed 's/let mut k: usize = s + 7;/assert s <= e; let mut k: usize = s + 7;/' "$tm
 cat > "$tmp/other" <<'PIN'
 makoto-qualified-statements/9
 imports h1_fields
-input 35a99a3e58cc3b4a07033cfe850aa1510fd0cad6555b65215de8045ffb767097
-statements 5c793fa7f16e15b5d6f5ec3a3ede6012f3ea7e36f72ed982f5668cef541a346b
-count 464
+input a19c986b2f27bb19d219a80912026b9bf96252d0fd698ea08898d1ae5397fc95
+statements 68f7a2ffac11c21e45c35f200f8ed9c6a79bda6ef487e65a953dd6b0283f8a5d
+count 484
 PIN
 "$derive" qualified "$tmp/alternate" "$tmp/other"
 reject "$tmp/alternate" "$pin" "changed assertion"
@@ -60,27 +60,27 @@ refuse() {
 }
 
 refuse prefix 's/data\[s + 6\] == 32)/data[s + 6] == 33)/' \
-    ada87148441f15f0c4b9fc087e467a00bbd4bb7626b2a540742ca54e57718a2a \
-    b2887b6cd357695ed3e49b5085e7a91407678ced9b5b0090e3784f841f82e0f3 463
+    aa67351c50b0bd2dbcd43714ecfa4a16914c2fcf12510829cd302d5d46cb662a \
+    beb9eeb41af26559516d85766f588fa838045fefbfe5c65c805ffc66f36a2ddb 483
 refuse upper 's/33 <= data\[k\] \&\& data\[k\] <= 126/33 <= data[k] \&\& data[k] <= 125/' \
-    f1ea314f8fe7d2a7f19f5702da7b3b4135ebf9a500c2b0477d6194464ea6a3d7 \
-    b044581ab388ad720c9cb53ce8043cb706f4fcd8cb6ea59597844737182e88c8 463
+    aabaabec3097d436e171d294d5c6154f8682fe484b8706d4d72acccd5e5da79c \
+    06ad8afdeec0d94cf47a4799cad531abeddbcfdb8752605df4bf3e527144dfaa 483
 refuse lower 's/        if data\[k\] < 33/        if data[k] < 32/' \
-    12e7b3de42651ad9cc4fb74c9628310586f0acbba20f99c10306694e50ed55b5 \
-    2a2a80ca247d342d7d07c0388b120671c021f4af894ac5b5de3466d87edac3f3 463
+    a4487c48cf1a76b3852de5e4112f934e1c2f958a020312591a6288b54d2c0205 \
+    baa166791fe89f82c6eaa1624cfd0163d3f8614d4af157083dd8134ffc26a50f 483
 refuse scaled '/^#file h1_fields$/,/^#/ s/invariant at == 4 \* k \&\& at <= fields.len()/invariant at == k \&\& at <= fields.len()/' \
-    8a87cd0162bf39f7d080783befd1857efa6671f5652adda8208527a3ccfb53ef \
-    9596df41ebb7ea72abf796288d5c21f08fe5fe6293c54222c16308838b8e94c9 463
+    ae36482c871bd40fb65ef266e72f05e78f96c07e9623d99967c6c66b9db2c0dd \
+    d4c5e45b88cf68fbdda4cbabf82234ba73c8465fa6bcd73b3b8582c6fb41bace 483
 refuse wrong_start 's/114, 32, 120\], 0, 8) == 7;/114, 32, 120], 0, 8) == 8;/' \
-    77ebf0de3db46e10e36f4df903d6e7351385ec1340fd1cb45af2b218568db0ef \
-    6acdf133488fc7af7d6de5fb038cf3b2629f6bd24051e015eb3c57034a6bece9 463
+    3f85a595e36f16c66767b2f322d41ffba69c03447d8a9fb7fa231ccc8cb8e94e \
+    071532e906aaa49c18771eb9959a4ffd53f05fbf76b787b751d9a0bf55636221 483
 refuse bad_byte 's/114, 32, 120\], 0, 8) == 7;/114, 32, 127], 0, 8) == 7;/' \
-    378f379fce0e9dcf543091845c796c80e0c2d48a17c024022bea63621960db85 \
-    7f4cf7326265cd36a18c1d73156f2b71c7115d7f25c6b7f992158f3232611e6c 463
+    15de53b5de5678c0c7bbe7d29ff1af86b01e48aa4486ef20f4f19a99ee25b425 \
+    ddc69cd138e6740ed76c3dc8ceb805d6346f0d26b44b93e09eb47b03ceb19213 483
 refuse cycle 's/visible_run(data, s + 7, e)/exact_bearer(data, s + 7, e)/' \
-    6fb81c2f7bb2b46eeb8f4ce775d38b2625146b6cfb4b3e2d83feef6d69a53d1c \
-    02d635653c9967aea9ebfa079576335402e3a34c9872ecfed27dc464e8f0bcd0 463
+    cc537f87fa84e9e82387fb53650c4c643ffd9a55020bcb92c1ff600428bb3f66 \
+    6c4c0454903afd9803141a36536049eec24b53514f37694f7c65899f42ee8499 483
 refuse missing 's/^pub spec fn visible_run(/pub spec fn missing_run(/' \
-    f2ee5db3e067ddb61d3942ada9133dde99351777c81992c9d096683e70be0fe4 \
-    02d635653c9967aea9ebfa079576335402e3a34c9872ecfed27dc464e8f0bcd0 463
+    7f465ff128e78809dcd6fa1cbfe913e10df8e0c8b92d57b3b8494f8bc361e4af \
+    6c4c0454903afd9803141a36536049eec24b53514f37694f7c65899f42ee8499 483
 echo 'HTTP/1 fields import closure and mutation controls passed.'

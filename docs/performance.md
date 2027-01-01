@@ -1,5 +1,10 @@
 # See what the compiler did
 
+For measured changes to the self-hosted tools and compiled workloads,
+see [Makoto runtime measurements](../toolchain/maintainer/benchmarks/README.md).
+The comparison includes the input sizes, timing commands and cases where
+the full application saw little change.
+
 Add `--explain-performance` to a checked or release build. Keep your usual
 review, lock and proof options.
 

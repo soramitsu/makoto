@@ -1,0 +1,163 @@
+pub fn magnitude(x: i128) -> u128 {
+    if x < 0 { (0 -% x) as% u128 } else { x as u128 }
+}
+
+pub fn float(x: u128) -> f64 {
+    let high = (x >> 64) as% u64;
+    let low = x as% u64;
+    (high as% f64) * 18446744073709551616.0 + low as% f64
+}
+
+pub fn score(s: Sides, squared: bool) -> f64 {
+    let a = float(s.left);
+    let b = float(s.right);
+    if squared {
+        return a * a / (s.left_weight as% f64) + b * b / (s.right_weight as% f64);
+    }
+    a / (s.left_weight as% f64) + b / (s.right_weight as% f64)
+}
+
+// Numbers are slices of 64-bit digits, lowest first.
+
+/// `out = a * b`.
+fn multiply(a: &[u64], b: &[u64], out: &mut [u64])
+    requires out.len() == a.len() + b.len()
+{
+    for i in 0..out.len() {
+        out[i] = 0;
+    }
+    let n = b.len();
+    for i in 0..a.len() {
+        let mut carry: u64 = 0;
+        for j in 0..n {
+            // At most `(2^64 - 1)^2 + 2 (2^64 - 1) = 2^128 - 1`, so nothing wraps.
+            let t = (a[i] as u128) *% (b[j] as u128) +% (out[i + j] as u128) +% (carry as u128);
+            out[i + j] = t as% u64;
+            carry = (t >> 64) as% u64;
+        }
+        out[i + n] = carry;
+    }
+}
+
+/// `a = a + b`. The sum fits, because every number here has zero digits above it.
+fn add(a: &mut [u64], b: &[u64])
+    requires a.len() == b.len()
+{
+    let mut carry: u64 = 0;
+    for i in 0..a.len() {
+        let t = (a[i] as u128) +% (b[i] as u128) +% (carry as u128);
+        a[i] = t as% u64;
+        carry = (t >> 64) as% u64;
+    }
+}
+
+/// `out = p * weight`, where `p` is `x` or its square.
+fn weighted(x: u128, squared: bool, weight: u64, out: &mut [u64])
+    requires out.len() == 5
+{
+    let digits = [x as% u64, (x >> 64) as% u64];
+    let one = [1u64, 0];
+    let mut p = [0u64; 4];
+    if squared {
+        multiply(&digits, &digits, &mut p);
+    } else {
+        multiply(&digits, &one, &mut p);
+    }
+    let w = [weight];
+    multiply(&p, &w, &mut out);
+}
+
+/// `p b + q a`, the numerator of a score over the denominator `a b`.
+fn numerator(s: Sides, squared: bool, out: &mut [u64])
+    requires out.len() == 5
+{
+    let mut other = [0u64; 5];
+    weighted(s.left, squared, s.right_weight, &mut out);
+    weighted(s.right, squared, s.left_weight, &mut other);
+    add(&mut out, &other);
+}
+
+/// The numerator of the score of `s` times the denominator of the score of `t`.
+fn crossed(s: Sides, t: Sides, squared: bool, out: &mut [u64])
+    requires out.len() == 7
+{
+    let mut n = [0u64; 5];
+    numerator(s, squared, &mut n);
+    let d = (t.left_weight as u128) * (t.right_weight as u128);
+    let digits = [d as% u64, (d >> 64) as% u64];
+    multiply(&n, &digits, &mut out);
+}
+
+/// Whether `a > b`.
+fn above(a: &[u64], b: &[u64]) -> bool
+    requires a.len() == b.len()
+{
+    let n = a.len();
+    for k in 0..n {
+        let i = n - 1 - k;
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    false
+}
+
+fn same(s: Sides, t: Sides) -> bool
+    ensures s == t ==> result
+{
+    s.left == t.left
+        && s.right == t.right
+        && s.left_weight == t.left_weight
+        && s.right_weight == t.right_weight
+}
+
+pub fn exceeds(s: Sides, t: Sides, squared: bool) -> bool {
+    if same(s, t) {
+        return false;
+    }
+    let mut a = [0u64; 7];
+    let mut b = [0u64; 7];
+    crossed(s, t, squared, &mut a);
+    crossed(t, s, squared, &mut b);
+    above(&a, &b)
+}
+
+/// `a = a - b`, for `a >= b`.
+fn subtract(a: &mut [u64], b: &[u64])
+    requires a.len() == b.len()
+{
+    let mut borrow: u64 = 0;
+    for i in 0..a.len() {
+        let x = a[i];
+        let y = b[i];
+        a[i] = x -% y -% borrow;
+        borrow = if x < y || (x == y && borrow > 0) { 1 } else { 0 };
+    }
+}
+
+/// The number as a float, with a relative error below 2^-50.
+fn rounded(a: &[u64]) -> f64 {
+    let n = a.len();
+    let mut x = 0.0;
+    for k in 0..n {
+        x = x * 18446744073709551616.0 + a[n - 1 - k] as% f64;
+    }
+    x
+}
+
+pub fn gain(s: Sides, whole: u128, squared: bool) -> f64 {
+    let w = s.left_weight +% s.right_weight;
+    let mut n = [0u64; 5];
+    numerator(s, squared, &mut n);
+    let mut a = [0u64; 7];
+    let factor = [w, 0];
+    multiply(&n, &factor, &mut a);
+    let mut r = [0u64; 5];
+    weighted(whole, squared, 1, &mut r);
+    let d = (s.left_weight as u128) * (s.right_weight as u128);
+    let digits = [d as% u64, (d >> 64) as% u64];
+    let mut b = [0u64; 7];
+    multiply(&r, &digits, &mut b);
+    subtract(&mut a, &b);
+    rounded(&a) / (s.left_weight as% f64) / (s.right_weight as% f64) / (w as% f64)
+}

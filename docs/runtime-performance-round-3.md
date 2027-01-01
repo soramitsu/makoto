@@ -297,8 +297,10 @@ With Darwin's `stdbuf -oL`, both completed all checks including the eight
 stored programs, with identical output and status 0. The timing samples
 used default buffering. For this comparison the build commands from
 [the interpreter suite](../toolchain/interp/check.sh) ran in parallel,
-and its test body reused those binaries in fresh directories. Reproduce
-the two configurations with the following commands.
+and its test body reused those binaries in fresh directories. These
+commands reproduce the two configurations on the measured sources.
+The current [interpreter build](../toolchain/interp/README.md) uses a
+private emitter that flushes each `println` even with default buffering.
 
 ```sh
 sh toolchain/interp/check.sh "$SEED"

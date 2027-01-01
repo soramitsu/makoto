@@ -1,0 +1,145 @@
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{read_column, write_column};
+use ml_real::{frexp, pair_ldexp, power_of_two};
+use ml_stats_moments::{Centre, centre};
+use ml_stats_sums::deviation;
+use ml_vec::{filled, push, row_fits};
+
+/// Put the deviations from the centre in the place of the values. The largest magnitude is
+/// returned.
+fn deviations(xs: &mut [f64], c: Centre) -> f64
+    ensures xs.len() == old(xs).len()
+{
+    let factor = power_of_two(0 -% c.exponent);
+    let mut most = 0.0;
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        let d = deviation(factor * xs[i], c.mean).hi;
+        xs[i] = d;
+        if f64_abs(d) > most {
+            most = f64_abs(d);
+        }
+    }
+    most
+}
+
+fn multiply(xs: &mut [f64], times: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[i] = xs[i] * times;
+    }
+}
+
+/// The mean of a column and the exponent of its unit.
+#[derive(Copy)]
+struct Place {
+    mean: f64,
+    exponent: i32,
+}
+
+/// Centre one column in place.
+fn placed(xs: &mut [f64]) -> Result<Place, Error>
+    ensures xs.len() == old(xs).len()
+{
+    let c = centre(&xs)?;
+    let mean = pair_ldexp(c.mean, c.exponent);
+    if c.low == c.high {
+        multiply(&mut xs, 0.0);
+        return Ok(Place { mean: mean, exponent: 0 });
+    }
+    let most = deviations(&mut xs, c);
+    let e: i32 = frexp(most).exponent;
+    multiply(&mut xs, power_of_two(0 -% e));
+    Ok(Place { mean: mean, exponent: c.exponent +% e })
+}
+
+/// Centre the columns of `a` one by one and write them to `z`.
+fn place_columns(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    z: &mut [f64],
+    means: &mut Vec<f64>,
+    exponents: &mut Vec<i32>,
+) -> Result<(), Error>
+    uses alloc
+    requires a.len() == rows * cols && z.len() == rows * cols
+    ensures z.len() == old(z).len()
+{
+    let mut xs = filled(rows, 0.0)?;
+    for j in 0..cols
+        invariant xs.len() == rows
+        invariant z.len() == rows * cols
+    {
+        read_column(&a, rows, cols, j, &mut xs);
+        let p = placed(&mut xs)?;
+        write_column(&mut z, rows, cols, j, &xs);
+        push(&mut means, p.mean)?;
+        push(&mut exponents, p.exponent)?;
+    }
+    Ok(())
+}
+
+fn joined(z: Matrix, means: Vec<f64>, exponents: Vec<i32>, rows: usize, cols: usize) -> Centred
+    requires shaped(z, rows as int, cols as int) && means.len() == cols && exponents.len() == cols
+    ensures centred_as(result, rows as int, cols as int)
+{
+    Centred { z: z, means: means, exponents: exponents }
+}
+
+pub fn centred(x: &Matrix) -> Result<Centred, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if x.rows == 0 {
+        return Err(Error::Domain);
+    }
+    let mut z = zeros(x.rows, x.cols)?;
+    let mut means: Vec<f64> = vec_new();
+    let mut exponents: Vec<i32> = vec_new();
+    place_columns(&x.data, x.rows, x.cols, &mut z.data, &mut means, &mut exponents)?;
+    if means.len() != x.cols || exponents.len() != x.cols {
+        return Err(Error::Limit);
+    }
+    proof {
+        assert shaped(z, x.rows as int, x.cols as int);
+    }
+    Ok(joined(z, means, exponents, x.rows, x.cols))
+}
+
+fn has_gap(row: &[f64]) -> bool {
+    for j in 0..row.len() {
+        if row[j] != row[j] {
+            return true;
+        }
+    }
+    false
+}
+
+fn gather(a: &[f64], rows: usize, cols: usize, kept: &mut Vec<usize>) -> Result<(), Error>
+    uses alloc
+    requires a.len() == rows * cols
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        if !has_gap(&a[i * cols..i * cols + cols]) {
+            push(&mut kept, i)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn complete(x: &Matrix) -> Result<Vec<usize>, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut kept: Vec<usize> = vec_new();
+    gather(&x.data, x.rows, x.cols, &mut kept)?;
+    Ok(kept)
+}

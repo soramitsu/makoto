@@ -1,0 +1,363 @@
+use ml_decompose_missing_row::{Shape, residuals, settle, shape_of, times};
+use ml_matrix::{is_valid, zeros};
+use ml_sum::accumulate;
+use ml_vec::{filled, product, row_fits};
+use ml_vector::{add_scaled, dot};
+
+// The sums
+
+/// `y y^T`, with `noise V` added to the part of `z`.
+fn moment(y: &[f64], v: &[f64], q: usize, noise: f64, out: &mut [f64])
+    requires y.len() == q + 1 && v.len() == q * q && out.len() == (q + 1) * (q + 1)
+    ensures out.len() == old(out).len()
+{
+    let p = q + 1;
+    for i in 0..p {
+        proof {
+            row_fits(i as int, p as int, p as int);
+        }
+        ml_vec::fill(&mut out[i * p..i * p + p], 0.0);
+        add_scaled(y[i], &y, &mut out[i * p..i * p + p]);
+        if i < q {
+            proof {
+                row_fits(i as int, q as int, q as int);
+            }
+            add_scaled(noise, &v[i * q..i * q + q], &mut out[i * p..i * p + q]);
+        }
+    }
+}
+
+/// Add `e_j y` to row `j` of `cross` and `e_j^2` to `rest[j]`.
+fn add_residuals(e: &[f64], y: &[f64], cross: &mut [f64], rest: &mut [f64])
+    requires cross.len() == e.len() * y.len() && rest.len() == e.len()
+    ensures cross.len() == old(cross).len()
+    ensures rest.len() == old(rest).len()
+{
+    let (m, p) = (e.len(), y.len());
+    for j in 0..m {
+        if e[j] == e[j] {
+            proof {
+                row_fits(j as int, m as int, p as int);
+            }
+            add_scaled(e[j], &y, &mut cross[j * p..j * p + p]);
+            rest[j] = rest[j] + e[j] * e[j];
+        }
+    }
+}
+
+/// Add the part of the covariance `noise V` of `z`, `times` times, for the columns that `e` has:
+/// `-noise V w_j` to `cross` and `w_j^T noise V w_j` to `rest`.
+fn add_spread(
+    e: &[f64],
+    w: &[f64],
+    v: &[f64],
+    q: usize,
+    scale: f64,
+    spare: &mut [f64],
+    cross: &mut [f64],
+    rest: &mut [f64],
+)
+    requires w.len() == e.len() * q && v.len() == q * q && spare.len() == q
+    requires cross.len() == e.len() * (q + 1) && rest.len() == e.len()
+    ensures cross.len() == old(cross).len()
+    ensures rest.len() == old(rest).len()
+    ensures spare.len() == old(spare).len()
+{
+    let m = e.len();
+    let p = q + 1;
+    for j in 0..m {
+        if e[j] == e[j] {
+            proof {
+                row_fits(j as int, m as int, q as int);
+                row_fits(j as int, m as int, p as int);
+            }
+            times(&v, q, &w[j * q..j * q + q], &mut spare);
+            add_scaled(-scale, &spare, &mut cross[j * p..j * p + q]);
+            rest[j] = rest[j] + scale * dot(&w[j * q..j * q + q], &spare);
+        }
+    }
+}
+
+/// Add `moments` to row `j` of `own` for the columns that `e` has.
+fn add_own(e: &[f64], moments: &[f64], own: &mut [f64])
+    requires own.len() == e.len() * moments.len()
+    ensures own.len() == old(own).len()
+{
+    let (m, size) = (e.len(), moments.len());
+    for j in 0..m {
+        if e[j] == e[j] {
+            proof {
+                row_fits(j as int, m as int, size as int);
+            }
+            add_scaled(1.0, &moments, &mut own[j * size..j * size + size]);
+        }
+    }
+}
+
+fn no_pass(rows: usize, cols: usize, q: usize) -> Result<Pass, Error>
+    uses alloc
+{
+    let p = q +% 1;
+    let size = match product(p, p) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let full = filled(size, 0.0)?;
+    let all = filled(size, 0.0)?;
+    let own = zeros(cols, size)?;
+    let cross = zeros(cols, p)?;
+    let rest = filled(cols, 0.0)?;
+    let latent = zeros(rows, q)?;
+    let none = Pair { hi: 0.0, lo: 0.0 };
+    Ok(
+        Pass {
+            full: full,
+            all: all,
+            own: own,
+            cross: cross,
+            rest: rest,
+            latent: latent,
+            likelihood: none,
+            used: 0,
+            complete: 0,
+            seen: 0,
+        },
+    )
+}
+
+pub fn fits(m: &Matrix, rows: usize, cols: usize) -> bool {
+    is_valid(&m) && m.rows == rows && m.cols == cols
+}
+
+pub fn pass_fits(s: &Pass, rows: usize, cols: usize, q: usize) -> bool {
+    match product(q + 1, q + 1) {
+        Some(size) => s.full.len() == size
+            && s.all.len() == size
+            && fits(&s.own, cols, size)
+            && fits(&s.cross, cols, q + 1)
+            && s.rest.len() == cols
+            && fits(&s.latent, rows, q),
+        None => false,
+    }
+}
+
+pub fn model_fits(m: &Model, cols: usize, q: usize) -> bool {
+    fits(&m.weights, cols, q) && m.mean.len() == cols
+}
+
+/// Space for one row.
+struct Row {
+    /// Its residuals.
+    e: Vec<f64>,
+    /// The expectation of `z`, and a 1.
+    y: Vec<f64>,
+    moments: Vec<f64>,
+    spare: Vec<f64>,
+}
+
+spec fn row_for(r: Row, cols: int, q: int) -> bool {
+    r.e.len() == cols
+        && r.y.len() == q + 1
+        && r.moments.len() == (q + 1) * (q + 1)
+        && r.spare.len() == q
+}
+
+fn row_ready(r: &Row, cols: usize, q: usize) -> bool
+    requires q < 1000000000
+    ensures result ==> row_for(r, cols as int, q as int)
+{
+    match product(q + 1, q + 1) {
+        Some(size) => r.e.len() == cols
+            && r.y.len() == q + 1
+            && r.moments.len() == size
+            && r.spare.len() == q,
+        None => false,
+    }
+}
+
+fn space(cols: usize, q: usize) -> Result<Row, Error>
+    uses alloc
+{
+    let p = q +% 1;
+    let size = match product(p, p) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let e = filled(cols, 0.0)?;
+    let y = filled(p, 0.0)?;
+    let moments = filled(size, 0.0)?;
+    let spare = filled(q, 0.0)?;
+    Ok(Row { e: e, y: y, moments: moments, spare: spare })
+}
+
+/// The scores `y` with a 1 after them.
+fn put_scores(y: &[f64], out: &mut [f64]) {
+    for i in 0..out.len() {
+        out[i] = if i < y.len() { y[i] } else { 1.0 };
+    }
+}
+
+/// Fill `r.y` and turn `r.e` into the residuals from the whole model. The log likelihood.
+fn settle_row(r: &mut Row, model: &Model, s: &Shape, seen: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let q = model.weights.cols;
+    if q >= r.y.len() {
+        return Err(Error::Shape);
+    }
+    // The scores are found in a row of their own, because `r` lends two fields at a time.
+    let mut y = filled(q, 0.0)?;
+    let part = settle(&mut r.e, &model.weights, &s, model.noise, seen, &mut y)?;
+    put_scores(&y, &mut r.y);
+    Ok(part)
+}
+
+/// Add the row whose residuals from the mean are in `r.e` to the sums. It has `seen` numbers and
+/// the posterior distribution `s`.
+fn take_row(r: &mut Row, model: &Model, s: &Shape, i: usize, seen: usize, p: &mut Pass) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let l = settle_row(&mut r, &model, &s, seen)?;
+    accumulate(&mut p.likelihood, l);
+    add_to_sums(&mut r, &model, &s, i, seen, &mut p)
+}
+
+fn put_latent(y: &[f64], q: usize, out: &mut [f64], rows: usize, i: usize)
+    requires y.len() == q + 1 && out.len() == rows * q && i < rows
+    ensures out.len() == old(out).len()
+{
+    proof {
+        row_fits(i as int, rows as int, q as int);
+    }
+    ml_matrix_cells::copy(&y[0..q], &mut out[i * q..i * q + q]);
+}
+
+fn add_to_sums(
+    r: &mut Row,
+    model: &Model,
+    s: &Shape,
+    i: usize,
+    seen: usize,
+    p: &mut Pass,
+) -> Result<(), Error>
+    uses alloc
+{
+    let q = model.weights.cols;
+    let m = model.weights.rows;
+    let rows = p.latent.rows;
+    if q >= 1000000000 || i >= rows {
+        return Err(Error::Limit);
+    }
+    if !model_fits(&model, m, q) || !row_ready(&r, m, q) || !pass_fits(&p, rows, m, q) {
+        return Err(Error::Shape);
+    }
+    if !fits(&s.inverse, q, q) {
+        return Err(Error::Shape);
+    }
+    let noise = model.noise;
+    add_residuals(&r.e, &r.y, &mut p.cross.data, &mut p.rest);
+    moment(&r.y, &s.inverse.data, q, noise, &mut r.moments);
+    add_scaled(1.0, &r.moments, &mut p.all);
+    if seen == m {
+        add_scaled(1.0, &r.moments, &mut p.full);
+        p.complete = p.complete +% 1;
+    } else {
+        add_own(&r.e, &r.moments, &mut p.own.data);
+        add_spread(
+            &r.e,
+            &model.weights.data,
+            &s.inverse.data,
+            q,
+            noise,
+            &mut r.spare,
+            &mut p.cross.data,
+            &mut p.rest,
+        );
+    }
+    put_latent(&r.y, q, &mut p.latent.data, rows, i);
+    p.used = p.used +% 1;
+    p.seen = p.seen +% seen;
+    Ok(())
+}
+
+/// The part of the covariance of `z` that all rows without gaps share.
+fn finish_complete(r: &mut Row, model: &Model, s: &Shape, p: &mut Pass) -> Result<(), Error> {
+    let q = model.weights.cols;
+    let m = model.weights.rows;
+    let rows = p.latent.rows;
+    if q >= 1000000000 {
+        return Err(Error::Limit);
+    }
+    if !model_fits(&model, m, q) || !row_ready(&r, m, q) || !pass_fits(&p, rows, m, q) {
+        return Err(Error::Shape);
+    }
+    if !fits(&s.inverse, q, q) {
+        return Err(Error::Shape);
+    }
+    ml_vec::fill(&mut r.e, 0.0);
+    add_spread(
+        &r.e,
+        &model.weights.data,
+        &s.inverse.data,
+        q,
+        model.noise * (p.complete as% f64),
+        &mut r.spare,
+        &mut p.cross.data,
+        &mut p.rest,
+    );
+    Ok(())
+}
+
+fn take_rows(x: &Matrix, model: &Model, whole: &Shape, r: &mut Row, p: &mut Pass) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let (rows, cols) = (x.rows, x.cols);
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let seen = residuals(&x.data[i * cols..i * cols + cols], &model.mean, &mut r.e);
+        if seen == cols {
+            take_row(&mut r, &model, &whole, i, seen, &mut p)?;
+        } else {
+            if seen > 0 {
+                let own = shape_of(
+                    &x.data[i * cols..i * cols + cols],
+                    &model.weights,
+                    model.noise,
+                )?;
+                take_row(&mut r, &model, &own, i, seen, &mut p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn expect(x: &Matrix, model: &Model) -> Result<Pass, Error> {
+    let q = model.weights.cols;
+    if model.weights.rows != x.cols {
+        return Err(Error::Shape);
+    }
+    let mut p = no_pass(x.rows, x.cols, q)?;
+    let mut r = space(x.cols, q)?;
+    let whole = shape_of(&r.e, &model.weights, model.noise)?;
+    take_rows(&x, &model, &whole, &mut r, &mut p)?;
+    finish_complete(&mut r, &model, &whole, &mut p)?;
+    if !fits(&p.latent, x.rows, q) {
+        return Err(Error::Shape);
+    }
+    Ok(p)
+}

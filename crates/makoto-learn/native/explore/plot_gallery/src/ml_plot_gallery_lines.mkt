@@ -1,0 +1,238 @@
+use ml_font_face::Family;
+use ml_plot::{Place, Share};
+use ml_plot_gallery_data::{at, combined, evenly, exponential, line_of, noisy, normals};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{column, greyscale, page};
+use ml_random::{Rng, seeded};
+use ml_vec::push;
+
+/// The figure of two calls: a scatter plot of 60 points.
+pub fn first() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(1);
+    let x = normals(&mut g, 60, 5.0, 1.6)?;
+    let line = line_of(&x, 0.8, 0.45)?;
+    let y = noisy(&mut g, &line, 0.35, false)?;
+    let mut f = Figure::new(column());
+    f.scatter(&x, &y);
+    Ok(f)
+}
+
+/// Three series with intervals of confidence, lines and points.
+pub fn decay() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(2);
+    let t = evenly(0.0, 24.0, 97)?;
+    let seen = evenly(0.0, 24.0, 9)?;
+    let mut f = Figure::new(column());
+    let rates: [f64; 3] = [-0.05, -0.11, -0.25];
+    for i in 0..3usize {
+        match i {
+            0 => f.series("Placebo"),
+            1 => f.series("5 mg kg^-1"),
+            _ => f.series("20 mg kg^-1"),
+        }
+        let mean = exponential(&t, 8.0, rates[i])?;
+        let low = line_of(&mean, -0.15, 0.93)?;
+        let high = line_of(&mean, 0.15, 1.07)?;
+        f.band(&t, &low, &high);
+        f.line(&t, &mean);
+        let true_value = exponential(&seen, 8.0, rates[i])?;
+        let y = noisy(&mut g, &true_value, 0.25, false)?;
+        f.scatter(&seen, &y);
+    }
+    f.x_label("Time after dose (h)");
+    f.y_label("Concentration (\\mu mol L^-1)");
+    Ok(f)
+}
+
+/// Four panels in two columns, with shared axes and letters.
+pub fn four() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(3);
+    let mut f = Figure::new(page());
+    f.panels(2, 2);
+    f.letters();
+    f.share_x(Share::Grid);
+    f.share_y(Share::Grid);
+    for i in 0..4usize {
+        f.panel(i / 2, i % 2);
+        match i {
+            0 => f.title("Wild type, 25 \\degree C"),
+            1 => f.title("\\it{hsp104}\\Delta, 25 \\degree C"),
+            2 => f.title("Wild type, 37 \\degree C"),
+            _ => f.title("\\it{hsp104}\\Delta, 37 \\degree C"),
+        }
+        let t = evenly(0.0, 12.0, 13)?;
+        let slow: f64 = 0.10 + 0.05 * (i % 2) as% f64 + 0.03 * (i / 2) as% f64;
+        f.series("Untreated");
+        put(&mut f, &mut g, &t, slow)?;
+        f.series("Treated");
+        put(&mut f, &mut g, &t, 0.6 * slow)?;
+    }
+    f.panel(1, 0);
+    f.x_label("Time (h)");
+    f.y_label("Growth, OD_600");
+    f.panel(0, 0);
+    f.y_label("Growth, OD_600");
+    f.panel(1, 1);
+    f.x_label("Time (h)");
+    Ok(f)
+}
+
+/// A curve with its measured points and errors.
+fn put(f: &mut Figure, g: &mut Rng, t: &[f64], rate: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mean = exponential(&t, 0.12, rate * 2.2)?;
+    let y = noisy(&mut g, &mean, 0.05, true)?;
+    let half = line_of(&mean, 0.0, 0.09)?;
+    let fine = evenly(0.0, 12.0, 73)?;
+    let curve = exponential(&fine, 0.12, rate * 2.2)?;
+    f.line(&fine, &curve);
+    f.errors(&t, &y, &half);
+    f.scatter(&t, &y);
+    Ok(())
+}
+
+/// A dose and response on a logarithmic axis, with a reference line and a note.
+pub fn assay() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(4);
+    let e = evenly(-9.0, -4.0, 101)?;
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..101usize {
+        let u = at(&e, i);
+        push(&mut x, ml_pow::pow(10.0, u))?;
+        push(&mut y, 100.0 / (1.0 + ml_pow::pow(10.0, -6.4 - u)))?;
+    }
+    let mut dx: Vec<f64> = vec_new();
+    let mut dy: Vec<f64> = vec_new();
+    for i in 0..11usize {
+        push(&mut dx, at(&x, i * 10))?;
+        push(&mut dy, at(&y, i * 10))?;
+    }
+    let seen = noisy(&mut g, &dy, 4.0, false)?;
+    let mut f = Figure::new(column());
+    f.level(50.0);
+    f.scatter(&dx, &seen);
+    f.line(&x, &y);
+    let ink = f.theme.ink;
+    f.color(ink);
+    f.pointer(3.98e-7, 50.0, 26.0, -18.0, "EC_50 = 0.40 \\mu M");
+    f.x_scale(Scale::Log);
+    f.x_label("Agonist (M)");
+    f.y_label("Response (%)");
+    Ok(f)
+}
+
+/// Long titles and names.
+pub fn long_names() -> Result<Figure, Error> {
+    let mut f = Figure::new(column());
+    f.heading(
+        "A long title of a whole figure that needs more than one line because the column of a journal is narrow",
+    );
+    let counts = [1204000.0, 988000.0, 1530000.0, 420000.0, 760000.0];
+    f.bars(&counts);
+    f.x_names(
+        "Control|Low dose, fasted|High dose, fasted|High dose with food|Recovery after four weeks",
+    );
+    f.title("Reads that map to exactly one place in the reference genome, by group");
+    f.x_label("Treatment group");
+    f.y_label("Number of uniquely mapped reads in the sample after removal of duplicates");
+    Ok(f)
+}
+
+/// Two decades of spectra on logarithmic axes, with reference slopes.
+pub fn spectrum() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(6);
+    let e = evenly(0.0, 3.0, 400)?;
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..400usize {
+        let u = at(&e, i);
+        push(&mut x, ml_pow::pow(10.0, u))?;
+        push(&mut y, 2.0e4 * ml_pow::pow(10.0, -1.667 * u))?;
+        push(&mut z, 5.0e3 * ml_pow::pow(10.0, -1.0 * u))?;
+    }
+    let a = noisy(&mut g, &y, 0.25, true)?;
+    let b = noisy(&mut g, &z, 0.15, true)?;
+    let mut f = Figure::new(column());
+    f.series("Velocity");
+    f.line(&x, &a);
+    f.width(0.6);
+    f.series("Temperature");
+    f.line(&x, &b);
+    f.width(0.6);
+    f.x_scale(Scale::Log);
+    f.y_scale(Scale::Log);
+    f.x_label("Frequency (Hz)");
+    f.y_label("Power (m^2 s^-1)");
+    Ok(f)
+}
+
+/// Daily values over years, with names at the ends of the lines.
+pub fn dated() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(7);
+    let mut f = Figure::new(column());
+    for k in 0..3usize {
+        match k {
+            0 => f.series("Mauna Loa"),
+            1 => f.series("Barrow"),
+            _ => f.series("South Pole"),
+        }
+        let mut x: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        for i in 0..240usize {
+            let day = 14610.0 + 30.44 * i as% f64;
+            let season = ml_trig::sin(day / 365.25 * 6.283185307179586 + 0.8);
+            let swing: f64 = match k {
+                0 => 3.0,
+                1 => 7.5,
+                _ => 1.0,
+            };
+            let base = 369.0 + 0.0058 * (day - 14610.0) + 1.5 * k as% f64 - 2.5;
+            push(&mut x, day)?;
+            push(&mut y, base + swing * season)?;
+        }
+        let v = noisy(&mut g, &y, 0.3, false)?;
+        f.line(&x, &v);
+        f.width(0.75);
+    }
+    f.x_scale(Scale::Date);
+    f.legend(Place::Ends);
+    f.y_label("CO_2 (ppm)");
+    Ok(f)
+}
+
+/// Three panels in one column that share an axis, in Times and in greys.
+pub fn columns() -> Result<Figure, Error> {
+    let mut g: Rng = seeded(8);
+    let mut t = greyscale(column());
+    t.family = Family::Times;
+    t.height = 300.0;
+    let mut f = Figure::new(t);
+    f.panels(3, 1);
+    f.share_x(Share::Grid);
+    let x = evenly(0.0, 40.0, 401)?;
+    for i in 0..3usize {
+        f.panel(i, 0);
+        let mut a: Vec<f64> = vec_new();
+        let mut b: Vec<f64> = vec_new();
+        for k in 0..x.len() {
+            let u = at(&x, k);
+            let w = (i + 1) as% f64;
+            push(&mut a, w * ml_trig::sin(u / w) * ml_exp::exp(-0.02 * u))?;
+            push(&mut b, 0.7 * w * ml_trig::cos(u / w) * ml_exp::exp(-0.03 * u))?;
+        }
+        f.series("Model");
+        f.line(&x, &a);
+        f.series("Simulation");
+        f.line(&x, &b);
+        match i {
+            0 => f.y_label("\\it{u} (cm)"),
+            1 => f.y_label("\\it{v} (cm)"),
+            _ => f.y_label("\\it{w} (cm)"),
+        }
+    }
+    f.x_label("\\it{t} (s)");
+    Ok(f)
+}

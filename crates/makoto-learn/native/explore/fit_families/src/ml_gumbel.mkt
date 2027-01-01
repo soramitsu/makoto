@@ -1,0 +1,90 @@
+use ml_extended::{exactly, logarithm, negated, over, rounded, whole};
+use ml_family_parts::{
+    arrival,
+    is_place,
+    ln_minus_ln,
+    ln_minus_log1p,
+    located,
+    power,
+    standard,
+    survival,
+};
+use ml_family_tables::{EULER, SIXTH_PI_SQUARE};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_add, pair_mul};
+
+fn valid(location: f64, scale: f64) -> bool {
+    is_place(location) && ml_igamma::shape(scale)
+}
+
+pub fn density(x: f64, location: f64, scale: f64) -> Tail {
+    let l = negated(standard(x, location, scale));
+    let t = power(l);
+    let log = if f64_abs(l.hi) == INFINITY || t.hi == INFINITY {
+        exactly(-INFINITY)
+    } else {
+        pair_add(l, negated(t))
+    };
+    over(Tail { log: log, factor: exactly(1.0) }, scale)
+}
+
+pub fn tail(x: f64, location: f64, scale: f64, upper: bool) -> Tail {
+    let l = negated(standard(x, location, scale));
+    if f64_abs(l.hi) == INFINITY {
+        return whole((l.hi > 0.0) == upper);
+    }
+    let t = power(l);
+    if upper { arrival(t, l) } else { survival(t) }
+}
+
+pub fn pdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(density(x, location, scale)) }
+}
+
+pub fn ln_pdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { logarithm(density(x, location, scale)) }
+}
+
+pub fn cdf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(tail(x, location, scale, false)) }
+}
+
+pub fn sf(x: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(location, scale) { NAN } else { rounded(tail(x, location, scale, true)) }
+}
+
+pub fn quantile(p: f64, location: f64, scale: f64) -> f64 {
+    if !(valid(location, scale) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    if p == 0.0 || p == 1.0 {
+        return if p == 0.0 { -INFINITY } else { INFINITY };
+    }
+    located(location, scale, negated(ln_minus_ln(p)))
+}
+
+pub fn sf_quantile(q: f64, location: f64, scale: f64) -> f64 {
+    if !(valid(location, scale) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 {
+        return if q == 0.0 { INFINITY } else { -INFINITY };
+    }
+    located(location, scale, negated(ln_minus_log1p(q)))
+}
+
+pub fn mean(location: f64, scale: f64) -> f64 {
+    if !valid(location, scale) {
+        return NAN;
+    }
+    located(location, scale, Pair { hi: EULER[0], lo: EULER[1] })
+}
+
+pub fn variance(location: f64, scale: f64) -> f64 {
+    if !valid(location, scale) {
+        return NAN;
+    }
+    let c = Pair { hi: SIXTH_PI_SQUARE[0], lo: SIXTH_PI_SQUARE[1] };
+    let v = pair_mul(c, pair_mul(exactly(scale), exactly(scale)));
+    v.hi + v.lo
+}

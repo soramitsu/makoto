@@ -1,0 +1,224 @@
+use ml_font_encoding::decode;
+use ml_vec::push;
+
+impl File {
+    pub fn new() -> File {
+        let mut out = Buffer::new();
+        let mark: [u8; 6] = [37, 226, 227, 207, 211, 10];
+        out.text("%PDF-1.4\n");
+        out.text(&mark);
+        File { out: out, at: vec_new() }
+    }
+
+    pub fn reserve(&mut self) -> usize {
+        let done = push(&mut self.at, 0usize);
+        match done {
+            Ok(_) => {
+                let n = self.at.len();
+                if n > 0 { n } else { 1 }
+            }
+            Err(_) => {
+                self.out.full = true;
+                1
+            }
+        }
+    }
+
+    pub fn begin(&mut self, n: usize) {
+        let here = self.out.data.len();
+        set(&mut self.at, n, here);
+        self.out.uint(n as u64);
+        self.out.text(" 0 obj\n");
+    }
+
+    pub fn end(&mut self) {
+        self.out.text("\nendobj\n");
+    }
+
+    pub fn stream(&mut self, n: usize, entries: &[u8], data: &[u8], level: Level) {
+        if self.out.full {
+            return;
+        }
+        match ml_zlib::compress(&data, level) {
+            Ok(v) => self.packed(n, &entries, &v),
+            Err(_) => {
+                self.out.full = true;
+            }
+        }
+    }
+
+    pub fn packed(&mut self, n: usize, entries: &[u8], data: &[u8]) {
+        if self.out.full {
+            return;
+        }
+        self.begin(n);
+        self.out.text("<< ");
+        self.out.text(&entries);
+        self.out.text(" /Filter /FlateDecode /Length ");
+        self.out.uint(data.len() as u64);
+        self.out.text(" >>\nstream\n");
+        self.out.text(&data);
+        self.out.text("\nendstream");
+        self.end();
+    }
+
+    pub fn finish(self, root: usize, info: usize) -> Result<Vec<u8>, Error> {
+        if self.out.full {
+            return Err(Error::Memory);
+        }
+        let mut whole = self;
+        let mut out = mem_replace(&mut whole.out, Buffer::new());
+        let start = out.data.len();
+        if start >= 10000000000 {
+            return Err(Error::Limit);
+        }
+        put_table(&mut out, &whole.at);
+        out.text("trailer\n<< /Size ");
+        out.uint((whole.at.len() as u64) +% 1);
+        out.text(" /Root ");
+        put_reference(&mut out, root);
+        out.text(" /Info ");
+        put_reference(&mut out, info);
+        out.text(" >>\nstartxref\n");
+        out.uint(start as u64);
+        out.text("\n%%EOF\n");
+        out.finish()
+    }
+}
+
+/// Note the position of object `n`.
+fn set(at: &mut [usize], n: usize, here: usize) {
+    if 1 <= n && n <= at.len() {
+        at[n - 1] = here;
+    }
+}
+
+/// The cross-reference table. Each line has exactly 20 bytes. An object that was reserved and
+/// not written is listed as free, and references to it stand for `null`.
+fn put_table(b: &mut Buffer, at: &[usize])
+    uses alloc
+{
+    b.text("xref\n0 ");
+    b.uint((at.len() as u64) +% 1);
+    b.text("\n0000000000 65535 f \n");
+    for i in 0..at.len() {
+        b.padded(at[i] as u64, 10);
+        if at[i] == 0 {
+            b.text(" 65535 f \n");
+        } else {
+            b.text(" 00000 n \n");
+        }
+    }
+}
+
+pub fn put_reference(b: &mut Buffer, n: usize) {
+    b.uint(n as u64);
+    b.text(" 0 R");
+}
+
+pub fn put_code(b: &mut Buffer, code: u8) {
+    if code == 40 || code == 41 || code == 92 {
+        b.byte(92);
+        b.byte(code);
+        return;
+    }
+    if code >= 32 && code < 127 {
+        b.byte(code);
+        return;
+    }
+    b.byte(92);
+    b.byte(48 + code / 64);
+    b.byte(48 + code / 8 % 8);
+    b.byte(48 + code % 8);
+}
+
+/// The bytes that a string may have in PDF 1.4.
+const LONGEST: usize = 65535;
+
+pub fn put_text(b: &mut Buffer, s: &[u8]) {
+    if is_plain(&s) {
+        put_plain(&mut b, &s);
+    } else {
+        put_wide(&mut b, &s);
+    }
+}
+
+fn is_plain(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if s[i] < 32 || s[i] > 126 {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_plain(b: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let before = b.data.len();
+    b.byte(40);
+    for i in 0..s.len()
+        invariant b.data.len() >= before
+    {
+        if i < LONGEST {
+            put_code(&mut b, s[i]);
+        }
+    }
+    b.byte(41);
+}
+
+/// UTF-16 in hexadecimal, the high byte first, behind a byte-order mark.
+fn put_wide(b: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let before = b.data.len();
+    b.text("<feff");
+    let mut at: usize = 0;
+    // The bytes of the string so far, with the mark.
+    let mut long: usize = 2;
+    while at < s.len() && long <= LONGEST - 4
+        invariant b.data.len() >= before
+        decreases s.len() - at
+    {
+        let mut c: u32 = 0xFFFD;
+        match decode(&s, at) {
+            Ok(d) => {
+                c = readable(d.scalar);
+                at = d.next;
+            }
+            Err(_) => {
+                at = at + 1;
+            }
+        }
+        put_unit(&mut b, c);
+        long = long + if c < 0x10000 { 2 } else { 4 };
+    }
+    b.byte(62);
+}
+
+/// A character as a reader of a title can take it. U+001B would begin the name of a language, and
+/// programs that copy a title into XML have no way to write most of the others.
+fn readable(c: u32) -> u32 {
+    if c < 32 && c != 9 && c != 10 && c != 13 {
+        32
+    } else if c == 0xFFFE || c == 0xFFFF {
+        0xFFFD
+    } else {
+        c
+    }
+}
+
+fn put_unit(b: &mut Buffer, c: u32)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 0x10000 {
+        b.hex(c as u64, 4);
+        return;
+    }
+    let over: u32 = c - 0x10000;
+    b.hex((0xD800 +% (over >> 10)) as u64, 4);
+    b.hex((0xDC00 +% (over & 0x3FF)) as u64, 4);
+}

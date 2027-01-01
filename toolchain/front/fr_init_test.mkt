@@ -106,3 +106,48 @@ fn leaving_body() -> Option<bool> uses alloc {
 }
 #[test]
 fn a_break_carries_its_moves_out() uses alloc { assert passed(leaving_body()); }
+
+// Move in the inner loop. A local break reaches the outer head by falling
+// through, and a continue to that head reaches it directly. A break to the
+// outer loop carries the move only to the use after both loops.
+fn nested_jump(kind: u64, depth: u64) -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut b = start(&mut e);
+    let a = owner(&mut e, &mut b);
+    let nothing: Vec<u64> = vec_new();
+    let clauses = fr_state::core_list(&mut e, &nothing);
+    let whole = fr_body::open(&mut b);
+    let outside = fr_body::open(&mut b);
+    let inside = fr_body::open(&mut b);
+    take(&mut e, &mut b, a, 40);
+    let jump = fr_core::single_field(&mut e, depth);
+    let s = fr_core::stmt(&mut e, kind, jump, at(41));
+    fr_body::emit(&mut b, s);
+    let inner = fr_body::close(&mut e, &mut b, inside);
+    loop_around(&mut e, &mut b, inner.block, clauses);
+    let outer = fr_body::close(&mut e, &mut b, outside);
+    loop_around(&mut e, &mut b, outer.block, clauses);
+    take(&mut e, &mut b, a, 50);
+    finish(&mut e, &mut b, whole);
+    if depth == 2 {
+        // An invalid depth reports even in quiet rounds, twice per loop.
+        if diag::count(&e.diags) != 4 { return Some(false); }
+        let mut i = 0usize;
+        while i < 4 { if !is_error(&e, i, b"E0890", 41) { return Some(false); } i += 1; }
+        return Some(true);
+    }
+    if depth == 1 && kind == core_ids::STMTKIND_BREAK {
+        return Some(diag::count(&e.diags) == 1 && is_error(&e, 0, b"E0650", 50));
+    }
+    Some(diag::count(&e.diags) == 2 && is_error(&e, 0, b"E0650", 40) && is_error(&e, 1, b"E0650", 50))
+}
+#[test]
+fn nested_jumps_preserve_move_paths() uses alloc {
+    assert passed(nested_jump(core_ids::STMTKIND_BREAK, 0));
+    assert passed(nested_jump(core_ids::STMTKIND_BREAK, 1));
+    assert passed(nested_jump(core_ids::STMTKIND_CONTINUE, 1));
+}
+#[test]
+fn invalid_jump_depth_still_reports_in_quiet_rounds() uses alloc {
+    assert passed(nested_jump(core_ids::STMTKIND_CONTINUE, 2));
+}

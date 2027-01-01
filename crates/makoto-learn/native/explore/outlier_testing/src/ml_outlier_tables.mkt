@@ -1,0 +1,175 @@
+use ml_draw::{normal, uniform_between};
+use ml_matrix::{from_vec, take, zeros};
+use ml_matrix_parts::take_rows;
+use ml_matrix_product::multiply;
+use ml_outlier_samples::pick;
+use ml_real::{NAN, power_of_two};
+
+fn whole(r: &mut Rng, n: usize) -> f64 {
+    let k = pick(&mut r, n);
+    k as% f64
+}
+
+/// One number of a table. `common` belongs to the row.
+fn number(kind: usize, i: usize, j: usize, common: f64, r: &mut Rng) -> f64 {
+    if kind == 2 {
+        let w = whole(&mut r, 4);
+        return w;
+    }
+    if kind == 5 {
+        let w = whole(&mut r, 50);
+        return 1e6 + w / 16.0;
+    }
+    if kind == 7 {
+        let w = whole(&mut r, 10);
+        return w;
+    }
+    let z = normal(&mut r);
+    if kind == 1 {
+        return common + 0.5 * z;
+    }
+    if kind == 3 {
+        let step: i32 = if j % 3 == 0 { -300 } else { if j % 3 == 1 { 0 } else { 300 } };
+        return z * power_of_two(step);
+    }
+    if kind == 6 && i % 5 == 0 {
+        return z + 8.0;
+    }
+    z
+}
+
+fn sum_before(row: &[f64], n: usize) -> f64 {
+    let mut s = 0.0;
+    for j in 0..row.len() {
+        if j < n {
+            s = s + row[j];
+        }
+    }
+    s
+}
+
+fn fill_row(kind: usize, i: usize, row: &mut [f64], r: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    let common = normal(&mut r);
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        let x = number(kind, i, j, common, &mut r);
+        row[j] = x;
+    }
+    if row.len() > 1 {
+        let last = row.len() - 1;
+        let s = sum_before(&row, last);
+        if kind == 4 {
+            row[last] = s + row[last] * power_of_two(-20);
+        }
+        if kind == 7 {
+            row[last] = s;
+        }
+        if kind == 8 {
+            row[last] = 3.0;
+        }
+    }
+}
+
+fn fill(kind: usize, x: &mut [f64], cols: usize, r: &mut Rng)
+    ensures x.len() == old(x).len()
+{
+    if cols == 0 {
+        return;
+    }
+    let rows = x.len() / cols;
+    let mut at: usize = 0;
+    for i in 0..rows
+        invariant x.len() == old(x).len()
+        invariant at <= x.len()
+    {
+        if cols <= x.len() - at {
+            fill_row(kind, i, &mut x[at..at + cols], &mut r);
+            at = at + cols;
+        }
+    }
+}
+
+pub fn table(kind: usize, rows: usize, cols: usize, r: &mut Rng) -> Result<Matrix, Error> {
+    let mut data = ml_vec::filled(cells(rows, cols)?, 0.0)?;
+    fill(kind, &mut data, cols, &mut r);
+    from_vec(data, rows, cols)
+}
+
+fn cells(rows: usize, cols: usize) -> Result<usize, Error> {
+    match ml_vec::product(rows, cols) {
+        Some(n) => Ok(n),
+        None => Err(Error::Limit),
+    }
+}
+
+fn holes(x: &mut [f64], rate: usize, r: &mut Rng)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        let k = pick(&mut r, rate);
+        if k == 0 {
+            x[i] = NAN;
+        }
+    }
+}
+
+pub fn pierce(m: &mut Matrix, rate: usize, r: &mut Rng) {
+    holes(&mut m.data, rate, &mut r);
+}
+
+pub fn reordered(m: &Matrix, order: &[usize]) -> Result<Matrix, Error> {
+    take_rows(&m, &order)
+}
+
+fn fill_map(a: &mut [f64], cols: usize, r: &mut Rng)
+    ensures a.len() == old(a).len()
+{
+    if cols == 0 {
+        return;
+    }
+    for k in 0..a.len()
+        invariant a.len() == old(a).len()
+    {
+        let u = uniform_between(&mut r, -0.5, 0.5);
+        a[k] = if k / cols == k % cols { 2.0 } else { u / (cols as% f64) };
+    }
+}
+
+fn shift(x: &mut [f64], cols: usize, by_column: &[f64])
+    ensures x.len() == old(x).len()
+{
+    if cols == 0 {
+        return;
+    }
+    for k in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        let j = k % cols;
+        if j < by_column.len() {
+            x[k] = x[k] + by_column[j];
+        }
+    }
+}
+
+fn fill_uniform(b: &mut [f64], r: &mut Rng) {
+    for j in 0..b.len() {
+        let u = uniform_between(&mut r, 0.0, 10.0);
+        b[j] = u;
+    }
+}
+
+pub fn remapped(m: &Matrix, r: &mut Rng) -> Result<Matrix, Error> {
+    let mut a = zeros(m.cols, m.cols)?;
+    fill_map(&mut a.data, m.cols, &mut r);
+    let mut q = multiply(&m, &a)?;
+    let mut b = ml_vec::filled(m.cols, 0.0)?;
+    fill_uniform(&mut b, &mut r);
+    let mut data = take(&mut q);
+    shift(&mut data, m.cols, &b);
+    from_vec(data, m.rows, m.cols)
+}

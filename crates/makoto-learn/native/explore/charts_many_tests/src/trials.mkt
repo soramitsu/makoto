@@ -1,0 +1,100 @@
+use ml_charts_correlations::{correlation_map, correlation_options};
+use ml_charts_data::{Levels, Numbers};
+use ml_charts_missing::{Holes, missing_map, missing_options, missing_together};
+use ml_charts_parallel::{parallel, parallel_by, parallel_options};
+use ml_charts_ridges::{ridge_options, ridges};
+use ml_charts_samples::{Look, look, random_levels, random_numbers, roomy};
+use ml_charts_scatters::{scatters, scatters_by, scatters_options};
+use ml_vec::push;
+
+fn variables(l: Look, count: usize) -> Result<Vec<Numbers>, Error>
+    uses alloc
+{
+    let mut out: Vec<Numbers> = vec_new();
+    for j in 0..count {
+        push(&mut out, random_numbers(l.rows, l.seed +% 1000 *% j as u64)?)?;
+    }
+    Ok(out)
+}
+
+fn groups(l: Look, most: usize) -> Result<Levels, Error>
+    uses alloc
+{
+    let name = random_numbers(0, l.seed +% 903)?;
+    let count: usize = if most > 0 { l.choice / 8 % most } else { 0 };
+    random_levels(&name.name, l.rows, count, 13, l.seed)
+}
+
+fn holes(l: Look, count: usize) -> Result<Holes, Error>
+    uses alloc
+{
+    let xs = variables(l, count)?;
+    gaps_of(&xs, l.rows)
+}
+
+/// Which of the first `rows` rows each variable misses.
+fn gaps_of(xs: &[Numbers], rows: usize) -> Result<Holes, Error>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for j in 0..xs.len() {
+        push(&mut names, ml_vec::copied::<u8>(&xs[j].name)?)?;
+    }
+    let mut gaps: Vec<bool> = vec_new();
+    for i in 0..rows {
+        for j in 0..xs.len() {
+            let v = if i < xs[j].values.len() { xs[j].values[i] } else { 0.0 };
+            push(&mut gaps, v != v)?;
+        }
+    }
+    Ok(Holes { names: names, rows: rows, missing: gaps })
+}
+
+pub fn trial(k: usize, large: bool) -> Result<Figure, Error> {
+    let own: Look = look(k);
+    let l: Look = if large { roomy(own) } else { own };
+    let which = l.choice % 8;
+    if which < 3 {
+        return maps(l, which);
+    }
+    if which < 5 {
+        let mut o = parallel_options();
+        o.theme = l.theme;
+        let xs = variables(l, l.choice / 8 % 15)?;
+        if which == 3 {
+            return parallel(&xs, o);
+        }
+        let g = groups(l, 12)?;
+        return parallel_by(&xs, &g, o);
+    }
+    if which == 5 {
+        let mut o = ridge_options();
+        o.theme = l.theme;
+        let x = random_numbers(l.rows, l.seed)?;
+        let g = groups(l, 40)?;
+        return ridges(&x, &g, o);
+    }
+    let mut o = scatters_options();
+    o.theme = l.theme;
+    let xs = variables(l, l.choice / 8 % 10)?;
+    if which == 6 {
+        return scatters(&xs, o);
+    }
+    let g = groups(l, 9)?;
+    scatters_by(&xs, &g, o)
+}
+
+fn maps(l: Look, which: usize) -> Result<Figure, Error>
+    uses alloc
+{
+    if which == 0 {
+        let mut o = correlation_options();
+        o.theme = l.theme;
+        let xs = variables(l, l.choice / 8 % 30)?;
+        return correlation_map(&xs, o);
+    }
+    let mut o = missing_options();
+    o.theme = l.theme;
+    let h = holes(l, l.choice / 8 % 50)?;
+    if which == 1 { missing_map(&h, o) } else { missing_together(&h, o) }
+}

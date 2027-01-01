@@ -1,0 +1,185 @@
+use ml_linalg::rank_tolerance;
+use ml_matrix::is_valid;
+use ml_model_columns::choose_among;
+use ml_model_row::gather;
+use ml_vec::{filled, push, row_fits};
+use ml_vector::largest_abs;
+
+/// An observation counts as unmoved when it moves less than some share of the largest move.
+/// This share is tried first. It is right when some observations cannot be moved, because a
+/// step moves them a little. Smaller ones find a direction that moves some much less than
+/// others.
+const STILL: f64 = 2.44140625e-4;
+
+/// The shares that are tried, each 2^-8 of the one before.
+const LEVELS: usize = 4;
+
+/// The rounding of a product of a row with a direction, relative to the sum of its terms.
+const NOISE: f64 = 9.094947017729282e-13;
+
+/// Whether every observation moves to its side or not at all, by the rough measure.
+fn plausible(sides: &[f64], v: &[f64], least: f64) -> bool
+    requires sides.len() == v.len()
+{
+    for i in 0..v.len() {
+        if f64_abs(v[i]) > least && !(sides[i] * v[i] > 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The rows that move at most `least`.
+fn unmoved(v: &[f64], least: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..v.len() {
+        if f64_abs(v[i]) <= least {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The vector near `step` that the rows `still` of `a` take to 0, or nothing when that is only
+/// 0 itself.
+fn repaired(a: &Matrix, still: &[usize], step: &[f64]) -> Result<Option<Vec<f64>>, Error>
+    uses alloc
+{
+    let b = ml_matrix_parts::take_rows(&a, &still)?;
+    let q = ml_qr::factor(&b)?;
+    let r = ml_qr::upper(&q)?;
+    let c = choose_among(&r, a.rows, 64.0 * rank_tolerance(a.rows, a.cols))?;
+    if c.aliased.len() == 0 {
+        return Ok(None);
+    }
+    // The free columns keep their numbers. The others must undo what those do to the rows:
+    // `B_kept x = -B_free free`.
+    let mut free = filled(c.aliased.len(), 0.0)?;
+    gather(&step, &c.aliased, &mut free);
+    let moving = ml_matrix_parts::take_columns(&b, &c.aliased)?;
+    let mut right = ml_matrix_product::multiply_vector(&moving, &free)?;
+    ml_vector::scale(-1.0, &mut right);
+    let fixed = ml_matrix_parts::take_columns(&b, &c.kept)?;
+    let mut g = filled(step.len(), 0.0)?;
+    ml_model_row::scatter(&free, &c.aliased, &mut g);
+    if c.kept.len() > 0 {
+        let f = ml_qr::factor(&fixed)?;
+        let x = ml_qr::solve(&f, &right)?;
+        if x.len() == c.kept.len() {
+            ml_model_row::scatter(&x, &c.kept, &mut g);
+        }
+    }
+    Ok(Some(g))
+}
+
+/// The sum of the magnitudes of the products of a row with `g`.
+fn magnitude(row: &[f64], g: &[f64]) -> f64
+    requires row.len() == g.len()
+{
+    let mut s = 0.0;
+    for j in 0..g.len() {
+        s = s + f64_abs(row[j] * g[j]);
+    }
+    s
+}
+
+/// Whether the rows in `still` stay in place up to rounding and all others move to their side.
+fn holds(
+    a: &[f64],
+    m: usize,
+    k: usize,
+    sides: &[f64],
+    g: &[f64],
+    v: &[f64],
+    still: &[usize],
+    share: f64,
+) -> bool
+    requires a.len() == m * k && sides.len() == m && v.len() == m && g.len() == k
+{
+    let least = 0.5 * share * largest_abs(&v);
+    let mut at: usize = 0;
+    for i in 0..m {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        let noise = NOISE * magnitude(&a[i * k..i * k + k], &g);
+        if at < still.len() && still[at] == i {
+            at = at + 1;
+            if f64_abs(v[i]) > noise {
+                return false;
+            }
+        } else if !(sides[i] * v[i] > least && f64_abs(v[i]) > noise) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn find(a: &Matrix, sides: &[f64], step: &[f64], v: &[f64]) -> Result<Option<Finding>, Error> {
+    let (m, k) = (a.rows, a.cols);
+    if !is_valid(&a) || sides.len() != m || v.len() != m || step.len() != k {
+        return Err(Error::Shape);
+    }
+    let most = largest_abs(&v);
+    if !(most > 0.0) {
+        return Ok(None);
+    }
+    let mut share = STILL;
+    for level in 0..LEVELS {
+        if plausible(&sides, &v, share * most) {
+            match attempt(&a, &sides, &step, &v, share)? {
+                Some(f) => {
+                    return Ok(Some(f));
+                }
+                None => {}
+            }
+        }
+        share = 0.00390625 * share;
+    }
+    Ok(None)
+}
+
+/// Look for a direction that leaves the rows in place that `step` moves less than `share` of
+/// the largest move.
+fn attempt(a: &Matrix, sides: &[f64], step: &[f64], v: &[f64], share: f64) -> Result<
+    Option<Finding>,
+    Error,
+>
+    uses alloc
+{
+    let still = unmoved(&v, share * largest_abs(&v))?;
+    let g = if still.len() == 0 {
+        Some(ml_vec::copied(&step)?)
+    } else {
+        repaired(&a, &still, &step)?
+    };
+    confirmed(&a, &sides, g, still, share)
+}
+
+/// The finding when `g` stands the test.
+fn confirmed(
+    a: &Matrix,
+    sides: &[f64],
+    g: Option<Vec<f64>>,
+    still: Vec<usize>,
+    share: f64,
+) -> Result<Option<Finding>, Error>
+    uses alloc
+{
+    let (m, k) = (a.rows, a.cols);
+    match g {
+        None => Ok(None),
+        Some(g) => {
+            let v = ml_matrix_product::multiply_vector(&a, &g)?;
+            if !is_valid(&a) || v.len() != m || g.len() != k || sides.len() != m {
+                return Err(Error::Shape);
+            }
+            if largest_abs(&v) > 0.0 && holds(&a.data, m, k, &sides, &g, &v, &still, share) {
+                return Ok(Some(Finding { direction: g, still: still }));
+            }
+            Ok(None)
+        }
+    }
+}

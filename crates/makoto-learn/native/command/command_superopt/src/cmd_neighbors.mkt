@@ -1,0 +1,907 @@
+use cmd_canonical::{alone, formatted};
+use cmd_code::binding;
+use cmd_node::{Form, body, branch, definition, first, following, form, span};
+use cmd_tree::{Tree, is, part, tree};
+use ml_buffer::Buffer;
+use ml_text::{Span, equal, find, is_space, trim};
+use ml_vec::{copied, pop, push};
+
+/// Blocks inside of blocks that are looked at.
+const DEPTH: usize = 16;
+
+struct Walk {
+    source: Vec<u8>,
+    tree: Tree,
+    limit: usize,
+}
+
+/// A place of the source and the text that replaces it.
+struct Edit {
+    rule: Rule,
+    at: Span,
+    text: Vec<u8>,
+}
+
+#[derive(Copy)]
+enum Rule {
+    /// `let c = t; s = e; if c …` becomes `s = e; if t …`.
+    Defer,
+    /// The opposite.
+    Advance,
+    /// The assignment moves behind the test into both exits.
+    Sink,
+    /// `if !(c) { b } a`.
+    Invert,
+}
+
+fn put_name(b: &mut Buffer, r: Rule)
+    uses alloc
+{
+    match r {
+        Rule::Defer => b.text("defer-test"),
+        Rule::Advance => b.text("advance-test"),
+        Rule::Sink => b.text("sink-store"),
+        Rule::Invert => b.text("invert-terminal-test"),
+    }
+}
+
+/// Append the source of node `i`.
+fn add(b: &mut Buffer, w: &Walk, i: usize)
+    uses alloc
+{
+    let x = span(&w.tree, i, &w.source);
+    b.text(&w.source[x.start..x.end]);
+}
+
+/// Append the source of the block at node `i` without its braces.
+fn add_inside(b: &mut Buffer, w: &Walk, i: usize)
+    uses alloc
+{
+    let x = span(&w.tree, i, &w.source);
+    if x.end - x.start >= 2 {
+        b.text(&w.source[x.start + 1..x.end - 1]);
+    }
+}
+
+fn same(w: &Walk, i: usize, k: usize) -> bool {
+    let x = span(&w.tree, i, &w.source);
+    let y = span(&w.tree, k, &w.source);
+    equal(&w.source[x.start..x.end], &w.source[y.start..y.end])
+}
+
+/// Whether `s` holds `word`.
+fn contains(s: &[u8], word: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if i <= s.len() && word.len() <= s.len() - i && equal(&s[i..i + word.len()], &word) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_assignment(t: &Tree, i: usize) -> bool {
+    form(&t, i) == Form::Assign || form(&t, i) == Form::Update
+}
+
+fn is_binding(t: &Tree, i: usize) -> bool {
+    form(&t, i) == Form::Let || is(&t, i, "let-mut")
+}
+
+/// The last test of a block: an `if` that returns, and then the other return.
+#[derive(Copy)]
+struct Ending {
+    /// The number of statements before it.
+    before: usize,
+    /// The nodes of the `if`, its condition, its block and the other return.
+    test: usize,
+    condition: usize,
+    block: usize,
+    miss: usize,
+    end: usize,
+}
+
+/// The only statement of the block at node `i`.
+fn single(t: &Tree, i: usize) -> Result<Option<usize>, Error>
+    uses alloc
+{
+    let b = body(&t, i)?;
+    if b.tail != None || b.statements.len() != 1 {
+        return Ok(None);
+    }
+    Ok(Some(b.statements[0]))
+}
+
+/// Whether the block at node `i` ends in a return.
+fn returns(t: &Tree, i: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let b = body(&t, i)?;
+    let n = b.statements.len();
+    Ok(b.tail == None && n > 0 && form(&t, b.statements[n - 1]) == Form::Return)
+}
+
+fn ending(w: &Walk, statements: &[usize], tail: Option<usize>) -> Result<Option<Ending>, Error>
+    uses alloc
+{
+    let n = statements.len();
+    let mut before = n;
+    let mut test: Option<usize> = tail;
+    let mut end: usize = 0;
+    let mut miss: Option<usize> = None;
+    let ends = tail == None && n >= 2 && form(&w.tree, statements[n - 1]) == Form::Return;
+    match tail {
+        Some(e) => {
+            let x = span(&w.tree, e, &w.source);
+            end = x.end;
+        }
+        None => {
+            if n == 0 {
+                return Ok(None);
+            }
+            let last = statements[n - 1];
+            let x = span(&w.tree, last, &w.source);
+            end = x.end;
+            before = n - 1;
+            let mut holder = last;
+            if ends && n >= 2 {
+                miss = Some(last);
+                before = n - 2;
+                holder = statements[n - 2];
+            }
+            if form(&w.tree, holder) != Form::Expression {
+                return Ok(None);
+            }
+            test = first(&w.tree, holder);
+        }
+    }
+    let at = match test {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let found = match branch(&w.tree, at) {
+        Some(b) => b,
+        None => {
+            return Ok(None);
+        }
+    };
+    if ends {
+        if found.otherwise != None {
+            return Ok(None);
+        }
+    } else {
+        let other = match found.otherwise {
+            Some(k) => k,
+            None => {
+                return Ok(None);
+            }
+        };
+        if form(&w.tree, other) != Form::Block {
+            return Ok(None);
+        }
+        miss = single(&w.tree, other)?;
+    }
+    let left = match miss {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let done = returns(&w.tree, found.block)?;
+    if form(&w.tree, left) != Form::Return || found.pattern || !done {
+        return Ok(None);
+    }
+    let e = Ending {
+        before: before,
+        test: at,
+        condition: found.condition,
+        block: found.block,
+        miss: left,
+        end: end,
+    };
+    Ok(Some(e))
+}
+
+fn put_edit(out: &mut Vec<Edit>, rule: Rule, start: usize, end: usize, b: Buffer) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let text = b.finish()?;
+    push(&mut out, Edit { rule: rule, at: Span { start: start, end: end }, text: text })
+}
+
+/// The rules that change the end of the block at node `block`. A test that is read before or after
+/// an assignment can have another value there, which the prover has to find.
+fn exits(w: &Walk, block: usize) -> Result<Vec<Edit>, Error>
+    uses alloc
+{
+    let mut out: Vec<Edit> = vec_new();
+    let parts = body(&w.tree, block)?;
+    let found = ending(&w, &parts.statements, parts.tail)?;
+    let e = match found {
+        Some(e) => e,
+        None => {
+            return Ok(out);
+        }
+    };
+    let n = parts.statements.len();
+    if e.before > 0 && e.before <= n && is_assignment(&w.tree, parts.statements[e.before - 1]) {
+        let write = parts.statements[e.before - 1];
+        let place = span(&w.tree, write, &w.source);
+        let mut start = place.start;
+        let mut test = e.condition;
+        let mut bound = false;
+        if e.before > 1 {
+            let previous = parts.statements[e.before - 2];
+            match binding(&w.tree, previous) {
+                Some(x) => {
+                    if x.plain && same(&w, x.name, e.condition) {
+                        let from = span(&w.tree, previous, &w.source);
+                        start = from.start;
+                        test = x.value;
+                        bound = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        if bound {
+            let mut b = Buffer::new();
+            add(&mut b, &w, write);
+            b.text("\nif ");
+            add(&mut b, &w, test);
+            b.byte(32);
+            add(&mut b, &w, e.block);
+            b.byte(10);
+            add(&mut b, &w, e.miss);
+            put_edit(&mut out, Rule::Defer, start, e.end, b)?;
+        } else {
+            advance(&w, block, &e, write, &mut out)?;
+        }
+        let mut b = Buffer::new();
+        b.text("if ");
+        add(&mut b, &w, test);
+        b.text(" {\n");
+        add(&mut b, &w, write);
+        b.byte(10);
+        add_inside(&mut b, &w, e.block);
+        b.text("\n}\n");
+        add(&mut b, &w, write);
+        b.byte(10);
+        add(&mut b, &w, e.miss);
+        put_edit(&mut out, Rule::Sink, start, e.end, b)?;
+    }
+    let at = span(&w.tree, e.test, &w.source);
+    let mut b = Buffer::new();
+    b.text("if !(");
+    add(&mut b, &w, e.condition);
+    b.text(") {\n");
+    add(&mut b, &w, e.miss);
+    b.text("\n}\n");
+    add_inside(&mut b, &w, e.block);
+    put_edit(&mut out, Rule::Invert, at.start, e.end, b)?;
+    Ok(out)
+}
+
+/// Read the test before the assignment, in a variable whose name the block does not have yet.
+fn advance(w: &Walk, block: usize, e: &Ending, write: usize, out: &mut Vec<Edit>) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let whole = span(&w.tree, block, &w.source);
+    let mut name = Buffer::new();
+    if !contains(&w.source[whole.start..whole.end], "learn_test") {
+        name.text("learn_test");
+    } else if !contains(&w.source[whole.start..whole.end], "learn_condition") {
+        name.text("learn_condition");
+    } else {
+        return Ok(());
+    }
+    let word = name.finish()?;
+    let mut b = Buffer::new();
+    b.text("let ");
+    b.text(&word);
+    b.text(" = ");
+    add(&mut b, &w, e.condition);
+    b.text(";\n");
+    add(&mut b, &w, write);
+    b.text("\nif ");
+    b.text(&word);
+    b.byte(32);
+    add(&mut b, &w, e.block);
+    b.byte(10);
+    add(&mut b, &w, e.miss);
+    let place = span(&w.tree, write, &w.source);
+    put_edit(&mut out, Rule::Advance, place.start, e.end, b)
+}
+
+/// The source with the edit `x`, and with `y` too if `both`, which comes after it.
+fn edited(w: &Walk, x: &Edit, y: &Edit, both: bool) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+{
+    let n = w.source.len();
+    if x.at.start > x.at.end || x.at.end > n {
+        return Ok(None);
+    }
+    let mut b = Buffer::new();
+    b.text(&w.source[..x.at.start]);
+    b.text(&x.text);
+    if both {
+        if y.at.start > y.at.end || y.at.end > n || x.at.end > y.at.start {
+            return Ok(None);
+        }
+        b.text(&w.source[x.at.end..y.at.start]);
+        b.text(&y.text);
+        b.text(&w.source[y.at.end..]);
+    } else {
+        b.text(&w.source[x.at.end..]);
+    }
+    let text = b.finish()?;
+    Ok(Some(text))
+}
+
+/// Add the body with these edits, unless there is one with the same layout.
+fn emit(
+    w: &Walk,
+    out: &mut Proposals,
+    seen: &mut Vec<Vec<u8>>,
+    name: &[u8],
+    x: &Edit,
+    y: &Edit,
+    both: bool,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    if out.bodies.len() >= w.limit {
+        return Ok(());
+    }
+    let made = edited(&w, &x, &y, both)?;
+    let candidate = match made {
+        Some(s) => s,
+        None => {
+            return Ok(());
+        }
+    };
+    let laid = formatted(&candidate)?;
+    let text = match laid {
+        Some(s) => s,
+        None => {
+            return Ok(());
+        }
+    };
+    let start = find(&text, 123, 0);
+    if start >= text.len() {
+        return Ok(());
+    }
+    let rest = trim(&text, Span { start: start, end: text.len() });
+    if rest.end - rest.start > LARGEST {
+        return Ok(());
+    }
+    let body = copied::<u8>(&text[rest.start..rest.end])?;
+    for i in 0..seen.len() {
+        if equal(&seen[i], &text) {
+            return Ok(());
+        }
+    }
+    let family = copied::<u8>(&name)?;
+    push(&mut seen, text)?;
+    push(&mut out.families, family)?;
+    push(&mut out.bodies, body)
+}
+
+fn emit_one(w: &Walk, out: &mut Proposals, seen: &mut Vec<Vec<u8>>, x: &Edit) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_name(&mut b, x.rule);
+    let name = b.finish()?;
+    emit(&w, &mut out, &mut seen, &name, &x, &x, false)
+}
+
+/// Emit the first edit of a rule in either arm.
+fn align(
+    w: &Walk,
+    out: &mut Proposals,
+    seen: &mut Vec<Vec<u8>>,
+    left: &[Edit],
+    right: &[Edit],
+    rule: Rule,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    for i in 0..left.len() {
+        if left[i].rule == rule {
+            return emit_one(&w, &mut out, &mut seen, &left[i]);
+        }
+    }
+    for i in 0..right.len() {
+        if right[i].rule == rule {
+            return emit_one(&w, &mut out, &mut seen, &right[i]);
+        }
+    }
+    Ok(())
+}
+
+/// Change the ends of the two arms of a match. A change of both at once can get past two changes
+/// that do not pay alone.
+fn arms(
+    w: &Walk,
+    out: &mut Proposals,
+    seen: &mut Vec<Vec<u8>>,
+    left: usize,
+    right: usize,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let a = exits(&w, left)?;
+    let b = exits(&w, right)?;
+    // First align unlike arms in either direction.
+    align(&w, &mut out, &mut seen, &a, &b, Rule::Advance)?;
+    align(&w, &mut out, &mut seen, &a, &b, Rule::Defer)?;
+    for i in 0..a.len() {
+        for k in 0..b.len() {
+            if i < a.len() && k < b.len() && a[i].rule == b[k].rule {
+                emit(&w, &mut out, &mut seen, "schedule-both-arms", &a[i], &b[k], true)?;
+            }
+        }
+    }
+    for i in 0..a.len() {
+        if i < a.len() {
+            emit_one(&w, &mut out, &mut seen, &a[i])?;
+        }
+    }
+    for i in 0..b.len() {
+        if i < b.len() {
+            emit_one(&w, &mut out, &mut seen, &b[i])?;
+        }
+    }
+    for i in 0..a.len() {
+        for k in 0..b.len() {
+            if i < 2 && k < 2 && i < a.len() && k < b.len() && a[i].rule != b[k].rule {
+                emit(&w, &mut out, &mut seen, "schedule-mixed-arms", &a[i], &b[k], true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two bindings with one name, in the two arms.
+#[derive(Copy)]
+struct Joint {
+    left: usize,
+    right: usize,
+    name: usize,
+    first_value: usize,
+    second_value: usize,
+}
+
+/// The first pair of bindings after which the statements `a` and `b` are the same.
+fn joint(w: &Walk, a: &[usize], b: &[usize]) -> Option<Joint> {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut found: Option<Joint> = None;
+    for i in 0..n
+        invariant n <= a.len() && n <= b.len()
+    {
+        let x = a[a.len() - 1 - i];
+        let y = b[b.len() - 1 - i];
+        match binding(&w.tree, x) {
+            Some(p) => match binding(&w.tree, y) {
+                Some(q) => {
+                    if p.plain && q.plain && same(&w, p.name, q.name) {
+                        let pair = Joint {
+                            left: x,
+                            right: y,
+                            name: p.name,
+                            first_value: p.value,
+                            second_value: q.value,
+                        };
+                        found = Some(pair);
+                    }
+                }
+                None => {}
+            },
+            None => {}
+        }
+        if !same(&w, x, y) {
+            return found;
+        }
+    }
+    found
+}
+
+/// Append the arm `pattern => { … value }`, whose block `block` ends before `statement`.
+fn put_arm(b: &mut Buffer, w: &Walk, pattern: usize, block: usize, statement: usize, value: usize)
+    uses alloc
+{
+    add(&mut b, &w, pattern);
+    b.text(" => ");
+    let from = span(&w.tree, block, &w.source);
+    let to = span(&w.tree, statement, &w.source);
+    if from.start <= to.start && to.start <= w.source.len() {
+        b.text(&w.source[from.start..to.start]);
+    }
+    add(&mut b, &w, value);
+    b.text("\n},\n");
+}
+
+/// The nodes of a match with two arms whose bodies are blocks.
+#[derive(Copy)]
+struct Fork {
+    input: usize,
+    first_pattern: usize,
+    left: usize,
+    second_pattern: usize,
+    right: usize,
+}
+
+/// Move the statements that the two arms share behind the match, which then gives the value of the
+/// binding that they start with.
+fn join(w: &Walk, out: &mut Proposals, seen: &mut Vec<Vec<u8>>, m: &Fork, at: Span) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let a = body(&w.tree, m.left)?;
+    let b = body(&w.tree, m.right)?;
+    let alike = match a.tail {
+        Some(x) => match b.tail {
+            Some(y) => same(&w, x, y),
+            None => false,
+        },
+        None => b.tail == None,
+    };
+    if !alike {
+        return Ok(());
+    }
+    let j = match joint(&w, &a.statements, &b.statements) {
+        Some(j) => j,
+        None => {
+            return Ok(());
+        }
+    };
+    let whole = span(&w.tree, m.left, &w.source);
+    let from = span(&w.tree, j.left, &w.source);
+    if whole.end == 0 || from.end > whole.end - 1 {
+        return Ok(());
+    }
+    let rest = Span { start: from.end, end: whole.end - 1 };
+    if blank(&w.source[rest.start..rest.end]) {
+        return Ok(());
+    }
+    let mut text = Buffer::new();
+    text.text("let ");
+    add(&mut text, &w, j.name);
+    text.text(" = match ");
+    add(&mut text, &w, m.input);
+    text.text(" {\n");
+    put_arm(&mut text, &w, m.first_pattern, m.left, j.left, j.first_value);
+    put_arm(&mut text, &w, m.second_pattern, m.right, j.right, j.second_value);
+    text.text("};\n");
+    text.text(&w.source[rest.start..rest.end]);
+    let code = text.finish()?;
+    let x = Edit { rule: Rule::Defer, at: at, text: code };
+    emit(&w, &mut out, &mut seen, "join-common-exit", &x, &x, false)
+}
+
+fn blank(s: &[u8]) -> bool {
+    for i in 0..s.len() {
+        if !is_space(s[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The match at node `i`, when it has that shape.
+fn fork(t: &Tree, i: usize) -> Option<Fork> {
+    let input = first(&t, i)?;
+    let a = following(&t, i, input)?;
+    let b = following(&t, i, a)?;
+    if following(&t, i, b) != None {
+        return None;
+    }
+    let x = first(&t, a)?;
+    let left = following(&t, a, x)?;
+    let y = first(&t, b)?;
+    let right = following(&t, b, y)?;
+    if form(&t, left) != Form::Block || form(&t, right) != Form::Block {
+        return None;
+    }
+    let m = Fork { input: input, first_pattern: x, left: left, second_pattern: y, right: right };
+    Some(m)
+}
+
+/// What is left to do. The last step comes first.
+#[derive(Copy)]
+struct Step {
+    kind: Kind,
+    node: usize,
+    depth: usize,
+    /// The place of the expression with its semicolon.
+    at: Span,
+    /// Whether the block ends with it.
+    terminal: bool,
+}
+
+#[derive(Copy)]
+enum Kind {
+    /// Look at everything in the block.
+    Visit,
+    /// Look at an expression of a statement.
+    Control,
+    /// Change the end of the block, and the order of its statements.
+    Own,
+}
+
+fn visit(node: usize, depth: usize) -> Step {
+    Step {
+        kind: Kind::Visit,
+        node: node,
+        depth: if depth < DEPTH { depth + 1 } else { DEPTH + 1 },
+        at: Span { start: 0, end: 0 },
+        terminal: false,
+    }
+}
+
+/// Plan the steps of a block, from its exits back to its start.
+fn plan(w: &Walk, s: Step, steps: &mut Vec<Step>) -> Result<(), Error>
+    uses alloc
+{
+    let b = body(&w.tree, s.node)?;
+    push(
+        &mut steps,
+        Step { kind: Kind::Own, node: s.node, depth: s.depth, at: s.at, terminal: false },
+    )?;
+    let n = b.statements.len();
+    for i in 0..n {
+        if i < b.statements.len() && form(&w.tree, b.statements[i]) == Form::Expression {
+            let at = span(&w.tree, b.statements[i], &w.source);
+            match first(&w.tree, b.statements[i]) {
+                Some(k) => {
+                    push(
+                        &mut steps,
+                        Step {
+                            kind: Kind::Control,
+                            node: k,
+                            depth: s.depth,
+                            at: at,
+                            terminal: b.tail == None && i == n - 1,
+                        },
+                    )?;
+                }
+                None => {}
+            }
+        }
+    }
+    match b.tail {
+        Some(k) => {
+            let at = span(&w.tree, k, &w.source);
+            push(
+                &mut steps,
+                Step { kind: Kind::Control, node: k, depth: s.depth, at: at, terminal: true },
+            )
+        }
+        None => Ok(()),
+    }
+}
+
+/// Swap two statements that stand next to each other when both are assignments or bindings, and at
+/// least one is a binding.
+fn swaps(w: &Walk, out: &mut Proposals, seen: &mut Vec<Vec<u8>>, block: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let b = body(&w.tree, block)?;
+    let n = b.statements.len();
+    if n < 2 {
+        return Ok(());
+    }
+    for i in 1..n {
+        let k = n - i;
+        if k >= 1 && k < b.statements.len() {
+            let x = b.statements[k - 1];
+            let y = b.statements[k];
+            let bound = is_binding(&w.tree, x) || is_binding(&w.tree, y);
+            let fits = (is_binding(&w.tree, x) || is_assignment(&w.tree, x))
+                && (is_binding(&w.tree, y) || is_assignment(&w.tree, y));
+            if bound && fits {
+                let mut text = Buffer::new();
+                add(&mut text, &w, y);
+                text.byte(10);
+                add(&mut text, &w, x);
+                let code = text.finish()?;
+                let from = span(&w.tree, x, &w.source);
+                let to = span(&w.tree, y, &w.source);
+                let at = Span { start: from.start, end: to.end };
+                let edit = Edit { rule: Rule::Defer, at: at, text: code };
+                emit(&w, &mut out, &mut seen, "swap-adjacent", &edit, &edit, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Do one step, and plan the steps for the blocks inside of it.
+fn follow(
+    w: &Walk,
+    out: &mut Proposals,
+    seen: &mut Vec<Vec<u8>>,
+    s: Step,
+    steps: &mut Vec<Step>,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    match s.kind {
+        Kind::Visit => {
+            if s.depth > DEPTH {
+                return Ok(());
+            }
+            return plan(&w, s, &mut steps);
+        }
+        Kind::Own => {
+            let edits = exits(&w, s.node)?;
+            for i in 0..edits.len() {
+                if i < edits.len() {
+                    emit_one(&w, &mut out, &mut seen, &edits[i])?;
+                }
+            }
+            return swaps(&w, &mut out, &mut seen, s.node);
+        }
+        Kind::Control => {}
+    }
+    let kind = form(&w.tree, s.node);
+    if kind == Form::Block {
+        return push(&mut steps, visit(s.node, s.depth));
+    }
+    match branch(&w.tree, s.node) {
+        Some(b) => {
+            match b.otherwise {
+                Some(k) => {
+                    if form(&w.tree, k) == Form::Block {
+                        push(&mut steps, visit(k, s.depth))?;
+                    }
+                }
+                None => {}
+            }
+            return push(&mut steps, visit(b.block, s.depth));
+        }
+        None => {}
+    }
+    if kind != Form::Match {
+        return Ok(());
+    }
+    match fork(&w.tree, s.node) {
+        Some(m) => {
+            if s.terminal {
+                join(&w, &mut out, &mut seen, &m, s.at)?;
+            }
+            arms(&w, &mut out, &mut seen, m.left, m.right)?;
+        }
+        None => {}
+    }
+    inside(&w, s, &mut steps)
+}
+
+/// Plan the arms of a match, the first one first.
+fn inside(w: &Walk, s: Step, steps: &mut Vec<Step>) -> Result<(), Error>
+    uses alloc
+{
+    let mut blocks: Vec<usize> = vec_new();
+    let mut at = first(&w.tree, s.node);
+    let limit = w.tree.nodes.len();
+    for _ in 0..limit {
+        match at {
+            Some(k) => {
+                match first(&w.tree, k) {
+                    Some(p) => match following(&w.tree, k, p) {
+                        Some(e) => {
+                            if is(&w.tree, k, "arm") && form(&w.tree, e) == Form::Block {
+                                push(&mut blocks, e)?;
+                            }
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+                at = following(&w.tree, s.node, k);
+            }
+            None => {}
+        }
+    }
+    for i in 0..blocks.len() {
+        if i < blocks.len() {
+            push(&mut steps, visit(blocks[blocks.len() - 1 - i], s.depth))?;
+        }
+    }
+    Ok(())
+}
+
+/// The block of a file that is one function.
+fn only(t: &Tree) -> Option<usize> {
+    let item = part(&t, 0, "item")?;
+    if following(&t, 0, item) != None {
+        return None;
+    }
+    let f = part(&t, item, "fn")?;
+    definition(&t, f)
+}
+
+fn search(body: &[u8], limit: usize, out: &mut Proposals, seen: &mut Vec<Vec<u8>>) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    if limit == 0 || body.len() > LARGEST {
+        return Ok(());
+    }
+    let source = alone(&body)?;
+    let parsed = tree(&source, false)?;
+    let t = match parsed {
+        Some(t) => t,
+        None => {
+            return Ok(());
+        }
+    };
+    let root = match only(&t) {
+        Some(k) => k,
+        None => {
+            return Ok(());
+        }
+    };
+    let laid = formatted(&source)?;
+    match laid {
+        Some(s) => {
+            push(&mut seen, s)?;
+        }
+        None => {
+            return Ok(());
+        }
+    }
+    let nodes = t.nodes.len();
+    let w = Walk { source: source, tree: t, limit: limit };
+    let mut steps: Vec<Step> = vec_new();
+    push(
+        &mut steps,
+        Step {
+            kind: Kind::Visit,
+            node: root,
+            depth: 0,
+            at: Span { start: 0, end: 0 },
+            terminal: false,
+        },
+    )?;
+    // Every node takes at most three steps.
+    let most = if nodes < 1000000000 { 3 * nodes + 3 } else { 3000000000 };
+    for _ in 0..most {
+        if out.bodies.len() >= limit {
+            return Ok(());
+        }
+        let step = pop(&mut steps);
+        match step {
+            Some(s) => {
+                follow(&w, &mut out, &mut seen, s, &mut steps)?;
+            }
+            None => {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn neighbors(body: &[u8], limit: usize) -> Result<Proposals, Error> {
+    let mut out = Proposals { families: vec_new(), bodies: vec_new() };
+    // The files that were made so far, the original one first.
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    let done = search(&body, limit, &mut out, &mut seen);
+    match done {
+        Ok(_) => Ok(out),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}

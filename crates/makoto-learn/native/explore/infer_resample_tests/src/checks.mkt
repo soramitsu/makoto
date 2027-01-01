@@ -1,0 +1,320 @@
+use ml_buffer::Buffer;
+use ml_draw::fill_normal;
+use ml_infer::{Alternative, Method, options};
+use ml_infer_bootstrap::{Bootstrap, bootstrap, bootstrap_pairs, bootstrap_present, bootstrap_two};
+use ml_infer_interval::Interval;
+use ml_infer_mann_whitney::mann_whitney;
+use ml_infer_permutation::{Permuted, permutation_pairs, permutation_signs, permutation_two};
+use ml_infer_requests::print_line;
+use ml_infer_signed_rank::signed_rank;
+use ml_infer_spearman::spearman_test;
+use ml_infer_statistic::{Correlation, Mean, MeanDifference, Statistic};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_stats_rank::{Ties, ranks};
+use ml_vec::{filled, push};
+
+/// The mean without the least and the greatest value, which also counts its calls.
+struct Trimmed {
+    calls: u64,
+}
+
+impl Statistic for Trimmed {
+    fn of(&mut self, xs: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        self.calls = self.calls +% 1;
+        if xs.len() < 3 {
+            return Ok(NAN);
+        }
+        let mut low = xs[0];
+        let mut high = xs[0];
+        let mut s = 0.0;
+        for i in 0..xs.len() {
+            low = if xs[i] < low { xs[i] } else { low };
+            high = if xs[i] > high { xs[i] } else { high };
+            s = s + xs[i];
+        }
+        Ok((s - low - high) / ((xs.len() - 2) as% f64))
+    }
+}
+
+/// A statistic that fails.
+struct Failing {}
+
+impl Statistic for Failing {
+    fn of(&mut self, xs: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        if xs.len() > 0 { Err(Error::Shape) } else { Err(Error::Domain) }
+    }
+}
+
+fn is_domain(e: Error) -> bool {
+    match e {
+        Error::Domain => true,
+        _ => false,
+    }
+}
+
+fn is_limit(e: Error) -> bool {
+    match e {
+        Error::Limit => true,
+        _ => false,
+    }
+}
+
+fn is_shape(e: Error) -> bool {
+    match e {
+        Error::Shape => true,
+        _ => false,
+    }
+}
+
+/// The error of a bootstrap or of a permutation test, and `Memory` for none.
+fn refused(b: Result<Bootstrap, Error>) -> Error {
+    match b {
+        Ok(_) => Error::Memory,
+        Err(e) => e,
+    }
+}
+
+fn denied(b: Result<Permuted, Error>) -> Error {
+    match b {
+        Ok(_) => Error::Memory,
+        Err(e) => e,
+    }
+}
+
+pub fn own_checks(r: &mut Report, level: f64) -> Result<(), Error> {
+    refusals(&mut r)?;
+    own_statistic(&mut r)?;
+    let mut g = seeded(2032);
+    ranked(&mut r, &mut g)?;
+    coverage(&mut r, level, &mut g)?;
+    rejections(&mut r, &mut g)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options();
+    let mut g = seeded(1);
+    let mut mean = Mean {};
+    let mut correlation = Correlation {};
+    let mut means = MeanDifference {};
+    let mut failing = Failing {};
+    let none: [f64; 0] = [];
+    let some = [1.0, 2.0, 4.0];
+    let same = [2.0, 2.0, 2.0];
+    let hole = [1.0, NAN, 4.0];
+    let wild = [1.0, INFINITY, 4.0];
+    let two = [1.0, 2.0];
+    let a = bootstrap(&none, &mut mean, 9, o, &mut g);
+    r.expect("no values", is_domain(refused(a)));
+    let b = bootstrap(&hole, &mut mean, 9, o, &mut g);
+    r.expect("a missing value", is_domain(refused(b)));
+    let c = bootstrap_present(&wild, &mut mean, 9, o, &mut g);
+    r.expect("an infinity among gaps", is_domain(refused(c)));
+    let d = bootstrap(&some, &mut mean, 1, o, &mut g);
+    r.expect("one resample", is_domain(refused(d)));
+    let e = bootstrap(&some, &mut failing, 9, o, &mut g);
+    r.expect("an error of the statistic", is_shape(refused(e)));
+    let f = bootstrap_pairs(&some, &two, &mut correlation, 9, o, &mut g);
+    r.expect("different lengths", is_shape(refused(f)));
+    let h = bootstrap_pairs(&some, &same, &mut correlation, 9, o, &mut g);
+    r.expect("no correlation", is_domain(refused(h)));
+    let i = bootstrap_two(&some, &none, &mut means, 9, o, &mut g);
+    r.expect("an empty second sample", is_domain(refused(i)));
+    let mut wrong = options();
+    wrong.level = 1.0;
+    let j = bootstrap(&some, &mut mean, 9, wrong, &mut g);
+    r.expect("a level of 1", is_domain(refused(j)));
+    let k = permutation_two(&none, &some, &mut means, 9, o, &mut g);
+    r.expect("an empty sample", is_domain(denied(k)));
+    let l = permutation_pairs(&some, &two, &mut correlation, 9, o, &mut g);
+    r.expect("different lengths of pairs", is_shape(denied(l)));
+    let m = permutation_two(&some, &some, &mut means, 0, o, &mut g);
+    r.expect("no permutations", is_domain(denied(m)));
+    let mut whole = options();
+    whole.method = Method::Exact;
+    let long = filled(27, 1.0)?;
+    let n = permutation_signs(&long, &mut mean, 9, whole, &mut g);
+    r.expect("too many signs", is_limit(denied(n)));
+    let p = permutation_two(&long, &long, &mut means, 9, whole, &mut g);
+    r.expect("too many divisions", is_limit(denied(p)));
+    let q = permutation_two(&some, &some, &mut means, 0, whole, &mut g);
+    r.expect("all divisions need no number", !is_domain(denied(q)));
+    Ok(())
+}
+
+fn own_statistic(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(77);
+    let mut t = Trimmed { calls: 0 };
+    let xs = [1.0, 2.0, 3.0, 5.0, 90.0];
+    let b = bootstrap(&xs, &mut t, 200, options(), &mut g)?;
+    r.expect("an estimate of its own", f64_abs(b.estimate - 10.0 / 3.0) < 0.000000000001);
+    r.expect("one call for each value", t.calls == 1 + 200 + 5);
+    let p = b.percentile;
+    r.expect("the estimate is inside", p.low <= b.estimate && b.estimate <= p.high);
+    Ok(())
+}
+
+fn close(a: f64, b: f64) -> bool {
+    f64_abs(a - b) <= 0.0000000000001
+}
+
+fn side(k: usize) -> Alternative {
+    match k {
+        0 => Alternative::Less,
+        1 => Alternative::Greater,
+        _ => Alternative::TwoSided,
+    }
+}
+
+/// Round to whole numbers, which makes ties.
+fn coarse(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = f64_floor(2.0 * xs[i]) + 0.5;
+    }
+}
+
+/// The signed ranks of the values.
+fn signed_ranks(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut far: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut far, f64_abs(xs[i]))?;
+    }
+    let v = ranks(&far, Ties::Average)?;
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < v.len() {
+            push(&mut out, if xs[i] < 0.0 { -v[i] } else { v[i] })?;
+        }
+    }
+    Ok(out)
+}
+
+/// The rank tests are permutation tests of the ranks, and their exact probabilities come from
+/// counting, so both ways must agree.
+fn ranked(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut mean = Mean {};
+    let mut means = MeanDifference {};
+    let mut correlation = Correlation {};
+    let mut agree = [true; 3];
+    for k in 0..30usize {
+        let mut o = options();
+        o.alternative = side(k % 3);
+        let mut whole = o;
+        whole.method = Method::Exact;
+        let mut both = filled(12, 0.0)?;
+        fill_normal(&mut both, &mut g);
+        coarse(&mut both);
+        let v = ranks(&both, Ties::Average)?;
+        if v.len() == 12 && both.len() == 12 {
+            let a = mann_whitney(&both[0..5], &both[5..12], o)?;
+            let b = permutation_two(&v[0..5], &v[5..12], &mut means, 0, whole, &mut g)?;
+            agree[0] = agree[0] && close(a.p_value, b.test.p_value) && b.arrangements == 792;
+            let s = signed_ranks(&both)?;
+            let c = signed_rank(&both, o)?;
+            let d = permutation_signs(&s, &mut mean, 0, whole, &mut g)?;
+            agree[1] = agree[1] && close(c.p_value, d.test.p_value) && d.arrangements == 4096;
+            let x = ranks(&both[0..6], Ties::Average)?;
+            let y = ranks(&both[6..12], Ties::Average)?;
+            let e = spearman_test(&both[0..6], &both[6..12], o);
+            let f = permutation_pairs(&x, &y, &mut correlation, 0, whole, &mut g);
+            agree[2] = agree[2]
+                && match e {
+                    Ok(t) => match f {
+                        Ok(u) => close(t.p_value, u.test.p_value) && u.arrangements == 720,
+                        Err(_) => false,
+                    },
+                    Err(_) => match f {
+                        Ok(_) => false,
+                        Err(_) => true,
+                    },
+                };
+        }
+    }
+    r.expect("Mann-Whitney as a permutation test", agree[0]);
+    r.expect("signed ranks as a permutation test", agree[1]);
+    r.expect("Spearman as a permutation test", agree[2]);
+    Ok(())
+}
+
+fn inside(i: Interval, x: f64) -> usize {
+    if i.low <= x && x <= i.high { 1 } else { 0 }
+}
+
+fn report(name: &[u8], share: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// How often the intervals for the mean of 40 normal values contain it.
+fn coverage(r: &mut Report, level: f64, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 2000;
+    let mut hits = [0usize; 3];
+    let mut xs = filled(40, 0.0)?;
+    let mut mean = Mean {};
+    let mut o = options();
+    o.level = level;
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        let b = bootstrap(&xs, &mut mean, 999, o, &mut g)?;
+        hits[0] = hits[0] +% inside(b.percentile, 0.0);
+        hits[1] = hits[1] +% inside(b.basic, 0.0);
+        hits[2] = hits[2] +% inside(b.accelerated, 0.0);
+    }
+    let mut shares = [0.0; 3];
+    for k in 0..3usize {
+        shares[k] = hits[k] as% f64 / (rounds as% f64);
+    }
+    // The bootstrap interval of a mean is that of the normal distribution with the variance
+    // divided by `n`, and so it is somewhat short for 40 values.
+    r.expect("percentile", f64_abs(shares[0] - level + 0.01) < 0.025);
+    r.expect("basic", f64_abs(shares[1] - level + 0.01) < 0.025);
+    r.expect("accelerated", f64_abs(shares[2] - level + 0.01) < 0.025);
+    report("coverage, percentile", shares[0])?;
+    report("coverage, basic", shares[1])?;
+    report("coverage, accelerated", shares[2])
+}
+
+/// How often the test at the level 0.1 rejects a true hypothesis. With 99 permutations that has
+/// the probability 0.1 for continuous data.
+fn rejections(r: &mut Report, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut hits: usize = 0;
+    let mut xs = filled(12, 0.0)?;
+    let mut ys = filled(9, 0.0)?;
+    let mut means = MeanDifference {};
+    for _k in 0..rounds {
+        fill_normal(&mut xs, &mut g);
+        fill_normal(&mut ys, &mut g);
+        let t = permutation_two(&xs, &ys, &mut means, 99, options(), &mut g)?;
+        if t.test.p_value <= 0.1 {
+            hits = hits +% 1;
+        }
+    }
+    let share = hits as% f64 / (rounds as% f64);
+    let error = f64_sqrt(0.1 * 0.9 / (rounds as% f64));
+    r.expect("the permutation test keeps its level", f64_abs(share - 0.1) <= 4.0 * error);
+    report("rejected at 0.1", share)
+}

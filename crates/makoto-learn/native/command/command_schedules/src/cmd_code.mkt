@@ -1,0 +1,273 @@
+use cmd_draft::{join, put};
+use cmd_node::{Body, Form, body, branch, first, following, form, span};
+use cmd_tree::is;
+
+pub fn exit(t: &Tree, i: usize) -> Option<Exit> {
+    if i >= t.nodes.len() || form(&t, i) != Form::Expression {
+        return None;
+    }
+    let x = match first(&t, i) {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let found = match branch(&t, x) {
+        Some(b) => b,
+        None => {
+            return None;
+        }
+    };
+    if found.pattern || found.otherwise != None {
+        return None;
+    }
+    let last = match final_statement(&t, found.block) {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    if form(&t, last) != Form::Return {
+        return None;
+    }
+    Some(Exit { condition: found.condition, block: found.block })
+}
+
+/// The last statement of the block `i`.
+fn final_statement(t: &Tree, i: usize) -> Option<usize> {
+    let mut at = first(&t, i);
+    let mut last: Option<usize> = None;
+    let limit: usize = t.nodes.len();
+    for _ in 0..limit {
+        let k = match at {
+            Some(k) => k,
+            None => {
+                return last;
+            }
+        };
+        if !is(&t, k, "tail") {
+            last = Some(k);
+        }
+        at = following(&t, i, k);
+    }
+    last
+}
+
+pub fn binding(t: &Tree, i: usize) -> Option<Binding> {
+    if i >= t.nodes.len() {
+        return None;
+    }
+    let changes = is(&t, i, "let-mut");
+    if !changes && form(&t, i) != Form::Let {
+        return None;
+    }
+    let name = match first(&t, i) {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    let second = match following(&t, i, name) {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    match following(&t, i, second) {
+        Some(value) => Some(Binding { name: name, plain: false, value: value }),
+        None => Some(Binding { name: name, plain: !changes, value: second }),
+    }
+}
+
+pub fn words(d: &mut Draft, t: &Tree, source: &[u8], i: usize) -> usize {
+    let x = span(&t, i, &source);
+    if x.start <= x.end && x.end <= source.len() { put(&mut d, &source[x.start..x.end]) } else { 0 }
+}
+
+/// The length of the white space at `i`, or 0.
+fn blank(s: &[u8], i: usize) -> usize
+    ensures result <= 3
+{
+    if i >= s.len() {
+        return 0;
+    }
+    let b = s[i];
+    if b == 32 || (b >= 9 && b <= 13) {
+        return 1;
+    }
+    if b < 0xc2 || s.len() - i < 2 {
+        return 0;
+    }
+    let c = s[i + 1];
+    if b == 0xc2 && (c == 0x85 || c == 0xa0) {
+        return 2;
+    }
+    if s.len() - i < 3 {
+        return 0;
+    }
+    let e = s[i + 2];
+    let wide = (b == 0xe1 && c == 0x9a && e == 0x80)
+        || (b == 0xe2
+            && c == 0x80
+            && ((e >= 0x80 && e <= 0x8a) || e == 0xa8 || e == 0xa9 || e == 0xaf))
+        || (b == 0xe2 && c == 0x81 && e == 0x9f)
+        || (b == 0xe3 && c == 0x80 && e == 0x80);
+    if wide { 3 } else { 0 }
+}
+
+/// The number of bytes of white space at the start of the line `s`.
+fn margin(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    let mut at: usize = 0;
+    let limit: usize = s.len();
+    for _ in 0..limit
+        invariant at <= s.len()
+    {
+        let n = blank(&s, at);
+        if n == 0 || n > s.len() - at {
+            return at;
+        }
+        at += n;
+    }
+    at
+}
+
+/// The end of the line of `s` that starts at `from`: the place of its line feed, or the end.
+fn line_end(s: &[u8], from: usize) -> usize
+    ensures result <= s.len() && (from <= s.len() ==> from <= result)
+{
+    if from >= s.len() {
+        return s.len();
+    }
+    for k in from..s.len() {
+        if s[k] == 10 {
+            return k;
+        }
+    }
+    s.len()
+}
+
+/// The end of the text of a line, without a return before its line feed.
+fn text_end(s: &[u8], from: usize, end: usize) -> usize
+    ensures result <= end || result <= from
+{
+    if from < end && end < s.len() && s[end - 1] == 13 { end - 1 } else { end }
+}
+
+/// The white space that all lines of `s` after the first share. A blank line does not count.
+fn shared(s: &[u8], start: usize) -> usize {
+    let mut least: usize = usize::MAX;
+    let mut at = start;
+    let limit: usize = s.len();
+    for _ in 0..limit {
+        if at >= s.len() {
+            break;
+        }
+        let end = line_end(&s, at);
+        let stop = text_end(&s, at, end);
+        if at <= stop && stop <= s.len() {
+            let n = margin(&s[at..stop]);
+            if n < stop - at && n < least {
+                least = n;
+            }
+        }
+        if end >= s.len() {
+            break;
+        }
+        at = end + 1;
+    }
+    if least == usize::MAX { 0 } else { least }
+}
+
+/// Where a line of `n` bytes starts without `pad` bytes. It keeps them all when it is shorter, or
+/// when a character would be cut.
+fn moved(s: &[u8], pad: usize) -> usize
+    ensures result <= s.len()
+{
+    if pad > s.len() {
+        return 0;
+    }
+    if pad < s.len() && s[pad] >= 0x80 && s[pad] < 0xc0 { 0 } else { pad }
+}
+
+pub fn line(d: &mut Draft, t: &Tree, source: &[u8], i: usize) -> usize {
+    let x = span(&t, i, &source);
+    if x.start > x.end || x.end > source.len() {
+        return 0;
+    }
+    pieces(&mut d, &source[x.start..x.end])
+}
+
+/// The statement with the text `s`.
+fn pieces(d: &mut Draft, s: &[u8]) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let feed = put(&mut d, "\n");
+    let end = line_end(&s, 0);
+    let stop = text_end(&s, 0, end);
+    let mut whole: usize = 0;
+    if stop <= s.len() {
+        whole = put(&mut d, &s[0..stop]);
+    }
+    whole = cat(&mut d, [whole, feed]);
+    if end >= s.len() {
+        return whole;
+    }
+    let mut at = end + 1;
+    let pad = shared(&s, at);
+    let limit: usize = s.len();
+    for _ in 0..limit
+        invariant d.bodies.len() == old(d).bodies.len()
+    {
+        if at >= s.len() {
+            return whole;
+        }
+        let end = line_end(&s, at);
+        let stop = text_end(&s, at, end);
+        if at <= stop && stop <= s.len() {
+            let from = moved(&s[at..stop], pad);
+            if from <= stop - at {
+                let part = put(&mut d, &s[at + from..stop]);
+                whole = cat(&mut d, [whole, part, feed]);
+            }
+        }
+        if end >= s.len() {
+            return whole;
+        }
+        at = end + 1;
+    }
+    whole
+}
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    join(&mut d, &parts)
+}
+
+pub fn lines(
+    d: &mut Draft,
+    t: &Tree,
+    source: &[u8],
+    statements: &[usize],
+    from: usize,
+    to: usize,
+) -> usize {
+    let mut whole: usize = 0;
+    if from > to {
+        return whole;
+    }
+    for k in from..to
+        invariant d.bodies.len() == old(d).bodies.len()
+    {
+        if k < statements.len() {
+            let next = line(&mut d, &t, &source, statements[k]);
+            whole = cat(&mut d, [whole, next]);
+        }
+    }
+    whole
+}

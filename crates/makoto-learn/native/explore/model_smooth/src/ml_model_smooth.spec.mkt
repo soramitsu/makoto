@@ -1,0 +1,81 @@
+use ml_error::Error;
+use ml_model_choice::{Band, Smoothing, Place, Statistics};
+
+/// The cubic smoothing spline: the curve `f` with the least
+///
+///   `sum w (y - f(x))^2 + penalty (the integral of f''(t)^2)`
+///
+/// among all curves with two derivatives. It is cubic between neighbouring predictors, with a
+/// continuous second derivative, and straight beyond the first and the last one. The result is
+/// this curve itself and not an approximation with fewer knots. `ml_model_smooth_pass` says how
+/// it is computed, in a time proportional to the number of rows, apart from sorting them.
+///
+/// **Standard errors.** They are Bayesian. The curve is taken as a random one: a straight line
+/// about which nothing is known, plus twice integrated white noise of the variance
+/// `variance / penalty`. The error at a place is the standard deviation of the curve there, given
+/// the data, and includes the uncertainty between the predictors. Limits of 95 % from these
+/// errors are meant to hold the true curve at 95 % of the predictors on average (Wahba, Nychka),
+/// not at each one: they hold it less often where it bends most, and more often elsewhere. They
+/// take the penalty as known. README.md has the measured shares.
+
+pub struct Curve {
+    /// The different predictors in increasing order, as in `ml_model_points::Points`.
+    pub xs: Vec<f64>,
+    /// The curve at each of them, and its first derivative.
+    pub values: Vec<f64>,
+    pub slopes: Vec<f64>,
+    /// The second derivative, which runs straight from one to the next and is 0 beyond the ends.
+    pub bends: Vec<f64>,
+    /// The variances of values and slopes over the residual variance, seven for each of `xs`, in
+    /// the order of `ml_model_smooth_pass::SPREAD`.
+    pub spread: Vec<f64>,
+    /// The curve at each row of the data, `y` minus that, and the leverages.
+    pub fitted: Vec<f64>,
+    pub residuals: Vec<f64>,
+    pub leverages: Vec<f64>,
+    pub statistics: Statistics,
+}
+
+/// The parts of `c` belong together, for `n` rows and `m` different predictors.
+pub spec fn curved(c: Curve, n: int, m: int) -> bool {
+    c.xs.len() == m
+        && c.values.len() == m
+        && c.slopes.len() == m
+        && c.bends.len() == m
+        && c.spread.len() == 7 * m
+        && c.fitted.len() == n
+        && c.residuals.len() == n
+        && c.leverages.len() == n
+}
+
+/// Fit the smoothing spline. `weights` are the inverse variances of the observations up to a
+/// factor, and an empty list stands for weights of 1.
+///
+/// `Smoothing::Generalized`, `LeaveOneOut` and `Likelihood` search all penalties between the straight
+/// line and a curve that has 95 of 100 possible degrees of freedom. When the data lie on a
+/// straight line up to rounding, the line is the result.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN in the data,
+/// for a negative weight, for fewer than two different predictors of positive weight, for a
+/// negative penalty or a NaN, and for degrees of freedom that are not above 2 and below the
+/// number of different predictors.
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], choice: Smoothing) -> Result<Curve, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => curved(c, xs.len(), c.xs.len()),
+        Err(_) => true,
+    };
+
+/// The curve at `x`, which may lie outside the data. There it is straight and its error grows
+/// fast. NaN in every part for a NaN.
+pub fn at(c: &Curve, x: f64) -> Place;
+
+/// The curve at each of `xs` with limits of the given level, such as 0.95: the value plus and
+/// minus its standard error times `ml_model_choice::factor`. The limits are for each place by
+/// itself. `Error::Domain` for a level that is not between 0 and 1.
+pub fn band(c: &Curve, xs: &[f64], level: f64) -> Result<Band, Error>
+    uses alloc
+    ensures match result {
+        Ok(b) => b.values.len() == xs.len() && b.low.len() == xs.len() && b.high.len() == xs.len(),
+        Err(_) => true,
+    };

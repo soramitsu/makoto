@@ -1,0 +1,71 @@
+mod parts;
+mod coverage;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn text(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(index,16777216)
+}
+
+fn unit(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(index,536870912)
+}
+
+fn answer(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"signature") {
+        let name = path_argument(2)?;
+        let expected = text(3)?;
+        let body = text(4)?;
+        return parts::normalized(&name,&expected,&body,&mut why);
+    }
+    if equal(&mode,b"select") {
+        let manifest = text(2)?;
+        let model = unit(3)?;
+        return parts::select(&manifest,&model,&mut why);
+    }
+    if equal(&mode,b"target") {
+        let side = path_argument(2)?;
+        if !equal(&side,b"old") && !equal(&side,b"new") { return None; }
+        let selected = text(3)?;
+        let tokens = text(4)?;
+        let model = unit(5)?;
+        return parts::target(&selected,&tokens,&model,equal(&side,b"new"),&mut why);
+    }
+    if equal(&mode,b"locals") {
+        let rows = text(2)?;
+        return coverage::locals(&rows,&mut why);
+    }
+    if equal(&mode,b"definitions") {
+        let reached = text(2)?;
+        let older = unit(3)?;
+        let newer = unit(4)?;
+        let saved = text(5)?;
+        return coverage::definitions(&reached,&older,&newer,&saved,&mut why);
+    }
+    if equal(&mode,b"verify") {
+        let record = text(2)?;
+        let inventory = text(3)?;
+        return coverage::verified(&record,&inventory,&mut why);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut why: Vec<u8> = vec_new();
+    let result_text = answer(&mut why);
+    match result_text {
+        Some(out) => {
+            print_bytes(&out);
+            print_bytes(b"\n");
+            0
+        },
+        None => {
+            if why.len() == 0 { eprint_bytes(b"invalid compiler observations"); }
+            else { eprint_bytes(&why); }
+            1
+        },
+    }
+}

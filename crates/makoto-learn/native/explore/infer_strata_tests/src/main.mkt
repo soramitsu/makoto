@@ -1,0 +1,209 @@
+// Without an argument the program answers the requests on its standard input, one line for each.
+// With one it checks what the functions refuse and how they agree with each other.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_agreement;
+mod ml_infer_chi;
+mod ml_infer_fisher;
+mod ml_infer_freeman;
+mod ml_infer_mantel;
+mod ml_infer_requests;
+mod ml_infer_trend;
+mod ml_real;
+mod ml_stats_category;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_infer::{Options, Test, options};
+use ml_infer_agreement::{Distance, kappa};
+use ml_infer_chi::{independence, tabulated};
+use ml_infer_fisher::fisher_exact;
+use ml_infer_freeman::freeman_halton;
+use ml_infer_mantel::{breslow_day, cochran_mantel_haenszel};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_numbers,
+    take_options,
+};
+use ml_infer_trend::cochran_armitage;
+use ml_real::INFINITY;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let mut b = Buffer::new();
+        let t = answer(&mut i)?;
+        show_test(&mut b, &t);
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+/// The result of a test in the result of reading its request.
+fn answer(i: &mut Input) -> Result<Result<Test, Error>, Error>
+    uses alloc
+{
+    let op = take_byte(&mut i);
+    let kind = take_byte(&mut i);
+    let rows = take_count(&mut i);
+    let counts = take_counts(&mut i)?;
+    let more = take_counts(&mut i)?;
+    let scores = take_numbers(&mut i)?;
+    let o = take_options(&mut i);
+    if op == 0 {
+        return Ok(cochran_mantel_haenszel(&counts, o));
+    }
+    if op == 1 {
+        return Ok(breslow_day(&counts, kind == 1));
+    }
+    if op == 2 {
+        return Ok(cochran_armitage(&counts, &more, &scores, o));
+    }
+    if rows == 0 {
+        return Ok(Err(Error::Shape));
+    }
+    let t = tabulated(&counts, rows, counts.len() / rows)?;
+    if op == 3 {
+        return Ok(freeman_halton(&t));
+    }
+    let apart = match kind {
+        0 => Distance::Equal,
+        1 => Distance::Linear,
+        _ => Distance::Squared,
+    };
+    Ok(kappa(&t, apart, o))
+}
+
+fn domain(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn shape(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Shape) => true,
+        _ => false,
+    }
+}
+
+fn limit(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Limit) => true,
+        _ => false,
+    }
+}
+
+fn near(a: f64, b: f64) -> bool {
+    f64_abs(a - b) <= 4e-15 * f64_abs(b)
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut o = options();
+    let five: [usize; 5] = [1, 2, 3, 4, 5];
+    let empty: [usize; 4] = [1, 2, 0, 0];
+    let one: [usize; 4] = [8, 3, 2, 9];
+    let zero: [usize; 8] = [5, 0, 3, 4, 6, 0, 2, 9];
+    r.expect("strata have four counts", shape(cochran_mantel_haenszel(&five, o)));
+    r.expect("a stratum needs both rows", domain(cochran_mantel_haenszel(&empty, o)));
+    r.expect("breslow_day needs two strata", domain(breslow_day(&one, false)));
+    r.expect("breslow_day needs a finite ratio", domain(breslow_day(&zero, false)));
+    let large: [usize; 4] = [0xFFFFFFFF, 1, 1, 1];
+    r.expect("a stratum has a limit", limit(cochran_mantel_haenszel(&large, o)));
+    let hits: [usize; 3] = [1, 3, 5];
+    let trials: [usize; 3] = [10, 10, 10];
+    let all: [usize; 3] = [10, 10, 10];
+    let scores = [0.0, 1.0, 2.0];
+    let level = [1.0, 1.0, 1.0];
+    let far = [0.0, 1.0, INFINITY];
+    r.expect(
+        "a trend needs equal lengths",
+        shape(cochran_armitage(&hits, &trials, &scores[..2], o)),
+    );
+    r.expect("a trend needs failures", domain(cochran_armitage(&all, &trials, &scores, o)));
+    r.expect("a trend needs different scores", domain(cochran_armitage(&hits, &trials, &level, o)));
+    r.expect("a trend needs finite scores", domain(cochran_armitage(&hits, &trials, &far, o)));
+    r.expect(
+        "not more successes than trials",
+        domain(cochran_armitage(&trials, &hits, &scores, o)),
+    );
+    let six: [usize; 6] = [4, 1, 2, 0, 3, 5];
+    let wide = tabulated(&six, 2, 3)?;
+    r.expect("kappa needs a square table", shape(kappa(&wide, Distance::Equal, o)));
+    let single: [usize; 4] = [7, 0, 0, 0];
+    let same = tabulated(&single, 2, 2)?;
+    r.expect("kappa needs two categories", domain(kappa(&same, Distance::Equal, o)));
+    let steady: [usize; 4] = [7, 3, 0, 0];
+    let one_rater = tabulated(&steady, 2, 2)?;
+    r.expect("kappa needs raters who distinguish", domain(kappa(&one_rater, Distance::Linear, o)));
+    let none: [usize; 4] = [0, 0, 0, 0];
+    let nothing = tabulated(&none, 2, 2)?;
+    r.expect("the exact test needs observations", domain(freeman_halton(&nothing)));
+    let many: [usize; 4] = [500, 500, 1, 1];
+    let crowded = tabulated(&many, 2, 2)?;
+    r.expect("the exact test has a limit", limit(freeman_halton(&crowded)));
+    let single_row = freeman_halton(&same)?;
+    r.expect("one possible table", single_row.p_value == 1.0);
+    // Without a correction the test of one stratum is the chi-squared test times (n - 1) / n.
+    o.continuity = false;
+    let a = cochran_mantel_haenszel(&one, o)?;
+    let square = tabulated(&one, 2, 2)?;
+    let b = independence(&square, false)?;
+    r.expect("one stratum", near(a.statistic * a.statistic, b.statistic * 21.0 / 22.0));
+    let c = freeman_halton(&square)?;
+    let d = fisher_exact(8, 3, 2, 9, o)?;
+    r.expect("Fisher's exact test for two rows and two columns", near(c.p_value, d.p_value));
+    let e = kappa(&square, Distance::Equal, o)?;
+    let f = kappa(&square, Distance::Linear, o)?;
+    let g = kappa(&square, Distance::Squared, o)?;
+    r.expect(
+        "two categories have one distance",
+        e.effect == f.effect && f.effect == g.effect && e.low == g.low,
+    );
+    // The trend over two groups is the chi-squared test.
+    let two = cochran_armitage(&hits[..2], &trials[..2], &scores[..2], o)?;
+    let groups: [usize; 4] = [1, 9, 3, 7];
+    let t = tabulated(&groups, 2, 2)?;
+    let h = independence(&t, false)?;
+    r.expect(
+        "a trend over two groups",
+        near(two.statistic * two.statistic, h.statistic) && near(two.p_value, h.p_value),
+    );
+    Ok(())
+}

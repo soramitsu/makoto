@@ -1,0 +1,75 @@
+use ml_bounds::grown;
+use ml_plot_cover::cell_of;
+use ml_real::clamp;
+
+/// Whether all squares under a rectangle are free.
+fn free(c: &Cover, r: Rect) -> bool {
+    let a = cell_of(r.left, c.step, c.wide);
+    let b = cell_of(r.right, c.step, c.wide);
+    let from = cell_of(r.bottom, c.step, c.high);
+    let to = cell_of(r.top, c.step, c.high);
+    free_cells(&c.used, c.wide, a, b, from, to)
+}
+
+fn free_cells(used: &[u8], wide: usize, a: usize, b: usize, from: usize, to: usize) -> bool {
+    let mut row = from;
+    while row <= to && row < 1000000
+        decreases 1000000 - row
+    {
+        let mut col = a;
+        while col <= b && col < 1000000
+            decreases 1000000 - col
+        {
+            let k: usize = row *% wide +% col;
+            if k < used.len() && used[k] != 0 {
+                return false;
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    true
+}
+
+/// The rectangle at a fraction of the free room from the left and from below.
+fn placed(area: Rect, w: f64, h: f64, x: f64, y: f64) -> Rect {
+    let left = area.left + x * (area.right - area.left - w);
+    let bottom = area.bottom + y * (area.top - area.bottom - h);
+    Rect { left: left, bottom: bottom, right: left + w, top: bottom + h }
+}
+
+pub fn vacancy(c: &Cover, area: Rect, w: f64, h: f64, pad: f64) -> Option<Rect> {
+    if !(w <= area.right - area.left) || !(h <= area.top - area.bottom) {
+        return None;
+    }
+    let xs: [f64; 8] = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5];
+    let ys: [f64; 8] = [1.0, 1.0, 0.0, 0.0, 0.5, 0.5, 1.0, 0.0];
+    for i in 0..8usize {
+        let r = placed(area, w, h, xs[i], ys[i]);
+        if free(&c, grown(r, pad)) {
+            return Some(r);
+        }
+    }
+    // Places in steps of two squares, from the top and from the right.
+    let rows: usize = clamp(
+        f64_ceil((area.top - area.bottom - h) / (2.0 * c.step)),
+        1.0,
+        400.0,
+    ) as% usize;
+    let cols: usize = clamp(
+        f64_ceil((area.right - area.left - w) / (2.0 * c.step)),
+        1.0,
+        400.0,
+    ) as% usize;
+    for i in 0..rows +% 1 {
+        for j in 0..cols +% 1 {
+            let x = 1.0 - j as% f64 / cols as% f64;
+            let y = 1.0 - i as% f64 / rows as% f64;
+            let r = placed(area, w, h, x, y);
+            if free(&c, grown(r, pad)) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}

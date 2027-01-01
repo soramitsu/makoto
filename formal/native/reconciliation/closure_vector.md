@@ -30,7 +30,7 @@ q=target/services-02
 packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
 concrete="$q/qualification-concrete-20261222"
-python3.12 -OBS "$d/integrated_float_trials.py" --run-fixed --packet "$packet" --arm "$arm" \
+sh "$d/integrated_float_trials.sh" --run-fixed --packet "$packet" --arm "$arm" \
   --concrete "$concrete" --archive "$q/qualification-closure-20261222/vector"
 ```
 
@@ -46,7 +46,7 @@ second also uses the [provisional constraint policy](constraint_guards/README.md
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/integrated_float_trials.py" --run-fixed --packet "$packet" --arm "$arm" \
+sh "$d/integrated_float_trials.sh" --run-fixed --packet "$packet" --arm "$arm" \
   --concrete "$concrete" --build "$q/armv9-integrated-20261222" \
   --policy-build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/vector"

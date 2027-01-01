@@ -1,0 +1,281 @@
+use arena::get;
+use arena::put;
+
+// The C text of the functions that the language itself provides. Most of them
+// have a function of the same name in the runtime.
+
+fn argument(m: &mut Vec<usize>, t: &mut Vec<u8>, number: usize, position: usize) uses alloc {
+    let operand: usize = hold::record(&m, number -% 1 -% position);
+    hold::copy(&mut m, &mut t, operand);
+}
+
+fn write(m: &[usize], o: &mut Vec<u8>, t: &[u8], number: usize, position: usize) uses alloc {
+    hold::send(&m, &mut o, &t, hold::record(&m, number -% 1 -% position));
+}
+
+// `, sizeof(T)`.
+fn size(m: &mut Vec<usize>, t: &mut Vec<u8>, of: usize) uses alloc {
+    hold::text(&mut m, &mut t, b", sizeof(");
+    hold::type_name(&mut m, &mut t, of);
+    hold::text(&mut m, &mut t, b")");
+}
+
+// The first `count` of `number` arguments.
+fn listed(m: &mut Vec<usize>, t: &mut Vec<u8>, number: usize, count: usize) uses alloc {
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if i > 0 { hold::text(&mut m, &mut t, b", "); }
+        argument(&mut m, &mut t, number, i);
+        i = i + 1;
+    }
+}
+
+// The name of a function of the runtime with the same arguments.
+fn runtime_name(s: &[u8], m: &mut Vec<usize>, t: &mut Vec<u8>, name: usize) uses alloc {
+    let start: usize = get(&m, name, scanner::TEXT);
+    let stop: usize = get(&m, name, scanner::TEXT_END);
+    let float: bool = scanner::byte(&s, start) == 102;
+    if float { layout::need(&mut m, runtime::FLOATS); hold::text(&mut m, &mut t, b"m_"); }
+    else { hold::text(&mut m, &mut t, b"r_"); }
+    if scanner::byte(&s, start) == 111 { layout::need(&mut m, runtime::HOST); }
+    if start <= stop && stop <= s.len() { hold::text(&mut m, &mut t, &s[start..stop]); }
+}
+
+// Glue for the elements, as the last argument of a runtime function.
+fn glued(m: &mut Vec<usize>, t: &mut Vec<u8>, of: usize, drops: bool) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    let begun: bool = output::start(&mut name, b" ");
+    if drops { glue::drop_or_null(&mut m, &mut name, of); } else { glue::keep_or_null(&mut m, &mut name, of); }
+    hold::text(&mut m, &mut t, b", ");
+    if begun { hold::rest(&mut m, &mut t, &name); }
+}
+
+// `*(T *)r_vec_push(v, sizeof(T)) = x`, and the same with a position.
+fn placed(m: &mut Vec<usize>, t: &mut Vec<u8>, of: usize, inserts: bool) uses alloc {
+    let number: usize = if inserts { 3 } else { 2 };
+    hold::text(&mut m, &mut t, b"*(");
+    hold::type_name(&mut m, &mut t, of);
+    if inserts { hold::text(&mut m, &mut t, b" *)r_vec_insert("); } else { hold::text(&mut m, &mut t, b" *)r_vec_push("); }
+    listed(&mut m, &mut t, number, number - 1);
+    size(&mut m, &mut t, of);
+    hold::text(&mut m, &mut t, b") = ");
+    argument(&mut m, &mut t, number, number - 1);
+}
+
+// Functions without a value.
+fn statement(m: &mut Vec<usize>, t: &mut Vec<u8>, code: usize, of: usize) -> bool uses alloc {
+    if code == words::VEC_PUSH || code == words::VEC_INSERT { return false; }
+    if code == words::VEC_TRUNCATE { hold::text(&mut m, &mut t, b"r_vec_truncate("); listed(&mut m, &mut t, 2, 2); }
+    else if code == words::VEC_EXTEND_FROM_SLICE { hold::text(&mut m, &mut t, b"r_vec_extend("); listed(&mut m, &mut t, 2, 2); }
+    else if code == words::VEC_REVERSE { hold::text(&mut m, &mut t, b"r_slice_reverse("); listed(&mut m, &mut t, 1, 1); }
+    else if code == words::SLICE_SWAP { hold::text(&mut m, &mut t, b"r_slice_swap("); listed(&mut m, &mut t, 3, 3); }
+    else if code == words::PRINT_STR || code == words::PRINT_BYTES { hold::text(&mut m, &mut t, b"r_print_bytes("); listed(&mut m, &mut t, 1, 1); }
+    else { return false; }
+    if code < words::PRINT_STR { size(&mut m, &mut t, of); }
+    if code == words::VEC_TRUNCATE { glued(&mut m, &mut t, of, true); }
+    if code == words::VEC_EXTEND_FROM_SLICE { glued(&mut m, &mut t, of, false); }
+    hold::text(&mut m, &mut t, b")");
+    return true;
+}
+
+// Functions whose value is one C expression.
+fn expression(m: &mut Vec<usize>, t: &mut Vec<u8>, code: usize, of: usize) -> bool uses alloc {
+    if code == words::VEC_NEW { hold::text(&mut m, &mut t, b"((m_vec){0})"); return true; }
+    if code == words::VEC_TRY_RESERVE {
+        hold::text(&mut m, &mut t, b"r_vec_try_reserve(");
+        listed(&mut m, &mut t, 2, 2);
+        size(&mut m, &mut t, of);
+        hold::text(&mut m, &mut t, b")");
+        return true;
+    }
+    if code == words::VEC_CAPACITY {
+        hold::text(&mut m, &mut t, b"(");
+        argument(&mut m, &mut t, 1, 0);
+        hold::text(&mut m, &mut t, b")->cap");
+        return true;
+    }
+    if code == words::F64_TO_BITS {
+        argument(&mut m, &mut t, 1, 0);
+        hold::text(&mut m, &mut t, b".bits");
+        return true;
+    }
+    return false;
+}
+
+fn open(m: &mut Vec<usize>, o: &mut Vec<u8>, of: usize) -> usize uses alloc {
+    let made: usize = hold::temporary(&mut m);
+    hold::declare(&mut m, &mut o, of, hold::VALUE, made);
+    return made;
+}
+
+fn variable(o: &mut Vec<u8>, made: usize) uses alloc {
+    output::text(&mut o, b"e");
+    output::number(&mut o, made);
+}
+
+// `eN.tag = 1; eN.u.v1.f0 = `.
+fn some(o: &mut Vec<u8>, made: usize) uses alloc {
+    variable(&mut o, made);
+    output::text(&mut o, b".tag = 1; ");
+    variable(&mut o, made);
+    output::text(&mut o, b".u.v1.f0 = ");
+}
+
+// `*p` for the first argument, which is a pointer.
+fn target(m: &[usize], o: &mut Vec<u8>, t: &[u8], number: usize, position: usize) uses alloc {
+    output::text(&mut o, b"*");
+    write(&m, &mut o, &t, number, position);
+}
+
+fn exchanged(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, of: usize) uses alloc {
+    output::text(&mut o, b"{ ");
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b" x = ");
+    target(&m, &mut o, &t, 2, 0);
+    output::text(&mut o, b"; ");
+    target(&m, &mut o, &t, 2, 0);
+    output::text(&mut o, b" = ");
+    target(&m, &mut o, &t, 2, 1);
+    output::text(&mut o, b"; ");
+    target(&m, &mut o, &t, 2, 1);
+    output::text(&mut o, b" = x; }\n");
+}
+
+fn removed(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, of: usize, swaps: bool) -> usize uses alloc {
+    let made: usize = open(&mut m, &mut o, of);
+    if swaps { output::text(&mut o, b";\nr_vec_swap_remove("); } else { output::text(&mut o, b";\nr_vec_remove("); }
+    write(&m, &mut o, &t, 2, 0);
+    output::text(&mut o, b", ");
+    write(&m, &mut o, &t, 2, 1);
+    output::text(&mut o, b", sizeof(");
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b"), &");
+    variable(&mut o, made);
+    output::text(&mut o, b");\n");
+    return made;
+}
+
+fn popped(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, of: usize, whole: usize) -> usize uses alloc {
+    let made: usize = open(&mut m, &mut o, whole);
+    output::text(&mut o, b" = {0};\n{ void *p = r_vec_pop(");
+    write(&m, &mut o, &t, 1, 0);
+    output::text(&mut o, b", sizeof(");
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b")); if (p) { ");
+    some(&mut o, made);
+    output::text(&mut o, b"*(");
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b" *)p; } }\n");
+    return made;
+}
+
+fn boxed(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, of: usize, whole: usize) -> usize uses alloc {
+    let made: usize = open(&mut m, &mut o, whole);
+    let owner: usize = get(&m, hold::record(&m, 0), hold::OWNER);
+    output::text(&mut o, b" = {0};\n{ ");
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b" *p = r_box_try_new(sizeof *p); if (p) { *p = ");
+    write(&m, &mut o, &t, 1, 0);
+    output::text(&mut o, b"; ");
+    some(&mut o, made);
+    output::text(&mut o, b"p; }\nelse {\n");
+    if owner != 0 { hold::drop(&mut m, &mut o, owner); }
+    output::text(&mut o, b"} }\n");
+    return made;
+}
+
+fn next_byte(m: &mut Vec<usize>, o: &mut Vec<u8>, whole: usize) -> usize uses alloc {
+    let made: usize = open(&mut m, &mut o, whole);
+    output::text(&mut o, b" = {0};\n{ int c = r_read_byte(); if (c >= 0) { ");
+    some(&mut o, made);
+    output::text(&mut o, b"(m_u8)c; } }\n");
+    return made;
+}
+
+fn swapped_in(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, of: usize) -> usize uses alloc {
+    let made: usize = open(&mut m, &mut o, of);
+    output::text(&mut o, b" = ");
+    target(&m, &mut o, &t, 2, 0);
+    output::text(&mut o, b";\n");
+    target(&m, &mut o, &t, 2, 0);
+    output::text(&mut o, b" = ");
+    write(&m, &mut o, &t, 2, 1);
+    output::text(&mut o, b";\n");
+    return made;
+}
+
+fn scratch(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, whole: usize) uses alloc {
+    let made: usize = hold::temporary(&mut m);
+    output::text(&mut o, b"m_slice e");
+    output::number(&mut o, made);
+    output::text(&mut o, b" = r_scratch(");
+    write(&m, &mut o, &t, 1, 0);
+    output::text(&mut o, b");\n");
+    let position: usize = hold::own(&mut m, hold::SCRATCH, made, whole);
+    let from: usize = hold::mark(&m);
+    hold::text(&mut m, &mut t, b"e");
+    hold::digits(&mut m, &mut t, made);
+    hold::replace(&mut m, 1, from, hold::ATOM, whole, hold::VIEW);
+    let part1: usize = hold::record(&m, 0);
+    put(&mut m, part1, hold::OWNER, position);
+}
+
+// Functions that need several statements.
+fn several(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, code: usize, of: usize, whole: usize, number: usize) -> bool uses alloc {
+    if code == words::MEM_SWAP {
+        hold::flush(&mut m, &mut o, &mut t);
+        exchanged(&mut m, &mut o, &mut t, of);
+        hold::spend(&mut m, 2, false);
+        hold::remove(&mut m, 2);
+        hold::late(&mut m, &mut o);
+        hold::nothing(&mut m, &mut t, types::UNIT);
+        return true;
+    }
+    if code == words::SCRATCH_BYTES {
+        hold::flush(&mut m, &mut o, &mut t);
+        scratch(&mut m, &mut o, &mut t, whole);
+        return true;
+    }
+    if code != words::VEC_REMOVE && code != words::VEC_SWAP_REMOVE && code != words::VEC_POP && code != words::BOX_TRY_NEW && code != words::READ_BYTE && code != words::MEM_REPLACE { return false; }
+    let mut made: usize = 0;
+    hold::flush(&mut m, &mut o, &mut t);
+    if code == words::VEC_REMOVE || code == words::VEC_SWAP_REMOVE { made = removed(&mut m, &mut o, &mut t, of, code == words::VEC_SWAP_REMOVE); }
+    if code == words::VEC_POP { made = popped(&mut m, &mut o, &mut t, of, whole); }
+    if code == words::BOX_TRY_NEW { made = boxed(&mut m, &mut o, &mut t, of, whole); }
+    if code == words::READ_BYTE { made = next_byte(&mut m, &mut o, whole); }
+    if code == words::MEM_REPLACE { made = swapped_in(&mut m, &mut o, &mut t, of); }
+    hold::spend(&mut m, number, false);
+    hold::late(&mut m, &mut o);
+    construct::standing(&mut m, &mut t, number, made, whole);
+    return true;
+}
+
+// The call `n` of the intrinsic `item` with `number` arguments on the stack.
+pub fn call(s: &[u8], m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, item: usize, number: usize) {
+    let name: usize = get(&m, item, names::NAME);
+    let code: usize = get(&m, name, scanner::CODE);
+    let given: usize = get(&m, get(&m, get(&m, n, tree::INFO), call::ARGS), types::A);
+    let of: usize = layout::here(&mut m, given);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let whole: usize = layout::here(&mut m, part1);
+    let done: bool = several(&mut m, &mut o, &mut t, code, of, whole, number);
+    if done { return; }
+    let from: usize = hold::mark(&m);
+    // Only these two keep a value that they are given. The others read it.
+    let takes: bool = code == words::VEC_PUSH || code == words::VEC_INSERT;
+    let mut written: bool = takes;
+    if takes { placed(&mut m, &mut t, of, code == words::VEC_INSERT); }
+    if !written { written = statement(&mut m, &mut t, code, of); }
+    if !written { written = expression(&mut m, &mut t, code, of); }
+    if !written {
+        runtime_name(&s, &mut m, &mut t, name);
+        hold::text(&mut m, &mut t, b"(");
+        listed(&mut m, &mut t, number, number);
+        hold::text(&mut m, &mut t, b")");
+    }
+    hold::spend(&mut m, number, !takes);
+    if get(&m, whole, types::TAG) == types::UNIT { hold::perform(&mut m, &mut o, &mut t, number, from); return; }
+    hold::conclude(&mut m, &mut o, &mut t, number, from, hold::FRESH, whole, true);
+}

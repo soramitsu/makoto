@@ -1,0 +1,1742 @@
+// Checks of `ml_matrix`. Each fast kernel is compared with a plain version of the same sum,
+// written here as the definition reads, and must give the same bits. The program also prints
+// results for inputs that come from a seed, and `verify.py` computes them again in Python.
+
+mod ml_check;
+mod ml_error;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_random;
+mod ml_sum;
+mod ml_vec;
+mod ml_vector;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{
+    Matrix,
+    assemble,
+    at,
+    column,
+    copied,
+    diagonal,
+    diagonal_of,
+    from_vec,
+    get,
+    identity,
+    is_valid,
+    put,
+    row,
+    shaped,
+    take,
+    transposed,
+    valid,
+    zeros,
+};
+use ml_matrix_cells::{cell_fits, strip_fits, swap_columns, swap_rows};
+use ml_matrix_columns::{
+    centre,
+    column_means,
+    column_norms,
+    column_squares,
+    column_sums,
+    divide_columns,
+    norm_frobenius,
+    norm_infinity,
+    norm_one,
+    row_means,
+    row_sums,
+    scale_columns,
+    scale_rows,
+};
+use ml_matrix_gram::{
+    accurate_gram,
+    cross,
+    fill_cross,
+    fill_gram,
+    fill_weighted_gram,
+    gram,
+    row_gram,
+    weighted_gram,
+};
+use ml_matrix_parts::{
+    beside,
+    block,
+    put_block,
+    put_column,
+    put_row,
+    stack,
+    take_columns,
+    take_rows,
+    with_ones,
+};
+use ml_matrix_product::{
+    Strip,
+    add_outer,
+    add_product,
+    add_transposed,
+    multiply,
+    multiply_transposed,
+    multiply_vector,
+    whole,
+};
+use ml_matrix_triangular::{Triangle, lower_many, solve, solve_many, upper_many};
+use ml_random::{Rng, next, seeded};
+use ml_vec::{filled, row_fits};
+use ml_vector::{add_scaled, all_finite, distance_squared, dot, largest_abs, norm, scale, sum_abs};
+
+/// `run_tests.py` gives the native program an output directory as argument 1, and then the checks
+/// at full size run as well. `verify.py` runs the program again in the interpreter without an
+/// argument.
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = all(&mut r, length > 0);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    caller_checks(&mut r)?;
+    vector_checks(&mut r)?;
+    element_checks(&mut r)?;
+    part_checks(&mut r)?;
+    product_checks(&mut r)?;
+    gram_checks(&mut r)?;
+    window_checks(&mut r)?;
+    column_checks(&mut r)?;
+    hard_column_checks(&mut r)?;
+    triangle_checks(&mut r)?;
+    refusals(&mut r)?;
+    edge_checks(&mut r)?;
+    let ns = [1usize, 2, 5, 8, 13, 21];
+    let ks = [5usize, 8, 13, 21, 1, 2];
+    let ps = [2usize, 5, 8, 13, 21, 1];
+    tables(&ns, &ks, &ps, 100)?;
+    if full {
+        large_checks(&mut r)?;
+        let large_ns = [64usize, 9, 65];
+        let large_ks = [257usize, 1000, 64];
+        let large_ps = [9usize, 5, 12];
+        tables(&large_ns, &large_ks, &large_ps, 200)?;
+    }
+    Ok(())
+}
+
+// Inputs and comparisons
+
+/// 2^-53.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+/// A number in -0.5 to 0.5 with 53 random bits. `verify.py` draws the same ones.
+fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * UNIT - 0.5
+}
+
+fn random_vector(n: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    let mut v = room(n)?;
+    draw(&mut v, &mut g);
+    Ok(v)
+}
+
+fn draw(v: &mut [f64], g: &mut Rng) {
+    for i in 0..v.len() {
+        let x = noise(&mut g);
+        v[i] = x;
+    }
+}
+
+/// `n` zeros, joined from short pieces. The interpreter compares the whole vector after every
+/// element that `ml_vec::filled` appends, which takes minutes for the larger tables here.
+fn room(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    let piece = [0.0; 256];
+    let mut v: Vec<f64> = vec_new();
+    for _k in 0..n / 256 {
+        ml_vec::extend(&mut v, &piece)?;
+    }
+    ml_vec::extend(&mut v, &piece[0..n % 256])?;
+    if v.len() != n {
+        return Err(Error::Limit);
+    }
+    Ok(v)
+}
+
+fn random_matrix(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, cols as int),
+        Err(_) => true,
+    }
+{
+    match ml_vec::product(rows, cols) {
+        Some(size) => {
+            let mut data = room(size)?;
+            draw(&mut data, &mut g);
+            Ok(assemble(data, rows, cols))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// Whether two vectors hold the same bits.
+fn same(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_matrix(a: &Matrix, b: &Matrix) -> bool {
+    a.rows == b.rows && a.cols == b.cols && same(&a.data, &b.data)
+}
+
+/// The largest difference of two vectors, infinite when the lengths differ.
+fn largest_difference(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() {
+        return 1.0 / 0.0;
+    }
+    let mut worst = 0.0;
+    for i in 0..a.len() {
+        let d = f64_abs(a[i] - b[i]);
+        if d > worst || d != d {
+            worst = d;
+        }
+    }
+    worst
+}
+
+// Callers of the kind that the other packages write. They are here to show that the contracts
+// of `ml_matrix` are enough for them.
+
+fn total(x: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        s += x[i];
+    }
+    s
+}
+
+/// A loop over rows that lends each row to a kernel. The elements arrive as a slice.
+fn row_totals(a: &[f64], rows: usize, cols: usize, out: &mut [f64])
+    requires a.len() == rows * cols && out.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        out[i] = total(&a[i * cols..i * cols + cols]);
+    }
+}
+
+/// The public function around it.
+fn sums(m: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == m.rows,
+        Err(_) => true,
+    }
+{
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(m.rows, 0.0)?;
+    row_totals(&m.data, m.rows, m.cols, &mut out);
+    Ok(out)
+}
+
+fn double(x: &[f64], out: &mut [f64])
+    requires x.len() == out.len()
+{
+    for i in 0..out.len() {
+        out[i] = 2.0 * x[i];
+    }
+}
+
+/// Every row of `out` from the same row of `a`.
+fn double_rows(a: &[f64], out: &mut [f64], rows: usize, cols: usize)
+    requires a.len() == rows * cols && out.len() == rows * cols
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        double(&a[i * cols..i * cols + cols], &mut out[i * cols..i * cols + cols]);
+    }
+}
+
+/// A result matrix from a vector.
+fn doubled(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.rows as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(m.data.len(), 0.0)?;
+    double_rows(&m.data, &mut out, m.rows, m.cols);
+    Ok(assemble(out, m.rows, m.cols))
+}
+
+/// A result matrix element by element.
+fn differences(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    requires valid(m)
+    ensures match result {
+        Ok(r) => shaped(r, m.rows as int, m.rows as int),
+        Err(_) => true,
+    }
+{
+    let mut r = zeros(m.rows, m.rows)?;
+    if m.cols == 0 {
+        return Ok(r);
+    }
+    for i in 0..m.rows
+        invariant shaped(r, m.rows as int, m.rows as int)
+    {
+        for k in 0..m.rows
+            invariant shaped(r, m.rows as int, m.rows as int)
+        {
+            let d = at(&m, i, 0) - at(&m, k, 0);
+            put(&mut r, i, k, d);
+        }
+    }
+    Ok(r)
+}
+
+/// A step that changes a matrix in place and keeps its shape.
+fn double_here(m: &mut Matrix)
+    requires valid(m)
+    ensures shaped(m, old(m).rows as int, old(m).cols as int)
+{
+    scale(2.0, &mut m.data);
+}
+
+/// A record that keeps matrices, as a fitted model does.
+struct Fit {
+    centre: Vec<f64>,
+    axes: Matrix,
+    scores: Matrix,
+}
+
+fn fit(m: &Matrix) -> Result<Fit, Error>
+    uses alloc
+{
+    let centre = sums(&m)?;
+    let axes = transposed(&m)?;
+    let mut scores = zeros(m.cols, m.rows)?;
+    double_here(&mut scores);
+    let twice = doubled(&axes)?;
+    Ok(Fit { centre: centre, axes: twice, scores: scores })
+}
+
+/// The matrices of a record have no proof. The test gives one.
+fn corner(f: &Fit) -> f64 {
+    if !is_valid(&f.axes) || f.axes.rows == 0 || f.axes.cols < 2 {
+        return 0.0;
+    }
+    at(&f.axes, 0, 1)
+}
+
+/// Several fallible steps, then an element that is there by their contracts.
+fn steps(m: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    if m.rows < 2 || m.cols < 2 {
+        return Err(Error::Shape);
+    }
+    let a = transposed(&m)?;
+    let b = doubled(&a)?;
+    let c = transposed(&b)?;
+    Ok(at(&c, 1, 1))
+}
+
+/// A strip of columns, lent row by row.
+fn strip_total(a: &[f64], rows: usize, cols: usize, lo: usize, hi: usize) -> f64
+    requires a.len() == rows * cols && lo <= hi && hi <= cols
+{
+    let mut s = 0.0;
+    for i in 0..rows {
+        proof {
+            strip_fits(i as int, rows as int, cols as int, lo as int, hi as int);
+        }
+        s += total(&a[i * cols + lo..i * cols + hi]);
+    }
+    s
+}
+
+fn caller_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut m = zeros(3, 2)?;
+    for i in 0..3usize
+        invariant shaped(m, 3, 2)
+    {
+        for j in 0..2usize
+            invariant shaped(m, 3, 2)
+        {
+            put(&mut m, i, j, (10 * i + j) as% f64);
+        }
+    }
+    let s = sums(&m)?;
+    r.expect("sums", s.len() == 3 && s[0] == 1.0 && s[2] == 41.0);
+    let d = differences(&m)?;
+    r.expect("differences", d.rows == 3 && at(&d, 2, 0) == 20.0);
+    let f = fit(&m)?;
+    r.expect("record", corner(&f) == 20.0);
+    let x = steps(&m)?;
+    r.expect("steps", x == 22.0);
+    r.expect("strip", strip_total(&m.data, m.rows, m.cols, 1, 2) == 33.0);
+    Ok(())
+}
+
+// Vectors
+
+/// The sum that `ml_vector` documents: eight lanes, then the rest in order.
+fn plain_dot(x: &[f64], y: &[f64]) -> f64
+    requires x.len() == y.len()
+{
+    let n = x.len();
+    let mut s: [f64; 8] = [0.0; 8];
+    let whole_steps = n - n % 8;
+    for i in 0..whole_steps {
+        s[i % 8] = s[i % 8] + x[i] * y[i];
+    }
+    let mut t = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
+    for i in whole_steps..n {
+        t = t + x[i] * y[i];
+    }
+    t
+}
+
+fn ones(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+{
+    filled(n, 1.0)
+}
+
+fn equal_bits(a: f64, b: f64) -> bool {
+    f64_to_bits(a) == f64_to_bits(b)
+}
+
+fn vector_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(11);
+    for n in 0..41usize {
+        let x = random_vector(n, &mut g)?;
+        let y = random_vector(n, &mut g)?;
+        let one = ones(n)?;
+        r.expect("dot", equal_bits(dot(&x, &y), plain_dot(&x, &y)));
+        let mut d = ml_vec::copied(&x)?;
+        let mut m = ml_vec::copied(&x)?;
+        differ(&y, &mut d);
+        magnitudes(&mut m);
+        r.expect("distance", equal_bits(distance_squared(&x, &y), dot(&d, &d)));
+        r.expect("sum of magnitudes", equal_bits(sum_abs(&x), dot(&m, &one)));
+        r.expect("norm", equal_bits(norm(&x), f64_sqrt(plain_dot(&x, &x))));
+        r.expect("finite", all_finite(&x));
+        let mut z = ml_vec::copied(&y)?;
+        add_scaled(0.75, &x, &mut z);
+        let mut w = ml_vec::copied(&x)?;
+        scale(0.75, &mut w);
+        r.expect("scaled sum", scaled_sum(&x, &y, &z, &w));
+    }
+    for k in 0..19usize {
+        let mut x = ones(19)?;
+        let mut v = x_with(&x, k, 1.0 / 0.0)?;
+        r.expect("an infinity is not finite", !all_finite(&v));
+        v = x_with(&x, k, 0.0 / 0.0)?;
+        r.expect("a NaN is not finite", !all_finite(&v));
+        let big = largest_abs(&v);
+        r.expect("a NaN is the largest", big != big);
+        let long = norm(&v);
+        r.expect("a NaN has no norm", long != long);
+        v = x_with(&x, k, -7.0)?;
+        r.expect("largest", largest_abs(&v) == 7.0);
+    }
+    // 3, 4 and 12 times a power of two have the norm 13 times that power.
+    let mut p = 4.9406564584124654e-324;
+    for _k in 0..2090u32 {
+        let v = [3.0 * p, 4.0 * p, -12.0 * p];
+        let wanted = 13.0 * p;
+        r.expect("norm at every scale", equal_bits(norm(&v), wanted));
+        p = p * 2.0;
+    }
+    let far = [1e200, 1e-200, 1.0 / 0.0];
+    r.expect("an infinite norm", norm(&far) == 1.0 / 0.0);
+    let spread = [1e300, 1e-300];
+    r.expect("a small element beside a large one", norm(&spread) == 1e300);
+    let none: Vec<f64> = vec_new();
+    r.expect("no elements", norm(&none) == 0.0 && largest_abs(&none) == 0.0 && all_finite(&none));
+    Ok(())
+}
+
+fn differ(y: &[f64], d: &mut [f64]) {
+    for i in 0..d.len() {
+        if i < y.len() {
+            d[i] = d[i] - y[i];
+        }
+    }
+}
+
+fn magnitudes(d: &mut [f64]) {
+    for i in 0..d.len() {
+        d[i] = f64_abs(d[i]);
+    }
+}
+
+fn scaled_sum(x: &[f64], y: &[f64], z: &[f64], w: &[f64]) -> bool {
+    if x.len() != y.len() || z.len() != y.len() || w.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if !equal_bits(z[i], y[i] + 0.75 * x[i]) || !equal_bits(w[i], 0.75 * x[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A copy of `x` with one element changed.
+fn x_with(x: &[f64], k: usize, value: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = ml_vec::copied(&x)?;
+    set(&mut v, k, value);
+    Ok(v)
+}
+
+fn set(v: &mut [f64], k: usize, value: f64) {
+    if k < v.len() {
+        v[k] = value;
+    }
+}
+
+// Elements and parts
+
+/// A matrix whose element `(i, j)` is `100 i + j`.
+fn numbered(rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, cols as int),
+        Err(_) => true,
+    }
+{
+    let mut m = zeros(rows, cols)?;
+    number(&mut m.data, rows, cols);
+    proof {
+        assert shaped(m, rows as int, cols as int);
+    }
+    Ok(m)
+}
+
+fn number(a: &mut [f64], rows: usize, cols: usize)
+    requires a.len() == rows * cols
+{
+    for i in 0..rows {
+        for j in 0..cols {
+            a[i * cols + j] = 100.0 * (i as% f64) + j as% f64;
+        }
+    }
+}
+
+/// Whether element `(i, j)` is `100 (i0 + i) + (j0 + j)` everywhere, transposed or not.
+fn holds(m: &Matrix, i0: usize, j0: usize, turned: bool) -> bool {
+    if !is_valid(&m) {
+        return false;
+    }
+    for i in 0..m.rows {
+        for j in 0..m.cols {
+            let (a, b) = if turned { (j, i) } else { (i, j) };
+            let wanted = 100.0 * (a as% f64 + i0 as% f64) + (b as% f64 + j0 as% f64);
+            if at(&m, i, j) != wanted {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is(m: &Matrix, i: usize, j: usize, x: f64) -> bool {
+    match get(&m, i, j) {
+        Some(y) => x == y,
+        None => false,
+    }
+}
+
+fn element_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes: [usize; 7] = [0, 1, 2, 15, 16, 17, 40];
+    for a in 0..7usize {
+        for b in 0..7usize {
+            let m = numbered(sizes[a], sizes[b])?;
+            r.expect("numbered", holds(&m, 0, 0, false));
+            let t = transposed(&m)?;
+            r.expect("transposed", t.rows == sizes[b] && holds(&t, 0, 0, true));
+            let same_again = copied(&m)?;
+            r.expect("copied", same_matrix(&m, &same_again));
+            let d = diagonal_of(&m)?;
+            r.expect("diagonal", diagonal_is(&d));
+        }
+    }
+    let mut m = numbered(4, 3)?;
+    let third = row(&m, 2)?;
+    let row_wanted = [200.0, 201.0, 202.0];
+    r.expect("row", same(&third, &row_wanted));
+    let second = column(&m, 1)?;
+    let column_wanted = [1.0, 101.0, 201.0, 301.0];
+    r.expect("column", same(&second, &column_wanted));
+    r.expect("get outside", outside(&m, 4, 0) && outside(&m, 0, 3));
+    if m.rows == 4 && m.cols == 3 && is_valid(&m) {
+        swap_rows(&mut m.data, 4, 3, 3, 1);
+        r.expect("swapped rows", is(&m, 1, 2, 302.0) && is(&m, 3, 0, 100.0) && is(&m, 2, 1, 201.0));
+        swap_rows(&mut m.data, 4, 3, 1, 3);
+        swap_rows(&mut m.data, 4, 3, 2, 2);
+        r.expect("swapped back", holds(&m, 0, 0, false));
+        swap_columns(&mut m.data, 4, 3, 0, 2);
+        r.expect(
+            "swapped columns",
+            is(&m, 1, 0, 102.0) && is(&m, 1, 2, 100.0) && is(&m, 1, 1, 101.0),
+        );
+        swap_columns(&mut m.data, 4, 3, 2, 0);
+        r.expect("columns back", holds(&m, 0, 0, false));
+    }
+    let data = take(&mut m);
+    r.expect("taken", data.len() == 12 && m.rows == 0 && m.data.len() == 0 && is_valid(&m));
+    let wide = from_vec(data, 2, 6)?;
+    r.expect("another shape", is(&wide, 1, 0, 200.0));
+    let unit = identity(3)?;
+    r.expect("identity", is(&unit, 1, 1, 1.0) && is(&unit, 1, 2, 0.0));
+    let values = [2.0, 3.0];
+    let scaled = diagonal(&values)?;
+    r.expect("diagonal matrix", is(&scaled, 1, 1, 3.0) && is(&scaled, 0, 1, 0.0));
+    Ok(())
+}
+
+fn diagonal_is(d: &[f64]) -> bool {
+    for i in 0..d.len() {
+        if d[i] != 101.0 * (i as% f64) {
+            return false;
+        }
+    }
+    true
+}
+
+fn outside(m: &Matrix, i: usize, j: usize) -> bool {
+    match get(&m, i, j) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn part_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let m = numbered(6, 5)?;
+    let picks: [usize; 4] = [5, 0, 0, 3];
+    let some = take_rows(&m, &picks)?;
+    r.expect("rows", some.rows == 4 && is(&some, 0, 1, 501.0) && is(&some, 2, 4, 4.0));
+    r.expect("rows again", is(&some, 1, 4, 4.0) && is(&some, 3, 0, 300.0));
+    let columns: [usize; 3] = [4, 1, 4];
+    let few = take_columns(&m, &columns)?;
+    r.expect("columns", few.cols == 3 && is(&few, 5, 0, 504.0) && is(&few, 2, 1, 201.0));
+    let inner = block(&m, 2, 1, 3, 4)?;
+    r.expect("block", inner.rows == 3 && inner.cols == 4 && holds(&inner, 2, 1, false));
+    let nothing = block(&m, 6, 5, 0, 0)?;
+    r.expect("empty block", nothing.data.len() == 0);
+    let top = block(&m, 0, 0, 2, 5)?;
+    let rest = block(&m, 2, 0, 4, 5)?;
+    let again = stack(&top, &rest)?;
+    r.expect("stacked", same_matrix(&again, &m));
+    let left = block(&m, 0, 0, 6, 2)?;
+    let right = block(&m, 0, 2, 6, 3)?;
+    let joined = beside(&left, &right)?;
+    r.expect("beside", same_matrix(&joined, &m));
+    let model = with_ones(&m)?;
+    r.expect("ones", model.cols == 6 && is(&model, 4, 0, 1.0) && is(&model, 4, 5, 404.0));
+    let mut target = zeros(6, 5)?;
+    put_block(&mut target, 0, 0, &top)?;
+    put_block(&mut target, 2, 0, &rest)?;
+    r.expect("blocks put", same_matrix(&target, &m));
+    let line = [1.0, 2.0, 3.0, 4.0, 5.0];
+    put_row(&mut target, 3, &line)?;
+    r.expect("row put", is(&target, 3, 4, 5.0) && is(&target, 4, 4, 404.0));
+    let upright = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    put_column(&mut target, 2, &upright)?;
+    r.expect("column put", is(&target, 5, 2, 6.0) && is(&target, 5, 3, 503.0));
+    Ok(())
+}
+
+// Products
+
+/// Three loops, as the definition reads. They work on slices because the interpreter checks
+/// the contract of `ml_matrix::at` at every call, and that reads the whole matrix.
+fn plain_multiply(a: &Matrix, b: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    requires valid(a) && valid(b) && a.cols == b.rows
+{
+    let mut c = zeros(a.rows, b.cols)?;
+    plain_product(&a.data, &b.data, &mut c.data, a.rows, a.cols, b.cols);
+    Ok(c)
+}
+
+fn plain_product(a: &[f64], b: &[f64], c: &mut [f64], n: usize, k: usize, p: usize)
+    requires a.len() == n * k && b.len() == k * p && c.len() == n * p
+{
+    for i in 0..n {
+        for j in 0..p {
+            let mut s = 0.0;
+            for l in 0..k {
+                s = s + a[i * k + l] * b[l * p + j];
+            }
+            c[i * p + j] = s;
+        }
+    }
+}
+
+/// Whether `y = B^T x`, each element summed in row order.
+fn columns_summed(b: &Matrix, x: &[f64], y: &[f64]) -> bool {
+    if !is_valid(&b) || b.rows != x.len() || b.cols != y.len() {
+        return false;
+    }
+    columns_summed_of(&b.data, b.rows, b.cols, &x, &y)
+}
+
+fn columns_summed_of(b: &[f64], rows: usize, cols: usize, x: &[f64], y: &[f64]) -> bool
+    requires b.len() == rows * cols && x.len() == rows && y.len() == cols
+{
+    for j in 0..cols {
+        let mut s = 0.0;
+        for i in 0..rows {
+            proof {
+                cell_fits(i as int, j as int, rows as int, cols as int);
+            }
+            s = s + x[i] * b[i * cols + j];
+        }
+        if !equal_bits(s, y[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The shapes cross the block sizes 4, 64 and 128.
+const NS: [usize; 10] = [0, 1, 3, 5, 2, 2, 3, 1, 4, 2];
+const KS: [usize; 10] = [3, 1, 4, 0, 64, 65, 131, 7, 3, 66];
+const PS: [usize; 10] = [2, 1, 5, 4, 128, 129, 3, 515, 0, 258];
+
+fn product_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let ns = NS;
+    let ks = KS;
+    let ps = PS;
+    check_products(&mut r, &ns, &ks, &ps, 12)
+}
+
+fn check_products(r: &mut Report, ns: &[usize], ks: &[usize], ps: &[usize], seed: u64) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+    requires ks.len() == ns.len() && ps.len() == ns.len()
+{
+    let mut g = seeded(seed);
+    for q in 0..ns.len() {
+        let n = ns[q];
+        let k = ks[q];
+        let p = ps[q];
+        let a = random_matrix(n, k, &mut g)?;
+        let b = random_matrix(k, p, &mut g)?;
+        let c = multiply(&a, &b)?;
+        if is_valid(&a) && is_valid(&b) && a.cols == b.rows {
+            let d = plain_multiply(&a, &b)?;
+            r.expect("product", same_matrix(&c, &d));
+        }
+        let x = random_vector(k, &mut g)?;
+        let u = multiply_transposed(&b, &x)?;
+        r.expect("transposed product with a vector", columns_summed(&b, &x, &u));
+        let y = multiply_vector(&a, &x)?;
+        r.expect("product with a vector", rows_dotted(&a, &x, &y));
+    }
+    Ok(())
+}
+
+fn rows_dotted(a: &Matrix, x: &[f64], y: &[f64]) -> bool {
+    if !is_valid(&a) || a.cols != x.len() || a.rows != y.len() {
+        return false;
+    }
+    rows_dotted_of(&a.data, a.rows, a.cols, &x, &y)
+}
+
+fn rows_dotted_of(a: &[f64], rows: usize, cols: usize, x: &[f64], y: &[f64]) -> bool
+    requires a.len() == rows * cols && x.len() == cols && y.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        if !equal_bits(y[i], plain_dot(&a[i * cols..i * cols + cols], &x)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `X^T Y` or `X^T W Y` for two tables, each element summed in row order.
+fn plain_cross(
+    x: &[f64],
+    x_cols: usize,
+    weighted: bool,
+    w: &[f64],
+    y: &[f64],
+    y_cols: usize,
+    rows: usize,
+    out: &mut [f64],
+)
+    requires x.len() == rows * x_cols && y.len() == rows * y_cols
+    requires out.len() == x_cols * y_cols && w.len() == rows
+{
+    for j in 0..x_cols {
+        for k in 0..y_cols {
+            let mut s = 0.0;
+            for i in 0..rows {
+                proof {
+                    cell_fits(i as int, j as int, rows as int, x_cols as int);
+                    cell_fits(i as int, k as int, rows as int, y_cols as int);
+                }
+                let v = if weighted { w[i] * x[i * x_cols + j] } else { x[i * x_cols + j] };
+                s = s + v * y[i * y_cols + k];
+            }
+            out[j * y_cols + k] = s;
+        }
+    }
+}
+
+fn compare_cross(
+    r: &mut Report,
+    x: &[f64],
+    x_cols: usize,
+    y: &[f64],
+    y_cols: usize,
+    w: &[f64],
+    found: &mut [f64],
+    wanted: &mut [f64],
+)
+    uses io
+    requires x.len() == w.len() * x_cols && y.len() == w.len() * y_cols
+    requires found.len() == x_cols * y_cols && wanted.len() == x_cols * y_cols
+{
+    let rows = w.len();
+    fill_cross(&x, x_cols, &y, y_cols, rows, &mut found);
+    plain_cross(&x, x_cols, false, &w, &y, y_cols, rows, &mut wanted);
+    r.expect("cross kernel", same(&found, &wanted));
+}
+
+fn compare_grams(
+    r: &mut Report,
+    x: &[f64],
+    cols: usize,
+    w: &[f64],
+    found: &mut [f64],
+    wanted: &mut [f64],
+)
+    uses io
+    requires x.len() == w.len() * cols
+    requires found.len() == cols * cols && wanted.len() == cols * cols
+{
+    let rows = w.len();
+    fill_gram(&x, rows, cols, &mut found);
+    plain_cross(&x, cols, false, &w, &x, cols, rows, &mut wanted);
+    r.expect("gram kernel", same(&found, &wanted));
+    fill_weighted_gram(&x, &w, rows, cols, &mut found);
+    plain_cross(&x, cols, true, &w, &x, cols, rows, &mut wanted);
+    r.expect("weighted gram kernel", upper_same_of(&found, &wanted, cols));
+}
+
+/// The kernels of `ml_matrix_gram` on random tables of `rows` rows.
+fn check_grams(r: &mut Report, g: &mut Rng, rows: usize, x_cols: usize, y_cols: usize) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+    requires rows <= 1000 && x_cols <= 1000 && y_cols <= 1000
+{
+    let x = random_vector(rows * x_cols, &mut g)?;
+    let y = random_vector(rows * y_cols, &mut g)?;
+    let w = random_vector(rows, &mut g)?;
+    let mut found = room(x_cols * y_cols)?;
+    let mut wanted = room(x_cols * y_cols)?;
+    compare_cross(&mut r, &x, x_cols, &y, y_cols, &w, &mut found, &mut wanted);
+    let mut square = room(y_cols * y_cols)?;
+    let mut square_wanted = room(y_cols * y_cols)?;
+    compare_grams(&mut r, &y, y_cols, &w, &mut square, &mut square_wanted);
+    Ok(())
+}
+
+fn gram_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(13);
+    // The numbers of rows cross the block sizes 4 and 64, and the numbers of columns 128.
+    let rows: [usize; 9] = [0, 1, 3, 4, 63, 64, 65, 131, 2];
+    let cols: [usize; 9] = [3, 1, 4, 2, 5, 3, 4, 2, 258];
+    for q in 0..9usize {
+        if rows[q] <= 1000 && cols[q] <= 1000 {
+            check_grams(&mut r, &mut g, rows[q], 3, cols[q])?;
+        }
+    }
+    for q in 0..8usize {
+        let x = random_matrix(rows[q], cols[q], &mut g)?;
+        let y = random_matrix(rows[q], 3, &mut g)?;
+        let w = random_vector(rows[q], &mut g)?;
+        let t = transposed(&x)?;
+        let s = gram(&x)?;
+        let s_wanted = multiply(&t, &x)?;
+        r.expect("gram", same_matrix(&s, &s_wanted));
+        let c = cross(&x, &y)?;
+        let c_wanted = multiply(&t, &y)?;
+        r.expect("cross", same_matrix(&c, &c_wanted));
+        let u = row_gram(&t)?;
+        r.expect("row gram", same_matrix(&u, &s_wanted));
+        // Weigh the columns of the transpose, multiply, and keep the upper triangle.
+        let mut weighed = copied(&x)?;
+        scale_rows(&mut weighed, &w)?;
+        let v = weighted_gram(&x, &w)?;
+        let v_wanted = cross(&weighed, &x)?;
+        r.expect("weighted gram", upper_same(&v, &v_wanted));
+        let e = accurate_gram(&x)?;
+        let e_wanted = summed_gram(&x)?;
+        r.expect("accurate gram", same_matrix(&e, &e_wanted));
+    }
+    Ok(())
+}
+
+/// Every element from `ml_sum::dot`.
+fn summed_gram(x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut g = zeros(x.cols, x.cols)?;
+    for i in 0..x.cols
+        invariant shaped(g, x.cols as int, x.cols as int)
+    {
+        let a = column(&x, i)?;
+        for j in 0..x.cols
+            invariant shaped(g, x.cols as int, x.cols as int)
+        {
+            let b = column(&x, j)?;
+            if a.len() == b.len() {
+                let s = ml_sum::dot(&a, &b);
+                put(&mut g, i, j, s);
+            }
+        }
+    }
+    Ok(g)
+}
+
+/// Whether `a` is symmetric and agrees with `b` on and above the diagonal.
+fn upper_same(a: &Matrix, b: &Matrix) -> bool {
+    if !is_valid(&a) || !is_valid(&b) || a.rows != b.rows || a.cols != b.cols || a.rows != a.cols {
+        return false;
+    }
+    upper_same_of(&a.data, &b.data, a.rows)
+}
+
+fn upper_same_of(a: &[f64], b: &[f64], n: usize) -> bool
+    requires a.len() == n * n && b.len() == n * n
+{
+    for i in 0..n {
+        for j in i..n {
+            let x = a[i * n + j];
+            if !equal_bits(x, b[i * n + j]) || !equal_bits(x, a[j * n + i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Kernels on windows of larger tables, against the same work on copies of the parts.
+fn window_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(14);
+    let a = random_matrix(5, 9, &mut g)?;
+    let b = random_matrix(6, 8, &mut g)?;
+    let mut c = random_matrix(5, 7, &mut g)?;
+    let before = copied(&c)?;
+    let a_part = block(&a, 0, 2, 5, 6)?;
+    let b_part = block(&b, 0, 3, 6, 4)?;
+    let mut wanted = multiply(&a_part, &b_part)?;
+    if a.data.len() == 45 && b.data.len() == 48 && c.data.len() == 35 {
+        add_product(
+            -1.0,
+            &a.data,
+            Strip { cols: 9, left: 2 },
+            &b.data,
+            Strip { cols: 8, left: 3 },
+            &mut c.data,
+            Strip { cols: 7, left: 1 },
+            5,
+            6,
+            4,
+        );
+    }
+    let c_part = block(&c, 0, 1, 5, 4)?;
+    let old_part = block(&before, 0, 1, 5, 4)?;
+    scale(-1.0, &mut wanted.data);
+    if wanted.data.len() == old_part.data.len() {
+        add_scaled(1.0, &old_part.data, &mut wanted.data);
+    }
+    // The orders of the additions differ here, hence the tolerance: seven terms below 1/4 and
+    // one below 1/2, each added with a relative error of 2^-53.
+    r.expect("window of a product", largest_difference(&c_part.data, &wanted.data) < 2e-15);
+    put_block(&mut c, 0, 1, &old_part)?;
+    r.expect("the rest is unchanged", same_matrix(&c, &before));
+
+    let x = random_vector(5, &mut g)?;
+    let y = random_vector(4, &mut g)?;
+    let mut z = random_vector(4, &mut g)?;
+    let z_before = ml_vec::copied(&z)?;
+    let mut d = copied(&c)?;
+    if c.data.len() == 35 && d.data.len() == 35 {
+        add_transposed(0.5, &c.data, Strip { cols: 7, left: 2 }, &x, &mut z);
+        add_outer(0.5, &x, &y, &mut d.data, Strip { cols: 7, left: 2 });
+    }
+    r.expect("window of a transposed product", transposed_window(&c, &x, &z_before, &z));
+    r.expect("window of an outer product", outer_window(&c, &x, &y, &d));
+    Ok(())
+}
+
+fn transposed_window(c: &Matrix, x: &[f64], old_z: &[f64], z: &[f64]) -> bool {
+    if !is_valid(&c) || x.len() != c.rows || c.cols != 7 || z.len() != 4 || old_z.len() != 4 {
+        return false;
+    }
+    for j in 0..4usize {
+        let mut s = old_z[j];
+        for i in 0..x.len() {
+            s = s + (0.5 * x[i]) * at(&c, i, j + 2);
+        }
+        if !equal_bits(s, z[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn outer_window(c: &Matrix, x: &[f64], y: &[f64], d: &Matrix) -> bool {
+    if !is_valid(&c) || !is_valid(&d) || x.len() != c.rows || c.cols != 7 || y.len() != 4 {
+        return false;
+    }
+    if d.rows != c.rows || d.cols != c.cols {
+        return false;
+    }
+    for i in 0..c.rows {
+        for j in 0..c.cols {
+            let mut wanted = at(&c, i, j);
+            if j >= 2 && j < 6 {
+                wanted = wanted + (0.5 * x[i]) * y[j - 2];
+            }
+            if !equal_bits(wanted, at(&d, i, j)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Columns
+
+/// The sum of squares about the mean, one column at a time.
+fn plain_squares(x: &[f64], about: f64) -> f64 {
+    let mut first = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+    let mut second = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..x.len() {
+        let d = x[i] - about;
+        ml_sum::accumulate(&mut first, d);
+        ml_sum::accumulate_product(&mut second, d, d);
+    }
+    let rest = ml_sum::total(first);
+    let v = ml_sum::total(second) - rest * rest / (x.len() as% f64);
+    if v < 0.0 { 0.0 } else { v }
+}
+
+fn column_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rows = [1usize, 2, 7, 40, 3];
+    let cols = [1usize, 5, 3, 2, 300];
+    check_columns(&mut r, &rows, &cols, 16)
+}
+
+fn check_columns(r: &mut Report, rows: &[usize], cols: &[usize], seed: u64) -> Result<(), Error>
+    uses io, alloc
+    requires cols.len() == rows.len()
+{
+    let mut g = seeded(seed);
+    for q in 0..rows.len() {
+        let n = rows[q];
+        let p = cols[q];
+        let mut m = random_matrix(n, p, &mut g)?;
+        let sums = column_sums(&m)?;
+        let means = column_means(&m)?;
+        let norms = column_norms(&m)?;
+        let across = row_sums(&m)?;
+        let row_centres = row_means(&m)?;
+        let before = copied(&m)?;
+        let squares = column_squares(&m, &means)?;
+        // Sums of the columns are far from the means, so the correction counts.
+        let far_squares = column_squares(&m, &sums)?;
+        for j in 0..p {
+            let x = column(&m, j)?;
+            let s = ml_sum::sum(&x);
+            if j < means.len() && j < sums.len() {
+                let near = plain_squares(&x, means[j]);
+                r.expect("column squares", j < squares.len() && equal_bits(squares[j], near));
+                let far = plain_squares(&x, sums[j]);
+                r.expect("far squares", j < far_squares.len() && equal_bits(far_squares[j], far));
+            }
+            r.expect("column sum", j < sums.len() && equal_bits(sums[j], s));
+            r.expect("column mean", j < means.len() && equal_bits(means[j], s / (n as% f64)));
+            // The orders of the sums differ. Each is off by at most `n` units, and the roots by
+            // half of that and one more.
+            let length = norm(&x);
+            let room = (n as% f64 + 2.0) * UNIT * length;
+            r.expect("column norm", j < norms.len() && f64_abs(norms[j] - length) <= room);
+        }
+        for i in 0..n {
+            let x = row(&m, i)?;
+            let s = ml_sum::sum(&x);
+            r.expect("row sum", i < across.len() && equal_bits(across[i], s));
+            r.expect(
+                "row mean",
+                i < row_centres.len() && equal_bits(row_centres[i], s / (p as% f64)),
+            );
+        }
+        centre(&mut m, &means)?;
+        r.expect("centred", changed(&before, &means, &m, 0));
+        m = copied(&before)?;
+        divide_columns(&mut m, &means)?;
+        r.expect("divided", changed(&before, &means, &m, 1));
+        m = copied(&before)?;
+        scale_columns(&mut m, &means)?;
+        r.expect("scaled", changed(&before, &means, &m, 2));
+        m = copied(&before)?;
+        scale_rows(&mut m, &across)?;
+        r.expect("rows scaled", changed(&before, &across, &m, 3));
+    }
+    Ok(())
+}
+
+/// Whether every element of `b` is that of `a` after one step with its element of `y`.
+fn changed(a: &Matrix, y: &[f64], b: &Matrix, step: u32) -> bool {
+    if !is_valid(&a) || !is_valid(&b) || a.rows != b.rows || a.cols != b.cols {
+        return false;
+    }
+    for i in 0..a.rows {
+        for j in 0..a.cols {
+            let x = at(&a, i, j);
+            let k = if step == 3 { i } else { j };
+            if k >= y.len() {
+                return false;
+            }
+            let v = y[k];
+            let wanted = if step == 0 { x - v } else if step == 1 { x / v } else { v * x };
+            if !equal_bits(at(&b, i, j), wanted) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn hard_column_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // Columns: a sum with cancellation, squares that overflow, squares that vanish, zeros, and
+    // the numbers 1 to 4 on a large offset.
+    let values = [
+        1e16,
+        3e200,
+        3e-200,
+        0.0,
+        1073741825.0,
+        1.0,
+        4e200,
+        4e-200,
+        0.0,
+        1073741826.0,
+        -1e16,
+        0.0,
+        0.0,
+        0.0,
+        1073741827.0,
+        1.0,
+        -12e200,
+        -12e-200,
+        0.0,
+        1073741828.0,
+    ];
+    let m = from_vec(ml_vec::copied(&values)?, 4, 5)?;
+    let sums = column_sums(&m)?;
+    let sums_wanted = [2.0, -5e200, -5e-200, 0.0, 4294967306.0];
+    r.expect(
+        "a sum with cancellation",
+        sums.len() == 5 && sums[0] == 2.0 && sums[4] == 4294967306.0,
+    );
+    r.expect("sums", largest_difference(&sums[3..4], &sums_wanted[3..4]) == 0.0);
+    let norms = column_norms(&m)?;
+    if norms.len() == 5 {
+        r.expect("a large norm", f64_abs(norms[1] / 13e200 - 1.0) < 1e-15);
+        r.expect("a small norm", f64_abs(norms[2] / 13e-200 - 1.0) < 1e-15);
+        r.expect("no norm", norms[3] == 0.0);
+    }
+    let means = column_means(&m)?;
+    let squares = column_squares(&m, &means)?;
+    r.expect(
+        "squares about the mean",
+        squares.len() == 5 && squares[4] == 5.0 && squares[3] == 0.0,
+    );
+    // The result does not depend on the centre that is given, as long as it is near.
+    let near = [0.0, 0.0, 0.0, 0.0, 1073741826.0];
+    let same_squares = column_squares(&m, &near)?;
+    r.expect("squares about another number", same_squares.len() == 5 && same_squares[4] == 5.0);
+    let small = [1.0, -2.0, 3.0, -4.0, 5.0, -6.0];
+    let s = from_vec(ml_vec::copied(&small)?, 2, 3)?;
+    let one = norm_one(&s)?;
+    let infinity = norm_infinity(&s)?;
+    r.expect("norms of a matrix", one == 9.0 && infinity == 15.0);
+    r.expect("Frobenius norm", norm_frobenius(&s) == f64_sqrt(91.0));
+    means_of_large(&mut r)?;
+    squares_of_large(&mut r)?;
+    let empty = zeros(0, 2)?;
+    r.expect("no mean", refused(column_means(&empty), Error::Domain));
+    r.expect("no squares", refused(column_squares(&empty, &small[0..2]), Error::Domain));
+    let nothing = column_sums(&empty)?;
+    r.expect("empty sums", nothing.len() == 2 && nothing[0] == 0.0);
+    r.expect("wrong centres", refused(column_squares(&s, &small[0..2]), Error::Shape));
+    Ok(())
+}
+
+/// Means of numbers whose sum overflows. The third column holds the largest number three times.
+fn means_of_large(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let top = 1.7976931348623157e308;
+    let endless = 2.0 * top;
+    let e = 4.49423283715579e307;
+    let values = [3.0 * e, e, top, 1.0, e, 3.0 * e, top, endless, 2.0 * e, -e, top, 2.0];
+    let m = from_vec(ml_vec::copied(&values)?, 3, 4)?;
+    let means = column_means(&m)?;
+    r.expect(
+        "column means of large numbers",
+        means.len() == 4 && means[0] == 2.0 * e && means[1] == e && means[2] == top,
+    );
+    r.expect("the mean of an infinity", means.len() == 4 && means[3] == endless);
+    let turned = ml_matrix::transposed(&m)?;
+    let across = row_means(&turned)?;
+    r.expect(
+        "row means of large numbers",
+        across.len() == 4 && across[0] == 2.0 * e && across[1] == e && across[2] == top,
+    );
+    r.expect("the row mean of an infinity", across.len() == 4 && across[3] == endless);
+    let mut low = ml_matrix::copied(&m)?;
+    ml_vector::scale(-1.0, &mut low.data);
+    let below = column_means(&low)?;
+    r.expect(
+        "column means of large numbers below 0",
+        below.len() == 4 && below[0] == -2.0 * e && below[1] == -e && below[2] == -top,
+    );
+    Ok(())
+}
+
+/// Squares that overflow, in all the ways in which their sums can.
+fn squares_of_large(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let endless = 1.0 / 0.0;
+    // 2^600, 2^511 and 2^1023.
+    let a = 4.149515568880993e180;
+    let b = 6.703903964971299e153;
+    let c = 8.98846567431158e307;
+    let values = [a, b, c, endless, 1.0, 0.0 - a, 0.0 - b, 0.0 - c, 1.0, 3.0];
+    let m = from_vec(ml_vec::copied(&values)?, 2, 5)?;
+    let about = [0.0, 0.0, c, 0.0, 2.0];
+    let s = column_squares(&m, &about)?;
+    r.expect(
+        "squares beyond the largest number",
+        s.len() == 5 && s[0] == endless && s[2] == endless,
+    );
+    r.expect("the largest squares", s.len() == 5 && s[1] == 2.0 * b * b);
+    r.expect("squares with an infinity", s.len() == 5 && s[3] != s[3]);
+    r.expect("squares beside them", s.len() == 5 && s[4] == 2.0);
+    // About 2^520 the sum of squares overflows, but not what is left of it about the mean.
+    let far = [0.0, 3.432398830065305e+156, 0.0, 0.0, 2.0];
+    let t = column_squares(&m, &far)?;
+    r.expect("squares about a far number", t.len() == 5 && t[1] == 2.0 * b * b);
+    Ok(())
+}
+
+// Triangular systems
+
+/// A random matrix with 2 added to its diagonal, so that both of its triangles are well
+/// conditioned for the small sizes here.
+fn strong(n: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let mut m = random_matrix(n, n, &mut g)?;
+    add_diagonal(&mut m, n);
+    proof {
+        assert shaped(m, n as int, n as int);
+    }
+    Ok(m)
+}
+
+fn add_diagonal(m: &mut Matrix, n: usize)
+    requires shaped(m, n as int, n as int)
+    ensures shaped(m, n as int, n as int)
+{
+    for i in 0..n
+        invariant shaped(m, n as int, n as int)
+    {
+        let d = at(&m, i, i);
+        put(&mut m, i, i, d + 2.0);
+    }
+}
+
+/// The matrix that a triangle stands for, with zeros and ones written out.
+fn spelled(a: &Matrix, kind: Triangle) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut t = zeros(a.rows, a.cols)?;
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    for i in 0..a.rows
+        invariant shaped(t, a.rows as int, a.cols as int)
+    {
+        for j in 0..a.cols
+            invariant shaped(t, a.rows as int, a.cols as int)
+        {
+            if i == j && kind.unit {
+                put(&mut t, i, j, 1.0);
+            } else if i == j || (j < i) == kind.lower {
+                let x = at(&a, i, j);
+                put(&mut t, i, j, x);
+            }
+        }
+    }
+    if kind.transposed {
+        return transposed(&t);
+    }
+    Ok(t)
+}
+
+/// `s` less the terms of the unknowns `lo` to `hi`, in that order. `row`
+/// holds the factors, and column `c` of `x` the unknowns.
+fn less_terms(
+    s: f64,
+    row: &[f64],
+    x: &[f64],
+    n: usize,
+    width: usize,
+    c: usize,
+    lo: usize,
+    hi: usize,
+) -> f64
+    requires x.len() == n * width && c < width && lo <= hi && hi <= n && n <= row.len()
+{
+    let mut rest = s;
+    for j in lo..hi {
+        proof {
+            cell_fits(j as int, c as int, n as int, width as int);
+        }
+        rest = rest - row[j] * x[j * width + c];
+    }
+    rest
+}
+
+/// Substitution for one right side after another. A lower system takes the known unknowns in
+/// order. An upper one takes those below the block of 64 first, as `upper_many` does.
+fn plain_substitution(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    is_lower: bool,
+    unit: bool,
+    x: &mut [f64],
+    n: usize,
+    width: usize,
+)
+    requires a.len() == rows * cols && n <= rows && n <= cols && x.len() == n * width
+{
+    for c in 0..width {
+        for k in 0..n {
+            let i = if is_lower { k } else { n - 1 - k };
+            proof {
+                cell_fits(i as int, c as int, n as int, width as int);
+                strip_fits(i as int, rows as int, cols as int, 0, cols as int);
+            }
+            let at = i * cols;
+            let mut s = x[i * width + c];
+            if is_lower {
+                s = less_terms(s, &a[at..at + cols], &x, n, width, c, 0, i);
+            } else {
+                let end = n - k / 64 * 64;
+                s = less_terms(s, &a[at..at + cols], &x, n, width, c, end, n);
+                s = less_terms(s, &a[at..at + cols], &x, n, width, c, i + 1, end);
+            }
+            x[i * width + c] = if unit { s } else { s / a[at + i] };
+        }
+    }
+}
+
+/// Make the elements off the diagonal small, which keeps the solutions of large systems small.
+fn soften(a: &mut [f64], rows: usize, cols: usize)
+    requires a.len() == rows * cols
+{
+    for i in 0..rows {
+        for j in 0..cols {
+            proof {
+                cell_fits(i as int, j as int, rows as int, cols as int);
+            }
+            let x = a[i * cols + j];
+            a[i * cols + j] = if i == j { 2.0 + x } else { x / 16.0 };
+        }
+    }
+}
+
+/// The kernels for many right sides, with the triangle in a larger table.
+fn check_many(r: &mut Report, g: &mut Rng, n: usize, width: usize) -> Result<(), Error>
+    uses io, alloc
+    requires n <= 1000 && width <= 1000
+{
+    let rows = n + 1;
+    let cols = n + 3;
+    let mut a = random_vector(rows * cols, &mut g)?;
+    soften(&mut a, rows, cols);
+    let b = random_vector(n * width, &mut g)?;
+    for c in 0..4u32
+        invariant a.len() == rows * cols
+        invariant b.len() == n * width
+    {
+        let mut found = room(n * width)?;
+        let mut wanted = room(n * width)?;
+        let good = compare_many(&a, rows, cols, c, &b, &mut found, &mut wanted, n, width);
+        r.expect("blocks of a triangular system", good);
+    }
+    Ok(())
+}
+
+fn compare_many(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    which: u32,
+    b: &[f64],
+    found: &mut [f64],
+    wanted: &mut [f64],
+    n: usize,
+    width: usize,
+) -> bool
+    requires a.len() == rows * cols && n <= rows && n <= cols && b.len() == n * width
+    requires found.len() == n * width && wanted.len() == n * width
+{
+    ml_matrix_cells::copy(&b, &mut found);
+    ml_matrix_cells::copy(&b, &mut wanted);
+    let is_lower = which % 2 == 0;
+    let unit = which / 2 == 0;
+    if is_lower {
+        lower_many(&a, rows, cols, unit, &mut found, n, width);
+    } else {
+        upper_many(&a, rows, cols, unit, &mut found, n, width);
+    }
+    plain_substitution(&a, rows, cols, is_lower, unit, &mut wanted, n, width);
+    same(&found, &wanted)
+}
+
+fn triangle_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(15);
+    let sizes: [usize; 5] = [0, 1, 2, 9, 20];
+    for q in 0..5usize {
+        let n = sizes[q];
+        for c in 0..8u32 {
+            let kind = Triangle { lower: c % 2 == 0, transposed: c / 2 % 2 == 0, unit: c / 4 == 0 };
+            let a = strong(n, &mut g)?;
+            let b = random_vector(n, &mut g)?;
+            let x = solve(&a, kind, &b)?;
+            let t = spelled(&a, kind)?;
+            let b_again = multiply_vector(&t, &x)?;
+            // The elements of x stay below 2^10 with these triangles.
+            r.expect("triangular system", largest_difference(&b, &b_again) < 1e-12);
+            let many = random_matrix(n, 3, &mut g)?;
+            let xs = solve_many(&a, kind, &many)?;
+            let many_again = multiply(&t, &xs)?;
+            r.expect("many right sides", largest_difference(&many.data, &many_again.data) < 1e-12);
+        }
+    }
+    // Blocks of 64 unknowns: one short of a block, one, one more, and two with a rest.
+    let large: [usize; 6] = [1, 5, 63, 64, 65, 130];
+    for q in 0..6usize {
+        if large[q] <= 1000 {
+            check_many(&mut r, &mut g, large[q], 3)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sizes that cross each block several times.
+fn large_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let ns = [65usize, 1000, 129, 3, 64];
+    let ks = [257usize, 300, 512, 1000, 64];
+    let ps = [513usize, 520, 256, 257, 1024];
+    check_products(&mut r, &ns, &ks, &ps, 21)?;
+    let mut g = seeded(22);
+    check_grams(&mut r, &mut g, 1000, 65, 300)?;
+    check_grams(&mut r, &mut g, 257, 300, 513)?;
+    check_many(&mut r, &mut g, 300, 257)?;
+    check_many(&mut r, &mut g, 1000, 9)?;
+    let rows = [1000usize, 257];
+    let cols = [65usize, 1000];
+    check_columns(&mut r, &rows, &cols, 23)?;
+    let x = random_matrix(1000, 777, &mut g)?;
+    let t = transposed(&x)?;
+    r.expect("large transpose", turned(&x, &t));
+    let y = random_matrix(1000, 30, &mut g)?;
+    let s = accurate_gram(&y)?;
+    let s_wanted = summed_gram(&y)?;
+    r.expect("large accurate gram", same_matrix(&s, &s_wanted));
+    Ok(())
+}
+
+fn turned(a: &Matrix, t: &Matrix) -> bool {
+    if !is_valid(&a) || !is_valid(&t) || a.rows != t.cols || a.cols != t.rows {
+        return false;
+    }
+    for i in 0..a.rows {
+        for j in 0..a.cols {
+            if !equal_bits(at(&a, i, j), at(&t, j, i)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Refusals and edges
+
+fn refused_shape(m: Result<Matrix, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(e) => e == Error::Shape,
+    }
+}
+
+fn refused_domain(m: Result<Matrix, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    }
+}
+
+fn refused_limit(m: Result<Matrix, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(e) => e == Error::Limit,
+    }
+}
+
+fn refused(v: Result<Vec<f64>, Error>, kind: Error) -> bool {
+    match v {
+        Ok(_) => false,
+        Err(e) => e == kind,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let a = numbered(3, 4)?;
+    let b = numbered(3, 2)?;
+    let two = [1.0, 2.0];
+    // Its elements do not fill it.
+    let broken = Matrix { rows: 5, cols: 4, data: ml_vec::copied(&two)? };
+    r.expect("broken", !is_valid(&broken));
+    // 2^32 times 2^32 wraps to 0 in 64 bits, the number of elements it has.
+    let wrapped = Matrix { rows: 4294967296, cols: 4294967296, data: vec_new() };
+    r.expect("wrapped", !is_valid(&wrapped));
+    r.expect("too large", refused_limit(zeros(4294967296, 4294967296)));
+    r.expect("wrong length", refused_shape(from_vec(ml_vec::copied(&two)?, 2, 2)));
+    r.expect("product", refused_shape(multiply(&a, &b)));
+    r.expect("broken product", refused_shape(multiply(&broken, &a)));
+    r.expect("vector", refused(multiply_vector(&a, &two), Error::Shape));
+    r.expect("transposed vector", refused(multiply_transposed(&a, &two), Error::Shape));
+    r.expect("cross", refused_shape(cross(&a, &broken)));
+    r.expect("weights", refused_shape(weighted_gram(&a, &two)));
+    r.expect("broken transpose", refused_shape(transposed(&broken)));
+    r.expect("broken gram", refused_shape(gram(&wrapped)));
+    r.expect("row", refused(row(&a, 3), Error::Domain));
+    r.expect("column", refused(column(&a, 4), Error::Domain));
+    let picks: [usize; 2] = [0, 3];
+    r.expect("rows", refused_domain(take_rows(&a, &picks)));
+    r.expect("columns", refused_domain(take_columns(&b, &picks)));
+    r.expect("block", refused_domain(block(&a, 1, 0, 3, 1)));
+    r.expect("far block", refused_domain(block(&a, usize::MAX, 0, 1, 1)));
+    r.expect("wide block", refused_domain(block(&a, 0, 1, 1, usize::MAX)));
+    r.expect("stack", refused_shape(stack(&a, &b)));
+    let square = numbered(2, 2)?;
+    let kind = Triangle { lower: true, transposed: false, unit: false };
+    r.expect("singular", refused(solve(&square, kind, &two), Error::Domain));
+    r.expect("not square", refused(solve(&b, kind, &two), Error::Shape));
+    r.expect("singular for many", refused_domain(solve_many(&square, kind, &square)));
+    let mut target = zeros(2, 2)?;
+    let put_wide = put_block(&mut target, 0, 1, &square);
+    r.expect("block outside", put_wide == Err(Error::Domain));
+    let put_long = put_row(&mut target, 2, &two);
+    r.expect("row outside", put_long == Err(Error::Domain));
+    let put_short = put_column(&mut target, 0, &two[0..1]);
+    r.expect("short column", put_short == Err(Error::Shape));
+    Ok(())
+}
+
+fn edge_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let empty = zeros(0, 0)?;
+    let square = multiply(&empty, &empty)?;
+    r.expect("empty product", square.data.len() == 0);
+    let flat = zeros(0, 3)?;
+    let s = gram(&flat)?;
+    r.expect("gram of no rows", s.rows == 3 && largest_abs(&s.data) == 0.0);
+    let thin = zeros(3, 0)?;
+    let zero = multiply(&thin, &flat)?;
+    r.expect("no terms", zero.rows == 3 && zero.cols == 3 && largest_abs(&zero.data) == 0.0);
+    let v = multiply_vector(&thin, &empty.data)?;
+    r.expect("no columns", v.len() == 3 && largest_abs(&v) == 0.0);
+    // A NaN reaches the elements that its row and column feed, and no other.
+    let mut a = identity(3)?;
+    if a.data.len() == 9 {
+        set(&mut a.data, 4, 0.0 / 0.0);
+    }
+    let b = identity(3)?;
+    let c = multiply(&a, &b)?;
+    r.expect("NaN in a product", !all_finite(&c.data) && is(&c, 0, 0, 1.0) && is(&c, 2, 1, 0.0));
+    Ok(())
+}
+
+// Tables for `verify.py`: a name, the seed, the sizes, and the bits of the results. The inputs
+// are drawn from the seed in the order in which the Python functions draw them.
+
+fn line(name: &[u8], seed: u64, n: usize, k: usize, p: usize, values: &[f64])
+    uses io
+{
+    print_str("table ");
+    print_bytes(&name);
+    show(seed);
+    show(n as u64);
+    show(k as u64);
+    show(p as u64);
+    for i in 0..values.len() {
+        show(f64_to_bits(values[i]));
+    }
+    println();
+}
+
+fn show(x: u64)
+    uses io
+{
+    print_str(" ");
+    print_uint(x);
+}
+
+fn tables(ns: &[usize], ks: &[usize], ps: &[usize], first_seed: u64) -> Result<(), Error>
+    uses io, alloc
+    requires ks.len() == ns.len() && ps.len() == ns.len() && first_seed <= 1000
+{
+    for q in 0..ns.len() {
+        let n = ns[q];
+        let k = ks[q];
+        let p = ps[q];
+        let seed = first_seed +% q as u64;
+        let mut g = seeded(seed);
+        let x = random_vector(n, &mut g)?;
+        let y = random_vector(n, &mut g)?;
+        let scalars = [
+            dot(&x, &y),
+            distance_squared(&x, &y),
+            sum_abs(&x),
+            largest_abs(&x),
+            norm(&x),
+        ];
+        line("vectors", seed, n, 0, 0, &scalars);
+        let a = random_matrix(n, k, &mut g)?;
+        let b = random_matrix(k, p, &mut g)?;
+        let c = multiply(&a, &b)?;
+        line("multiply", seed, n, k, p, &c.data);
+        let w = random_vector(k, &mut g)?;
+        let v = weighted_gram(&b, &w)?;
+        line("weighted", seed, n, k, p, &v.data);
+        let e = accurate_gram(&b)?;
+        line("accurate", seed, n, k, p, &e.data);
+        let means = column_means(&b)?;
+        line("means", seed, n, k, p, &means);
+        let squares = column_squares(&b, &means)?;
+        line("squares", seed, n, k, p, &squares);
+        let m = strong(n, &mut g)?;
+        let mut answers: Vec<f64> = vec_new();
+        for c in 0..4u32 {
+            let kind = Triangle { lower: c < 2, transposed: c % 2 == 1, unit: false };
+            let z = solve(&m, kind, &x)?;
+            ml_vec::extend(&mut answers, &z)?;
+        }
+        line("triangles", seed, n, k, p, &answers);
+    }
+    Ok(())
+}

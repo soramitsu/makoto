@@ -1,0 +1,1009 @@
+use learn_case_draw::below;
+use learn_case_part::{TIME, mine};
+use learn_case_show::{failure, number, title};
+use learn_failure::{cloned, join, made, put};
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_case_draw::{
+    Shape,
+    decoder,
+    disturb,
+    forest,
+    graph,
+    graph_encoder,
+    misfit,
+    single,
+    size,
+    spoil,
+    spoil_forest,
+    tree_encoder,
+};
+use learn_sequence_case_limit::{limit, limits, offered};
+use learn_sequence_case_show::{digest, graph_network, long, mark, nested, taken, tree_network};
+use learn_sequence_case_test::{answer, byte_test, bytes, code, operand};
+use learn_sequence_condition::{Condition, ZERO, at, at_least, byte, deadline, modulo, position_bit};
+use learn_sequence_decoder::Decoder;
+use learn_sequence_function::{FunctionRows, GraphModel, TreeModel, collected};
+use learn_sequence_function_fit::{
+    fit_graph,
+    fit_graph_generalizing,
+    fit_tree,
+    fit_tree_generalizing,
+};
+use learn_sequence_program::{Function, Key, Step, alternatives, closing, leaf};
+use learn_sequence_program_fit::{fit, fit_generalizing};
+use learn_sequence_rows::Row;
+use learn_sequence_rule::{Operand, channel, constant, encoded};
+use learn_sequence_test::INDEX;
+use learn_sequence_tree_fit::Decision;
+
+const MOST: usize = 18446744073709551615;
+
+/// A test with operands that exist for these widths.
+fn drawn_test(state: &mut u64, width: usize, channels: usize) -> Condition {
+    let c: u64 = if channels == 0 { 1 } else { channels as u64 };
+    let w: u64 = if width == 0 { 1 } else { width as u64 };
+    let kind = below(&mut state, 10);
+    let first = byte_test(&mut state, width, channels);
+    let base = operand(&mut state, width, channels);
+    let place = below(&mut state, 8);
+    let from_context = below(&mut state, 3);
+    let more = below(&mut state, 12);
+    let m: u64 = more % 12 + 2;
+    let remainder = below(&mut state, m);
+    let far = below(&mut state, 400);
+    let i = below(&mut state, 10);
+    let offset: usize = far as% usize;
+    let mut weights: [u8; 12] = [0; 12];
+    for k in 0..12usize {
+        let coin = below(&mut state, 3);
+        let v = below(&mut state, 4);
+        let real = if k < 4 { k < width } else { k - 4 < channels };
+        if coin == 0 && real {
+            weights[k] = v as% u8;
+        }
+    }
+    if kind < 2 {
+        return byte(first);
+    }
+    if kind < 4 {
+        let mut x = channel((place % c) as% usize);
+        if from_context == 0 && width > 0 {
+            x = encoded((place % w) as% usize);
+        }
+        return modulo(x, m as% u8, remainder as% u8);
+    }
+    if kind < 6 {
+        return deadline(weights, offset);
+    }
+    if kind < 8 {
+        return at_least(if offset % 4 != 0 { base } else { ZERO }, offset);
+    }
+    if kind == 8 { at(offset) } else { position_bit(i as% u8) }
+}
+
+/// A subtree that is still to come.
+#[derive(Copy)]
+struct Waiting {
+    /// Its number of tests on a path.
+    depth: usize,
+    parent: usize,
+}
+
+fn attach(steps: &mut [Step], parent: usize, at: usize) {
+    if parent < steps.len() {
+        steps[parent].no = at;
+    }
+}
+
+/// A tree of up to `depth` tests on a path.
+fn grown(state: &mut u64, width: usize, channels: usize, depth: usize) -> Result<Function, Failure>
+    uses alloc
+{
+    let mut steps: Vec<Step> = vec_new();
+    let mut waiting: Vec<Waiting> = vec_new();
+    let mut left: usize = depth;
+    for k in 0..100usize {
+        let kind = below(&mut state, 10);
+        if left == 0 || kind < 3 {
+            put(&mut steps, closing(kind % 2 == 0))?;
+            let next = ml_vec::pop(&mut waiting);
+            match next {
+                Some(task) => {
+                    let at: usize = steps.len();
+                    attach(&mut steps, task.parent, at);
+                    left = task.depth;
+                }
+                None => {
+                    break;
+                }
+            }
+        } else {
+            let test = drawn_test(&mut state, width, channels);
+            left = left - 1;
+            put(&mut waiting, Waiting { depth: left, parent: steps.len() })?;
+            put(&mut steps, Step { kind: 2, test: test, no: 0 })?;
+        }
+    }
+    Ok(Function { steps: steps, keys: vec_new() })
+}
+
+/// Up to eight states in order.
+fn table(state: &mut u64, width: usize, channels: usize) -> Result<Function, Failure>
+    uses alloc
+{
+    let n = below(&mut state, 9);
+    let mut keys: Vec<Key> = vec_new();
+    for k in 0..n {
+        let row = bytes(&mut state, channels, 3)?;
+        let context = bytes(&mut state, width, 3)?;
+        let index = below(&mut state, 12);
+        let one = key(index as% usize, &row, &context);
+        inserted(&mut keys, one)?;
+    }
+    Ok(Function { steps: vec_new(), keys: keys })
+}
+
+fn key(index: usize, row: &[u8], context: &[u8]) -> Key {
+    let mut out: Key = Key {
+        index: index,
+        row: Row { bytes: [0; 8], width: row.len() },
+        context: [0; 4],
+        context_width: context.len(),
+    };
+    for i in 0..8usize {
+        if i < row.len() {
+            out.row.bytes[i] = row[i];
+        }
+    }
+    for i in 0..4usize {
+        if i < context.len() {
+            out.context[i] = context[i];
+        }
+    }
+    out
+}
+
+/// Add a key that is not there yet.
+fn inserted(keys: &mut Vec<Key>, one: Key) -> Result<(), Failure>
+    uses alloc
+{
+    let mut rest: Key = one;
+    for i in 0..keys.len() {
+        if i < keys.len() {
+            let now: Key = keys[i];
+            if rest.before(now) {
+                keys[i] = rest;
+                rest = now;
+            } else {
+                if !now.before(rest) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    put(&mut keys, rest)
+}
+
+fn program(state: &mut u64, width: usize, channels: usize) -> Result<Function, Failure>
+    uses alloc
+{
+    let kind = below(&mut state, 9);
+    if kind == 0 {
+        return table(&mut state, width, channels);
+    }
+    if kind > 4 {
+        return grown(&mut state, width, channels, 3);
+    }
+    let n = size(&mut state, 3);
+    let mut tests: Vec<Condition> = vec_new();
+    for k in 0..n {
+        let one = drawn_test(&mut state, width, channels);
+        put(&mut tests, one)?;
+    }
+    alternatives(&tests)
+}
+
+/// A table that is broken for some kinds.
+fn stated(kind: u64, width: usize, channels: usize) -> Result<Function, Failure>
+    uses alloc
+{
+    let ones: [u8; 8] = [1; 8];
+    let zeros: [u8; 8] = [0; 8];
+    let w: usize = if width < 4 { width } else { 4 };
+    let c: usize = if channels < 7 { channels } else { 7 };
+    let mut one = key(2, &ones[0..c], &ones[0..w]);
+    if kind == 14 {
+        one = key(2, &zeros[0..c + 1], &ones[0..w]);
+    }
+    let keys = made(if kind == 13 { 2 } else { 1 }, one)?;
+    Ok(Function { steps: vec_new(), keys: keys })
+}
+
+/// Another function for some kinds.
+fn spoiled(f: Function, kind: u64, width: usize, channels: usize) -> Result<Function, Failure>
+    uses alloc
+{
+    if kind > 15 {
+        return Ok(f);
+    }
+    if kind > 12 {
+        return stated(kind, width, channels);
+    }
+    if kind > 10 {
+        return leaf(kind == 11);
+    }
+    let low = channel(0);
+    let near: [u8; 12] = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    let last: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut n: usize = 1;
+    let mut test: Condition = position_bit(64);
+    match kind {
+        1 => {
+            test = modulo(low, 1, 0);
+        }
+        2 => {
+            test = modulo(low, 5, 5);
+        }
+        3 => {
+            test = modulo(INDEX, 5, 1);
+        }
+        4 => {
+            test = deadline(near, MOST - 254);
+        }
+        5 => {
+            test = deadline(near, MOST - 255);
+        }
+        6 => {
+            test = deadline(last, 9);
+        }
+        7 => {
+            test = at_least(constant(0), MOST - 254);
+        }
+        8 => {
+            test = at_least(ZERO, MOST);
+        }
+        9 => {
+            test = at(300);
+            n = 12;
+        }
+        10 => {
+            test = at(300);
+            n = 13;
+        }
+        _ => {}
+    }
+    let tests = made(n, test)?;
+    alternatives(&tests)
+}
+
+/// The numbers of a step.
+fn listed(all: &mut Vec<usize>, step: Step) -> Result<(), Failure>
+    uses alloc
+{
+    put(&mut all, step.kind as usize)?;
+    if step.kind != 2 {
+        return Ok(());
+    }
+    let t: Condition = step.test;
+    put(&mut all, t.kind as usize)?;
+    let first = code(t.byte);
+    join(&mut all, &first)?;
+    let more: [usize; 5] = [
+        t.feature.kind as usize,
+        t.feature.value,
+        t.modulus as usize,
+        t.remainder as usize,
+        t.offset,
+    ];
+    join(&mut all, &more)?;
+    for i in 0..12usize {
+        put(&mut all, t.weights[i] as usize)?;
+    }
+    Ok(())
+}
+
+/// Small trees in full, and a digest of others and of tables.
+fn show_function(f: &Function) -> Result<(), Failure>
+    uses io, alloc
+{
+    print_str(" function");
+    let mut low: Vec<u8> = vec_new();
+    if f.steps.len() == 0 {
+        print_str(" table");
+        number(f.keys.len() as% i64);
+        for i in 0..f.keys.len() {
+            let one: Key = f.keys[i];
+            put(&mut low, one.index as% u8)?;
+            put(&mut low, (one.index / 256) as% u8)?;
+            put(&mut low, (one.index / 65536) as% u8)?;
+            for k in 0..8usize {
+                if k < one.row.width {
+                    put(&mut low, one.row.bytes[k])?;
+                }
+            }
+            for k in 0..4usize {
+                if k < one.context_width {
+                    put(&mut low, one.context[k])?;
+                }
+            }
+        }
+        long(&low);
+        return Ok(());
+    }
+    let mut all: Vec<usize> = vec_new();
+    for i in 0..f.steps.len() {
+        listed(&mut all, f.steps[i])?;
+    }
+    if all.len() < 80 {
+        for i in 0..all.len() {
+            print_str(" ");
+            print_uint(all[i] as u64);
+        }
+        return Ok(());
+    }
+    number(all.len() as% i64);
+    for i in 0..all.len() {
+        if i < all.len() {
+            let x: usize = all[i];
+            put(&mut low, x as% u8)?;
+            put(&mut low, (x / 256) as% u8)?;
+        }
+    }
+    long(&low);
+    Ok(())
+}
+
+fn chosen(f: &Function) -> Result<(), Failure>
+    uses io, alloc
+{
+    match f.any_of()? {
+        Some(tests) => number(tests.len() as% i64),
+        None => print_str(" -"),
+    }
+    mark(f.is_symbolic(), " program", " states");
+    Ok(())
+}
+
+/// How decisions are drawn.
+struct Plan {
+    width: usize,
+    channels: usize,
+    kind: u64,
+    range: u64,
+    teacher: Function,
+    /// A deadline and a remainder. The slopes are those of the channels and then of the context.
+    base: usize,
+    modulus: usize,
+    remainder: usize,
+    slopes: Vec<usize>,
+    bit: u64,
+}
+
+fn planned(state: &mut u64, width: usize, channels: usize, kind: u64) -> Result<Plan, Failure>
+    uses alloc
+{
+    let teacher = program(&mut state, width, channels)?;
+    let wide = below(&mut state, 3);
+    let far = below(&mut state, 70000);
+    let m = below(&mut state, 20);
+    let modulus: u64 = m % 20 + 2;
+    let remainder = below(&mut state, modulus);
+    let mut slopes: Vec<usize> = vec_new();
+    for k in 0..channels +% width {
+        let coin = below(&mut state, 2);
+        let v = below(&mut state, 6);
+        put(&mut slopes, if coin == 0 { v as% usize } else { 0 })?;
+    }
+    let b = below(&mut state, 13);
+    let every = wide == 0 || kind > 2 && kind < 8;
+    Ok(
+        Plan {
+            width: width,
+            channels: channels,
+            kind: kind,
+            range: if every { 256 } else { 6 },
+            teacher: teacher,
+            base: (if kind % 2 == 0 { far % 300 } else { far }) as% usize,
+            modulus: modulus as% usize,
+            remainder: remainder as% usize,
+            slopes: slopes,
+            bit: b,
+        },
+    )
+}
+
+impl Plan {
+    /// The deadline of a state.
+    fn end(&self, row: &[u8], context: &[u8]) -> usize {
+        let mut out: usize = self.base;
+        for i in 0..self.slopes.len() {
+            let mut v: u8 = 0;
+            if i < row.len() {
+                v = row[i];
+            } else {
+                if i - row.len() < context.len() {
+                    v = context[i - row.len()];
+                }
+            }
+            out = out +% self.slopes[i] *% (v as usize);
+        }
+        out
+    }
+
+    /// Whether the first byte has the remainder.
+    fn periodic(&self, row: &[u8]) -> bool {
+        if row.len() == 0 || self.modulus == 0 {
+            return false;
+        }
+        (row[0] as usize) % self.modulus == self.remainder
+    }
+
+    fn high(&self, index: usize) -> bool {
+        if self.bit > 63 {
+            return false;
+        }
+        (index >> (self.bit as% u32)) & 1 != 0
+    }
+}
+
+fn odd_byte(row: &[u8]) -> bool {
+    if row.len() == 0 {
+        return false;
+    }
+    row[0] % 2 == 1
+}
+
+/// Decisions of a teacher or at random. Kinds from 3 to 7 ask about both sides of a deadline.
+fn samples(state: &mut u64, plan: &Plan, n: usize) -> Result<Vec<Decision>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Decision> = vec_new();
+    for k in 0..n {
+        let mut row = bytes(&mut state, plan.channels, plan.range)?;
+        let mut context = bytes(&mut state, plan.width, plan.range)?;
+        let far = below(&mut state, 600);
+        let coin = below(&mut state, 2);
+        let side = below(&mut state, 4);
+        let mut index: usize = far as% usize;
+        let mut stop: bool = coin == 0;
+        if plan.kind == 0 {
+            row = made(plan.channels, k as% u8)?;
+            context = made(plan.width, 0u8)?;
+            index = 0;
+        }
+        if plan.kind == 1 {
+            index = index % 3;
+        }
+        if plan.kind > 2 && plan.kind < 8 {
+            let end = plan.end(&row, &context);
+            let place: usize = if side == 0 { 0 } else { end };
+            let before: usize = if end > 0 { end - 1 } else { 0 };
+            let at_side: usize = if side == 1 { before } else { place };
+            stop = plan.kind != 3 && plan.periodic(&row) || plan.kind != 4 && at_side >= end;
+            index = if plan.kind == 4 { index % 3 } else { at_side };
+        }
+        if plan.kind == 8 || plan.kind == 9 {
+            index = index *% 7;
+            stop = plan.high(index) != (plan.kind == 9 && odd_byte(&row));
+        }
+        if plan.kind > 10 {
+            match plan.teacher.evaluate(&row, &context, index) {
+                Some(x) => {
+                    stop = x;
+                }
+                None => {}
+            }
+        }
+        put(&mut out, Decision { row: row, context: context, index: index, stop: stop })?;
+    }
+    Ok(out)
+}
+
+/// Break the list for some kinds.
+fn distorted(all: &mut [Decision], odd: u64, place: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for k in 0..all.len() {
+        if odd == 0 {
+            all[k].row = made(9, 0u8)?;
+        }
+        if odd == 1 {
+            all[k].context = made(5, 0u8)?;
+        }
+        if odd == 2 {
+            all[k].row = vec_new();
+        }
+    }
+    if place >= all.len() {
+        return Ok(());
+    }
+    if odd == 3 {
+        put(&mut all[place].row, 1)?;
+    }
+    if odd == 4 {
+        put(&mut all[place].context, 1)?;
+    }
+    if odd == 5 {
+        all[place].stop = !all[place].stop;
+    }
+    Ok(())
+}
+
+fn show_fit(found: Result<Function, Failure>, queries: &[Decision], all: &[Decision]) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    match found {
+        Ok(f) => {
+            show_function(&f)?;
+            chosen(&f)?;
+            for k in 0..queries.len() {
+                answer(f.evaluate(&queries[k].row, &queries[k].context, queries[k].index));
+            }
+            for k in 0..all.len() {
+                if k < 2 {
+                    answer(f.evaluate(&all[k].row, &all[k].context, all[k].index));
+                }
+            }
+        }
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+fn program_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut channels = size(&mut state, 3);
+    let w = below(&mut state, 4);
+    let mut width: usize = w as% usize;
+    let kind = below(&mut state, 20);
+    let few = below(&mut state, 90);
+    let odd = below(&mut state, 40);
+    let place = below(&mut state, 90);
+    let mut n: u64 = few +% 1;
+    if kind == 0 {
+        n = 256;
+    }
+    if kind == 1 && few % 4 == 0 {
+        n = few % 3;
+    }
+    if odd == 1 {
+        width = 5;
+    }
+    // The teachers only know widths that exist.
+    let mut known: usize = channels;
+    if odd == 0 {
+        channels = 9;
+        known = 3;
+    }
+    if odd == 2 {
+        channels = 0;
+        known = 1;
+    }
+    let plan = planned(&mut state, if width > 4 { 4 } else { width }, known, kind)?;
+    let mut all = samples(&mut state, &plan, n as% usize)?;
+    distorted(&mut all, odd, place as% usize)?;
+    let mut queries: Vec<Decision> = vec_new();
+    for k in 0..4usize {
+        let row = bytes(&mut state, channels, 6)?;
+        let context = bytes(&mut state, width, 6)?;
+        let index = below(&mut state, 600);
+        let one = Decision { row: row, context: context, index: index as% usize, stop: false };
+        put(&mut queries, one)?;
+    }
+    if on {
+        title("function-fit", i);
+        show_fit(fit(&all), &queries, &all)?;
+        title("program-fit", i);
+        show_fit(fit_generalizing(&all), &queries, &all)?;
+    }
+    Ok(())
+}
+
+fn walk(state: &mut u64, stream: Option<FunctionRows>, net: &Decoder, f: &Function)
+    uses io, alloc
+{
+    let steps = below(&mut state, 6);
+    let end = below(&mut state, 2);
+    match stream {
+        Some(x) => {
+            let mut all: FunctionRows = x;
+            for s in 0..steps {
+                let row = learn_sequence_function::taken(&mut all, &net, &f);
+                taken(row);
+                print_str(" ");
+                print_uint(if all.inner.done { 0 } else { all.inner.inner.remaining as u64 });
+            }
+            if end == 0 {
+                let rest = collected(&mut all, &net, &f);
+                digest(&rest);
+            }
+        }
+        None => print_str(" none"),
+    }
+}
+
+/// The draws of a walk that another part takes.
+fn drop_walk(state: &mut u64) {
+    below(&mut state, 6);
+    below(&mut state, 2);
+}
+
+/// The function and the limit `h` of a prediction. Every sequence with a very large limit ends. Some
+/// functions are broken.
+fn bounded(state: &mut u64, h: &mut Option<usize>, width: usize, channels: usize) -> Result<
+    Function,
+    Failure,
+>
+    uses alloc
+{
+    let mut f = program(&mut state, width, channels)?;
+    let huge = below(&mut state, 5);
+    let few = below(&mut state, 20);
+    let late = below(&mut state, 66000);
+    let coin = below(&mut state, 2);
+    let first = drawn_test(&mut state, width, channels);
+    let mut most = limit(&mut state, 2);
+    let broken = below(&mut state, 60);
+    if huge == 0 {
+        let base: Operand = if coin == 0 { encoded(0) } else { ZERO };
+        let tests: [Condition; 2] = [first, at_least(base, late as% usize)];
+        f = alternatives(&tests)?;
+        most = Some(MOST -% (few as% usize));
+    }
+    if broken < 16 {
+        match most {
+            Some(n) => {
+                most = Some(n % 70000);
+            }
+            None => {}
+        }
+    }
+    h = most;
+    spoiled(f, broken, width, channels)
+}
+
+/// Whether the limit allows for a list of rows.
+fn moderate(h: Option<usize>) -> bool {
+    match h {
+        Some(n) => n < 70000,
+        None => true,
+    }
+}
+
+/// The limits of `n` training inputs, sometimes beyond the range of a byte.
+fn longer(state: &mut u64, n: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let coin = below(&mut state, 2);
+    let mut xs = limits(&mut state, n)?;
+    for i in 0..xs.len() {
+        if coin == 0 && i < xs.len() {
+            xs[i] = xs[i] *% 9;
+        }
+    }
+    Ok(xs)
+}
+
+fn graph_predicted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let node_width = size(&mut state, 3);
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let width = size(&mut state, 4);
+    let channels = size(&mut state, 3);
+    let depth = size(&mut state, 3);
+    let network = graph_encoder(&mut state, node_width, edge_width, width, depth)?;
+    let mut net = decoder(&mut state, width, channels)?;
+    let broken = below(&mut state, 60);
+    spoil(&mut net, broken)?;
+    let mut h: Option<usize> = None;
+    let f1 = bounded(&mut state, &mut h, width, channels)?;
+    let g = learn_case_draw::graph(&mut state, 12, node_width, edge_width, true)?;
+    let model = GraphModel { network: network, decoder: net, function: f1 };
+    if on {
+        title("graph-function", i);
+        mark(model.valid(), " valid", " invalid");
+        chosen(&model.function)?;
+        let flat = model.predict_flat(&g, h)?;
+        digest(&flat);
+        if moderate(h) {
+            let rows = model.predict(&g, h)?;
+            nested(&rows);
+        }
+        let stream = model.stream(&g, h)?;
+        walk(&mut state, stream, &model.decoder, &model.function);
+        println();
+        return Ok(());
+    }
+    drop_walk(&mut state);
+    Ok(())
+}
+
+fn tree_predicted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let fields = size(&mut state, 3);
+    let links = size(&mut state, 2);
+    let width = size(&mut state, 4);
+    let channels = size(&mut state, 3);
+    let network = tree_encoder(&mut state, fields, links, width)?;
+    let mut net = decoder(&mut state, width, channels)?;
+    let broken = below(&mut state, 60);
+    spoil(&mut net, broken)?;
+    let mut h: Option<usize> = None;
+    let f1 = bounded(&mut state, &mut h, width, channels)?;
+    let sign = below(&mut state, 4);
+    let trees = size(&mut state, 3);
+    let mut f = forest(&mut state, trees, 6, fields, links, sign == 0)?;
+    let kind = below(&mut state, 40);
+    spoil_forest(&mut f.nodes, &mut f.roots, kind)?;
+    let mut list: Vec<usize> = vec_new();
+    for t in 0..trees {
+        let x = below(&mut state, 700);
+        put(&mut list, x as% usize)?;
+    }
+    let form = below(&mut state, 8);
+    if form == 1 && list.len() > 0 {
+        ml_vec::pop(&mut list);
+    }
+    let given: Option<Vec<usize>> = if form == 0 { None } else { Some(list) };
+    let model = TreeModel { network: network, decoder: net, function: f1 };
+    if !on {
+        drop_walk(&mut state);
+        return Ok(());
+    }
+    title("tree-function", i);
+    mark(model.valid(), " valid", " invalid");
+    match model.predict_forest_flat(&f.nodes, &f.roots, &given)? {
+        Some(all) => {
+            for t in 0..all.len() {
+                long(&all[t]);
+            }
+        }
+        None => print_str(" none"),
+    }
+    let flat = model.predict_flat(&f.nodes, h)?;
+    digest(&flat);
+    if moderate(h) {
+        let rows = model.predict(&f.nodes, h)?;
+        nested(&rows);
+    }
+    let stream = model.stream(&f.nodes, h)?;
+    walk(&mut state, stream, &model.decoder, &model.function);
+    println();
+    Ok(())
+}
+
+fn graph_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let node_width = size(&mut state, 3);
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let width = size(&mut state, 3);
+    let channels = size(&mut state, 3);
+    let hops = size(&mut state, 2);
+    let depth = size(&mut state, if hops == 1 { 1 } else { 2 });
+    let network = graph_encoder(&mut state, node_width, edge_width, width, depth)?;
+    let net = decoder(&mut state, width, channels)?;
+    let f = program(&mut state, width, channels)?;
+    let teacher = GraphModel { network: network, decoder: net, function: f };
+    let n = size(&mut state, 12);
+    let xs = longer(&mut state, n)?;
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for k in 0..xs.len() {
+        if k < xs.len() {
+            let g = graph(&mut state, 5, node_width, edge_width)?;
+            match teacher.predict(&g, Some(xs[k]))? {
+                Some(ys) => {
+                    put(&mut labels, ys)?;
+                }
+                None => {}
+            }
+            put(&mut graphs, g)?;
+        }
+    }
+    let kind = below(&mut state, 12);
+    disturb(&mut state, &mut labels, kind)?;
+    let mut s: Shape = Shape {
+        node_width: node_width,
+        edge_width: edge_width,
+        hops: hops,
+        width: width,
+        channels: channels,
+    };
+    misfit(&mut state, &mut s, &mut labels, 5000)?;
+    let given = offered(&mut state, xs);
+    let fresh = learn_case_draw::graph(&mut state, 8, node_width, edge_width, false)?;
+    let few = below(&mut state, 3);
+    let symbolic = few == 0;
+    if !on {
+        return Ok(());
+    }
+    title("function-graph", i);
+    if symbolic {
+        print_str(" symbolic");
+    }
+    let learn = if symbolic {
+        fit_graph_generalizing(
+            &graphs,
+            &labels,
+            s.node_width,
+            s.edge_width,
+            s.hops,
+            s.width,
+            s.channels,
+            &given,
+        )
+    } else {
+        fit_graph(&graphs, &labels, s.node_width, s.edge_width, s.hops, s.width, s.channels, &given)
+    };
+    match learn {
+        Ok(models) => {
+            for k in 0..models.len() {
+                if k < models.len() {
+                    graph_network(&models[k].network);
+                    learn_sequence_case_show::decoder(&models[k].decoder);
+                    show_function(&models[k].function)?;
+                    let out = models[k].predict_flat(&fresh, Some(900))?;
+                    digest(&out);
+                }
+            }
+        }
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+/// What the teacher gives for every tree.
+fn taught(teacher: &TreeModel, nodes: &[Node], roots: &[usize], xs: &[usize]) -> Result<
+    Vec<Vec<Vec<u8>>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for t in 0..roots.len() {
+        if t < xs.len() {
+            let one = single(&nodes, &roots, t)?;
+            match teacher.predict(&one, Some(xs[t]))? {
+                Some(ys) => {
+                    put(&mut labels, ys)?;
+                }
+                None => {
+                    let none: Vec<Vec<u8>> = vec_new();
+                    put(&mut labels, none)?;
+                }
+            }
+        }
+    }
+    Ok(labels)
+}
+
+fn tree_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let fields = size(&mut state, 3);
+    let links = size(&mut state, 2);
+    let width = size(&mut state, 3);
+    let channels = size(&mut state, 3);
+    let network = tree_encoder(&mut state, fields, links, width)?;
+    let net = decoder(&mut state, width, channels)?;
+    let p = program(&mut state, width, channels)?;
+    let teacher = TreeModel { network: network, decoder: net, function: p };
+    let sign = below(&mut state, 5);
+    let trees = size(&mut state, 12);
+    let xs = longer(&mut state, trees)?;
+    let mut f = forest(&mut state, trees, 5, fields, links, sign == 0)?;
+    let mut labels = taught(&teacher, &f.nodes, &f.roots, &xs)?;
+    let kind = below(&mut state, 12);
+    disturb(&mut state, &mut labels, kind)?;
+    let mut s: Shape = Shape {
+        node_width: 1,
+        edge_width: 1,
+        hops: 1,
+        width: width,
+        channels: channels,
+    };
+    misfit(&mut state, &mut s, &mut labels, 5000)?;
+    let given = offered(&mut state, xs);
+    let broken = below(&mut state, 40);
+    spoil_forest(&mut f.nodes, &mut f.roots, broken)?;
+    let fresh = forest(&mut state, 1, 6, fields, links, false)?;
+    let few = below(&mut state, 3);
+    let symbolic = few == 0;
+    if !on {
+        return Ok(());
+    }
+    title("function-tree", i);
+    if symbolic {
+        print_str(" symbolic");
+    }
+    let learn = if symbolic {
+        fit_tree_generalizing(&f.nodes, &f.roots, &labels, s.width, s.channels, &given)
+    } else {
+        fit_tree(&f.nodes, &f.roots, &labels, s.width, s.channels, &given)
+    };
+    match learn {
+        Ok(models) => {
+            for k in 0..models.len() {
+                if k < models.len() {
+                    tree_network(&models[k].network);
+                    learn_sequence_case_show::decoder(&models[k].decoder);
+                    show_function(&models[k].function)?;
+                    let out = models[k].predict_flat(&fresh.nodes, Some(900))?;
+                    digest(&out);
+                }
+            }
+        }
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+/// Fits of trajectories with a stop function.
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 14;
+    let hundred = made(24, 300usize)?;
+    let limits: Option<Vec<usize>> = Some(cloned(&hundred)?);
+    for i in 0..400u64 {
+        let network = tree_encoder(&mut state, 3, 2, 3)?;
+        let net = decoder(&mut state, 3, 3)?;
+        let p = program(&mut state, 3, 3)?;
+        let teacher = TreeModel { network: network, decoder: net, function: p };
+        let f = forest(&mut state, 24, 6, 3, 2, false)?;
+        let labels = taught(&teacher, &f.nodes, &f.roots, &hundred)?;
+        title("time", i);
+        let models = fit_tree(&f.nodes, &f.roots, &labels, 3, 3, &limits)?;
+        for k in 0..models.len() {
+            if k < models.len() {
+                tree_network(&models[k].network);
+                learn_sequence_case_show::decoder(&models[k].decoder);
+                show_function(&models[k].function)?;
+                let one = single(&f.nodes, &f.roots, 0)?;
+                let out = models[k].predict_flat(&one, Some(60000))?;
+                digest(&out);
+            }
+        }
+        println();
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20261229;
+    for i in 0..600u64 {
+        program_fitted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..300u64 {
+        graph_predicted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..300u64 {
+        tree_predicted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..300u64 {
+        graph_fitted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..300u64 {
+        tree_fitted(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

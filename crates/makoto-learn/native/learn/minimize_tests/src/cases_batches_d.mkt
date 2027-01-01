@@ -1,0 +1,394 @@
+use cases_look::{best_of, between, delayed, even, exact, faded, part, play, ring, row, row_is};
+use learn_failure::{made, put};
+
+pub fn batches_d_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    sparse_records_require_progress_and_setbacks_in_both_windows(&mut r)?;
+    a_weak_fit_and_a_slow_third_window_recenter_before_the_full_sweep(&mut r)?;
+    strong_fit_crossing_half_the_corner_spread_allows_one_more_block(&mut r)?;
+    keep_a_winning_preview_only_after_the_third_batch_retreats(&mut r)?;
+    delayed_sweeps_distinguish_a_complete_stop_from_small_records(&mut r)?;
+    equally_sparse_batches_wait_for_three_measured_fits(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+/// `d` equal axes and then a few that cannot move.
+fn pinned(d: usize, span: u128, rest: usize) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    let mut spans = made(d, span)?;
+    for j in 0..rest {
+        put(&mut spans, 0)?;
+    }
+    Ok(spans)
+}
+
+/// The span of most of these tests, or full width for `d == wide`.
+fn width(d: usize, wide: usize) -> u128 {
+    if d == wide { u128::MAX } else { pow2(48) }
+}
+
+/// `w` has the records of the two windows, the setbacks above the middle, the gain and the distance
+/// between the records.
+fn setbacks(r: &mut Report, d: usize, w: &[u128], switch: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let span: u128 = width(d, 384);
+    let spans = pinned(d, span, 7)?;
+    let early: u128 = nth(&w, 0);
+    let late: u128 = nth(&w, 1);
+    let gain: u128 = nth(&w, 4);
+    let gap: u128 = nth(&w, 5);
+    // The range in the first window is too small for a start after 64 calls.
+    let p: [u128; 11] = [
+        1000 +% nth(&w, 2),
+        1000 +% nth(&w, 3),
+        if early > 0 { 30 } else { 0 },
+        if early >= 2 { 30 +% gap } else { 0 },
+        if early == 3 { 30 +% 2 *% gap } else { 0 },
+        if late > 0 { 100 } else { 0 },
+        999 -% gain +% late,
+        if late >= 2 { 100 +% gap } else { 0 },
+        998 -% gain +% late,
+        if late == 3 { 100 +% 2 *% gap } else { 0 },
+        1000 -% gain,
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        144,
+        None,
+        "1=1000 4-11=1004 15=a 65=b c=999 d=998 e=997 f=g h=i j=k *=1001",
+        &p,
+    )?;
+    let center = row(&m, best_of(&m, 128))?;
+    let balanced: bool = even(&m, 128, 144, &center, part(m.span, 0.05));
+    r.expect(
+        "sparse_records_require_progress_and_setbacks_in_both_windows",
+        balanced == switch && m.end.evaluations == 144,
+    );
+    Ok(())
+}
+
+fn sparse_records_require_progress_and_setbacks_in_both_windows(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let w: [u128; 6] = [2, 3, 5, 5, 5, 8];
+    setbacks(&mut r, 288, &w, true)?;
+    setbacks(&mut r, 320, &w, true)?;
+    setbacks(&mut r, 384, &w, true)?;
+    setbacks(&mut r, 385, &w, false)?;
+    setbacks(&mut r, 287, &w, false)?;
+    let a: [u128; 6] = [2, 3, 5, 5, 5, 1];
+    setbacks(&mut r, 320, &a, false)?;
+    let b: [u128; 6] = [2, 2, 5, 5, 5, 7];
+    setbacks(&mut r, 320, &b, false)?;
+    let c: [u128; 6] = [3, 3, 5, 5, 6, 8];
+    setbacks(&mut r, 320, &c, false)?;
+    let d: [u128; 6] = [0, 3, 5, 5, 5, 8];
+    setbacks(&mut r, 320, &d, false)?;
+    let e: [u128; 6] = [2, 0, 5, 5, 5, 8];
+    setbacks(&mut r, 320, &e, false)?;
+    let f: [u128; 6] = [2, 3, 4, 5, 5, 8];
+    setbacks(&mut r, 320, &f, false)?;
+    let g: [u128; 6] = [2, 3, 5, 4, 5, 8];
+    setbacks(&mut r, 320, &g, false)?;
+    let h: [u128; 6] = [2, 2, 5, 5, 4, 8];
+    setbacks(&mut r, 320, &h, false)
+}
+
+fn slow_window(
+    r: &mut Report,
+    d: usize,
+    joint: u128,
+    early: u128,
+    wins: u128,
+    high: u128,
+    switch: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = pinned(d, width(d, 384), 4)?;
+    let p: [u128; 5] = [1000 -% joint, 1000 -% early, 1000 +% high, 132 +% wins, 999 -% early];
+    let m = play(
+        &mut r,
+        &spans,
+        208,
+        None,
+        "1=1000 2-3=1012 4-11=1004 12-13=a 99=b 129=c 133-d=e/1 *=1001",
+        &p,
+    )?;
+    let center = between(&m, best_of(&m, 192), 0)?;
+    let balanced: bool = even(&m, 192, 208, &center, part(m.span, 0.035));
+    r.expect(
+        "a_weak_fit_and_a_slow_third_window_recenter_before_the_full_sweep",
+        balanced == switch,
+    );
+    Ok(())
+}
+
+fn a_weak_fit_and_a_slow_third_window_recenter_before_the_full_sweep(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    slow_window(&mut r, 288, 1, 9, 0, 8, true)?;
+    slow_window(&mut r, 320, 4, 11, 2, 8, true)?;
+    slow_window(&mut r, 384, 1, 10, 1, 8, true)?;
+    slow_window(&mut r, 385, 1, 10, 1, 8, false)?;
+    slow_window(&mut r, 320, 0, 10, 1, 8, false)?;
+    slow_window(&mut r, 320, 5, 10, 1, 8, false)?;
+    slow_window(&mut r, 320, 3, 8, 1, 8, false)?;
+    slow_window(&mut r, 320, 3, 12, 1, 8, false)?;
+    slow_window(&mut r, 320, 3, 10, 3, 8, false)?;
+    // The range only reached four peaks.
+    slow_window(&mut r, 320, 3, 10, 1, 5, false)
+}
+
+fn crossing(r: &mut Report, late: u128, setback: u128, switch: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let p: [u128; 2] = [setback, late];
+    let m = play(
+        &mut r,
+        &spans,
+        88,
+        None,
+        "1=1020 3=1000 2-11=1001 12=991 13=992 24=a 61=b 69=988 *=995",
+        &p,
+    )?;
+    let center = between(&m, 0, 68)?;
+    let balanced: bool = exact(&m, 72, 88, &center, part(m.span, 0.035));
+    let good: bool = row_is(&m, 68, &m.end.input) && balanced == switch;
+    r.expect("strong_fit_crossing_half_the_corner_spread_allows_one_more_block", good);
+    Ok(())
+}
+
+fn strong_fit_crossing_half_the_corner_spread_allows_one_more_block(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The largest change of a probe is one, the spread is twenty and the joint fit gains nine.
+    // Require both a gain above ten and a setback from the best of the first three calls that
+    // exceeds the peak.
+    crossing(&mut r, 989, 1002, true)?;
+    crossing(&mut r, 990, 1002, false)?;
+    crossing(&mut r, 989, 1001, false)
+}
+
+fn kept_preview(r: &mut Report, third: u128, fit: u128, flat: bool, regroup: bool) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let end: usize = if flat { 131 } else { 132 };
+    let p: [u128; 4] = [third, if flat { 127 } else { 0 }, if flat { 131 } else { 0 }, fit];
+    let m = play(
+        &mut r,
+        &spans,
+        end +% 16,
+        None,
+        "1=1000 2-11=1001 12=998 14=980 65-66=990 81=960 97=970 98=a 114=965 115-b=1001 128=940 c=d 132=d *=1001%7",
+        &p,
+    )?;
+    let center = row(&m, if regroup { 127 } else { end -% 1 })?;
+    let radius: u128 = if regroup {
+        faded(m.span, 0.04, 4.0, 68, 544)
+    } else {
+        faded(m.span, 0.035, 2.0, 68, 544)
+    };
+    r.expect(
+        "keep_a_winning_preview_only_after_the_third_batch_retreats",
+        ring(&m, end, end +% 16, &center, radius),
+    );
+    Ok(())
+}
+
+fn keep_a_winning_preview_only_after_the_third_batch_retreats(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    kept_preview(&mut r, 971, 950, false, true)?;
+    // A flat prefix skipped the preview.
+    kept_preview(&mut r, 971, 950, true, false)?;
+    // The third probe tied the second center.
+    kept_preview(&mut r, 970, 950, false, false)?;
+    // The full fit tied the second probe.
+    kept_preview(&mut r, 971, 960, false, false)?;
+    // The full fit beat the preview.
+    kept_preview(&mut r, 971, 939, false, false)
+}
+
+/// `w` has the number of new lows and the total decrease of each window of 64 calls after call
+/// 128. The peak response of the probes is four.
+fn stopped_sweep(r: &mut Report, w: &[u128], quarters: usize, scale: f64) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let a: u128 = 930 -% nth(&w, 1);
+    let b: u128 = a -% nth(&w, 3);
+    let c: u128 = b -% nth(&w, 5);
+    let p: [u128; 8] = [
+        128 +% nth(&w, 0),
+        a +% nth(&w, 0) -% 1,
+        192 +% nth(&w, 2),
+        b +% nth(&w, 2) -% 1,
+        256 +% nth(&w, 4),
+        c +% nth(&w, 4) -% 1,
+        320 +% nth(&w, 6),
+        c -% nth(&w, 7) +% nth(&w, 6) -% 1,
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        400,
+        None,
+        "1=1000 2-11=1004 12-13=990 129-a=b/1 193-c=d/1 257-e=f/1 321-g=h/1 129-384=930 *=930%20",
+        &p,
+    )?;
+    let good = delayed(&m, quarters, scale)?;
+    r.expect("delayed_sweeps_distinguish_a_complete_stop_from_small_records", good);
+    Ok(())
+}
+
+fn delayed_sweeps_distinguish_a_complete_stop_from_small_records(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let a: [u128; 8] = [0, 0, 1, 5, 1, 5, 0, 0];
+    stopped_sweep(&mut r, &a, 3, 0.035)?;
+    let b: [u128; 8] = [0, 0, 1, 4, 1, 5, 0, 0];
+    stopped_sweep(&mut r, &b, 0, 0.035)?;
+    let c: [u128; 8] = [0, 0, 1, 5, 1, 4, 0, 0];
+    stopped_sweep(&mut r, &c, 0, 0.035)?;
+    let d: [u128; 8] = [0, 0, 1, 5, 1, 5, 1, 1];
+    stopped_sweep(&mut r, &d, 0, 0.035)?;
+    // A full stop after two strong windows takes priority over the earlier sustained sweep.
+    let e: [u128; 8] = [4, 10, 1, 5, 1, 5, 0, 0];
+    stopped_sweep(&mut r, &e, 3, 0.035)?;
+    // A strong fourth window and then small improvements.
+    let f: [u128; 8] = [0, 0, 4, 9, 1, 1, 2, 2];
+    stopped_sweep(&mut r, &f, 3, 0.035)?;
+    let g: [u128; 8] = [0, 0, 4, 9, 1, 2, 1, 1];
+    stopped_sweep(&mut r, &g, 3, 0.04)?;
+    more_stopped_sweeps(&mut r)
+}
+
+fn more_stopped_sweeps(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let a: [u128; 8] = [0, 0, 4, 9, 1, 1, 1, 1];
+    stopped_sweep(&mut r, &a, 0, 0.035)?;
+    let b: [u128; 8] = [0, 0, 4, 8, 1, 1, 2, 2];
+    stopped_sweep(&mut r, &b, 0, 0.035)?;
+    let c: [u128; 8] = [0, 0, 4, 9, 1, 1, 2, 4];
+    stopped_sweep(&mut r, &c, 0, 0.035)?;
+    // Repeated records, with middle and recent gains below twice the peak and the peak.
+    let d: [u128; 8] = [2, 2, 1, 4, 0, 0, 2, 2];
+    stopped_sweep(&mut r, &d, 3, 0.035)?;
+    let e: [u128; 8] = [2, 2, 1, 6, 0, 0, 2, 2];
+    stopped_sweep(&mut r, &e, 0, 0.035)?;
+    let f: [u128; 8] = [2, 2, 1, 4, 0, 0, 2, 4];
+    stopped_sweep(&mut r, &f, 0, 0.035)?;
+    let g: [u128; 8] = [1, 2, 1, 4, 0, 0, 2, 2];
+    stopped_sweep(&mut r, &g, 0, 0.035)
+}
+
+/// The first fit can be provisional. In that case the search needs the full fourth fit, even when a
+/// partial fourth fit sets a record.
+fn sparse_batches(
+    r: &mut Report,
+    preview: bool,
+    local: u128,
+    extra: bool,
+    third: u128,
+    fourth: u128,
+    flat: bool,
+    switch: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(544, pow2(48))?;
+    let end: usize = if !preview { 115 } else if flat { 131 } else { 132 };
+    let p: [u128; 13] = [
+        local,
+        if preview { 65 } else { 0 },
+        if preview || extra { 82 } else { 0 },
+        if preview { 97 } else { 0 },
+        if preview { 0 } else { 98 },
+        if preview { 99 } else { 0 },
+        if preview { 114 } else { 115 },
+        third,
+        if flat { 115 } else { 1 },
+        if flat { 127 } else { 0 },
+        if preview && !flat { 128 } else { 0 },
+        if preview { end as u128 } else { 0 },
+        fourth,
+    ];
+    let m = play(
+        &mut r,
+        &spans,
+        end +% 16,
+        None,
+        "1=1000 2-13=1001 14=990 a=980 b=990 c=997 d=970 e=995 f=965 g=h i-j=1005 k=955 l=m *=1001%7",
+        &p,
+    )?;
+    let winner: usize = if switch && !preview { local as% usize } else { end };
+    let calls: usize = if preview { 68 } else { 51 };
+    let radius: u128 = faded(m.span, 0.035, if switch { 4.0 } else { 2.0 }, calls, 544);
+    let center = row(&m, winner -% 1)?;
+    r.expect(
+        "equally_sparse_batches_wait_for_three_measured_fits",
+        ring(&m, end, end +% 16, &center, radius),
+    );
+    Ok(())
+}
+
+fn equally_sparse_batches_wait_for_three_measured_fits(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    sparse_batches(&mut r, false, 57, false, 990, 950, false, true)?;
+    // Stale local winner.
+    sparse_batches(&mut r, false, 56, false, 990, 950, false, false)?;
+    // More probes won.
+    sparse_batches(&mut r, false, 57, true, 990, 950, false, false)?;
+    // The centers tied.
+    sparse_batches(&mut r, false, 57, false, 995, 950, false, false)?;
+    sparse_batches(&mut r, true, 64, false, 960, 950, false, true)?;
+    // No fourth gain.
+    sparse_batches(&mut r, true, 64, false, 960, 960, false, false)?;
+    // Skipped preview.
+    sparse_batches(&mut r, true, 64, false, 960, 950, true, false)?;
+    // The third fit tied its probe.
+    sparse_batches(&mut r, true, 64, false, 965, 950, false, false)
+}
+
+/// Element `i`, or 0.
+fn nth(w: &[u128], i: usize) -> u128 {
+    if i < w.len() { w[i] } else { 0 }
+}

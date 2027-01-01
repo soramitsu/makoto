@@ -1,0 +1,569 @@
+// Functions that a template can apply to complete JSON values.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_string::encode_ascii;
+
+fn boolean(value: bool) -> Option<Vec<u8>> uses alloc {
+    if value { return copy(b"true"); }
+    copy(b"false")
+}
+
+fn natural(value: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,value);
+    finish(out)
+}
+
+fn strings(value: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let items = array_offsets(&value,0)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let text = string(&value,items[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,text);
+    }
+    Some(out)
+}
+
+// The C name of a Sail binder.
+fn encode(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    std::source_text::escape_identifier(&name,122)
+}
+
+fn encoded_names(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if value.len() > 0 && value[0] == 34 {
+        let text = string(&value,0)?;
+        let name = encode(&text)?;
+        return encode_ascii(&name);
+    }
+    let names = strings(&value)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i > 0 { put(&mut out,b","); }
+        if i >= names.len() { return None; }
+        let name = encode(&names[i])?;
+        let text = encode_ascii(&name)?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn joined(separator: &[u8], parts: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let text = std::bytes::join(&parts,&separator)?;
+    encode_ascii(&text)
+}
+
+// A binder pattern is one name or a tuple.
+fn shape(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = strings(&value)?;
+    let text = std::bytes::join(&names,b", ")?;
+    if names.len() == 1 { return encode_ascii(&text); }
+    let open = std::bytes::concat(b"(",&text)?;
+    let whole = std::bytes::concat(&open,b")")?;
+    encode_ascii(&whole)
+}
+
+fn pairs(keys: &[u8], values: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&keys,0)?;
+    let cells = array_offsets(&values,0)?;
+    if names.len() != cells.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= cells.len() { return None; }
+        if names[i] >= keys.len() || keys[names[i]] != 34 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&keys,names[i])?;
+        put(&mut out,b":");
+        put_json(&mut out,&values,cells[i])?;
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if !std::json_object::unique_names(&data) { return None; }
+    Some(data)
+}
+
+fn object(rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&rows,0)?;
+    let mut keys = writer();
+    let mut values = writer();
+    put(&mut keys,b"[");
+    put(&mut values,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let width = std::json::count(&rows,items[i])?;
+        if width != 2 { return None; }
+        if i > 0 { put(&mut keys,b","); put(&mut values,b","); }
+        put_json(&mut keys,&rows,std::json::item(&rows,items[i],0))?;
+        put_json(&mut values,&rows,std::json::item(&rows,items[i],1))?;
+    }
+    put(&mut keys,b"]");
+    put(&mut values,b"]");
+    let names = finish(keys)?;
+    let cells = finish(values)?;
+    pairs(&names,&cells)
+}
+
+fn members(value: &[u8], keys: bool, values: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = member_offsets(&value,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if keys && values { put(&mut out,b"["); }
+        if keys { put_json(&mut out,&value,rows[i].key)?; }
+        if keys && values { put(&mut out,b","); }
+        if values { put_json(&mut out,&value,rows[i].value)?; }
+        if keys && values { put(&mut out,b"]"); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn chain(values: &[Vec<u8>], nested: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut any = false;
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        let items = array_offsets(&values[i],0)?;
+        for j in 0usize..items.len() {
+            if j >= items.len() { return None; }
+            if any && !nested { put(&mut out,b","); }
+            if !nested {
+                put_json(&mut out,&values[i],items[j])?;
+                any = true;
+                continue;
+            }
+            let parts = array_offsets(&values[i],items[j])?;
+            for k in 0usize..parts.len() {
+                if k >= parts.len() { return None; }
+                if any { put(&mut out,b","); }
+                put_json(&mut out,&values[i],parts[k])?;
+                any = true;
+            }
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Split text as Python's splitlines does for line feeds. `trim` also drops
+// outer space and one final semicolon from each line.
+fn lines(value: &[u8], trim: bool) -> Option<Vec<u8>> uses alloc {
+    let text = string(&value,0)?;
+    let mut from = 0usize;
+    let mut stop = text.len();
+    if trim {
+        let body = std::byte_fields::trim_ascii(&text);
+        from = body.start;
+        stop = body.end;
+    }
+    let mut out = writer();
+    let mut any = false;
+    put(&mut out,b"[");
+    while from < stop && stop <= text.len()
+        decreases stop-from
+    {
+        let mut q = std::bytes::find(&text[0..stop],b"\n",from);
+        if q < from || q > stop { return None; }
+        let next = q;
+        if trim {
+            let line = std::byte_fields::trim_ascii(&text[from..q]);
+            if line.start > line.end || line.end > q-from { return None; }
+            q = from+line.end;
+            from = from+line.start;
+            if q > from && text[q-1] == 59 { q -= 1; }
+        }
+        if from > q || q > text.len() { return None; }
+        let row = encode_ascii(&text[from..q])?;
+        if any { put(&mut out,b","); }
+        any = true;
+        put(&mut out,&row);
+        if next >= stop { break; }
+        from = next+1;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn same(left: &[u8], right: &[u8]) -> Option<bool> uses alloc {
+    let a = std::json_order::sorted_ascii(&left)?;
+    let b = std::json_order::sorted_ascii(&right)?;
+    Some(equal(&a,&b))
+}
+
+fn inside(value: &[u8], set: &[u8]) -> Option<bool> uses alloc {
+    if set.len() > 0 && set[0] == 123 {
+        let name = string(&value,0)?;
+        let table = std::json_object::index(&set,0)?;
+        match std::json_object::get(&table,&name) {
+            Some(_at) => { return Some(true); },
+            None => { return Some(false); },
+        }
+    }
+    let items = array_offsets(&set,0)?;
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let item = encoded(&set,items[i])?;
+        let found = same(&value,&item)?;
+        if found { return Some(true); }
+    }
+    Some(false)
+}
+
+// Count equal strings. The names keep the order of their first use.
+fn tally(value: &[u8], listed: bool) -> Option<Vec<u8>> uses alloc {
+    let names = strings(&value)?;
+    let mut pool = std::byte_pool::pool();
+    let mut counts: Vec<u64> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let slot = std::byte_pool::intern(&mut pool,&names[i])?;
+        if slot > counts.len() { return None; }
+        if slot == counts.len() {
+            let room = vec_try_reserve(&mut counts,1);
+            if !room { return None; }
+            vec_push(&mut counts,0);
+        }
+        if slot >= counts.len() || counts[slot] == u64::MAX { return None; }
+        counts[slot] += 1;
+    }
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..counts.len() {
+        if i >= counts.len() { return None; }
+        let name = std::byte_pool::entry(&pool,i)?;
+        let label = encode_ascii(&name)?;
+        if i > 0 { put(&mut rows,b","); }
+        put(&mut rows,b"[");
+        put(&mut rows,&label);
+        put(&mut rows,b",");
+        number(&mut rows,counts[i]);
+        put(&mut rows,b"]");
+    }
+    put(&mut rows,b"]");
+    let list = finish(rows)?;
+    if listed { return Some(list); }
+    object(&list)
+}
+
+// Drop repeated strings from a sorted list.
+fn distinct(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&value,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if i > 0 {
+            let before = i-1;
+            if std::json_value::same(&value,items[before],items[i]) { continue; }
+            put(&mut out,b",");
+        }
+        put_json(&mut out,&value,items[i])?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Count equal neighbors in a list. Sort it first to count all of them.
+fn runs(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&value,0)?;
+    let mut out = writer();
+    let mut size = 0u64;
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() || size == u64::MAX { return None; }
+        size += 1;
+        if i+1 < items.len() {
+            let next = i+1;
+            if std::json_value::same(&value,items[i],items[next]) { continue; }
+        }
+        put(&mut out,b"[");
+        put_json(&mut out,&value,items[i])?;
+        put(&mut out,b",");
+        number(&mut out,size);
+        put(&mut out,b"]");
+        if i+1 < items.len() { put(&mut out,b","); }
+        size = 0;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn mark(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+// Collect the values of equal keys in their original order.
+fn grouped(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&value,0)?;
+    let mut pool = std::byte_pool::pool();
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let width = std::json::count(&value,items[i])?;
+        if width != 2 { return None; }
+        let key = string(&value,std::json::item(&value,items[i],0))?;
+        let slot = std::byte_pool::intern(&mut pool,&key)?;
+        mark(&mut ids,slot)?;
+    }
+    let order = order(&ids,std::byte_pool::size(&pool))?;
+    let mut out = writer();
+    let mut last = 0usize;
+    put(&mut out,b"{");
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i] >= items.len() || order[i] >= ids.len() { return None; }
+        let id = ids[order[i]];
+        if i == 0 || id != last {
+            if i > 0 { put(&mut out,b"],"); }
+            let name = std::byte_pool::entry(&pool,id)?;
+            let label = encode_ascii(&name)?;
+            put(&mut out,&label);
+            put(&mut out,b":[");
+        } else { put(&mut out,b","); }
+        last = id;
+        put_json(&mut out,&value,std::json::item(&value,items[order[i]],1))?;
+    }
+    if order.len() > 0 { put(&mut out,b"]"); }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// A stable counting sort of positions by their group.
+fn order(ids: &[usize], groups: usize) -> Option<Vec<usize>> uses alloc {
+    let mut starts: Vec<usize> = vec_new();
+    let mut out: Vec<usize> = vec_new();
+    for _i in 0usize..groups { mark(&mut starts,0)?; }
+    for _i in 0usize..ids.len() { mark(&mut out,0)?; }
+    for i in 0usize..ids.len() {
+        let id = ids[i];
+        if id >= starts.len() || starts[id] == usize::MAX { return None; }
+        starts[id] += 1;
+    }
+    let mut total = 0usize;
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        let size = starts[i];
+        starts[i] = total;
+        if size > usize::MAX-total { return None; }
+        total += size;
+    }
+    for i in 0usize..ids.len() {
+        let id = ids[i];
+        if id >= starts.len() { return None; }
+        let at = starts[id];
+        if at >= out.len() { return None; }
+        out[at] = i;
+        starts[id] = at+1;
+    }
+    Some(out)
+}
+
+fn total(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&value,0)?;
+    let mut sum = 0u64;
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let n = unsigned(&value,items[i])?;
+        if n > u64::MAX-sum { return None; }
+        sum += n;
+    }
+    natural(sum)
+}
+
+// The members of the second object replace those of the first.
+fn merged(left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = std::json_object::index(&right,0)?;
+    let rows = member_offsets(&left,0)?;
+    let mut out = writer();
+    let mut any = false;
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&left,rows[i].key)?;
+        let hidden = match std::json_object::get(&table,&name) { Some(_at) => true, None => false, };
+        if hidden { continue; }
+        if any { put(&mut out,b","); }
+        any = true;
+        put_json(&mut out,&left,rows[i].key)?;
+        put(&mut out,b":");
+        put_json(&mut out,&left,rows[i].value)?;
+    }
+    if right.len() < 2 || right[0] != 123 { return None; }
+    if any && right.len() > 2 { put(&mut out,b","); }
+    put(&mut out,&right[1..right.len()-1]);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn unary(name: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"shape") { return shape(&value); }
+    if equal(&name,b"encode") { return encoded_names(&value); }
+    if equal(&name,b"object") { return object(&value); }
+    if equal(&name,b"keys") { return members(&value,true,false); }
+    if equal(&name,b"values") { return members(&value,false,true); }
+    if equal(&name,b"entries") { return members(&value,true,true); }
+    if equal(&name,b"lines") { return lines(&value,false); }
+    if equal(&name,b"statements") { return lines(&value,true); }
+    if equal(&name,b"group") { return grouped(&value); }
+    if equal(&name,b"sum") { return total(&value); }
+    if equal(&name,b"set") {
+        let list = std::json_array::sorted_strings(&value,0,false)?;
+        return distinct(&list);
+    }
+    if equal(&name,b"sort") { return ordering::sorted(&value); }
+    if equal(&name,b"strip") {
+        let text = string(&value,0)?;
+        let body = std::byte_fields::trim_ascii(&text);
+        if body.start > body.end || body.end > text.len() { return None; }
+        return encode_ascii(&text[body.start..body.end]);
+    }
+    if equal(&name,b"runs") { return runs(&value); }
+    if equal(&name,b"json") { return encode_ascii(&value); }
+    if equal(&name,b"digest") { return source::digest(&value); }
+    if equal(&name,b"calls") { return source::calls(&value); }
+    if equal(&name,b"tally") { return tally(&value,false); }
+    if equal(&name,b"counts") { return tally(&value,true); }
+    if equal(&name,b"not") {
+        if equal(&value,b"true") { return boolean(false); }
+        if equal(&value,b"false") { return boolean(true); }
+        return None;
+    }
+    if equal(&name,b"size") {
+        if value.len() > 0 && value[0] == 34 {
+            let text = string(&value,0)?;
+            return natural(text.len() as u64);
+        }
+        let n = std::json::count(&value,0)?;
+        return natural(n as u64);
+    }
+    None
+}
+
+fn binary(name: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"pairs") { return pairs(&left,&right); }
+    if equal(&name,b"equal") {
+        let answer = same(&left,&right)?;
+        return boolean(answer);
+    }
+    if equal(&name,b"in") {
+        let answer = inside(&left,&right)?;
+        return boolean(answer);
+    }
+    if equal(&name,b"more") {
+        let a = unsigned(&left,0)?;
+        let b = unsigned(&right,0)?;
+        return boolean(a > b);
+    }
+    if equal(&name,b"minus") {
+        let a = unsigned(&left,0)?;
+        let b = unsigned(&right,0)?;
+        if a < b { return None; }
+        return natural(a-b);
+    }
+    if equal(&name,b"position") {
+        let items = array_offsets(&left,0)?;
+        for i in 0usize..items.len() {
+            if i >= items.len() { return None; }
+            let item = encoded(&left,items[i])?;
+            let found = same(&item,&right)?;
+            if found { return natural(i as u64); }
+        }
+        return None;
+    }
+    if equal(&name,b"merge") { return merged(&left,&right); }
+    if equal(&name,b"split") { return source::split(&right,&left); }
+    if equal(&name,b"parameters") { return source::parameters(&left,&right); }
+    if equal(&name,b"count") {
+        let n = source::occurrences(&left,&right)?;
+        return natural(n as u64);
+    }
+    if equal(&name,b"at") {
+        let pointer = string(&right,0)?;
+        let at = std::json_pointer::resolve(&left,0,&pointer)?;
+        return encoded(&left,at);
+    }
+    if equal(&name,b"rest") || equal(&name,b"first") {
+        let n = std::json::count(&left,0)?;
+        let at = unsigned(&right,0)?;
+        if at > n as u64 { return None; }
+        if equal(&name,b"first") { return std::json_array::subarray(&left,0,0,at as usize); }
+        return std::json_array::subarray(&left,0,at as usize,n);
+    }
+    if equal(&name,b"add") {
+        let a = unsigned(&left,0)?;
+        let b = unsigned(&right,0)?;
+        if a > u64::MAX-b { return None; }
+        return natural(a+b);
+    }
+    if equal(&name,b"join") {
+        let separator = string(&left,0)?;
+        let parts = strings(&right)?;
+        return joined(&separator,&parts);
+    }
+    let text = string(&left,0)?;
+    let part = string(&right,0)?;
+    if equal(&name,b"has") {
+        return boolean(part.len() == 0 || std::bytes::find(&text,&part,0) < text.len());
+    }
+    if equal(&name,b"starts") { return boolean(std::bytes::starts_with(&text,&part)); }
+    if equal(&name,b"ends") { return boolean(std::bytes::ends_with(&text,&part)); }
+    None
+}
+
+// The text of a string or the digits of a number.
+fn piece(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if value.len() == 0 { return None; }
+    if value[0] == 34 { return string(&value,0); }
+    let n = std::json_value::signed(&value,0)?;
+    if n < 0 { return copy(&value); }
+    natural(n as u64)
+}
+
+pub fn call(name: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    if equal(&name,b"chain") { return chain(&values,false); }
+    if equal(&name,b"flatten") { return chain(&values,true); }
+    if equal(&name,b"text") {
+        let mut out: Vec<u8> = vec_new();
+        for i in 0usize..values.len() {
+            let value = std::bytes::copy(&values[i])?;
+            let part = piece(&value)?;
+            let saved = std::bytes::append(&mut out,&part);
+            if !saved { return None; }
+        }
+        return encode_ascii(&out);
+    }
+    if values.len() == 3 {
+        let every = equal(&name,b"replace-all");
+        if !every && !equal(&name,b"replace") { return None; }
+        let a = 0usize;
+        let b = 1usize;
+        let c = 2usize;
+        return source::edited(&values[a],&values[b],&values[c],every);
+    }
+    if values.len() == 0 || values.len() > 2 { return None; }
+    let first = 0usize;
+    let last = values.len()-1;
+    if first == last { return unary(&name,&values[first]); }
+    binary(&name,&values[first],&values[last])
+}

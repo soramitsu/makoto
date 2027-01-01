@@ -1,0 +1,172 @@
+use ml_cluster_linkage::{Linkage, cut_count};
+use ml_cluster_mixture::usual;
+use ml_cluster_silhouette::silhouettes;
+use ml_cluster_spread::{calinski_harabasz, davies_bouldin, spread};
+use ml_matrix::is_valid;
+use ml_neighbors_metric::Metric;
+use ml_real::NAN;
+use ml_vec::{copied, push};
+
+/// A clustering that a method has found.
+struct Found {
+    labels: Vec<usize>,
+    count: usize,
+    cost: f64,
+    converged: bool,
+}
+
+/// NaN for a score that is not defined. Other errors are passed on.
+fn or_nan(x: Result<f64, Error>) -> Result<f64, Error> {
+    match x {
+        Ok(v) => Ok(v),
+        Err(e) => match e {
+            Error::Domain => Ok(NAN),
+            _ => Err(e),
+        },
+    }
+}
+
+fn mean_silhouette(points: &Matrix, labels: &[usize], count: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let metric = Metric::Euclidean;
+    let s = silhouettes(&points, &metric, &labels, count);
+    match s {
+        Ok(v) => Ok(v.mean),
+        Err(e) => or_nan(Err(e)),
+    }
+}
+
+fn entry(points: &Matrix, f: Found, with_silhouettes: bool) -> Result<Entry, Error>
+    uses alloc
+{
+    let silhouette = if with_silhouettes {
+        mean_silhouette(&points, &f.labels, f.count)?
+    } else {
+        NAN
+    };
+    let s = spread(&points, &f.labels, f.count)?;
+    let first = or_nan(davies_bouldin(&s))?;
+    let second = or_nan(calinski_harabasz(&s))?;
+    let mut own = f;
+    let labels = mem_replace(&mut own.labels, vec_new());
+    Ok(
+        Entry {
+            clusters: Clusters { labels: labels, count: own.count },
+            silhouette: silhouette,
+            davies_bouldin: first,
+            calinski_harabasz: second,
+            cost: own.cost,
+            converged: own.converged,
+        },
+    )
+}
+
+fn by_means(points: &Matrix, count: usize, r: &mut Rng) -> Result<Found, Error>
+    uses alloc
+{
+    let m = ml_cluster_means::fit_usual(&points, count, &mut r)?;
+    let labels = copied(&m.clusters.labels)?;
+    Ok(Found { labels: labels, count: count, cost: m.inertia, converged: m.converged })
+}
+
+fn by_medoids(points: &Matrix, count: usize) -> Result<Found, Error>
+    uses alloc
+{
+    let metric = Metric::Euclidean;
+    let m = ml_cluster_medoids::medoids(&points, &metric, count, 1000)?;
+    let labels = copied(&m.clusters.labels)?;
+    Ok(Found { labels: labels, count: count, cost: m.total, converged: m.converged })
+}
+
+fn by_mixture(points: &Matrix, form: Covariance, count: usize, r: &mut Rng) -> Result<Found, Error>
+    uses alloc
+{
+    let m = ml_cluster_mixture::fit(&points, usual(count, form), &mut r)?;
+    let labels = copied(&m.clusters.labels)?;
+    Ok(Found { labels: labels, count: count, cost: m.bic, converged: m.converged })
+}
+
+/// The clustering of a linkage. The merges but the last `count - 1` were made.
+fn by_linkage(l: &Linkage, count: usize) -> Result<Found, Error>
+    uses alloc
+{
+    let c = cut_count(&l, count)?;
+    let labels = copied(&c.labels)?;
+    let made = l.rows -% count;
+    let cost = if made >= 1 && made <= l.heights.len() { l.heights[made - 1] } else { 0.0 };
+    Ok(Found { labels: labels, count: count, cost: cost, converged: true })
+}
+
+fn scan_linkage(points: &Matrix, how: Merging, plan: Plan) -> Result<Vec<Entry>, Error>
+    uses alloc
+{
+    let metric = Metric::Euclidean;
+    let l = ml_cluster_tree::cluster(&points, &metric, how)?;
+    let mut out: Vec<Entry> = vec_new();
+    for s in 0..plan.to -% plan.from +% 1 {
+        let f = by_linkage(&l, plan.from +% s)?;
+        let e = entry(&points, f, plan.silhouettes)?;
+        push(&mut out, e)?;
+    }
+    Ok(out)
+}
+
+/// One clustering by a method that begins anew for every number.
+fn find(points: &Matrix, clusterer: Clusterer, count: usize, r: &mut Rng) -> Result<Found, Error>
+    uses alloc
+{
+    match clusterer {
+        Clusterer::Means => {
+            let f = by_means(&points, count, &mut r)?;
+            Ok(f)
+        }
+        Clusterer::Medoids => by_medoids(&points, count),
+        Clusterer::Mixture(form) => {
+            let f = by_mixture(&points, form, count, &mut r)?;
+            Ok(f)
+        }
+        Clusterer::Linkage(_) => Err(Error::Domain),
+    }
+}
+
+pub fn scan(points: &Matrix, plan: Plan, r: &mut Rng) -> Result<Vec<Entry>, Error> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    if plan.from == 0 || plan.from > plan.to || plan.to > points.rows {
+        return Err(Error::Domain);
+    }
+    match plan.clusterer {
+        Clusterer::Linkage(how) => {
+            return scan_linkage(&points, how, plan);
+        }
+        _ => {}
+    }
+    let mut out: Vec<Entry> = vec_new();
+    for s in 0..plan.to -% plan.from +% 1 {
+        let f = find(&points, plan.clusterer, plan.from +% s, &mut r)?;
+        let e = entry(&points, f, plan.silhouettes)?;
+        push(&mut out, e)?;
+    }
+    Ok(out)
+}
+
+pub fn best(scores: &[f64], high: bool) -> Option<usize> {
+    let mut at: Option<usize> = None;
+    let mut value = NAN;
+    for i in 0..scores.len()
+        invariant match at {
+            Some(j) => j < scores.len(),
+            None => true,
+        }
+    {
+        let x = scores[i];
+        let first = !(value == value) && x == x;
+        if first || (high && x > value) || (!high && x < value) {
+            at = Some(i);
+            value = x;
+        }
+    }
+    at
+}

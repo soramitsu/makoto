@@ -1,0 +1,677 @@
+mod cases_batches_a;
+mod cases_batches_b;
+mod cases_batches_c;
+mod cases_batches_d;
+mod cases_batches_e;
+mod cases_batches_f;
+mod cases_batches_g;
+mod cases_exact;
+mod cases_land;
+mod cases_local;
+mod cases_look;
+mod cases_machine;
+mod cases_region;
+mod cases_script;
+mod cases_speed;
+mod cases_width;
+mod learn_failure;
+mod learn_minimize;
+mod learn_minimize_big_shared;
+mod learn_minimize_block;
+mod learn_minimize_block_consider;
+mod learn_minimize_block_costs;
+mod learn_minimize_block_cycles;
+mod learn_minimize_block_delayed;
+mod learn_minimize_block_early;
+mod learn_minimize_block_model;
+mod learn_minimize_block_number;
+mod learn_minimize_block_order;
+mod learn_minimize_block_projection;
+mod learn_minimize_block_regroup;
+mod learn_minimize_block_strategy;
+mod learn_minimize_block_table;
+mod learn_minimize_block_visited;
+mod learn_minimize_block_walsh;
+mod learn_minimize_neighbor;
+mod learn_minimize_proposal;
+mod learn_minimize_regions;
+mod learn_minimize_regions_path;
+mod learn_minimize_regions_profile;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_real;
+mod ml_set;
+mod ml_text;
+mod ml_vec;
+
+use cases_batches_a::batches_a_tests;
+use cases_batches_b::batches_b_tests;
+use cases_batches_c::batches_c_tests;
+use cases_batches_d::batches_d_tests;
+use cases_batches_e::batches_e_tests;
+use cases_batches_f::batches_f_tests;
+use cases_batches_g::batches_g_tests;
+use cases_exact::exact_tests;
+use cases_local::local_tests;
+use cases_machine::{Listed, Machine, Task, chained, chained_word, field, machine, words};
+use cases_region::region_tests;
+use cases_speed::rush;
+use cases_width::width_tests;
+use learn_failure::{Failure, cloned, join, plain, put};
+use learn_minimize::{Minimum, minimize, minimize_pool};
+use learn_minimize_big_shared::Stop;
+use learn_minimize_block_model::Surrogate;
+use learn_minimize_neighbor::predict;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file};
+use ml_text::{Span, equal, inside, split};
+
+/// Run the ported unit tests. With a directory as argument 1, which `run_tests.py` puts at
+/// `target/test-output` of this package, also run the cases that the Rust harness recorded.
+///
+/// With `--trace` there, a file of cases as argument 2 and a name as argument 3, only run that
+/// case and print the value of every call and the digest after it, as the harness does for `trace`.
+/// With `--time`, a file and a count, run each workload of the speed comparison that often, with its
+/// costs in native code. With the name of a workload as argument 4 run only that one.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(f) => {
+            print_str("stopped by an error: ");
+            print_bytes(&f.text);
+            println();
+            status(f.kind)
+        }
+    }
+}
+
+/// An argument of the program, empty if there is none.
+fn given(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    let a = argument(i);
+    match a {
+        Ok(v) => v,
+        Err(_) => vec_new(),
+    }
+}
+
+fn contents(path: &[u8]) -> Result<Vec<u8>, Failure>
+    uses fs, alloc
+{
+    let file = read_file(&path);
+    match file {
+        Ok(text) => Ok(text),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    let first = given(1);
+    let trace: bool = equal(&first, "--trace");
+    let time: bool = equal(&first, "--time");
+    if trace || time {
+        let path = given(2);
+        let last = given(3);
+        let text = contents(&path)?;
+        let plan = Plan { only: last, name: given(4), trace: trace, time: time };
+        return replay(&mut r, &text, &plan);
+    }
+    exact_tests(&mut r, true)?;
+    width_tests(&mut r, true)?;
+    region_tests(&mut r, true)?;
+    local_tests(&mut r, true)?;
+    batches_a_tests(&mut r, true)?;
+    batches_b_tests(&mut r, true)?;
+    batches_c_tests(&mut r, true)?;
+    batches_d_tests(&mut r, true)?;
+    batches_e_tests(&mut r, true)?;
+    batches_f_tests(&mut r, true)?;
+    batches_g_tests(&mut r, true)?;
+    if first.len() > 0 {
+        let mut path: Vec<u8> = vec_new();
+        join(&mut path, &first)?;
+        join(&mut path, "/../../cases/cases.txt")?;
+        let text = contents(&path)?;
+        let plan = Plan { only: vec_new(), name: vec_new(), trace: false, time: false };
+        replay(&mut r, &text, &plan)?;
+    }
+    Ok(())
+}
+
+/// Which cases to run and what to print.
+struct Plan {
+    /// The case to trace, or how often to run each workload.
+    only: Vec<u8>,
+    /// The workload to run, or nothing for all of them.
+    name: Vec<u8>,
+    trace: bool,
+    time: bool,
+}
+
+// Reading the recorded cases.
+
+fn digit(b: u8) -> u128 {
+    if 48 <= b && b <= 57 {
+        (b - 48) as u128
+    } else if 97 <= b && b <= 102 {
+        (b - 87) as u128
+    } else {
+        0
+    }
+}
+
+/// A hexadecimal number.
+fn number(s: &[u8]) -> u128 {
+    let mut n: u128 = 0;
+    for i in 0..s.len() {
+        n = n *% 16 +% digit(s[i]);
+    }
+    n
+}
+
+fn word_of(s: &[u8]) -> u64 {
+    number(&s) as% u64
+}
+
+fn index_of(s: &[u8]) -> usize {
+    word_of(&s) as usize
+}
+
+/// A number, or nothing for a star.
+fn maybe(s: &[u8]) -> Option<u128> {
+    if equal(&s, "*") { None } else { Some(number(&s)) }
+}
+
+/// The position of the star in `NUMBER*COUNT`, or the length without one.
+fn star(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    for i in 0..s.len() {
+        if s[i] == 42 {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// Append a number. With a star and a count it stands for that many.
+fn enter(out: &mut Vec<u128>, w: &[u8]) -> Result<(), Failure>
+    uses alloc
+{
+    let end: usize = star(&w);
+    let x: u128 = number(&w[0..end]);
+    let times: usize = if end < w.len() { index_of(&w[end..w.len()]) } else { 1 };
+    for _copy in 0..times {
+        put(&mut out, x)?;
+    }
+    Ok(())
+}
+
+/// Append the numbers from field `from` on.
+fn numbers(out: &mut Vec<u128>, s: &[u8], f: &[Span], from: usize) -> Result<(), Failure>
+    uses alloc
+    requires inside(f@, s.len())
+{
+    for i in 0..f.len() {
+        if i >= from {
+            enter(&mut out, &s[f[i].start..f[i].end])?;
+        }
+    }
+    Ok(())
+}
+
+/// What the harness recorded of a run.
+struct Want {
+    failed: bool,
+    text: Vec<u8>,
+    value: u128,
+    index: Option<u128>,
+    evaluations: usize,
+    stop: Vec<u8>,
+    input: u64,
+    seen: u64,
+    guess: u128,
+    calls: usize,
+    chain: u64,
+}
+
+fn blank() -> Want {
+    Want {
+        failed: false,
+        text: vec_new(),
+        value: 0,
+        index: None,
+        evaluations: 0,
+        stop: vec_new(),
+        input: 0,
+        seen: 0,
+        guess: 0,
+        calls: 0,
+        chain: 0,
+    }
+}
+
+/// A recorded case.
+struct Case {
+    name: Vec<u8>,
+    pool: bool,
+    code: Vec<u8>,
+    consts: Vec<u128>,
+    playing: bool,
+    values: Vec<u128>,
+    fail: Vec<u8>,
+    spans: Vec<u128>,
+    rows: Vec<Vec<u128>>,
+    budget: usize,
+    at_most: Option<u128>,
+    want: Want,
+}
+
+fn fresh() -> Case {
+    Case {
+        name: vec_new(),
+        pool: false,
+        code: vec_new(),
+        consts: vec_new(),
+        playing: false,
+        values: vec_new(),
+        fail: vec_new(),
+        spans: vec_new(),
+        rows: vec_new(),
+        budget: 0,
+        at_most: None,
+        want: blank(),
+    }
+}
+
+fn copy_of(s: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    join(&mut out, &s)?;
+    Ok(out)
+}
+
+/// The part of a line after its first word and a space.
+fn tail(s: &[u8], from: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if from < s.len() { copy_of(&s[from..s.len()]) } else { copy_of("") }
+}
+
+/// Read a line about the inputs. False if it is not one.
+fn read_input(c: &mut Case, s: &[u8], f: &[Span], key: &[u8]) -> Result<bool, Failure>
+    uses alloc
+    requires inside(f@, s.len())
+{
+    let a: Span = field(&s, &f, 1);
+    let b: Span = field(&s, &f, 2);
+    if equal(&key, "case") {
+        c.name = copy_of(&s[a.start..a.end])?;
+        c.pool = equal(&s[b.start..b.end], "pool");
+    } else if equal(&key, "code") {
+        c.code = tail(&s, 5)?;
+    } else if equal(&key, "const") {
+        numbers(&mut c.consts, &s, &f, 1)?;
+    } else if equal(&key, "play") {
+        c.playing = true;
+        numbers(&mut c.values, &s, &f, 1)?;
+    } else if equal(&key, "fail") {
+        c.fail = tail(&s, 5)?;
+    } else if equal(&key, "spans") {
+        // How often the list that follows is repeated.
+        for _time in 0..index_of(&s[a.start..a.end]) {
+            numbers(&mut c.spans, &s, &f, 2)?;
+        }
+    } else if equal(&key, "row") {
+        let mut row: Vec<u128> = vec_new();
+        numbers(&mut row, &s, &f, 1)?;
+        put(&mut c.rows, row)?;
+    } else if equal(&key, "limits") {
+        c.budget = index_of(&s[a.start..a.end]);
+        c.at_most = maybe(&s[b.start..b.end]);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Read a line about the result.
+fn read_result(w: &mut Want, s: &[u8], f: &[Span], key: &[u8]) -> Result<(), Failure>
+    uses alloc
+    requires inside(f@, s.len())
+{
+    let a: Span = field(&s, &f, 1);
+    let b: Span = field(&s, &f, 2);
+    let d: Span = field(&s, &f, 3);
+    let e: Span = field(&s, &f, 4);
+    if equal(&key, "err") {
+        w.failed = true;
+        w.text = tail(&s, 4)?;
+    } else if equal(&key, "ok") {
+        w.value = number(&s[a.start..a.end]);
+        w.index = maybe(&s[b.start..b.end]);
+        w.evaluations = index_of(&s[d.start..d.end]);
+        w.stop = copy_of(&s[e.start..e.end])?;
+        let g: Span = field(&s, &f, 5);
+        w.input = word_of(&s[g.start..g.end]);
+        let h: Span = field(&s, &f, 6);
+        w.seen = word_of(&s[h.start..h.end]);
+        let i: Span = field(&s, &f, 7);
+        w.guess = number(&s[i.start..i.end]);
+    } else if equal(&key, "calls") {
+        w.calls = index_of(&s[a.start..a.end]);
+        w.chain = word_of(&s[b.start..b.end]);
+    } else {
+        return Err(plain(Error::Format(0)));
+    }
+    Ok(())
+}
+
+/// Read one line. True at the end of a case.
+fn read_line(c: &mut Case, s: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    let f = words(&s)?;
+    let k: Span = field(&s, &f, 0);
+    if equal(&s[k.start..k.end], "end") {
+        return Ok(true);
+    }
+    let known = read_input(&mut c, &s, &f, &s[k.start..k.end])?;
+    if !known {
+        read_result(&mut c.want, &s, &f, &s[k.start..k.end])?;
+    }
+    Ok(false)
+}
+
+/// How many cases of each kind ran, and how many agreed in every part.
+struct Tally {
+    boxes: usize,
+    pools: usize,
+    /// How many of them are searches of a Rust unit test.
+    played: usize,
+    agreed: usize,
+    calls: usize,
+}
+
+/// Run every case of a file and compare it with the record.
+fn replay(r: &mut Report, text: &[u8], plan: &Plan) -> Result<(), Failure>
+    uses io, alloc
+{
+    let lines = split(&text, 10);
+    let spans: Vec<Span> = match lines {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut c: Case = fresh();
+    let mut t: Tally = Tally { boxes: 0, pools: 0, played: 0, agreed: 0, calls: 0 };
+    for i in 0..spans.len()
+        invariant inside(spans@, text.len())
+    {
+        let l: Span = field(&text, &spans, i);
+        if l.start < l.end {
+            let ended = read_line(&mut c, &text[l.start..l.end])?;
+            if ended {
+                pass(&c, &mut t, &plan)?;
+                c = fresh();
+            }
+        }
+    }
+    if plan.trace || plan.time {
+        return Ok(());
+    }
+    let mut b = Buffer::new();
+    b.text("recorded searches: ");
+    b.uint(t.boxes as u64);
+    b.text(" over boxes and ");
+    b.uint(t.pools as u64);
+    b.text(" over rows, ");
+    b.uint(t.played as u64);
+    b.text(" of them from the Rust unit tests. ");
+    b.uint(t.agreed as u64);
+    b.text(" agree. They made ");
+    b.uint(t.calls as u64);
+    b.text(" measurements.\n");
+    print_bytes(&b.data);
+    r.expect("every recorded case agrees", t.agreed == t.boxes +% t.pools);
+    r.expect("there are recorded cases", t.boxes > 500 && t.pools > 100);
+    Ok(())
+}
+
+/// Run a case as the plan says.
+fn pass(c: &Case, t: &mut Tally, plan: &Plan) -> Result<(), Failure>
+    uses io, alloc
+{
+    if plan.trace {
+        if equal(&c.name, &plan.only) {
+            judge(&c, &mut t, true)?;
+        }
+        return Ok(());
+    }
+    if plan.time {
+        if c.name.len() > 6 && equal(&c.name[0..6], "speed_") {
+            if plan.name.len() == 0 || equal(&c.name, &plan.name) {
+                hurry(&c, count(&plan.only))?;
+            }
+        }
+        return Ok(());
+    }
+    judge(&c, &mut t, false)
+}
+
+/// Run a workload `n` times.
+fn hurry(c: &Case, n: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut same: bool = true;
+    for _run in 0..n {
+        let end = rush(&c.name, &c.spans, &c.rows, c.budget)?;
+        same = same && end.value == c.want.value && summary(&end.model) == c.want.seen;
+    }
+    print_bytes(&c.name);
+    if same {
+        print_str(": every log equals the record\n");
+    } else {
+        print_str(": a log differs\n");
+    }
+    Ok(())
+}
+
+/// A decimal number below a million.
+fn count(s: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..s.len() {
+        if n < 100000 && 48 <= s[i] && s[i] <= 57 {
+            n = n * 10 + ((s[i] - 48) as usize);
+        }
+    }
+    n
+}
+
+fn stop_name(s: Stop, name: &[u8]) -> bool {
+    match s {
+        Stop::Target => equal(&name, "target"),
+        Stop::LowerBound => equal(&name, "lowerbound"),
+        Stop::Exhausted => equal(&name, "exhausted"),
+        Stop::Budget => equal(&name, "budget"),
+    }
+}
+
+fn chained_number(chain: u64, x: u128) -> u64 {
+    chained_word(chained_word(chain, x as% u64), (x >> 64) as u64)
+}
+
+/// The digest of a log.
+fn summary(m: &Surrogate) -> u64 {
+    let mut d: u64 = chained(0, &m.spans);
+    for i in 0..m.observations.len() {
+        d = chained_number(chained(d, &m.observations[i].input), m.observations[i].value);
+        let index: u64 = match m.observations[i].index {
+            Some(k) => 8 +% (k as u64),
+            None => 7,
+        };
+        d = chained_word(d, index);
+    }
+    d
+}
+
+/// `(a + b) / 2` without overflow, element by element.
+fn between(a: &[u128], b: &[u128]) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u128> = vec_new();
+    for i in 0..a.len() {
+        if i < b.len() {
+            put(&mut out, (a[i] & b[i]) +% ((a[i] ^ b[i]) >> 1))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The prediction halfway between the winner and the last point.
+fn guess(m: &Minimum) -> Result<Option<u128>, Failure>
+    uses alloc
+{
+    let n: usize = m.model.observations.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    let x = between(&m.input, &m.model.observations[n - 1].input)?;
+    let none: Vec<u128> = vec_new();
+    if predict(&m.model, &none) != None {
+        return Ok(None);
+    }
+    Ok(predict(&m.model, &x))
+}
+
+/// Whether a result and its calls equal the record.
+fn agrees(end: &Result<Minimum, Failure>, m: &Machine, w: &Want) -> Result<bool, Failure>
+    uses alloc
+{
+    let calls: bool = m.calls == w.calls && m.chain == w.chain;
+    let outcome: bool = match end {
+        Err(f) => w.failed && equal(&f.text, &w.text),
+        Ok(x) => {
+            let g = guess(&x)?;
+            let index: Option<u128> = match x.index {
+                Some(i) => Some(i as u128),
+                None => None,
+            };
+            !w.failed
+                && x.value == w.value
+                && index == w.index
+                && x.evaluations == w.evaluations
+                && stop_name(x.stop, &w.stop)
+                && chained(0, &x.input) == w.input
+                && summary(&x.model) == w.seen
+                && g == Some(w.guess)
+        }
+    };
+    Ok(calls && outcome)
+}
+
+fn complain(c: &Case, end: &Result<Minimum, Failure>, m: &Machine)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("case ");
+    b.text(&c.name);
+    b.text(" differs: ");
+    b.uint(m.calls as u64);
+    b.text(" calls instead of ");
+    b.uint(c.want.calls as u64);
+    if m.chain != c.want.chain {
+        b.text(", other inputs or values");
+    }
+    match end {
+        Err(f) => {
+            b.text(", failed with: ");
+            b.text(&f.text);
+        }
+        Ok(x) => {
+            b.text(", evaluations ");
+            b.uint(x.evaluations as u64);
+        }
+    }
+    b.text("\n");
+    print_bytes(&b.data);
+}
+
+fn copied_rows(s: &[Vec<u128>]) -> Result<Vec<Vec<u128>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u128>> = vec_new();
+    for i in 0..s.len() {
+        let x = cloned(&s[i])?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// The machine that a search leaves behind.
+fn left(m: Option<Machine>) -> Result<Machine, Failure> {
+    match m {
+        Some(v) => Ok(v),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn judge(c: &Case, t: &mut Tally, loud: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut m = machine(&c.code)?;
+    m.consts = cloned(&c.consts)?;
+    m.playing = c.playing;
+    m.values = cloned(&c.values)?;
+    m.fail = copy_of(&c.fail)?;
+    m.loud = loud;
+    if c.playing {
+        t.played = t.played +% 1;
+    }
+    if c.pool {
+        t.pools = t.pools +% 1;
+        m.rows = copied_rows(&c.rows)?;
+        let mut o: Listed = Listed { m: Some(m) };
+        let end = minimize_pool(&c.rows, c.budget, c.at_most, &mut o);
+        let after = mem_replace(&mut o.m, None);
+        let used = left(after)?;
+        tally(&c, &end, &used, &mut t)
+    } else {
+        t.boxes = t.boxes +% 1;
+        m.spans = cloned(&c.spans)?;
+        let mut o: Task = Task { m: Some(m) };
+        let end = minimize(&c.spans, c.budget, c.at_most, &mut o);
+        let after = mem_replace(&mut o.m, None);
+        let used = left(after)?;
+        tally(&c, &end, &used, &mut t)
+    }
+}
+
+fn tally(c: &Case, end: &Result<Minimum, Failure>, m: &Machine, t: &mut Tally) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let same = agrees(&end, &m, &c.want)?;
+    if same {
+        t.agreed = t.agreed +% 1;
+    } else {
+        complain(&c, &end, &m);
+    }
+    t.calls = t.calls +% m.calls;
+    Ok(())
+}

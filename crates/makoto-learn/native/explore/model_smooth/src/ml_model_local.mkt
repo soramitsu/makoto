@@ -1,0 +1,504 @@
+use ml_exp::exp2;
+use ml_model_choice::{around, factor, generalized};
+use ml_model_local_tree::{Tree, build, sums};
+use ml_model_local_window::{Fit, Window, from_sums, from_window};
+use ml_model_points::{Points, prepare};
+use ml_model_tune::{Found, Range, Smoother, Trial, least, reach};
+use ml_real::{INFINITY, NAN, ldexp};
+use ml_vec::{copied, filled};
+
+/// The logarithm of a bandwidth that stands for infinity, in units in which the range of the
+/// predictors is 1/2 to 1.
+const HIGH: f64 = 5.0;
+const LOW: f64 = -70.0;
+
+/// Windows of up to this many predictors are visited one by one.
+const FEW: usize = 128;
+
+pub fn defaults() -> Options {
+    Options { degree: 1, kernel: LocalKernel::Epanechnikov, width: Width::LeaveOneOut }
+}
+
+fn power_of(kernel: LocalKernel) -> usize {
+    match kernel {
+        LocalKernel::Epanechnikov => 1,
+        LocalKernel::Biweight => 2,
+    }
+}
+
+/// The windows of one bandwidth: where the kernel ends, the unit of distances and their ratio.
+#[derive(Copy)]
+struct Shape {
+    reach: f64,
+    scale: f64,
+    ratio: f64,
+    power: usize,
+}
+
+/// `range` is that of the predictors. The unit of distances is at most twice that, so that they
+/// do not all become small beside 1 for a wide window.
+fn shape(h: f64, range: f64, kernel: LocalKernel) -> Shape {
+    let most = 2.0 * range;
+    let scale = if h < most { h } else { most };
+    Shape { reach: h, scale: scale, ratio: scale / h, power: power_of(kernel) }
+}
+
+fn about(s: Shape, x: f64) -> Window {
+    Window { at: x, scale: s.scale, ratio: s.ratio, power: s.power }
+}
+
+/// The first position inside the window about `x`, or the first one beyond it. The distances are
+/// compared and not the predictors with `x - reach`, whose rounding would lose a predictor beside
+/// the end of the window where the distances are small next to the predictors themselves.
+fn first(xs: &[f64], x: f64, reach: f64, beyond: bool) -> usize
+    ensures result <= xs.len()
+{
+    let mut low: usize = 0;
+    let mut high = xs.len();
+    while low < high
+        invariant low <= high && high <= xs.len()
+        decreases high - low
+    {
+        let middle = low + (high - low) / 2;
+        let before = if beyond { xs[middle] - x < reach } else { !(x - xs[middle] < reach) };
+        if before {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// The fit at `x`. Windows of more than `FEW` predictors use the tree.
+fn local(xs: &[f64], ws: &[f64], ys: &[f64], tree: &Tree, x: f64, s: Shape, degree: usize) -> Fit {
+    let from = first(&xs, x, s.reach, false);
+    let end = first(&xs, x, s.reach, true);
+    let v = about(s, x);
+    if from > end || ws.len() != xs.len() || ys.len() != xs.len() {
+        return from_window(&xs[0..0], &xs[0..0], &xs[0..0], v, degree);
+    }
+    if end - from > FEW && tree.count == xs.len() {
+        let f = from_sums(sums(&tree, &xs, &ws, &ys, from, end, x, s.scale), v, degree);
+        if f.sound {
+            return f;
+        }
+    }
+    from_window(&xs[from..end], &ws[from..end], &ys[from..end], v, degree)
+}
+
+/// A bandwidth that was chosen.
+#[derive(Copy)]
+struct Chosen {
+    h: f64,
+    trials: usize,
+    edge: bool,
+}
+
+struct Workshop {
+    points: Points,
+    tree: Tree,
+    range: f64,
+    degree: usize,
+    kernel: LocalKernel,
+    /// Leave one out in place of the generalized score.
+    delete: bool,
+}
+
+/// The sums over the rows of some predictors.
+#[derive(Copy)]
+struct Tally {
+    rows: usize,
+    freedom: f64,
+    squares: f64,
+    deleted: f64,
+    /// The sum of `w` times the squared error of the value over the residual variance.
+    spread: f64,
+    lowered: usize,
+}
+
+fn nothing() -> Tally {
+    Tally { rows: 0, freedom: 0.0, squares: 0.0, deleted: 0.0, spread: 0.0, lowered: 0 }
+}
+
+/// Add the rows from `a` to `b` with the fit at their predictor.
+fn tallied(t: Tally, ys: &[f64], ws: &[f64], a: usize, b: usize, f: Fit) -> Tally {
+    let mut s = t;
+    if a <= b && b <= ys.len() && ws.len() == ys.len() {
+        for j in a..b {
+            if ws[j] > 0.0 {
+                let h = ws[j] * f.leverage;
+                let r = ys[j] - f.value;
+                // A window without another predictor cannot tell what the others say.
+                let d = if 1.0 - h > 1e-9 { r / (1.0 - h) } else { INFINITY };
+                s.rows = s.rows +% 1;
+                s.freedom = s.freedom + h;
+                s.squares = s.squares + ws[j] * r * r;
+                s.deleted = s.deleted + ws[j] * d * d;
+                s.spread = s.spread + ws[j] * f.spread;
+            }
+        }
+    }
+    s
+}
+
+/// The bandwidth with the logarithm `z`, in the units of the predictors.
+fn width_of(z: f64, p: &Points) -> f64 {
+    if z >= HIGH { INFINITY } else { ldexp(exp2(z), p.x_scale) }
+}
+
+fn fit_at(w: &Workshop, x: f64, s: Shape) -> Fit {
+    local(&w.points.xs, &w.points.sums, &w.points.means, &w.tree, x, s, w.degree)
+}
+
+impl Smoother for Workshop {
+    fn attempt(&mut self, z: f64) -> Trial {
+        let window = shape(width_of(z, &self.points), self.range, self.kernel);
+        let m = self.points.xs.len();
+        let size = if m < SAMPLE { m } else { SAMPLE };
+        let mut t = nothing();
+        for i in 0..size {
+            let k = place_of(i, m);
+            if k < self.points.xs.len() && k + 1 < self.points.start.len() {
+                let f = fit_at(&self, self.points.xs[k], window);
+                t = tallied(
+                    t,
+                    &self.points.ys,
+                    &self.points.ws,
+                    self.points.start[k],
+                    self.points.start[k + 1],
+                    f,
+                );
+            }
+        }
+        let share = self.points.used as% f64 / (t.rows as% f64);
+        let p = share * t.freedom;
+        let score = if self.delete {
+            t.deleted / (t.rows as% f64)
+        } else {
+            generalized(self.points.used, p, share * t.squares)
+        };
+        Trial { freedom: p, score: score }
+    }
+}
+
+/// The predictor number `i` of the sample.
+fn place_of(i: usize, m: usize) -> usize {
+    if m < SAMPLE {
+        return i;
+    }
+    let k = (i as u128) * (m as u128) / (SAMPLE as u128);
+    if k < m as u128 { k as usize } else { 0 }
+}
+
+fn chosen(p: &Points, f: Found) -> Chosen {
+    Chosen { h: width_of(f.z, &p), trials: f.trials, edge: f.edge }
+}
+
+fn searched(w: &mut Workshop, width: Width) -> Result<Chosen, Error>
+    uses alloc
+{
+    let least_freedom = w.degree as% f64 + 1.0;
+    let most = w.points.supported as% f64;
+    let r = Range {
+        start: -2.0,
+        step: 0.25,
+        least_freedom: least_freedom + 0.001,
+        most_freedom: least_freedom + 0.95 * (most - least_freedom),
+        low: LOW,
+        high: HIGH,
+    };
+    match width {
+        Width::Fixed(h) => {
+            if !(h > 0.0) {
+                return Err(Error::Domain);
+            }
+            Ok(Chosen { h: h, trials: 1, edge: false })
+        }
+        Width::Freedom(p) => {
+            if !(p > least_freedom && p < most) {
+                return Err(Error::Domain);
+            }
+            let f = reach(&mut w, r, p);
+            Ok(chosen(&w.points, f))
+        }
+        _ => {
+            if !(most > least_freedom) {
+                return Ok(Chosen { h: INFINITY, trials: 1, edge: true });
+            }
+            let f = least(&mut w, r)?;
+            Ok(chosen(&w.points, f))
+        }
+    }
+}
+
+/// Fill the numbers of the rows and of the predictors, which stay in the units of `Points`.
+fn evaluate(
+    w: &Workshop,
+    window: Shape,
+    values: &mut [f64],
+    slopes: &mut [f64],
+    errors: &mut [f64],
+    fitted: &mut [f64],
+    residuals: &mut [f64],
+    leverages: &mut [f64],
+) -> Tally
+    ensures values.len() == old(values).len()
+    ensures slopes.len() == old(slopes).len()
+    ensures errors.len() == old(errors).len()
+    ensures fitted.len() == old(fitted).len()
+    ensures residuals.len() == old(residuals).len()
+    ensures leverages.len() == old(leverages).len()
+{
+    let mut t = nothing();
+    for k in 0..w.points.xs.len()
+        invariant values.len() == old(values).len()
+        invariant slopes.len() == old(slopes).len()
+        invariant errors.len() == old(errors).len()
+        invariant fitted.len() == old(fitted).len()
+        invariant residuals.len() == old(residuals).len()
+        invariant leverages.len() == old(leverages).len()
+    {
+        if k >= values.len() || k >= slopes.len() || k >= errors.len() {
+            break;
+        }
+        if k + 1 >= w.points.start.len() {
+            break;
+        }
+        let f = fit_at(&w, w.points.xs[k], window);
+        values[k] = f.value;
+        slopes[k] = f.slope;
+        errors[k] = f.spread;
+        if f.degree < w.degree || !(f.value == f.value) {
+            t.lowered = t.lowered +% 1;
+        }
+        let (a, b) = (w.points.start[k], w.points.start[k + 1]);
+        t = tallied(t, &w.points.ys, &w.points.ws, a, b, f);
+        rows(&w.points, a, b, f, &mut fitted, &mut residuals, &mut leverages);
+    }
+    t
+}
+
+fn rows(
+    p: &Points,
+    a: usize,
+    b: usize,
+    f: Fit,
+    fitted: &mut [f64],
+    residuals: &mut [f64],
+    leverages: &mut [f64],
+)
+    ensures fitted.len() == old(fitted).len()
+    ensures residuals.len() == old(residuals).len()
+    ensures leverages.len() == old(leverages).len()
+{
+    if a <= b {
+        for j in a..b
+            invariant fitted.len() == old(fitted).len()
+            invariant residuals.len() == old(residuals).len()
+            invariant leverages.len() == old(leverages).len()
+        {
+            if j < p.order.len() && j < p.ys.len() && j < p.ws.len() {
+                let row = p.order[j];
+                if row < fitted.len() && row < residuals.len() && row < leverages.len() {
+                    fitted[row] = ldexp(f.value + p.centre, p.y_scale);
+                    residuals[row] = ldexp(p.ys[j] - f.value, p.y_scale);
+                    leverages[row] = p.ws[j] * f.leverage;
+                }
+            }
+        }
+    }
+}
+
+fn statistics(p: &Points, t: Tally, found: Chosen) -> Statistics {
+    let n = p.used as% f64;
+    let y2 = 2 *% p.y_scale +% p.w_scale;
+    let left = n - 2.0 * t.freedom + t.spread;
+    let none = !(left > 1e-12 * n);
+    let squares = ldexp(t.squares, y2);
+    Statistics {
+        observations: p.used,
+        distinct: p.supported,
+        bandwidth: found.h,
+        freedom: t.freedom,
+        residual_freedom: if none { 0.0 } else { left },
+        residual_squares: squares,
+        variance: if none { NAN } else { squares / left },
+        generalized: generalized(p.used, t.freedom, squares),
+        leave_one_out: ldexp(t.deleted / n, y2),
+        lowered: t.lowered,
+        trials: found.trials,
+        edge: found.edge,
+    }
+}
+
+/// `x[i] = (x[i] + add) 2^scale`.
+fn rescale(x: &mut [f64], add: f64, scale: i32)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = ldexp(x[i] + add, scale);
+    }
+}
+
+fn root(x: f64) -> f64 {
+    if x > 0.0 { f64_sqrt(x) } else { if x == x { 0.0 } else { x } }
+}
+
+/// The variances over the residual variance to standard errors.
+fn to_errors(x: &mut [f64], sigma: f64, scale: i32)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = sigma * root(ldexp(x[i], scale));
+    }
+}
+
+fn divide(x: &mut [f64], by_h: f64, scale: i32)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = ldexp(x[i], scale) / by_h;
+    }
+}
+
+/// The curve with the bandwidth that was found.
+fn finished(w: Workshop, found: Chosen, n: usize) -> Result<Local, Error>
+    uses alloc
+{
+    let mut v = w;
+    let m = v.points.xs.len();
+    let window = shape(found.h, v.range, v.kernel);
+    let mut values = filled(m, 0.0)?;
+    let mut slopes = filled(m, 0.0)?;
+    let mut errors = filled(m, 0.0)?;
+    let mut fitted = filled(n, 0.0)?;
+    let mut residuals = filled(n, 0.0)?;
+    let mut leverages = filled(n, 0.0)?;
+    let t = evaluate(
+        &v,
+        window,
+        &mut values,
+        &mut slopes,
+        &mut errors,
+        &mut fitted,
+        &mut residuals,
+        &mut leverages,
+    );
+    let s = statistics(&v.points, t, found);
+    rescale(&mut values, v.points.centre, v.points.y_scale);
+    divide(&mut slopes, window.scale, v.points.y_scale);
+    to_errors(&mut errors, f64_sqrt(s.variance), 0 -% v.points.w_scale);
+    let mut means = copied(&v.points.means)?;
+    rescale(&mut means, v.points.centre, v.points.y_scale);
+    let mut weights = copied(&v.points.sums)?;
+    rescale(&mut weights, 0.0, v.points.w_scale);
+    let xs = mem_replace(&mut v.points.xs, vec_new());
+    Ok(
+        Local {
+            xs: xs,
+            values: values,
+            slopes: slopes,
+            errors: errors,
+            means: means,
+            weights: weights,
+            degree: v.degree,
+            kernel: v.kernel,
+            fitted: fitted,
+            residuals: residuals,
+            leverages: leverages,
+            statistics: s,
+        },
+    )
+}
+
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], o: &Options) -> Result<Local, Error> {
+    let c = fitted_curve(&xs, &ys, &weights, &o)?;
+    let n = xs.len();
+    if c.fitted.len() != n || c.residuals.len() != n || c.leverages.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn fitted_curve(xs: &[f64], ys: &[f64], weights: &[f64], o: &Options) -> Result<Local, Error>
+    uses alloc
+{
+    if o.degree > 2 {
+        return Err(Error::Domain);
+    }
+    let p = prepare(&xs, &ys, &weights)?;
+    let tree = build(&p.xs, &p.sums, &p.means)?;
+    let delete = match o.width {
+        Width::LeaveOneOut => true,
+        _ => false,
+    };
+    let m = p.xs.len();
+    if m < 2 {
+        return Err(Error::Domain);
+    }
+    let range = p.xs[m - 1] - p.xs[0];
+    let mut w = Workshop {
+        points: p,
+        tree: tree,
+        range: range,
+        degree: o.degree,
+        kernel: o.kernel,
+        delete: delete,
+    };
+    let found = searched(&mut w, o.width)?;
+    finished(w, found, xs.len())
+}
+
+fn nowhere() -> Place {
+    Place { value: NAN, slope: NAN, bend: NAN, error: NAN, slope_error: NAN }
+}
+
+pub fn at(c: &Local, x: f64) -> Place {
+    let m = c.xs.len();
+    if m == 0 || c.means.len() != m || c.weights.len() != m || !(x == x) {
+        return nowhere();
+    }
+    let s = shape(c.statistics.bandwidth, c.xs[m - 1] - c.xs[0], c.kernel);
+    let f = visited(&c.xs, &c.weights, &c.means, x, s, c.degree);
+    Place {
+        value: f.value,
+        slope: f.slope / s.scale,
+        bend: f.bend / s.scale / s.scale,
+        error: f64_sqrt(c.statistics.variance) * root(f.spread),
+        slope_error: NAN,
+    }
+}
+
+/// The fit from the observations of the window, one after the other.
+fn visited(xs: &[f64], ws: &[f64], ys: &[f64], x: f64, s: Shape, degree: usize) -> Fit {
+    let from = first(&xs, x, s.reach, false);
+    let end = first(&xs, x, s.reach, true);
+    let v = about(s, x);
+    if from > end || ws.len() != xs.len() || ys.len() != xs.len() {
+        return from_window(&xs[0..0], &xs[0..0], &xs[0..0], v, degree);
+    }
+    from_window(&xs[from..end], &ws[from..end], &ys[from..end], v, degree)
+}
+
+pub fn band(c: &Local, xs: &[f64], level: f64) -> Result<Band, Error> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut values = filled(xs.len(), 0.0)?;
+    let mut errors = filled(xs.len(), 0.0)?;
+    evaluate_at(&c, &xs, &mut values, &mut errors);
+    around(values, &errors, factor(level, c.statistics.residual_freedom))
+}
+
+fn evaluate_at(c: &Local, xs: &[f64], values: &mut [f64], errors: &mut [f64])
+    requires values.len() == xs.len() && errors.len() == xs.len()
+    ensures values.len() == old(values).len()
+    ensures errors.len() == old(errors).len()
+{
+    for i in 0..xs.len() {
+        let p = at(&c, xs[i]);
+        values[i] = p.value;
+        errors[i] = p.error;
+    }
+}

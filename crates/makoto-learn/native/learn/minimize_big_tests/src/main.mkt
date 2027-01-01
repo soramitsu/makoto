@@ -1,0 +1,699 @@
+mod cases_machine;
+mod cases_models;
+mod cases_units;
+mod learn_failure;
+mod learn_minimize_big;
+mod learn_minimize_big_bowl;
+mod learn_minimize_big_curve;
+mod learn_minimize_big_envelope;
+mod learn_minimize_big_int;
+mod learn_minimize_big_joint;
+mod learn_minimize_big_knots;
+mod learn_minimize_big_line;
+mod learn_minimize_big_lines;
+mod learn_minimize_big_newton;
+mod learn_minimize_big_path;
+mod learn_minimize_big_planes;
+mod learn_minimize_big_pool;
+mod learn_minimize_big_run;
+mod learn_minimize_big_shared;
+mod learn_minimize_big_solve;
+mod learn_minimize_big_system;
+mod learn_minimize_big_table;
+mod learn_minimize_big_types;
+mod learn_minimize_big_wander;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_set;
+mod ml_text;
+mod ml_vec;
+
+use cases_machine::{Listed, Machine, Task, chained, field, low_word, machine, summary, words};
+use cases_models::{MODELS, model};
+use cases_units::{UNITS, unit, workload};
+use learn_failure::{Failure, join, plain, put};
+use learn_minimize_big::{Search, minimize, run};
+use learn_minimize_big_int::nth;
+use learn_minimize_big_pool::{Candidates, minimize_pool};
+use learn_minimize_big_shared::Stop;
+use learn_minimize_big_types::{Bound, Minimum, Observation};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file};
+use ml_text::{Span, equal, inside, split};
+
+/// Run the ported unit tests. With a directory as argument 1, which `run_tests.py` puts at
+/// `target/test-output` of this package, also run the cases that the Rust harness recorded. With
+/// `--time` there and a count as argument 2, only run the workload of the speed comparison.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let first = argument(1);
+    let place: Vec<u8> = match first {
+        Ok(v) => v,
+        Err(_) => vec_new(),
+    };
+    if equal(&place, "--time") {
+        return timed();
+    }
+    let done = all(&mut r, &place);
+    match done {
+        Ok(_) => r.finish(),
+        Err(f) => {
+            print_str("stopped by an error: ");
+            print_bytes(&f.text);
+            println();
+            status(f.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report, place: &[u8]) -> Result<(), Failure>
+    uses io, fs, alloc
+{
+    for i in 0..MODELS {
+        let ran = model(&mut r, i)?;
+        r.expect("the test exists", ran);
+    }
+    for i in 0..UNITS {
+        let ran = unit(&mut r, i)?;
+        r.expect("the test exists", ran);
+    }
+    if place.len() > 0 {
+        let mut path: Vec<u8> = vec_new();
+        join(&mut path, &place)?;
+        join(&mut path, "/../../cases/cases.txt")?;
+        let file = read_file(&path);
+        match file {
+            Ok(text) => {
+                replay(&mut r, &text)?;
+            }
+            Err(e) => {
+                return Err(plain(e));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Reading the recorded cases.
+
+fn digit(b: u8) -> BigInt {
+    if 48 <= b && b <= 57 {
+        (b - 48) as BigInt
+    } else if 97 <= b && b <= 102 {
+        (b - 87) as BigInt
+    } else {
+        0
+    }
+}
+
+/// A hexadecimal number after an optional sign.
+fn number(s: &[u8]) -> BigInt {
+    let mut all: BigInt = 0;
+    let mut part: BigInt = 0;
+    let mut held: u32 = 0;
+    for i in 0..s.len()
+        invariant held < 60
+    {
+        if s[i] != 45 {
+            part = part * 16 + digit(s[i]);
+            held = held + 4;
+            if held >= 60 {
+                all = (all << held) + part;
+                part = 0;
+                held = 0;
+            }
+        }
+    }
+    all = (all << held) + part;
+    if s.len() > 0 && s[0] == 45 { -all } else { all }
+}
+
+fn word_of(s: &[u8]) -> u64 {
+    low_word(number(&s))
+}
+
+fn index_of(s: &[u8]) -> usize {
+    word_of(&s) as usize
+}
+
+/// A number, or nothing for a star.
+fn maybe(s: &[u8]) -> Option<BigInt> {
+    if equal(&s, "*") { None } else { Some(number(&s)) }
+}
+
+/// The numbers from field `from` on.
+fn numbers(s: &[u8], f: &[Span], from: usize) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    requires inside(f@, s.len())
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..f.len() {
+        if i >= from {
+            put(&mut out, number(&s[f[i].start..f[i].end]))?;
+        }
+    }
+    Ok(out)
+}
+
+/// What the harness recorded of a run.
+struct Want {
+    failed: bool,
+    text: Vec<u8>,
+    best: usize,
+    stop: Vec<u8>,
+    reused: usize,
+    count: usize,
+    seen: u64,
+    /// The steps and then the coordinates.
+    descent: Vec<BigInt>,
+    guided: bool,
+    evaluations: usize,
+    proposals: usize,
+    improvements: usize,
+    start: Option<BigInt>,
+    rows: Vec<Observation>,
+    calls: usize,
+    guides: usize,
+    chain: u64,
+    trace: Vec<BigInt>,
+}
+
+fn blank() -> Want {
+    Want {
+        failed: false,
+        text: vec_new(),
+        best: 0,
+        stop: vec_new(),
+        reused: 0,
+        count: 0,
+        seen: 0,
+        descent: vec_new(),
+        guided: false,
+        evaluations: 0,
+        proposals: 0,
+        improvements: 0,
+        start: None,
+        rows: vec_new(),
+        calls: 0,
+        guides: 0,
+        chain: 0,
+        trace: vec_new(),
+    }
+}
+
+/// A recorded case.
+struct Case {
+    name: Vec<u8>,
+    pool: bool,
+    code: Vec<u8>,
+    guide: Vec<u8>,
+    guided: bool,
+    consts: Vec<BigInt>,
+    bounds: Vec<Bound>,
+    rows: Vec<Vec<BigInt>>,
+    budget: usize,
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+    prior: Vec<(Vec<BigInt>, BigInt)>,
+    want: Want,
+}
+
+fn fresh() -> Case {
+    Case {
+        name: vec_new(),
+        pool: false,
+        code: vec_new(),
+        guide: vec_new(),
+        guided: false,
+        consts: vec_new(),
+        bounds: vec_new(),
+        rows: vec_new(),
+        budget: 0,
+        target: None,
+        floor: None,
+        prior: vec_new(),
+        want: blank(),
+    }
+}
+
+fn copy_of(s: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    join(&mut out, &s)?;
+    Ok(out)
+}
+
+/// The part of a line after its first word and a space.
+fn tail(s: &[u8], from: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if from < s.len() { copy_of(&s[from..s.len()]) } else { copy_of("") }
+}
+
+/// Read a line about the inputs. False if it is not one.
+fn read_input(c: &mut Case, s: &[u8], f: &[Span], key: &[u8]) -> Result<bool, Failure>
+    uses alloc
+    requires inside(f@, s.len())
+{
+    let a: Span = field(&s, &f, 1);
+    let b: Span = field(&s, &f, 2);
+    let d: Span = field(&s, &f, 3);
+    if equal(&key, "case") {
+        c.name = copy_of(&s[a.start..a.end])?;
+        c.pool = equal(&s[b.start..b.end], "pool");
+    } else if equal(&key, "code") {
+        c.code = tail(&s, 5)?;
+    } else if equal(&key, "guide") {
+        c.guide = tail(&s, 6)?;
+        c.guided = true;
+    } else if equal(&key, "const") {
+        c.consts = numbers(&s, &f, 1)?;
+    } else if equal(&key, "bound") {
+        put(&mut c.bounds, (maybe(&s[a.start..a.end]), maybe(&s[b.start..b.end])))?;
+    } else if equal(&key, "row") {
+        let row = numbers(&s, &f, 1)?;
+        put(&mut c.rows, row)?;
+    } else if equal(&key, "limits") {
+        c.budget = index_of(&s[a.start..a.end]);
+        c.target = maybe(&s[b.start..b.end]);
+        c.floor = maybe(&s[d.start..d.end]);
+    } else if equal(&key, "prior") {
+        let x = numbers(&s, &f, 2)?;
+        put(&mut c.prior, (x, number(&s[a.start..a.end])))?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Read a line about the result.
+fn read_result(w: &mut Want, s: &[u8], f: &[Span], key: &[u8]) -> Result<(), Failure>
+    uses alloc
+    requires inside(f@, s.len())
+{
+    let a: Span = field(&s, &f, 1);
+    let b: Span = field(&s, &f, 2);
+    let d: Span = field(&s, &f, 3);
+    let e: Span = field(&s, &f, 4);
+    if equal(&key, "err") {
+        w.failed = true;
+        w.text = tail(&s, 4)?;
+    } else if equal(&key, "ok") {
+        w.best = index_of(&s[a.start..a.end]);
+        w.stop = copy_of(&s[b.start..b.end])?;
+        w.reused = index_of(&s[d.start..d.end]);
+        w.count = index_of(&s[e.start..e.end]);
+        let g: Span = field(&s, &f, 5);
+        w.seen = word_of(&s[g.start..g.end]);
+    } else if equal(&key, "descent") {
+        w.descent = numbers(&s, &f, 1)?;
+    } else if equal(&key, "guidance") {
+        w.guided = true;
+        w.evaluations = index_of(&s[a.start..a.end]);
+        w.proposals = index_of(&s[b.start..b.end]);
+        w.improvements = index_of(&s[d.start..d.end]);
+        w.start = maybe(&s[e.start..e.end]);
+    } else if equal(&key, "seen") {
+        let x = numbers(&s, &f, 3)?;
+        let index: Option<usize> = if equal(&s[a.start..a.end], "*") {
+            None
+        } else {
+            Some(index_of(&s[a.start..a.end]))
+        };
+        put(
+            &mut w.rows,
+            Observation { input: x, value: number(&s[b.start..b.end]), index: index },
+        )?;
+    } else if equal(&key, "calls") {
+        w.calls = index_of(&s[a.start..a.end]);
+        w.guides = index_of(&s[b.start..b.end]);
+        w.chain = word_of(&s[d.start..d.end]);
+    } else if equal(&key, "trace") {
+        w.trace = numbers(&s, &f, 1)?;
+    } else {
+        return Err(plain(Error::Format(0)));
+    }
+    Ok(())
+}
+
+/// How many cases of each kind ran, and how many agreed in every part.
+struct Tally {
+    boxes: usize,
+    pools: usize,
+    agreed: usize,
+    calls: usize,
+    guides: usize,
+}
+
+/// Run every case of a file and compare it with the record.
+fn replay(r: &mut Report, text: &[u8]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let lines = split(&text, 10);
+    let spans: Vec<Span> = match lines {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut c: Case = fresh();
+    let mut t: Tally = Tally { boxes: 0, pools: 0, agreed: 0, calls: 0, guides: 0 };
+    for i in 0..spans.len()
+        invariant inside(spans@, text.len())
+    {
+        let l: Span = field(&text, &spans, i);
+        if l.start < l.end {
+            let ended = read_line(&mut c, &text[l.start..l.end])?;
+            if ended {
+                judge(&mut r, &c, &mut t)?;
+                c = fresh();
+            }
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("recorded cases: ");
+    b.uint(t.boxes as u64);
+    b.text(" over coordinates and ");
+    b.uint(t.pools as u64);
+    b.text(" over rows, ");
+    b.uint(t.agreed as u64);
+    b.text(" agree. They made ");
+    b.uint(t.calls as u64);
+    b.text(" measurements and ");
+    b.uint(t.guides as u64);
+    b.text(" guide calls.\n");
+    print_bytes(&b.data);
+    r.expect("every recorded case agrees", t.agreed == t.boxes +% t.pools);
+    r.expect("there are recorded cases", t.boxes > 500 && t.pools > 100);
+    Ok(())
+}
+
+/// Read one line. True at the end of a case.
+fn read_line(c: &mut Case, s: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    let f = words(&s)?;
+    let k: Span = field(&s, &f, 0);
+    if equal(&s[k.start..k.end], "end") {
+        return Ok(true);
+    }
+    let known = read_input(&mut c, &s, &f, &s[k.start..k.end])?;
+    if !known {
+        read_result(&mut c.want, &s, &f, &s[k.start..k.end])?;
+    }
+    Ok(false)
+}
+
+fn stop_name(s: Stop, name: &[u8]) -> bool {
+    match s {
+        Stop::Target => equal(&name, "target"),
+        Stop::LowerBound => equal(&name, "lowerbound"),
+        Stop::Exhausted => equal(&name, "exhausted"),
+        Stop::Budget => equal(&name, "budget"),
+    }
+}
+
+fn same_trace(a: &[u32], b: &[BigInt]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if (a[i] as BigInt) != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the rows equal the recorded ones, which few cases have.
+fn same_rows(a: &[Observation], b: &[Observation]) -> bool {
+    if b.len() == 0 {
+        return true;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let equal: bool = learn_minimize_big_int::equal(&a[i].input, &b[i].input)
+            && a[i].value == b[i].value;
+        if !equal || a[i].index != b[i].index {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_descent(m: &Minimum, want: &[BigInt]) -> bool {
+    match m.descent {
+        None => want.len() == 0,
+        Some(d) => {
+            if want.len() != d.axes.len() +% 1 || (d.steps as BigInt) != nth(&want, 0) {
+                return false;
+            }
+            for i in 0..d.axes.len() {
+                if (d.axes[i] as BigInt) != nth(&want, i +% 1) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn same_guidance(m: &Minimum, w: &Want) -> bool {
+    match m.guidance {
+        None => !w.guided,
+        Some(g) => {
+            let numbers: bool = g.evaluations == w.evaluations
+                && g.proposals == w.proposals
+                && g.improvements == w.improvements;
+            let start: Option<BigInt> = match g.start {
+                Some(x) => Some(chained(&x) as BigInt),
+                None => None,
+            };
+            w.guided && numbers && start == w.start
+        }
+    }
+}
+
+/// Whether a result and its calls equal the record.
+fn agrees(end: &Result<Minimum, Failure>, m: &Machine, w: &Want) -> bool {
+    let calls: bool = m.trace.len() == w.calls
+        && m.guides == w.guides
+        && m.chain == w.chain
+        && same_trace(&m.trace, &w.trace);
+    let outcome: bool = match end {
+        Err(f) => w.failed && equal(&f.text, &w.text),
+        Ok(x) => !w.failed
+            && x.best == w.best
+            && stop_name(x.stop, &w.stop)
+            && x.reused == w.reused
+            && x.observations.len() == w.count
+            && summary(&x.observations) == w.seen
+            && same_rows(&x.observations, &w.rows)
+            && same_descent(&x, &w.descent)
+            && same_guidance(&x, &w),
+    };
+    calls && outcome
+}
+
+/// The first call that differs from the record.
+fn split_at(a: &[u32], b: &[BigInt]) -> usize {
+    for i in 0..a.len() {
+        if i >= b.len() || (a[i] as BigInt) != b[i] {
+            return i;
+        }
+    }
+    a.len()
+}
+
+fn complain(c: &Case, end: &Result<Minimum, Failure>, m: &Machine)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("case ");
+    b.text(&c.name);
+    b.text(": ");
+    b.uint(m.trace.len() as u64);
+    b.text(" calls instead of ");
+    b.uint(c.want.calls as u64);
+    b.text(", ");
+    b.uint(m.guides as u64);
+    b.text(" guide calls instead of ");
+    b.uint(c.want.guides as u64);
+    b.text(", first difference at measurement ");
+    b.uint(split_at(&m.trace, &c.want.trace) as u64);
+    match end {
+        Err(f) => {
+            b.text(", failed with: ");
+            b.text(&f.text);
+        }
+        Ok(x) => {
+            b.text(", best ");
+            b.uint(x.best as u64);
+        }
+    }
+    b.text("\n");
+    print_bytes(&b.data);
+}
+
+fn copied_bounds(s: &[Bound]) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bound> = vec_new();
+    for i in 0..s.len() {
+        put(&mut out, s[i])?;
+    }
+    Ok(out)
+}
+
+fn copied_numbers(s: &[BigInt]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    join(&mut out, &s)?;
+    Ok(out)
+}
+
+fn copied_prior(s: &[(Vec<BigInt>, BigInt)]) -> Result<Vec<(Vec<BigInt>, BigInt)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(Vec<BigInt>, BigInt)> = vec_new();
+    for i in 0..s.len() {
+        let x = copied_numbers(&s[i].0)?;
+        put(&mut out, (x, s[i].1))?;
+    }
+    Ok(out)
+}
+
+fn copied_rows(s: &[Vec<BigInt>]) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..s.len() {
+        let x = copied_numbers(&s[i])?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// The prior measurements of a search over rows: the indices are written as inputs.
+fn chosen(s: &[(Vec<BigInt>, BigInt)]) -> Result<Vec<(usize, BigInt)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(usize, BigInt)> = vec_new();
+    for i in 0..s.len() {
+        put(&mut out, (low_word(nth(&s[i].0, 0)) as usize, s[i].1))?;
+    }
+    Ok(out)
+}
+
+fn search_boxes(c: &Case, o: &mut Task) -> Result<Minimum, Failure>
+    uses io, alloc
+{
+    if !c.guided && c.prior.len() == 0 {
+        return minimize(&c.bounds, c.budget, c.target, c.floor, &mut o);
+    }
+    let bounds = copied_bounds(&c.bounds)?;
+    let mut s: Search = Search::new(bounds, c.budget);
+    s.target = c.target;
+    s.floor = c.floor;
+    s.prior = copied_prior(&c.prior)?;
+    s.guide = c.guided;
+    run(s, &mut o)
+}
+
+fn search_rows(c: &Case, o: &mut Listed) -> Result<Minimum, Failure>
+    uses io, alloc
+{
+    if !c.guided && c.prior.len() == 0 {
+        return minimize_pool(&c.rows, c.budget, c.target, c.floor, &mut o);
+    }
+    let mut s: Candidates = Candidates::new(c.budget);
+    s.target = c.target;
+    s.floor = c.floor;
+    s.prior = chosen(&c.prior)?;
+    s.guide = c.guided;
+    learn_minimize_big_pool::run(s, &c.rows, &mut o)
+}
+
+/// The machine that a search leaves behind.
+fn left(m: Option<Machine>) -> Result<Machine, Failure> {
+    match m {
+        Some(v) => Ok(v),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn judge(r: &mut Report, c: &Case, t: &mut Tally) -> Result<(), Failure>
+    uses io, alloc
+{
+    let consts = copied_numbers(&c.consts)?;
+    let mut m = machine(&c.code, &c.guide, consts)?;
+    if c.pool {
+        t.pools = t.pools +% 1;
+        m.rows = copied_rows(&c.rows)?;
+        let mut o: Listed = Listed { m: Some(m) };
+        let end = search_rows(&c, &mut o);
+        let after = mem_replace(&mut o.m, None);
+        let used = left(after)?;
+        tally(&c, &end, &used, &mut t);
+    } else {
+        t.boxes = t.boxes +% 1;
+        let mut o: Task = Task { m: Some(m) };
+        let end = search_boxes(&c, &mut o);
+        let after = mem_replace(&mut o.m, None);
+        let used = left(after)?;
+        tally(&c, &end, &used, &mut t);
+    }
+    Ok(())
+}
+
+fn tally(c: &Case, end: &Result<Minimum, Failure>, m: &Machine, t: &mut Tally)
+    uses io, alloc
+{
+    if agrees(&end, &m, &c.want) {
+        t.agreed = t.agreed +% 1;
+    } else {
+        complain(&c, &end, &m);
+    }
+    t.calls = t.calls +% m.trace.len();
+    t.guides = t.guides +% m.guides;
+}
+
+/// Run the workload of the speed comparison as often as argument 2 says.
+fn timed() -> u8
+    uses io, env, fs, alloc
+{
+    let second = argument(2);
+    let count: Vec<u8> = match second {
+        Ok(v) => v,
+        Err(_) => vec_new(),
+    };
+    let mut n: usize = 0;
+    for i in 0..count.len() {
+        if n < 100000 && 48 <= count[i] && count[i] <= 57 {
+            n = n * 10 + ((count[i] - 48) as usize);
+        }
+    }
+    let end = workload(n);
+    match end {
+        Ok(h) => {
+            let mut b = Buffer::new();
+            b.uint(n as u64);
+            b.text(" runs, observations ");
+            b.hex(h, 1);
+            b.text("\n");
+            print_bytes(&b.data);
+            0
+        }
+        Err(f) => { status(f.kind) }
+    }
+}

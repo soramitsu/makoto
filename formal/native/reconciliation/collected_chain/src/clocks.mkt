@@ -1,0 +1,219 @@
+// The raw clocks of the timing studies. The benchmark reader checks every
+// archive and scores each block. This module binds the same blocks to its
+// report, finds reused windows and applies the gate of the experiment to
+// the report. It shares no code with the summaries of study_reports.
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::float_parse::parse;
+use std::json::end;
+use std::json::field;
+use std::json_object::checked;
+use std::json_value::boolean;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+const WINDOW: usize = 120;
+const ONE: u64 = 0x3ff0000000000000;
+const INFINITE: u64 = 0x7ff0000000000000;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The end of the field that starts at pos.
+fn stop(data: &[u8], pos: usize) -> usize
+    requires pos <= data.len()
+    ensures pos <= result && result <= data.len()
+{
+    let mut i = pos;
+    while i < data.len() && data[i] != 44 && data[i] != 10
+        invariant pos <= i && i <= data.len()
+        decreases data.len()-i
+    { i += 1; }
+    i
+}
+
+fn clock(out: &mut Writer, data: &[u8], start: usize, last: usize) -> Option<()> uses alloc {
+    if start > last || last > data.len() { return None; }
+    let value = canonical_u64(&data[start..last])?;
+    if value == 0 { return None; }
+    number(&mut out,value);
+    Some(())
+}
+
+// The clocks of rows with one label, as the lists that the report hashes.
+// A row of the mixes is "label,trial,order" and four clocks. A row of the
+// chain is "trial,order,receipts" and six, of which the third and the
+// sixth belong to the separate receipts arm.
+fn block(data: &[u8], label: &[u8], first: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let chain = label.len() == 0;
+    let columns = if chain { 9usize } else { 7usize };
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut row = 0usize;
+    let mut pos = 0usize;
+    while pos < data.len()
+        invariant pos <= data.len()
+        decreases data.len()-pos
+    {
+        let name = stop(&data,pos);
+        let mut wanted = chain;
+        if !wanted { wanted = equal(&data[pos..name],&label); }
+        let used = wanted && row >= first && row-first < count;
+        let mut at = pos;
+        for i in 0usize..columns
+            invariant pos <= at && at <= data.len()
+        {
+            let last = stop(&data,at);
+            if last >= data.len() { return None; }
+            let sep = if i+1 == columns { 10u8 } else { 44u8 };
+            if data[last] != sep { return None; }
+            if used && i >= 3 && i != 5 && i != 8 || used && !chain && i == 5 {
+                if i == 3 && row > first { put(&mut out,b","); }
+                if i == 3 { put(&mut out,b"["); } else { put(&mut out,b","); }
+                clock(&mut out,&data,at,last)?;
+                if chain && i == 7 || !chain && i == 6 { put(&mut out,b"]"); }
+            }
+            at = last+1;
+        }
+        if wanted {
+            if row >= 1000000 { return None; }
+            row += 1;
+        }
+        if at <= pos { return None; }
+        pos = at;
+    }
+    if first > row || count > row-first { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Rows after the line of field names.
+fn rows(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut i = 0usize;
+    while i < data.len() && data[i] != 10
+        invariant i <= data.len()
+        decreases data.len()-i
+    { i += 1; }
+    if i >= data.len() { return None; }
+    copy(&data[i+1..data.len()])
+}
+
+pub fn windows(report: &[u8], group: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if group.len() == 0 { return None; }
+    let doc = checked(&report)?;
+    let samples = unsigned(&doc,field(&doc,0,b"samples"))?;
+    if samples < 120 || samples > 6000 || samples%120 != 0 { return None; }
+    let total = samples as usize;
+    let table = rows(&data)?;
+    let members = member_offsets(&doc,field(&doc,0,b"blocks"))?;
+    let mut out = writer();
+    let mut found = 0usize;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&doc,members[i].key)?;
+        // A mix is one of seven in the file GROUP/slices. Each run of the
+        // chain has a file of its own.
+        let mut name: Vec<u8> = vec_new();
+        if !equal(&key,&group) {
+            if key.len() <= group.len() || key.len()-group.len() < 2 { continue; }
+            if !equal(&key[0..group.len()],&group) || key[group.len()] != 47 { continue; }
+            name = copy(&key[group.len()+1..key.len()])?;
+            if equal(&name,b"chain_first") || equal(&name,b"chain_repeat") { continue; }
+        }
+        let all = block(&table,&name,0,total)?;
+        let expected = string(&doc,field(&doc,members[i].value,b"sha256"))?;
+        let digest = hex(&all);
+        if !equal(&digest,&expected) { return fail(b"unbound order diagnostic"); }
+        for j in 0usize..total/WINDOW {
+            if j > 50 { return None; }
+            let part = block(&table,&name,j*WINDOW,WINDOW)?;
+            let window = hex(&part);
+            put(&mut out,&window);
+            put(&mut out,b"\n");
+        }
+        if found > 7 { return None; }
+        found += 1;
+    }
+    if found != 1 && found != 7 { return fail(b"incomplete workload list"); }
+    finish(out)
+}
+
+pub fn unique(lines: &[u8]) -> Option<Vec<u8>> {
+    if lines.len() > 0 && lines.len() < 65 { return None; }
+    let mut seen = pool();
+    let mut pos = 0usize;
+    while pos < lines.len()
+        invariant pos <= lines.len()
+        decreases lines.len()-pos
+    {
+        if lines.len()-pos < 65 || lines[pos+64] != 10 { return None; }
+        let known = size(&seen);
+        let id = intern(&mut seen,&lines[pos..pos+64])?;
+        if id < known { return fail(b"reused 120-pair window"); }
+        pos += 65;
+    }
+    let mut out = writer();
+    number(&mut out,size(&seen) as u64);
+    finish(out)
+}
+
+// A speedup is a number, or the text of a value that JSON cannot hold.
+fn faster(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 34 {
+        let text = string(&doc,pos)?;
+        if equal(&text,b"nan") || equal(&text,b"inf") { return Some(false); }
+        return None;
+    }
+    let last = end(&doc,pos);
+    if last <= pos || last > doc.len() { return None; }
+    let value = parse(&doc[pos..last])?;
+    Some(value > ONE && value < INFINITE)
+}
+
+fn passes(doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let pooled = boolean(&doc,field(&doc,pos,b"pooled"))?;
+    let balanced = boolean(&doc,field(&doc,pos,b"balanced"))?;
+    let cpu = boolean(&doc,field(&doc,pos,b"cpu_balanced"))?;
+    let mut ok = pooled && balanced && cpu;
+    let diagnostic = field(&doc,pos,b"diagnostic");
+    for k in 0usize..2usize {
+        let clocks = if k == 0 { field(&doc,diagnostic,b"wall") } else { field(&doc,diagnostic,b"cpu") };
+        let one = faster(&doc,field(&doc,clocks,b"makoto_first"))?;
+        let two = faster(&doc,field(&doc,clocks,b"rust_first"))?;
+        ok = ok && one && two;
+    }
+    Some(ok)
+}
+
+pub fn consistent(study: &[u8]) -> Option<bool> {
+    if study.len() == 0 { return None; }
+    let doc = checked(&study)?;
+    let members = member_offsets(&doc,field(&doc,0,b"blocks"))?;
+    let samples = unsigned(&doc,field(&doc,0,b"samples"))?;
+    let pairs = unsigned(&doc,field(&doc,0,b"pairs"))?;
+    let joint = unsigned(&doc,field(&doc,0,b"joint"))?;
+    let mut ok = samples == 120 && pairs == 4320 && joint == 36 && members.len() == 36;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let passed = passes(&doc,members[i].value)?;
+        ok = ok && passed;
+    }
+    Some(ok)
+}

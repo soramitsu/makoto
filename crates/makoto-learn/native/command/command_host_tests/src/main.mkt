@@ -1,0 +1,345 @@
+mod cmd_fault;
+mod cmd_frame;
+mod cmd_host;
+mod cmd_json;
+mod cmd_order;
+mod cmd_utf8;
+mod cmd_value;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_random;
+mod ml_set;
+mod ml_sort;
+mod ml_text;
+mod ml_vec;
+
+use cmd_fault::Fault;
+use cmd_frame::{Frame, MAX_PAYLOAD, receive, replay};
+use cmd_json::put;
+use cmd_value::{
+    MAX_DEPTH,
+    Value,
+    decode,
+    put_bool,
+    put_bytes,
+    put_float,
+    put_int,
+    put_key,
+    put_list,
+    put_map,
+    put_null,
+    put_number,
+    put_text,
+    put_uint,
+};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_random::{Rng, below, next, seeded};
+use ml_text::equal;
+use ml_vec::copied;
+
+/// Cases in one line of the output, and lines for each decoder.
+const LINE: u64 = 64;
+const LINES: u64 = 64;
+const SEED: u64 = 20271;
+
+/// Decode malformed messages. Both decoders of the host's tests make the same cases from the same
+/// numbers, and the output of this program has to equal theirs. A line shows the class of 64
+/// inputs and a checksum of their bytes.
+fn main() -> u8
+    uses io, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(_) => 4,
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    lengths(&mut r)?;
+    nesting(&mut r)?;
+    let mut rng = seeded(SEED);
+    for line in 0..LINES {
+        values(&mut rng, &mut r)?;
+    }
+    for line in 0..LINES {
+        frames(&mut rng, &mut r)?;
+    }
+    Ok(())
+}
+
+/// The letter of a class in the output. The host's test has the same letters.
+fn letter(f: Fault) -> u8 {
+    match f {
+        Fault::Closed => 97,
+        Fault::Cut => 98,
+        Fault::Kind => 99,
+        Fault::Length => 100,
+        Fault::End => 101,
+        Fault::Short => 102,
+        Fault::Trailing => 103,
+        Fault::Tag => 104,
+        Fault::Depth => 105,
+        Fault::Count => 106,
+        Fault::Text => 107,
+        Fault::Key => 108,
+        Fault::Number => 109,
+        Fault::Memory => 63,
+    }
+}
+
+fn checksum(sum: u64, s: &[u8]) -> u64 {
+    let mut h = sum;
+    for i in 0..s.len() {
+        h = (h ^ (s[i] as u64)) *% 0x100000001b3;
+    }
+    (h ^ (s.len() as u64)) *% 0x100000001b3
+}
+
+fn show(classes: Buffer, sum: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut line = classes;
+    line.byte(32);
+    line.hex(sum, 16);
+    line.byte(10);
+    let s = line.finish()?;
+    print_bytes(&s);
+    Ok(())
+}
+
+fn values(rng: &mut Rng, r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut classes = Buffer::new();
+    let mut sum: u64 = 0xcbf29ce484222325;
+    for i in 0..LINE {
+        let mut b = Buffer::new();
+        make(&mut rng, &mut b, 4);
+        let s = b.finish()?;
+        let input = spoil(&mut rng, s)?;
+        sum = checksum(sum, &input);
+        let kept = copied::<u8>(&input)?;
+        let done = decode(input);
+        match done {
+            Ok(v) => {
+                classes.byte(46);
+                let mut again = Buffer::new();
+                put(&v, 0, &mut again);
+                let s = again.finish()?;
+                r.expect("an accepted value has one encoding", equal(&s, &kept));
+            }
+            Err(e) => {
+                classes.byte(letter(e));
+            }
+        }
+    }
+    show(classes, sum)
+}
+
+fn frames(rng: &mut Rng, r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut classes = Buffer::new();
+    let mut sum: u64 = 0xcbf29ce484222325;
+    for i in 0..LINE {
+        let mut b = Buffer::new();
+        let answer = below(&mut rng, 2);
+        let kind = below(&mut rng, 20);
+        b.byte((answer * 128 + kind) as u8);
+        let n = below(&mut rng, 12);
+        word(&mut b, n as u32);
+        for j in 0..n {
+            let x = next(&mut rng);
+            b.byte((x % 256) as u8);
+        }
+        b.byte(10);
+        let s = b.finish()?;
+        let input = spoil(&mut rng, s)?;
+        sum = checksum(sum, &input);
+        let mut from = replay(input);
+        let done = receive(&mut from);
+        match done {
+            Ok(f) => {
+                classes.byte(46);
+                r.expect("a message ends after its line feed", from.at == f.payload.len() +% 6);
+            }
+            Err(e) => {
+                classes.byte(letter(e));
+            }
+        }
+    }
+    show(classes, sum)
+}
+
+/// Four bytes, least first.
+fn word(b: &mut Buffer, n: u32)
+    uses alloc
+{
+    let mut rest = n;
+    for i in 0..4u32 {
+        b.byte((rest % 256) as u8);
+        rest = rest / 256;
+    }
+}
+
+/// Append a random value with at most `fuel` lists and maps around another.
+fn make(rng: &mut Rng, b: &mut Buffer, fuel: u32)
+    uses alloc
+    decreases fuel
+{
+    let kind = below(&mut rng, if fuel == 0 { 9 } else { 11 });
+    if kind >= 9 && fuel > 0 {
+        let entries = below(&mut rng, 4);
+        let n = entries as usize;
+        if kind == 9 {
+            put_list(&mut b, n);
+        } else {
+            put_map(&mut b, n);
+        }
+        for i in 0..n {
+            if kind == 10 {
+                // One key is a prefix of the next.
+                let mut key: [u8; 4] = [195, 164, 97, 98];
+                put_key(&mut b, &key[0..if i < 1 { 0 } else { i + 1 }]);
+            }
+            make(&mut rng, &mut b, fuel - 1);
+        }
+        return;
+    }
+    let x = next(&mut rng);
+    leaf(&mut rng, &mut b, kind, x);
+}
+
+fn leaf(rng: &mut Rng, b: &mut Buffer, kind: u64, x: u64)
+    uses alloc
+{
+    if kind == 0 {
+        put_null(&mut b);
+    } else if kind == 1 {
+        put_bool(&mut b, x % 2 == 0);
+    } else if kind == 2 {
+        put_int(&mut b, x as% i64);
+    } else if kind == 3 {
+        put_uint(&mut b, x);
+    } else if kind == 4 {
+        put_float(&mut b, x);
+    } else if kind == 5 {
+        put_bytes(&mut b, "\n\xe4");
+    } else if kind == 6 {
+        put_number(&mut b, "-10.25e+7");
+    } else if kind == 7 {
+        put_text(&mut b, "");
+    } else {
+        put_text(&mut b, "a\xc3\xa4\xf0\x9f\x98\x80");
+    }
+}
+
+/// Damage an input in one of eight ways, one of which leaves it alone.
+fn spoil(rng: &mut Rng, s: Vec<u8>) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out = s;
+    let n = out.len();
+    let way = below(&mut rng, 8);
+    if n == 0 || way == 0 {
+        return Ok(out);
+    }
+    let offset = below(&mut rng, n as u64);
+    let at = offset as usize;
+    let drawn = next(&mut rng);
+    let x = (drawn % 256) as u8;
+    if way == 1 {
+        return copied::<u8>(&out[0..if at < n { at } else { n }]);
+    }
+    if way == 2 || way == 3 {
+        // A small byte often is another tag or length.
+        set(&mut out, at, if way == 2 { x } else { x % 12 });
+        return Ok(out);
+    }
+    if way == 4 {
+        for i in 0..4usize {
+            set(&mut out, at +% i, 255);
+        }
+        return Ok(out);
+    }
+    let mut b = Buffer::new();
+    if way == 5 {
+        b.text(&out);
+        b.byte(x);
+    } else if way == 6 {
+        // Lists around the input, some beyond the limit.
+        let depth = below(&mut rng, 200);
+        for i in 0..depth {
+            put_list(&mut b, 1);
+        }
+        b.text(&out);
+    } else {
+        // The input twice.
+        b.text(&out);
+        b.text(&out);
+    }
+    b.finish()
+}
+
+fn set(s: &mut [u8], at: usize, x: u8) {
+    if at < s.len() {
+        s[at] = x;
+    }
+}
+
+fn class(done: Result<Value, Fault>) -> u8 {
+    match done {
+        Ok(_) => 46,
+        Err(e) => letter(e),
+    }
+}
+
+/// A length or count alone reserves nothing.
+fn lengths(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    for tag in 6..11u8 {
+        let mut b = Buffer::new();
+        b.byte(tag);
+        word(&mut b, 0xffffffff);
+        let s = b.finish()?;
+        r.expect("a length beyond the message", class(decode(s)) == letter(Fault::Short));
+    }
+    for over in 0..2usize {
+        let mut b = Buffer::new();
+        b.byte(4);
+        word(&mut b, (MAX_PAYLOAD + over) as u32);
+        let s = b.finish()?;
+        let mut from = replay(s);
+        let done = receive(&mut from);
+        let expected = if over == 0 { Fault::Cut } else { Fault::Length };
+        match done {
+            Ok(_) => r.expect("a message longer than its bytes", false),
+            Err(e) => r.expect("a length above the limit", e == expected),
+        }
+    }
+    Ok(())
+}
+
+fn nesting(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    for over in 0..2usize {
+        let mut b = Buffer::new();
+        for i in 0..MAX_DEPTH + over {
+            put_list(&mut b, 1);
+        }
+        put_null(&mut b);
+        let s = b.finish()?;
+        let expected: u8 = if over == 0 { 46 } else { letter(Fault::Depth) };
+        r.expect("nesting at the limit", class(decode(s)) == expected);
+    }
+    Ok(())
+}

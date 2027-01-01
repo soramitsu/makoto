@@ -1,0 +1,568 @@
+use ml_buffer::Buffer;
+use ml_charts_data::{drawn_rows, gathered, levels, occurring};
+use ml_charts_arrows::{arrows_on, longest, no_series};
+use ml_charts_labels::drop_marks;
+use ml_charts_hull::{Hull, hull, kept, of_level, size_for, weight};
+use ml_charts_page::{blank, tell_all, title_from, x_label_from, x_named, y_label_from, y_named};
+use ml_charts_text::{count, counted, decimals};
+use ml_plot::Place;
+use ml_plot_theme::{Pattern, column, hue};
+use ml_real::{is_finite, max, min};
+use ml_shapes::Marker;
+use ml_stats_order::sorted;
+use ml_vec::push;
+
+pub fn part_options() -> PartOptions {
+    PartOptions { theme: column(), most_points: 4000, most: 20, stated: true }
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn scree_on(f: &mut Figure, ratios: &[f64], o: PartOptions) -> Result<(), Error> {
+    f.x_label("Component");
+    f.y_label("Share of the variance");
+    let all = ratios.len();
+    if all == 0 {
+        blank(&mut f, "No components");
+        return Ok(());
+    }
+    let n = if all < o.most { all } else { o.most };
+    let mut own: Vec<f64> = vec_new();
+    let mut sums: Vec<f64> = vec_new();
+    let mut places: Vec<f64> = vec_new();
+    let mut sum: f64 = 0.0;
+    for i in 0..n {
+        let r = at(&ratios, i);
+        sum += r;
+        push(&mut own, r)?;
+        push(&mut sums, min(sum, 1.0))?;
+        push(&mut places, i as% f64)?;
+        let mut b = Buffer::new();
+        b.uint(i as u64 +% 1);
+        let name = b.finish()?;
+        f.x_name(&name);
+    }
+    let t = f.theme;
+    f.series("Component");
+    f.bars(&own);
+    f.fade(0.75);
+    f.series("Running sum");
+    f.line(&places, &sums);
+    f.scatter(&places, &sums);
+    f.marker(Marker::Circle);
+    f.y_range(0.0, 1.0);
+    f.legend(Place::Above);
+    let mut b = Buffer::new();
+    if all > n {
+        b.text("The first ");
+        count(&mut b, n);
+        b.text(" of ");
+        counted(&mut b, all, "component");
+        if o.stated {
+            let mut c = Buffer::new();
+            c.text("The first ");
+            count(&mut c, n);
+            c.text(" of ");
+            counted(&mut c, all, "component");
+            title_from(&mut f, c);
+        }
+    } else {
+        counted(&mut b, all, "component");
+    }
+    b.text(". Together they have ");
+    decimals(&mut b, 100.0 * min(sum, 1.0), 1);
+    b.text("% of the variance.");
+    tell_all(&mut f, b);
+    Ok(())
+}
+
+pub fn scree(ratios: &[f64], o: PartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    scree_on(&mut f, &ratios, o)?;
+    Ok(f)
+}
+
+fn component_label(number: usize, ratio: f64) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Component ");
+    count(&mut b, number);
+    if is_finite(ratio) {
+        b.text(" (");
+        decimals(&mut b, 100.0 * ratio, 1);
+        b.text("%)");
+    }
+    b
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if is_finite(xs[i]) {
+            most = max(most, f64_abs(xs[i]));
+        }
+    }
+    most
+}
+
+pub fn biplot_on(f: &mut Figure, b: &Biplot, o: PartOptions) -> Result<(), Error> {
+    let none_at: Vec<Vec<u8>> = vec_new();
+    let codes: Vec<usize> = vec_new();
+    let l = levels("", none_at, &codes)?;
+    draw_biplot(&mut f, &b, &l, false, o)
+}
+
+pub fn biplot_by_on(f: &mut Figure, b: &Biplot, l: &Levels, o: PartOptions) -> Result<(), Error> {
+    if l.codes.len() != b.x.len() {
+        return Err(Error::Shape);
+    }
+    draw_biplot(&mut f, &b, &l, true, o)
+}
+
+/// How often the names of a biplot are placed at most.
+const TURNS: usize = 5;
+
+fn draw_biplot(f: &mut Figure, b: &Biplot, l: &Levels, shaded: bool, o: PartOptions) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let n = b.x.len();
+    if b.y.len() != n || b.u.len() != b.names.len() || b.v.len() != b.names.len() {
+        return Err(Error::Shape);
+    }
+    x_label_from(&mut f, component_label(b.first, b.first_ratio));
+    y_label_from(&mut f, component_label(b.second, b.second_ratio));
+    if n == 0 && b.names.len() == 0 {
+        blank(&mut f, "No components");
+        return Ok(());
+    }
+    let keep = drawn_rows(n, o.most_points)?;
+    let drawn = if n < o.most_points { n } else { o.most_points };
+    points_of(&mut f, &b, &l, shaded, &keep, drawn)?;
+    let reach = 1.08 * max(largest(&b.x), largest(&b.y));
+    let room = if reach > 0.0 { reach } else { 1.0 };
+    f.x_range(0.0 - room, room);
+    f.y_range(0.0 - room, room);
+    f.equal();
+    let few = longest(&b.u, &b.v, o.most)?;
+    // The line above takes room from the panel, and the names of the arrows need to know how much. It tells how many of them have no
+    // place, so both are written until they agree.
+    let first = f.marks.len();
+    let mut lost: usize = 0;
+    for turn in 0..TURNS {
+        if o.stated {
+            title_biplot(&mut f, &b, few.len(), drawn, lost);
+        }
+        let found = arrows_on(&mut f, &b.u, &b.v, &b.names, &few, room)?;
+        if found == lost || turn + 1 >= TURNS {
+            lost = found;
+            break;
+        }
+        lost = found;
+        drop_marks(&mut f, first);
+    }
+    if o.stated {
+        title_biplot(&mut f, &b, few.len(), drawn, lost);
+    }
+    say_biplot(&mut f, &b, few.len(), lost);
+    Ok(())
+}
+
+fn points_of(
+    f: &mut Figure,
+    b: &Biplot,
+    l: &Levels,
+    shaded: bool,
+    keep: &[bool],
+    drawn: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    if shaded {
+        let there = occurring(&l)?;
+        let few = gathered(there, 6)?;
+        return colored(&mut f, &b.x, &b.y, &few.codes, &few.names, few.others > 0, &keep, drawn);
+    }
+    let xs = kept(&b.x, &keep)?;
+    let ys = kept(&b.y, &keep)?;
+    f.scatter(&xs, &ys);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    f.fade(0.75 * weight(drawn));
+    f.size(size_for(t.marker, drawn));
+    Ok(())
+}
+
+fn colored(
+    f: &mut Figure,
+    x: &[f64],
+    y: &[f64],
+    codes: &[usize],
+    names: &[Vec<u8>],
+    others: bool,
+    keep: &[bool],
+    drawn: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    for k in 0..names.len() {
+        f.series(&names[k]);
+        if others && names.len() - k == 1 {
+            f.color(t.quiet);
+        }
+        let xs = of_level(&x, &codes, k, &keep)?;
+        let ys = of_level(&y, &codes, k, &keep)?;
+        f.scatter(&xs, &ys);
+        f.fade(weight(drawn));
+        f.size(size_for(t.marker, drawn));
+    }
+    // A missing level has the code just beyond the last name. Its coordinates are still known.
+    let missing = names.len();
+    let xs = of_level(&x, &codes, missing, &keep)?;
+    if xs.len() > 0 {
+        let ys = of_level(&y, &codes, missing, &keep)?;
+        f.series("Missing");
+        f.color(t.quiet);
+        f.scatter(&xs, &ys);
+        f.hollow();
+        f.fade(weight(drawn));
+        f.size(size_for(t.marker, drawn));
+    }
+    Ok(())
+}
+
+fn title_biplot(f: &mut Figure, b: &Biplot, arrows: usize, drawn: usize, lost: usize)
+    uses alloc
+{
+    let n = b.x.len();
+    let k = b.names.len();
+    let mut c = Buffer::new();
+    c.text("\\it{n} = ");
+    count(&mut c, n);
+    if drawn < n {
+        c.text(", ");
+        count(&mut c, drawn);
+        c.text(" shown");
+    }
+    if arrows < k {
+        c.text(", ");
+        count(&mut c, arrows);
+        c.text(" of ");
+        count(&mut c, k);
+        c.text(" variables");
+    }
+    if lost > 0 {
+        c.text(", ");
+        count(&mut c, lost);
+        c.text(" without a name");
+    }
+    title_from(&mut f, c);
+}
+
+fn say_biplot(f: &mut Figure, b: &Biplot, arrows: usize, lost: usize)
+    uses alloc
+{
+    let n = b.x.len();
+    let k = b.names.len();
+    let mut c = Buffer::new();
+    c.text("Biplot of ");
+    counted(&mut c, n, "observation");
+    c.text(" and ");
+    counted(&mut c, k, "variable");
+    c.text(
+        ". The arrows of the variables are all longer by one factor, so only their directions and their lengths against each other count.",
+    );
+    if arrows < k {
+        c.text(" The ");
+        count(&mut c, arrows);
+        c.text(" longest arrows are drawn.");
+    }
+    if lost > 0 {
+        c.byte(32);
+        counted(&mut c, lost, "arrow");
+        c.text(" without a name for want of room.");
+    }
+    tell_all(&mut f, c);
+}
+
+fn square(o: PartOptions) -> Figure
+    uses alloc
+{
+    let mut t = o.theme;
+    t.height = 0.95 * t.width;
+    Figure::new(t)
+}
+
+pub fn biplot(b: &Biplot, o: PartOptions) -> Result<Figure, Error> {
+    let mut f = square(o);
+    biplot_on(&mut f, &b, o)?;
+    Ok(f)
+}
+
+pub fn biplot_by(b: &Biplot, l: &Levels, o: PartOptions) -> Result<Figure, Error> {
+    let mut f = square(o);
+    biplot_by_on(&mut f, &b, &l, o)?;
+    Ok(f)
+}
+
+fn cluster_name(b: &mut Buffer, k: usize, n: usize)
+    uses alloc
+{
+    b.text("Cluster ");
+    b.uint(k as u64 +% 1);
+    b.text(" (");
+    count(&mut b, n);
+    b.byte(41);
+}
+
+/// The most clusters that have a name in the legend.
+const NAMED: usize = 12;
+
+fn is_noise(labels: &[usize], count: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..labels.len() {
+        push(&mut out, if labels[i] < count { 0 } else { 1 })?;
+    }
+    Ok(out)
+}
+
+pub fn clusters_on(f: &mut Figure, p: &Plane, o: PartOptions) -> Result<(), Error> {
+    let n = p.x.len();
+    if p.y.len() != n || p.labels.len() != n {
+        return Err(Error::Shape);
+    }
+    x_named(&mut f, &p.x_name);
+    y_named(&mut f, &p.y_name);
+    if n == 0 {
+        blank(&mut f, "No rows");
+        return Ok(());
+    }
+    let t = f.theme;
+    let keep = drawn_rows(n, o.most_points)?;
+    let every = ml_vec::filled(n, true)?;
+    let drawn = if n < o.most_points { n } else { o.most_points };
+    let noise = is_noise(&p.labels, p.count)?;
+    let lost = of_level(&p.x, &noise, 1, &every)?;
+    for k in 0..p.count {
+        let xs = of_level(&p.x, &p.labels, k, &every)?;
+        let ys = of_level(&p.y, &p.labels, k, &every)?;
+        if xs.len() > 0 {
+            let mut b = Buffer::new();
+            cluster_name(&mut b, k, xs.len());
+            let name = b.finish()?;
+            f.series(&name);
+            let h = hull(&xs, &ys)?;
+            if h.x.len() > 2 {
+                f.polygon(&h.x, &h.y);
+                f.fade(0.14);
+                f.width(0.6 * t.line);
+            }
+            let u = of_level(&p.x, &p.labels, k, &keep)?;
+            let v = of_level(&p.y, &p.labels, k, &keep)?;
+            f.scatter(&u, &v);
+            f.fade(weight(drawn));
+            f.size(size_for(t.marker, drawn));
+        }
+    }
+    // The clusters come first and so have the first colours, as in the plot of their silhouettes.
+    if lost.len() > 0 {
+        let xs = of_level(&p.x, &noise, 1, &keep)?;
+        let ys = of_level(&p.y, &noise, 1, &keep)?;
+        let mut b = Buffer::new();
+        b.text("Noise (");
+        count(&mut b, lost.len());
+        b.byte(41);
+        let name = b.finish()?;
+        f.series(&name);
+        f.color(t.quiet);
+        f.scatter(&xs, &ys);
+        f.fade(weight(drawn));
+        f.size(0.8 * size_for(t.marker, drawn));
+    }
+    if p.count > NAMED {
+        f.legend(Place::Hidden);
+    }
+    say_clusters(&mut f, n, drawn, p.count, lost.len(), o);
+    Ok(())
+}
+
+fn say_clusters(
+    f: &mut Figure,
+    n: usize,
+    drawn: usize,
+    clusters: usize,
+    noise: usize,
+    o: PartOptions,
+)
+    uses alloc
+{
+    if o.stated {
+        let mut b = Buffer::new();
+        b.text("\\it{n} = ");
+        count(&mut b, n);
+        if drawn < n {
+            b.text(", ");
+            count(&mut b, drawn);
+            b.text(" shown");
+        }
+        if clusters > NAMED {
+            b.text(", ");
+            counted(&mut b, clusters, "cluster");
+        }
+        title_from(&mut f, b);
+    }
+    let mut b = Buffer::new();
+    counted(&mut b, n, "row");
+    b.text(" in ");
+    counted(&mut b, clusters, "cluster");
+    if noise > 0 {
+        b.text(", of which ");
+        count(&mut b, noise);
+        b.text(" are noise and in none");
+    }
+    b.text(". The outlines are the convex hulls of all rows of a cluster.");
+    if drawn < n {
+        b.text(" A random sample of ");
+        count(&mut b, drawn);
+        b.text(" points is drawn.");
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn clusters(p: &Plane, o: PartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    clusters_on(&mut f, &p, o)?;
+    Ok(f)
+}
+
+/// The outline of falling silhouettes from the place `from` on, one place for each. Of many rows about 300 make the
+/// outline.
+fn outline(xs: &[f64], from: f64) -> Result<Hull, Error>
+    uses alloc
+{
+    let mut out = Hull { x: vec_new(), y: vec_new() };
+    let n = xs.len();
+    let step = n / 300 + 1;
+    for i in 0..n {
+        if i % step == 0 || n - i == 1 {
+            // The largest one first.
+            let v = xs[n - 1 - i];
+            push(&mut out.x, from + i as% f64)?;
+            push(&mut out.y, v)?;
+            push(&mut out.x, from + i as% f64 + 1.0)?;
+            push(&mut out.y, v)?;
+        }
+    }
+    Ok(out)
+}
+
+fn mean_of(xs: &[f64]) -> f64 {
+    let mut sum: f64 = 0.0;
+    for i in 0..xs.len() {
+        sum += xs[i];
+    }
+    sum / xs.len() as% f64
+}
+
+pub fn silhouettes_on(
+    f: &mut Figure,
+    values: &[f64],
+    labels: &[usize],
+    count: usize,
+    o: PartOptions,
+) -> Result<(), Error> {
+    if values.len() != labels.len() {
+        return Err(Error::Shape);
+    }
+    f.sideways();
+    f.x_label("Rows by cluster");
+    f.y_label("Silhouette");
+    let none_at: Vec<f64> = vec_new();
+    f.x_ticks(&none_at);
+    let every = ml_vec::filled(values.len(), true)?;
+    let mut from: f64 = 0.0;
+    let mut used: usize = 0;
+    let mut sum: f64 = 0.0;
+    let mut least: f64 = 0.0;
+    let gap = max(0.02 * values.len() as% f64, 0.5);
+    for k in 0..count {
+        let own = of_level(&values, &labels, k, &every)?;
+        let there = ml_stats::present(&own)?;
+        let xs = sorted(&there.values)?;
+        if xs.len() > 0 {
+            let h = outline(&xs, from)?;
+            let zeros = ml_vec::filled(h.x.len(), 0.0)?;
+            let mut b = Buffer::new();
+            cluster_name(&mut b, k, xs.len());
+            b.byte(32);
+            decimals(&mut b, mean_of(&xs), 2);
+            let name = b.finish()?;
+            f.series(&name);
+            f.band(&h.x, &zeros, &h.y);
+            f.fade(0.75);
+            from = from + xs.len() as% f64 + gap;
+            used = used +% xs.len();
+            sum += mean_of(&xs) * xs.len() as% f64;
+            least = min(least, at(&xs, 0));
+        }
+    }
+    if used == 0 {
+        blank(&mut f, "No silhouettes");
+        return Ok(());
+    }
+    let mean = sum / used as% f64;
+    let t = f.theme;
+    no_series(&mut f);
+    // The first cluster is on top, as in the legend.
+    f.x_range(from, 0.0 - gap);
+    f.level(mean);
+    f.color(t.ink);
+    f.dash(Pattern::Dashed);
+    f.y_range(if least < 0.0 { 1.05 * least } else { 0.0 }, 1.0);
+    f.legend(if count > NAMED { Place::Hidden } else { Place::Beside });
+    say_silhouettes(&mut f, used, values.len(), mean, o);
+    Ok(())
+}
+
+fn say_silhouettes(f: &mut Figure, used: usize, all: usize, mean: f64, o: PartOptions)
+    uses alloc
+{
+    if o.stated {
+        let mut b = Buffer::new();
+        b.text("\\it{n} = ");
+        count(&mut b, used);
+        if used < all {
+            b.text(", ");
+            count(&mut b, all -% used);
+            b.text(" in no cluster");
+        }
+        b.text(", mean ");
+        decimals(&mut b, mean, 2);
+        title_from(&mut f, b);
+    }
+    let mut b = Buffer::new();
+    b.text("Silhouettes of ");
+    counted(&mut b, used, "row");
+    b.text(", the largest ones of each cluster on top. The dashed line is their mean, ");
+    decimals(&mut b, mean, 3);
+    b.text(". The legend has the number of rows and the mean of each cluster.");
+    tell_all(&mut f, b);
+}
+
+pub fn silhouettes(values: &[f64], labels: &[usize], count: usize, o: PartOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let mut f = Figure::new(o.theme);
+    silhouettes_on(&mut f, &values, &labels, count, o)?;
+    Ok(f)
+}

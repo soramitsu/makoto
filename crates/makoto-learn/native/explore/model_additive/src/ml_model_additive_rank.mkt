@@ -1,0 +1,189 @@
+use ml_matrix::zeros;
+use ml_model_columns::{choose_among, choose_sized};
+use ml_model_terms::{NONE, TermKind, enter};
+use ml_qr::{factor, upper};
+use ml_real::{INFINITY, NAN};
+use ml_vec::{filled, push};
+
+/// How many rows enter the triangle at a time.
+const BLOCK: usize = 256;
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { NAN }
+}
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// Whether penalty `k` is 0, or no penalty at all.
+fn is_nothing(k: usize, penalties: &[f64]) -> bool {
+    k == NONE || (k < penalties.len() && penalties[k] == 0.0)
+}
+
+pub fn bare_columns(l: &Layout, penalties: &[f64]) -> Result<Vec<usize>, Error> {
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..l.columns {
+        let i = 2 *% j;
+        if i < l.owners.len() && i +% 1 < l.owners.len() {
+            if is_nothing(l.owners[i], &penalties) && is_nothing(l.owners[i +% 1], &penalties) {
+                push(&mut out, j)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The coefficients that each of `columns` stands for, with a row for each coefficient.
+fn meaning(l: &Layout, columns: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let m = columns.len();
+    let mut out = zeros(l.raws, m)?;
+    for c in 0..m {
+        let j = columns[c];
+        if j == 0 {
+            set(&mut out.data, c, 1.0);
+        }
+        for k in 0..l.blocks.len() {
+            let b = l.blocks[k];
+            if j >= b.column && j -% b.column < b.columns {
+                for r in 0..b.size {
+                    let v = cell(&l.turns, b.turn +% r *% b.columns +% (j -% b.column));
+                    set(&mut out.data, (b.raw +% r) *% m +% c, v);
+                }
+            }
+        }
+    }
+    let t = mem_replace(&mut out.data, vec_new());
+    Ok(t)
+}
+
+/// For each of `columns` the variable of the straight line that it is, or `NONE`.
+fn lines(l: &Layout, columns: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for c in 0..columns.len() {
+        let mut v = NONE;
+        for k in 0..l.blocks.len() {
+            let b = l.blocks[k];
+            match b.kind {
+                TermKind::Line => {
+                    if b.column == columns[c] {
+                        v = b.first.variable;
+                    }
+                }
+                _ => {}
+            }
+        }
+        push(&mut out, v)?;
+    }
+    Ok(out)
+}
+
+pub fn stand_out(r: &Matrix, rows: usize) -> Result<bool, Error> {
+    let c = choose_among(&r, rows, LEAST_PART)?;
+    Ok(rows >= r.cols && c.aliased.len() == 0)
+}
+
+pub fn chosen(t: &Triangle) -> Result<Choice, Error> {
+    choose_sized(&t.r, &t.sizes, t.rows, LEAST_PART)
+}
+
+pub fn triangle(
+    l: &Layout,
+    x: &Matrix,
+    weights: &[f64],
+    columns: &[usize],
+    ridge: &[f64],
+) -> Result<Triangle, Error> {
+    let m = columns.len();
+    if m > 10000 {
+        return Err(Error::Limit);
+    }
+    let turn = meaning(&l, &columns)?;
+    let straight = lines(&l, &columns)?;
+    let mut at = filled(l.slots, 0usize)?;
+    let mut values = filled(l.slots, 0.0)?;
+    let mut sizes = filled(m, 0.0)?;
+    // The triangle of the rows so far, and below it the next ones.
+    let mut a = zeros(m +% BLOCK, m)?;
+    let mut used: usize = 0;
+    let mut waiting: usize = 0;
+    for i in 0..x.rows {
+        let w = cell(&weights, i);
+        if w > 0.0 {
+            let slots = enter(&l, &x.data, i *% x.cols, &mut at, &mut values);
+            if slots == NONE {
+                return Err(Error::Domain);
+            }
+            let size = f64_sqrt(w);
+            for c in 0..m {
+                let mut s = 0.0;
+                let mut most = 0.0;
+                for k in 0..slots {
+                    if k < at.len() {
+                        let v = cell(&values, k) * cell(&turn, at[k] *% m +% c);
+                        s = s + v;
+                        most = most + f64_abs(v);
+                    }
+                }
+                if c < straight.len() && straight[c] != NONE {
+                    most = f64_abs(cell(&x.data, i *% x.cols +% straight[c]));
+                }
+                let sum = cell(&sizes, c) + w * most * most;
+                set(&mut sizes, c, sum);
+                set(&mut a.data, (m +% waiting) *% m +% c, size * s);
+            }
+            used = used +% 1;
+            waiting = waiting +% 1;
+        }
+        if waiting == BLOCK {
+            fold(&mut a)?;
+            waiting = 0;
+        }
+    }
+    for c in 0..m {
+        let v = cell(&ridge, columns[c]);
+        if v > 0.0 && v < INFINITY {
+            set(&mut a.data, (m +% waiting) *% m +% c, f64_sqrt(v));
+            let sum = cell(&sizes, c) + v;
+            set(&mut sizes, c, sum);
+            used = used +% 1;
+            waiting = waiting +% 1;
+        }
+        if waiting == BLOCK {
+            fold(&mut a)?;
+            waiting = 0;
+        }
+    }
+    fold(&mut a)?;
+    let mut r = zeros(m, m)?;
+    for k in 0..r.data.len() {
+        let v = cell(&a.data, k);
+        set(&mut r.data, k, v);
+    }
+    for c in 0..m {
+        let v = f64_sqrt(cell(&sizes, c));
+        set(&mut sizes, c, v);
+    }
+    Ok(Triangle { r: r, sizes: sizes, rows: used })
+}
+
+/// Replace the triangle by that of all rows of `a`, and clear the rows below it.
+fn fold(a: &mut Matrix) -> Result<(), Error>
+    uses alloc
+{
+    let f = factor(&a)?;
+    let r = upper(&f)?;
+    for k in 0..a.data.len() {
+        let v = if k < r.data.len() { r.data[k] } else { 0.0 };
+        set(&mut a.data, k, v);
+    }
+    Ok(())
+}

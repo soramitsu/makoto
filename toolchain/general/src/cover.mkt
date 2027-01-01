@@ -1,0 +1,377 @@
+use arena::get;
+use arena::put;
+use arena::take;
+
+// Whether patterns cover all values. A row is a list of patterns, one for
+// each value in a sequence, and a table is a list of rows. A pattern of zero
+// accepts everything. The question is always the same: is there a sequence
+// of values that `row` accepts and no row of the table does?
+
+const HEAD: usize = 0;
+const REST: usize = 1;
+
+fn cell(m: &mut Vec<usize>, first: usize, after: usize) -> usize uses alloc {
+    let made: usize = take(&mut m, 2);
+    put(&mut m, made, HEAD, first);
+    put(&mut m, made, REST, after);
+    return made;
+}
+
+fn head(m: &[usize], list: usize) -> usize { return get(&m, list, HEAD); }
+
+fn rest(m: &[usize], list: usize) -> usize { return get(&m, list, REST); }
+
+// The first pattern of a row, with every name counted as `_`.
+fn front(m: &[usize], row: usize) -> usize {
+    let p: usize = head(&m, row);
+    let kind: usize = tree::kind(&m, p);
+    if kind == tree::ANY || kind == tree::BINDING { return 0; }
+    return p;
+}
+
+// Put the alternatives of an or-pattern at the front of a row into rows of
+// their own.
+fn spread(m: &mut Vec<usize>, table: usize) -> usize uses alloc {
+    let mut at: usize = table;
+    let mut turned: usize = 0;
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let row: usize = head(&m, at);
+        let p: usize = front(&m, row);
+        if tree::kind(&m, p) == tree::EITHER {
+            let mut one: usize = tree::first(&m, p);
+            while one != 0 && fuel > 0
+                decreases fuel
+            {
+                fuel = fuel - 1;
+                let after: usize = rest(&m, row);
+                let made: usize = cell(&mut m, one, after);
+                turned = cell(&mut m, made, turned);
+                one = tree::next(&m, one);
+            }
+        } else {
+            turned = cell(&mut m, row, turned);
+        }
+        at = rest(&m, at);
+    }
+    return turned;
+}
+
+// The values of integer patterns as numbers from zero on that keep the
+// order. The end of the range decides which end of the pattern is meant.
+pub fn key(m: &[usize], p: usize, high: bool) -> u128 {
+    let mut n: usize = p;
+    if tree::kind(&m, p) == tree::RANGE_PATTERN { n = if high { tree::second(&m, p) } else { tree::first(&m, p) }; }
+    let tag: usize = types::base_tag(&m, get(&m, n, tree::TYPE));
+    let value: u128 = literal::value(&m, get(&m, get(&m, n, tree::A), scanner::NAME));
+    let middle: u128 = 170141183460469231731687303715884105728;
+    if !types::signed(tag) && tag != types::INT { return value; }
+    if get(&m, n, tree::B) == 1 { return middle -% value; }
+    return middle +% value;
+}
+
+fn least(tag: usize) -> u128 {
+    let middle: u128 = 170141183460469231731687303715884105728;
+    if !types::signed(tag) || tag == types::BIGINT { return 0; }
+    return middle - types::limit(tag) - 1;
+}
+
+fn most(tag: usize) -> u128 {
+    let middle: u128 = 170141183460469231731687303715884105728;
+    if !types::machine(tag) { return 340282366920938463463374607431768211455; }
+    if !types::signed(tag) { return types::limit(tag); }
+    return middle + types::limit(tag);
+}
+
+fn numeric(kind: usize) -> bool { return kind == tree::NUMBER_PATTERN || kind == tree::RANGE_PATTERN; }
+
+fn contains(m: &[usize], p: usize, value: u128) -> bool {
+    return key(&m, p, false) <= value && value <= key(&m, p, true);
+}
+
+// The number of parts of the values that a pattern accepts.
+fn parts(m: &[usize], p: usize) -> usize {
+    let kind: usize = tree::kind(&m, p);
+    if kind == tree::TUPLE_PATTERN { return tree::child_count(&m, p); }
+    if kind != tree::VARIANT_PATTERN { return 0; }
+    return cases::declared(&m, p);
+}
+
+// The patterns of all parts of `p` in front of `after`. Parts that the
+// pattern leaves out accept everything.
+fn opened(m: &mut Vec<usize>, p: usize, after: usize) -> usize uses alloc {
+    let by_name: bool = tree::kind(&m, p) == tree::VARIANT_PATTERN && tree::has(get(&m, p, tree::D), 1);
+    let count: usize = parts(&m, p);
+    let mut list: usize = after;
+    let mut i: usize = count;
+    while i > 0
+        decreases i
+    {
+        i = i - 1;
+        let mut inner: usize = 0;
+        if by_name { inner = cases::field_at(&m, p, i); }
+        else { inner = cases::child_at(&m, p, i); }
+        list = cell(&mut m, inner, list);
+    }
+    return list;
+}
+
+fn blank(m: &mut Vec<usize>, count: usize, after: usize) -> usize uses alloc {
+    let mut list: usize = after;
+    let mut i: usize = count;
+    while i > 0
+        decreases i
+    {
+        i = i - 1;
+        list = cell(&mut m, 0, list);
+    }
+    return list;
+}
+
+// What is left of a row for the values that `p` describes: a variant, a
+// truth value, a record, or for integers the number `value`. Zero when the
+// row accepts none of them, and otherwise a cell that holds the row.
+fn narrowed(m: &mut Vec<usize>, row: usize, p: usize, value: u128) -> usize uses alloc {
+    let mine: usize = front(&m, row);
+    let after: usize = rest(&m, row);
+    let kind: usize = tree::kind(&m, p);
+    let mut left: usize = after;
+    if mine == 0 {
+        let part1: usize = parts(&m, p);
+        left = blank(&mut m, part1, after);
+    } else if numeric(kind) {
+        if !contains(&m, mine, value) { return 0; }
+    } else if kind == tree::BOOL_PATTERN {
+        if get(&m, mine, tree::A) != get(&m, p, tree::A) { return 0; }
+    } else {
+        if kind == tree::VARIANT_PATTERN && get(&m, mine, tree::NOTE) != get(&m, p, tree::NOTE) { return 0; }
+        left = opened(&mut m, mine, after);
+    }
+    return cell(&mut m, left, 0);
+}
+
+fn narrow(m: &mut Vec<usize>, table: usize, p: usize, value: u128) -> usize uses alloc {
+    let mut at: usize = table;
+    let mut turned: usize = 0;
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let part1: usize = head(&m, at);
+        let made: usize = narrowed(&mut m, part1, p, value);
+        if made != 0 {
+            put(&mut m, made, REST, turned);
+            turned = made;
+        }
+        at = rest(&m, at);
+    }
+    return turned;
+}
+
+// The rows that accept every first value, without that value.
+fn others(m: &mut Vec<usize>, table: usize) -> usize uses alloc {
+    let mut at: usize = table;
+    let mut turned: usize = 0;
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let row: usize = head(&m, at);
+        if front(&m, row) == 0 {
+            let after: usize = rest(&m, row);
+            turned = cell(&mut m, after, turned);
+        }
+        at = rest(&m, at);
+    }
+    return turned;
+}
+
+// Some pattern at the front of the table that asks for a certain value.
+fn sample(m: &[usize], table: usize) -> usize {
+    let mut at: usize = table;
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let p: usize = front(&m, head(&m, at));
+        if p != 0 { return p; }
+        at = rest(&m, at);
+    }
+    return 0;
+}
+
+// The row at the front of the table that stands for a variant, or zero.
+fn mentions(m: &[usize], table: usize, variant: usize) -> usize {
+    let mut at: usize = table;
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let p: usize = front(&m, head(&m, at));
+        if p != 0 && get(&m, p, tree::NOTE) == variant { return p; }
+        at = rest(&m, at);
+    }
+    return 0;
+}
+
+// The smallest value above `from` at which some row begins or has ended.
+fn border(m: &[usize], table: usize, from: u128, last: u128) -> u128 {
+    let mut at: usize = table;
+    let mut best: u128 = last;
+    let mut fuel: usize = m.len();
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let p: usize = front(&m, head(&m, at));
+        if p != 0 {
+            let low: u128 = key(&m, p, false);
+            let high: u128 = key(&m, p, true);
+            if low > from && low < best { best = low; }
+            if high >= from && high < best { best = high +% 1; }
+        }
+        at = rest(&m, at);
+    }
+    return best;
+}
+
+// Whether `row` accepts something that the table does not.
+pub fn useful(m: &mut Vec<usize>, given: usize, row: usize, fuel: usize) -> bool {
+    if fuel == 0 || arena::failed(&m) { return true; }
+    if row == 0 { return given == 0; }
+    let table: usize = spread(&mut m, given);
+    let p: usize = front(&m, row);
+    let after: usize = rest(&m, row);
+    let kind: usize = tree::kind(&m, p);
+    let mut wanted: usize = p;
+    if p == 0 { wanted = sample(&m, table); }
+    let shape: usize = tree::kind(&m, wanted);
+    let mut left: usize = m.len();
+    if wanted == 0 {
+        let less: usize = others(&mut m, table);
+        let found: bool = useful(&mut m, less, after, fuel - 1);
+        return found;
+    }
+    if kind == tree::EITHER {
+        let mut one: usize = tree::first(&m, p);
+        while one != 0 && left > 0
+            decreases left
+        {
+            left = left - 1;
+            let made: usize = cell(&mut m, one, after);
+            let found: bool = useful(&mut m, table, made, fuel - 1);
+            if found { return true; }
+            one = tree::next(&m, one);
+        }
+        return false;
+    }
+    if numeric(shape) {
+        let tag: usize = types::base_tag(&m, get(&m, wanted, tree::TYPE));
+        let mut value: u128 = if p == 0 { least(tag) } else { key(&m, p, false) };
+        let last: u128 = if p == 0 { most(tag) } else { key(&m, p, true) };
+        while left > 0
+            decreases left
+        {
+            left = left - 1;
+            let less: usize = narrow(&mut m, table, wanted, value);
+            let found: bool = useful(&mut m, less, after, fuel - 1);
+            if found { return true; }
+            let next: u128 = border(&m, table, value, last);
+            if next <= value || next > last || value == last { left = 0; }
+            else { value = next; }
+        }
+        if p != 0 || types::machine(tag) { return false; }
+        // No set of patterns covers the integers without bounds.
+        let less: usize = others(&mut m, table);
+        let found: bool = useful(&mut m, less, after, fuel - 1);
+        return found;
+    }
+    if p != 0 || shape == tree::TUPLE_PATTERN {
+        let less: usize = narrow(&mut m, table, wanted, 0);
+        let part: usize = narrowed(&mut m, row, wanted, 0);
+        let part1: usize = head(&m, part);
+        let found: bool = useful(&mut m, less, part1, fuel - 1);
+        return found;
+    }
+    // Any value is allowed: try each variant, or each truth value.
+    let mut variant: usize = tree::first(&m, tree::up(&m, get(&m, wanted, tree::NOTE)));
+    if shape == tree::BOOL_PATTERN { variant = 0; }
+    let single: bool = shape == tree::VARIANT_PATTERN && get(&m, wanted, tree::SORT) == meaning::RECORD;
+    if single {
+        let less: usize = narrow(&mut m, table, wanted, 0);
+        let part: usize = narrowed(&mut m, row, wanted, 0);
+        let part2: usize = head(&m, part);
+        let found: bool = useful(&mut m, less, part2, fuel - 1);
+        return found;
+    }
+    let mut truth: usize = 0;
+    while (variant != 0 || (shape == tree::BOOL_PATTERN && truth < 2)) && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let mut tried: usize = 0;
+        if shape == tree::BOOL_PATTERN {
+            tried = tree::node(&mut m, tree::BOOL_PATTERN, 0);
+            put(&mut m, tried, tree::A, truth);
+            truth = truth + 1;
+        } else {
+            if tree::kind(&m, variant) == tree::VARIANT {
+                tried = mentions(&m, table, variant);
+                if tried == 0 {
+                    let less: usize = others(&mut m, table);
+                    let found: bool = useful(&mut m, less, after, fuel - 1);
+                    return found;
+                }
+            }
+            variant = tree::next(&m, variant);
+        }
+        if tried != 0 {
+            let less: usize = narrow(&mut m, table, tried, 0);
+            let part: usize = narrowed(&mut m, row, tried, 0);
+            let part3: usize = head(&m, part);
+            let found: bool = useful(&mut m, less, part3, fuel - 1);
+            if found { return true; }
+        }
+    }
+    return false;
+}
+
+// A pattern accepts every value of its type.
+pub fn complete(m: &mut Vec<usize>, p: usize) -> bool {
+    let row: usize = cell(&mut m, p, 0);
+    let table: usize = cell(&mut m, row, 0);
+    let all: usize = cell(&mut m, 0, 0);
+    let more: bool = useful(&mut m, table, all, 4096);
+    return !more;
+}
+
+// Check the arms of a match in order.
+pub fn arms(m: &mut Vec<usize>, n: usize) {
+    let mut arm: usize = tree::second(&m, n);
+    let mut table: usize = 0;
+    let given: bool = get(&m, n, tree::A) == 1;
+    let mut fuel: usize = 65536;
+    while arm != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let p: usize = tree::first(&m, arm);
+        let row: usize = cell(&mut m, p, 0);
+        let new: bool = useful(&mut m, table, row, 4096);
+        // The second arm of `if let` is written by the compiler.
+        if !new && !given { tree::blame(&mut m, faults::COVERED, p); }
+        if !new && given { tree::blame(&mut m, faults::COVERED, n); }
+        table = cell(&mut m, row, table);
+        arm = tree::next(&m, arm);
+    }
+    let all: usize = cell(&mut m, 0, 0);
+    let more: bool = useful(&mut m, table, all, 4096);
+    if more { tree::blame(&mut m, faults::EXHAUSTIVE, n); }
+}

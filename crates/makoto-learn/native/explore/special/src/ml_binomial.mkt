@@ -1,0 +1,118 @@
+use ml_count_search::{done, search, told};
+use ml_extended::{
+    Tail,
+    exactly,
+    ln_extended,
+    log1p_extended,
+    logarithm,
+    over,
+    rounded,
+    times,
+    whole,
+};
+use ml_ibeta::{Share, beta_density, beta_density_near_zero, beta_tail};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{pair_div, pair_mul, two_sum};
+
+const TWO_53: u64 = 9007199254740992;
+
+/// Below it `p^k` is all that is left of the probability.
+const NEAR: f64 = 1e-150;
+
+fn chance(p: f64) -> bool {
+    p >= 0.0 && p <= 1.0
+}
+
+fn mass(k: u64, n: u64, p: f64) -> Tail {
+    if n > TWO_53 || !chance(p) {
+        return Tail { log: exactly(NAN), factor: exactly(1.0) };
+    }
+    if k > n || (p == 0.0 && k > 0) || (p == 1.0 && k < n) {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    if p == 0.0 || p == 1.0 {
+        return whole(true);
+    }
+    let a = k as f64;
+    let b = (n - k) as f64;
+    if k == 0 {
+        return Tail {
+            log: pair_mul(log1p_extended(exactly(-p)), exactly(b)),
+            factor: exactly(1.0),
+        };
+    }
+    if k == n {
+        return Tail { log: pair_mul(ln_extended(exactly(p)), exactly(a)), factor: exactly(1.0) };
+    }
+    let t = if p < NEAR {
+        beta_density_near_zero(a, b, ln_extended(exactly(p)))
+    } else {
+        beta_density(a, b, Share { x: exactly(p), y: two_sum(1.0, -p) })
+    };
+    // Times n / (k (n - k)).
+    let u = over(over(t, a), b);
+    Tail { log: u.log, factor: pair_mul(u.factor, exactly(n as f64)) }
+}
+
+/// The probability above `k`, or up to `k`.
+fn tail(k: u64, n: u64, p: f64, upper: bool) -> f64 {
+    if n > TWO_53 || !chance(p) {
+        return NAN;
+    }
+    if k >= n || p == 0.0 || p == 1.0 {
+        let up: bool = k < n && p == 1.0;
+        return rounded(whole(up == upper));
+    }
+    let s = Share { x: exactly(p), y: two_sum(1.0, -p) };
+    rounded(beta_tail((k + 1) as f64, (n - k) as f64, s, !upper))
+}
+
+pub fn pmf(k: u64, n: u64, p: f64) -> f64 {
+    rounded(mass(k, n, p))
+}
+
+pub fn ln_pmf(k: u64, n: u64, p: f64) -> f64 {
+    logarithm(mass(k, n, p))
+}
+
+pub fn cdf(k: u64, n: u64, p: f64) -> f64 {
+    tail(k, n, p, false)
+}
+
+pub fn sf(k: u64, n: u64, p: f64) -> f64 {
+    tail(k, n, p, true)
+}
+
+/// The least `k` whose tail is on the right side of `q`.
+fn least(q: f64, n: u64, p: f64, upper: bool) -> f64 {
+    if n > TWO_53 || !chance(p) || !chance(q) {
+        return NAN;
+    }
+    if p == 0.0 || p == 1.0 {
+        return if p == 0.0 { 0.0 } else { n as f64 };
+    }
+    let m = n as f64;
+    if q == 0.0 || q == 1.0 {
+        return if (q == 0.0) == upper { m } else { 0.0 };
+    }
+    // A normal quantile with a correction for the skewness.
+    let z = if upper { ml_normal::sf_quantile(q) } else { ml_normal::quantile(q) };
+    let guess = m * p + z * f64_sqrt(m * p * (1.0 - p)) + (z * z - 1.0) * (1.0 - 2.0 * p) / 6.0;
+    let mut s = search(guess, m);
+    for _step in 0..120u32 {
+        if done(s) {
+            break;
+        }
+        let t = tail(s.at as% u64, n, p, upper);
+        s = told(s, if upper { t <= q } else { t >= q });
+    }
+    s.at
+}
+
+pub fn quantile(q: f64, n: u64, p: f64) -> f64 {
+    least(q, n, p, false)
+}
+
+pub fn sf_quantile(q: f64, n: u64, p: f64) -> f64 {
+    least(q, n, p, true)
+}

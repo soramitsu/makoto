@@ -1,0 +1,504 @@
+use ml_error::Error;
+use ml_plot::checked;
+use ml_plot_model::{Kind, Mark};
+use ml_space::{Shadows, Body, Shape, body};
+use ml_vec::{copied, product, push};
+
+/// Copy three columns into a body.
+fn held(b: &mut Body, x: &[f64], y: &[f64], z: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    b.x = copied(&x)?;
+    b.y = copied(&y)?;
+    b.z = copied(&z)?;
+    Ok(())
+}
+
+/// Spread a grid into its points.
+fn spread(b: &mut Body, x: &[f64], y: &[f64], z: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..y.len() {
+        for j in 0..x.len() {
+            push(&mut b.x, x[j])?;
+            push(&mut b.y, y[i])?;
+        }
+    }
+    b.z = copied(&z)?;
+    b.cols = x.len();
+    b.even = true;
+    Ok(())
+}
+
+/// Whether each number is greater than the one before, or each one less.
+fn monotonic(xs: &[f64]) -> bool {
+    let mut up = true;
+    let mut down = true;
+    for i in 0..xs.len() {
+        if i > 0 {
+            up = up && xs[i] > xs[i - 1];
+            down = down && xs[i] < xs[i - 1];
+        }
+    }
+    up || down
+}
+
+/// What the method for the last mark changes, or `None` if there is no mark.
+fn last(bodies: &[Body]) -> Option<usize>
+    ensures match result {
+        Some(n) => n < bodies.len(),
+        None => true,
+    }
+{
+    if bodies.len() == 0 { None } else { Some(bodies.len() - 1) }
+}
+
+fn is_sheet(s: Shape) -> bool {
+    match s {
+        Shape::Sheet => true,
+        _ => false,
+    }
+}
+
+fn is_bars(s: Shape) -> bool {
+    match s {
+        Shape::Bars => true,
+        _ => false,
+    }
+}
+
+fn is_points(s: Shape) -> bool {
+    match s {
+        Shape::Points => true,
+        _ => false,
+    }
+}
+
+/// Set what is drawn on the floor. The cuts on the walls stay.
+fn set_floor(s: &mut Shadows, levels: Vec<f64>, about: usize, filled: bool) {
+    s.levels = levels;
+    s.about = about;
+    s.filled = filled;
+}
+
+impl Space {
+    /// Add a mark of a kind to the flat figure, which finds its series, and return its number.
+    fn carrier(&mut self, kind: Kind) -> Option<usize>
+        uses alloc
+    {
+        let n = self.flat.marks.len();
+        let none: [f64; 0] = [];
+        self.flat.scatter(&none, &none);
+        if self.flat.marks.len() <= n {
+            return None;
+        }
+        self.flat.marks[n].kind = kind;
+        Some(n)
+    }
+
+    fn put(&mut self, b: Body, done: Result<(), Error>)
+        uses alloc
+    {
+        if let Err(e) = done {
+            self.failed(e);
+            return;
+        }
+        let added = push(&mut self.bodies, b);
+        if let Err(e) = added {
+            self.failed(e);
+        }
+        self.name_bar();
+    }
+
+    pub fn scatter(&mut self, x: &[f64], y: &[f64], z: &[f64]) {
+        if x.len() != y.len() || x.len() != z.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let mark = self.carrier(Kind::Scatter);
+        if let Some(n) = mark {
+            let mut b = body(Shape::Points, n);
+            let done = held(&mut b, &x, &y, &z);
+            self.put(b, done);
+        }
+    }
+
+    pub fn line(&mut self, x: &[f64], y: &[f64], z: &[f64]) {
+        if x.len() != y.len() || x.len() != z.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let mark = self.carrier(Kind::Line);
+        if let Some(n) = mark {
+            let mut b = body(Shape::Line, n);
+            let done = held(&mut b, &x, &y, &z);
+            self.put(b, done);
+        }
+    }
+
+    /// The kind of the mark of a surface: with colours for values, or in the colour of an open series.
+    fn sheet_kind(&self) -> Kind {
+        match self.flat.open {
+            Some(_) => Kind::Bars,
+            None => Kind::Heat,
+        }
+    }
+
+    pub fn surface(&mut self, x: &[f64], y: &[f64], z: &[f64]) {
+        if x.len() < 2 || y.len() < 2 || product(x.len(), y.len()) != Some(z.len()) {
+            self.failed(Error::Shape);
+            return;
+        }
+        if !monotonic(&x) || !monotonic(&y) {
+            self.failed(Error::Domain);
+            return;
+        }
+        let kind = self.sheet_kind();
+        let mark = self.carrier(kind);
+        if let Some(n) = mark {
+            let mut b = body(Shape::Sheet, n);
+            let done = spread(&mut b, &x, &y, &z);
+            self.put(b, done);
+        }
+    }
+
+    pub fn sheet(&mut self, x: &[f64], y: &[f64], z: &[f64], cols: usize) {
+        if x.len() != y.len() || x.len() != z.len() || cols < 2 {
+            self.failed(Error::Shape);
+            return;
+        }
+        let rows = x.len() / cols;
+        if rows < 2 || product(rows, cols) != Some(x.len()) {
+            self.failed(Error::Shape);
+            return;
+        }
+        let kind = self.sheet_kind();
+        let mark = self.carrier(kind);
+        if let Some(n) = mark {
+            let mut b = body(Shape::Sheet, n);
+            b.cols = cols;
+            let done = held(&mut b, &x, &y, &z);
+            self.put(b, done);
+        }
+    }
+
+    pub fn wire(&mut self, x: &[f64], y: &[f64], z: &[f64]) {
+        let before = self.bodies.len();
+        self.surface(&x, &y, &z);
+        let n = self.bodies.len();
+        if n > before && n > 0 {
+            let k = self.bodies[n - 1].mark;
+            self.bodies[n - 1].bare = true;
+            let points = 0.6 * self.flat.theme.line;
+            self.bare_edges(points);
+            if k < self.flat.marks.len() {
+                self.flat.marks[k].kind = Kind::Line;
+            }
+        }
+    }
+
+    /// Set the width of the edges of the last body.
+    fn bare_edges(&mut self, points: f64) {
+        let n = self.bodies.len();
+        if n > 0 {
+            self.bodies[n - 1].edge = Some(points);
+        }
+    }
+
+    pub fn bars(&mut self, x: &[f64], y: &[f64], z: &[f64]) {
+        if x.len() != y.len() || x.len() != z.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let mark = self.carrier(Kind::Bars);
+        if let Some(n) = mark {
+            let mut b = body(Shape::Bars, n);
+            b.edge = Some(0.5 * self.flat.theme.axis);
+            let done = held(&mut b, &x, &y, &z);
+            self.put(b, done);
+        }
+    }
+
+    pub fn note(&mut self, text: &[u8], x: f64, y: f64, z: f64) {
+        let good = checked(&self.flat.theme, &text);
+        match good {
+            Ok(t) => {
+                let mark = self.carrier(Kind::Note);
+                if let Some(n) = mark {
+                    if n < self.flat.marks.len() {
+                        self.flat.marks[n].text = t;
+                    }
+                    let mut b = body(Shape::Note, n);
+                    let at = [x, y, z];
+                    let done = held(&mut b, &at[0..1], &at[1..2], &at[2..3]);
+                    self.put(b, done);
+                }
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn values(&mut self, values: &[f64]) {
+        let place = last(&self.bodies);
+        match place {
+            Some(n) => self.valued(n, &values),
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    fn valued(&mut self, n: usize, values: &[f64])
+        uses alloc
+    {
+        if n >= self.bodies.len() {
+            return;
+        }
+        let k = self.bodies[n].mark;
+        if self.bodies[n].z.len() != values.len() || k >= self.flat.marks.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let points = is_points(self.bodies[n].shape);
+        if !points && !is_sheet(self.bodies[n].shape) && !is_bars(self.bodies[n].shape) {
+            self.failed(Error::Domain);
+            return;
+        }
+        let copy = copied(&values);
+        match copy {
+            Ok(v) => {
+                self.flat.marks[k].z = v;
+                if !points {
+                    self.flat.marks[k].kind = Kind::Heat;
+                }
+                self.name_bar();
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn sizes(&mut self, sizes: &[f64]) {
+        let place = last(&self.bodies);
+        match place {
+            Some(n) => self.sized(n, &sizes),
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    fn sized(&mut self, n: usize, sizes: &[f64])
+        uses alloc
+    {
+        if n >= self.bodies.len() {
+            return;
+        }
+        let k = self.bodies[n].mark;
+        if self.bodies[n].z.len() != sizes.len() || k >= self.flat.marks.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        if !is_points(self.bodies[n].shape) {
+            self.failed(Error::Domain);
+            return;
+        }
+        let copy = copied(&sizes);
+        match copy {
+            Ok(v) => {
+                self.flat.marks[k].u = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn color(&mut self, color: Rgba) {
+        self.flat.color(color);
+        let place = last(&self.bodies);
+        if let Some(n) = place {
+            if n < self.bodies.len() {
+                let k = self.bodies[n].mark;
+                let sheet = is_sheet(self.bodies[n].shape) && !self.bodies[n].bare;
+                if sheet && k < self.flat.marks.len() {
+                    if let Some(_) = self.flat.marks[k].look.color {
+                        self.flat.marks[k].kind = Kind::Bars;
+                        self.name_bar();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn fade(&mut self, weight: f64) {
+        self.flat.fade(weight);
+    }
+
+    pub fn width(&mut self, points: f64) {
+        self.flat.width(points);
+        let place = last(&self.bodies);
+        if let Some(n) = place {
+            if n < self.bodies.len() && self.bodies[n].bare && points > 0.0 {
+                self.bodies[n].edge = Some(points);
+            }
+        }
+    }
+
+    pub fn dash(&mut self, pattern: Pattern) {
+        self.flat.dash(pattern);
+    }
+
+    pub fn marker(&mut self, marker: Marker) {
+        self.flat.marker(marker);
+    }
+
+    pub fn size(&mut self, points: f64) {
+        self.flat.size(points);
+    }
+
+    pub fn hollow(&mut self) {
+        self.flat.hollow();
+    }
+
+    pub fn map(&mut self, map: Map) {
+        self.flat.map(map);
+    }
+
+    pub fn map_range(&mut self, low: f64, high: f64) {
+        self.flat.map_range(low, high);
+    }
+
+    pub fn map_reversed(&mut self) {
+        self.flat.map_reversed();
+    }
+
+    pub fn edges(&mut self, points: f64, color: Rgba) {
+        let place = last(&self.bodies);
+        if !(points >= 0.0) || !(points <= 100.0) {
+            self.failed(Error::Domain);
+            return;
+        }
+        match place {
+            Some(n) => {
+                if n < self.bodies.len() {
+                    self.bodies[n].edge = Some(points);
+                    self.bodies[n].edge_color = Some(color);
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    pub fn light(&mut self, strength: f64) {
+        let place = last(&self.bodies);
+        if !(strength >= 0.0 && strength <= 1.0) {
+            self.failed(Error::Domain);
+            return;
+        }
+        match place {
+            Some(n) => {
+                if n < self.bodies.len() {
+                    self.bodies[n].light = Some(strength);
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    pub fn drops(&mut self) {
+        let place = last(&self.bodies);
+        match place {
+            Some(n) => {
+                if n < self.bodies.len() {
+                    self.bodies[n].drops = true;
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    pub fn see_through(&mut self) {
+        let place = last(&self.bodies);
+        match place {
+            Some(n) => {
+                if n < self.bodies.len() {
+                    self.bodies[n].open = true;
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    pub fn footing(&mut self, wide: f64, deep: f64) {
+        let place = last(&self.bodies);
+        if !(wide > 0.0) || !(deep > 0.0) || !(wide + deep < 1.0 / 0.0) {
+            self.failed(Error::Domain);
+            return;
+        }
+        match place {
+            Some(n) => {
+                if n < self.bodies.len() {
+                    self.bodies[n].wide = wide;
+                    self.bodies[n].deep = deep;
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    fn floor(&mut self, levels: &[f64], about: usize, filled: bool)
+        uses alloc
+    {
+        let place = last(&self.bodies);
+        let copy = copied(&levels);
+        match place {
+            Some(n) => {
+                if n < self.bodies.len() && self.bodies[n].even {
+                    match copy {
+                        Ok(v) => {
+                            set_floor(&mut self.bodies[n].shadows, v, about, filled);
+                        }
+                        Err(e) => self.failed(e),
+                    }
+                } else {
+                    self.failed(Error::Domain);
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+
+    pub fn floor_lines(&mut self, levels: &[f64]) {
+        self.floor(&levels, 0, false);
+    }
+
+    pub fn floor_areas(&mut self, levels: &[f64]) {
+        self.floor(&levels, 0, true);
+    }
+
+    pub fn floor_steps(&mut self, about: usize, filled: bool) {
+        let none: [f64; 0] = [];
+        if about == 0 || about > 1000 {
+            self.failed(Error::Domain);
+            return;
+        }
+        self.floor(&none, about, filled);
+    }
+
+    pub fn wall_lines(&mut self, xs: &[f64], ys: &[f64]) {
+        let place = last(&self.bodies);
+        let across = copied(&xs);
+        let along = copied(&ys);
+        match place {
+            Some(n) => {
+                if n < self.bodies.len() && self.bodies[n].even {
+                    if let Ok(v) = across {
+                        self.bodies[n].shadows.across = v;
+                    }
+                }
+                if n < self.bodies.len() && self.bodies[n].even {
+                    if let Ok(v) = along {
+                        self.bodies[n].shadows.along = v;
+                    }
+                } else {
+                    self.failed(Error::Domain);
+                }
+            }
+            None => self.failed(Error::Domain),
+        }
+    }
+}

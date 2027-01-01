@@ -1,0 +1,597 @@
+use ml_draw::fill_normal;
+use ml_matrix_cells::copy;
+use ml_matrix_product::{add_transposed, apply, whole};
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_tridiagonal::diagonalize;
+use ml_vec::{extend, filled, product, push, row_fits};
+use ml_vector::{add_scaled, all_finite, dot, norm, scale};
+
+/// The steps between two tests of the residuals.
+const STRIDE: usize = 5;
+
+/// Vectors of one length, one after the other.
+struct Basis {
+    data: Vec<f64>,
+    count: usize,
+}
+
+/// Take the components along the rows of `q`, a table of `m` orthonormal rows, out of `w`, and
+/// put their negatives into `c`.
+fn strip(q: &[f64], m: usize, n: usize, w: &mut [f64], c: &mut [f64])
+    requires q.len() == m * n && w.len() == n && c.len() == m
+    ensures w.len() == old(w).len()
+{
+    apply(&q, whole(n), &w, &mut c);
+    add_transposed(-1.0, &q, whole(n), &c, &mut w);
+}
+
+/// `strip` for the vectors of a basis.
+fn clean(b: &Basis, w: &mut [f64], n: usize) -> Result<(), Error>
+    uses alloc
+    ensures w.len() == old(w).len()
+{
+    if product(b.count, n) != Some(b.data.len()) || w.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut c = filled(b.count, 0.0)?;
+    strip(&b.data, b.count, n, &mut w, &mut c);
+    Ok(())
+}
+
+/// Twice is enough: after the second time the rest is orthogonal to working precision.
+fn orthogonal(locked: &Basis, basis: &Basis, w: &mut [f64], n: usize) -> Result<(), Error>
+    uses alloc
+    ensures w.len() == old(w).len()
+{
+    for _pass in 0..2usize
+        invariant w.len() == old(w).len()
+    {
+        clean(&locked, &mut w, n)?;
+        clean(&basis, &mut w, n)?;
+    }
+    Ok(())
+}
+
+/// Append a vector.
+fn grow(b: &mut Basis, w: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    extend(&mut b.data, &w)?;
+    b.count = b.count +% 1;
+    Ok(())
+}
+
+/// One pass: the basis, and the tridiagonal matrix with the diagonal `d` and beside it `e`, whose
+/// last element leads out of the basis.
+struct Pass {
+    basis: Basis,
+    d: Vec<f64>,
+    e: Vec<f64>,
+}
+
+fn nothing() -> Basis {
+    Basis { data: vec_new(), count: 0 }
+}
+
+/// A random unit vector orthogonal to the locked ones. False when there is none, which shows
+/// in a remainder of rounding errors.
+fn first(locked: &Basis, w: &mut [f64], n: usize, r: &mut Rng) -> Result<bool, Error>
+    uses alloc
+    ensures w.len() == old(w).len()
+{
+    if locked.count >= n {
+        return Ok(false);
+    }
+    fill_normal(&mut w, &mut r);
+    let size = norm(&w);
+    let none = nothing();
+    orthogonal(&locked, &none, &mut w, n)?;
+    let left = norm(&w);
+    if !(left > 1e-10 * size) {
+        return Ok(false);
+    }
+    scale(1.0 / left, &mut w);
+    Ok(true)
+}
+
+/// The order of the values, the largest first.
+fn falling(d: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == d.len(),
+        Err(_) => true,
+    }
+{
+    let mut keys = filled(d.len(), 0i64)?;
+    write_keys(&d, &mut keys);
+    let order = argsort(&keys)?;
+    if order.len() != d.len() {
+        return Err(Error::Shape);
+    }
+    Ok(order)
+}
+
+fn write_keys(d: &[f64], keys: &mut [i64])
+    ensures keys.len() == old(keys).len()
+{
+    for i in 0..d.len()
+        invariant keys.len() == old(keys).len()
+    {
+        if i < keys.len() {
+            keys[i] = order_key(-d[i]);
+        }
+    }
+}
+
+/// The eigenvalues of the tridiagonal matrix of a pass, and for each of them a row of `cols`
+/// numbers: the last component of its vector for 1 column, and all components for more.
+struct Ritz {
+    values: Vec<f64>,
+    parts: Vec<f64>,
+    order: Vec<usize>,
+}
+
+fn unit_rows(z: &mut [f64], m: usize, cols: usize)
+    ensures z.len() == old(z).len()
+{
+    if cols == 1 {
+        let last = z.len();
+        if last > 0 {
+            z[last - 1] = 1.0;
+        }
+        return;
+    }
+    for i in 0..m
+        invariant z.len() == old(z).len()
+    {
+        let at = i *% cols +% i;
+        if at < z.len() {
+            z[at] = 1.0;
+        }
+    }
+}
+
+fn ritz(p: &Pass, cols: usize) -> Result<Ritz, Error>
+    uses alloc
+{
+    let m = p.d.len();
+    if m == 0 || p.e.len() != m {
+        return Err(Error::Shape);
+    }
+    let mut d = ml_vec::copied::<f64>(&p.d)?;
+    let mut e = beside(&p.e)?;
+    let Some(size) = product(m, cols) else {
+        return Err(Error::Limit);
+    };
+    let mut z = filled(size, 0.0)?;
+    unit_rows(&mut z, m, cols);
+    solve(&mut d, &mut e, &mut z, cols)?;
+    let order = falling(&d)?;
+    Ok(Ritz { values: d, parts: z, order: order })
+}
+
+/// All elements but the last.
+fn beside(e: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if e.len() == 0 {
+        return Err(Error::Shape);
+    }
+    ml_vec::copied::<f64>(&e[0..e.len() - 1])
+}
+
+fn solve(d: &mut [f64], e: &mut [f64], z: &mut [f64], cols: usize) -> Result<(), Error>
+    uses alloc
+{
+    if d.len() == 0 || e.len() != d.len() - 1 || product(d.len(), cols) != Some(z.len()) {
+        return Err(Error::Shape);
+    }
+    let _progress = diagonalize(&mut d, &mut e, &mut z, cols)?;
+    Ok(())
+}
+
+fn largest_of(values: &[f64]) -> f64 {
+    ml_vector::largest_abs(&values)
+}
+
+/// The largest residual of the first `want` values in order, relative to the largest magnitude.
+fn residual_of(s: &Ritz, last: f64, want: usize) -> f64 {
+    let size = largest_of(&s.values);
+    let mut most = 0.0;
+    for t in 0..want {
+        if t < s.order.len() {
+            let i = s.order[t];
+            if i < s.parts.len() {
+                let v = f64_abs(last * s.parts[i]);
+                if v > most {
+                    most = v;
+                }
+            }
+        }
+    }
+    if size > 0.0 { most / size } else { 0.0 }
+}
+
+/// What one step says.
+#[derive(Copy)]
+struct Step {
+    /// No new direction is left.
+    closed: bool,
+}
+
+/// Multiply the last vector, `v`, and append the coefficients. `w` receives the next vector.
+fn advance<T: Operator>(
+    a: &T,
+    n: usize,
+    locked: &Basis,
+    p: &mut Pass,
+    v: &mut [f64],
+    w: &mut [f64],
+) -> Result<Step, Error>
+    uses alloc
+    ensures v.len() == old(v).len()
+    ensures w.len() == old(w).len()
+{
+    if v.len() != n || w.len() != n {
+        return Err(Error::Shape);
+    }
+    a.apply(&v, &mut w)?;
+    let along = dot(&v, &w);
+    let size = norm(&w);
+    orthogonal(&locked, &p.basis, &mut w, n)?;
+    let left = norm(&w);
+    if !(size <= 1.7976931348623157e308) {
+        return Err(Error::Domain);
+    }
+    push(&mut p.d, along)?;
+    // What is left of a vector in the span of the basis is rounding.
+    let before = largest_of(&p.d) + largest_of(&p.e);
+    let closed = !(left > 1e-14 * before) || p.basis.count +% locked.count >= n;
+    push(&mut p.e, if closed { 0.0 } else { left })?;
+    if !closed {
+        scale(1.0 / left, &mut w);
+        grow(&mut p.basis, &w)?;
+        copy(&w, &mut v);
+    }
+    Ok(Step { closed: closed })
+}
+
+fn last_of(e: &[f64]) -> f64 {
+    if e.len() > 0 { e[e.len() - 1] } else { 0.0 }
+}
+
+/// A pass for the `want` largest values. Its basis is empty when no direction is left.
+fn pass<T: Operator>(
+    a: &T,
+    n: usize,
+    want: usize,
+    locked: &Basis,
+    effort: Effort,
+    r: &mut Rng,
+) -> Result<Pass, Error>
+    uses alloc
+{
+    let mut p = Pass { basis: nothing(), d: vec_new(), e: vec_new() };
+    let mut v = filled(n, 0.0)?;
+    let mut w = filled(n, 0.0)?;
+    let some = first(&locked, &mut v, n, &mut r)?;
+    if !some {
+        return Ok(p);
+    }
+    grow(&mut p.basis, &v)?;
+    for before in 0..effort.limit {
+        let j = before + 1;
+        let step = advance(&a, n, &locked, &mut p, &mut v, &mut w)?;
+        if step.closed {
+            break;
+        }
+        if j % STRIDE == 0 && j >= want {
+            let s = ritz(&p, 1)?;
+            let last = last_of(&p.e);
+            if residual_of(&s, last, want) <= effort.tolerance {
+                break;
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// What a pass found.
+struct Found {
+    values: Vec<f64>,
+    vectors: Vec<f64>,
+    residual: f64,
+    products: usize,
+}
+
+/// `sum parts[l] q[l]` over the rows of the basis, scaled to norm 1.
+fn combine(q: &[f64], m: usize, n: usize, parts: &[f64], out: &mut [f64])
+    requires out.len() == n
+    ensures out.len() == old(out).len()
+{
+    if parts.len() != m || product(m, n) != Some(q.len()) {
+        return;
+    }
+    add_transposed(1.0, &q, whole(n), &parts, &mut out);
+    let size = norm(&out);
+    if size > 0.0 {
+        scale(1.0 / size, &mut out);
+    }
+}
+
+/// The vectors of the first `want` values.
+fn gathered(p: &Pass, n: usize, want: usize) -> Result<Found, Error>
+    uses alloc
+{
+    let m = p.d.len();
+    let mut out = Found { values: vec_new(), vectors: vec_new(), residual: 0.0, products: m };
+    if m == 0 {
+        return Ok(out);
+    }
+    let ends = ritz(&p, 1)?;
+    let s = ritz(&p, m)?;
+    let last = last_of(&p.e);
+    out.residual = residual_of(&ends, last, want);
+    for t in 0..want {
+        if t < s.order.len() {
+            let i = s.order[t];
+            let at = i *% m;
+            if i < s.values.len() && at <= s.parts.len() && s.parts.len() - at >= m {
+                let mut v = filled(n, 0.0)?;
+                gather_into(&p.basis, m, n, &s.parts, at, &mut v);
+                push(&mut out.values, s.values[i])?;
+                extend(&mut out.vectors, &v)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The basis may hold one vector more than the matrix has rows.
+fn gather_into(b: &Basis, m: usize, n: usize, parts: &[f64], at: usize, out: &mut [f64])
+    requires out.len() == n
+    requires at <= parts.len() && parts.len() - at >= m
+    ensures out.len() == old(out).len()
+{
+    front(&b.data, m, n, &parts[at..at + m], &mut out);
+}
+
+fn front(q: &[f64], m: usize, n: usize, parts: &[f64], out: &mut [f64])
+    requires out.len() == n
+    ensures out.len() == old(out).len()
+{
+    match product(m, n) {
+        Some(size) => {
+            if size <= q.len() {
+                combine(&q[0..size], m, n, &parts, &mut out);
+            }
+        }
+        None => {}
+    }
+}
+
+/// The position of the least value.
+fn least(values: &[f64]) -> usize
+    ensures values.len() > 0 ==> result < values.len()
+{
+    let mut best: usize = 0;
+    for i in 0..values.len()
+        invariant best <= i
+        invariant i > 0 ==> best < i
+    {
+        if values[i] < values[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The locked vectors: the known ones first, and then those found.
+fn locked_with(known: &[f64], found: &[f64], n: usize) -> Result<Basis, Error>
+    uses alloc
+{
+    let mut data = ml_vec::copied(&known)?;
+    extend(&mut data, &found)?;
+    if n == 0 {
+        return Ok(Basis { data: data, count: 0 });
+    }
+    let count = data.len() / n;
+    Ok(Basis { data: data, count: count })
+}
+
+fn overwrite(found: &mut Found, slot: usize, n: usize, one: &Found) {
+    write(&mut found.values, slot, &one.values);
+    replace(&mut found.vectors, slot *% n, &one.vectors);
+}
+
+fn write(values: &mut [f64], slot: usize, from: &[f64])
+    ensures values.len() == old(values).len()
+{
+    if slot < values.len() && from.len() > 0 {
+        values[slot] = from[0];
+    }
+}
+
+fn replace(all: &mut [f64], at: usize, from: &[f64])
+    ensures all.len() == old(all).len()
+{
+    for l in 0..from.len()
+        invariant all.len() == old(all).len()
+    {
+        let to = at +% l;
+        if to < all.len() {
+            all[to] = from[l];
+        }
+    }
+}
+
+/// Look for values that are larger than the least of those found. True when there are none.
+fn search_again<T: Operator>(
+    a: &T,
+    n: usize,
+    count: usize,
+    known: &[f64],
+    effort: Effort,
+    found: &mut Found,
+    r: &mut Rng,
+) -> Result<bool, Error>
+    uses alloc
+{
+    for _round in 0..2 *% count +% 2 {
+        let locked = locked_with(&known, &found.vectors, n)?;
+        let p = pass(&a, n, 1, &locked, effort, &mut r)?;
+        let one = gathered(&p, n, 1)?;
+        found.products = found.products +% one.products;
+        if one.values.len() == 0 {
+            return Ok(true);
+        }
+        if one.residual > found.residual {
+            found.residual = one.residual;
+        }
+        if found.values.len() < count {
+            push(&mut found.values, one.values[0])?;
+            extend(&mut found.vectors, &one.vectors)?;
+        } else {
+            if found.values.len() == 0 {
+                return Ok(true);
+            }
+            let slot = least(&found.values);
+            if slot >= found.values.len() {
+                return Err(Error::Shape);
+            }
+            let size = largest_of(&found.values);
+            if !(one.values[0] > found.values[slot] + effort.tolerance * size) {
+                return Ok(true);
+            }
+            overwrite(&mut found, slot, n, &one);
+        }
+    }
+    Ok(false)
+}
+
+/// The values and vectors in falling order.
+fn arranged(found: &Found, n: usize) -> Result<Found, Error>
+    uses alloc
+{
+    let order = falling(&found.values)?;
+    let mut values: Vec<f64> = vec_new();
+    let mut vectors: Vec<f64> = vec_new();
+    for t in 0..order.len() {
+        let i = if t < order.len() { order[t] } else { 0 };
+        let at = i *% n;
+        if i < found.values.len() && at <= found.vectors.len() && found.vectors.len() - at >= n {
+            push(&mut values, found.values[i])?;
+            append_part(&mut vectors, &found.vectors, at, n)?;
+        }
+    }
+    Ok(
+        Found {
+            values: values,
+            vectors: vectors,
+            residual: found.residual,
+            products: found.products,
+        },
+    )
+}
+
+fn packed(values: Vec<f64>, vectors: Vec<f64>, about: Counts, n: usize, count: usize) -> Result<
+    Extreme,
+    Error,
+>
+    ensures match result {
+        Ok(e) => holds(e, n as int, count as int),
+        Err(_) => true,
+    }
+{
+    if values.len() > count || product(values.len(), n) != Some(vectors.len()) {
+        return Err(Error::Shape);
+    }
+    Ok(
+        Extreme {
+            values: values,
+            vectors: vectors,
+            residual: about.residual,
+            products: about.products,
+            converged: about.converged,
+        },
+    )
+}
+
+/// The numbers of a result.
+#[derive(Copy)]
+struct Counts {
+    residual: f64,
+    products: usize,
+    converged: bool,
+}
+
+fn append_part(to: &mut Vec<f64>, from: &[f64], at: usize, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at > from.len() || from.len() - at < n {
+        return Err(Error::Shape);
+    }
+    extend(&mut to, &from[at..at + n])
+}
+
+/// A result in three parts.
+struct Outcome {
+    values: Vec<f64>,
+    vectors: Vec<f64>,
+    about: Counts,
+}
+
+/// All passes.
+fn search<T: Operator>(
+    a: &T,
+    n: usize,
+    count: usize,
+    known: &[f64],
+    effort: Effort,
+    r: &mut Rng,
+) -> Result<Outcome, Error>
+    uses alloc
+{
+    if (n == 0 && known.len() > 0) || (n > 0 && known.len() % n != 0) {
+        return Err(Error::Shape);
+    }
+    let locked = locked_with(&known, &known[0..0], n)?;
+    let want = if n > 0 && count > 0 { count } else { 0 };
+    let p = if want > 0 {
+        pass(&a, n, want, &locked, effort, &mut r)?
+    } else {
+        Pass { basis: nothing(), d: vec_new(), e: vec_new() }
+    };
+    let mut found = gathered(&p, n, want)?;
+    let mut complete = true;
+    if effort.again && want > 0 {
+        complete = search_again(&a, n, want, &known, effort, &mut found, &mut r)?;
+    }
+    if !all_finite(&found.vectors) || !all_finite(&found.values) {
+        return Err(Error::Domain);
+    }
+    let mut last = arranged(&found, n)?;
+    let about = Counts {
+        residual: last.residual,
+        products: last.products,
+        converged: complete && last.residual <= effort.tolerance,
+    };
+    let values = mem_replace(&mut last.values, vec_new());
+    let vectors = mem_replace(&mut last.vectors, vec_new());
+    Ok(Outcome { values: values, vectors: vectors, about: about })
+}
+
+pub fn largest<T: Operator>(
+    a: &T,
+    n: usize,
+    count: usize,
+    known: &[f64],
+    effort: Effort,
+    r: &mut Rng,
+) -> Result<Extreme, Error> {
+    let mut found = search(&a, n, count, &known, effort, &mut r)?;
+    let values = mem_replace(&mut found.values, vec_new());
+    let vectors = mem_replace(&mut found.vectors, vec_new());
+    packed(values, vectors, found.about, n, count)
+}

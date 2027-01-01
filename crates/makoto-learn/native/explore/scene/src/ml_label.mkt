@@ -1,0 +1,273 @@
+use ml_font_encoding::decode;
+use ml_font_measure::{Layout, Run, layout};
+use ml_font_tables::metrics;
+use ml_geometry::drawable;
+use ml_label_fonts::{find, replacement};
+use ml_vec::{extend, push};
+
+pub fn plain(face: Face, size: f64, text: &[u8], kerned: bool) -> Result<Label, Error> {
+    let mut l = blank(face, size);
+    append(&mut l, face, size, 0.0, 0.0, &text, kerned)?;
+    Ok(l)
+}
+
+pub fn blank(face: Face, size: f64) -> Label {
+    Label {
+        text: vec_new(),
+        glyphs: vec_new(),
+        spans: vec_new(),
+        width: 0.0,
+        ascent: 0.0,
+        descent: 0.0,
+        cap: metrics(face).cap_height as f64 / 1000.0 * size,
+        missing: 0,
+    }
+}
+
+pub fn append(
+    label: &mut Label,
+    face: Face,
+    size: f64,
+    x: f64,
+    rise: f64,
+    text: &[u8],
+    kerned: bool,
+) -> Result<f64, Error> {
+    if !(size > 0.0) || !drawable(size) || !drawable(x) || !drawable(rise) {
+        return Err(Error::Domain);
+    }
+    let l = layout(face, &text, kerned)?;
+    let bytes = label.text.len();
+    let glyphs = label.glyphs.len();
+    extend(&mut label.text, &text)?;
+    add_glyphs(&mut label.glyphs, &l)?;
+    let end = add_spans(&mut label, &l.runs, bytes, glyphs, size, x, rise)?;
+    label.width = larger(label.width, end);
+    label.missing = label.missing +% l.missing;
+    Ok(end)
+}
+
+pub fn plain_in(fonts: &[Loaded], font: Font, size: f64, text: &[u8], kerned: bool) -> Result<
+    Label,
+    Error,
+> {
+    let mut l = blank_in(&fonts, font, size)?;
+    append_in(&mut l, &fonts, font, size, 0.0, 0.0, &text, kerned)?;
+    Ok(l)
+}
+
+pub fn font_for(fonts: &[Loaded], face: Face) -> Font {
+    if fonts.len() == 0 {
+        return Font::Standard(face);
+    }
+    match replacement(&fonts, face) {
+        Some(k) => Font::Loaded(k),
+        None => Font::Standard(face),
+    }
+}
+
+pub fn capital(fonts: &[Loaded], font: Font) -> f64 {
+    match font {
+        Font::Standard(face) => metrics(face).cap_height as f64 / 1000.0,
+        Font::Loaded(k) => {
+            let at = k as usize;
+            if at < fonts.len() { fonts[at].cap as f64 / fonts[at].file.units as f64 } else { 0.0 }
+        }
+    }
+}
+
+pub fn blank_in(fonts: &[Loaded], font: Font, size: f64) -> Result<Label, Error> {
+    match font {
+        Font::Standard(face) => Ok(blank(face, size)),
+        Font::Loaded(k) => {
+            let at = k as usize;
+            if at >= fonts.len() {
+                return Err(Error::Domain);
+            }
+            let mut l = blank(Face::Helvetica, size);
+            l.cap = fonts[at].cap as f64 / fonts[at].file.units as f64 * size;
+            Ok(l)
+        }
+    }
+}
+
+pub fn append_in(
+    label: &mut Label,
+    fonts: &[Loaded],
+    font: Font,
+    size: f64,
+    x: f64,
+    rise: f64,
+    text: &[u8],
+    kerned: bool,
+) -> Result<f64, Error> {
+    let k: u16 = match font {
+        Font::Standard(face) => {
+            let end = append(&mut label, face, size, x, rise, &text, kerned)?;
+            return Ok(end);
+        }
+        Font::Loaded(k) => k,
+    };
+    if !(size > 0.0) || !drawable(size) || !drawable(x) || !drawable(rise) {
+        return Err(Error::Domain);
+    }
+    // Neighbours in one font make a span.
+    let mut at = x;
+    let mut from: usize = 0;
+    let mut now = k;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant from <= i && i <= text.len()
+        decreases text.len() - i
+    {
+        let d = decode(&text, i)?;
+        let next = find(&fonts, k, d.scalar).font;
+        if next != now && from < i {
+            at = add_span(&mut label, &fonts, now, size, at, rise, &text[from..i], kerned)?;
+            from = i;
+        }
+        now = next;
+        i = d.next;
+    }
+    if from < text.len() {
+        at = add_span(&mut label, &fonts, now, size, at, rise, &text[from..text.len()], kerned)?;
+    }
+    label.width = larger(label.width, at);
+    Ok(at)
+}
+
+/// Add a span in the loaded font `k`, and return where it ends.
+fn add_span(
+    label: &mut Label,
+    fonts: &[Loaded],
+    k: u16,
+    size: f64,
+    x: f64,
+    rise: f64,
+    text: &[u8],
+    kerned: bool,
+) -> Result<f64, Error>
+    uses alloc
+{
+    let n = k as usize;
+    if n >= fonts.len() {
+        return Err(Error::Domain);
+    }
+    let l = ml_fontfile::layout(&fonts[n].file, &text, kerned)?;
+    let unit = size / fonts[n].file.units as f64;
+    let from = label.text.len();
+    let start = label.glyphs.len();
+    extend(&mut label.text, &text)?;
+    add_codes(&mut label.glyphs, &l.glyphs, &l.kerns)?;
+    let width = l.advance as% f64 * unit;
+    push(
+        &mut label.spans,
+        Span {
+            font: Font::Loaded(k),
+            seal: fonts[n].file.seal,
+            size: size,
+            x: x,
+            y: rise,
+            width: width,
+            from: from,
+            to: label.text.len(),
+            start: start,
+            end: label.glyphs.len(),
+        },
+    )?;
+    label.ascent = larger(label.ascent, rise + fonts[n].ascent as f64 * unit);
+    label.descent = larger(label.descent, -rise - fonts[n].descent as f64 * unit);
+    label.missing = label.missing +% l.missing;
+    Ok(x + width)
+}
+
+fn add_codes(glyphs: &mut Vec<Glyph>, codes: &[u16], kerns: &[i16]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..codes.len() {
+        let kern: i16 = if i < kerns.len() { kerns[i] } else { 0 };
+        push(&mut glyphs, Glyph { code: codes[i], kern: kern })?;
+    }
+    Ok(())
+}
+
+/// Add a span for each run. `bytes` and `glyphs` are where the text and the glyphs of the runs
+/// begin in those of the label.
+fn add_spans(
+    label: &mut Label,
+    runs: &[Run],
+    bytes: usize,
+    glyphs: usize,
+    size: f64,
+    x: f64,
+    rise: f64,
+) -> Result<f64, Error>
+    uses alloc
+{
+    let mut at = x;
+    for i in 0..runs.len() {
+        let run = runs[i];
+        let width = run.advance as% f64 / 1000.0 * size;
+        push(
+            &mut label.spans,
+            Span {
+                font: Font::Standard(run.face),
+                seal: 0,
+                size: size,
+                x: at,
+                y: rise,
+                width: width,
+                from: bytes +% run.from,
+                to: bytes +% run.to,
+                start: glyphs +% run.start,
+                end: glyphs +% run.end,
+            },
+        )?;
+        let m = metrics(run.face);
+        label.ascent = larger(label.ascent, rise + m.ascender as f64 / 1000.0 * size);
+        label.descent = larger(label.descent, -rise - m.descender as f64 / 1000.0 * size);
+        at += width;
+    }
+    Ok(at)
+}
+
+fn add_glyphs(glyphs: &mut Vec<Glyph>, l: &Layout) -> Result<(), Error>
+    uses alloc
+    requires l.kerns.len() == l.codes.len()
+{
+    for i in 0..l.codes.len() {
+        push(&mut glyphs, Glyph { code: l.codes[i] as u16, kern: l.kerns[i] })?;
+    }
+    Ok(())
+}
+
+fn larger(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+pub fn standard(font: Font) -> Option<Face> {
+    match font {
+        Font::Standard(face) => Some(face),
+        Font::Loaded(_) => None,
+    }
+}
+
+pub fn lent(span: &Span, fonts: &[Loaded]) -> Result<Option<u16>, Error> {
+    match span.font {
+        Font::Standard(_) => Ok(None),
+        Font::Loaded(k) => {
+            let at = k as usize;
+            if at >= fonts.len() || fonts[at].file.seal != span.seal {
+                return Err(Error::Domain);
+            }
+            Ok(Some(k))
+        }
+    }
+}
+
+pub fn loaded(font: Font) -> Option<u16> {
+    match font {
+        Font::Standard(_) => None,
+        Font::Loaded(k) => Some(k),
+    }
+}

@@ -1,0 +1,93 @@
+use learn_failure::Failure;
+
+/// The number of set bits of `x`.
+pub fn ones(x: u64) -> u32
+    ensures result <= 255;
+
+example ones(7) == 3;
+example ones(7) != 256;
+
+/// The position of the lowest set bit of `x`, and 64 for zero.
+pub fn lowest(x: u64) -> u32
+    ensures result <= 255;
+
+example lowest(8) == 3;
+example lowest(8) != 256;
+
+/// A copy of `s`. The proof of `learn_failure::cloned` does not go through for enums with values.
+pub fn copy<T: Copy>(s: &[T]) -> Result<Vec<T>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == s.len(),
+        Err(_) => s.len() > 0,
+    };
+
+example copy([1u64, 2]) == Ok([1, 2]);
+example copy([1u64, 2]) != Ok([1]);
+
+/// Whether `v` needs at most `w` bits. A width of 64 or more admits every value.
+pub fn fits(v: u64, w: u32) -> bool
+    ensures w >= 64 ==> result;
+
+example fits(3, 2) == true;
+example fits(3, 64) != false;
+
+/// The number of set bits of a bitmap.
+pub fn count(mask: &[u64]) -> u64
+    ensures mask.len() == 0 ==> result == 0;
+
+example count([7, 1]) == 4;
+example count([]) != 4;
+
+/// The number of set bits that `feature` shares with `all`, and with `yes`.
+pub fn tally(feature: &[u64], all: &[u64], yes: &[u64]) -> (u64, u64)
+    requires all.len() == feature.len()
+    requires yes.len() == feature.len()
+    ensures feature.len() == 0 ==> result.0 == 0 && result.1 == 0;
+
+example tally([7], [3], [1]) == (2, 1);
+example tally([], [], []) != (2, 1);
+
+/// The number of 64-bit words of a bitmap over `n` rows.
+pub fn words(n: usize) -> usize
+    requires n <= 0xffffffff
+    ensures result * 64 >= n
+    ensures n > 0 ==> result >= 1
+    ensures result * 64 < n + 64;
+
+example words(65) == 2;
+example words(65) != 1;
+
+/// The number of bits of a record whose fields have these widths. `None` unless there are
+/// 1..=131072 fields with widths in 1..=64.
+pub fn total(widths: &[u32]) -> Option<usize>
+    ensures match result {
+        Some(n) => widths.len() >= 1 && widths.len() <= 131072 && n <= 64 * widths.len(),
+        None => true,
+    };
+
+example total([3, 64]) == Some(67);
+example total([]) != Some(0);
+
+/// One bitmap over rows for each input bit: bit `i % 64` of word `j * words + i / 64` is the
+/// value that row `indices[i]` has at position `j` of the record. Pack only selected rows. This
+/// keeps the wide training matrix shared between initial fits and the refit, even near the
+/// memory limit.
+///
+/// `None` when an index, a row length or a value does not agree with `widths` or `size`.
+pub fn pack(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    indices: &[usize],
+    size: usize,
+    words: usize,
+) -> Result<Option<Vec<u64>>, Failure>
+    uses alloc
+    requires size <= 0xffffffff && words <= 0xffffffff && indices.len() <= words * 64
+    ensures match result {
+        Ok(Some(v)) => v.len() == size * words,
+        _ => true,
+    };
+
+example pack([[2], [3]], [2], [0, 1], 2, 1) == Ok(Some([2, 3]));
+example pack([[2], [3]], [2], [0, 1], 2, 1) != Ok(Some([2]));

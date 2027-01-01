@@ -1,0 +1,191 @@
+/// A binary64 number is handled here as the `u64` that holds its bits: the sign in bit 63,
+/// the biased exponent in bits 52 to 62 and the fraction below. Nothing in this module
+/// computes with floating point, so every host gives the same bits.
+
+/// Positive infinity.
+pub const INFINITY: u64 = 0x7ff0000000000000;
+
+/// The quiet NaN with no payload and a clear sign, the only one this package produces.
+pub const NAN: u64 = 0x7ff8000000000000;
+
+/// The sign bit, which is also the negative zero.
+pub const SIGN: u64 = 0x8000000000000000;
+
+/// The largest finite value, about 1.8e308.
+pub const LARGEST: u64 = 0x7fefffffffffffff;
+
+/// The least normal value, about 2.2e-308.
+pub const LEAST_NORMAL: u64 = 0x0010000000000000;
+
+/// The least positive value, about 4.9e-324.
+pub const LEAST: u64 = 1;
+
+/// One.
+pub const ONE: u64 = 0x3ff0000000000000;
+
+#[derive(Copy)]
+pub enum Class {
+    Zero,
+    Subnormal,
+    Normal,
+    Infinite,
+    Nan,
+}
+
+/// The kind of value that `x` holds, whatever its sign.
+pub fn classify(x: u64) -> Class
+    ensures (result == Class::Nan) == ((x & 0x7fffffffffffffff) > INFINITY)
+    ensures (result == Class::Zero) == ((x & 0x7fffffffffffffff) == 0);
+
+example classify(1) == Class::Subnormal;
+example classify(0x7ff0000000000001) != Class::Infinite;
+
+/// Whether `x` is a NaN.
+pub fn is_nan(x: u64) -> bool
+    ensures result == ((x & 0x7fffffffffffffff) > INFINITY);
+
+example is_nan(0xfff8000000000000) == true;
+example is_nan(0x7ff0000000000000) != true;
+
+/// Whether `x` is neither infinite nor a NaN.
+pub fn is_finite(x: u64) -> bool
+    ensures result == ((x & 0x7fffffffffffffff) < INFINITY);
+
+example is_finite(0x3ff0000000000000) == true;
+example is_finite(0xfff0000000000000) != true;
+
+/// Whether the sign bit is set. That holds for a negative zero, and a NaN has a sign too.
+pub fn is_negative(x: u64) -> bool
+    ensures result == (x >= SIGN);
+
+example is_negative(0x8000000000000000) == true;
+example is_negative(0x3ff0000000000000) != true;
+
+/// `x` with a clear sign.
+pub fn magnitude(x: u64) -> u64
+    ensures result == x & 0x7fffffffffffffff
+    ensures result <= 0x7fffffffffffffff;
+
+example magnitude(0xbff0000000000000) == 0x3ff0000000000000;
+example magnitude(0xbff0000000000000) != 0xbff0000000000000;
+
+/// `x` with the other sign.
+pub fn negated(x: u64) -> u64
+    ensures result == x ^ SIGN;
+
+example negated(0x3ff0000000000000) == 0xbff0000000000000;
+example negated(0x3ff0000000000000) != 0x3ff0000000000000;
+
+/// The value `significand × 2^exponent`, negated when `negative`.
+#[derive(Copy)]
+pub struct Parts {
+    pub negative: bool,
+    pub significand: u64,
+    pub exponent: i32,
+}
+
+/// The exact value of a finite `x`. A normal number has a significand of 53 bits, and zero
+/// and the subnormals have the exponent -1074. An infinity gives 2^52 and the exponent 972,
+/// and a NaN a larger significand with that exponent, so test for them first.
+pub fn split(x: u64) -> Parts
+    ensures result.significand < 0x20000000000000
+    ensures -1074 <= result.exponent && result.exponent <= 972
+    ensures result.negative == (x >= SIGN);
+
+example split(0xbff8000000000000) == Parts {
+    negative: true,
+    significand: 0x18000000000000,
+    exponent: -52,
+};
+example split(0xbff8000000000000) != Parts { negative: false, significand: 3, exponent: -1 };
+
+/// Bits, and whether they hold the wanted value exactly.
+#[derive(Copy)]
+pub struct Rounded {
+    pub bits: u64,
+    pub exact: bool,
+}
+
+/// The binary64 number nearest to `significand × 2^exponent`, ties to even, for any two
+/// arguments. A magnitude of at least 2^1024 - 2^970 gives an infinity.
+pub fn assemble(negative: bool, significand: u64, exponent: i32) -> Rounded
+    ensures significand == 0 ==> result.exact;
+
+example assemble(true, 3, -1) == Rounded { bits: 0xbff8000000000000, exact: true };
+example assemble(false, 0, 5) != Rounded { bits: 0, exact: false };
+
+/// The binary64 number nearest to `n`, ties to even. Every `n` up to 2^53 is exact.
+pub fn from_uint(n: u64) -> Rounded
+    ensures n == 0 ==> result.exact;
+
+example from_uint(9007199254740993) == Rounded { bits: 0x4340000000000000, exact: false };
+example from_uint(0) != Rounded { bits: 0, exact: false };
+
+/// The binary64 number nearest to `n`, ties to even. Every `n` of magnitude up to 2^53 is
+/// exact.
+pub fn from_int(n: i64) -> Rounded
+    ensures n == 0 ==> result.exact;
+
+example from_int(-2) == Rounded { bits: 0xc000000000000000, exact: true };
+example from_int(0) != Rounded { bits: 0, exact: false };
+
+/// An integer, and whether it equals the number it was taken from.
+#[derive(Copy)]
+pub struct Whole {
+    pub value: i64,
+    pub exact: bool,
+}
+
+/// `x` rounded toward zero, or `None` when `x` is a NaN or the result does not fit.
+pub fn to_int(x: u64) -> Option<Whole>
+    ensures (x & 0x7fffffffffffffff) >= INFINITY ==> result == None;
+
+example to_int(0xc004000000000000) == Some(Whole { value: -2, exact: false });
+example to_int(0x7ff0000000000000) != Some(Whole { value: 0, exact: false });
+
+/// The least number above `x`. Infinity and a NaN stay as they are, and both zeros give the
+/// least positive value.
+pub fn next_up(x: u64) -> u64
+    ensures (x & 0x7fffffffffffffff) == 0 ==> result == 1;
+
+example next_up(0x3ff0000000000000) == 0x3ff0000000000001;
+example next_up(0x8000000000000000) != 0;
+
+/// The greatest number below `x`, by the same rules.
+pub fn next_down(x: u64) -> u64
+    ensures (x & 0x7fffffffffffffff) == 0 ==> result == 0x8000000000000001;
+
+example next_down(0x3ff0000000000000) == 0x3fefffffffffffff;
+example next_down(0) != 0;
+
+/// Whether `a < b` as numbers. Zeros of either sign are equal, and a NaN is not less than
+/// anything, nor anything than a NaN.
+pub fn less(a: u64, b: u64) -> bool
+    ensures (a & 0x7fffffffffffffff) > INFINITY ==> !result
+    ensures (b & 0x7fffffffffffffff) > INFINITY ==> !result;
+
+example less(0xbff0000000000000, 0x3ff0000000000000) == true;
+example less(0x3ff0000000000000, 0x7ff8000000000000) != true;
+
+/// The place of `x` in the total order of IEEE 754: negative NaNs, negative numbers from
+/// minus infinity up, -0, +0, positive numbers, positive NaNs. Comparing keys as integers
+/// compares the numbers, so `ml_sort::sort` on keys sorts numbers. `from_order` undoes it.
+pub fn order(x: u64) -> u64
+    ensures result == (if x >= SIGN { x ^ 0xffffffffffffffff } else { x ^ SIGN });
+
+example order(0x8000000000000000) == 0x7fffffffffffffff;
+example order(0) != 0;
+
+/// The number whose place is `k`.
+pub fn from_order(k: u64) -> u64
+    ensures result == (if k >= SIGN { k ^ SIGN } else { k ^ 0xffffffffffffffff });
+
+example from_order(0x7fffffffffffffff) == 0x8000000000000000;
+example from_order(0) != 0;
+
+/// The number of binary digits of `n`, from 0 for zero to 64.
+pub fn width(n: u64) -> u64
+    ensures result <= 64;
+
+example width(255) == 8;
+example width(255) != 65;

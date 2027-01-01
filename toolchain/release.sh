@@ -42,7 +42,7 @@ if [ "$1" = build ]; then
     rm "$work/program.c"
     mv "$work" "$bundle"
     trap - EXIT
-    echo "Built unsigned makoto-seed-affine/7 bundle at $bundle"
+    echo "Built unsigned makoto-seed-affine/7-word/15-local/1 bundle at $bundle"
 else
     cmp "$work/program" "$bundle/program"
     echo 'Rebuilt executable matches the supplied program.'

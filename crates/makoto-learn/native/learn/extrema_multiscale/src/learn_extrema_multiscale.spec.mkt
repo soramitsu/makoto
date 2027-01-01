@@ -1,0 +1,251 @@
+use learn_extrema_series::{Found, Rows, Run};
+use learn_extrema_types::Direction;
+use learn_failure::Failure;
+use ml_error::Error;
+
+// Learn how many uniform probes to take and how far to look around a promising reading. No absolute
+// time origin or shared amplitude scale is required. Training uses complete recordings, search only
+// the paid probes. For irregular observations, `TrainingGroup::measure_rows` and `RowModel` learn
+// distances in retained rows instead of elapsed time.
+
+/// What a stride counts: milliseconds or retained rows.
+#[derive(Copy)]
+pub enum Grid {
+    Time,
+    Rows,
+}
+
+/// The number of uniform shares that are tried for each stride.
+pub const SHARES: usize = 5;
+
+/// Mean losses for one independent training group at one budget. Cache these separately to omit
+/// entire groups during cross-validation.
+pub struct TrainingGroup {
+    pub direction: Direction,
+    pub budget: usize,
+    pub grid: Grid,
+    /// `SHARES` losses for each stride of the grid.
+    pub losses: Vec<f64>,
+}
+
+impl TrainingGroup {
+    /// Give a set of related groups one vote in a later fit. For example, average the losses across
+    /// stars and separately across earthquakes, then fit on the two means to weight each domain
+    /// equally. All inputs must use the same stride grid, direction and budget.
+    pub fn mean(groups: &[TrainingGroup]) -> Result<TrainingGroup, Failure>
+        uses alloc;
+
+    /// Score the candidate policies on recordings, `rates[i]` samples per second for the `i`th. Each
+    /// recording contributes its mean absolute gap divided by its range. Constant recordings
+    /// contribute zero. Use independent seeds for later testing and exclude all recordings of the
+    /// held-out event.
+    pub fn measure(
+        direction: Direction,
+        budget: usize,
+        rates: &[u32],
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+    ) -> Result<TrainingGroup, Failure>
+        uses alloc;
+
+    /// Score initial strides of 1, 2, 4, 8, 16, 32 and 64 retained rows. Use `RowModel::fit` for
+    /// these groups. No regular cadence is assumed.
+    pub fn measure_rows(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+    ) -> Result<TrainingGroup, Failure>
+        uses alloc;
+
+    /// Score every power of two from one through `max_stride` retained rows. The limit must itself
+    /// be a power of two. The resulting scores can be reused for smaller grids with
+    /// `RowModel::fit_up_to`.
+    pub fn measure_rows_up_to(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+        max_stride: usize,
+    ) -> Result<TrainingGroup, Failure>
+        uses alloc;
+}
+
+/// A fixed-budget policy learned on whole groups. Start with uniform exploration and spend the
+/// remaining calls at decreasing spatial strides.
+#[derive(Copy)]
+pub struct Model {
+    pub direction: Direction,
+    pub budget: usize,
+    /// The uniform share of the budget in eighths.
+    pub eighths: usize,
+    /// The place of the first stride in the grid.
+    pub level: usize,
+}
+
+/// The candidate with this place among the losses of a group. The first one is ordinary 75%
+/// refinement. Exact ties prefer a simpler schedule. All candidates use the same random permutation
+/// on each series.
+pub fn candidate(direction: Direction, budget: usize, index: usize) -> Model
+    ensures index == 0 ==> result.eighths == 6 && result.level == 0;
+
+example candidate(Direction::Max, 9, 0) == Model {
+    direction: Direction::Max,
+    budget: 9,
+    eighths: 6,
+    level: 0,
+};
+example candidate(Direction::Max, 9, 0) != Model {
+    direction: Direction::Max,
+    budget: 9,
+    eighths: 4,
+    level: 0,
+};
+
+impl Model {
+    /// Choose the lowest mean normalized gap with equal group weights. The fitted policy may choose
+    /// ordinary adjacent refinement.
+    pub fn fit(groups: &[TrainingGroup]) -> Result<Model, Failure>
+        uses alloc;
+
+    /// Tune only the fraction of uniform probes, keeping stride one.
+    pub fn fit_refined(groups: &[TrainingGroup]) -> Result<Model, Failure>
+        uses alloc;
+
+    /// A fixed comparison policy with a quarter-budget pilot and 80 ms starting stride. No training
+    /// examples are used.
+    pub fn fixed(direction: Direction, budget: usize) -> Result<Model, Failure>
+        uses alloc
+        ensures match result {
+            Ok(m) => m.eighths == 2 && m.level == 4 && budget > 0,
+            Err(_) => budget == 0,
+        };
+
+    /// Number of uniform probes as eighths of the effective budget.
+    pub fn pilot_eighths(&self) -> usize
+        ensures result == self.eighths;
+
+    /// Initial stride in milliseconds. Zero denotes adjacent refinement.
+    pub fn start_ms(&self) -> u32
+        ensures self.level == 0 ==> result == 0;
+
+    /// Begin the search of `len` rows at `hz` samples per second.
+    pub fn begin(&self, len: usize, hz: u32, seed: Option<u64>) -> Result<Run, Failure>
+        uses alloc;
+}
+
+example Model::fixed(Direction::Max, 9) == Ok(
+    Model { direction: Direction::Max, budget: 9, eighths: 2, level: 4 },
+);
+example Model::fixed(Direction::Max, 9) != Err(Failure { kind: Error::Memory, text: [65] });
+example Model::pilot_eighths(
+    Model { direction: Direction::Max, budget: 9, eighths: 2, level: 4 },
+) == 2;
+example Model::pilot_eighths(
+    Model { direction: Direction::Max, budget: 9, eighths: 2, level: 4 },
+) != 6;
+example Model::start_ms(Model { direction: Direction::Max, budget: 9, eighths: 6, level: 0 }) == 0;
+example Model::start_ms(Model { direction: Direction::Max, budget: 9, eighths: 6, level: 0 }) != 10;
+
+/// Read at most the trained budget, keeping original records and values. Round the starting time
+/// interval to the nearest sample, then divide the stride by four at each stage until it reaches one
+/// sample.
+pub fn search<T: Rows>(
+    model: Model,
+    len: usize,
+    hz: u32,
+    seed: Option<u64>,
+    rows: &mut T,
+) -> Result<Found, Failure>
+    uses io, alloc;
+
+/// A multiscale policy for irregular series. Distances count recorded observations, including across
+/// gaps between successive time stamps.
+#[derive(Copy)]
+pub struct RowModel {
+    pub model: Model,
+}
+
+impl RowModel {
+    /// Fit the uniform share and row stride using all measured levels.
+    pub fn fit(groups: &[TrainingGroup]) -> Result<RowModel, Failure>
+        uses alloc;
+
+    /// Fit only strides through `max_stride`, a power of two within the grid scored by
+    /// `TrainingGroup::measure_rows_up_to`.
+    pub fn fit_up_to(groups: &[TrainingGroup], max_stride: usize) -> Result<RowModel, Failure>
+        uses alloc;
+
+    /// Tune just the uniform share while keeping the stride at one row.
+    pub fn fit_refined(groups: &[TrainingGroup]) -> Result<RowModel, Failure>
+        uses alloc;
+
+    /// Fixed comparison with a quarter-budget pilot and a 16-row stride.
+    pub fn fixed(direction: Direction, budget: usize) -> Result<RowModel, Failure>
+        uses alloc
+        ensures budget == 0 ==> is_err(result);
+
+    /// Use a quarter-budget pilot and a fixed power-of-two starting stride in retained rows, without
+    /// training.
+    pub fn fixed_stride(direction: Direction, budget: usize, stride: usize) -> Result<
+        RowModel,
+        Failure,
+    >
+        uses alloc
+        ensures budget == 0 ==> is_err(result);
+
+    /// Uniform exploration share in eighths of the available budget.
+    pub fn pilot_eighths(&self) -> usize
+        ensures result == self.model.eighths;
+
+    /// Initial stride in retained rows.
+    pub fn start_rows(&self) -> usize
+        ensures result >= 1 && (self.model.level == 0 ==> result == 1);
+
+    /// Begin the search of `len` rows with the fitted budget.
+    pub fn begin(&self, len: usize, seed: Option<u64>) -> Result<Run, Failure>
+        uses alloc;
+}
+
+example RowModel::fixed(Direction::Max, 9) == Ok(
+    RowModel { model: Model { direction: Direction::Max, budget: 9, eighths: 2, level: 4 } },
+);
+example RowModel::fixed(Direction::Max, 0) != Ok(
+    RowModel { model: Model { direction: Direction::Max, budget: 0, eighths: 2, level: 4 } },
+);
+example RowModel::fixed_stride(Direction::Max, 9, 2) == Ok(
+    RowModel { model: Model { direction: Direction::Max, budget: 9, eighths: 2, level: 1 } },
+);
+example RowModel::fixed_stride(Direction::Max, 0, 2) != Ok(
+    RowModel { model: Model { direction: Direction::Max, budget: 0, eighths: 2, level: 1 } },
+);
+example RowModel::pilot_eighths(
+    RowModel { model: Model { direction: Direction::Max, budget: 9, eighths: 2, level: 0 } },
+) == 2;
+example RowModel::pilot_eighths(
+    RowModel { model: Model { direction: Direction::Max, budget: 9, eighths: 2, level: 0 } },
+) != 3;
+example RowModel::start_rows(
+    RowModel { model: Model { direction: Direction::Max, budget: 9, eighths: 2, level: 0 } },
+) == 1;
+example RowModel::start_rows(
+    RowModel { model: Model { direction: Direction::Max, budget: 9, eighths: 2, level: 0 } },
+) != 2;
+
+/// Search with the fitted budget. Each requested index costs one read.
+pub fn search_rows<T: Rows>(model: RowModel, len: usize, seed: Option<u64>, rows: &mut T) -> Result<
+    Found,
+    Failure,
+>
+    uses io, alloc;
+
+/// The place of a stride among the powers of two. Other strides are refused.
+pub fn row_level(stride: usize) -> Result<usize, Failure>
+    uses alloc
+    ensures match result {
+        Ok(level) => level < 64 && stride > 0,
+        Err(_) => true,
+    };
+
+example row_level(8) == Ok(3);
+example row_level(8) != Ok(64);

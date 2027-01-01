@@ -129,7 +129,7 @@ def replay(base, fixture, out):
     require((out / "manifest.json").read_text() == json.dumps(index, indent=2) + "\n",
             "holdout manifest differs")
     require(index["files"]["kernel.o"] == fixture.obj, "different C object")
-    require(mixes.arm.linked(out / "measure") == body, "changed linked batch")
+    require(mixes.linked(out / "measure") == body, "changed linked batch")
     require(index["files"]["snapshots.csv"] == SNAPSHOTS, "changed holdout snapshots")
     with (out / "snapshots.csv").open(newline="") as f:
         snapshots = list(csv.DictReader(f))

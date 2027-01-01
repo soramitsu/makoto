@@ -1,0 +1,360 @@
+use ml_geometry::{Point, level, point, unmoved};
+use ml_label::font_for;
+use ml_markup::markup_in;
+use ml_paint::{Join, Rule, fill, line, pen, stroke};
+use ml_path::Path;
+use ml_plot_contour::Lines;
+use ml_plot_scale::Range;
+use ml_plot_stage::color_of;
+use ml_plot_theme::{Theme, face, tint};
+use ml_space_look::{colours, draw_dots, line_style, stage_in};
+use ml_space_seat::{blank_cell, furnish, page_area, seated, started, write_all};
+use ml_space_text::{centred, unit_of};
+use ml_ternary::{Course, Trace};
+use ml_ternary_axes::{across, on_scale, place, shares, triangle};
+use ml_ternary_density::{STEPS, density, level_for, outlines};
+use ml_vec::push;
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn is_place(p: Point) -> bool {
+    p.x - p.x == 0.0 && p.y - p.y == 0.0
+}
+
+fn point_of(ps: &[Point], i: usize) -> Point {
+    if i < ps.len() { ps[i] } else { point(0.0 / 0.0, 0.0) }
+}
+
+fn outline(k: &Triangle) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    for share in 0..3usize {
+        let p = on_scale(&k, share, 1.0);
+        if share == 0 {
+            path.move_to(p.x, p.y);
+        } else {
+            path.line_to(p.x, p.y);
+        }
+    }
+    path.close();
+    path
+}
+
+fn draw_grid(s: &mut Scene, k: &Triangle, t: &Theme)
+    uses alloc
+{
+    let mut path = Path::new();
+    for share in 0..3usize {
+        // The scales have more than the two ends.
+        for i in 0..k.count -% 1 {
+            let x = (i +% 1) as% f64 * k.step;
+            let p = on_scale(&k, share, x);
+            let q = across(&k, share, x);
+            path.move_to(p.x, p.y);
+            path.line_to(q.x, q.y);
+        }
+    }
+    s.draw(&path, stroke(t.quiet, 0.6 * t.axis));
+}
+
+fn draw_sides(s: &mut Scene, k: &Triangle, t: &Theme)
+    uses alloc
+{
+    let path = outline(&k);
+    let mut with = pen(t.ink, t.axis);
+    with.join = Join::Miter;
+    s.draw(&path, line(with));
+    let mut ticks = Path::new();
+    for share in 0..3usize {
+        let a = on_scale(&k, share, 0.5);
+        let b = across(&k, share, 0.5);
+        let n = unit_of(a.x - b.x, a.y - b.y);
+        for i in 0..k.count +% 1 {
+            let p = on_scale(&k, share, i as% f64 * k.step);
+            ticks.move_to(p.x, p.y);
+            ticks.line_to(p.x + t.tick * n.x, p.y + t.tick * n.y);
+        }
+    }
+    s.draw(&ticks, stroke(t.ink, t.axis));
+}
+
+/// A path through places, with gaps at missing ones unless it is closed.
+fn path_of(at: &[Point], closed: bool) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    let mut open = false;
+    let mut begun = false;
+    for i in 0..at.len() {
+        if is_place(at[i]) {
+            if open || closed && begun {
+                path.line_to(at[i].x, at[i].y);
+            } else {
+                path.move_to(at[i].x, at[i].y);
+            }
+            open = true;
+            begun = true;
+        } else {
+            open = false;
+        }
+    }
+    if closed && begun {
+        path.close();
+    }
+    path
+}
+
+/// How many numbers there are from `low` to before `high`.
+fn span(low: usize, high: usize) -> usize {
+    if high >= low { high - low } else { 0 }
+}
+
+/// The outlines of a part of the triangle on the page.
+fn on_page(l: &Lines, k: &Triangle) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    let mut from: usize = 0;
+    let n = STEPS as% f64;
+    for i in 0..l.ends.len() {
+        for j in 0..span(from, l.ends[i]) {
+            let q = point_of(&l.points, from +% j);
+            let p = place(&k, q.y / n, q.x / n);
+            if j == 0 {
+                path.move_to(p.x, p.y);
+            } else {
+                path.line_to(p.x, p.y);
+            }
+        }
+        path.close();
+        from = l.ends[i];
+    }
+    path
+}
+
+/// Draw the lines or the areas of a density.
+fn draw_density(
+    s: &mut Scene,
+    f: &Ternary,
+    c: &Course,
+    at: &[Point],
+    k: &Triangle,
+    values: Range,
+    filled: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    if c.mark >= f.flat.marks.len() {
+        return Ok(());
+    }
+    let t = f.flat.theme;
+    let d = density(&at, c.spread)?;
+    let on = stage_in(&f.flat, c.mark, values);
+    let full = color_of(&f.flat.marks[c.mark], &on, &t, 1.0);
+    let clip = outline(&k);
+    s.begin_clip(unmoved(), 1.0, &clip, Rule::NonZero);
+    for i in 0..c.levels.len() {
+        let l = outlines(&d, level_for(&d, c.levels[i]))?;
+        let path = on_page(&l, &k);
+        if filled {
+            let weight = 0.15 + 0.6 * (i +% 1) as% f64 / c.levels.len() as% f64;
+            // Opaque, since each area lies on the one before.
+            let mut flat = t;
+            flat.flat = true;
+            s.draw(&path, fill(tint(&flat, full, weight)));
+        } else {
+            s.draw(&path, line_style(&f.flat, c.mark, values));
+        }
+    }
+    s.end();
+    Ok(())
+}
+
+/// Draw the fill of a region or of a density. They lie under everything else, so that they hide nothing in a file that has no opacity.
+fn draw_ground(s: &mut Scene, f: &Ternary, c: &Course, k: &Triangle, values: Range) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if c.mark >= f.flat.marks.len() {
+        return Ok(());
+    }
+    let mut own: Vec<Point> = vec_new();
+    let mut at: Vec<Point> = vec_new();
+    for i in 0..c.a.len() {
+        let q = shares(c.a[i], number(&c.b, i), number(&c.c, i));
+        push(&mut own, q)?;
+        push(&mut at, place(&k, q.y, q.x))?;
+    }
+    match c.trace {
+        Trace::Region => {
+            let path = path_of(&at, true);
+            let on = stage_in(&f.flat, c.mark, values);
+            s.draw(&path, fill(color_of(&f.flat.marks[c.mark], &on, &f.flat.theme, 0.25)));
+        }
+        Trace::Shades => draw_density(&mut s, &f, &c, &own, &k, values, true)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Draw a course without its fill, and count its points.
+fn draw_course(
+    fonts: &[Loaded],
+    s: &mut Scene,
+    f: &Ternary,
+    c: &Course,
+    k: &Triangle,
+    values: Range,
+    r: &mut Report,
+) -> Result<(), Error>
+    uses alloc
+{
+    if c.mark >= f.flat.marks.len() {
+        return Ok(());
+    }
+    let t = f.flat.theme;
+    let mut own: Vec<Point> = vec_new();
+    let mut at: Vec<Point> = vec_new();
+    for i in 0..c.a.len() {
+        let q = shares(c.a[i], number(&c.b, i), number(&c.c, i));
+        r.points = r.points +% 1;
+        if !is_place(q) {
+            r.missing = r.missing +% 1;
+        }
+        push(&mut own, q)?;
+        push(&mut at, place(&k, q.y, q.x))?;
+    }
+    match c.trace {
+        Trace::Points => {
+            let left = draw_dots(&mut s, &f.flat, c.mark, &at, values)?;
+        }
+        Trace::Line => {
+            let path = path_of(&at, false);
+            s.draw(&path, line_style(&f.flat, c.mark, values));
+        }
+        Trace::Region => {
+            let path = path_of(&at, true);
+            let mut edge = line_style(&f.flat, c.mark, values);
+            if let Some(with) = edge.stroke {
+                let mut full = with;
+                full.color.a = 1.0;
+                edge.stroke = Some(full);
+            }
+            s.draw(&path, edge);
+        }
+        Trace::Density => draw_density(&mut s, &f, &c, &own, &k, values, false)?,
+        Trace::Shades => {}
+        Trace::Note => {
+            let p = point_of(&at, 0);
+            if is_place(p) {
+                let l = markup_in(
+                    &fonts,
+                    font_for(&fonts, face(&t)),
+                    t.small,
+                    &f.flat.marks[c.mark].text,
+                )?;
+                let spot = centred(&l, p, level());
+                let color = match f.flat.marks[c.mark].look.color {
+                    Some(x) => x,
+                    None => t.ink,
+                };
+                s.label(&l, spot.at, spot.anchor, spot.baseline, spot.turn, color);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compose(fonts: &[Loaded], f: &Ternary, s: &mut Scene, area: Rect, corner: bool) -> Result<
+    Option<Drawn>,
+    Error,
+>
+    uses alloc
+{
+    if let Some(e) = f.flat.fault {
+        return Err(e);
+    }
+    let t = f.flat.theme;
+    let v = colours(&f.flat);
+    let before = s.count();
+    let mut seat = seated(&fonts, &f.flat, area, v.range, v.mark, corner)?;
+    let k = triangle(&fonts, &f, seat.room)?;
+    for i in 0..f.courses.len() {
+        draw_ground(&mut s, &f, &f.courses[i], &k, v.range)?;
+    }
+    if f.grid {
+        draw_grid(&mut s, &k, &t);
+    }
+    let mut r = Report { points: 0, missing: 0, omitted: k.omitted };
+    for i in 0..f.courses.len() {
+        draw_course(&fonts, &mut s, &f, &f.courses[i], &k, v.range, &mut r)?;
+    }
+    draw_sides(&mut s, &k, &t);
+    write_all(&mut s, &k.texts, &t);
+    let whole = furnish(&fonts, &mut s, &f.flat, &mut seat, before)?;
+    if !whole {
+        return Ok(None);
+    }
+    if let Some(e) = s.fault() {
+        return Err(e);
+    }
+    let unit = Rect { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 };
+    let spare = blank_cell(&t, unit)?;
+    let cell = mem_replace(&mut seat.cell, spare);
+    Ok(Some(Drawn { scene: Scene::new(1.0, 1.0), triangle: k, cell: cell, report: r }))
+}
+
+impl Ternary {
+    pub fn scene(&self) -> Result<Scene, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.scene_in(&none)
+    }
+
+    pub fn scene_in(&self, fonts: &[Loaded]) -> Result<Scene, Error> {
+        let mut d = self.drawn_in(&fonts)?;
+        let s = mem_replace(&mut d.scene, Scene::new(1.0, 1.0));
+        Ok(s)
+    }
+
+    pub fn drawn(&self) -> Result<Drawn, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.drawn_in(&none)
+    }
+
+    pub fn drawn_in(&self, fonts: &[Loaded]) -> Result<Drawn, Error> {
+        let area = page_area(&self.flat.theme);
+        let mut s = started(&self.flat);
+        let first = compose(&fonts, &self, &mut s, area, true)?;
+        if let Some(mut d) = first {
+            d.scene = s;
+            return Ok(d);
+        }
+        let mut again = started(&self.flat);
+        let second = compose(&fonts, &self, &mut again, area, false)?;
+        match second {
+            Some(mut d) => {
+                d.scene = again;
+                Ok(d)
+            }
+            None => Err(Error::Limit),
+        }
+    }
+
+    pub fn draw_at(&self, s: &mut Scene, area: Rect) -> Result<Report, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.draw_at_in(&none, &mut s, area)
+    }
+
+    pub fn draw_at_in(&self, fonts: &[Loaded], s: &mut Scene, area: Rect) -> Result<Report, Error> {
+        let done = compose(&fonts, &self, &mut s, area, false)?;
+        match done {
+            Some(d) => Ok(d.report),
+            None => Err(Error::Limit),
+        }
+    }
+}

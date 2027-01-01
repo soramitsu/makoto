@@ -1,0 +1,119 @@
+use ml_error::Error;
+use ml_manifold::{Embedding, Start};
+use ml_manifold_affinity::{Bandwidths, Dense, Sparse};
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+use ml_random::Rng;
+
+/// t-SNE (van der Maaten and Hinton, 2008): a map in which points with a strong affinity in the
+/// data are close together.
+///
+/// The affinities `p_ij` of the data come from `ml_manifold_affinity`. Those of the map are
+/// `q_ij / Z` with `q_ij = 1 / (1 + |y_i - y_j|^2)` and `Z = sum q_ij` over ordered pairs. The
+/// objective is the divergence of Kullback and Leibler, in natural logarithms,
+/// `KL = sum p_ij ln p_ij + sum p_ij ln(1 + |y_i - y_j|^2) + ln Z`, where the affinities add up to
+/// 1. Its gradient for point `i` is `4 sum_j (p_ij - q_ij / Z) q_ij (y_i - y_j)`.
+///
+/// The method follows that gradient. Iteration `t = 1, 2, ..` does this:
+///
+/// 1. The gradient `g` is computed with the affinities times the exaggeration for the first
+///    `early` iterations, and with the affinities themselves afterwards.
+/// 2. Each coordinate has a gain, which begins at 1. When its last step has the sign opposite to
+///    `g`, so that both agree on the direction, 0.2 is added to it. Otherwise it is multiplied
+///    by 0.8, but it stays at least 0.01.
+/// 3. The step is the momentum times the last step less rate times gain times `g`. The momentum
+///    is 0.5 for the first `early` iterations and 0.8 afterwards. The first step has no last one.
+/// 4. The means of the coordinates are subtracted.
+///
+/// The learning rate is the number of points divided by 4 times the exaggeration, but at least
+/// 50, unless `rate` gives another one (Belkina and others, 2019).
+
+/// How the forces are computed.
+#[derive(Copy)]
+pub enum Method {
+    /// `Exact` for up to 2,000 points or when the map is not a plane, and `Tree(0.5)` for more.
+    Auto,
+    /// All pairs, in time and memory that grow with the square of the number of points. At most
+    /// 2^14 points.
+    Exact,
+    /// Barnes and Hut: affinities between nearest neighbours only, and repulsion by
+    /// `ml_manifold_quadtree::repulsion` with this angle, 0 or more. Only for two axes. At most
+    /// 2^32 points.
+    Tree(f64),
+}
+
+pub struct TsneConfig {
+    /// The number of axes, 2 by default.
+    pub dims: usize,
+    /// About how many neighbours each point has, 30 by default and at least 1. It is lowered to
+    /// `(n + 1) / 3` for few points.
+    pub perplexity: f64,
+    /// Euclidean by default.
+    pub metric: Metric,
+    /// `Auto` by default.
+    pub method: Method,
+    /// 12 by default.
+    pub exaggeration: f64,
+    /// The number of iterations with the exaggeration, 250 by default.
+    pub early: usize,
+    /// The largest number of iterations, 1000 by default.
+    pub iterations: usize,
+    /// The learning rate, or 0 for the rule above, which is the default.
+    pub rate: f64,
+    /// `Principal` by default. That and `Random` get the standard deviation 1e-4.
+    pub start: Start,
+    /// The objective is computed after every so many iterations, 50 by default and at least 1.
+    pub every: usize,
+    /// The iteration ends when the divergence changed by at most this share of itself between two
+    /// records after the early iterations, 1e-3 by default. With 0 all iterations are done.
+    pub tolerance: f64,
+}
+
+pub struct Tsne {
+    /// The objective is the divergence for the affinities without exaggeration, at the start,
+    /// after every `every` iterations and at the end. With `Tree` it contains the error of `Z`,
+    /// and the affinities are those of the nearest neighbours. `converged` says that the
+    /// tolerance was met.
+    pub embedding: Embedding,
+    /// The last value of the objective.
+    pub divergence: f64,
+    /// The last change of the divergence between two records, relative to the later one.
+    pub change: f64,
+    /// The perplexity that was used.
+    pub perplexity: f64,
+    /// The bandwidth and the perplexity that each point reached.
+    pub widths: Bandwidths,
+    /// How many others each point sees in the affinities.
+    pub neighbours: usize,
+    /// The learning rate that was used.
+    pub rate: f64,
+    /// Whether the quadtree was used.
+    pub tree: bool,
+}
+
+pub fn tsne_default() -> TsneConfig;
+
+/// Embed the rows of `x`. The generator is used for the start only.
+///
+/// `Error::Domain` when a setting is out of its range, when `x` holds a number that is not
+/// finite or the metric refuses a row, and when a coordinate stops being finite.
+/// `Error::Limit` for too many points. No rows give no places, and one row is placed at 0.
+pub fn tsne(x: &Matrix, c: &TsneConfig, r: &mut Rng) -> Result<Tsne, Error>
+    uses alloc;
+
+/// The gradient at one configuration, and the divergence there.
+pub struct Slope {
+    /// A row for each place.
+    pub gradient: Matrix,
+    pub divergence: f64,
+    /// `Z`.
+    pub z: f64,
+}
+
+/// The gradient at the places `y` from all pairs.
+pub fn slope(p: &Dense, y: &Matrix) -> Result<Slope, Error>
+    uses alloc;
+
+/// The gradient at the places `y` in the plane by the quadtree with the given angle.
+pub fn tree_slope(p: &Sparse, y: &Matrix, angle: f64) -> Result<Slope, Error>
+    uses alloc;

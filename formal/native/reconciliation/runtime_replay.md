@@ -14,12 +14,22 @@ The candidate is still not the qualified runtime.
 
 ## Recorded executions
 
-[The replay](runtime_replay.py) uses each packet's own driver, inputs and
+[The replay](runtime_replay.sh) uses each packet's own driver, inputs and
 expected output and changes only `sail.c` in the link. The original runtime
 must first reproduce the recorded executable. Three links follow: the
 candidate, a copy that counts calls of `update_fbits`, and a wrong body that
 returns its operand. If the output accepts that one, a second wrong body
 inverts the bit.
+
+A wrong body counts as detected only if a result shows it: a difference from
+the record, an error status of the program or a refused link. A signal, the
+time limit, a failed copy and a missing tool stop the driver.
+A reader that ends with status 0 and prints nothing also stops the
+driver, as in [answer_host.sh](answer_host.sh).
+In `integrated/retail` the wrong body may not end by itself. After a signal
+or a limit, its cut streams count only if they contain a byte that differs
+from the recorded stream at the same place.
+[The test](runtime_controls_test.sh) covers these cases.
 
 Every comparison covers the complete raw output. `memory`, `storage`,
 `replay`, `supplement` and `scalar` are compared with recorded files. `trials`
@@ -173,7 +183,7 @@ file.
 * Reading the quoted C as the Lean definitions. The driver checks that the
   quotations are the compiled text. [The linked test](runtime_mixed.c) runs
   80,000 valid cases on both runtimes against
-  [a separate oracle](runtime_mixed.py), and 659 rows, 179 of them outside the
+  [a separate oracle](runtime_mixed/README.md), and 659 rows, 179 of them outside the
   theorems or with negative values, replay through the Lean definitions.
 * Clang, the linker, the operating system and the hardware.
 
@@ -231,17 +241,19 @@ the reader checks every current file before returning the issued map.
 ```sh
 d=formal/native/reconciliation
 sh "$d/runtime_evidence/test.sh"
-python3.12 -OBS "$d/runtime_replay_packet.py" --evidence "$e" \
+sh "$d/runtime_options_test.sh"
+sh "$d/runtime_replay_packet.sh" --evidence "$e" \
   --archive target/services-02/runtime-replay-20261222
 ```
 
 A fresh run repeats the recorded executions first. `integrated/retail` alone
-takes over an hour. Use Lean 4.30.0 with
-`leanchecker` and put `timeout` on `PATH`.
+takes over an hour. Use Lean 4.30.0 with `leanchecker`. The sets under
+`integrated` and both `vector` sets are in [runtime_joint.sh](runtime_joint.sh).
+They use the functions of the drivers that made the records.
 
 ```sh
-python3.12 -B "$d/runtime_replay.py" --evidence "$e" --gmp /opt/homebrew/opt/gmp \
+sh "$d/runtime_replay.sh" --evidence "$e" --gmp /opt/homebrew/opt/gmp \
   --out "$work/runs" --set integrated/trials   # and each other set
-python3.12 -B "$d/runtime_replay_packet.py" --evidence "$e" --gmp /opt/homebrew/opt/gmp \
+sh "$d/runtime_replay_packet.sh" --evidence "$e" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$lean" --runs "$work/runs" --out "$work/runtime-replay"
 ```

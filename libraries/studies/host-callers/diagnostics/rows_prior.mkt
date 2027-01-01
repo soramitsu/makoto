@@ -1,0 +1,46 @@
+// The single row selector of iroha 5205a260, which packed the table and the
+// key before it encoded them. It calls the batch writer of the linked module,
+// and copy_part has the contract it got there. The SHA-256 of the original
+// selection is 9e9343f87129005c7f901a21abbaf54b842c4c0835c226a91c52528d88906d78
+fn copy_part(out: &mut [u8], at: usize, data: &[u8], count: usize) -> usize
+    requires count <= data.len() && at + count <= out.len()
+    ensures result == at + count
+{
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        out[at + i] = data[i];
+        i += 1;
+    }
+    at + i
+}
+
+pub fn selection(
+    table: &[u8],
+    table_len: usize,
+    key: &[u8],
+    key_len: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    if table_len == 0
+        || table_len > 256
+        || table_len > table.len()
+        || key_len > 4096
+        || key_len > key.len() {
+        return None;
+    }
+    let mut packed = [0u8; 4352];
+    let end_table = copy_part(&mut packed, 0, &table, table_len);
+    let end_key = copy_part(&mut packed, end_table, &key, key_len);
+    let mut request = keyed_lookup::Requests {
+        count: 1,
+        table_ends: [0usize; 32],
+        key_ends: [0usize; 32],
+    };
+    request.table_ends[0] = end_table;
+    request.key_ends[0] = end_key;
+    let encoded = state_rows_query::selection_batch(&packed, end_key, &request, &mut out);
+    encoded
+}

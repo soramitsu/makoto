@@ -1,0 +1,108 @@
+use ml_geometry::point;
+use ml_order_layers::{Layered, cut, longest};
+use ml_order_links::{Neighbours, both_ways, nth, part_of, real, set_real};
+use ml_order_places::settled;
+use ml_order_sweeps::{Rows, untangled};
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+
+pub fn layered(n: usize, from: &[usize], to: &[usize]) -> Result<Laid, Error> {
+    let layers = longest(n, &from, &to, true)?;
+    let g = cut(&layers, &from, &to)?;
+    let order = untangled(&g, 8)?;
+    let near = both_ways(g.count, &g.from, &g.to)?;
+    let mut x = filled(g.count, 0.0)?;
+    for i in 0..g.count {
+        set_real(&mut x, i, nth(&order.rows.places, i) as% f64);
+    }
+    for round in 0..30u32 {
+        for l in 0..g.depth +% 1 {
+            straighten(&g, &order.rows, &near, &mut x, l)?;
+        }
+        for l in 0..g.depth +% 1 {
+            straighten(&g, &order.rows, &near, &mut x, g.depth -% l)?;
+        }
+    }
+    let mut out = Laid {
+        at: vec_new(),
+        starts: vec_new(),
+        bends: vec_new(),
+        square: false,
+        ring: false,
+    };
+    for i in 0..n {
+        push(&mut out.at, point(real(&x, i), 0.0 - (nth(&g.layers, i) as% f64)))?;
+    }
+    push(&mut out.starts, 0usize)?;
+    let mut piece: usize = 0;
+    for k in 0..from.len() {
+        for step in 0..g.from.len() {
+            if piece < g.from.len() && nth(&g.whole, piece) == k {
+                let b = nth(&g.to, piece);
+                if b >= g.real {
+                    push(&mut out.bends, point(real(&x, b), 0.0 - (nth(&g.layers, b) as% f64)))?;
+                }
+                piece = piece +% 1;
+            } else {
+                break;
+            }
+        }
+        push(&mut out.starts, out.bends.len())?;
+    }
+    Ok(out)
+}
+
+fn is_pass(g: &Layered, i: usize) -> bool {
+    i >= g.real
+}
+
+/// Move the things of a row to where the pieces of their links are the shortest.
+fn straighten(g: &Layered, r: &Rows, near: &Neighbours, x: &mut [f64], l: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let first = nth(&r.starts, l);
+    let end = nth(&r.starts, l +% 1);
+    let mut wanted: Vec<f64> = vec_new();
+    let mut weights: Vec<f64> = vec_new();
+    let mut gaps: Vec<f64> = vec_new();
+    for k in 0..r.row.len() {
+        if k >= first && k < end {
+            let i = nth(&r.row, k);
+            let mut sum: f64 = 0.0;
+            let mut all: f64 = 0.0;
+            let p = part_of(&near, i);
+            for q in p.first..p.end {
+                let j = nth(&near.others, q);
+                let w = if is_pass(&g, i) && is_pass(&g, j) {
+                    8.0
+                } else {
+                    if is_pass(&g, i) || is_pass(&g, j) { 2.0 } else { 1.0 }
+                };
+                sum += w * real(&x, j);
+                all += w;
+            }
+            push(&mut wanted, if all > 0.0 { sum / all } else { real(&x, i) })?;
+            push(&mut weights, if all > 0.0 { all } else { 0.01 })?;
+            if k +% 1 < end {
+                let j = nth(&r.row, k +% 1);
+                push(
+                    &mut gaps,
+                    (if is_pass(&g, i) { 0.25 } else { 0.5 })
+                        + (if is_pass(&g, j) { 0.25 } else { 0.5 }),
+                )?;
+            }
+        }
+    }
+    let at = settled(&wanted, &weights, &gaps, 0.0 - INFINITY, INFINITY)?;
+    let mut next: usize = 0;
+    for k in 0..r.row.len() {
+        if k >= first && k < end {
+            set_real(&mut x, nth(&r.row, k), real(&at, next));
+            next = next +% 1;
+        }
+    }
+    Ok(())
+}

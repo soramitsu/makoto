@@ -1,0 +1,195 @@
+use ml_linalg::divide;
+use ml_matrix::{assemble, copied, is_valid};
+use ml_matrix_cells::{cell_fits, copy, strip_fits, swap};
+use ml_vec::{filled, identity, product, row_fits};
+use ml_vector::{add_scaled, all_finite, largest_abs};
+
+/// The first position from `k` on with the largest diagonal element.
+fn largest_from(a: &[f64], n: usize, k: usize) -> usize
+    requires a.len() == n * n && k < n
+    ensures k <= result
+    ensures result < n
+{
+    let mut at = k;
+    let mut best = a[k * n + k];
+    for i in k..n
+        invariant k <= at && at < n
+    {
+        let d = a[i * n + i];
+        if d > best {
+            best = d;
+            at = i;
+        }
+    }
+    at
+}
+
+/// Exchange two elements.
+fn exchange(a: &mut [f64], i: usize, j: usize)
+    requires i < a.len() && j < a.len()
+    ensures a.len() == old(a).len()
+{
+    let t = a[i];
+    a[i] = a[j];
+    a[j] = t;
+}
+
+/// Exchange rows and columns `k` and `p` of a symmetric matrix of which only the lower
+/// triangle is kept.
+fn exchange_both(a: &mut [f64], n: usize, k: usize, p: usize)
+    requires a.len() == n * n && k < p && p < n
+    ensures a.len() == old(a).len()
+{
+    proof {
+        row_fits(k as int, p as int, n as int);
+        row_fits(p as int, n as int, n as int);
+    }
+    swap(&mut a[k * n..k * n + k], &mut a[p * n..p * n + k]);
+    exchange(&mut a, k * n + k, p * n + p);
+    for j in k + 1..p
+        invariant a.len() == n * n
+    {
+        proof {
+            cell_fits(j as int, k as int, n as int, n as int);
+            cell_fits(p as int, j as int, n as int, n as int);
+        }
+        exchange(&mut a, j * n + k, p * n + j);
+    }
+    for i in p + 1..n
+        invariant a.len() == n * n
+    {
+        proof {
+            cell_fits(i as int, k as int, n as int, n as int);
+            cell_fits(i as int, p as int, n as int, n as int);
+        }
+        exchange(&mut a, i * n + k, i * n + p);
+    }
+}
+
+/// Column `k` of the factor, and the triangle after it. `column` receives the column.
+fn eliminate(a: &mut [f64], n: usize, k: usize, column: &mut [f64])
+    requires a.len() == n * n && k < n && column.len() == n
+{
+    let r = f64_sqrt(a[k * n + k]);
+    a[k * n + k] = r;
+    for i in k + 1..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        let at = i * n;
+        let c = a[at + k] / r;
+        a[at + k] = c;
+        column[i] = c;
+        add_scaled(-c, &column[k + 1..i + 1], &mut a[at + k + 1..at + i + 1]);
+    }
+}
+
+/// Factor in place until the largest remaining diagonal element is not above `stop`. The
+/// number of steps.
+fn reduce(a: &mut [f64], n: usize, order: &mut [usize], stop: f64, column: &mut [f64]) -> usize
+    requires a.len() == n * n && order.len() == n && column.len() == n
+    ensures result <= n
+    ensures a.len() == old(a).len()
+{
+    for k in 0..n {
+        let p = largest_from(&a, n, k);
+        if !(a[p * n + p] > stop) {
+            return k;
+        }
+        if k < p {
+            exchange_both(&mut a, n, k, p);
+            let t = order[k];
+            order[k] = order[p];
+            order[p] = t;
+        }
+        eliminate(&mut a, n, k, &mut column);
+    }
+    n
+}
+
+/// The largest magnitude on and below the diagonal from row and column `k` on.
+fn largest_rest(a: &[f64], n: usize, k: usize) -> f64
+    requires a.len() == n * n && k <= n
+{
+    let mut worst = 0.0;
+    for i in k..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        let v = largest_abs(&a[i * n + k..i * n + i + 1]);
+        if v > worst || v != v {
+            worst = v;
+        }
+    }
+    worst
+}
+
+/// The first `rank` columns of the lower triangle of `a`.
+fn take_lower(a: &[f64], n: usize, rank: usize, out: &mut [f64])
+    requires a.len() == n * n && rank <= n && out.len() == n * rank
+{
+    for i in 0..n {
+        let h = if i < rank { i + 1 } else { rank };
+        proof {
+            strip_fits(i as int, n as int, n as int, 0, h as int);
+            strip_fits(i as int, n as int, rank as int, 0, h as int);
+        }
+        copy(&a[i * n..i * n + h], &mut out[i * rank..i * rank + h]);
+    }
+}
+
+/// The largest diagonal element.
+fn largest_diagonal(a: &[f64], n: usize) -> f64
+    requires a.len() == n * n
+{
+    let mut best = 0.0;
+    for i in 0..n {
+        if a[i * n + i] > best {
+            best = a[i * n + i];
+        }
+    }
+    best
+}
+
+/// The factor out of the reduced table.
+fn collect(a: &[f64], n: usize, rank: usize, order: Vec<usize>, remainder: f64) -> Result<
+    Pivoted,
+    Error,
+>
+    uses alloc
+    requires a.len() == n * n && rank <= n && order.len() == n
+    ensures match result {
+        Ok(f) => shaped(f.lower, n as int, f.rank as int) && f.order.len() == n,
+        Err(_) => true,
+    }
+{
+    match product(n, rank) {
+        Some(size) => {
+            let mut data = filled(size, 0.0)?;
+            take_lower(&a, n, rank, &mut data);
+            let lower = assemble(data, n, rank);
+            Ok(Pivoted { lower: lower, order: order, rank: rank, remainder: remainder })
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn factor(a: &Matrix, tolerance: f64) -> Result<Pivoted, Error> {
+    let n = a.rows;
+    if !is_valid(&a) || a.cols != n {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&a.data) || !(tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut work = copied(&a)?;
+    let mut order = identity(n)?;
+    let mut column = filled(n, 0.0)?;
+    let top = largest_diagonal(&a.data, n);
+    let rank = reduce(&mut work.data, n, &mut order, tolerance * top, &mut column);
+    let remainder = largest_rest(&work.data, n, rank);
+    if !(remainder <= (tolerance + 1.4901161193847656e-8) * top) {
+        return Err(Error::Domain);
+    }
+    collect(&work.data, n, rank, order, remainder)
+}

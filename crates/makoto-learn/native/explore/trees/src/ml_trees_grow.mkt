@@ -1,0 +1,393 @@
+use ml_matrix_cells::strip_fits;
+use ml_real::NAN;
+use ml_trees::{LEAF, nodes};
+use ml_trees_cut::{Cut, best_cut, threshold_of};
+use ml_trees_tally::{decrease, impurity, open, push_value, weight};
+use ml_vec::{filled, identity, pop, push};
+
+/// The rows of a node are at `start` to `end` of every column.
+#[derive(Copy)]
+struct Frame {
+    start: usize,
+    end: usize,
+    depth: usize,
+    parent: usize,
+    left: bool,
+}
+
+fn least(a: usize, b: usize) -> usize
+    ensures result <= a
+    ensures result <= b
+{
+    if a < b { a } else { b }
+}
+
+/// Write `side` at the rows of `seg`.
+fn mark(side: &mut [u8], seg: &[u64], to: u8)
+    ensures side.len() == old(side).len()
+{
+    for i in 0..seg.len()
+        invariant side.len() == old(side).len()
+    {
+        let row = (seg[i] & 0xffffffff) as usize;
+        if row < side.len() {
+            side[row] = to;
+        }
+    }
+}
+
+/// Mark the rows of a node with 1 for the left side and 0 for the right one, and return how
+/// many go left.
+fn mark_sides(side: &mut [u8], seg: &[u64], cut: &Cut) -> usize
+    ensures side.len() == old(side).len()
+    ensures result <= seg.len()
+{
+    let n = seg.len();
+    let known = least(cut.known, n);
+    let at = least(cut.at, known);
+    mark(&mut side, &seg[0..at], 1);
+    mark(&mut side, &seg[at..known], 0);
+    let missing: u8 = if cut.missing_left { 1 } else { 0 };
+    mark(&mut side, &seg[known..n], missing);
+    if cut.missing_left { at + (n - known) } else { at }
+}
+
+/// Move the entries of the left side before the others. Both parts keep their order.
+fn part(seg: &mut [u64], side: &[u8], spare: &mut [u64])
+    ensures seg.len() == old(seg).len()
+    ensures spare.len() == old(spare).len()
+{
+    let n = seg.len();
+    let rows = side.len();
+    if spare.len() < n {
+        return;
+    }
+    let mut a: usize = 0;
+    let mut b: usize = 0;
+    for i in 0..n
+        invariant seg.len() == n
+        invariant spare.len() == old(spare).len()
+        invariant a + b == i
+    {
+        let entry = seg[i];
+        let row = (entry & 0xffffffff) as usize;
+        // Both places are written and one count moves, so there is no branch to guess.
+        seg[a] = entry;
+        spare[b] = entry;
+        if row < rows && side[row] == 1 {
+            a = a + 1;
+        } else {
+            b = b + 1;
+        }
+    }
+    let first = a;
+    for i in first..n
+        invariant seg.len() == n
+        invariant spare.len() == old(spare).len()
+    {
+        seg[i] = spare[i - first];
+    }
+}
+
+/// Divide the rows of a node in the first `some` columns.
+fn part_some(
+    order: &mut [u64],
+    cols: usize,
+    some: usize,
+    kept: usize,
+    start: usize,
+    end: usize,
+    side: &[u8],
+    spare: &mut [u64],
+)
+    requires order.len() == cols * kept && start <= end && end <= kept && some <= cols
+    ensures order.len() == old(order).len()
+    ensures spare.len() == old(spare).len()
+{
+    for j in 0..some
+        invariant order.len() == cols * kept
+        invariant order.len() == old(order).len()
+        invariant spare.len() == old(spare).len()
+    {
+        proof {
+            strip_fits(j as int, cols as int, kept as int, start as int, end as int);
+        }
+        part(&mut order[j * kept + start..j * kept + end], &side, &mut spare);
+    }
+}
+
+/// Append a leaf for the node in `t`.
+fn push_leaf(tree: &mut Tree, t: &Tally, seg: &[u64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut tree.feature, LEAF)?;
+    push(&mut tree.threshold, NAN)?;
+    push(&mut tree.missing_left, false)?;
+    push(&mut tree.left, LEAF)?;
+    push(&mut tree.right, LEAF)?;
+    push(&mut tree.rows, seg.len())?;
+    push(&mut tree.weight, weight(&t))?;
+    push(&mut tree.impurity, impurity(&t, &seg))?;
+    push(&mut tree.decrease, 0.0)?;
+    push_value(&t, &mut tree.value)
+}
+
+fn put_index(v: &mut [usize], i: usize, x: usize) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn put_number(v: &mut [f64], i: usize, x: f64) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn put_flag(v: &mut [bool], i: usize, x: bool) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Turn leaf `at` into a node that is divided.
+fn put_split(tree: &mut Tree, at: usize, cut: &Cut, threshold: f64, lowered: f64, left: bool) {
+    put_index(&mut tree.feature, at, cut.feature);
+    put_number(&mut tree.threshold, at, threshold);
+    put_number(&mut tree.decrease, at, lowered);
+    put_flag(&mut tree.missing_left, at, left);
+}
+
+fn put_child(tree: &mut Tree, frame: Frame, at: usize) {
+    if frame.left {
+        put_index(&mut tree.left, frame.parent, at);
+    } else {
+        put_index(&mut tree.right, frame.parent, at);
+    }
+}
+
+/// The weight of the first `n` rows compared with that of the others.
+fn heavier_left(t: &Tally) -> bool {
+    t.best.sides.left_weight >= t.best.sides.right_weight
+}
+
+/// Storage for the growth of a tree.
+struct Work {
+    side: Vec<u8>,
+    spare: Vec<u64>,
+    /// The columns, in an order that draws change.
+    list: Vec<usize>,
+    /// The columns drawn for a node, and storage to sort them.
+    chosen: Vec<usize>,
+    rest: Vec<usize>,
+}
+
+/// Whether a node of `n` rows at some depth is a leaf whatever its rows are.
+fn stops(plan: &Plan, n: usize, depth: usize) -> bool {
+    n < 2 || depth >= plan.max_depth || n < plan.min_split || n / 2 < plan.min_leaf
+}
+
+/// Append the node of `frame` to the tree. When it is divided, its rows are rearranged so that
+/// those of the left child come first, and their number is returned. For a leaf that is 0.
+fn settle(
+    order: &mut [u64],
+    kept: usize,
+    c: &Columns,
+    t: &mut Tally,
+    plan: &Plan,
+    work: &mut Work,
+    tree: &mut Tree,
+    frame: Frame,
+    r: &mut Rng,
+) -> Result<usize, Error>
+    uses alloc
+    requires order.len() == c.cols * kept && c.cols >= 1
+    requires frame.start <= frame.end && frame.end <= kept
+    ensures order.len() == old(order).len()
+{
+    let start = frame.start;
+    let end = frame.end;
+    proof {
+        strip_fits(0, c.cols as int, kept as int, start as int, end as int);
+    }
+    let pure = open(&mut t, &order[start..end]);
+    push_leaf(&mut tree, &t, &order[start..end])?;
+    let at = nodes(&tree) -% 1;
+    put_child(&mut tree, frame, at);
+    let n = end - start;
+    if pure || stops(&plan, n, frame.depth) || work.list.len() != c.cols {
+        return Ok(0);
+    }
+    if work.rest.len() != work.chosen.len() {
+        return Ok(0);
+    }
+    let cut = best_cut(
+        &order,
+        kept,
+        start,
+        end,
+        &c,
+        &mut t,
+        plan.tries,
+        plan.min_leaf,
+        plan.random_cuts,
+        &mut work.list,
+        &mut work.chosen,
+        &mut work.rest,
+        &mut r,
+    );
+    if cut.at == 0 || cut.feature >= c.cols {
+        return Ok(0);
+    }
+    let lowered = decrease(&t);
+    if lowered < plan.min_decrease {
+        return Ok(0);
+    }
+    divide(
+        &mut order,
+        kept,
+        start,
+        end,
+        &c,
+        &t,
+        &plan,
+        &mut work,
+        &mut tree,
+        frame,
+        at,
+        cut,
+        lowered,
+    )
+}
+
+/// Write the split `cut` of node `at` and divide the rows.
+fn divide(
+    order: &mut [u64],
+    kept: usize,
+    start: usize,
+    end: usize,
+    c: &Columns,
+    t: &Tally,
+    plan: &Plan,
+    work: &mut Work,
+    tree: &mut Tree,
+    frame: Frame,
+    at: usize,
+    cut: Cut,
+    lowered: f64,
+) -> Result<usize, Error>
+    requires order.len() == c.cols * kept && start <= end && end <= kept && cut.feature < c.cols
+    ensures order.len() == old(order).len()
+{
+    let j = cut.feature;
+    proof {
+        strip_fits(j as int, c.cols as int, kept as int, start as int, end as int);
+    }
+    let threshold = threshold_of(&order[j * kept + start..j * kept + end], &c, &cut);
+    let count = mark_sides(&mut work.side, &order[j * kept + start..j * kept + end], &cut);
+    let n = end - start;
+    let left = if cut.known < n { cut.missing_left } else { heavier_left(&t) };
+    put_split(&mut tree, at, &cut, threshold, lowered, left);
+    let below = frame.depth +% 1;
+    // Two leaves need their rows, but not the order of them. One column has the rows.
+    let cols = if stops(&plan, count, below) && stops(&plan, n -% count, below) {
+        1
+    } else {
+        c.cols
+    };
+    part_some(&mut order, c.cols, cols, kept, start, end, &work.side, &mut work.spare);
+    Ok(count)
+}
+
+fn empty(features: usize, outputs: usize) -> Tree {
+    Tree {
+        features: features,
+        outputs: outputs,
+        feature: vec_new(),
+        threshold: vec_new(),
+        missing_left: vec_new(),
+        left: vec_new(),
+        right: vec_new(),
+        rows: vec_new(),
+        weight: vec_new(),
+        impurity: vec_new(),
+        decrease: vec_new(),
+        value: vec_new(),
+    }
+}
+
+fn workspace(rows: usize, kept: usize, cols: usize, tries: usize) -> Result<Work, Error>
+    uses alloc
+{
+    let side = filled(rows, 0u8)?;
+    let spare = filled(kept, 0u64)?;
+    let list = identity(cols)?;
+    let few = if tries == 0 { 1 } else { least(tries, cols) };
+    let chosen = filled(few, 0usize)?;
+    let rest = filled(few, 0usize)?;
+    Ok(Work { side: side, spare: spare, list: list, chosen: chosen, rest: rest })
+}
+
+/// Put the children of a divided node on the stack, the left one on top.
+fn push_children(stack: &mut Vec<Frame>, frame: Frame, count: usize, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    let n = frame.end -% frame.start;
+    if frame.start > frame.end || count > n {
+        return Ok(());
+    }
+    let middle = frame.start + count;
+    let depth = frame.depth +% 1;
+    let right = Frame { start: middle, end: frame.end, depth: depth, parent: at, left: false };
+    push(&mut stack, right)?;
+    let left = Frame { start: frame.start, end: middle, depth: depth, parent: at, left: true };
+    push(&mut stack, left)
+}
+
+pub fn grow(
+    c: &Columns,
+    order: &mut [u64],
+    kept: usize,
+    t: &mut Tally,
+    plan: &Plan,
+    r: &mut Rng,
+) -> Result<Tree, Error> {
+    if c.cols == 0 || kept == 0 {
+        return Err(Error::Domain);
+    }
+    if kept > 0xffffffff {
+        return Err(Error::Limit);
+    }
+    let mut work = workspace(c.rows, kept, c.cols, plan.tries)?;
+    let mut tree = empty(c.cols, t.outputs);
+    let mut stack: Vec<Frame> = vec_new();
+    let root = Frame { start: 0, end: kept, depth: 0, parent: LEAF, left: true };
+    push(&mut stack, root)?;
+    // A tree of `kept` leaves has `2 kept - 1` nodes.
+    for step in 0..2 * kept
+        invariant order.len() == c.cols * kept
+    {
+        let top = pop(&mut stack);
+        let Some(frame) = top else {
+            break;
+        };
+        if frame.start > frame.end || frame.end > kept {
+            break;
+        }
+        let count = settle(
+            &mut order,
+            kept,
+            &c,
+            &mut t,
+            &plan,
+            &mut work,
+            &mut tree,
+            frame,
+            &mut r,
+        )?;
+        if count > 0 {
+            push_children(&mut stack, frame, count, nodes(&tree) -% 1)?;
+        }
+    }
+    Ok(tree)
+}

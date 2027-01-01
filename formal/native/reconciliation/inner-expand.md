@@ -1,6 +1,6 @@
 # AdvSIMD immediate expansion in the decoder
 
-[The qualification](operand_proofs.py) covers the 27 early
+[The qualification](operand_proofs.sh) covers the 27 early
 `AdvSIMDExpandImm` events in [the inner path inventory](inner-paths.md).
 It handles the result and control transfer of this helper at the
 existing coordinates. These are 22 A32 or Thumb calls and five A64
@@ -81,10 +81,10 @@ and `out` to a new directory.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS "$d/operand_proofs.py" --run-expand --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-expand --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --paths "$paths" \
     --guarded "$guarded" --requests "$requests" --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS "$d/operand_proofs.py" --run-expand --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-expand --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --paths "$paths" \
     --guarded "$guarded" --requests "$requests" --archive "$out"
 ```

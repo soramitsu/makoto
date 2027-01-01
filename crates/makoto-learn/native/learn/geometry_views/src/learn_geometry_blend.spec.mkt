@@ -1,0 +1,105 @@
+use learn_failure::Failure;
+
+// The parts of the adaptive search in `learn_geometry_views`: normalized features, the views
+// and their predictions. Every sum starts at -0.0 and adds from the left, as in the Rust library.
+
+/// Competing notions of proximity in range-normalized feature space.
+pub enum Geometry {
+    /// Interpolate the two closest rows using inverse squared distance.
+    Joint,
+    /// Interpolate between the nearest measured values on one input axis.
+    Axis(usize),
+    /// Interpolate on a direction fitted from input/output covariances.
+    /// Coefficients are in normalized input order. Zero means use Joint.
+    Projection(Vec<f64>),
+}
+
+/// The sum of the products of two rows.
+pub fn dot(x: &[f64], y: &[f64]) -> f64;
+
+/// Normalize columns using only the supplied rows. In particular no output
+/// ranges can be read from the unqueried part of the pool.
+pub fn normalize(rows: &[Vec<i64>]) -> Result<Vec<Vec<f64>>, Failure>
+    uses alloc;
+
+/// For each output, find the direction with greatest linear covariance.
+/// Use the strongest of these directions as a shared scalar embedding.
+pub fn projection(pool: &[Vec<f64>], indices: &[usize], labels: &[Vec<f64>]) -> Result<
+    Vec<f64>,
+    Failure,
+>
+    uses alloc;
+
+/// A mixture of two measured responses.
+#[derive(Copy)]
+pub struct Blend {
+    pub a: usize,
+    pub b: usize,
+    /// Probability of the second measured response.
+    pub p: f64,
+}
+
+/// The mean of one output and of its square.
+#[derive(Copy)]
+pub struct Moments {
+    pub first: f64,
+    pub square: f64,
+}
+
+impl Blend {
+    /// Output `j` when `y` holds the measured responses.
+    pub fn moments(&self, y: &[Vec<f64>], j: usize) -> Moments;
+}
+
+/// The two nearest measurements, maintained incrementally. Ties prefer older readings.
+#[derive(Copy)]
+pub struct Neighbors {
+    pub distance: f64,
+    pub slot: usize,
+    pub next_distance: f64,
+    pub next_slot: usize,
+}
+
+impl Neighbors {
+    /// No measurement yet.
+    pub fn none() -> Neighbors;
+
+    pub fn insert(&mut self, distance: f64, slot: usize);
+
+    pub fn blend(&self) -> Blend;
+}
+
+/// A measured position on the line of a view.
+#[derive(Copy)]
+pub struct Knot {
+    pub at: f64,
+    pub slot: usize,
+}
+
+pub struct View {
+    pub geometry: Geometry,
+    pub weight: f64,
+    pub knots: Vec<Knot>,
+}
+
+impl View {
+    /// Place all measurements on the line of the view. A projection is fitted again first.
+    pub fn refresh(&mut self, pool: &[Vec<f64>], indices: &[usize], labels: &[Vec<f64>]) -> Result<
+        (),
+        Failure,
+    >
+        uses alloc;
+
+    /// The prediction for the features `x`.
+    pub fn predict(&self, x: &[f64], nearest: Neighbors) -> Blend;
+}
+
+/// Variance of a mixture includes both local ambiguity and disagreement
+/// between geometries. Preserve a small preference for uncovered inputs.
+pub fn priority(
+    views: &[View],
+    x: &[f64],
+    nearest: Neighbors,
+    labels: &[Vec<f64>],
+    coverage: f64,
+) -> f64;

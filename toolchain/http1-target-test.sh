@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 
-printf 'makoto-seed/1 sha256:8137a7ba7e1249c59b2654a8af54dc68aafc875ee96f7364d0ad0fde5ca6bab4\n' > "$tmp/lock"
+printf 'makoto-seed/1 sha256:c01b703f22c06e189b50c5be2699d2050fe3c2f10cadf2f614684246a3cae5be\n' > "$tmp/lock"
 "$package" locked "$library" "$tmp/lock" > "$tmp/input"
 "$derive" qualified "$tmp/input" "$here/http1-target.qualification"
 
@@ -42,7 +42,7 @@ sed '/^#file h1_target$/,/^#/ s/    found$/    assert found >= 0; found/' "$tmp/
 cat > "$tmp/other" <<'PIN'
 makoto-qualified-statements/8
 imports h1_target
-input ffc2a15bcafefd054858cccb0f74632ee9a4c46f99f8f76f52496de9485b1a92
+input 1ebcf2dfc82f2e2c1d9320a7d33365aeb73da716c8b5e97a4e531000778db653
 statements 09ad595a5ac749cfbc55ad83a93f11aa7228cfa54d2092ee21b000da28999e83
 count 309
 PIN
@@ -60,27 +60,27 @@ refuse() {
 }
 
 refuse skip_output '/^#file h1_target$/,/^#/ s/        w += 1;/        w += 2;/' \
-    36c844a842aa9cec069054dc4a46d210507f0ea7ec924070c5672dbaa817f1ae \
+    779a248b8b94221ba22a9f7f86d6bb1c3f2a00661aa48301b27035a6fa23aa71 \
     f32dffe50f93801e9e47009dc492d680d7c24eb3611bf8b3dc5bdbcb6d4c1ee2 308
 refuse overwrite 's/        out\[w\] = v;/        out[w] = v; if out.len() > 1 { out[1] = v; }/' \
-    75a0acf0901d7ce493898ff170706711f557f189930be0f8aab9d0f2a25a2d54 \
+    b79ef6c6091683d81a5255760f6e3a0c0a204aba344ca08a90a3c1cbdea87bfd \
     3502d302ae56482a344b4034ebb9c1f98a2466655d4ea6ba4b7653f5cf1f3181 309
 refuse extra_capture 's/            n += 1;/            n += 2;/' \
-    41165d9fdef61d09ad69981753ab4d173ca12e1b3526ba659c5e195a0a30e062 \
+    3786fe75bfc04fa38cf28c923abcd0a344d60c16dc1cff4343a22c24c8ea245e \
     204df3d7cc2e1acaf97e5be15a897e5b066061ee38b1e9f9b22a5b07f24d403c 308
 refuse stall_route '/^pub fn route_match(/,/^}$/s/            \([ip]\) += 1;/            \1 += 0;/' \
-    8e44ebdbab73db62dee96fe36d920a34891de863ee671909f23fbcfe5fece6aa \
+    c05941fbf2ac8e051930a82de855a46669dc188da7870ae8ec72797c91c25544 \
     5f9ca8dcc2d54bbf92610cc99af7e0c6c39be05e8f65dd4d15b0f4d3d3716837 308
 refuse bad_capture_example 's/\[1, 2\]) != 2;/[1, 2]) != 1;/' \
-    a42d886f214f4206b80e41517a0b1258f7a3c1c35dcf6214159c16bda2a29df2 \
+    97009b91b380351668eae0aa7b7e220146364c48c14ff7d0653aaaeb17efdfd9 \
     cbc081a0821197b0a87cbc302e4429faabb2e943e3818c6f9606b3f7bbc44075 308
 refuse too_negative 's/true, false, false) == E_PCT;/true, false, false) == -45;/' \
-    485c5fe5c565a62e9066c23ea7ad6ab246fcc4fb43d9ed83192bbea9681baa93 \
+    a0c1408bd860ef7eb9650c6b1e5ee7aa52b10ebb9b3410b643010ee79fbfcb40 \
     39052b7c1d35e8448524960d9c049afce528e93a20843718179b095d28dcf971 308
 refuse magnitude 's/\[0, 0\]) == -1;/[0, 0]) == -9223372036854775809;/' \
-    9817733d95bb072329b43580116bfba73bac396e3ae40eb5857d3936d8cca6d7 \
+    58578a59de6859dbe2602b3f25742a5120c433e7ae2da455235fdf1a32037222 \
     bb9b4dfeda183bee7555c398ecf1a929fa3ab0cdacba1c70a87396ecd7f44d1e 308
 refuse scope 's/^use h1_bytes::TARGET_BYTE;/use h1_target::TARGET_BYTE;/' \
-    2df662ee662bd542561674c56eea0987700890d8f4445f1b43744be13ab54835 \
+    5624ed2f303c9dd33308de34ae344dc354524c419203aee77ce7a2226fc5a720 \
     bb9b4dfeda183bee7555c398ecf1a929fa3ab0cdacba1c70a87396ecd7f44d1e 308
 echo 'HTTP/1 target import closure and mutation controls passed.'

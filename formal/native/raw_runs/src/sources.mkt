@@ -74,62 +74,6 @@ pub fn call_production(root: &[u8]) -> Option<Vec<u8>> {
     observers(&root,b"formal/native/raw_runs/generate")
 }
 
-fn workspace(root: &[u8], list: &[u8], generator: &[u8], lists: bool)
-    -> Option<Vec<u8>> uses alloc,fs
-    ensures match result { Some(_) => root.len() > 0, None => true, } {
-    if root.len() == 0 { return None; }
-    let mut out: Vec<u8> = vec_new();
-    include_file(&mut out,&root,b"Cargo.toml")?;
-    include_file(&mut out,&root,b"Cargo.lock")?;
-    let folder = path(&root,b"crates")?;
-    let crates = directory(&folder)?;
-    for i in 0usize..crates.len() {
-        if i >= crates.len() { return None; }
-        let base = concat(b"crates/",&crates[i])?;
-        let file = concat(&base,b"/Cargo.toml")?;
-        include_file(&mut out,&root,&file)?;
-    }
-    let mut pos = 0usize;
-    while pos < list.len() decreases list.len()-pos {
-        let s = word(&list,pos)?;
-        let base = concat(b"crates/makoto-",&list[s.start..s.end])?;
-        let container = path(&root,&base)?;
-        let members = directory(&container)?;
-        for i in 0usize..members.len() {
-            if i >= members.len() { return None; }
-            if equal(&members[i],b"build.rs") {
-                let file = concat(&base,b"/build.rs")?;
-                include_file(&mut out,&root,&file)?;
-            }
-        }
-        let source = concat(&base,b"/src")?;
-        let dir = path(&root,&source)?;
-        let entries = files(&dir,16384,32)?;
-        for i in 0usize..entries.len() {
-            if i >= entries.len() { return None; }
-            if ends_with(&entries[i],b".rs") {
-                let file = path(&source,&entries[i])?;
-                include_file(&mut out,&root,&file)?;
-            }
-        }
-        pos = s.next;
-    }
-    if generator.len() > 0 {
-        include_file(&mut out,&generator,b"formal/lean/Makoto/Prelude.lean")?;
-        if lists { include_file(&mut out,&generator,b"formal/lean/Makoto/V2.lean")?; }
-        let dir = path(&generator,b"crates/ukehi/src")?;
-        let entries = files(&dir,16384,32)?;
-        for i in 0usize..entries.len() {
-            if i >= entries.len() { return None; }
-            if ends_with(&entries[i],b".rs") {
-                let file = concat(b"crates/ukehi/src/",&entries[i])?;
-                include_file(&mut out,&generator,&file)?;
-            }
-        }
-    }
-    object(&out)
-}
-
 fn modules(root: &[u8], s1: &[u8], list: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let mut pos = 0usize;
     let mut out: Vec<u8> = vec_new();
@@ -281,19 +225,7 @@ fn belongs(config: &[u8], name: &[u8]) -> Option<bool> uses alloc {
     Some(false)
 }
 
-// The Rust generators of a former source tree, which its reports measure.
-fn former_generators(s1: &[u8], config: &[u8], values: bool) -> Option<Vec<u8>> uses alloc,fs {
-    let driver = string(&config,field(&config,0,b"harness"))?;
-    let mut programs: Vec<u8> = vec_new();
-    include_file(&mut programs,&s1,&driver)?;
-    if !values {
-        include_file(&mut programs,&s1,b"data_call.rs")?;
-        include_file(&mut programs,&s1,b"data_duty.rs")?;
-    }
-    object(&programs)
-}
-
-pub fn call_inputs(root: &[u8], assets: &[u8], family: &[u8], former: bool) -> Option<Vec<u8>> {
+pub fn call_inputs(root: &[u8], assets: &[u8], family: &[u8]) -> Option<Vec<u8>> {
     if root.len() == 0 || assets.len() == 0 || family.len() == 0 { return None; }
     let values = equal(&family,b"values");
     if !values && !equal(&family,b"loans") && !equal(&family,b"slices") && !equal(&family,b"vectors") { return None; }
@@ -330,17 +262,8 @@ pub fn call_inputs(root: &[u8], assets: &[u8], family: &[u8], former: bool) -> O
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"lean",&lean,false)?;
     add(&mut fields,b"parents",&prior,false)?;
-    if former {
-        let generator = if values { vec_new() } else { copy(&root)? };
-        let rust = workspace(&root,b"base core validate interp",&generator,false)?;
-        add(&mut fields,b"rust",&rust,false)?;
-    }
     bind(&mut fields,b"audit",&audit)?;
     bind(&mut fields,b"exercise",&exercise)?;
-    if former {
-        let harness = former_generators(&s1,&config,values)?;
-        add(&mut fields,b"harness",&harness,false)?;
-    }
     bind(&mut fields,b"controls",&data)?;
     object(&fields)
 }

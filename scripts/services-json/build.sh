@@ -1,5 +1,6 @@
 #!/bin/sh
 # Stage the client and oracle separately. Only the client sees serde_json.
+# SANITIZE=1 adds AddressSanitizer and UndefinedBehaviorSanitizer.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd "$here/../.." && pwd)
@@ -20,6 +21,9 @@ compile() {
         set -- -O0 -DMAKOTO_TEST
     else
         set -- -O2
+    fi
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
     fi
     "${CC:-cc}" -std=c11 "$@" -Werror=return-type -Werror=incompatible-pointer-types \
         "$output.c" -o "$output"

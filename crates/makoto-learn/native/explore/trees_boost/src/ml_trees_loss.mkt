@@ -1,0 +1,97 @@
+use ml_exp::exp;
+use ml_log::{ln, log1p};
+use ml_real::{INFINITY, NAN};
+
+fn huber(r: f64, delta: f64) -> f64 {
+    let a = f64_abs(r);
+    if a <= delta { r * r / 2.0 } else { delta * (a - delta / 2.0) }
+}
+
+/// `ln(1 + exp(-z))`.
+fn soft(z: f64) -> f64 {
+    if z >= 0.0 { log1p(exp(-z)) } else { log1p(exp(z)) - z }
+}
+
+pub fn loss_of(kind: Loss, delta: f64, y: f64, f: f64) -> f64 {
+    let r = y - f;
+    match kind {
+        Loss::Squared => r * r / 2.0,
+        Loss::Absolute => f64_abs(r),
+        Loss::Huber => huber(r, delta),
+        Loss::Logistic => if y > 0.5 { soft(f) } else { soft(-f) },
+        Loss::Softmax => NAN,
+    }
+}
+
+pub fn sigmoid(f: f64) -> f64 {
+    if f >= 0.0 {
+        return 1.0 / (1.0 + exp(-f));
+    }
+    let e = exp(f);
+    e / (1.0 + e)
+}
+
+fn sign(r: f64) -> f64 {
+    if r > 0.0 { 1.0 } else if r < 0.0 { -1.0 } else { 0.0 }
+}
+
+fn logistic(y: f64, f: f64) -> Slope {
+    let p = sigmoid(f);
+    // `1 - p` without the loss of digits that a subtraction would bring.
+    let q = sigmoid(-f);
+    let first = if y > 0.5 { -q } else { p };
+    Slope { first: first, second: p * q }
+}
+
+pub fn slope_of(kind: Loss, delta: f64, y: f64, f: f64) -> Slope {
+    let r = f - y;
+    match kind {
+        Loss::Squared => Slope { first: r, second: 1.0 },
+        Loss::Absolute => Slope { first: sign(r), second: 1.0 },
+        Loss::Huber => Slope {
+            first: if f64_abs(r) <= delta { r } else { sign(r) * delta },
+            second: 1.0,
+        },
+        Loss::Logistic => logistic(y, f),
+        Loss::Softmax => Slope { first: NAN, second: NAN },
+    }
+}
+
+fn greatest(f: &[f64]) -> f64 {
+    let mut top = -INFINITY;
+    for k in 0..f.len() {
+        if f[k] > top {
+            top = f[k];
+        }
+    }
+    top
+}
+
+pub fn softmax(f: &mut [f64]) {
+    let top = greatest(&f);
+    let mut s = 0.0;
+    for k in 0..f.len()
+        invariant f.len() == old(f).len()
+    {
+        let e = exp(f[k] - top);
+        f[k] = e;
+        s = s + e;
+    }
+    for k in 0..f.len()
+        invariant f.len() == old(f).len()
+    {
+        f[k] = f[k] / s;
+    }
+}
+
+pub fn softmax_loss(f: &[f64], y: usize) -> f64 {
+    if y >= f.len() {
+        return NAN;
+    }
+    let top = greatest(&f);
+    let mut s = 0.0;
+    for k in 0..f.len() {
+        s = s + exp(f[k] - top);
+    }
+    ln(s) + (top - f[y])
+}

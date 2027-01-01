@@ -1,0 +1,805 @@
+use cmd_fault::{Fault, name};
+use cmd_frame::{ANSWER, MAX_PAYLOAD, console, receive, send};
+use cmd_utf8::valid;
+use cmd_value::{
+    after,
+    contents,
+    count,
+    decode,
+    field,
+    put_bool,
+    put_bytes,
+    put_key,
+    put_list,
+    put_map,
+    put_null,
+    put_text,
+    put_uint,
+    tag,
+    unsigned,
+};
+use ml_text::equal;
+use ml_vec::{copied, push};
+
+const PROTOCOL: u64 = 1;
+const HELLO: u8 = 1;
+const NOTE: u8 = 2;
+const FINISH: u8 = 3;
+const READ: u8 = 4;
+const SAVE: u8 = 5;
+const DESTINATION: u8 = 6;
+const OPEN: u8 = 7;
+const DESCRIBE: u8 = 8;
+const FREEZE: u8 = 9;
+const TRY: u8 = 10;
+const RUN: u8 = 12;
+const SYNTAX: u8 = 13;
+const PUBLISH: u8 = 17;
+
+/// Bytes of text in one message.
+const PART: usize = 16777216;
+
+/// Say on standard error what went wrong, where the host finds it.
+fn complain(fault: Fault)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("the conversation with kamotsu failed: ");
+    name(fault, &mut b);
+    b.byte(10);
+    let message = b.finish();
+    match message {
+        Ok(s) => {
+            eprint_bytes(&s);
+        }
+        Err(_) => {}
+    }
+}
+
+fn failed(fault: Fault) -> Error
+    uses io, alloc
+    ensures match result {
+        Error::Shape => false,
+        _ => true,
+    }
+{
+    complain(fault);
+    if fault == Fault::Memory {
+        return Error::Memory;
+    }
+    Error::Io(-5)
+}
+
+/// Only the last block returns the ordinary operation's answer.
+/// A note never receives an answer.
+fn send_block(kind: u8, packet: &[u8], more: bool) -> Result<(), Fault>
+    uses io, alloc
+    requires kind < ANSWER
+{
+    send(kind, &packet)?;
+    if kind != NOTE && more {
+        let ack = answer(kind + ANSWER)?;
+        if tag(&ack, 0) != 0 {
+            return Err(Fault::Kind);
+        }
+    }
+    Ok(())
+}
+
+/// Fragment an encoded message. Each intermediate request needs an
+/// acknowledgement. The ordinary caller receives the final reply.
+fn send_blocks(kind: u8, payload: &[u8]) -> Result<(), Error>
+    uses io, alloc
+    requires kind < ANSWER
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let mut start = 0usize;
+    while start < payload.len()
+        invariant start <= payload.len()
+        decreases payload.len() - start
+    {
+        let left = payload.len() - start;
+        let count = if left > BLOCK { BLOCK } else { left };
+        let stop = start + count;
+        let mut b = Buffer::new();
+        put_map(&mut b, 3);
+        put_key(&mut b, "block");
+        put_bytes(&mut b, &payload[start..stop]);
+        put_key(&mut b, "offset");
+        put_uint(&mut b, start as u64);
+        put_key(&mut b, "total");
+        put_uint(&mut b, payload.len() as u64);
+        let packet = match b.finish() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(Error::Memory);
+            }
+        };
+        match send_block(kind, &packet, stop != payload.len()) {
+            Ok(_) => {}
+            Err(e) => {
+                let why = failed(e);
+                return Err(why);
+            }
+        }
+        start = stop;
+    }
+    Ok(())
+}
+
+/// Send a message without an answer.
+fn tell(kind: u8, message: Buffer) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let built = message.finish();
+    let payload = match built {
+        Ok(s) => s,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    if kind < ANSWER
+        && (kind == NOTE || kind == SAVE || kind == PUBLISH)
+        && payload.len() > MAX_PAYLOAD {
+        return send_blocks(kind, &payload);
+    }
+    let sent = send(kind, &payload);
+    match sent {
+        Ok(_) => {}
+        Err(e) => {
+            let why = failed(e);
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+/// Send a request and wait for its answer.
+fn ask(kind: u8, message: Buffer) -> Result<Value, Error>
+    uses io, alloc
+    requires kind < ANSWER
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    tell(kind, message)?;
+    let answer = answer(kind + ANSWER);
+    match answer {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+fn answer(kind: u8) -> Result<Value, Fault>
+    uses io, alloc
+{
+    let mut from = console();
+    let frame = receive(&mut from)?;
+    if frame.kind != kind {
+        return Err(Fault::Kind);
+    }
+    let mut whole = frame;
+    let payload = mem_replace(&mut whole.payload, vec_new());
+    decode(payload)
+}
+
+/// A copy of the text or bytes at node `k`.
+fn copy(v: &Value, k: usize) -> Result<Vec<u8>, Fault>
+    uses alloc
+{
+    match contents(&v, k) {
+        None => Err(Fault::Tag),
+        Some(x) => {
+            let done = copied::<u8>(&v.bytes[x.start..x.end]);
+            match done {
+                Ok(s) => Ok(s),
+                Err(_) => Err(Fault::Memory),
+            }
+        }
+    }
+}
+
+fn copy_field(v: &Value, key: &[u8]) -> Result<Vec<u8>, Fault>
+    uses alloc
+{
+    match field(&v, 0, &key) {
+        None => Err(Fault::Key),
+        Some(k) => copy(&v, k),
+    }
+}
+
+fn greeting(v: &Value) -> Result<Hello, Fault>
+    uses alloc
+{
+    let architecture = copy_field(&v, "architecture")?;
+    let language = copy_field(&v, "language")?;
+    let format = copy_field(&v, "format")?;
+    let arguments = texts(&v, "arguments")?;
+    let version = match field(&v, 0, "version") {
+        Some(k) => unsigned(&v, k),
+        None => None,
+    };
+    if version != Some(PROTOCOL) {
+        return Err(Fault::Tag);
+    }
+    Ok(
+        Hello {
+            architecture: architecture,
+            arguments: arguments,
+            human: equal(&format, "human"),
+            language: language,
+        },
+    )
+}
+
+pub fn hello() -> Result<Hello, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "version");
+    put_uint(&mut b, PROTOCOL);
+    let v = ask(HELLO, b)?;
+    let done = greeting(&v);
+    match done {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+fn file(v: &Value) -> Result<Contents, Fault>
+    uses alloc
+{
+    match field(&v, 0, "bytes") {
+        Some(k) => {
+            let bytes = copy(&v, k)?;
+            return Ok(Contents::Bytes(bytes));
+        }
+        None => {}
+    }
+    match field(&v, 0, "error") {
+        Some(k) => {
+            let reason = copy(&v, k)?;
+            return Ok(Contents::Failed(reason));
+        }
+        None => {}
+    }
+    match field(&v, 0, "over") {
+        Some(_) => Ok(Contents::Over),
+        None => Err(Fault::Key),
+    }
+}
+
+pub fn read(path: &[u8], limit: u64) -> Result<Contents, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "limit");
+    put_uint(&mut b, limit);
+    put_key(&mut b, "path");
+    put_text(&mut b, &path);
+    let v = ask(READ, b)?;
+    let done = file(&v);
+    match done {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+/// The final read can return one excess byte. A short block ends the stream.
+const BLOCK: usize = 8388608;
+const SAVED: usize = 1073741824;
+
+fn block(path: &[u8], offset: usize) -> Result<Contents, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "limit");
+    put_uint(&mut b, BLOCK as u64);
+    put_key(&mut b, "offset");
+    put_uint(&mut b, offset as u64);
+    put_key(&mut b, "path");
+    put_text(&mut b, &path);
+    let v = ask(READ, b)?;
+    match file(&v) {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+pub fn read_saved(path: &[u8]) -> Result<Contents, Error> {
+    let mut all = Buffer::new();
+    // 128 blocks of 8 MiB, then a final read to distinguish EOF from excess.
+    for i in 0..129 {
+        let chunk = block(&path, all.data.len())?;
+        match chunk {
+            Contents::Failed(e) => {
+                return Ok(Contents::Failed(e));
+            }
+            Contents::Over => {
+                return Ok(Contents::Over);
+            }
+            Contents::Bytes(data) => {
+                if data.len() > BLOCK || all.data.len() > SAVED - data.len() {
+                    return Ok(Contents::Over);
+                }
+                let end = data.len() < BLOCK;
+                if i == 0 && end {
+                    return Ok(Contents::Bytes(data));
+                }
+                all.text(&data);
+                if all.full {
+                    return Err(Error::Memory);
+                }
+                if end {
+                    let bytes = all.finish()?;
+                    return Ok(Contents::Bytes(bytes));
+                }
+            }
+        }
+    }
+    Ok(Contents::Over)
+}
+
+/// A note with one entry of text.
+fn note(key: &[u8], s: &[u8]) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, &key);
+    put_text(&mut b, &s);
+    tell(NOTE, b)
+}
+
+pub fn status(message: &[u8]) -> Result<(), Error> {
+    note("status", &message)
+}
+
+pub fn refuse(message: &[u8]) -> Result<(), Error> {
+    note("refuse", &message)
+}
+
+pub fn text(s: &[u8]) -> Result<(), Error> {
+    let done = parts(&s);
+    match done {
+        Ok(_) => {}
+        Err(e) => match e {
+            Error::Memory => {
+                return Err(Error::Memory);
+            }
+            _ => {
+                return Err(Error::Io(-5));
+            }
+        },
+    }
+    Ok(())
+}
+
+fn parts(s: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = s.len();
+    let mut at: usize = 0;
+    while n - at > PART
+        invariant at <= n
+        invariant n == s.len()
+        decreases n - at
+    {
+        let end = split(&s, at);
+        note("text", &s[at..end])?;
+        at = end;
+    }
+    note("text", &s[at..n])
+}
+
+/// The end of a part that starts at `at`, between two characters.
+fn split(s: &[u8], at: usize) -> usize
+    requires at + PART < s.len()
+    ensures at < result && result <= s.len()
+{
+    let n = valid(&s[at..at + PART]);
+    if n == 0 { at + PART } else { at + n }
+}
+
+pub fn record(fields: &[u8]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "record");
+    b.text(&fields);
+    tell(NOTE, b)
+}
+
+pub fn alive() -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_null(&mut b);
+    tell(NOTE, b)
+}
+
+pub fn finish(class: Class) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "class");
+    match class {
+        Class::Success => put_text(&mut b, "success"),
+        Class::Failure => put_text(&mut b, "failure"),
+        Class::Infrastructure => put_text(&mut b, "infrastructure"),
+        Class::Unported => put_text(&mut b, "unported"),
+    }
+    tell(FINISH, b)
+}
+
+pub fn usage(message: &[u8]) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "class");
+    put_text(&mut b, "usage");
+    put_key(&mut b, "text");
+    put_text(&mut b, &message);
+    tell(FINISH, b)
+}
+
+/// The class of a status with which the host stopped a request, if it did.
+fn stop(v: &Value) -> Option<Class>
+    ensures v.nodes.len() == 0 ==> result == None
+{
+    match field(&v, 0, "stop") {
+        None => None,
+        Some(k) => if unsigned(&v, k) == Some(1) {
+            Some(Class::Failure)
+        } else {
+            Some(Class::Infrastructure)
+        },
+    }
+}
+
+/// Whether the entry `key` is true.
+fn truth(v: &Value, key: &[u8]) -> Result<bool, Fault> {
+    match field(&v, 0, &key) {
+        None => Err(Fault::Key),
+        Some(k) => {
+            let t = tag(&v, k);
+            if t != 1 && t != 2 { Err(Fault::Tag) } else { Ok(t == 2) }
+        }
+    }
+}
+
+fn number(v: &Value, key: &[u8]) -> Result<u64, Fault> {
+    match field(&v, 0, &key) {
+        None => Err(Fault::Key),
+        Some(k) => match unsigned(&v, k) {
+            Some(n) => Ok(n),
+            None => Err(Fault::Tag),
+        },
+    }
+}
+
+/// The text or bytes of the entry `key`, which are empty for null.
+fn perhaps(v: &Value, key: &[u8]) -> Result<Vec<u8>, Fault>
+    uses alloc
+{
+    match field(&v, 0, &key) {
+        None => Err(Fault::Key),
+        Some(k) => if tag(&v, k) == 0 { Ok(vec_new()) } else { copy(&v, k) },
+    }
+}
+
+fn texts(v: &Value, key: &[u8]) -> Result<Vec<Vec<u8>>, Fault>
+    uses alloc
+{
+    let list = match field(&v, 0, &key) {
+        Some(k) => k,
+        None => {
+            return Err(Fault::Key);
+        }
+    };
+    if tag(&v, list) != 7 {
+        return Err(Fault::Tag);
+    }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut k = list +% 1;
+    for i in 0..count(&v, list) {
+        let text = copy(&v, k)?;
+        let done = push(&mut out, text);
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                return Err(Fault::Memory);
+            }
+        }
+        k = after(&v, k);
+    }
+    Ok(out)
+}
+
+fn place(v: &Value) -> Result<Destination, Fault>
+    uses alloc
+{
+    match stop(&v) {
+        Some(class) => {
+            return Ok(Destination::Stopped(class));
+        }
+        None => {}
+    }
+    let path = copy_field(&v, "path")?;
+    match field(&v, 0, "error") {
+        None => Ok(Destination::Free(path)),
+        Some(k) => {
+            let reason = copy(&v, k)?;
+            Ok(Destination::Refused(path, reason))
+        }
+    }
+}
+
+pub fn destination() -> Result<Destination, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 0);
+    let v = ask(DESTINATION, b)?;
+    let done = place(&v);
+    match done {
+        Ok(d) => Ok(d),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+fn package(v: &Value) -> Result<Opened, Fault>
+    uses alloc
+{
+    match stop(&v) {
+        Some(class) => {
+            return Ok(Opened::Stopped(class));
+        }
+        None => {}
+    }
+    let declared = truth(&v, "exists")?;
+    let standalone = truth(&v, "standalone")?;
+    let exact = truth(&v, "exact")?;
+    let modules = texts(&v, "modules")?;
+    let implementation = perhaps(&v, "implementation")?;
+    let specification = perhaps(&v, "specification")?;
+    let positive = number(&v, "positive_examples")?;
+    let negative = number(&v, "negative_examples")?;
+    Ok(
+        Opened::Package(
+            Package {
+                declared: declared,
+                standalone: standalone,
+                exact: exact,
+                modules: modules,
+                implementation: implementation,
+                specification: specification,
+                positive_examples: positive,
+                negative_examples: negative,
+            },
+        ),
+    )
+}
+
+pub fn open() -> Result<Opened, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 0);
+    let v = ask(OPEN, b)?;
+    let done = package(&v);
+    match done {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+/// The text of an entry `error`.
+fn refusal(v: &Value) -> Result<Option<Vec<u8>>, Fault>
+    uses alloc
+{
+    match field(&v, 0, "error") {
+        None => Ok(None),
+        Some(k) => {
+            let reason = copy(&v, k)?;
+            Ok(Some(reason))
+        }
+    }
+}
+
+pub fn describe(name: &[u8]) -> Result<Described, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "function");
+    put_text(&mut b, &name);
+    let v = ask(DESCRIBE, b)?;
+    let done = refusal(&v);
+    match done {
+        Ok(reason) => match reason {
+            Some(s) => Ok(Described::Refused(s)),
+            None => Ok(Described::Function(v)),
+        },
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+pub fn freeze(implementation: &[u8], specification: &[u8]) -> Result<Option<Class>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "implementation");
+    put_text(&mut b, &implementation);
+    put_key(&mut b, "specification");
+    put_text(&mut b, &specification);
+    let v = ask(FREEZE, b)?;
+    Ok(stop(&v))
+}
+
+pub fn freeze_existing() -> Result<Option<Class>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 0);
+    let v = ask(FREEZE, b)?;
+    Ok(stop(&v))
+}
+
+pub fn attempt(body: &[u8], helper: &[u8], report: bool) -> Result<Tried, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, if helper.len() == 0 { 2 } else { 3 });
+    put_key(&mut b, "body");
+    put_text(&mut b, &body);
+    if helper.len() > 0 {
+        put_key(&mut b, "helper");
+        put_text(&mut b, &helper);
+    }
+    put_key(&mut b, "report");
+    put_bool(&mut b, report);
+    let v = ask(TRY, b)?;
+    match stop(&v) {
+        Some(class) => {
+            return Ok(Tried::Stopped(class));
+        }
+        None => {}
+    }
+    match number(&v, "candidate") {
+        Ok(n) => Ok(Tried::Candidate(n)),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+pub fn run(candidate: u64, count: u64, rows: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "candidate");
+    put_uint(&mut b, candidate);
+    put_key(&mut b, "count");
+    put_uint(&mut b, count);
+    put_key(&mut b, "rows");
+    put_bytes(&mut b, &rows);
+    let v = ask(RUN, b)?;
+    let done = copy_field(&v, "rows");
+    match done {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+pub fn format(source: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "format");
+    put_text(&mut b, &source);
+    let v = ask(SYNTAX, b)?;
+    if field(&v, 0, "invalid") != None {
+        return Ok(None);
+    }
+    let done = copy_field(&v, "source");
+    match done {
+        Ok(s) => Ok(Some(s)),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+pub fn entry(v: &Value, key: &[u8]) -> Result<Vec<u8>, Error> {
+    let done = copy_field(&v, &key);
+    match done {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let why = failed(e);
+            Err(why)
+        }
+    }
+}
+
+pub fn publish(candidate: u64, report: &[u8], text: &[u8]) -> Result<Option<Class>, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "candidate");
+    put_uint(&mut b, candidate);
+    put_key(&mut b, "report");
+    b.text(&report);
+    put_key(&mut b, "text");
+    put_text(&mut b, &text);
+    let v = ask(PUBLISH, b)?;
+    Ok(stop(&v))
+}
+
+pub fn broken(e: Error) -> Error {
+    if e == Error::Memory {
+        return Error::Memory;
+    }
+    Error::Io(-5)
+}
+
+pub fn built(b: Buffer) -> Result<Vec<u8>, Error> {
+    let done = b.finish();
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+pub fn request(kind: u8, message: Buffer) -> Result<Value, Error> {
+    if kind >= ANSWER {
+        let why = failed(Fault::Kind);
+        return Err(why);
+    }
+    ask(kind, message)
+}
+
+pub fn stopped(answer: &Value) -> Option<Class> {
+    stop(&answer)
+}
+
+pub fn incomplete() -> Error {
+    failed(Fault::Key)
+}

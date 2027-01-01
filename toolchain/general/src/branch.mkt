@@ -1,0 +1,405 @@
+use arena::get;
+use arena::put;
+use arena::global;
+
+// Blocks, decisions, loops and exits. A construct with a value declares a
+// variable for it first, and each way through the construct sets it. The word
+// HELD of its node has the number of that variable, or zero.
+
+// Whether the alternative of a decision is another decision, which then sets
+// the same variable.
+fn chained(m: &[usize], n: usize) -> bool {
+    let up: usize = tree::up(&m, n);
+    return tree::kind(&m, n) == tree::IF && tree::kind(&m, up) == tree::IF && tree::third(&m, up) == n;
+}
+
+// Whether nothing has to be written between `else` and the next `if`.
+fn joined(m: &[usize], n: usize) -> bool {
+    return chained(&m, n) && get(&m, tree::first(&m, n), tree::QUIET) != 0;
+}
+
+// Declare the variable for the value of `n`.
+fn promise(m: &mut Vec<usize>, o: &mut Vec<u8>, n: usize) uses alloc {
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let tag: usize = get(&m, of, types::TAG);
+    put(&mut m, n, tree::HELD, 0);
+    if tag == types::UNIT || tag == types::NEVER { return; }
+    let made: usize = hold::temporary(&mut m);
+    put(&mut m, n, tree::HELD, made);
+    hold::declare(&mut m, &mut o, of, hold::VALUE, made);
+    if tag < types::CONS && tag != types::BIGINT && tag != types::BIGUINT && tag != types::F64 { output::text(&mut o, b" = 0;\n"); }
+    else { output::text(&mut o, b" = {0};\n"); }
+}
+
+// Use a value for its effect only.
+pub fn drain(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>) {
+    let operand: usize = hold::record(&m, 0);
+    let kind: usize = get(&m, operand, hold::KIND);
+    if kind == hold::PURE || kind == hold::SPOT || kind == hold::FRESH {
+        hold::under(&mut m, &mut o, &mut t, 1);
+        output::text(&mut o, b"(void)");
+        hold::send(&m, &mut o, &t, operand);
+        output::text(&mut o, b";\n");
+    }
+    hold::close(&mut m, &mut o);
+}
+
+// The value on top of the stack goes to the variable of `n`.
+fn deliver(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) uses alloc {
+    let made: usize = get(&m, n, tree::HELD);
+    let operand: usize = hold::record(&m, 0);
+    let tag: usize = get(&m, get(&m, operand, hold::TYPE), types::TAG);
+    if made == 0 || tag == types::NEVER || tag == types::UNIT { drain(&mut m, &mut o, &mut t); return; }
+    hold::under(&mut m, &mut o, &mut t, 1);
+    output::text(&mut o, b"e");
+    output::number(&mut o, made);
+    output::text(&mut o, b" = ");
+    hold::send(&m, &mut o, &t, operand);
+    output::text(&mut o, b";\n");
+    hold::spend(&mut m, 1, false);
+    hold::late(&mut m, &mut o);
+    hold::discard(&mut m, 1);
+}
+
+// The variable of `n` becomes an operand.
+fn collect(m: &mut Vec<usize>, t: &mut Vec<u8>, n: usize) uses alloc {
+    let made: usize = get(&m, n, tree::HELD);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let tag: usize = get(&m, of, types::TAG);
+    if made == 0 { hold::nothing(&mut m, &mut t, tag); return; }
+    construct::standing(&mut m, &mut t, 0, made, of);
+}
+
+fn scope_end(m: &mut Vec<usize>, o: &mut Vec<u8>, n: usize) uses alloc {
+    let mark: usize = get(&m, n, tree::INFO);
+    hold::unwind(&mut m, &mut o, mark);
+    hold::cut(&mut m, mark);
+}
+
+fn scope_start(m: &mut Vec<usize>, n: usize) uses alloc {
+    let mark: usize = hold::owners(&m);
+    put(&mut m, n, tree::INFO, mark);
+}
+
+// A block that stands for a value by itself has a variable of its own. The
+// other blocks are bodies, alternatives, and the way out of a `let`.
+fn alone(m: &[usize], n: usize) -> bool {
+    let up: usize = tree::up(&m, n);
+    let above: usize = tree::kind(&m, up);
+    if above == tree::LET { return tree::third(&m, up) == n; }
+    if above == tree::IF || above == tree::WHILE { return tree::first(&m, up) == n; }
+    if above == tree::FOR { return tree::next(&m, n) != 0; }
+    return above != tree::ARM && above != tree::FN && above != tree::LOOP;
+}
+
+pub fn block_start(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    if alone(&m, n) {
+        hold::flush(&mut m, &mut o, &mut t);
+        promise(&mut m, &mut o, n);
+        output::text(&mut o, b"{\n");
+    }
+    scope_start(&mut m, n);
+}
+
+fn target(m: &[usize], n: usize) -> usize {
+    let up: usize = tree::up(&m, n);
+    if alone(&m, n) { return n; }
+    if tree::kind(&m, up) == tree::ARM { return tree::up(&m, up); }
+    if tree::kind(&m, up) == tree::IF { return up; }
+    return n;
+}
+
+pub fn block_end(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let above: usize = tree::kind(&m, tree::up(&m, n));
+    let valued: bool = get(&m, n, tree::A) == 1;
+    if above == tree::FN {
+        if valued { leave(&mut m, &mut o, &mut t); } else { hold::unwind(&mut m, &mut o, 0); }
+        hold::cut(&mut m, 0);
+        return;
+    }
+    if !alone(&m, n) && above != tree::IF && above != tree::ARM { put(&mut m, n, tree::HELD, 0); }
+    if valued {
+        let part1: usize = target(&m, n);
+        deliver(&mut m, &mut o, &mut t, part1);
+    }
+    scope_end(&mut m, &mut o, n);
+    if alone(&m, n) {
+        output::text(&mut o, b"}\n");
+        collect(&mut m, &mut t, n);
+    }
+}
+
+// Decisions.
+
+fn begin(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, before: &[u8], after: &[u8]) uses alloc {
+    output::text(&mut o, &before);
+    let operand: usize = hold::record(&m, 0);
+    output::bare(&mut o, &t, get(&m, operand, hold::FROM), get(&m, operand, hold::TO));
+    output::text(&mut o, &after);
+    hold::close(&mut m, &mut o);
+}
+
+// After the condition of `n`.
+fn decided(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) uses alloc {
+    hold::under(&mut m, &mut o, &mut t, 1);
+    if chained(&m, n) {
+        let part1: usize = get(&m, tree::up(&m, n), tree::HELD);
+        put(&mut m, n, tree::HELD, part1);
+    }
+    else { promise(&mut m, &mut o, n); }
+    begin(&mut m, &mut o, &mut t, b"if (", b") {\n");
+}
+
+pub fn if_after(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, c: usize) {
+    let next: usize = tree::next(&m, c);
+    if tree::first(&m, n) == c { decided(&mut m, &mut o, &mut t, n); return; }
+    if tree::second(&m, n) == c {
+        if next == 0 { output::text(&mut o, b"}\n"); }
+        else if joined(&m, next) { output::text(&mut o, b"} else "); }
+        else { output::text(&mut o, b"} else {\n"); }
+        return;
+    }
+    if !joined(&m, c) { output::text(&mut o, b"}\n"); }
+}
+
+pub fn if_end(m: &mut Vec<usize>, t: &mut Vec<u8>, n: usize) {
+    if !chained(&m, n) { collect(&mut m, &mut t, n); }
+}
+
+// The value that a match looks at stays on the stack until the last arm.
+pub fn match_after(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    hold::flush(&mut m, &mut o, &mut t);
+    promise(&mut m, &mut o, n);
+}
+
+fn tested(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, p: usize, before: &[u8], after: &[u8]) uses alloc {
+    let from: usize = hold::mark(&m);
+    shape::test(&mut m, &mut t, p, 256);
+    let to: usize = hold::mark(&m);
+    output::text(&mut o, &before);
+    output::bare(&mut o, &t, from, to);
+    output::text(&mut o, &after);
+}
+
+// The last arm needs no test, because the arms cover every value.
+pub fn arm_after(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let p: usize = tree::first(&m, n);
+    let up: usize = tree::up(&m, n);
+    if tree::second(&m, up) != n { output::text(&mut o, b"else "); }
+    if tree::next(&m, n) == 0 { output::text(&mut o, b"{\n"); }
+    else { tested(&mut m, &mut o, &mut t, p, b"if (", b") {\n"); }
+    scope_start(&mut m, n);
+    shape::names(&mut m, &mut o, &mut t, p);
+}
+
+pub fn arm_end(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    if tree::kind(&m, tree::last(&m, n)) != tree::BLOCK {
+        let part1: usize = tree::up(&m, n);
+        deliver(&mut m, &mut o, &mut t, part1);
+    }
+    scope_end(&mut m, &mut o, n);
+    output::text(&mut o, b"}\n");
+}
+
+pub fn match_end(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    hold::close(&mut m, &mut o);
+    collect(&mut m, &mut t, n);
+}
+
+// Loops.
+
+pub fn loop_start(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    hold::flush(&mut m, &mut o, &mut t);
+    scope_start(&mut m, n);
+    output::text(&mut o, b"for (;;) {\n");
+}
+
+pub fn while_after(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>) {
+    begin(&mut m, &mut o, &mut t, b"if (!(", b")) break;\n");
+}
+
+fn counted(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, pattern: usize) uses alloc {
+    let inclusive: bool = tree::has(get(&m, n, tree::A), 1);
+    let part1: usize = get(&m, pattern, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let at: usize = hold::temporary(&mut m);
+    let going: usize = hold::temporary(&mut m);
+    let low: usize = hold::record(&m, 1);
+    let high: usize = hold::record(&m, 0);
+    hold::declare(&mut m, &mut o, of, hold::VALUE, at);
+    output::text(&mut o, b" = ");
+    hold::send(&m, &mut o, &t, low);
+    output::text(&mut o, b";\n");
+    if inclusive {
+        output::text(&mut o, b"for (m_bool e"); output::number(&mut o, going); output::text(&mut o, b" = e"); output::number(&mut o, at);
+        output::text(&mut o, b" <= "); hold::send(&m, &mut o, &t, high);
+        output::text(&mut o, b"; e"); output::number(&mut o, going);
+        output::text(&mut o, b"; e"); output::number(&mut o, going); output::text(&mut o, b" = e"); output::number(&mut o, at);
+        output::text(&mut o, b" < "); hold::send(&m, &mut o, &t, high);
+        output::text(&mut o, b", e"); output::number(&mut o, at); output::text(&mut o, b" += e"); output::number(&mut o, going);
+        output::text(&mut o, b") {\n");
+    } else {
+        output::text(&mut o, b"for (; e"); output::number(&mut o, at);
+        output::text(&mut o, b" < "); hold::send(&m, &mut o, &t, high);
+        output::text(&mut o, b"; ++e"); output::number(&mut o, at);
+        output::text(&mut o, b") {\n");
+    }
+    hold::discard(&mut m, 2);
+    let from: usize = hold::mark(&m);
+    hold::text(&mut m, &mut t, b"e");
+    hold::digits(&mut m, &mut t, at);
+    hold::push(&mut m, from, hold::ATOM, of, hold::VALUE);
+}
+
+// The same for numbers of any size. The counter is a value that the function
+// has to release after the loop.
+fn unbounded(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize, of: usize) uses alloc {
+    let at: usize = hold::temporary(&mut m);
+    let low: usize = hold::record(&m, 1);
+    let high: usize = hold::record(&m, 0);
+    let position: usize = hold::own(&mut m, hold::TEMPORARY, at, of);
+    hold::declare(&mut m, &mut o, of, hold::VALUE, at);
+    output::text(&mut o, b" = ");
+    hold::send(&m, &mut o, &t, low);
+    output::text(&mut o, b";\nr_big_keep(e"); output::number(&mut o, at);
+    output::text(&mut o, b");\n");
+    scope_start(&mut m, n);
+    output::text(&mut o, b"for (; r_big_cmp(e"); output::number(&mut o, at);
+    output::text(&mut o, b", "); hold::send(&m, &mut o, &t, high);
+    if tree::has(get(&m, n, tree::A), 1) { output::text(&mut o, b") <= 0; x_big_next(&e"); } else { output::text(&mut o, b") < 0; x_big_next(&e"); }
+    output::number(&mut o, at);
+    output::text(&mut o, b")) {\n");
+    hold::discard(&mut m, 2);
+    let from: usize = hold::mark(&m);
+    hold::text(&mut m, &mut t, b"e");
+    hold::digits(&mut m, &mut t, at);
+    hold::push(&mut m, from, hold::ATOM, of, hold::VALUE);
+}
+
+fn walked(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, pattern: usize) uses alloc {
+    let part1: usize = get(&m, pattern, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let all: usize = hold::temporary(&mut m);
+    let at: usize = hold::temporary(&mut m);
+    let one: usize = hold::temporary(&mut m);
+    let from: usize = hold::mark(&m);
+    let base: usize = hold::record(&m, 0);
+    reach::view(&mut m, &mut t, base);
+    let to: usize = hold::mark(&m);
+    output::text(&mut o, b"m_slice e"); output::number(&mut o, all); output::text(&mut o, b" = ");
+    output::part(&mut o, &t, from, to);
+    output::text(&mut o, b";\nfor (m_usize e"); output::number(&mut o, at);
+    output::text(&mut o, b" = 0; e"); output::number(&mut o, at);
+    output::text(&mut o, b" < e"); output::number(&mut o, all);
+    output::text(&mut o, b".len; ++e"); output::number(&mut o, at);
+    output::text(&mut o, b") {\n");
+    hold::declare(&mut m, &mut o, of, hold::POINTER, one);
+    output::text(&mut o, b" = ("); layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b" *)e"); output::number(&mut o, all);
+    output::text(&mut o, b".data + e"); output::number(&mut o, at);
+    output::text(&mut o, b";\n");
+    hold::discard(&mut m, 1);
+    let start: usize = hold::mark(&m);
+    hold::text(&mut m, &mut t, b"(*e");
+    hold::digits(&mut m, &mut t, one);
+    hold::text(&mut m, &mut t, b")");
+    hold::push(&mut m, start, hold::PLACE, of, hold::VALUE);
+}
+
+// After the ends of the range, or after the place whose elements are visited.
+pub fn for_after(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    let pattern: usize = tree::first(&m, n);
+    let part1: usize = get(&m, pattern, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let tag: usize = get(&m, of, types::TAG);
+    hold::flush(&mut m, &mut o, &mut t);
+    scope_start(&mut m, n);
+    if tree::has(get(&m, n, tree::A), 2) { walked(&mut m, &mut o, &mut t, pattern); }
+    else if tag == types::BIGINT || tag == types::BIGUINT { unbounded(&mut m, &mut o, &mut t, n, of); }
+    else { counted(&mut m, &mut o, &mut t, n, pattern); }
+    shape::names(&mut m, &mut o, &mut t, pattern);
+    hold::discard(&mut m, 1);
+}
+
+pub fn loop_end(m: &mut Vec<usize>, o: &mut Vec<u8>, n: usize) {
+    scope_end(&mut m, &mut o, n);
+    output::text(&mut o, b"}\n");
+}
+
+// Exits.
+
+pub fn jump(m: &mut Vec<usize>, o: &mut Vec<u8>, n: usize, kind: usize) {
+    let around: usize = infer::around(&m, n);
+    let part1: usize = get(&m, around, tree::INFO);
+    hold::unwind(&mut m, &mut o, part1);
+    if kind == tree::BREAK { output::text(&mut o, b"break;\n"); } else { output::text(&mut o, b"continue;\n"); }
+}
+
+// Return the value on top of the stack.
+pub fn leave(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>) {
+    let tag: usize = get(&m, get(&m, hold::record(&m, 0), hold::TYPE), types::TAG);
+    if tag == types::NEVER || tag == types::UNIT {
+        drain(&mut m, &mut o, &mut t);
+        hold::unwind(&mut m, &mut o, 0);
+        if tag == types::UNIT { output::text(&mut o, b"return;\n"); }
+        return;
+    }
+    if hold::owners(&m) > 0 { hold::flush(&mut m, &mut o, &mut t); }
+    hold::spend(&mut m, 1, false);
+    hold::unwind(&mut m, &mut o, 0);
+    output::text(&mut o, b"return ");
+    hold::send(&m, &mut o, &t, hold::record(&m, 0));
+    output::text(&mut o, b";\n");
+    hold::discard(&mut m, 1);
+}
+
+// `e?`: leave the function with the failure, or go on with the content.
+pub fn attempt(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, n: usize) {
+    hold::flush(&mut m, &mut o, &mut t);
+    let operand: usize = hold::record(&m, 0);
+    let given: usize = get(&m, operand, hold::TYPE);
+    let outcome: usize = global(&m, arena::OUTCOME);
+    let option: bool = get(&m, get(&m, given, types::A), names::NAME) == scanner::word_name(&m, words::OPTION);
+    let part1: usize = get(&m, n, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let owner: usize = get(&m, operand, hold::OWNER);
+    output::text(&mut o, b"if (");
+    hold::send(&m, &mut o, &t, operand);
+    if option { output::text(&mut o, b".tag == 0) {\n"); } else { output::text(&mut o, b".tag == 1) {\n"); }
+    if !option { failure(&mut m, &mut o, &mut t, operand, outcome); }
+    hold::unwind(&mut m, &mut o, 0);
+    if option {
+        output::text(&mut o, b"return (");
+        layout::name(&mut m, &mut o, outcome);
+        output::text(&mut o, b"){0};\n}\n");
+    } else { output::text(&mut o, b"return r;\n}\n"); }
+    if owner != 0 { hold::release(&mut m, owner); }
+    let from: usize = hold::mark(&m);
+    if get(&m, of, types::TAG) == types::UNIT { hold::text(&mut m, &mut t, b"0"); }
+    else {
+        hold::copy(&mut m, &mut t, operand);
+        if option { hold::text(&mut m, &mut t, b".u.v1.f0"); } else { hold::text(&mut m, &mut t, b".u.v0.f0"); }
+    }
+    hold::replace(&mut m, 1, from, hold::ATOM, of, hold::VALUE);
+    let owns: bool = facts::owns(&mut m, of);
+    if !owns { return; }
+    let part1: usize = hold::record(&m, 0);
+    put(&mut m, part1, hold::KIND, hold::FRESH);
+    hold::under(&mut m, &mut o, &mut t, 1);
+    hold::settle(&mut m, &mut o, &mut t, part1);
+}
+
+fn failure(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, operand: usize, outcome: usize) uses alloc {
+    layout::name(&mut m, &mut o, outcome);
+    output::text(&mut o, b" r = {.tag = 1};\nr.u.v1.f0 = ");
+    hold::send(&m, &mut o, &t, operand);
+    output::text(&mut o, b".u.v1.f0;\n");
+    if get(&m, operand, hold::OWNER) == 0 { return; }
+    hold::send(&m, &mut o, &t, operand);
+    output::text(&mut o, b" = (");
+    let part1: usize = get(&m, operand, hold::TYPE);
+    layout::name(&mut m, &mut o, part1);
+    output::text(&mut o, b"){0};\n");
+}

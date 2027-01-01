@@ -1,0 +1,203 @@
+use ml_bounds::{bounds, mapped, union};
+use ml_fontfile_type1::{put_line, put_pages, type1};
+use ml_typeface::{cast, empty, run_at, subsets};
+use ml_vec::{filled, push};
+
+pub fn bare() -> Press {
+    Press {
+        cast: empty(),
+        subsets: vec_new(),
+        inks: vec_new(),
+        seen: vec_new(),
+        next: 0,
+        named: vec_new(),
+    }
+}
+
+pub fn press(scene: &Scene, fonts: &[Loaded]) -> Result<Press, Error> {
+    let mut p = bare();
+    cast(&mut p.cast, &scene, &fonts)?;
+    if fonts.len() == 0 {
+        return Ok(p);
+    }
+    p.subsets = subsets(&p.cast, &fonts)?;
+    p.seen = filled(p.subsets.len(), false)?;
+    p.inks = inks(&p.cast, &p.subsets)?;
+    Ok(p)
+}
+
+fn nothing() -> Ink {
+    Ink { area: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 }, some: false }
+}
+
+/// The ink of each run.
+fn inks(c: &Cast, all: &[Subset]) -> Result<Vec<Ink>, Error>
+    uses alloc
+{
+    // The boxes of the glyphs of all fonts, one font after the other.
+    let mut boxes: Vec<Ink> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    for i in 0..all.len() {
+        push(&mut starts, boxes.len())?;
+        add_boxes(&mut boxes, &all[i])?;
+    }
+    let mut out: Vec<Ink> = vec_new();
+    for i in 0..c.runs.len() {
+        let run = c.runs[i];
+        let k = run.font -% 1;
+        if k < all.len() && k < starts.len() {
+            push(&mut out, ink(&c, &run, &all[k].widths, &boxes, starts[k]))?;
+        } else {
+            push(&mut out, nothing())?;
+        }
+    }
+    Ok(out)
+}
+
+fn add_boxes(boxes: &mut Vec<Ink>, s: &Subset) -> Result<(), Error>
+    uses alloc
+{
+    for g in 0..s.shapes.len() {
+        match bounds(&s.shapes[g]) {
+            Some(r) => push(&mut boxes, Ink { area: r, some: true })?,
+            None => push(&mut boxes, nothing())?,
+        }
+    }
+    Ok(())
+}
+
+/// The ink of a run. The boxes of its font begin at `start`.
+fn ink(c: &Cast, run: &Run, widths: &[u16], boxes: &[Ink], start: usize) -> Ink {
+    let mut out = nothing();
+    if run.start > run.end {
+        return out;
+    }
+    let mut x = run.shift;
+    for i in run.start..run.end {
+        if i < c.glyphs.len() && i < c.kerns.len() {
+            let g = c.glyphs[i] as usize;
+            let at = start +% g;
+            if at < boxes.len() && boxes[at].some {
+                let mut r = boxes[at].area;
+                r.left = r.left + x;
+                r.right = r.right + x;
+                out = Ink { area: if out.some { union(out.area, r) } else { r }, some: true };
+            }
+            if g < widths.len() {
+                x += widths[g] as% f64 + c.kerns[i] as% f64;
+            }
+        }
+    }
+    out
+}
+
+impl Press {
+    pub fn take(&mut self) -> Run {
+        let run = run_at(&self.cast, self.next);
+        self.next = self.next +% 1;
+        run
+    }
+
+    pub fn rewind(&mut self) {
+        self.next = 0;
+    }
+
+    /// The font size in font units, inverted.
+    fn unit(&self, run: &Run) -> f64 {
+        let k = run.font -% 1;
+        if k < self.cast.units.len() { 1.0 / self.cast.units[k] as% f64 } else { 0.0 }
+    }
+
+    pub fn shift(&self, run: &Run) -> f64 {
+        run.shift * self.unit(&run)
+    }
+
+    pub fn area(&self, run: &Run, span: &Span, map: &Affine) -> Rect {
+        let i = self.next -% 1;
+        let mut r = nothing().area;
+        if i < self.inks.len() {
+            r = self.inks[i].area;
+        }
+        let unit = self.unit(&run) * span.size;
+        let own = Rect {
+            left: span.x + unit * r.left,
+            bottom: span.y + unit * r.bottom,
+            right: span.x + unit * r.right,
+            top: span.y + unit * r.top,
+        };
+        mapped(own, map)
+    }
+
+    pub fn see(&mut self, run: &Run) {
+        let k = run.font -% 1;
+        if k < self.seen.len() {
+            self.seen[k] = true;
+        }
+    }
+
+    pub fn name(&mut self, run: &Run, item: usize, face: Face, characters: usize) -> Result<
+        (),
+        Error,
+    > {
+        let n = Named { item: item, face: face, characters: characters, lacks: run.lacks };
+        push(&mut self.named, n)
+    }
+
+    pub fn show(&self, run: &Run, b: &mut Buffer, size: f64, places: usize) -> Result<(), Error> {
+        let k = run.font -% 1;
+        if k >= self.subsets.len() || run.start > run.end {
+            return Err(Error::Domain);
+        }
+        if run.end > self.cast.glyphs.len() || run.end > self.cast.kerns.len() {
+            return Err(Error::Domain);
+        }
+        put_line(
+            &mut b,
+            &self.subsets[k],
+            &self.cast.glyphs[run.start..run.end],
+            &self.cast.kerns[run.start..run.end],
+            size,
+            places,
+        )
+    }
+
+    pub fn is_used(&self) -> bool {
+        for i in 0..self.seen.len() {
+            if self.seen[i] {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn put_names(&self, b: &mut Buffer) {
+        let mut first = true;
+        for i in 0..self.subsets.len() {
+            if i < self.seen.len() && self.seen[i] {
+                if first {
+                    b.text("%%DocumentSuppliedResources: font ");
+                } else {
+                    b.text("%%+ font ");
+                }
+                b.text(&self.subsets[i].name);
+                b.byte(10);
+                first = false;
+            }
+        }
+    }
+
+    pub fn put_programs(&self, b: &mut Buffer) -> Result<(), Error> {
+        for i in 0..self.subsets.len() {
+            if i < self.seen.len() && self.seen[i] && i < self.cast.used.len() {
+                b.text("%%BeginResource: font ");
+                b.text(&self.subsets[i].name);
+                b.byte(10);
+                let program = type1(&self.subsets[i], &self.cast.used[i].characters)?;
+                b.text(&program);
+                b.text("%%EndResource\n");
+                put_pages(&mut b, &self.subsets[i], &self.cast.used[i].characters)?;
+            }
+        }
+        Ok(())
+    }
+}

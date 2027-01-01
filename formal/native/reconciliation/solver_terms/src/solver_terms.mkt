@@ -1,0 +1,936 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+
+const LITERAL: usize = 0;
+const VARIABLE: usize = 1;
+const NOT: usize = 2;
+const AND: usize = 3;
+const OR: usize = 4;
+const XOR: usize = 5;
+const IMPLIES: usize = 6;
+const ITE: usize = 7;
+const EQUAL: usize = 8;
+const DISTINCT: usize = 9;
+const ULT: usize = 10;
+const ULE: usize = 11;
+const UGT: usize = 12;
+const UGE: usize = 13;
+const SLT: usize = 14;
+const SLE: usize = 15;
+const SGT: usize = 16;
+const SGE: usize = 17;
+const ADD: usize = 18;
+const SUB: usize = 19;
+const MUL: usize = 20;
+const BITAND: usize = 21;
+const BITOR: usize = 22;
+const BITXOR: usize = 23;
+const INVERT: usize = 24;
+const NEGATE: usize = 25;
+const SHL: usize = 26;
+const LSHR: usize = 27;
+const ASHR: usize = 28;
+const CONCAT: usize = 29;
+const EXTRACT: usize = 30;
+const ZERO_EXTEND: usize = 31;
+const SIGN_EXTEND: usize = 32;
+const REPEAT: usize = 33;
+
+pub fn terms() -> Terms {
+    Terms { rows:vec_new(), lows:vec_new(), highs:vec_new(), links:vec_new(), slots:vec_new(), names:pool(),
+            variables:vec_new(), marks:vec_new(), images:vec_new(), epoch:0, unnamed:0 }
+}
+
+pub fn size(t: &Terms) -> usize { t.rows.len() }
+
+fn opcode(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"not") { return Some(NOT); }
+    if equal(&name,b"and") { return Some(AND); }
+    if equal(&name,b"or") { return Some(OR); }
+    if equal(&name,b"xor") { return Some(XOR); }
+    if equal(&name,b"=>") { return Some(IMPLIES); }
+    if equal(&name,b"ite") { return Some(ITE); }
+    if equal(&name,b"=") { return Some(EQUAL); }
+    if equal(&name,b"distinct") { return Some(DISTINCT); }
+    if equal(&name,b"bvult") { return Some(ULT); }
+    if equal(&name,b"bvule") { return Some(ULE); }
+    if equal(&name,b"bvugt") { return Some(UGT); }
+    if equal(&name,b"bvuge") { return Some(UGE); }
+    if equal(&name,b"bvslt") { return Some(SLT); }
+    if equal(&name,b"bvsle") { return Some(SLE); }
+    if equal(&name,b"bvsgt") { return Some(SGT); }
+    if equal(&name,b"bvsge") { return Some(SGE); }
+    if equal(&name,b"bvadd") { return Some(ADD); }
+    if equal(&name,b"bvsub") { return Some(SUB); }
+    if equal(&name,b"bvmul") { return Some(MUL); }
+    if equal(&name,b"bvand") { return Some(BITAND); }
+    if equal(&name,b"bvor") { return Some(BITOR); }
+    if equal(&name,b"bvxor") { return Some(BITXOR); }
+    if equal(&name,b"bvnot") { return Some(INVERT); }
+    if equal(&name,b"bvneg") { return Some(NEGATE); }
+    if equal(&name,b"bvshl") { return Some(SHL); }
+    if equal(&name,b"bvlshr") { return Some(LSHR); }
+    if equal(&name,b"bvashr") { return Some(ASHR); }
+    if equal(&name,b"concat") { return Some(CONCAT); }
+    if equal(&name,b"extract") { return Some(EXTRACT); }
+    if equal(&name,b"zero_extend") { return Some(ZERO_EXTEND); }
+    if equal(&name,b"sign_extend") { return Some(SIGN_EXTEND); }
+    if equal(&name,b"repeat") { return Some(REPEAT); }
+    if equal(&name,b"literal") { return Some(LITERAL); }
+    if equal(&name,b"input") { return Some(VARIABLE); }
+    None
+}
+
+fn spelling(out: &mut Writer, op: usize) uses alloc {
+    if op == NOT { put(&mut out,b"not"); }
+    else if op == AND { put(&mut out,b"and"); }
+    else if op == OR { put(&mut out,b"or"); }
+    else if op == XOR { put(&mut out,b"xor"); }
+    else if op == IMPLIES { put(&mut out,b"=>"); }
+    else if op == ITE { put(&mut out,b"ite"); }
+    else if op == EQUAL { put(&mut out,b"="); }
+    else if op == DISTINCT { put(&mut out,b"distinct"); }
+    else if op == ULT { put(&mut out,b"bvult"); }
+    else if op == ULE { put(&mut out,b"bvule"); }
+    else if op == UGT { put(&mut out,b"bvugt"); }
+    else if op == UGE { put(&mut out,b"bvuge"); }
+    else if op == SLT { put(&mut out,b"bvslt"); }
+    else if op == SLE { put(&mut out,b"bvsle"); }
+    else if op == SGT { put(&mut out,b"bvsgt"); }
+    else if op == SGE { put(&mut out,b"bvsge"); }
+    else if op == ADD { put(&mut out,b"bvadd"); }
+    else if op == SUB { put(&mut out,b"bvsub"); }
+    else if op == MUL { put(&mut out,b"bvmul"); }
+    else if op == BITAND { put(&mut out,b"bvand"); }
+    else if op == BITOR { put(&mut out,b"bvor"); }
+    else if op == BITXOR { put(&mut out,b"bvxor"); }
+    else if op == INVERT { put(&mut out,b"bvnot"); }
+    else if op == NEGATE { put(&mut out,b"bvneg"); }
+    else if op == SHL { put(&mut out,b"bvshl"); }
+    else if op == LSHR { put(&mut out,b"bvlshr"); }
+    else if op == ASHR { put(&mut out,b"bvashr"); }
+    else if op == CONCAT { put(&mut out,b"concat"); }
+    else if op == EXTRACT { put(&mut out,b"extract"); }
+    else if op == ZERO_EXTEND { put(&mut out,b"zero_extend"); }
+    else if op == SIGN_EXTEND { put(&mut out,b"sign_extend"); }
+    else { put(&mut out,b"repeat"); }
+}
+
+// A row holds the operator with 64 times the width, the first argument
+// link, the argument count and the parameters high * 65536 + low.
+fn operator(t: &Terms, a: usize) -> usize
+    ensures a >= t.rows.len() ==> result == 63
+{
+    if a >= t.rows.len() { return 63; }
+    let row = t.rows[a];
+    row[0] % 64
+}
+
+pub fn width(t: &Terms, a: usize) -> Option<usize> {
+    if a >= t.rows.len() { return None; }
+    let row = t.rows[a];
+    Some(row[0] / 64)
+}
+
+fn mix(hash: u64, word: usize) -> u64 {
+    let h = (hash ^ (word as% u64)) *% 0x9e3779b97f4a7c15u64;
+    h ^ (h >> 29)
+}
+
+fn hash(head: usize, args: &[usize], params: usize, low: usize, high: usize) -> usize {
+    let mut h = mix(mix(mix(mix(7,head),params),low),high);
+    for i in 0usize..args.len() { h = mix(h,args[i]); }
+    h as% usize
+}
+
+fn stored(t: &Terms, a: usize) -> usize {
+    if a >= t.rows.len() || a >= t.lows.len() || a >= t.highs.len() { return 0; }
+    let row = t.rows[a];
+    let own = [t.lows[a],t.highs[a]];
+    let mut h = mix(mix(mix(mix(7,row[0]),row[3]),own[0]),own[1]);
+    for k in 0usize..row[2] {
+        let j = row[1] +% k;
+        if j >= t.links.len() { return 0; }
+        h = mix(h,t.links[j]);
+    }
+    h as% usize
+}
+
+fn matches(t: &Terms, a: usize, head: usize, args: &[usize], params: usize, low: usize, high: usize) -> bool {
+    if a >= t.rows.len() || a >= t.lows.len() || a >= t.highs.len() { return false; }
+    let row = t.rows[a];
+    let own = [t.lows[a],t.highs[a]];
+    if row[0] != head || row[2] != args.len() || row[3] != params || own[0] != low || own[1] != high { return false; }
+    for k in 0usize..args.len() {
+        let j = row[1] +% k;
+        if j >= t.links.len() || t.links[j] != args[k] { return false; }
+    }
+    true
+}
+
+fn grow(t: &mut Terms) -> Option<()> uses alloc {
+    if t.slots.len() > 1073741824 { return None; }
+    let size = if t.slots.len() < 1024 { 1024usize } else { 2*t.slots.len() };
+    let mut slots: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut slots,size);
+    if !ok { return None; }
+    for i in 0usize..size {
+        let room = vec_try_reserve(&mut slots,1);
+        if !room { return None; }
+        vec_push(&mut slots,0);
+    }
+    for a in 0usize..t.rows.len() {
+        let h = stored(&t,a);
+        let mut at = h % size;
+        for step in 0usize..size {
+            if at >= slots.len() { return None; }
+            if slots[at] == 0 { break; }
+            at = at+1;
+            if at >= size { at = 0; }
+        }
+        if at >= slots.len() || slots[at] != 0 { return None; }
+        slots[at] = a+1;
+    }
+    t.slots = slots;
+    Some(())
+}
+
+fn append(t: &mut Terms, head: usize, args: &[usize], params: usize, low: usize, high: usize) -> Option<usize> uses alloc {
+    let id = t.rows.len();
+    let start = t.links.len();
+    for k in 0usize..args.len() {
+        if args[k] >= id { return None; }
+        let room = vec_try_reserve(&mut t.links,1);
+        if !room { return None; }
+        vec_push(&mut t.links,args[k]);
+    }
+    let more = vec_try_reserve(&mut t.lows,1);
+    if !more { return None; }
+    vec_push(&mut t.lows,low);
+    let space = vec_try_reserve(&mut t.highs,1);
+    if !space { return None; }
+    vec_push(&mut t.highs,high);
+    let ok = vec_try_reserve(&mut t.rows,1);
+    if !ok { return None; }
+    let row = [head,start,args.len(),params];
+    vec_push(&mut t.rows,row);
+    Some(id)
+}
+
+fn intern_row(t: &mut Terms, head: usize, args: &[usize], params: usize, low: usize, high: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    if t.rows.len() >= t.slots.len()/2 { grow(&mut t)?; }
+    let size = t.slots.len();
+    if size == 0 { return None; }
+    let h = hash(head,&args,params,low,high);
+    let mut at = h % size;
+    for step in 0usize..size {
+        if at >= t.slots.len() { return None; }
+        let held = t.slots[at];
+        if held == 0 {
+            let id = append(&mut t,head,&args,params,low,high)?;
+            if at >= t.slots.len() || id >= t.rows.len() || id == usize::MAX { return None; }
+            t.slots[at] = id+1;
+            if id >= t.rows.len() { return None; }
+            return Some(id);
+        }
+        if matches(&t,held-1,head,&args,params,low,high) {
+            if held-1 >= t.rows.len() { return None; }
+            return Some(held-1);
+        }
+        at = at+1;
+        if at >= size { at = 0; }
+    }
+    None
+}
+
+fn mask(width: usize) -> u128 {
+    if width >= 128 { return u128::MAX; }
+    (1u128 <<% (width as u32)) -% 1
+}
+
+pub fn literal(t: &mut Terms, value: u64, width: usize) -> Option<usize> {
+    let a = wide_literal(&mut t,value,0,width)?;
+    Some(a)
+}
+
+pub fn wide_literal(t: &mut Terms, low: u64, high: u64, width: usize) -> Option<usize> {
+    if width > 65536 { return None; }
+    let value = joined(low as usize,high as usize);
+    let bits = if width == 0 { if value == 0 { 0u128 } else { 1u128 } } else { value & mask(width) };
+    let none: [usize;0] = [];
+    let kept = halves(bits);
+    let a = intern_row(&mut t,LITERAL + 64*width,&none,0,kept[0] as usize,kept[1] as usize)?;
+    Some(a)
+}
+
+// The caller limits the width.
+fn declare(t: &mut Terms, name: &[u8], width: usize) -> Option<[usize;2]> uses alloc {
+    let head = VARIABLE +% (width *% 64);
+    let slot = intern(&mut t.names,&name)?;
+    if slot < t.variables.len() {
+        let known = t.variables[slot];
+        if known >= t.rows.len() { return None; }
+        let row = t.rows[known];
+        return Some([known,if row[0] == head { 1 } else { 0 }]);
+    }
+    if slot != t.variables.len() { return None; }
+    let none: [usize;0] = [];
+    let a = intern_row(&mut t,head,&none,0,slot,0)?;
+    let room = vec_try_reserve(&mut t.variables,1);
+    if !room { return None; }
+    vec_push(&mut t.variables,a);
+    Some([a,1])
+}
+
+pub fn variable(t: &mut Terms, name: &[u8], width: usize) -> Option<usize> {
+    if name.len() == 0 || width > 65536 { return None; }
+    let found = declare(&mut t,&name,width)?;
+    if found[1] == 1 {
+        if found[0] >= t.rows.len() { return None; }
+        return Some(found[0]);
+    }
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b"!");
+    number(&mut out,width as u64);
+    let key = finish(out)?;
+    let other = declare(&mut t,&key,width)?;
+    if other[1] == 0 || other[0] >= t.rows.len() { return None; }
+    Some(other[0])
+}
+
+pub fn named(t: &Terms, name: &[u8]) -> Option<usize> {
+    if name.len() == 0 { return None; }
+    let slot = locate(&t.names,&name)?;
+    if slot >= t.variables.len() { return None; }
+    let a = t.variables[slot];
+    if a >= t.rows.len() { return None; }
+    Some(a)
+}
+
+pub fn fresh(t: &mut Terms, prefix: &[u8], width: usize) -> Option<usize> {
+    if prefix.len() == 0 || t.unnamed == usize::MAX { return None; }
+    let mut out = writer();
+    put(&mut out,&prefix);
+    put(&mut out,b"!");
+    number(&mut out,t.unnamed as u64);
+    let key = finish(out)?;
+    t.unnamed = t.unnamed+1;
+    let a = variable(&mut t,&key,width)?;
+    Some(a)
+}
+
+// The sort of the first argument, required of all from index start on.
+fn common(t: &Terms, args: &[usize], start: usize) -> Option<usize> {
+    if start >= args.len() { return None; }
+    let w = width(&t,args[start])?;
+    for k in start..args.len() {
+        let other = width(&t,args[k])?;
+        if other != w { return None; }
+    }
+    Some(w)
+}
+
+fn sort(t: &Terms, op: usize, args: &[usize], high: usize, low: usize) -> Option<usize> {
+    let n = args.len();
+    if n == 0 || (op < EXTRACT && (high != 0 || low != 0)) || (op > EXTRACT && low != 0) { return None; }
+    if op == ITE {
+        if n != 3 { return None; }
+        let guard = width(&t,args[0])?;
+        if guard != 0 { return None; }
+        return common(&t,&args,1);
+    }
+    if op == CONCAT {
+        if n < 2 { return None; }
+        let mut total = 0usize;
+        for k in 0usize..n {
+            if k >= args.len() { return None; }
+            let w = width(&t,args[k])?;
+            if w == 0 || w > 65536 || total > 65536 { return None; }
+            total = total+w;
+        }
+        if total > 65536 { return None; }
+        return Some(total);
+    }
+    let w = common(&t,&args,0)?;
+    if op == EQUAL || op == DISTINCT { if n != 2 { return None; } return Some(0); }
+    if op >= NOT && op <= IMPLIES {
+        if w != 0 || (op == NOT && n != 1) || ((op == IMPLIES || op == XOR) && n != 2) { return None; }
+        return Some(0);
+    }
+    if w == 0 || w > 65536 { return None; }
+    if op >= ULT && op <= SGE { if n != 2 { return None; } return Some(0); }
+    if op == ADD || op == MUL || op == BITAND || op == BITOR || op == BITXOR {
+        if n < 2 { return None; }
+        return Some(w);
+    }
+    if op == SUB || op == SHL || op == LSHR || op == ASHR {
+        if n != 2 { return None; }
+        return Some(w);
+    }
+    if n != 1 { return None; }
+    if op == INVERT || op == NEGATE { return Some(w); }
+    if op == EXTRACT {
+        if low > high || high >= w { return None; }
+        return Some(high-low+1);
+    }
+    if op == ZERO_EXTEND || op == SIGN_EXTEND {
+        if high > 65536 || w+high > 65536 { return None; }
+        return Some(w+high);
+    }
+    if op == REPEAT {
+        if high == 0 || high > 256 || w > 256 { return None; }
+        return Some(w *% high);
+    }
+    None
+}
+
+fn build(t: &mut Terms, op: usize, args: &[usize], high: usize, low: usize) -> Option<usize> uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, }
+{
+    let w = sort(&t,op,&args,high,low)?;
+    if op > 63 || w > 65536 || high > 65536 || low > 65536 { return None; }
+    let a = intern_row(&mut t,op + 64*w,&args,131072*high+low,0,0)?;
+    Some(a)
+}
+
+pub fn apply(t: &mut Terms, name: &[u8], args: &[usize], high: usize, low: usize) -> Option<usize> {
+    if args.len() == 0 { return None; }
+    let op = opcode(&name)?;
+    let a = build(&mut t,op,&args,high,low)?;
+    Some(a)
+}
+
+pub fn unary(t: &mut Terms, name: &[u8], a: usize) -> Option<usize> {
+    let args = [a];
+    let r = apply(&mut t,&name,&args,0,0)?;
+    if a >= t.rows.len() { return None; }
+    Some(r)
+}
+
+pub fn pair(t: &mut Terms, name: &[u8], a: usize, b: usize) -> Option<usize> {
+    let args = [a,b];
+    let r = apply(&mut t,&name,&args,0,0)?;
+    if a >= t.rows.len() || b >= t.rows.len() { return None; }
+    Some(r)
+}
+
+pub fn choose(t: &mut Terms, guard: usize, yes: usize, no: usize) -> Option<usize> {
+    let args = [guard,yes,no];
+    let r = build(&mut t,ITE,&args,0,0)?;
+    if guard >= t.rows.len() { return None; }
+    Some(r)
+}
+
+pub fn extract(t: &mut Terms, high: usize, low: usize, a: usize) -> Option<usize> {
+    let args = [a];
+    let r = build(&mut t,EXTRACT,&args,high,low)?;
+    if a >= t.rows.len() { return None; }
+    Some(r)
+}
+
+pub fn resize(t: &mut Terms, a: usize, width: usize) -> Option<usize> {
+    if a >= t.rows.len() { return None; }
+    let row = t.rows[a];
+    let w = row[0]/64;
+    if w == 0 || width == 0 { return None; }
+    if w == width { return Some(a); }
+    let args = [a];
+    if w < width {
+        let r = build(&mut t,ZERO_EXTEND,&args,width-w,0)?;
+        return Some(r);
+    }
+    let r = build(&mut t,EXTRACT,&args,width-1,0)?;
+    Some(r)
+}
+
+pub fn is(t: &Terms, a: usize, name: &[u8]) -> bool {
+    if a >= t.rows.len() { return false; }
+    let op = operator(&t,a);
+    match opcode(&name) { Some(code) => code == op, None => false, }
+}
+
+pub fn argument(t: &Terms, a: usize, k: usize) -> Option<usize> {
+    if a >= t.rows.len() { return None; }
+    let row = t.rows[a];
+    if k >= row[2] { return None; }
+    let j = row[1] +% k;
+    if j >= t.links.len() { return None; }
+    Some(t.links[j])
+}
+
+pub fn arity(t: &Terms, a: usize) -> usize {
+    if a >= t.rows.len() { return 0; }
+    let row = t.rows[a];
+    row[2]
+}
+
+pub fn parameter(t: &Terms, a: usize, k: usize) -> Option<usize> {
+    if a >= t.rows.len() || k > 1 { return None; }
+    let row = t.rows[a];
+    if row[0] % 64 < EXTRACT { return None; }
+    Some(if k == 0 { row[3]/131072 } else { row[3]%131072 })
+}
+
+fn joined(low: usize, high: usize) -> u128 { ((high as u128) <<% 64) | (low as u128) }
+
+fn halves(value: u128) -> [u64;2] { [value as% u64,(value >> 64) as% u64] }
+
+pub fn constant(t: &Terms, a: usize) -> Option<[u64;2]> {
+    let value = held(&t,a)?;
+    if a >= t.rows.len() { return None; }
+    Some(halves(value))
+}
+
+fn held(t: &Terms, a: usize) -> Option<u128> {
+    if a >= t.rows.len() || a >= t.lows.len() || a >= t.highs.len() { return None; }
+    let row = t.rows[a];
+    if row[0] % 64 != LITERAL { return None; }
+    let own = [t.lows[a],t.highs[a]];
+    Some(joined(own[0],own[1]))
+}
+
+pub fn name(t: &Terms, a: usize) -> Option<Vec<u8>> {
+    if a >= t.rows.len() || a >= t.lows.len() || a >= t.highs.len() { return None; }
+    let row = t.rows[a];
+    if row[0] % 64 != VARIABLE { return None; }
+    let own = [t.lows[a],t.highs[a]];
+    let text = entry(&t.names,own[0])?;
+    Some(text)
+}
+
+fn begin(t: &mut Terms) -> Option<()> uses alloc {
+    if t.epoch == usize::MAX { return None; }
+    t.epoch = t.epoch+1;
+    let start = t.marks.len();
+    let end = t.rows.len();
+    if start >= end { return Some(()); }
+    for i in start..end {
+        let more = vec_try_reserve(&mut t.marks,1);
+        if !more { return None; }
+        vec_push(&mut t.marks,0);
+        let room = vec_try_reserve(&mut t.images,1);
+        if !room { return None; }
+        vec_push(&mut t.images,0);
+    }
+    Some(())
+}
+
+// Write one entry of a stack whose live part ends at index at.
+fn place(path: &mut Vec<usize>, at: usize, value: usize) -> Option<()> uses alloc {
+    if at < path.len() {
+        path[at] = value;
+        return Some(());
+    }
+    if at != path.len() { return None; }
+    let room = vec_try_reserve(&mut path,1);
+    if !room { return None; }
+    vec_push(&mut path,value);
+    Some(())
+}
+
+pub fn cone(t: &mut Terms, roots: &[usize]) -> Option<Vec<usize>> {
+    let none: [usize;0] = [];
+    let order = unseen(&mut t,&roots,&none)?;
+    if roots.len() == 0 && order.len() != 0 { return None; }
+    Some(order)
+}
+
+pub fn unseen(t: &mut Terms, roots: &[usize], seen: &[usize]) -> Option<Vec<usize>> {
+    begin(&mut t)?;
+    let mut order: Vec<usize> = vec_new();
+    if roots.len() == 0 { return Some(order); }
+    // Terms on the current path, with the number of arguments visited.
+    let mut path: Vec<usize> = vec_new();
+    let mut next: Vec<usize> = vec_new();
+    for r in 0usize..roots.len() {
+        place(&mut path,0,roots[r])?;
+        place(&mut next,0,0)?;
+        let mut depth = 1usize;
+        for fuel in 0usize..usize::MAX {
+            if depth == 0 { break; }
+            let top = depth-1;
+            if top >= path.len() || top >= next.len() { return None; }
+            let a = path[top];
+            let k = next[top];
+            if a >= t.marks.len() || a >= t.rows.len() { return None; }
+            let row = t.rows[a];
+            if t.marks[a] == t.epoch || (a < seen.len() && seen[a] == 1) {
+                depth = top;
+            } else if k < row[2] && k < usize::MAX && depth < usize::MAX {
+                next[top] = k+1;
+                let j = row[1] +% k;
+                if j >= t.links.len() { return None; }
+                place(&mut path,depth,t.links[j])?;
+                place(&mut next,depth,0)?;
+                depth = depth+1;
+            } else {
+                t.marks[a] = t.epoch;
+                let room = vec_try_reserve(&mut order,1);
+                if !room { return None; }
+                vec_push(&mut order,a);
+                depth = top;
+            }
+        }
+        if depth != 0 { return None; }
+    }
+    Some(order)
+}
+
+fn position(ids: &[usize], a: usize) -> Option<usize>
+    ensures match result { Some(k) => k < ids.len(), None => true, }
+{
+    for k in 0usize..ids.len() { if ids[k] == a { return Some(k); } }
+    None
+}
+
+fn images(t: &Terms, a: usize) -> Option<Vec<usize>> uses alloc {
+    if a >= t.rows.len() { return None; }
+    let row = t.rows[a];
+    let mut args: Vec<usize> = vec_new();
+    for k in 0usize..row[2] {
+        let j = row[1] +% k;
+        if j >= t.links.len() { return None; }
+        let b = t.links[j];
+        if b >= t.images.len() { return None; }
+        let room = vec_try_reserve(&mut args,1);
+        if !room { return None; }
+        vec_push(&mut args,t.images[b]);
+    }
+    Some(args)
+}
+
+// The new term for a constant, or the constant itself.
+fn replacement(t: &Terms, a: usize, from: &[usize], to: &[usize]) -> Option<usize> {
+    let k = match position(&from,a) { Some(at) => at, None => { return Some(a); }, };
+    if k >= to.len() { return None; }
+    let before = width(&t,a)?;
+    let after = width(&t,to[k])?;
+    if before != after { return None; }
+    Some(to[k])
+}
+
+pub fn substitute(t: &mut Terms, a: usize, from: &[usize], to: &[usize]) -> Option<usize> {
+    if from.len() != to.len() || a >= t.rows.len() { return None; }
+    let roots = [a];
+    let order = cone(&mut t,&roots)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let b = order[i];
+        if b >= t.rows.len() || b >= t.images.len() { return None; }
+        let row = t.rows[b];
+        let op = row[0] % 64;
+        let mut image = b;
+        if op == VARIABLE {
+            let swapped = replacement(&t,b,&from,&to)?;
+            image = swapped;
+        } else if op != LITERAL {
+            let args = images(&t,b)?;
+            image = build(&mut t,op,&args,row[3]/131072,row[3]%131072)?;
+        }
+        if b >= t.images.len() { return None; }
+        t.images[b] = image;
+    }
+    if a >= t.images.len() { return None; }
+    let result_term = t.images[a];
+    if result_term >= t.rows.len() { return None; }
+    Some(result_term)
+}
+
+fn signed_less(a: u128, b: u128, width: usize) -> bool {
+    if width == 0 || width > 128 { return false; }
+    let top = 1u128 <<% ((width-1) as u32);
+    (a ^ top) < (b ^ top)
+}
+
+fn compare(op: usize, a: u128, b: u128, width: usize) -> bool {
+    if op == ULT { return a < b; }
+    if op == ULE { return a <= b; }
+    if op == UGT { return a > b; }
+    if op == UGE { return a >= b; }
+    if op == SLT { return signed_less(a,b,width); }
+    if op == SLE { return !signed_less(b,a,width); }
+    if op == SGT { return signed_less(b,a,width); }
+    !signed_less(a,b,width)
+}
+
+fn shift_left(a: u128, n: u128) -> u128 { if n >= 128 { 0u128 } else { a <<% (n as u32) } }
+fn shift_right(a: u128, n: u128) -> u128 { if n >= 128 { 0u128 } else { a >> (n as u32) } }
+
+fn folded(op: usize, a: u128, b: u128) -> u128 {
+    if op == ADD { return a +% b; }
+    if op == MUL { return a *% b; }
+    if op == BITAND || op == AND { return a & b; }
+    if op == BITOR || op == OR { return a | b; }
+    a ^ b
+}
+
+// The value of one application from the values of its arguments.
+fn result_of(t: &Terms, a: usize, args: &[u128]) -> Option<u128> {
+    if a >= t.rows.len() || args.len() == 0 { return None; }
+    let row = t.rows[a];
+    let op = row[0] % 64;
+    let w = row[0]/64;
+    let first = argument(&t,a,0)?;
+    let inner = width(&t,first)?;
+    if w > 128 || inner > 128 { return None; }
+    let x = args[0];
+    let high = row[3]/131072;
+    let low = row[3]%131072;
+    if op == NOT { return Some(if x == 0 { 1u128 } else { 0u128 }); }
+    if op == INVERT { return Some((x ^ u128::MAX) & mask(w)); }
+    if op == NEGATE { return Some((0u128 -% x) & mask(w)); }
+    if op == EXTRACT { return Some(shift_right(x,low as u128) & mask(w)); }
+    if op == ZERO_EXTEND { return Some(x); }
+    if op == SIGN_EXTEND {
+        if inner == 0 { return None; }
+        let sign = shift_right(x,(inner-1) as u128) & 1;
+        return Some(if sign == 1 { (x | (mask(inner) ^ u128::MAX)) & mask(w) } else { x });
+    }
+    if op == REPEAT {
+        let mut total = 0u128;
+        for k in 0usize..high { total = shift_left(total,inner as u128) | x; }
+        return Some(total);
+    }
+    if op == ITE {
+        if args.len() != 3 { return None; }
+        return Some(if x != 0 { args[1] } else { args[2] });
+    }
+    if op == CONCAT {
+        let mut total = 0u128;
+        for k in 0usize..args.len() {
+            let b = argument(&t,a,k)?;
+            let n = width(&t,b)?;
+            total = shift_left(total,n as u128) | args[k];
+        }
+        return Some(total);
+    }
+    if op == ADD || op == MUL || op == BITAND || op == BITOR || op == BITXOR || op == AND || op == OR || op == XOR {
+        let mut total = x;
+        for k in 1usize..args.len() { total = folded(op,total,args[k]); }
+        return Some(if w == 0 { total } else { total & mask(w) });
+    }
+    if args.len() != 2 { return None; }
+    let y = args[1];
+    if op == SUB { return Some((x -% y) & mask(w)); }
+    if op == SHL { return Some(shift_left(x,y) & mask(w)); }
+    if op == LSHR { return Some(shift_right(x,y)); }
+    if op == ASHR {
+        if w == 0 || w > 128 { return None; }
+        let sign = shift_right(x,(w-1) as u128) & 1;
+        if sign == 0 { return Some(shift_right(x,y)); }
+        let flipped = shift_right(x ^ mask(w),y);
+        return Some((flipped ^ u128::MAX) & mask(w));
+    }
+    let truth = if op == EQUAL { x == y } else if op == DISTINCT { x != y }
+        else if op == IMPLIES { x == 0 || y != 0 }
+        else if op >= ULT && op <= SGE { compare(op,x,y,inner) }
+        else { return None; };
+    Some(if truth { 1u128 } else { 0u128 })
+}
+
+pub fn evaluate(t: &mut Terms, a: usize, variables: &[usize], values: &[u128]) -> Option<[u64;2]> {
+    if variables.len() != values.len() || a >= t.rows.len() { return None; }
+    let roots = [a];
+    let order = cone(&mut t,&roots)?;
+    // images holds positions in this list during the evaluation.
+    let mut known: Vec<u128> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let b = order[i];
+        if b >= t.rows.len() || b >= t.images.len() { return None; }
+        let row = t.rows[b];
+        let op = row[0] % 64;
+        let mut value = 0u128;
+        if op == VARIABLE {
+            let k = position(&variables,b)?;
+            if k >= values.len() { return None; }
+            let w = row[0]/64;
+            value = if w == 0 { values[k] & 1 } else { values[k] & mask(w) };
+        } else if op == LITERAL {
+            value = held(&t,b)?;
+        } else {
+            let mut args: Vec<u128> = vec_new();
+            for k in 0usize..row[2] {
+                let c = argument(&t,b,k)?;
+                if c >= t.images.len() { return None; }
+                let at = t.images[c];
+                if at >= known.len() { return None; }
+                let room = vec_try_reserve(&mut args,1);
+                if !room { return None; }
+                vec_push(&mut args,known[at]);
+            }
+            value = result_of(&t,b,&args)?;
+        }
+        let at = known.len();
+        let room = vec_try_reserve(&mut known,1);
+        if !room { return None; }
+        vec_push(&mut known,value);
+        if b >= t.images.len() { return None; }
+        t.images[b] = at;
+    }
+    if known.len() == 0 { return None; }
+    Some(halves(known[known.len()-1]))
+}
+
+fn typename(out: &mut Writer, width: usize) uses alloc {
+    if width == 0 { put(&mut out,b"Bool"); }
+    else {
+        put(&mut out,b"(_ BitVec ");
+        number(&mut out,width as u64);
+        put(&mut out,b")");
+    }
+}
+
+pub fn reference(t: &Terms, a: usize) -> Option<Vec<u8>> {
+    if a >= t.rows.len() { return None; }
+    let row = t.rows[a];
+    let op = row[0] % 64;
+    let w = row[0]/64;
+    if op == VARIABLE { return name(&t,a); }
+    let mut out = writer();
+    if op == LITERAL {
+        let value = held(&t,a)?;
+        if w == 0 {
+            if value == 0 { put(&mut out,b"false"); } else { put(&mut out,b"true"); }
+        } else {
+            put(&mut out,b"(_ bv");
+            number128(&mut out,value);
+            put(&mut out,b" ");
+            number(&mut out,w as u64);
+            put(&mut out,b")");
+        }
+    } else {
+        put(&mut out,b"$");
+        number(&mut out,a as u64);
+    }
+    finish(out)
+}
+
+pub fn definition(t: &Terms, a: usize) -> Option<Vec<u8>> {
+    if a >= t.rows.len() { return None; }
+    let row = t.rows[a];
+    let op = row[0] % 64;
+    let w = row[0]/64;
+    let mut out = writer();
+    if op == LITERAL { return finish(out); }
+    let key = reference(&t,a)?;
+    if op == VARIABLE { put(&mut out,b"(declare-const "); } else { put(&mut out,b"(define-fun "); }
+    put(&mut out,&key);
+    if op == VARIABLE {
+        put(&mut out,b" ");
+        typename(&mut out,w);
+        put(&mut out,b")\n");
+        return finish(out);
+    }
+    put(&mut out,b" () ");
+    typename(&mut out,w);
+    put(&mut out,b" (");
+    if op >= EXTRACT {
+        put(&mut out,b"(_ ");
+        spelling(&mut out,op);
+        put(&mut out,b" ");
+        number(&mut out,(row[3]/131072) as u64);
+        if op == EXTRACT {
+            put(&mut out,b" ");
+            number(&mut out,(row[3]%131072) as u64);
+        }
+        put(&mut out,b")");
+    } else { spelling(&mut out,op); }
+    for k in 0usize..row[2] {
+        let b = argument(&t,a,k)?;
+        let text = reference(&t,b)?;
+        put(&mut out,b" ");
+        put(&mut out,&text);
+    }
+    put(&mut out,b"))\n");
+    finish(out)
+}
+
+fn bits(out: &mut Writer, value: u128, width: usize) uses alloc {
+    let mut rest = value;
+    for i in 0usize..width {
+        if rest & 1 == 1 { put(&mut out,b"1"); } else { put(&mut out,b"0"); }
+        rest = rest >> 1;
+    }
+}
+
+pub fn graph(t: &mut Terms, roots: &[usize], bounds: &[usize]) -> Option<Vec<u8>> {
+    let order = cone(&mut t,&roots)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let a = order[i];
+        if a >= t.rows.len() || a >= t.images.len() { return None; }
+        t.images[a] = i;
+        let row = t.rows[a];
+        let op = row[0] % 64;
+        let w = row[0]/64;
+        if i > 0 { put(&mut out,b","); }
+        if op == LITERAL {
+            put(&mut out,b"[\"literal\",");
+            number(&mut out,w as u64);
+            put(&mut out,b",\"");
+            let value = held(&t,a)?;
+            bits(&mut out,value,if w == 0 { 1usize } else { w });
+            put(&mut out,b"\"]");
+        } else if op == VARIABLE {
+            put(&mut out,b"[\"input\",");
+            number(&mut out,w as u64);
+            put(&mut out,b"]");
+        } else {
+            put(&mut out,b"[\"");
+            spelling(&mut out,op);
+            put(&mut out,b"\",");
+            number(&mut out,w as u64);
+            for k in 0usize..row[2] {
+                let b = argument(&t,a,k)?;
+                if b >= t.images.len() { return None; }
+                put(&mut out,b",");
+                number(&mut out,t.images[b] as u64);
+            }
+            if op >= EXTRACT {
+                put(&mut out,b",");
+                number(&mut out,(row[3]/131072) as u64);
+                if op == EXTRACT {
+                    put(&mut out,b",");
+                    number(&mut out,(row[3]%131072) as u64);
+                }
+            }
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]");
+    let mut at = 0usize;
+    for g in 0usize..bounds.len() {
+        let end = bounds[g];
+        if end < at || end > roots.len() { return None; }
+        put(&mut out,b",[");
+        for i in at..end {
+            if i >= roots.len() { return None; }
+            let a = roots[i];
+            if a >= t.images.len() { return None; }
+            if i > at { put(&mut out,b","); }
+            number(&mut out,t.images[a] as u64);
+        }
+        put(&mut out,b"]");
+        at = end;
+    }
+    if at != roots.len() { return None; }
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}

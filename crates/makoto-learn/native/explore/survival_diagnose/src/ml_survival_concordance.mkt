@@ -1,0 +1,338 @@
+use ml_cox_ranked::{add_at, pair_ranks, ranks, sum_below};
+use ml_stats_sums::{ZERO, difference, plain};
+use ml_sum::{Pair, accumulate_product, pair_add, pair_div, pair_mul, total};
+use ml_survival_order::{arranged, arrivals, stratum_end};
+use ml_survival_sample::{check, entry, weight};
+use ml_stats_order::order;
+use ml_vec::filled;
+
+/// The pairs of one row, or of all.
+#[derive(Copy)]
+struct Pairs {
+    better: Pair,
+    worse: Pair,
+    same: Pair,
+}
+
+const NONE: Pairs = Pairs { better: ZERO, worse: ZERO, same: ZERO };
+
+fn plus(a: Pairs, b: Pairs) -> Pairs {
+    Pairs {
+        better: pair_add(a.better, b.better),
+        worse: pair_add(a.worse, b.worse),
+        same: pair_add(a.same, b.same),
+    }
+}
+
+fn minus(a: Pairs, b: Pairs) -> Pairs {
+    Pairs {
+        better: difference(a.better, b.better),
+        worse: difference(a.worse, b.worse),
+        same: difference(a.same, b.same),
+    }
+}
+
+fn is_seen(s: &Sample, i: usize) -> bool {
+    i < s.seen.len() && s.seen[i]
+}
+
+fn time(s: &Sample, i: usize) -> f64 {
+    if i < s.times.len() { s.times[i] } else { 0.0 }
+}
+
+fn rank(ranks: &[usize], i: usize) -> usize {
+    if i < ranks.len() { ranks[i] } else { 0 }
+}
+
+/// What lies below, above and at rank `r` in a table, whose sum is `all`.
+fn around(sums: &[Pair], all: Pair, r: usize) -> Pairs {
+    let below = sum_below(&sums, r);
+    let up_to = sum_below(&sums, r +% 1);
+    Pairs { better: below, worse: difference(all, up_to), same: difference(up_to, below) }
+}
+
+fn clear(sums: &mut [Pair])
+    ensures sums.len() == old(sums).len()
+{
+    for i in 0..sums.len() {
+        sums[i] = ZERO;
+    }
+}
+
+/// Put `p` at row `i`, added to what is there.
+fn note(out: &mut [Pairs], i: usize, p: Pairs)
+    ensures out.len() == old(out).len()
+{
+    if i < out.len() {
+        out[i] = plus(out[i], p);
+    }
+}
+
+/// The pairs of each row with its event against the rows that go on, from the last time to the
+/// first. `rows` are those of a stratum in the order of their times, and `entries` the same in the
+/// order of their entries or nothing.
+fn against_later(
+    s: &Sample,
+    ranks: &[usize],
+    rows: &[usize],
+    entries: &[usize],
+    sums: &mut [Pair],
+    out: &mut [Pairs],
+)
+    ensures out.len() == old(out).len()
+    ensures sums.len() == old(sums).len()
+{
+    clear(&mut sums);
+    let mut all = ZERO;
+    let mut end = rows.len();
+    let mut gone = entries.len();
+    for _k in 0..rows.len()
+        invariant end <= rows.len() && gone <= entries.len()
+        invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+    {
+        if end == 0 {
+            break;
+        }
+        let t = time(&s, rows[end - 1]);
+        let mut first = end;
+        while first > 0 && time(&s, rows[first - 1]) == t
+            invariant first <= end
+            decreases first
+        {
+            first = first - 1;
+        }
+        // Those cut off here go on beyond the events here.
+        for a in first..end
+            invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+        {
+            if !is_seen(&s, rows[a]) {
+                let w = weight(&s, rows[a]);
+                add_at(&mut sums, rank(&ranks, rows[a]), w);
+                all = pair_add(all, plain(w));
+            }
+        }
+        // Those that enter at this time or later are not yet under observation. They were added,
+        // because they end later.
+        while gone > 0 && entry(&s, entries[gone - 1]) >= t
+            invariant gone <= entries.len()
+            invariant sums.len() == old(sums).len()
+            decreases gone
+        {
+            gone = gone - 1;
+            let i = entries[gone];
+            add_at(&mut sums, rank(&ranks, i), -weight(&s, i));
+            all = pair_add(all, plain(-weight(&s, i)));
+        }
+        for a in first..end
+            invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+        {
+            if is_seen(&s, rows[a]) {
+                note(&mut out, rows[a], around(&sums, all, rank(&ranks, rows[a])));
+            }
+        }
+        for a in first..end
+            invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+        {
+            if is_seen(&s, rows[a]) {
+                let w = weight(&s, rows[a]);
+                add_at(&mut sums, rank(&ranks, rows[a]), w);
+                all = pair_add(all, plain(w));
+            }
+        }
+        end = first;
+    }
+}
+
+/// For a row that goes on, a pair with an event is better when the event has the larger number.
+fn turned(p: Pairs) -> Pairs {
+    Pairs { better: p.worse, worse: p.better, same: p.same }
+}
+
+/// The pairs of each row with the events while it was under observation, from the first time to
+/// the last.
+fn against_earlier(
+    s: &Sample,
+    ranks: &[usize],
+    rows: &[usize],
+    entries: &[usize],
+    sums: &mut [Pair],
+    out: &mut [Pairs],
+)
+    ensures out.len() == old(out).len()
+    ensures sums.len() == old(sums).len()
+{
+    clear(&mut sums);
+    let mut all = ZERO;
+    let mut at: usize = 0;
+    let mut from: usize = 0;
+    for _k in 0..rows.len()
+        invariant from <= rows.len()
+        invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+    {
+        if from >= rows.len() {
+            break;
+        }
+        let t = time(&s, rows[from]);
+        let mut end = from + 1;
+        while end < rows.len() && time(&s, rows[end]) == t
+            invariant from < end && end <= rows.len()
+            decreases rows.len() - end
+        {
+            end = end + 1;
+        }
+        // Events up to the entry of a row came before it. The table has those before `t`.
+        while at < entries.len() && entry(&s, entries[at]) < t
+            invariant out.len() == old(out).len()
+            decreases entries.len() - at
+        {
+            let i = entries[at];
+            note(&mut out, i, minus(NONE, turned(around(&sums, all, rank(&ranks, i)))));
+            at = at + 1;
+        }
+        for a in from..end
+            invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+        {
+            if is_seen(&s, rows[a]) {
+                note(&mut out, rows[a], turned(around(&sums, all, rank(&ranks, rows[a]))));
+            }
+        }
+        for a in from..end
+            invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+        {
+            if is_seen(&s, rows[a]) {
+                let w = weight(&s, rows[a]);
+                add_at(&mut sums, rank(&ranks, rows[a]), w);
+                all = pair_add(all, plain(w));
+            }
+        }
+        for a in from..end
+            invariant out.len() == old(out).len() && sums.len() == old(sums).len()
+        {
+            if !is_seen(&s, rows[a]) {
+                note(&mut out, rows[a], turned(around(&sums, all, rank(&ranks, rows[a]))));
+            }
+        }
+        from = end;
+    }
+}
+
+/// `better + same / 2`.
+fn credit(p: Pairs) -> Pair {
+    pair_add(p.better, Pair { hi: 0.5 * p.same.hi, lo: 0.5 * p.same.lo })
+}
+
+fn number(p: Pairs) -> Pair {
+    pair_add(pair_add(p.better, p.worse), p.same)
+}
+
+fn scaled(p: Pairs, w: f64) -> Pairs {
+    let x = plain(w);
+    Pairs { better: pair_mul(p.better, x), worse: pair_mul(p.worse, x), same: pair_mul(p.same, x) }
+}
+
+/// From the pairs of the events with later rows, `later`, and those of all rows, `own`.
+fn result_of(s: &Sample, later: &[Pairs], own: &[Pairs]) -> Result<Concordance, Error> {
+    let mut all = NONE;
+    for i in 0..later.len() {
+        all = plus(all, scaled(later[i], weight(&s, i)));
+    }
+    let n = number(all);
+    if !(n.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let c = pair_div(credit(all), n);
+    let mut square = ZERO;
+    for i in 0..own.len() {
+        let u = pair_div(difference(credit(own[i]), pair_mul(c, number(own[i]))), n);
+        let v = pair_mul(u, plain(weight(&s, i)));
+        square = pair_add(square, pair_mul(v, v));
+    }
+    Ok(
+        Concordance {
+            estimate: total(c),
+            error: f64_sqrt(total(square)),
+            concordant: total(all.better),
+            discordant: total(all.worse),
+            tied: total(all.same),
+        },
+    )
+}
+
+fn merge(own: &mut [Pairs], later: &[Pairs])
+    ensures own.len() == old(own).len()
+{
+    for i in 0..own.len() {
+        if i < later.len() {
+            own[i] = plus(own[i], later[i]);
+        }
+    }
+}
+
+fn by_rank(s: &Sample, strata: &[usize], ranks: &[usize]) -> Result<Concordance, Error>
+    uses alloc
+{
+    let n = s.times.len();
+    let by_time = order(&s.times)?;
+    let rows = arranged(&s, &strata, &by_time)?;
+    let entries = arrivals(&s, &strata)?;
+    let mut sums = filled(n, ZERO)?;
+    let mut later = filled(n, NONE)?;
+    let mut own = filled(n, NONE)?;
+    let mut from: usize = 0;
+    while from < rows.len()
+        invariant from <= rows.len()
+        decreases rows.len() - from
+    {
+        let end = stratum_end(&strata, &rows, from);
+        if end <= from || end > rows.len() {
+            return Err(Error::Shape);
+        }
+        if entries.len() == rows.len() {
+            against_later(&s, &ranks, &rows[from..end], &entries[from..end], &mut sums, &mut later);
+            against_earlier(&s, &ranks, &rows[from..end], &entries[from..end], &mut sums, &mut own);
+        } else {
+            let none: [usize; 0] = [];
+            against_later(&s, &ranks, &rows[from..end], &none, &mut sums, &mut later);
+            against_earlier(&s, &ranks, &rows[from..end], &none, &mut sums, &mut own);
+        }
+        from = end;
+    }
+    merge(&mut own, &later);
+    result_of(&s, &later, &own)
+}
+
+/// The scores of the rows of positive weight, and 0 for the others.
+fn used(s: &Sample, scores: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(scores.len(), 0.0)?;
+    for i in 0..scores.len()
+        invariant out.len() == scores.len()
+    {
+        if weight(&s, i) > 0.0 {
+            out[i] = scores[i];
+        }
+    }
+    Ok(out)
+}
+
+fn check_all(s: &Sample, strata: &[usize], count: usize) -> Result<(), Error> {
+    check(&s)?;
+    let n = s.times.len();
+    if count != n || (strata.len() != 0 && strata.len() != n) { Err(Error::Shape) } else { Ok(()) }
+}
+
+pub fn concordance(s: &Sample, strata: &[usize], scores: &[f64]) -> Result<Concordance, Error> {
+    check_all(&s, &strata, scores.len())?;
+    let x = used(&s, &scores)?;
+    let r = ranks(&x, 0.0)?;
+    by_rank(&s, &strata, &r)
+}
+
+pub fn fitted_concordance(s: &Sample, strata: &[usize], f: &Cox) -> Result<Concordance, Error> {
+    check_all(&s, &strata, f.linear.len())?;
+    let x = used(&s, &f.linear)?;
+    let r = ranks(&x, 0.0)?;
+    let both = pair_ranks(&f.levels, &r)?;
+    by_rank(&s, &strata, &both)
+}

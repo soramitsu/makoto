@@ -38,9 +38,11 @@ compile() {
     sh "$release/guard_observer/compile.sh" "$out/$1.lean" "$out" "$search"
 }
 observe() {
-    "${PYTHON:-python3}" -IB "$native/core_verify.py" --observe-frame "$1" "$work/image" "$work/artifact" "$2"
+    sh "$native/core_observe.sh" frame "$1" "$work/image" "$work/artifact" "$2"
 }
 project=${MAKOTO_TERM_PROJECTION:-$(literal_build release/term_projection)}
+MAKOTO_CORE_OBSERVER=${MAKOTO_CORE_OBSERVER:-$(literal_build core_observer)}
+export MAKOTO_CORE_OBSERVER
 primitive_modules() {
     "$checker" primitives "$work/artifact" >"$work/selected"
     observe primitive "$work/selected" >"$work/traces"

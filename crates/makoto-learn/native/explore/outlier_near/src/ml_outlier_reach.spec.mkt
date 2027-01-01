@@ -1,0 +1,78 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_neighbors::{Index, Method, Nearest, answers, built};
+use ml_neighbors_metric::Metric;
+
+/// The neighbourhoods behind the local outlier factor. The neighbourhood of a row has every other
+/// row that is no farther than its neighbour of rank `k`, so it has more than `k` rows when
+/// several are at that distance.
+
+/// The neighbours of all rows: `k` for each, and whether more are at the distance of the last.
+pub struct Near {
+    pub index: Index,
+    pub k: usize,
+    pub nearest: Nearest,
+    pub reach: Vec<f64>,
+    pub tied: Vec<bool>,
+}
+
+/// `v` has the neighbours of rank up to `k` for `n` rows.
+pub spec fn ready(v: Near, n: int, k: int) -> bool {
+    built(v.index)
+        && v.index.store.count == n
+        && answers(v.nearest, n, n)
+        && v.reach.len() == n
+        && v.tied.len() == n
+        && 0 < k
+        && k <= v.nearest.k
+        && v.k == k
+}
+
+/// The mean reachability distances and the sizes of the neighbourhoods.
+pub struct Means {
+    pub values: Vec<f64>,
+    pub sizes: Vec<usize>,
+}
+
+/// The distances to neighbour `k` and whether the next one is as far. `wide` is `k` or `k + 1`.
+pub fn last_ones(ds: &[f64], n: usize, wide: usize, k: usize, reach: &mut [f64], tied: &mut [bool])
+    requires ds.len() == n * wide && reach.len() == n && tied.len() == n
+    requires 0 < k && k <= wide
+    ensures reach.len() == old(reach).len()
+    ensures tied.len() == old(tied).len();
+
+/// Whether every number is below infinity.
+pub fn all_finite(xs: &[f64]) -> bool;
+
+/// The neighbours of the `n` rows of `x`. `Error::Domain` unless `1 <= k < n`, and when a distance
+/// to neighbour `k` overflows.
+pub fn near(x: &Matrix, k: usize, metric: &Metric, how: Method, n: usize) -> Result<Near, Error>
+    uses alloc
+    requires n == x.rows
+    ensures match result {
+        Ok(v) => ready(v, n as int, k as int),
+        Err(_) => true,
+    };
+
+/// The mean reachability distance of each row from its neighbourhood, rounded once.
+/// `Error::Domain` when one overflows.
+pub fn means_of(v: &Near, x: &Matrix) -> Result<Means, Error>
+    uses alloc
+    requires built(v.index) && answers(v.nearest, x.rows as int, x.rows as int)
+    requires v.reach.len() == x.rows && v.tied.len() == x.rows && v.k <= v.nearest.k
+    ensures match result {
+        Ok(m) => m.values.len() == x.rows,
+        Err(_) => true,
+    };
+
+/// The mean of `m[p] / m[o]` over the neighbourhood of each row `p`, rounded once. The quotient of
+/// two zeros is 1, and any other number divided by 0 is infinite.
+pub fn scores_of(v: &Near, x: &Matrix, m: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires built(v.index) && answers(v.nearest, x.rows as int, x.rows as int)
+    requires v.reach.len() == x.rows && v.tied.len() == x.rows && v.k <= v.nearest.k
+    requires m.len() == x.rows
+    ensures match result {
+        Ok(s) => s.len() == x.rows,
+        Err(_) => true,
+    };

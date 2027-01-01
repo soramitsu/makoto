@@ -1,0 +1,223 @@
+use additive_data::response;
+use additive_show::show_numbers;
+use ml_draw::uniform;
+use ml_exp::exp;
+use ml_matrix::{Matrix, from_vec};
+use ml_model_additive::{Additive, Options, defaults, fit};
+use ml_model_additive_drawn::drawn_test;
+use ml_model_additive_random::{binomial, gamma, poisson};
+use ml_model_family::Link;
+use ml_model_terms::Part;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_vec::{filled, push};
+
+/// The line, the categories, the valley and the other curve.
+const COLUMNS: usize = 4;
+
+struct Sample {
+    x: Matrix,
+    y: Vec<f64>,
+}
+
+fn number_of(family: Family) -> f64 {
+    match family {
+        Family::Gaussian => 0.0,
+        Family::Binomial => 1.0,
+        Family::Poisson => 2.0,
+        Family::Gamma => 3.0,
+    }
+}
+
+fn options(family: Family) -> Options {
+    let mut o = defaults(family);
+    match family {
+        Family::Gamma => {
+            o.link = Link::Log;
+        }
+        _ => {}
+    }
+    o
+}
+
+fn mean_of(family: Family, u: f64) -> f64 {
+    match family {
+        Family::Gaussian => u,
+        Family::Binomial => 1.0 / (1.0 + exp(-u)),
+        _ => exp(0.7 * u + 1.0),
+    }
+}
+
+/// Rows with `slope` times the first variable, a valley, and a wave in the last one.
+fn sample(family: Family, n: usize, noise: f64, slope: f64, strength: f64, g: &mut Rng) -> Result<
+    Sample,
+    Error,
+>
+    uses alloc
+{
+    let mut table: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for i in 0..n {
+        let a = uniform(&mut g);
+        let b = uniform(&mut g);
+        let c = uniform(&mut g);
+        push(&mut table, a)?;
+        push(&mut table, (i % 4) as% f64)?;
+        push(&mut table, b)?;
+        push(&mut table, c)?;
+        // The wave of a sine by a cubic with the same zeros.
+        let t = c - 0.5;
+        let wave = 12.0 * 1.7320508075688772 * t * (0.25 - t * t);
+        let u = slope * a + 6.0 * (b - 0.5) * (b - 0.5) - 0.5 + strength * wave;
+        let v = response(family, mean_of(family, u), noise, &mut g);
+        push(&mut y, v)?;
+    }
+    let x = from_vec(table, n, COLUMNS)?;
+    Ok(Sample { x: x, y: y })
+}
+
+fn chance_of(f: &Additive, k: usize) -> f64 {
+    if k < f.effects.len() { f.effects[k].chance } else { NAN }
+}
+
+fn count(sums: &mut [f64], at: usize, chance: f64) {
+    if at < sums.len() && chance <= 0.05 {
+        sums[at] = sums[at] + 1.0;
+    }
+    if at +% 1 < sums.len() && chance <= 0.01 {
+        sums[at +% 1] = sums[at +% 1] + 1.0;
+    }
+}
+
+fn share(out: &mut Vec<f64>, sums: &[f64], runs: usize) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sums.len() {
+        push(&mut out, sums[i] / (runs as% f64))?;
+    }
+    Ok(())
+}
+
+pub fn nulls(family: Family, n: usize, noise: f64, runs: usize, seed: u64) -> Result<(), Error> {
+    let mut g = seeded(seed);
+    let o = options(family);
+    let parts = [Part::Line(0), Part::Groups(1), Part::Curve(2), Part::Curve(3)];
+    let none: [f64; 0] = [];
+    let ones = [1.0, 1.0];
+    let mut sums = filled(8, 0.0)?;
+    for _run in 0..runs {
+        let s = sample(family, n, noise, 0.0, 0.0, &mut g)?;
+        let f = fit(&parts, &s.x, &s.y, &none, &none, &none, &o)?;
+        count(&mut sums, 0, chance_of(&f, 0));
+        count(&mut sums, 2, chance_of(&f, 1));
+        count(&mut sums, 4, chance_of(&f, 3));
+        let f = fit(&parts, &s.x, &s.y, &none, &none, &ones, &o)?;
+        count(&mut sums, 6, chance_of(&f, 3));
+    }
+    let mut out: Vec<f64> = vec_new();
+    push(&mut out, number_of(family))?;
+    push(&mut out, n as% f64)?;
+    push(&mut out, noise)?;
+    push(&mut out, runs as% f64)?;
+    share(&mut out, &sums, runs)?;
+    show_numbers("null", &out)
+}
+
+pub fn level(
+    family: Family,
+    n: usize,
+    noise: f64,
+    strength: f64,
+    runs: usize,
+    draws: usize,
+    seed: u64,
+) -> Result<(), Error> {
+    let mut g = seeded(seed);
+    let o = options(family);
+    let parts = [Part::Line(0), Part::Curve(2), Part::Curve(3)];
+    let none: [f64; 0] = [];
+    let mut sums = filled(4, 0.0)?;
+    let mut failed = 0.0;
+    for run in 0..runs {
+        let s = sample(family, n, noise, 1.0, strength, &mut g)?;
+        let t = drawn_test(
+            &parts,
+            &s.x,
+            &s.y,
+            &none,
+            &none,
+            &o,
+            2,
+            draws,
+            seed *% 1000003 +% run as u64,
+        )?;
+        count(&mut sums, 0, t.approximate);
+        // A probability of k / (draws + 1) is a rounded number.
+        count(&mut sums, 2, t.chance * (1.0 - 1e-12));
+        failed = failed + t.failed as% f64;
+    }
+    let mut out: Vec<f64> = vec_new();
+    push(&mut out, number_of(family))?;
+    push(&mut out, n as% f64)?;
+    push(&mut out, noise)?;
+    push(&mut out, strength)?;
+    push(&mut out, runs as% f64)?;
+    push(&mut out, draws as% f64)?;
+    share(&mut out, &sums, runs)?;
+    push(&mut out, failed)?;
+    show_numbers("level", &out)
+}
+
+/// The number of a gamma number between edges at quarters of its mean, of 16.
+fn quarter(v: f64, shape: f64) -> usize {
+    let k = f64_floor(4.0 * v / shape);
+    if k < 15.0 { k as% usize } else { 15 }
+}
+
+fn tally(kind: f64, a: f64, b: f64, bins: usize, count: usize, g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut out = filled(bins +% 3, 0.0)?;
+    if out.len() > 3 {
+        out[0] = kind;
+        out[1] = a;
+        out[2] = b;
+    }
+    for _k in 0..count {
+        let at = if kind == 0.0 {
+            let v = binomial(a as% u64, b, &mut g);
+            v as% usize
+        } else {
+            if kind == 1.0 {
+                let v = poisson(a, &mut g);
+                v as% usize
+            } else {
+                let v = gamma(a, &mut g);
+                quarter(v, a)
+            }
+        };
+        // The last place holds everything beyond.
+        let i = if at < bins { at +% 3 } else { bins +% 2 };
+        if i < out.len() {
+            out[i] = out[i] + 1.0;
+        }
+    }
+    show_numbers("tally", &out)
+}
+
+pub fn numbers(count: usize, scale: f64) -> Result<(), Error> {
+    let mut g = seeded(77);
+    tally(0.0, 1.0, 0.3 * scale, 2, count, &mut g)?;
+    tally(0.0, 12.0, 0.4 * scale, 13, count, &mut g)?;
+    tally(0.0, 45.0, 0.2 * scale, 46, count, &mut g)?;
+    tally(0.0, 1000.0, 0.03 * scale, 100, count, &mut g)?;
+    tally(0.0, 700.0, 0.9 * scale, 701, count, &mut g)?;
+    tally(1.0, 0.4 * scale, 0.0, 12, count, &mut g)?;
+    tally(1.0, 9.0 * scale, 0.0, 40, count, &mut g)?;
+    tally(1.0, 50.0 * scale, 0.0, 130, count, &mut g)?;
+    tally(1.0, 600.0 * scale, 0.0, 800, count, &mut g)?;
+    tally(2.0, 0.5 * scale, 0.0, 16, count, &mut g)?;
+    tally(2.0, 1.0 * scale, 0.0, 16, count, &mut g)?;
+    tally(2.0, 4.0 * scale, 0.0, 16, count, &mut g)?;
+    tally(2.0, 25.0 * scale, 0.0, 16, count, &mut g)
+}

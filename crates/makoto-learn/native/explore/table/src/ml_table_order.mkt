@@ -1,0 +1,186 @@
+use ml_category::encode;
+use ml_sort::argsort;
+use ml_table::Values;
+use ml_table_rows::{listed, take};
+use ml_vec::{filled, identity};
+
+const SIGN: u64 = 0x8000000000000000;
+
+/// The bits of `x`, changed so that they have the order of the numbers.
+fn real_key(x: f64) -> u64 {
+    if x == 0.0 {
+        return SIGN;
+    }
+    let b: u64 = f64_to_bits(x);
+    if b & SIGN != 0 { b ^ u64::MAX } else { b ^ SIGN }
+}
+
+pub fn keys(c: &Column) -> Result<Vec<u64>, Error> {
+    let mut out = filled(c.valid.len(), 0u64)?;
+    match c.values {
+        Values::Real(x) => {
+            put_reals(&x, &mut out);
+        }
+        Values::Integer(x) => {
+            put_integers(&x, &mut out);
+        }
+        Values::Boolean(x) => {
+            put_booleans(&x, &mut out);
+        }
+        Values::Category(k) => {
+            put_codes(&k.codes, &mut out);
+        }
+        Values::Text(x) => {
+            let k = encode(&x, &c.valid)?;
+            put_codes(&k.codes, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+fn put_reals(x: &[f64], out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < x.len() {
+            out[i] = real_key(x[i]);
+        }
+    }
+}
+
+fn put_integers(x: &[i64], out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < x.len() {
+            out[i] = (x[i] as% u64) ^ SIGN;
+        }
+    }
+}
+
+fn put_booleans(x: &[bool], out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = if i < x.len() && x[i] { 1 } else { 0 };
+    }
+}
+
+fn put_codes(codes: &[u32], out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < codes.len() {
+            out[i] = codes[i] as u64;
+        }
+    }
+}
+
+/// The keys of `rows`, turned around for a descending order. Missing rows all have the key 0: the
+/// sort then keeps their order, whatever their cells hold.
+fn put_keys(rows: &[usize], k: &[u64], valid: &[bool], descending: bool, out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = 0;
+        if i < rows.len() {
+            let r: usize = rows[i];
+            if r < k.len() && r < valid.len() && valid[r] {
+                out[i] = if descending { k[r] ^ u64::MAX } else { k[r] };
+            }
+        }
+    }
+}
+
+/// Put the entries of `rows` into `out` in the order of `by_key`: first those that are
+/// present or, when `present` is false, the others, from place `from` on. The result is the
+/// place after the last one.
+fn put_part(
+    rows: &[usize],
+    by_key: &[usize],
+    valid: &[bool],
+    present: bool,
+    from: usize,
+    out: &mut [usize],
+) -> usize
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = from;
+    for i in 0..by_key.len()
+        invariant out.len() == old(out).len()
+    {
+        if by_key[i] < rows.len() {
+            let r: usize = rows[by_key[i]];
+            let here = r < valid.len() && valid[r];
+            if here == present && at < out.len() {
+                out[at] = r;
+                at = at + 1;
+            }
+        }
+    }
+    at
+}
+
+/// `rows` in the order of `k`, with the missing rows last. Ties keep their order.
+fn reordered(rows: &[usize], k: &[u64], valid: &[bool], descending: bool) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+{
+    // The key takes all 64 bits, so the missing rows are set aside after the sort.
+    let mut moved = filled(rows.len(), 0u64)?;
+    put_keys(&rows, &k, &valid, descending, &mut moved);
+    let by_key = argsort(&moved)?;
+    let mut out = filled(rows.len(), 0usize)?;
+    let present = put_part(&rows, &by_key, &valid, true, 0, &mut out);
+    let _all = put_part(&rows, &by_key, &valid, false, present, &mut out);
+    Ok(out)
+}
+
+/// The rows of `c` that `rows` lists, in the order of their cells.
+fn step(rows: Vec<usize>, c: &Column, descending: bool, n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, n as int),
+        Err(_) => true,
+    }
+{
+    let k = keys(&c)?;
+    let out = reordered(&rows, &k, &c.valid, descending)?;
+    listed(out, n, n)
+}
+
+pub fn order(t: &Table, columns: &[By]) -> Result<Vec<usize>, Error> {
+    let mut rows = identity(t.rows)?;
+    // The last column first: each stable sort keeps the order of the ones before it.
+    for i in 0..columns.len()
+        invariant rows.len() == t.rows && within(rows@, t.rows as int)
+    {
+        let b = columns[columns.len() - 1 - i];
+        if b.column >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        rows = step(rows, &t.columns[b.column], b.descending, t.rows)?;
+    }
+    Ok(rows)
+}
+
+pub fn sorted(t: &Table, columns: &[By]) -> Result<Table, Error> {
+    let rows = order(&t, &columns)?;
+    take(&t, &rows)
+}

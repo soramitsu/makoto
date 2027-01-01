@@ -1,0 +1,455 @@
+use ml_geometry::{Point, quarter};
+use ml_label::{Anchor, Baseline, Label, font_for, plain_in};
+use ml_plot::Panel;
+use ml_plot_axes::{apart_from_name, side_in, write_ticks};
+use ml_plot_bar::{power_in, reach, write_bar_in, write_power};
+use ml_plot_key::{Seat, rows, write_ends, write_key};
+use ml_plot_names::broken_in;
+use ml_plot_note::write_notes_in;
+use ml_plot_plan::{Role, Spot, Written, around, duplicate, quad, straight_spot, widest, write};
+use ml_plot_reach::{leader, shares};
+use ml_plot_rim::near_side;
+use ml_plot_scale::{Range, Scale};
+use ml_plot_theme::{Theme, face, heavy};
+use ml_plot_ticks::fall;
+use ml_real::{max, min};
+
+/// Whether an axis has company, and whether it shows its numbers: only the lowest of a column does, or
+/// the one furthest to the left in a row, as long as the plots are in line.
+#[derive(Copy)]
+struct Company {
+    shared: bool,
+    shown: bool,
+}
+
+/// Whether the plots of two panels that share the axis stand in line, so that the numbers of one serve both.
+/// Plots with equal units are smaller than their room, and only alike if they share both axes.
+fn in_line(f: &Figure, a: usize, b: usize, y: bool, upright: bool) -> bool {
+    if a >= f.panels.len() || b >= f.panels.len() {
+        return false;
+    }
+    let alike = if upright {
+        f.panels[a].rows == f.panels[b].rows
+    } else {
+        f.panels[a].cols == f.panels[b].cols
+    };
+    if !alike || f.panels[a].equal != f.panels[b].equal {
+        return false;
+    }
+    !f.panels[a].equal || shares(&f, a, b, !y)
+}
+
+fn company(f: &Figure, panel: usize, y: bool) -> Company {
+    let mut c = Company { shared: false, shown: true };
+    if panel >= f.panels.len() {
+        return c;
+    }
+    let upright = y != f.panels[panel].turned;
+    for i in 0..f.panels.len() {
+        if i != panel && shares(&f, panel, i, y) {
+            c.shared = true;
+            let serves = in_line(&f, panel, i, y, upright);
+            let same_col = f.panels[i].col == f.panels[panel].col;
+            let same_row = f.panels[i].row == f.panels[panel].row;
+            if serves && upright && same_row && f.panels[i].col < f.panels[panel].col {
+                c.shown = false;
+            }
+            if serves && !upright && same_col && f.panels[i].row > f.panels[panel].row {
+                c.shown = false;
+            }
+        }
+    }
+    c
+}
+
+/// How long an axis is in a room.
+fn length_in(r: Rect, upright: bool) -> f64 {
+    if upright { r.top - r.bottom } else { r.right - r.left }
+}
+
+/// The range of an axis that shares it, which is that of the first of its group.
+fn common_range(
+    fonts: &[Loaded],
+    f: &Figure,
+    panel: usize,
+    y: bool,
+    needs: &[Need],
+    lengths: &[Rect],
+) -> Result<Option<Range>, Error>
+    uses alloc
+{
+    let c = company(&f, panel, y);
+    if !c.shared {
+        return Ok(None);
+    }
+    let first = leader(&f, panel, y);
+    if first >= needs.len() || first >= lengths.len() || first >= f.panels.len() {
+        return Err(Error::Shape);
+    }
+    let upright = y != f.panels[first].turned;
+    let a = side_in(&fonts, &f, first, y, &needs[first], length_in(lengths[first], upright), None)?;
+    Ok(Some(a.ticks.range))
+}
+
+/// The panel whose name for an axis is shown: the panel itself, or the first that shares the axis
+/// and has one.
+fn named_by(f: &Figure, panel: usize, y: bool) -> usize {
+    if panel < f.panels.len() && label_length(&f.panels, panel, y) > 0 {
+        return panel;
+    }
+    for i in 0..f.panels.len() {
+        if shares(&f, panel, i, y) && label_length(&f.panels, i, y) > 0 {
+            return i;
+        }
+    }
+    panel
+}
+
+fn label_length(panels: &[Panel], i: usize, y: bool) -> usize {
+    if i >= panels.len() {
+        return 0;
+    }
+    if y { panels[i].y.label.len() } else { panels[i].x.label.len() }
+}
+
+/// The lines of the name of an axis.
+fn name_lines(fonts: &[Loaded], f: &Figure, panel: usize, y: bool, most: f64) -> Result<
+    Vec<Label>,
+    Error,
+>
+    uses alloc
+{
+    let from = named_by(&f, panel, y);
+    if label_length(&f.panels, from, y) == 0 || from >= f.panels.len() {
+        return Ok(vec_new());
+    }
+    let limit = max(most, 6.0 * f.theme.size);
+    if y {
+        return broken_in(&fonts, &f.panels[from].y.label, face(&f.theme), f.theme.size, limit, 3);
+    }
+    broken_in(&fonts, &f.panels[from].x.label, face(&f.theme), f.theme.size, limit, 3)
+}
+
+pub fn cell(
+    f: &Figure,
+    panel: usize,
+    needs: &[Need],
+    k: &Key,
+    avail: Rect,
+    at: Rim,
+    lengths: &[Rect],
+) -> Result<Cell, Error> {
+    let none: Vec<Loaded> = vec_new();
+    cell_in(&none, &f, panel, &needs, &k, avail, at, &lengths)
+}
+
+pub fn cell_in(
+    fonts: &[Loaded],
+    f: &Figure,
+    panel: usize,
+    needs: &[Need],
+    k: &Key,
+    avail: Rect,
+    at: Rim,
+    lengths: &[Rect],
+) -> Result<Cell, Error> {
+    if panel >= needs.len() || panel >= f.panels.len() {
+        return Err(Error::Shape);
+    }
+    let turned = f.panels[panel].turned;
+    let fx = common_range(&fonts, &f, panel, false, &needs, &lengths)?;
+    let fy = common_range(&fonts, &f, panel, true, &needs, &lengths)?;
+    let mut x = side_in(&fonts, &f, panel, false, &needs[panel], length_in(avail, turned), fx)?;
+    let mut y = side_in(&fonts, &f, panel, true, &needs[panel], length_in(avail, !turned), fy)?;
+    let mut plot = avail;
+    if f.panels[panel].equal {
+        if !is_even(x.map.scale) || !is_even(y.map.scale) {
+            return Err(Error::Domain);
+        }
+        plot = squared(avail, x.ticks.range, y.ticks.range, turned);
+        let rx = x.ticks.range;
+        let ry = y.ticks.range;
+        x = side_in(&fonts, &f, panel, false, &needs[panel], length_in(plot, turned), Some(rx))?;
+        y = side_in(&fonts, &f, panel, true, &needs[panel], length_in(plot, !turned), Some(ry))?;
+    }
+    let mut c = Cell {
+        panel: panel,
+        plot: plot,
+        x: x,
+        y: y,
+        texts: vec_new(),
+        bar: None,
+        scale: vec_new(),
+        samples: vec_new(),
+        key: None,
+    };
+    write_axis(&mut c, &fonts, &f, false, at)?;
+    write_axis(&mut c, &fonts, &f, true, at)?;
+    if (if turned { c.y.ticks.degrees } else { c.x.ticks.degrees }) == 0.0 {
+        let down = overlap(&c.texts, 0.2 * f.theme.small);
+        lower(&mut c.texts, down);
+    }
+    if needs[panel].valued < f.marks.len() && f.panels[panel].bar {
+        write_bar_in(&fonts, &mut c, &f, &needs[panel])?;
+    }
+    write_beside(&mut c, &f, &k)?;
+    write_top(&mut c, &fonts, &f, &k, avail, at)?;
+    write_notes_in(&fonts, &mut c, &f)?;
+    Ok(c)
+}
+
+/// How far the labels below a plot have to go down where one sticks out so far that it would run into a number
+/// beside the plot, or 0.
+fn overlap(texts: &[Written], gap: f64) -> f64 {
+    let mut down: f64 = 0.0;
+    for i in 0..texts.len() {
+        if texts[i].role == Role::Below {
+            let r = around(quad(&texts[i].label, texts[i].spot));
+            for j in 0..texts.len() {
+                if texts[j].role == Role::Beside {
+                    let q = around(quad(&texts[j].label, texts[j].spot));
+                    if r.left < q.right
+                        && r.right > q.left
+                        && r.top > q.bottom
+                        && r.bottom < q.top {
+                        down = max(down, r.top - q.bottom + gap);
+                    }
+                }
+            }
+        }
+    }
+    down
+}
+
+fn lower(texts: &mut [Written], down: f64) {
+    for i in 0..texts.len() {
+        if texts[i].role == Role::Below {
+            let y = texts[i].spot.at.y;
+            texts[i].spot.at.y = y - down;
+        }
+    }
+}
+
+fn is_even(scale: Scale) -> bool {
+    match scale {
+        Scale::Linear => true,
+        Scale::Category => true,
+        Scale::Date => true,
+        _ => false,
+    }
+}
+
+/// The largest rectangle in the middle of `r` in which a unit of both ranges is equally long.
+fn squared(r: Rect, x: Range, y: Range, turned: bool) -> Rect {
+    let across = if turned { y } else { x };
+    let up = if turned { x } else { y };
+    let wide = across.high - across.low;
+    let high = up.high - up.low;
+    let unit = min((r.right - r.left) / wide, (r.top - r.bottom) / high);
+    let dx = (r.right - r.left - unit * wide) / 2.0;
+    let dy = (r.top - r.bottom - unit * high) / 2.0;
+    if !(dx >= 0.0) || !(dy >= 0.0) {
+        return r;
+    }
+    Rect { left: r.left + dx, bottom: r.bottom + dy, right: r.right - dx, top: r.top - dy }
+}
+
+/// Write the numbers, the name and the power of an axis.
+fn write_axis(c: &mut Cell, fonts: &[Loaded], f: &Figure, y: bool, at: Rim) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let who = company(&f, c.panel, y);
+    if !who.shown {
+        return Ok(());
+    }
+    let plot = c.plot;
+    let upright = if y { c.y.upright } else { c.x.upright };
+    if y {
+        write_ticks(&mut c.texts, &t, &c.y, plot, false)?;
+    } else {
+        write_ticks(&mut c.texts, &t, &c.x, plot, false)?;
+    }
+    let exponent = if y { c.y.ticks.power } else { c.x.ticks.power };
+    let lines = name_lines(&fonts, &f, c.panel, y, length_in(plot, upright))?;
+    let gap = if y { c.y.gap } else { c.x.gap };
+    if upright {
+        write_name_beside(&mut c.texts, &t, &lines, plot, at.col.deep)?;
+        if exponent != 0 {
+            let l = power_in(&fonts, &t, exponent)?;
+            write_power(&mut c.texts, &t, l, plot.left - gap, plot.top)?;
+        }
+        return Ok(());
+    }
+    let mut depth = at.row.deep + apart_from_name(&t);
+    if exponent != 0 {
+        let l = power_in(&fonts, &t, exponent)?;
+        let clear = widest(&lines) / 2.0 + l.width + t.small < length_in(plot, false) / 2.0;
+        let down = if lines.len() > 0 { max(lines[0].ascent, l.ascent) } else { l.ascent };
+        if lines.len() > 0 && !clear {
+            // The power has a line of its own above the name.
+            let own = l.ascent + l.descent + 0.2 * t.small;
+            let spot = straight_spot(
+                plot.right,
+                plot.bottom - at.row.deep - 0.2 * t.small - l.ascent,
+                Anchor::Right,
+                Baseline::Base,
+            );
+            write(&mut c.texts, Role::Power, l, spot)?;
+            depth = at.row.deep + own + 0.2 * t.small;
+        } else {
+            let spot = straight_spot(
+                plot.right,
+                plot.bottom - depth - down,
+                Anchor::Right,
+                Baseline::Base,
+            );
+            write(&mut c.texts, Role::Power, l, spot)?;
+        }
+    }
+    write_name_below(&mut c.texts, &t, &lines, plot, depth, plot.left - at.col.deep)
+}
+
+fn write_name_below(
+    texts: &mut Vec<Written>,
+    t: &Theme,
+    lines: &[Label],
+    plot: Rect,
+    depth: f64,
+    least: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    // In the middle, unless that would lead under the name of the other axis.
+    let middle = max((plot.left + plot.right) / 2.0, least + widest(&lines) / 2.0);
+    for i in 0..lines.len() {
+        let down = lines[0].ascent + fall(&lines, 0, i, t.size);
+        let spot = straight_spot(
+            middle,
+            plot.bottom - depth - down,
+            Anchor::Center,
+            Baseline::Base,
+        );
+        write(&mut texts, Role::NameBelow, duplicate(&lines[i])?, spot)?;
+    }
+    Ok(())
+}
+
+fn write_name_beside(
+    texts: &mut Vec<Written>,
+    t: &Theme,
+    lines: &[Label],
+    plot: Rect,
+    deep: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let n = lines.len();
+    for i in 0..n {
+        let out = lines[n - 1].descent + fall(&lines, i, n - 1 - i, t.size);
+        let spot = Spot {
+            at: Point {
+                x: plot.left - deep - apart_from_name(&t) - out,
+                y: (plot.bottom + plot.top) / 2.0,
+            },
+            anchor: Anchor::Center,
+            baseline: Baseline::Base,
+            turn: quarter(1),
+        };
+        write(&mut texts, Role::NameBeside, duplicate(&lines[i])?, spot)?;
+    }
+    Ok(())
+}
+
+/// Write a legend at the right of all that is there so far.
+fn write_beside(c: &mut Cell, f: &Figure, k: &Key) -> Result<(), Error>
+    uses alloc
+{
+    match k.seat {
+        Seat::Beside => {
+            let t = f.theme;
+            let x = reach(&c.texts, false, c.plot.right + 0.5 * t.size) + 0.8 * t.size;
+            let top = c.plot.top;
+            write_key(&mut c.texts, &mut c.samples, &t, &k, x, top, 0.0)?;
+            Ok(())
+        }
+        Seat::Ends => write_ends(&mut c, &f, &k),
+        _ => Ok(()),
+    }
+}
+
+/// Write the legend above the plot, and the title and the letter at the top of the room.
+fn write_top(c: &mut Cell, fonts: &[Loaded], f: &Figure, k: &Key, avail: Rect, at: Rim) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let t = f.theme;
+    let panel = c.panel;
+    if panel >= f.panels.len() {
+        return Ok(());
+    }
+    if let Seat::Above = k.seat {
+        // A row of its own over the power of ten.
+        let floor = reach(&c.texts, true, c.plot.top) + 0.3 * t.small;
+        let left = c.plot.left;
+        let most = c.plot.right - c.plot.left;
+        write_key(&mut c.texts, &mut c.samples, &t, &k, left, floor + rows(&t, &k, most), most)?;
+    }
+    let roof = avail.top + at.row.far;
+    let mut start = c.plot.left;
+    let mut ascent: f64 = 0.0;
+    let mut letter: Vec<Label> = vec_new();
+    if f.letters {
+        let sign = [97u8 +% (panel % 26) as% u8];
+        let l = plain_in(&fonts, font_for(&fonts, heavy(&t)), t.letter, &sign, false)?;
+        ascent = l.ascent;
+        let left = avail.left - near_side(at.col);
+        start = max(start, left + l.width + 0.6 * t.size);
+        ml_vec::push(&mut letter, l)?;
+    }
+    let lines = title_lines(&fonts, &f, panel, c.plot.right - start)?;
+    if lines.len() > 0 {
+        ascent = max(ascent, lines[0].ascent);
+    }
+    for i in 0..letter.len() {
+        let l = line_of(&letter, i)?;
+        let spot = straight_spot(
+            avail.left - near_side(at.col),
+            roof - ascent,
+            Anchor::Left,
+            Baseline::Base,
+        );
+        write(&mut c.texts, Role::Letter, l, spot)?;
+    }
+    for i in 0..lines.len() {
+        let l = line_of(&lines, i)?;
+        let y = roof - ascent - fall(&lines, 0, i, t.size);
+        write(&mut c.texts, Role::Title, l, straight_spot(start, y, Anchor::Left, Baseline::Base))?;
+    }
+    Ok(())
+}
+
+/// A copy of one of some lines.
+fn line_of(lines: &[Label], i: usize) -> Result<Label, Error>
+    uses alloc
+{
+    if i < lines.len() { duplicate(&lines[i]) } else { Err(Error::Shape) }
+}
+
+fn title_lines(fonts: &[Loaded], f: &Figure, panel: usize, most: f64) -> Result<Vec<Label>, Error>
+    uses alloc
+{
+    if panel >= f.panels.len() || f.panels[panel].title.len() == 0 {
+        return Ok(vec_new());
+    }
+    broken_in(
+        &fonts,
+        &f.panels[panel].title,
+        face(&f.theme),
+        f.theme.size,
+        max(most, 6.0 * f.theme.size),
+        4,
+    )
+}

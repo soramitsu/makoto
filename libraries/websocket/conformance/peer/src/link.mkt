@@ -1,0 +1,53 @@
+// Loopback sockets by handle. A handle can carry TCP or TLS. Each call has
+// its own deadline.
+
+/// How long one connect, read or write may take.
+pub const WAIT_MS: u64 = 60000;
+
+pub fn after(ms: u64) -> u64 uses time {
+    let now = os_steady_ms();
+    if now < 0 { return 0; }
+    (now as u64) + ms
+}
+
+/// Connect to 127.0.0.1. Return the handle or a negative status.
+pub fn connect(port: u16) -> i64 uses net {
+    let h = os_connect(b"127.0.0.1", 9, port, 60000);
+    h
+}
+
+/// Send all bytes. Return zero or the negative status of the failed write.
+pub fn send(h: i64, data: &[u8]) -> i64 uses net, time {
+    let until = after(WAIT_MS);
+    let mut at = 0usize;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let n = os_send(h, &data, at, data.len() - at, until);
+        if n < 0 { return n; }
+        if n == 0 { return -5; }
+        at += n as usize;
+    }
+    0
+}
+
+/// True when the other side closed or reset the connection during a write
+/// or read: EPIPE, or ECONNRESET on macOS or Linux.
+pub fn dropped(status: i64) -> bool {
+    status == -32 || status == -54 || status == -104
+}
+
+/// Append one read of at most 16 KiB. Return its length, zero at the end of
+/// the stream, or a negative status.
+pub fn receive(h: i64, into: &mut Vec<u8>, ms: u64) -> i64 uses net, time, alloc {
+    let mut piece = [0u8; 16384];
+    let until = after(ms);
+    let n = os_recv(h, &mut piece, 0, 16384, until);
+    if n > 0 {
+        let size = n as usize;
+        let room = vec_try_reserve(&mut into, size);
+        if !room { return -12; }
+        vec_extend_from_slice(&mut into, &piece[0..size]);
+    }
+    n
+}

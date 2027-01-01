@@ -1,0 +1,182 @@
+use cmd_table::{Table, Type};
+use cmd_value::Value;
+use learn_failure::Failure;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// One scalar of the arguments or of the result. `path` names it in source text, as in
+/// `point.x[2]`.
+pub struct Column {
+    pub path: Vec<u8>,
+    pub kind: Type,
+}
+
+/// The scalars of a signature in the order of its parameters, fields and indices.
+pub struct Shape {
+    /// The names of the parameters.
+    pub names: Vec<Vec<u8>>,
+    pub inputs: Vec<Column>,
+    pub outputs: Vec<Column>,
+    /// The text around the outputs in an expression for the result, one more than there are
+    /// outputs.
+    pub pieces: Vec<Vec<u8>>,
+    /// Whether the function is `fn(u16) -> u8`, with a parameter by value.
+    pub channel: bool,
+}
+
+/// The shape of a new function for a table, with the parameters `x0`, `x1` and so on.
+pub fn scalars(t: &Table) -> Result<Shape, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => 1 <= t.inputs && t.inputs <= 16,
+        Err(_) => true,
+    };
+
+example scalars(
+    Table {
+        count: 0,
+        inputs: 0,
+        outputs: 1,
+        rows: [],
+        labels: [],
+        types: [],
+        declared_inputs: false,
+        declared_output: false,
+    },
+) == Err(Failure { kind: Error::Shape, text: [] });
+example scalars(
+    Table {
+        count: 0,
+        inputs: 0,
+        outputs: 1,
+        rows: [],
+        labels: [],
+        types: [],
+        declared_inputs: false,
+        declared_output: false,
+    },
+) != Ok(Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false });
+
+/// The shape of a function that the host described. `v` is its answer.
+pub fn declared(v: &Value) -> Result<Shape, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_err(result);
+
+example declared(Value { bytes: [], nodes: [] }) == Err(Failure { kind: Error::Shape, text: [] });
+example declared(Value { bytes: [], nodes: [] }) != Ok(
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+);
+
+/// The shape of a function whose arguments an encoder reads. Its inputs are the features with these
+/// names, whose types mean nothing.
+pub fn reduced(v: &Value, features: &[Vec<u8>]) -> Result<Shape, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_err(result);
+
+example reduced(Value { bytes: [], nodes: [] }, []) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example reduced(Value { bytes: [], nodes: [] }, []) forbids Ok(
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+);
+
+/// The text around the scalars in a list of arguments for a function that the host described, one
+/// more than there are scalars.
+pub fn around(v: &Value) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_err(result);
+
+example around(Value { bytes: [], nodes: [] }) == Err(Failure { kind: Error::Shape, text: [] });
+example around(Value { bytes: [], nodes: [] }) != Ok([]);
+
+/// A copy.
+pub fn twin(s: &Shape) -> Result<Shape, Failure>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.channel == s.channel,
+        Err(_) => true,
+    };
+
+example twin(Shape { names: [], inputs: [], outputs: [], pieces: [], channel: true }) admits Ok(
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: true },
+);
+example twin(Shape { names: [], inputs: [], outputs: [], pieces: [], channel: true }) forbids Ok(
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+);
+
+/// Whether a table fits a declared function. Its values may be narrower than the types there, but
+/// a type that the file names has to be the same.
+pub fn agrees(t: &Table, s: &Shape) -> Result<(), Failure>
+    uses alloc
+    ensures t.inputs != s.inputs.len() ==> is_err(result);
+
+example agrees(
+    Table {
+        count: 0,
+        inputs: 0,
+        outputs: 0,
+        rows: [],
+        labels: [],
+        types: [],
+        declared_inputs: false,
+        declared_output: false,
+    },
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+) == Ok(());
+example agrees(
+    Table {
+        count: 0,
+        inputs: 1,
+        outputs: 0,
+        rows: [],
+        labels: [],
+        types: [],
+        declared_inputs: false,
+        declared_output: false,
+    },
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+) != Ok(());
+
+/// The ranges of the columns.
+pub fn ranges(columns: &[Column]) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == columns.len(),
+        Err(_) => true,
+    };
+
+example ranges([]) == Ok([]);
+example ranges([]) != Ok([Bounds { min: 0, max: 1 }]);
+
+/// Append the condition that the column has the value `x`.
+pub fn put_condition(c: &Column, x: i64, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_condition(
+    Column { path: [120], kind: Type::Bool },
+    0,
+    Buffer { data: [], full: false } => Buffer { data: [33, 120], full: false },
+);
+example put_condition(
+    Column { path: [120], kind: Type::Bool },
+    0,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append a value with its type, as in `3u8` or `true`.
+pub fn put_literal(t: Type, x: i64, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_literal(
+    Type::U8,
+    3,
+    Buffer { data: [], full: false } => Buffer { data: [51, 117, 56], full: false },
+);
+example put_literal(
+    Type::U8,
+    3,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();

@@ -1,0 +1,213 @@
+use ml_buffer::Buffer;
+use ml_json_text::Wrong;
+
+/// A walk through a JSON text, one token after the other. It checks the whole grammar of RFC 8259
+/// and keeps no values, so that a reader can go through a large file without building it up.
+///
+/// The walk takes no memory and does not call itself. It holds one bit for each array or object
+/// that is open, so there is a limit to how deep they may lie in one another.
+
+/// What stands at a place.
+#[derive(Copy)]
+pub enum Piece {
+    /// The text is malformed. `wrong` and `place` of the walk say how and where.
+    Fault,
+    /// Nothing follows the value.
+    End,
+    OpenObject,
+    CloseObject,
+    OpenArray,
+    CloseArray,
+    /// A key with its colon, and a string. `start..end` lies between the quotes.
+    Key,
+    Text,
+    /// `start..end` is the number, the word or the bracket.
+    Number,
+    True,
+    False,
+    Null,
+    /// `NaN`, `Infinity` or `-Infinity`, only when `extended` allows them.
+    Special,
+}
+
+/// What may come next.
+#[derive(Copy)]
+pub enum Place {
+    Value,
+    /// A value or `]`.
+    FirstItem,
+    /// A key or `}`.
+    FirstKey,
+    /// A key after a comma.
+    Key,
+    /// A comma or a closing bracket.
+    After,
+    /// Nothing.
+    Done,
+}
+
+/// The most levels that a walk can hold.
+pub const DEEPEST: usize = 1024;
+
+/// What a reader allows.
+#[derive(Copy)]
+pub struct Limits {
+    /// How deep arrays and objects may lie in one another, up to `DEEPEST`. A value alone has
+    /// depth 0.
+    pub depth: usize,
+    /// Whether `NaN`, `Infinity` and `-Infinity` are numbers. JSON does not have them. Python's
+    /// `json` module writes them, as far as I recall.
+    pub extended: bool,
+}
+
+/// 512 levels and nothing beyond JSON.
+pub fn limits() -> Limits
+    ensures result.depth == 512 && !result.extended;
+
+example limits() == Limits { depth: 512, extended: false };
+example limits() != Limits { depth: 512, extended: true };
+
+#[derive(Copy)]
+pub struct Walk {
+    /// Where the last token is.
+    pub start: usize,
+    pub end: usize,
+    /// Whether the last string has escapes.
+    pub escaped: bool,
+    /// Whether a fault was found, which one, and its position.
+    pub stuck: bool,
+    pub wrong: Wrong,
+    pub place: usize,
+    /// Where the next token is looked for, and what may come there.
+    pub at: usize,
+    pub expects: Place,
+    /// How many arrays and objects are open. Bit `k % 64` of entry `k / 64` is 1 when number `k`
+    /// is an object.
+    pub depth: usize,
+    pub open: [u64; 16],
+    pub limits: Limits,
+}
+
+/// A walk in good order, for examples.
+pub spec fn walking(start: usize, end: usize, at: usize, expects: Place, depth: usize) -> Walk {
+    Walk {
+        start: start,
+        end: end,
+        escaped: false,
+        stuck: false,
+        wrong: Wrong::Nothing,
+        place: 0,
+        at: at,
+        expects: expects,
+        depth: depth,
+        open: [0; 16],
+        limits: Limits { depth: 512, extended: false },
+    }
+}
+
+/// A walk that found a fault, for examples.
+pub spec fn stuck(at: usize) -> Walk {
+    Walk {
+        start: 0,
+        end: 0,
+        escaped: false,
+        stuck: true,
+        wrong: Wrong::Comma,
+        place: 0,
+        at: at,
+        expects: Place::Value,
+        depth: 0,
+        open: [0; 16],
+        limits: Limits { depth: 512, extended: false },
+    }
+}
+
+/// A walk that starts at `from`. `skipped_mark` gives the position behind a byte-order mark.
+pub fn walk(from: usize, limits: Limits) -> Walk
+    ensures result.at == from && result.depth == 0;
+
+example walk(3, Limits { depth: 512, extended: false }) == walking(3, 3, 3, Place::Value, 0);
+example walk(3, Limits { depth: 512, extended: false }) != walking(3, 3, 4, Place::Value, 0);
+
+/// The next token. After `Fault` or `End` it stays the same.
+pub fn next(w: &mut Walk, s: &[u8]) -> Piece
+    ensures old(w).stuck ==> w.at == old(w).at;
+
+example next(
+    walking(0, 0, 0, Place::Value, 0) => walking(0, 1, 1, Place::FirstItem, 1),
+    [91],
+) == Piece::OpenArray;
+example next(stuck(0) => stuck(1), [91]) != Piece::Fault;
+
+/// Go on to another value behind the end of one, for texts of several values. Whether the next one
+/// starts on a line of its own is not checked here.
+pub fn again(w: &mut Walk)
+    ensures w.at == old(w).at;
+
+example again(walking(0, 1, 1, Place::Done, 0) => walking(0, 1, 1, Place::Value, 0));
+example again(walking(0, 1, 1, Place::Done, 0) => walking(0, 1, 2, Place::Value, 0)) forbids ();
+
+/// Whether only spaces, tabs and line ends are left.
+pub fn is_over(w: &Walk, s: &[u8]) -> bool
+    ensures w.at >= s.len() ==> result;
+
+example is_over(walking(0, 1, 1, Place::Done, 0), [49, 32]) == true;
+example is_over(walking(0, 1, 2, Place::Done, 0), [49, 32]) != false;
+
+/// Go to the end of the value whose first token was `t`.
+pub fn skip(w: &mut Walk, s: &[u8], t: Piece) -> Piece
+    ensures old(w).depth == 0 ==> w.at == old(w).at;
+
+example skip(
+    walking(0, 1, 1, Place::Done, 0) => walking(0, 1, 1, Place::Done, 0),
+    [49],
+    Piece::Number,
+) == Piece::Number;
+example skip(
+    walking(0, 1, 1, Place::Done, 0) => walking(0, 1, 2, Place::Done, 0),
+    [49],
+    Piece::Number,
+) != Piece::Number;
+
+/// 3 for a text with a UTF-8 byte-order mark, and 0 otherwise.
+pub fn skipped_mark(s: &[u8]) -> usize
+    ensures result <= s.len()
+    ensures result == 0 || result == 3;
+
+example skipped_mark([239, 187, 191, 49]) == 3;
+example skipped_mark([49]) != 3;
+
+/// Whether a text starts as UTF-16 or UTF-32 does: with a byte-order mark of those, or with a zero
+/// among its first two bytes.
+pub fn is_wide(s: &[u8]) -> bool
+    ensures s.len() < 2 ==> !result;
+
+example is_wide([255, 254, 49, 0]) == true;
+example is_wide([49]) != true;
+
+/// The line and the character in it at a position, both from 1. Lines end with a line feed.
+#[derive(Copy)]
+pub struct Spot {
+    pub line: usize,
+    pub column: usize,
+}
+
+pub fn spot(s: &[u8], position: usize) -> Spot
+    ensures position == 0 ==> result.line == 1 && result.column == 1;
+
+example spot([10, 195, 169, 65], 3) == Spot { line: 2, column: 2 };
+example spot([10], 0) != Spot { line: 2, column: 1 };
+
+/// Append what is wrong as a phrase, such as `a key has no colon`, or nothing.
+pub fn describe(b: &mut Buffer, wrong: Wrong)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example describe(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    Wrong::Nothing,
+);
+example describe(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Wrong::Nothing,
+) forbids ();

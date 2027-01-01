@@ -1,0 +1,480 @@
+use ml_bits::{Bits, align, put};
+use ml_huffman::{LONGEST, capped, codes, lengths, run_extra, shorten};
+use ml_match::{Effort, Walk, WINDOW, begin, placed, scan};
+use ml_symbols::{
+    DISTANCES,
+    LENGTHS,
+    ORDER,
+    distance_base,
+    distance_extra,
+    fixed_length,
+    length_base,
+    length_extra,
+};
+use ml_vec::filled;
+
+/// Tokens of one block.
+const BLOCK: usize = 16384;
+
+/// How often each symbol occurs in a block.
+struct Counts {
+    literal: [u32; 288],
+    distance: [u32; 32],
+}
+
+/// The code lengths of a block.
+struct Lens {
+    literal: [u8; 288],
+    distance: [u8; 32],
+}
+
+/// The symbols of all lengths and distances. `near` covers the distances up to 256, and `far`
+/// the others in steps of 128.
+struct Symbols {
+    length: [u8; 256],
+    near: [u8; 256],
+    far: [u8; 256],
+}
+
+/// The statement of the code lengths at the start of a dynamic block.
+struct Header {
+    /// Symbols of the code length code, plus 32 times their extra bits.
+    runs: [u16; 320],
+    count: usize,
+    lens: [u8; 19],
+    literals: usize,
+    distances: usize,
+    lengths: usize,
+}
+
+pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>, Error> {
+    let mut out = Buffer::new();
+    append(&mut out, &data, level);
+    let v = out.finish()?;
+    if v.len() == 0 {
+        // Every stream has a final block.
+        return Err(Error::Memory);
+    }
+    Ok(v)
+}
+
+pub fn append(out: &mut Buffer, data: &[u8], level: Level) {
+    let mut bits = Bits { word: 0, count: 0 };
+    if data.len() == 0 {
+        // One final block of the fixed code that holds only the end of block, or a stored one.
+        match level {
+            Level::Stored => stored(&mut out, &mut bits, &data, true),
+            _ => put(&mut out, &mut bits, 3, 10),
+        }
+        align(&mut out, &mut bits);
+        return;
+    }
+    match level {
+        Level::Stored => stored(&mut out, &mut bits, &data, true),
+        Level::Fast => {
+            let effort = Effort { tries: 8, lazy: 0, good: 8, nice: 32 };
+            blocks(&mut out, &mut bits, &data, &effort);
+        }
+        Level::Default => {
+            let effort = Effort { tries: 128, lazy: 16, good: 8, nice: 128 };
+            blocks(&mut out, &mut bits, &data, &effort);
+        }
+    }
+    align(&mut out, &mut bits);
+}
+
+fn blocks(out: &mut Buffer, bits: &mut Bits, data: &[u8], effort: &Effort)
+    uses alloc
+    requires bits.count < 32 && data.len() > 0
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    let head = filled(WINDOW, 0u32);
+    let prev = filled(WINDOW, 0u32);
+    let tokens = filled(if data.len() < BLOCK { data.len() } else { BLOCK }, 0u32);
+    match head {
+        Ok(h) => match prev {
+            Ok(p) => match tokens {
+                Ok(t) => {
+                    let mut head = h;
+                    let mut prev = p;
+                    let mut tokens = t;
+                    each_block(
+                        &mut out,
+                        &mut bits,
+                        &data,
+                        &effort,
+                        &mut head,
+                        &mut prev,
+                        &mut tokens,
+                    );
+                    return;
+                }
+                Err(_) => {}
+            },
+            Err(_) => {}
+        },
+        Err(_) => {}
+    }
+    out.full = true;
+}
+
+fn each_block(
+    out: &mut Buffer,
+    bits: &mut Bits,
+    data: &[u8],
+    effort: &Effort,
+    head: &mut [u32],
+    prev: &mut [u32],
+    tokens: &mut [u32],
+)
+    uses alloc
+    requires bits.count < 32
+    requires head.len() == WINDOW && prev.len() == WINDOW && tokens.len() > 0
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    let symbols = symbols();
+    let mut walk = begin(&data, &mut head, &mut prev);
+    while walk.at < data.len()
+        invariant bits.count < 32
+        invariant head.len() == WINDOW && prev.len() == WINDOW && tokens.len() > 0
+        invariant placed(walk, data.len())
+        invariant out.data.len() >= old(out).data.len()
+        decreases data.len() - walk.at
+    {
+        let from: usize = walk.at;
+        let n = scan(&data, &mut walk, &mut head, &mut prev, &effort, &mut tokens);
+        let last = walk.at >= data.len();
+        block(&mut out, &mut bits, &data[from..walk.at], &tokens[0..n], &symbols, last);
+    }
+}
+
+/// Copy `data` into stored blocks of at most 65535 bytes.
+fn stored(out: &mut Buffer, bits: &mut Bits, data: &[u8], last: bool)
+    uses alloc
+    requires bits.count < 32
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    let mut at: usize = 0;
+    while data.len() - at > 65535
+        invariant at <= data.len() && bits.count < 32
+        invariant out.data.len() >= old(out).data.len()
+        decreases data.len() - at
+    {
+        piece(&mut out, &mut bits, &data[at..at + 65535], false);
+        at = at + 65535;
+    }
+    piece(&mut out, &mut bits, &data[at..data.len()], last);
+}
+
+fn piece(out: &mut Buffer, bits: &mut Bits, data: &[u8], last: bool)
+    uses alloc
+    requires bits.count < 32 && data.len() <= 65535
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    put(&mut out, &mut bits, if last { 1 } else { 0 }, 3);
+    align(&mut out, &mut bits);
+    let n: u32 = data.len() as u32;
+    put(&mut out, &mut bits, n | ((65535 - n) << 16), 32);
+    out.text(&data);
+}
+
+/// The bits that `stored` appends for `n` bytes.
+fn stored_cost(waiting: u32, n: usize) -> u64 {
+    let pieces: u64 = if n <= 65535 { 1 } else { ((n - 1) / 65535 + 1) as u64 };
+    // The first header is padded from where the stream stands, the others from a byte's start.
+    let padding: u64 = (7 - (waiting +% 2) % 8) as u64;
+    (n as u64) *% 8 +% pieces *% 40 -% 5 +% padding
+}
+
+/// Write one block in the shortest of its three forms. `tokens` spell `data`.
+fn block(
+    out: &mut Buffer,
+    bits: &mut Bits,
+    data: &[u8],
+    tokens: &[u32],
+    symbols: &Symbols,
+    last: bool,
+)
+    uses alloc
+    requires bits.count < 32
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    let counts = tally(&tokens, &symbols);
+    let mut lens = Lens { literal: [0; 288], distance: [0; 32] };
+    lengths(&counts.literal, LONGEST, &mut lens.literal);
+    lengths(&counts.distance, LONGEST, &mut lens.distance);
+    let header = header(&lens);
+    let dynamic = header_cost(&header) +% body_cost(&counts, &lens);
+    let plain = fixed_lens();
+    let fixed = body_cost(&counts, &plain);
+    let copy = stored_cost(bits.count, data.len());
+    let final_bit: u32 = if last { 1 } else { 0 };
+    if copy <= fixed +% 3 && copy <= dynamic +% 3 {
+        stored(&mut out, &mut bits, &data, last);
+    } else if fixed <= dynamic {
+        put(&mut out, &mut bits, final_bit + 2, 3);
+        body(&mut out, &mut bits, &tokens, &plain, &symbols);
+    } else {
+        put(&mut out, &mut bits, final_bit + 4, 3);
+        state(&mut out, &mut bits, &header);
+        body(&mut out, &mut bits, &tokens, &lens, &symbols);
+    }
+}
+
+// Symbols
+
+fn symbols() -> Symbols {
+    let mut all = Symbols { length: [0; 256], near: [0; 256], far: [0; 256] };
+    for s in 0..LENGTHS {
+        // Length symbol 28 comes last and takes the place that symbol 27 gave to length 258.
+        mark(&mut all.length, length_base(s) - 3, length_extra(s), s as u8);
+    }
+    for s in 0..DISTANCES {
+        let first: u32 = distance_base(s) - 1;
+        let extra = distance_extra(s);
+        if extra < 7 {
+            mark(&mut all.near, first, extra, s as u8);
+        } else {
+            mark(&mut all.far, first >> 7, extra - 7, s as u8);
+        }
+    }
+    all
+}
+
+/// Set the `2^extra` entries from `first` on to `s`.
+fn mark(table: &mut [u8; 256], first: u32, extra: u32, s: u8)
+    requires extra <= 7 && first <= 32767
+{
+    let n: u32 = 1 << extra;
+    for k in 0..n {
+        let at: usize = (first + k) as usize;
+        if at < 256 {
+            table[at] = s;
+        }
+    }
+}
+
+/// The position of a match token's length symbol, from 0 to 28.
+fn length_of(token: u32, symbols: &Symbols) -> usize
+    ensures result < LENGTHS
+{
+    let s: usize = symbols.length[(token & 255) as usize] as usize;
+    if s < LENGTHS { s } else { 0 }
+}
+
+/// The distance symbol of a match token.
+fn distance_of(token: u32, symbols: &Symbols) -> usize
+    ensures result < DISTANCES
+{
+    let d: u32 = (token >> 16) -% 1;
+    let s: usize = if d < 256 {
+        symbols.near[(d & 255) as usize] as usize
+    } else {
+        symbols.far[((d >> 7) & 255) as usize] as usize
+    };
+    if s < DISTANCES { s } else { 0 }
+}
+
+fn tally(tokens: &[u32], symbols: &Symbols) -> Counts {
+    let mut c = Counts { literal: [0; 288], distance: [0; 32] };
+    for i in 0..tokens.len() {
+        let t: u32 = tokens[i];
+        if t < 256 {
+            let s: usize = (t & 255) as usize;
+            c.literal[s] = c.literal[s] +% 1;
+        } else {
+            let s: usize = 257 + length_of(t, &symbols);
+            c.literal[s] = c.literal[s] +% 1;
+            let d = distance_of(t, &symbols);
+            c.distance[d] = c.distance[d] +% 1;
+        }
+    }
+    c.literal[256] = 1;
+    c
+}
+
+fn fixed_lens() -> Lens
+    ensures capped(result.literal@, 15) && capped(result.distance@, 15)
+{
+    let mut lens = Lens { literal: [0; 288], distance: [5; 32] };
+    for s in 0..288usize
+        invariant capped(lens.literal@, 15) && capped(lens.distance@, 15)
+    {
+        lens.literal[s] = fixed_length(s);
+    }
+    lens
+}
+
+/// The bits of all tokens and the end of block under the codes `lens`.
+fn body_cost(counts: &Counts, lens: &Lens) -> u64 {
+    let mut n: u64 = 0;
+    for s in 0..288usize {
+        let extra: u32 = if s >= 257 && s < 286 { length_extra(s - 257) } else { 0 };
+        n = n +% (counts.literal[s] as u64) *% ((lens.literal[s] as u64) +% (extra as u64));
+    }
+    for s in 0..DISTANCES {
+        let extra = distance_extra(s);
+        n = n +% (counts.distance[s] as u64) *% ((lens.distance[s] as u64) +% (extra as u64));
+    }
+    n
+}
+
+/// Write the tokens and the end of block.
+fn body(out: &mut Buffer, bits: &mut Bits, tokens: &[u32], lens: &Lens, symbols: &Symbols)
+    uses alloc
+    requires bits.count < 32 && capped(lens.literal@, 15) && capped(lens.distance@, 15)
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    let mut literal: [u32; 288] = [0; 288];
+    codes(&lens.literal, &mut literal);
+    let mut distance: [u32; 32] = [0; 32];
+    codes(&lens.distance, &mut distance);
+    for i in 0..tokens.len()
+        invariant bits.count < 32
+        invariant out.data.len() >= old(out).data.len()
+    {
+        let t: u32 = tokens[i];
+        if t < 256 {
+            coded(&mut out, &mut bits, literal[(t & 255) as usize], 0, 0);
+        } else {
+            let s = length_of(t, &symbols);
+            let more: u32 = ((t & 255) +% 3) -% length_base(s);
+            coded(&mut out, &mut bits, literal[257 + s], more, length_extra(s));
+            let d = distance_of(t, &symbols);
+            let more: u32 = (t >> 16) -% distance_base(d);
+            coded(&mut out, &mut bits, distance[d], more, distance_extra(d));
+        }
+    }
+    coded(&mut out, &mut bits, literal[256], 0, 0);
+}
+
+/// Write a symbol from its entry in a table of `codes`, and `extra` bits behind it.
+fn coded(out: &mut Buffer, bits: &mut Bits, entry: u32, more: u32, extra: u32)
+    uses alloc
+    requires bits.count < 32 && extra <= 13
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    // Lengths are at most 15, so the mask changes nothing. It gives the checker the bound.
+    let n: u32 = (entry >> 16) & 15;
+    put(&mut out, &mut bits, (entry & 65535) | (more <<% n), n + extra);
+}
+
+// The header of a dynamic block
+
+fn header(lens: &Lens) -> Header
+    ensures result.count <= 320 && result.lengths <= 19
+    ensures 257 <= result.literals && result.literals <= 288
+    ensures 1 <= result.distances && result.distances <= 32
+    ensures capped(result.lens@, 7)
+{
+    let literals = used(&lens.literal, 257);
+    let distances = used(&lens.distance, 1);
+    let mut all: [u8; 320] = [0; 320];
+    copy_to(&mut all, 0, &lens.literal, literals);
+    copy_to(&mut all, literals, &lens.distance, distances);
+    let mut runs: [u16; 320] = [0; 320];
+    let count = shorten(&all[0..literals + distances], &mut runs[0..literals + distances]);
+    let mut counts: [u32; 19] = [0; 19];
+    for i in 0..count {
+        let s: usize = (runs[i] & 31) as usize;
+        if s < 19 {
+            counts[s] = counts[s] +% 1;
+        }
+    }
+    let mut own: [u8; 19] = [0; 19];
+    lengths(&counts, 7, &mut own);
+    let mut n: usize = 4;
+    for i in 4..19usize
+        invariant n <= i
+    {
+        let s: usize = ORDER[i] as usize;
+        if s < 19 && own[s] > 0 {
+            n = i + 1;
+        }
+    }
+    Header {
+        runs: runs,
+        count: count,
+        lens: own,
+        literals: literals,
+        distances: distances,
+        lengths: n,
+    }
+}
+
+/// The length of `lens` without the zeros at its end, but at least `least`.
+fn used(lens: &[u8], least: usize) -> usize
+    requires least <= lens.len()
+    ensures least <= result && result <= lens.len()
+{
+    let mut n: usize = least;
+    for i in least..lens.len()
+        invariant least <= n && n <= i
+    {
+        if lens[i] > 0 {
+            n = i + 1;
+        }
+    }
+    n
+}
+
+/// Copy the first `n` bytes of `from` to `out[at..]`.
+fn copy_to(out: &mut [u8], at: usize, from: &[u8], n: usize)
+    requires at + n <= out.len() && n <= from.len()
+{
+    for i in 0..n {
+        out[at + i] = from[i];
+    }
+}
+
+fn header_cost(h: &Header) -> u64
+    requires h.count <= 320
+{
+    let mut n: u64 = 14 +% (h.lengths as u64) *% 3;
+    for i in 0..h.count {
+        let s: u32 = (h.runs[i] & 31) as u32;
+        if s < 19 {
+            n = n +% (h.lens[s as usize] as u64) +% (run_extra(s) as u64);
+        }
+    }
+    n
+}
+
+/// Write the header.
+fn state(out: &mut Buffer, bits: &mut Bits, h: &Header)
+    uses alloc
+    requires bits.count < 32 && h.count <= 320 && h.lengths <= 19
+    requires 257 <= h.literals && h.literals <= 288 && 1 <= h.distances && h.distances <= 32
+    requires capped(h.lens@, 7)
+    ensures bits.count < 32
+    ensures out.data.len() >= old(out).data.len()
+{
+    put(&mut out, &mut bits, (h.literals - 257) as u32, 5);
+    put(&mut out, &mut bits, (h.distances - 1) as u32, 5);
+    put(&mut out, &mut bits, (h.lengths as u32) -% 4, 4);
+    for i in 0..h.lengths
+        invariant bits.count < 32
+        invariant out.data.len() >= old(out).data.len()
+    {
+        let s: usize = ORDER[i] as usize;
+        put(&mut out, &mut bits, if s < 19 { h.lens[s] as u32 } else { 0 }, 3);
+    }
+    let mut table: [u32; 19] = [0; 19];
+    codes(&h.lens, &mut table);
+    for i in 0..h.count
+        invariant bits.count < 32
+        invariant out.data.len() >= old(out).data.len()
+    {
+        let s: u32 = (h.runs[i] & 31) as u32;
+        if s < 19 {
+            coded(&mut out, &mut bits, table[s as usize], (h.runs[i] >> 5) as u32, run_extra(s));
+        }
+    }
+}

@@ -1,0 +1,65 @@
+use ml_error::Error;
+use ml_fit_result::Fit;
+use ml_infer::Test;
+
+/// Whether numbers can come from the family that was fitted to them.
+///
+/// ```
+/// let s = exact(&xs)?;
+/// let f = fit(Family::Gamma, &s, options())?;
+/// let g = fitness(&f, &xs, plan())?;    // g.anderson.p_value
+/// ```
+///
+/// The parameters come from the same numbers, so the fitted distribution lies closer to them than
+/// the true one, and the usual tables of these statistics give probabilities that are much too
+/// large. The probabilities here come from a parametric bootstrap instead: `draws` samples of the
+/// same size are drawn from the fitted distribution, the family is fitted to each of them, and the
+/// probability is the share of the samples whose statistic is at least as large,
+/// `(1 + larger) / (1 + draws)`. `reference` of the tests is `Simulated`.
+///
+/// A small probability speaks against the family. A large one does not prove it: a small sample
+/// fits many families.
+
+pub struct Fitness {
+    /// The effect of the first is the statistic itself, the largest distance.
+    pub kolmogorov: Test,
+    pub cramer: Test,
+    pub anderson: Test,
+    /// How many samples the probabilities come from.
+    pub draws: usize,
+    /// How many more samples were drawn whose own fit has no estimates. They are left out.
+    pub failed: usize,
+}
+
+#[derive(Copy)]
+pub struct Plan {
+    pub draws: usize,
+    /// The same seed gives the same probabilities.
+    pub seed: u64,
+    /// The most steps of the search in each fit.
+    pub most_steps: usize,
+}
+
+/// 999 samples, the seed 1 and 200 steps.
+pub fn plan() -> Plan
+    ensures result.draws == 999;
+
+example plan() == Plan { draws: 999, seed: 1, most_steps: 200 };
+example plan() != Plan { draws: 99, seed: 1, most_steps: 200 };
+
+/// The three tests for a fit `f` of `ml_fit` to the finite numbers `xs`, all seen, with equal
+/// weights and without a truncated range.
+///
+/// The tests of Cramer and von Mises and of Anderson and Darling are for continuous families. For
+/// counts their numbers are NaN. So are those of Anderson and Darling for the uniform and the
+/// Pareto distribution: an estimated end of their range is an observation, where the fitted
+/// probability is 0 or 1, and the statistic is infinite for every sample.
+///
+/// `Error::Domain` for no numbers, a NaN or an infinity, no draws, and for a fit without estimates
+/// or with another number of observations.
+pub fn fitness(f: &Fit, xs: &[f64], p: Plan) -> Result<Fitness, Error>
+    uses alloc;
+
+/// `n` random numbers from the distribution of a fit, by the quantiles of uniform numbers.
+pub fn drawn(f: &Fit, n: usize, seed: u64) -> Result<Vec<f64>, Error>
+    uses alloc;

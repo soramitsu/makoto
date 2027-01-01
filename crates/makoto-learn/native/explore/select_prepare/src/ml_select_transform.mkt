@@ -1,0 +1,145 @@
+use ml_matrix::is_valid;
+use ml_real::{from_order_key, order_key};
+use ml_sort::sort;
+use ml_vec::{filled, push, row_fits, within};
+
+/// The size of an infinity.
+const UNBOUNDED: f64 = 1.0 / 0.0;
+
+pub fn are_rows(rows: &[usize], count: usize) -> bool {
+    for i in 0..rows.len()
+        invariant forall |k in 0..i| rows[k] < count
+    {
+        if rows[i] >= count {
+            return false;
+        }
+    }
+    true
+}
+
+/// Take the values of a row into account. False when one is infinite.
+fn widen(x: &[f64], least: &mut [f64], greatest: &mut [f64], present: &mut [u64]) -> bool
+    ensures least.len() == old(least).len() && greatest.len() == old(greatest).len()
+    ensures present.len() == old(present).len()
+{
+    let n = x.len();
+    if least.len() != n || greatest.len() != n || present.len() != n {
+        return false;
+    }
+    let mut finite = true;
+    for j in 0..n
+        invariant least.len() == n && greatest.len() == n && present.len() == n
+        invariant n == x.len()
+    {
+        let v = x[j];
+        // Both comparisons are false for a NaN.
+        least[j] = if v < least[j] { v } else { least[j] };
+        greatest[j] = if v > greatest[j] { v } else { greatest[j] };
+        present[j] = if v == v { present[j] +% 1 } else { present[j] };
+        if v == UNBOUNDED || v == -UNBOUNDED {
+            finite = false;
+        }
+    }
+    finite
+}
+
+fn widen_all(
+    x: &Matrix,
+    rows: &[usize],
+    least: &mut [f64],
+    greatest: &mut [f64],
+    present: &mut [u64],
+) -> bool
+    requires ml_matrix::valid(x) && within(rows@, x.rows as int)
+{
+    let mut finite = true;
+    let cols: usize = x.cols;
+    for k in 0..rows.len()
+        invariant x.data.len() == x.rows * cols && within(rows@, x.rows as int)
+    {
+        let i: usize = rows[k];
+        proof {
+            row_fits(i as int, x.rows as int, cols as int);
+        }
+        let good = widen(
+            &x.data[i * cols..i * cols + cols],
+            &mut least,
+            &mut greatest,
+            &mut present,
+        );
+        if !good {
+            finite = false;
+        }
+    }
+    finite
+}
+
+/// NaN for the extents of a column without values.
+fn blank(least: &mut [f64], greatest: &mut [f64], present: &[u64]) {
+    for j in 0..least.len() {
+        if j < present.len() && j < greatest.len() && present[j] == 0 {
+            least[j] = 0.0 / 0.0;
+            greatest[j] = 0.0 / 0.0;
+        }
+    }
+}
+
+fn gathered(x: &Matrix, rows: &[usize]) -> Result<Extents, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if !are_rows(&rows, x.rows) {
+        return Err(Error::Domain);
+    }
+    let mut least = filled(x.cols, UNBOUNDED)?;
+    let mut greatest = filled(x.cols, -UNBOUNDED)?;
+    let mut present = filled(x.cols, 0u64)?;
+    let finite = widen_all(&x, &rows, &mut least, &mut greatest, &mut present);
+    if !finite {
+        return Err(Error::Domain);
+    }
+    blank(&mut least, &mut greatest, &present);
+    Ok(Extents { least: least, greatest: greatest, present: present })
+}
+
+pub fn extents(x: &Matrix, rows: &[usize]) -> Result<Extents, Error> {
+    let e = gathered(&x, &rows)?;
+    // The test proves the contract. It cannot fail.
+    if e.least.len() == x.cols && e.greatest.len() == x.cols && e.present.len() == x.cols {
+        return Ok(e);
+    }
+    Err(Error::Shape)
+}
+
+pub fn sorted_values(x: &Matrix, rows: &[usize], j: usize) -> Result<Vec<f64>, Error> {
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..rows.len() {
+        match ml_matrix::get(&x, rows[k], j) {
+            None => {
+                return Err(Error::Domain);
+            }
+            Some(v) => {
+                if v == UNBOUNDED || v == -UNBOUNDED {
+                    return Err(Error::Domain);
+                }
+                if v == v {
+                    push(&mut keys, order_key(v))?;
+                }
+            }
+        }
+    }
+    sort(&mut keys)?;
+    let mut out = filled(keys.len(), 0.0)?;
+    read_keys(&keys, &mut out);
+    Ok(out)
+}
+
+fn read_keys(keys: &[i64], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < keys.len() {
+            out[i] = from_order_key(keys[i]);
+        }
+    }
+}

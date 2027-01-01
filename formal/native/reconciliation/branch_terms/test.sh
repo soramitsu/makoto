@@ -105,7 +105,14 @@ if [ -n "${MAKOTO_TEST_SAIL_SOURCE:-}" ] && [ -n "${MAKOTO_TEST_SAIL_SNAPSHOT:-}
     "$snap" model model "$tmp"
     "$bin" pairs "$MAKOTO_TEST_SAIL_SOURCE" armv9.c >binding
     "$bin" fresh "$schedule" binding >requests
-    "${PYTHON:-python3.12}" -OB "$here/../execute_bodies.py" --states requests >states
+    evaluator=${BODY_EXECUTION:-}
+    if [ -z "$evaluator" ]; then
+        mkdir evaluator
+        cp -R "$here/../body_execution/src" "$here/../body_execution/Kamotsu.toml" evaluator/
+        "${KAMOTSU:-kamotsu}" --package "$tmp/evaluator" build >&2
+        evaluator=$tmp/evaluator/target/debug/body_execution
+    fi
+    sh "$here/../body_execution/run.sh" "$evaluator" states requests >states
     "$bin" project "$schedule" states >report
     jq -acS '.[0]' report >modules
     jq -acS '.[1] | del(.z3)' report >metadata

@@ -17,7 +17,8 @@ case $(uname -s) in
     MINGW*|MSYS*|CYGWIN*) export CC="${CC:-$root/toolchain/host/windows/cc}" MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict" ;;
 esac
 parts="host syntax certify core image validate interp front obligations nativeproof nativesearch prove stage rejected
-    release archive recipe cgen harness lint sources publish wasm lean table speed compat"
+    release archive recipe cgen harness lint sources publish wasm lean table speed compat
+    contract_model equivalence equivalence_lean"
 compiler=${1:-$root/target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 case $compiler in /*) ;; [A-Za-z]:[/\\]*) compiler=$(cygpath -u -- "$compiler") ;; *) compiler=$PWD/$compiler ;; esac
@@ -54,7 +55,7 @@ run() {
 }
 part() {
     if run "$1" > "$logs/$1" 2>&1; then
-        grep -E 'SKIPPED|NOT RUN|not run' "$logs/$1" || :
+        grep -E 'SKIPPED|NOT RUN|NOT COMPARED|not run' "$logs/$1" || :
         echo "$1: passed"
     else
         cat "$logs/$1" >&2

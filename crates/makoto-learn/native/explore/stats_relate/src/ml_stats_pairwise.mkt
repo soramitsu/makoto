@@ -1,0 +1,303 @@
+use ml_matrix::column;
+use ml_real::NAN;
+use ml_stats::present;
+use ml_stats_kendall::{dense_ranks, kendall_of_ranks};
+use ml_stats_order::order;
+use ml_stats_pearson::coefficient;
+use ml_stats_products::put_twice;
+use ml_stats_sums::{ZERO, collect, settled};
+use ml_sum::two_product;
+use ml_vec::{extend, filled, push, row_fits};
+
+/// For every column the dense rank of each row, 0 for a missing value, and the rows with a value
+/// in increasing order of it. `starts[j]` is where the rows of column `j` begin.
+struct Sorted {
+    ranks: Vec<u32>,
+    orders: Vec<usize>,
+    starts: Vec<usize>,
+}
+
+/// Ranks of the present values, put at their rows.
+fn spread(v: &[f64], ranks: &[u32], out: &mut [u32])
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = 0;
+    for i in 0..v.len() {
+        if v[i] == v[i] && at < ranks.len() {
+            if i < out.len() {
+                out[i] = ranks[at];
+            }
+            at = at + 1;
+        }
+    }
+}
+
+/// The rows of the present values, visited in the given order.
+fn rows_of(v: &[f64], order: &[usize], out: &mut Vec<usize>) -> Result<(), Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..v.len() {
+        if v[i] == v[i] {
+            push(&mut rows, i)?;
+        }
+    }
+    for i in 0..order.len() {
+        if order[i] < rows.len() {
+            push(&mut out, rows[order[i]])?;
+        }
+    }
+    Ok(())
+}
+
+fn sort_columns(m: &Matrix) -> Result<Sorted, Error>
+    uses alloc
+{
+    let mut s = Sorted { ranks: vec_new(), orders: vec_new(), starts: vec_new() };
+    for j in 0..m.cols {
+        let v = column(&m, j)?;
+        push(&mut s.starts, s.orders.len())?;
+        let mut ranks = filled(m.rows, 0u32)?;
+        let p = present(&v)?;
+        if p.used > 0 {
+            let r = dense_ranks(&p.values)?;
+            spread(&v, &r, &mut ranks);
+            let o = order(&p.values)?;
+            rows_of(&v, &o, &mut s.orders)?;
+        }
+        extend(&mut s.ranks, &ranks)?;
+    }
+    push(&mut s.starts, s.orders.len())?;
+    Ok(s)
+}
+
+/// Copy the rows of `order` that `other` has a value for, and return their number.
+fn keep(order: &[usize], other: &[u32], out: &mut [usize]) -> usize
+    ensures out.len() == old(out).len()
+    ensures result <= out.len()
+{
+    let mut n: usize = 0;
+    for i in 0..order.len()
+        invariant n <= out.len()
+        invariant out.len() == old(out).len()
+    {
+        let row = order[i];
+        if row < other.len() && n < out.len() {
+            // The row is overwritten when it does not count, which needs no branch.
+            out[n] = row;
+            if other[row] != 0 {
+                n = n + 1;
+            }
+        }
+    }
+    n
+}
+
+/// Twice the difference of each average rank from the mean rank, for the rows of `visit`, which
+/// goes through equal ranks one after the other.
+fn centre_ranks(visit: &[usize], ranks: &[u32], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let n = visit.len();
+    let mut from: usize = 0;
+    while from < n
+        invariant from <= n
+        invariant out.len() == old(out).len()
+        decreases n - from
+    {
+        let end = run_end(&visit, &ranks, from);
+        // Twice the mean of the places `from + 1` to `end`, less `n + 1`.
+        let twice = (from +% 1 +% end) as% f64 - (n +% 1) as% f64;
+        for i in from..end {
+            let row = visit[i];
+            if row < out.len() {
+                out[row] = twice;
+            }
+        }
+        from = end;
+    }
+}
+
+fn run_end(visit: &[usize], ranks: &[u32], from: usize) -> usize
+    requires from < visit.len()
+    ensures from < result && result <= visit.len()
+{
+    let mut end = from + 1;
+    let start = visit[from];
+    if start >= ranks.len() {
+        return end;
+    }
+    let rank = ranks[start];
+    while end < visit.len() && visit[end] < ranks.len() && ranks[visit[end]] == rank
+        invariant from < end && end <= visit.len()
+        decreases visit.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// Pearson's coefficient of centred ranks. The sums are exact.
+fn of_ranks(visit: &[usize], a: &[f64], b: &[f64]) -> f64 {
+    let mut xx = ZERO;
+    let mut yy = ZERO;
+    let mut xy = ZERO;
+    for i in 0..visit.len() {
+        let row = visit[i];
+        if row < a.len() && row < b.len() {
+            let x = a[row];
+            let y = b[row];
+            collect(&mut xx, two_product(x, x));
+            collect(&mut yy, two_product(y, y));
+            collect(&mut xy, two_product(x, y));
+        }
+    }
+    if xx.hi == 0.0 || yy.hi == 0.0 {
+        return NAN;
+    }
+    coefficient(settled(xy), settled(xx), settled(yy)) + 0.0
+}
+
+/// Storage for one pair of columns.
+struct Work {
+    first: Vec<usize>,
+    second: Vec<usize>,
+    a: Vec<f64>,
+    b: Vec<f64>,
+    ranks: Vec<u32>,
+    spare: Vec<u32>,
+}
+
+/// The coefficient of two columns and the number of observations with both values.
+struct Counted {
+    value: f64,
+    used: usize,
+}
+
+/// One pair of columns, each given by its order and its ranks.
+fn pair(
+    first: &[usize],
+    first_ranks: &[u32],
+    second: &[usize],
+    second_ranks: &[u32],
+    kendall: bool,
+    w: &mut Work,
+) -> Counted {
+    let n = keep(&first, &second_ranks, &mut w.first);
+    if n > w.first.len() {
+        return Counted { value: NAN, used: 0 };
+    }
+    if kendall {
+        if n > w.ranks.len() || n > w.spare.len() {
+            return Counted { value: NAN, used: 0 };
+        }
+        let k = kendall_of_ranks(
+            &w.first[0..n],
+            &first_ranks,
+            &second_ranks,
+            &mut w.ranks[0..n],
+            &mut w.spare[0..n],
+        );
+        return Counted { value: k.tau, used: n };
+    }
+    let m = keep(&second, &first_ranks, &mut w.second);
+    if m != n || n > w.second.len() {
+        return Counted { value: NAN, used: 0 };
+    }
+    centre_ranks(&w.first[0..n], &first_ranks, &mut w.a);
+    centre_ranks(&w.second[0..n], &second_ranks, &mut w.b);
+    // In the order of the rows, which is that of the memory.
+    Counted { value: of_ranks(&w.first[0..n], &w.a, &w.b), used: n }
+}
+
+pub fn rank_correlations(m: &Matrix, kendall: bool, v: &mut [f64], counts: &mut [usize]) -> Result<
+    (),
+    Error,
+> {
+    let n = m.rows;
+    let s = sort_columns(&m)?;
+    let first = filled(n, 0usize)?;
+    let second = filled(n, 0usize)?;
+    let a = filled(n, 0.0)?;
+    let b = filled(n, 0.0)?;
+    let ranks = filled(n, 0u32)?;
+    let spare = filled(n, 0u32)?;
+    let mut w = Work { first: first, second: second, a: a, b: b, ranks: ranks, spare: spare };
+    match ml_vec::product(m.cols, n) {
+        Some(size) => {
+            if s.ranks.len() == size {
+                fill(&s, m.cols, n, kendall, &mut w, &mut v, &mut counts);
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Set elements `(j, k)` and `(k, j)` of the table of counts.
+fn note_count(counts: &mut [usize], cols: usize, j: usize, k: usize, used: usize)
+    ensures counts.len() == old(counts).len()
+{
+    let a = j *% cols +% k;
+    let b = k *% cols +% j;
+    if a < counts.len() && b < counts.len() {
+        counts[a] = used;
+        counts[b] = used;
+    }
+}
+
+/// Every element on and below the diagonal, and its mirror image.
+fn fill(
+    s: &Sorted,
+    cols: usize,
+    n: usize,
+    kendall: bool,
+    w: &mut Work,
+    v: &mut [f64],
+    counts: &mut [usize],
+)
+    requires v.len() == cols * cols && s.ranks.len() == cols * n
+    ensures v.len() == old(v).len()
+    ensures counts.len() == old(counts).len()
+{
+    for j in 0..cols {
+        for k in 0..j + 1 {
+            proof {
+                row_fits(j as int, cols as int, n as int);
+                row_fits(k as int, cols as int, n as int);
+            }
+            let x = span(&s, k);
+            let y = span(&s, j);
+            let c = pair(
+                &s.orders[x.from..x.end],
+                &s.ranks[k * n..k * n + n],
+                &s.orders[y.from..y.end],
+                &s.ranks[j * n..j * n + n],
+                kendall,
+                &mut w,
+            );
+            put_twice(&mut v, cols, j, k, c.value);
+            note_count(&mut counts, cols, j, k, c.used);
+        }
+    }
+}
+
+/// The part of `Sorted.orders` for a column.
+#[derive(Copy)]
+struct Span {
+    from: usize,
+    end: usize,
+}
+
+fn span(s: &Sorted, j: usize) -> Span
+    ensures result.from <= result.end && result.end <= s.orders.len()
+{
+    if j < s.starts.len() && j + 1 < s.starts.len() {
+        let from = s.starts[j];
+        let end = s.starts[j + 1];
+        if from <= end && end <= s.orders.len() {
+            return Span { from: from, end: end };
+        }
+    }
+    Span { from: 0, end: 0 }
+}

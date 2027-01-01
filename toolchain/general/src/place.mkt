@@ -1,0 +1,267 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+use agree::type_of;
+
+// Parts of values: fields, tuple elements, positions, ranges, payloads, and
+// the borrows that lend them.
+
+// The value whose parts an expression names. A specification does not see
+// the box around a payload.
+fn whole(m: &[usize], n: usize, logic: bool) -> usize {
+    let at: usize = types::base(&m, type_of(&m, n));
+    if logic && get(&m, at, types::TAG) == types::BOX { return types::base(&m, get(&m, at, types::A)); }
+    return at;
+}
+
+// The member with a name in a record or in a variant with named fields.
+pub fn member(m: &[usize], first: usize, name: usize) -> usize {
+    let mut node: usize = first;
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if tree::kind(&m, node) == tree::MEMBER && get(&m, node, tree::B) == name { return node; }
+        node = tree::next(&m, node);
+    }
+    return 0;
+}
+
+// Whether the current module may name a field of an item.
+pub fn visible(m: &[usize], item: usize, field: usize) -> bool {
+    return get(&m, field, tree::A) == 1 || get(&m, item, names::MODULE) == global(&m, arena::HOME);
+}
+
+pub fn field(m: &mut Vec<usize>, n: usize) {
+    let logic: bool = mode::logic(&m, n);
+    let t: usize = whole(&m, tree::first(&m, n), logic);
+    let item: usize = get(&m, t, types::A);
+    if get(&m, t, types::TAG) != types::DATA || get(&m, item, names::KIND) != tree::STRUCT { blame(&mut m, faults::NEEDS_FIELDS, n); return; }
+    let members: usize = tree::second(&m, get(&m, item, names::NODE));
+    let found: usize = member(&m, members, get(&m, n, tree::A));
+    if found == 0 { blame(&mut m, faults::NEEDS_FIELDS, n); return; }
+    if !visible(&m, item, found) { blame(&mut m, faults::PRIVATE, n); }
+    let part1: usize = get(&m, t, types::B);
+    let pairs: usize = scope::bindings(&mut m, item, part1);
+    let declared: usize = facts::member_type(&m, found);
+    let result_type: usize = types::substitute(&mut m, declared, pairs, 4096);
+    put(&mut m, n, tree::INFO, found);
+    put(&mut m, n, tree::TYPE, result_type);
+}
+
+// The type at a position of a list of types, or zero.
+pub fn nth(m: &[usize], list: usize, position: usize) -> usize {
+    let mut at: usize = list;
+    let mut rest: usize = position;
+    while rest > 0
+        decreases rest
+    {
+        rest = rest - 1;
+        at = get(&m, at, types::B);
+    }
+    return get(&m, at, types::A);
+}
+
+pub fn element(m: &mut Vec<usize>, n: usize) {
+    let logic: bool = mode::logic(&m, n);
+    let t: usize = whole(&m, tree::first(&m, n), logic);
+    let record: usize = get(&m, get(&m, n, tree::A), scanner::NAME);
+    let position: u128 = literal::value(&m, record);
+    if get(&m, t, types::TAG) != types::TUPLE || position > 65535 || get(&m, record, literal::SUFFIX) != 0 { blame(&mut m, faults::NEEDS_FIELDS, n); return; }
+    let found: usize = nth(&m, get(&m, t, types::A), position as% usize);
+    if found == 0 { blame(&mut m, faults::NEEDS_FIELDS, n); }
+    put(&mut m, n, tree::INFO, position as% usize);
+    put(&mut m, n, tree::TYPE, found);
+}
+
+pub fn elements(m: &[usize], t: usize) -> usize {
+    let at: usize = types::base(&m, t);
+    let tag: usize = get(&m, at, types::TAG);
+    if tag >= types::ARRAY && tag <= types::SEQ { return get(&m, at, types::A); }
+    return 0;
+}
+
+// The same with the bytes of a text.
+pub fn parts(m: &mut Vec<usize>, t: usize) -> usize {
+    if types::base_tag(&m, t) == types::STR { return types::scalar(&mut m, types::U8); }
+    return elements(&m, t);
+}
+
+// Whether a place belongs to a constant.
+pub fn fixed(m: &[usize], place: usize) -> bool {
+    let mut at: usize = place;
+    let mut fuel: usize = 256;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = tree::kind(&m, at);
+        if kind == tree::NAME { return get(&m, at, tree::SORT) == meaning::CONSTANT; }
+        if kind != tree::FIELD && kind != tree::ELEMENT && kind != tree::INDEX && kind != tree::SLICE { return false; }
+        at = tree::first(&m, at);
+    }
+    return false;
+}
+
+fn position(m: &mut Vec<usize>, n: usize, logic: bool) uses alloc {
+    if tree::kind(&m, n) == tree::NOTHING { return; }
+    if !logic { agree::want_scalar(&mut m, n, types::USIZE); return; }
+    if !types::whole(&m, type_of(&m, n)) { blame(&mut m, faults::MISMATCH, n); }
+}
+
+pub fn index(m: &mut Vec<usize>, n: usize) {
+    let logic: bool = mode::logic(&m, n);
+    let base: usize = tree::first(&m, n);
+    let all: usize = whole(&m, base, logic);
+    let found: usize = parts(&mut m, all);
+    let at: usize = tree::next(&m, base);
+    if found == 0 { blame(&mut m, faults::OPERAND, n); }
+    position(&mut m, at, logic);
+    put(&mut m, n, tree::TYPE, found);
+}
+
+// `a[b..c]` can be lent in executable code, and nothing else.
+pub fn range(m: &mut Vec<usize>, n: usize) {
+    let logic: bool = mode::logic(&m, n);
+    let base: usize = tree::first(&m, n);
+    let all: usize = whole(&m, base, logic);
+    let found: usize = parts(&mut m, all);
+    let from: usize = tree::next(&m, base);
+    let to: usize = tree::next(&m, from);
+    if found == 0 { blame(&mut m, faults::OPERAND, n); }
+    let above: usize = tree::kind(&m, tree::up(&m, n));
+    if !logic && above != tree::BORROW { blame(&mut m, if above == tree::FOR { faults::UNSUPPORTED } else { faults::BORROWED }, n); }
+    position(&mut m, from, logic);
+    position(&mut m, to, logic);
+    let t: usize = types::make(&mut m, if logic { types::SEQ } else { types::SLICE }, found, 0);
+    put(&mut m, n, tree::TYPE, t);
+}
+
+// `*b` is the payload of a box, and `*r` of a reference parameter is `r`.
+pub fn payload(m: &mut [usize], n: usize) {
+    let inner: usize = tree::first(&m, n);
+    let t: usize = types::base(&m, type_of(&m, inner));
+    let bound: usize = get(&m, inner, tree::D);
+    let refers: bool = get(&m, inner, tree::SORT) == meaning::LOCAL && local::has(&m, bound, local::SHARED | local::UNIQUE);
+    if get(&m, t, types::TAG) == types::BOX {
+        let content: usize = get(&m, t, types::A);
+        put(&mut m, n, tree::TYPE, content);
+        return;
+    }
+    if tree::kind(&m, inner) != tree::NAME || !refers || !mode::logic(&m, n) { blame(&mut m, faults::OPERAND, n); }
+    let part1: usize = type_of(&m, inner);
+    put(&mut m, n, tree::TYPE, part1);
+}
+
+// The variable at the root of a place, or zero when the expression is none.
+pub fn root(m: &[usize], place: usize) -> usize {
+    let mut at: usize = place;
+    let mut fuel: usize = 256;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = tree::kind(&m, at);
+        if kind == tree::NAME {
+            if get(&m, at, tree::SORT) == meaning::LOCAL { return get(&m, at, tree::D); }
+            return 0;
+        }
+        if kind != tree::FIELD && kind != tree::ELEMENT && kind != tree::INDEX && kind != tree::SLICE && kind != tree::DEREF { return 0; }
+        at = tree::first(&m, at);
+    }
+    return 0;
+}
+
+// Whether a variable, or the place that it is another name for, may be
+// written.
+pub fn writable(m: &[usize], variable: usize) -> bool {
+    let mut at: usize = variable;
+    let mut fuel: usize = 256;
+    while at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if local::has(&m, at, local::FROZEN) { return false; }
+        if local::has(&m, at, local::MUTABLE | local::UNIQUE) { return true; }
+        if !local::has(&m, at, local::ALIAS) { return false; }
+        at = root(&m, get(&m, at, local::SOURCE));
+    }
+    return false;
+}
+
+// `&mut scratch_bytes(n)` lends storage that lives as long as the call.
+pub fn fresh(m: &[usize], n: usize) -> bool {
+    let inner: usize = tree::first(&m, n);
+    let kind: usize = tree::kind(&m, inner);
+    return kind == tree::CALL && types::tag(&m, type_of(&m, inner)) == types::SLICE && get(&m, n, tree::A) == 1;
+}
+
+pub fn borrow(m: &mut Vec<usize>, n: usize) {
+    let inner: usize = tree::first(&m, n);
+    let up: usize = tree::up(&m, n);
+    let above: usize = tree::kind(&m, up);
+    let argument: bool = (above == tree::CALL || above == tree::METHOD) && n != tree::first(&m, up);
+    if mode::logic(&m, n) || !argument { blame(&mut m, faults::BORROWED, n); }
+    let constant: bool = fixed(&m, inner);
+    if root(&m, inner) == 0 && !fresh(&m, n) && !constant { blame(&mut m, faults::PLACE, inner); }
+    if constant && get(&m, n, tree::A) == 1 { blame(&mut m, faults::WRITABLE, inner); }
+    let part1: usize = type_of(&m, inner);
+    let part2: usize = get(&m, n, tree::A);
+    let t: usize = types::make(&mut m, types::REF, part1, part2);
+    put(&mut m, n, tree::TYPE, t);
+}
+
+// Whether a borrow or a constant text can be passed for a reference type.
+// A shared loan may forget a refinement, an exclusive one may not.
+pub fn lends(m: &mut Vec<usize>, given: usize, wanted: usize) -> bool {
+    let unique: bool = types::second(&m, wanted) == 1;
+    let target: usize = types::resolve(&m, types::first(&m, wanted));
+    let source: usize = types::resolve(&m, types::first(&m, given));
+    if (types::second(&m, given) == 1) != unique { return false; }
+    let tag: usize = get(&m, target, types::TAG);
+    let mut from: usize = source;
+    if !unique { from = types::base(&m, source); }
+    let own: usize = get(&m, from, types::TAG);
+    if tag == types::SLICE && own == types::STR && !unique {
+        let byte: usize = types::scalar(&mut m, types::U8);
+        let part1: usize = get(&m, target, types::A);
+        let bytes: bool = types::unify(&mut m, byte, part1, 4096);
+        return bytes;
+    }
+    if tag == types::SLICE && (own == types::ARRAY || own == types::VEC || own == types::SLICE) {
+        let part1: usize = get(&m, from, types::A);
+        let part2: usize = get(&m, target, types::A);
+        let alike: bool = types::unify(&mut m, part1, part2, 4096);
+        return alike;
+    }
+    let exact: bool = types::unify(&mut m, source, target, 4096);
+    if exact || unique { return exact; }
+    let weaker: bool = types::unify(&mut m, from, target, 4096);
+    return weaker;
+}
+
+// `v@` is the sequence of a vector, or what the type declares as its view.
+pub fn view(m: &mut Vec<usize>, n: usize) {
+    let t: usize = whole(&m, tree::first(&m, n), true);
+    let tag: usize = get(&m, t, types::TAG);
+    if !mode::logic(&m, n) { blame(&mut m, faults::SPEC_ONLY, n); return; }
+    if tag == types::STR {
+        let byte: usize = types::scalar(&mut m, types::U8);
+        let bytes: usize = types::make(&mut m, types::SEQ, byte, 0);
+        put(&mut m, n, tree::TYPE, bytes);
+        return;
+    }
+    let found: usize = elements(&m, t);
+    if found == 0 {
+        let name: usize = scanner::word_name(&m, words::VIEW);
+        let declared: usize = names::find(&m, get(&m, t, types::A), name);
+        if tag != types::DATA || get(&m, declared, names::KIND) != tree::SPEC_FN { blame(&mut m, faults::OPERAND, n); return; }
+        let part1: usize = get(&m, declared, names::RETURNS);
+        put(&mut m, n, tree::TYPE, part1);
+        return;
+    }
+    let seq: usize = types::make(&mut m, types::SEQ, found, 0);
+    put(&mut m, n, tree::TYPE, seq);
+}

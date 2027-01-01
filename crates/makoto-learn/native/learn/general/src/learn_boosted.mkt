@@ -1,0 +1,225 @@
+use learn_failure::{made, plain, put};
+use learn_model_int::{checked_add, checked_mul, checked_sub, max, middle, min};
+use learn_sample::labels;
+use learn_tree::Tree;
+use learn_tree_path::residual;
+
+const SCALE: i64 = 64;
+const ZERO: [i64; 4] = [0, 0, 0, 0];
+
+struct Stage {
+    layout: Tree,
+    slots: Vec<usize>,
+    counts: [i64; 4],
+}
+
+fn number(value: Option<i64>) -> Result<i64, Failure> {
+    match value {
+        Some(v) => Ok(v),
+        None => Err(plain(Error::Limit)),
+    }
+}
+
+fn stage(rows: &[Sample], errors: &[i64], depth: usize) -> Result<Option<Stage>, Failure>
+    uses alloc
+{
+    let layout = residual(&rows, &errors, depth)?;
+    if layout.nodes.len() == 1 {
+        return Ok(None);
+    }
+    let mut counts = ZERO;
+    let mut slots = made(rows.len(), 0usize)?;
+    for i in 0..rows.len() {
+        let value = number(layout.predict(&rows[i].x))?;
+        if value < 0 || value >= 4 {
+            return Err(plain(Error::Shape));
+        }
+        let j = value as usize;
+        if i >= slots.len() {
+            return Err(plain(Error::Shape));
+        }
+        slots[i] = j;
+        counts[j] = number(checked_add(counts[j], 1))?;
+    }
+    Ok(Some(Stage { layout: layout, slots: slots, counts: counts }))
+}
+
+// Signed integer division truncates toward zero. A half tie makes the
+// smaller adjustment, including no update when the mean is +/- 1/2.
+fn nearest(sum: i64, count: i64) -> Result<i64, Failure> {
+    if count <= 0 {
+        return Ok(0);
+    }
+    let half = (count - 1) / 2;
+    let rounded = if sum < 0 { checked_sub(sum, half) } else { checked_add(sum, half) };
+    Ok(number(rounded)? / count)
+}
+
+fn subtract(errors: &mut [i64], slots: &[usize], delta: [i64; 4]) -> Result<(), Failure> {
+    if slots.len() != errors.len() {
+        return Err(plain(Error::Shape));
+    }
+    for i in 0..slots.len() {
+        if slots[i] >= 4 {
+            return Err(plain(Error::Shape));
+        }
+        errors[i] = number(checked_sub(errors[i], delta[slots[i]]))?;
+    }
+    Ok(())
+}
+
+// Update the most recent partition before revisiting earlier ones. Reuse
+// assignments across all eight sweeps and on the integer lattice.
+fn refit(stages: &[Stage], values: &mut [[i64; 4]], errors: &mut [i64]) -> Result<bool, Failure> {
+    if stages.len() != values.len() {
+        return Err(plain(Error::Shape));
+    }
+    for sweep in 0..8usize {
+        let mut changed = false;
+        for k in 0..stages.len() {
+            let t = stages.len() - 1 - k;
+            if stages[t].slots.len() != errors.len() {
+                return Err(plain(Error::Shape));
+            }
+            let mut delta = ZERO;
+            for i in 0..errors.len() {
+                let j = stages[t].slots[i];
+                if j >= 4 {
+                    return Err(plain(Error::Shape));
+                }
+                delta[j] = number(checked_add(delta[j], errors[i]))?;
+            }
+            let counts = stages[t].counts;
+            let mut adjusted = values[t];
+            for j in 0..4usize {
+                delta[j] = nearest(delta[j], counts[j])?;
+                adjusted[j] = number(checked_add(adjusted[j], delta[j]))?;
+            }
+            values[t] = adjusted;
+            if delta != ZERO {
+                changed = true;
+                subtract(&mut errors, &stages[t].slots, delta)?;
+            }
+        }
+        if !changed {
+            return Ok(sweep != 0);
+        }
+    }
+    Ok(true)
+}
+
+// Prune equal children only after quantization, when their slot identities
+// are no longer needed to adjust the residuals.
+fn materialize(layout: &Tree, i: usize, values: [i64; 4], fuel: usize) -> Result<Tree, Failure>
+    uses alloc
+    decreases fuel
+{
+    if i >= layout.nodes.len() || fuel == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let node = layout.nodes[i];
+    if node.right == 0 {
+        if node.value < 0 || node.value >= 4 {
+            return Err(plain(Error::Shape));
+        }
+        return Tree::constant(number(checked_sub(values[node.value as usize], values[0]))?);
+    }
+    if node.right >= layout.nodes.len() - i {
+        return Err(plain(Error::Shape));
+    }
+    let left = materialize(&layout, i + 1, values, fuel - 1)?;
+    let right = materialize(&layout, i + node.right, values, fuel - 1)?;
+    if left.same(&right) {
+        return Ok(left);
+    }
+    Tree::split(node.feature, node.value, &left, &right)
+}
+
+fn quantize(rows: &[Sample], stages: &[Stage], values: &[[i64; 4]]) -> Result<Model, Failure>
+    uses alloc
+{
+    if rows.len() == 0 || stages.len() != values.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut errors = labels(&rows)?;
+    let mut rounded: Vec<[i64; 4]> = vec_new();
+    for t in 0..stages.len() {
+        let mut row = ZERO;
+        for j in 0..4usize {
+            let diff = number(checked_sub(values[t][j], values[t][0]))?;
+            row[j] = nearest(diff, SCALE)?;
+        }
+        subtract(&mut errors, &stages[t].slots, row)?;
+        put(&mut rounded, row)?;
+    }
+    let moved = refit(&stages, &mut rounded, &mut errors)?;
+    if errors.len() == 0 || rounded.len() != stages.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut low = errors[0];
+    let mut high = low;
+    for i in 0..errors.len() {
+        low = min(low, errors[i]);
+        high = max(high, errors[i]);
+    }
+    let mut bias = middle(low, high);
+    let mut trees: Vec<Tree> = vec_new();
+    for t in 0..stages.len() {
+        if t >= rounded.len() {
+            return Err(plain(Error::Shape));
+        }
+        let weights = rounded[t];
+        bias = number(checked_add(bias, weights[0]))?;
+        let tree = materialize(&stages[t].layout, 0, weights, 3)?;
+        if tree.nodes.len() != 1 || tree.nodes[0].value != 0 {
+            put(&mut trees, tree)?;
+        }
+    }
+    Ok(Model::Boosted { bias: bias, trees: trees })
+}
+
+pub fn path(rows: &[Sample], depth: usize) -> Result<Vec<Model>, Failure> {
+    if rows.len() == 0 || depth == 0 || depth > 2 {
+        return Err(plain(Error::Domain));
+    }
+    let models = train(&rows, depth)?;
+    if models.len() != 3 {
+        return Err(plain(Error::Shape));
+    }
+    Ok(models)
+}
+
+fn train(rows: &[Sample], depth: usize) -> Result<Vec<Model>, Failure>
+    uses alloc
+{
+    let mut errors = labels(&rows)?;
+    for i in 0..rows.len() {
+        if i >= errors.len() {
+            return Err(plain(Error::Shape));
+        }
+        errors[i] = number(checked_mul(rows[i].y, SCALE))?;
+    }
+    let mut stages: Vec<Stage> = vec_new();
+    let mut values: Vec<[i64; 4]> = vec_new();
+    let mut models: Vec<Model> = vec_new();
+    let mut stopped = false;
+    for step in 1..9usize {
+        if !stopped {
+            match stage(&rows, &errors, depth)? {
+                Some(s) => {
+                    put(&mut stages, s)?;
+                    put(&mut values, ZERO)?;
+                    let moved = refit(&stages, &mut values, &mut errors)?;
+                    stopped = !moved;
+                }
+                None => {
+                    stopped = true;
+                }
+            }
+        }
+        if step == 2 || step == 4 || step == 8 {
+            put(&mut models, quantize(&rows, &stages, &values)?)?;
+        }
+    }
+    Ok(models)
+}

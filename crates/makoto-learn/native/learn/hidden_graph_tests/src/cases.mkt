@@ -1,0 +1,455 @@
+use learn_case_draw::{below, bias, biases, graph, matrix, weights};
+use learn_case_part::mine;
+use learn_case_show::{failure, ints, number, rows, title};
+use learn_failure::{made, put};
+use learn_feature_graph::Graph;
+use learn_hidden_graph::{Layer, MultiNetwork, Network, Scope};
+use learn_hidden_graph_fit::{fit, fit_multi};
+
+fn layer(state: &mut u64, width: usize) -> Result<Layer, Failure>
+    uses alloc
+{
+    let own = matrix(&mut state, width, width)?;
+    let incoming = matrix(&mut state, width, width)?;
+    let b = biases(&mut state, width)?;
+    Ok(Layer { own: own, incoming: incoming, bias: b })
+}
+
+fn layers(state: &mut u64, depth: u64, width: usize) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Layer> = vec_new();
+    for k in 0..depth {
+        let one = layer(&mut state, width)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn network(state: &mut u64, node_width: usize, edge_width: usize, width: usize) -> Result<
+    Network,
+    Failure,
+>
+    uses alloc
+{
+    let node_weights = matrix(&mut state, width, node_width)?;
+    let edge_weights = matrix(&mut state, width, edge_width)?;
+    let depth = below(&mut state, 3);
+    let steps = layers(&mut state, depth + 1, width)?;
+    let readout = weights(&mut state, width)?;
+    let b = bias(&mut state);
+    Ok(
+        Network {
+            node_weights: node_weights,
+            edge_weights: edge_weights,
+            layers: steps,
+            readout: readout,
+            bias: b,
+        },
+    )
+}
+
+fn multi_network(
+    state: &mut u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+    outputs: usize,
+) -> Result<MultiNetwork, Failure>
+    uses alloc
+{
+    let node_weights = matrix(&mut state, width, node_width)?;
+    let edge_weights = matrix(&mut state, width, edge_width)?;
+    let depth = below(&mut state, 3);
+    let steps = layers(&mut state, depth + 1, width)?;
+    let readout = matrix(&mut state, outputs, width)?;
+    let b = biases(&mut state, outputs)?;
+    Ok(
+        MultiNetwork {
+            node_weights: node_weights,
+            edge_weights: edge_weights,
+            layers: steps,
+            readout: readout,
+            bias: b,
+        },
+    )
+}
+
+/// Break one part that both kinds of network have.
+fn spoil(node_weights: &mut Vec<Vec<i32>>, steps: &mut Vec<Layer>, kind: u64) -> Result<(), Failure>
+    uses alloc
+{
+    match kind {
+        0 => {
+            put(&mut node_weights, vec_new())?;
+        }
+        1 => {
+            if node_weights.len() > 0 {
+                put(&mut node_weights[0], 3i32)?;
+            }
+        }
+        2 => {
+            if steps.len() > 0 {
+                put(&mut steps[0].own, vec_new())?;
+            }
+        }
+        3 => {
+            if steps.len() > 0 {
+                put(&mut steps[0].bias, 0i32)?;
+            }
+        }
+        4 => {
+            if steps.len() > 0 {
+                steps[0].bias = made(steps[0].bias.len(), 256i32)?;
+            }
+        }
+        5 => {
+            let none: Vec<Layer> = vec_new();
+            let gone = mem_replace(&mut steps, none);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn show_matrix(m: &[Vec<i32>])
+    uses io
+{
+    learn_case_show::matrix(&m);
+}
+
+fn show_layers(steps: &[Layer])
+    uses io
+{
+    for k in 0..steps.len() {
+        print_str(" layer");
+        show_matrix(&steps[k].own);
+        show_matrix(&steps[k].incoming);
+        ints(&steps[k].bias);
+    }
+}
+
+fn show(nets: &[Network])
+    uses io
+{
+    for i in 0..nets.len() {
+        print_str(" net");
+        show_matrix(&nets[i].node_weights);
+        show_matrix(&nets[i].edge_weights);
+        show_layers(&nets[i].layers);
+        ints(&nets[i].readout);
+        number(nets[i].bias as i64);
+    }
+}
+
+fn show_multi(nets: &[MultiNetwork])
+    uses io
+{
+    for i in 0..nets.len() {
+        print_str(" net");
+        show_matrix(&nets[i].node_weights);
+        show_matrix(&nets[i].edge_weights);
+        show_layers(&nets[i].layers);
+        show_matrix(&nets[i].readout);
+        ints(&nets[i].bias);
+    }
+}
+
+fn prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let w = below(&mut state, 9);
+    let width: usize = ((w / 2) as% usize) +% 1;
+    let g = graph(&mut state, 24, node_width, edge_width, true)?;
+    let mut net = network(&mut state, node_width, edge_width, width)?;
+    let kind = below(&mut state, 24);
+    spoil(&mut net.node_weights, &mut net.layers, kind)?;
+    if !on {
+        return Ok(());
+    }
+    title("predict", i);
+    if !net.valid() {
+        print_str(" invalid");
+    }
+    match net.predict(&g)? {
+        Some(y) => number(y as i64),
+        None => print_str(" none"),
+    }
+    println();
+    Ok(())
+}
+
+fn show_rows(net: &MultiNetwork, g: &Graph, scope: Scope) -> Result<(), Failure>
+    uses io, alloc
+{
+    match net.predict(&g, scope)? {
+        Some(y) => rows(&y),
+        None => print_str(" none"),
+    }
+    Ok(())
+}
+
+fn multi_prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let w = below(&mut state, 9);
+    let width: usize = ((w / 2) as% usize) +% 1;
+    let o = below(&mut state, 10);
+    let g = graph(&mut state, 12, node_width, edge_width, true)?;
+    let mut net = multi_network(&mut state, node_width, edge_width, width, o as% usize)?;
+    let kind = below(&mut state, 24);
+    spoil(&mut net.node_weights, &mut net.layers, kind)?;
+    if !on {
+        return Ok(());
+    }
+    title("rows", i);
+    if !net.valid() {
+        print_str(" invalid");
+    }
+    show_rows(&net, &g, Scope::Nodes)?;
+    show_rows(&net, &g, Scope::Root)?;
+    println();
+    Ok(())
+}
+
+struct Task {
+    graphs: Vec<Graph>,
+    labels: Vec<i64>,
+}
+
+fn task(
+    state: &mut u64,
+    count: u64,
+    most: u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+) -> Result<Task, Failure>
+    uses alloc
+{
+    let teacher = network(&mut state, node_width, edge_width, width)?;
+    let kind = below(&mut state, 3);
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..count {
+        let g = graph(&mut state, most, node_width, edge_width, false)?;
+        let noise = below(&mut state, 256);
+        let mut y: i64 = noise as% i64;
+        if kind < 2 {
+            match teacher.predict(&g)? {
+                Some(v) => {
+                    y = v as i64;
+                }
+                None => {}
+            }
+        }
+        put(&mut graphs, g)?;
+        put(&mut labels, y)?;
+    }
+    Ok(Task { graphs: graphs, labels: labels })
+}
+
+fn fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let mut node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let w = below(&mut state, 3);
+    let mut width: usize = (w as% usize) +% 2;
+    let h = below(&mut state, 2);
+    let mut hops: usize = (h as% usize) +% 1;
+    let count = below(&mut state, 14);
+    let mut t = task(&mut state, count + 1, 6, node_width, edge_width, width)?;
+    let kind = below(&mut state, 16);
+    match kind {
+        0 => {
+            if t.labels.len() > 0 {
+                t.labels[0] = 256;
+            }
+        }
+        1 => {
+            put(&mut t.labels, 0i64)?;
+        }
+        2 => {
+            hops = 0;
+        }
+        3 => {
+            node_width = node_width +% 1;
+        }
+        4 => {
+            width = 5;
+        }
+        5 => {
+            width = 1;
+        }
+        _ => {}
+    }
+    if !on {
+        return Ok(());
+    }
+    title("fit", i);
+    match fit(&t.graphs, &t.labels, node_width, edge_width, hops, width) {
+        Ok(nets) => show(&nets),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+struct MultiTask {
+    graphs: Vec<Graph>,
+    labels: Vec<Vec<Vec<u8>>>,
+}
+
+/// `n` rows of `outputs` random labels.
+fn noise(state: &mut u64, n: usize, outputs: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for v in 0..n {
+        let mut one: Vec<u8> = vec_new();
+        for o in 0..outputs {
+            let y = below(&mut state, 256);
+            put(&mut one, y as% u8)?;
+        }
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn multi_task(
+    state: &mut u64,
+    count: u64,
+    most: u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+    outputs: usize,
+    root: bool,
+) -> Result<MultiTask, Failure>
+    uses alloc
+{
+    let teacher = multi_network(&mut state, node_width, edge_width, width, outputs)?;
+    let kind = below(&mut state, 3);
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..count {
+        let g = graph(&mut state, most, node_width, edge_width, false)?;
+        let n: usize = if root { 1 } else { g.nodes.len() };
+        let mut ys = noise(&mut state, n, outputs)?;
+        if kind < 2 {
+            match teacher.predict(&g, if root { Scope::Root } else { Scope::Nodes })? {
+                Some(v) => {
+                    ys = v;
+                }
+                None => {}
+            }
+        }
+        put(&mut graphs, g)?;
+        put(&mut labels, ys)?;
+    }
+    Ok(MultiTask { graphs: graphs, labels: labels })
+}
+
+fn multi_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let w = below(&mut state, 4);
+    let mut width: usize = (w as% usize) +% 1;
+    let h = below(&mut state, 2);
+    let mut hops: usize = (h as% usize) +% 1;
+    let o = below(&mut state, 4);
+    let outputs: usize = (o as% usize) +% 1;
+    let s = below(&mut state, 2);
+    let root: bool = s == 1;
+    let count = below(&mut state, 10);
+    let mut t = multi_task(&mut state, count + 1, 6, node_width, edge_width, width, outputs, root)?;
+    let kind = below(&mut state, 16);
+    match kind {
+        0 => {
+            if t.labels.len() > 0 {
+                put(&mut t.labels[0], vec_new())?;
+            }
+        }
+        1 => {
+            put(&mut t.labels, vec_new())?;
+        }
+        2 => {
+            hops = 9;
+        }
+        3 => {
+            width = 5;
+        }
+        4 => {
+            if t.graphs.len() > 0 {
+                t.graphs[0].root = 6;
+            }
+        }
+        _ => {}
+    }
+    if !on {
+        return Ok(());
+    }
+    title("multi", i);
+    let scope = if root { Scope::Root } else { Scope::Nodes };
+    match fit_multi(&t.graphs, &t.labels, node_width, edge_width, hops, width, scope) {
+        Ok(nets) => show_multi(&nets),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 7;
+    for i in 0..20u64 {
+        let t = task(&mut state, 96, 40, 3, 2, 2)?;
+        let nets = fit(&t.graphs, &t.labels, 3, 2, 2, 2)?;
+        show(&nets);
+        println();
+        let m = multi_task(&mut state, 32, 20, 3, 2, 3, 3, false)?;
+        let shared = fit_multi(&m.graphs, &m.labels, 3, 2, 2, 3, Scope::Nodes)?;
+        show_multi(&shared);
+        println();
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20260917;
+    for i in 0..600u64 {
+        prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..400u64 {
+        multi_prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..80u64 {
+        fitted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..80u64 {
+        multi_fitted(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

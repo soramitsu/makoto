@@ -1,0 +1,230 @@
+use cmd_code::{binding, exit, line, lines, words};
+use cmd_draft::{block, join, propose, put};
+use cmd_node::{Body, Form, body, form};
+use cmd_rule::{branch, give, negated};
+use cmd_site::{Ends, Pair, Stop, choice, inverted, scheduled};
+
+/// Exits that the rules turn around together.
+const EXITS: usize = 8;
+/// Statements that the rules look at.
+const STATEMENTS: usize = 32;
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// Propose the body that consists of `parts`.
+fn add<const N: usize>(d: &mut Draft, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    propose(&mut d, &family, &parts);
+}
+
+/// The statement `i`, when it is an exit.
+fn stop(d: &mut Draft, t: &Tree, source: &[u8], i: usize) -> Result<Option<Stop>, Error>
+    uses alloc
+{
+    let found = match exit(&t, i) {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let whole = line(&mut d, &t, &source, i);
+    let condition = words(&mut d, &t, &source, found.condition);
+    let b = body(&t, found.block)?;
+    let inner = lines(&mut d, &t, &source, &b.statements, 0, b.statements.len());
+    Ok(Some(Stop { leaves: true, lines: whole, condition: condition, block: inner }))
+}
+
+/// The statements from `from` on, and the return of the last value.
+fn rest(d: &mut Draft, t: &Tree, source: &[u8], b: &Body, from: usize) -> usize
+    uses alloc
+{
+    let all = lines(&mut d, &t, &source, &b.statements, from, b.statements.len());
+    match b.tail {
+        Some(k) => {
+            let value = words(&mut d, &t, &source, k);
+            let end = give(&mut d, value);
+            cat(&mut d, [all, end])
+        }
+        None => all,
+    }
+}
+
+/// `inside` within the first `count` statements, which are exits, turned around.
+fn nested(d: &mut Draft, t: &Tree, source: &[u8], b: &Body, count: usize, inside: usize) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+{
+    let mut tree = inside;
+    let mut i = count;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i < b.statements.len() {
+            let found = stop(&mut d, &t, &source, b.statements[i])?;
+            match found {
+                Some(x) => {
+                    tree = inverted(&mut d, x, tree);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(tree)
+}
+
+/// Turn the leading exits around.
+fn leading(d: &mut Draft, t: &Tree, source: &[u8], b: &Body, count: usize) -> Result<(), Error>
+    uses alloc
+{
+    let suffix = rest(&mut d, &t, &source, &b, count);
+    if b.statements.len() == count && b.tail == None {
+        return Ok(());
+    }
+    let tree = nested(&mut d, &t, &source, &b, count, suffix)?;
+    add(&mut d, "nested-continuation", [tree]);
+    if count < 2 {
+        return Ok(());
+    }
+    let mut all: usize = 0;
+    let mut cold = lines(&mut d, &t, &source, &b.statements, 0, count - 1);
+    for i in 0..count {
+        if i < b.statements.len() {
+            let found = stop(&mut d, &t, &source, b.statements[i])?;
+            match found {
+                Some(x) => {
+                    let not = negated(&mut d, x.condition);
+                    if i == 0 {
+                        all = not;
+                    } else {
+                        let and = put(&mut d, " && ");
+                        all = cat(&mut d, [all, and, not]);
+                    }
+                    if i + 1 == count {
+                        cold = cat(&mut d, [cold, x.block]);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let both = branch(&mut d, all, suffix, cold);
+    add(&mut d, "combined-guards", [both]);
+    Ok(())
+}
+
+/// Whether the statement `i` binds a field or a variable.
+fn reads(t: &Tree, i: usize) -> bool {
+    match binding(&t, i) {
+        Some(x) => form(&t, x.value) == Form::Field || form(&t, x.value) == Form::Name,
+        None => false,
+    }
+}
+
+/// Take the statements after the match `i` into its arms, or move the read behind it up.
+fn matched(d: &mut Draft, t: &Tree, source: &[u8], b: &Body, i: usize, leading: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if i >= b.statements.len() || (b.statements.len() - i == 1 && b.tail == None) {
+        return Ok(());
+    }
+    let found = choice(&mut d, &t, &source, b.statements[i])?;
+    if found == None {
+        return Ok(());
+    }
+    let after = rest(&mut d, &t, &source, &b, i + 1);
+    let ends = Ends { first: Some(after), second: Some(after) };
+    let made = scheduled(&mut d, found, ends, false, Pair { first: 0, second: 0 }, None);
+    let whole = match made {
+        Some(k) => k,
+        None => {
+            return Ok(());
+        }
+    };
+    let end = put(&mut d, "\n");
+    let split = cat(&mut d, [whole, end]);
+    let before = lines(&mut d, &t, &source, &b.statements, 0, i);
+    add(&mut d, "distribute-match", [before, split]);
+    if i == leading && 0 < i && i <= EXITS {
+        let tree = nested(&mut d, &t, &source, &b, i, split)?;
+        add(&mut d, "nested-match", [tree]);
+    }
+    if b.statements.len() - i > 1 && reads(&t, b.statements[i + 1]) {
+        let read = line(&mut d, &t, &source, b.statements[i + 1]);
+        let own = line(&mut d, &t, &source, b.statements[i]);
+        let last = rest(&mut d, &t, &source, &b, i + 2);
+        add(&mut d, "hoist-read", [before, read, own, last]);
+    }
+    Ok(())
+}
+
+/// Turn the exit `i` around, or move the write before the last one into its branches.
+fn left(d: &mut Draft, t: &Tree, source: &[u8], b: &Body, i: usize) -> Result<(), Error>
+    uses alloc
+{
+    let count = b.statements.len();
+    if i >= count || (count - i == 1 && b.tail == None) {
+        return Ok(());
+    }
+    let found = stop(&mut d, &t, &source, b.statements[i])?;
+    let x = match found {
+        Some(x) => x,
+        None => {
+            return Ok(());
+        }
+    };
+    let after = rest(&mut d, &t, &source, &b, i + 1);
+    let before = lines(&mut d, &t, &source, &b.statements, 0, i);
+    let back = inverted(&mut d, x, after);
+    add(&mut d, "invert-exit", [before, back]);
+    if count - i > 1 || i == 0 {
+        return Ok(());
+    }
+    let kind = form(&t, b.statements[i - 1]);
+    if kind == Form::Assign || kind == Form::Update {
+        let write = line(&mut d, &t, &source, b.statements[i - 1]);
+        let yes = cat(&mut d, [write, x.block]);
+        let no = cat(&mut d, [write, after]);
+        let head = lines(&mut d, &t, &source, &b.statements, 0, i - 1);
+        let both = branch(&mut d, x.condition, yes, no);
+        add(&mut d, "sink-write", [head, both]);
+    }
+    Ok(())
+}
+
+pub fn single(d: &mut Draft, t: &Tree, source: &[u8], entry: usize) -> Result<(), Error> {
+    if entry >= t.nodes.len() {
+        return Ok(());
+    }
+    let b = body(&t, entry)?;
+    let mut count: usize = 0;
+    let mut leads = true;
+    for i in 0..b.statements.len()
+        invariant count <= i
+    {
+        if leads && exit(&t, b.statements[i]) != None {
+            count += 1;
+        } else {
+            leads = false;
+        }
+    }
+    if count > 0 && count <= EXITS {
+        leading(&mut d, &t, &source, &b, count)?;
+    }
+    for i in 0..STATEMENTS {
+        matched(&mut d, &t, &source, &b, i, count)?;
+        left(&mut d, &t, &source, &b, i)?;
+    }
+    Ok(())
+}

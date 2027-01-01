@@ -1,0 +1,398 @@
+use ml_graph::{chance, next_seed};
+use ml_order_links::{nth, real, set, set_real};
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_vec::{copied, filled, identity, push};
+
+/// A graph whose things can be groups of an earlier one. The neighbours of thing `i` are `others[starts[i]..starts[i + 1]]`. `strengths` counts
+/// links within a thing twice.
+struct Level {
+    starts: Vec<usize>,
+    others: Vec<usize>,
+    weights: Vec<f64>,
+    strengths: Vec<f64>,
+    /// Twice the weight of all links.
+    whole: f64,
+}
+
+fn blank_level() -> Level {
+    Level {
+        starts: vec_new(),
+        others: vec_new(),
+        weights: vec_new(),
+        strengths: vec_new(),
+        whole: 0.0,
+    }
+}
+
+fn first_level(g: &Graph) -> Result<Level, Error>
+    uses alloc
+{
+    let mut out = blank_level();
+    out.starts = copied(&g.near.starts)?;
+    out.others = copied(&g.near.others)?;
+    let mut most: f64 = 0.0;
+    for k in 0..g.weights.len() {
+        most = ml_real::max(most, g.weights[k]);
+    }
+    for k in 0..g.near.through.len() {
+        // Shares of the largest weight, whose sums cannot overflow.
+        push(&mut out.weights, real(&g.weights, g.near.through[k]) / most)?;
+    }
+    for i in 0..g.count {
+        let mut sum: f64 = 0.0;
+        let row = row_of(&out.starts, i);
+        for k in row.first..row.end {
+            sum += real(&out.weights, k);
+        }
+        push(&mut out.strengths, sum)?;
+        out.whole = out.whole + sum;
+    }
+    Ok(out)
+}
+
+/// The numbers `first..end` of the neighbours of a thing.
+#[derive(Copy)]
+struct Row {
+    first: usize,
+    end: usize,
+}
+
+fn row_of(starts: &[usize], i: usize) -> Row
+    ensures result.first <= result.end
+{
+    let from = nth(&starts, i);
+    let to = nth(&starts, i +% 1);
+    Row { first: from, end: if to < from { from } else { to } }
+}
+
+pub fn modularity(g: &Graph, groups: &[usize], resolution: f64) -> Result<f64, Error> {
+    if groups.len() != g.count {
+        return Err(Error::Shape);
+    }
+    let l = first_level(&g)?;
+    let own = compact(&groups)?;
+    quality(&l, &own, resolution)
+}
+
+/// Numbers from 0 on without gaps, in the order of the numbers given.
+fn compact(groups: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let order = argsort(&groups)?;
+    let mut out = filled(groups.len(), 0usize)?;
+    let mut next: usize = 0;
+    for k in 0..order.len() {
+        let i = nth(&order, k);
+        if k > 0 && nth(&groups, i) != nth(&groups, nth(&order, k -% 1)) {
+            next = next +% 1;
+        }
+        set(&mut out, i, next);
+    }
+    Ok(out)
+}
+
+fn quality(l: &Level, of: &[usize], resolution: f64) -> Result<f64, Error>
+    uses alloc
+{
+    if !(l.whole > 0.0) {
+        return Ok(0.0);
+    }
+    let mut sums = filled(of.len(), 0.0)?;
+    let mut inside: f64 = 0.0;
+    for i in 0..of.len() {
+        let c = of[i];
+        let s = real(&sums, c) + real(&l.strengths, i);
+        set_real(&mut sums, c, s);
+        let row = row_of(&l.starts, i);
+        for k in row.first..row.end {
+            if nth(&of, nth(&l.others, k)) == c {
+                inside += real(&l.weights, k);
+            }
+        }
+    }
+    let mut q = inside / l.whole;
+    for c in 0..sums.len() {
+        let share = sums[c] / l.whole;
+        q -= resolution * share * share;
+    }
+    Ok(q)
+}
+
+/// What the moves of things need to know: the group of each thing, the strengths of the groups, and for the thing that is looked at the weight of its links to
+/// each group with a list of these groups.
+struct Moves {
+    of: Vec<usize>,
+    sums: Vec<f64>,
+    links: Vec<f64>,
+    seen: Vec<usize>,
+    count: usize,
+}
+
+/// Move things to better groups until no move helps, or for 200 rounds. True if anything was moved.
+fn settle(l: &Level, m: &mut Moves, order: &[usize], resolution: f64) -> bool {
+    let mut any = false;
+    for round in 0..200u32 {
+        let mut moved = false;
+        for k in 0..order.len() {
+            let m1 = move_one(
+                &l,
+                &mut m.of,
+                &mut m.sums,
+                &mut m.links,
+                &mut m.seen,
+                order[k],
+                resolution,
+            );
+            if m1 {
+                moved = true;
+                any = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    any
+}
+
+fn move_one(
+    l: &Level,
+    of: &mut [usize],
+    sums: &mut [f64],
+    links: &mut [f64],
+    seen: &mut [usize],
+    i: usize,
+    resolution: f64,
+) -> bool {
+    let own = nth(&of, i);
+    let mine = real(&l.strengths, i);
+    let mut count: usize = 0;
+    let row = row_of(&l.starts, i);
+    for k in row.first..row.end {
+        let j = nth(&l.others, k);
+        if j != i {
+            let c = nth(&of, j);
+            if real(&links, c) == 0.0 {
+                set(&mut seen, count, c);
+                count = count +% 1;
+            }
+            let w = real(&links, c) + real(&l.weights, k);
+            set_real(&mut links, c, w);
+        }
+    }
+    let rest = real(&sums, own) - mine;
+    set_real(&mut sums, own, rest);
+    // What the modularity gains by entering a group, times half the weight of everything.
+    let mut best = own;
+    let mut most = real(&links, own) - resolution * mine * rest / l.whole;
+    let least = 1e-12 * l.whole;
+    let stay = most;
+    for k in 0..seen.len() {
+        if k < count {
+            let c = seen[k];
+            let gain = real(&links, c) - resolution * mine * real(&sums, c) / l.whole;
+            if gain > most && gain > stay + least {
+                most = gain;
+                best = c;
+            }
+        }
+    }
+    for k in 0..seen.len() {
+        if k < count {
+            set_real(&mut links, seen[k], 0.0);
+        }
+    }
+    let all = real(&sums, best) + mine;
+    set_real(&mut sums, best, all);
+    set(&mut of, i, best);
+    best != own
+}
+
+/// The groups of a level as the things of the next one.
+fn joined(l: &Level, of: &[usize], count: usize) -> Result<Level, Error>
+    uses alloc
+{
+    let mut keys: Vec<u64> = vec_new();
+    let mut weights: Vec<f64> = vec_new();
+    for i in 0..of.len() {
+        let row = row_of(&l.starts, i);
+        for k in row.first..row.end {
+            let j = nth(&l.others, k);
+            let key: usize = of[i] *% count +% nth(&of, j);
+            push(&mut keys, key as u64)?;
+            push(&mut weights, real(&l.weights, k))?;
+        }
+    }
+    let order = argsort(&keys)?;
+    let mut out = blank_level();
+    out.whole = l.whole;
+    let mut sums = filled(count, 0.0)?;
+    for i in 0..of.len() {
+        let s = real(&sums, of[i]) + real(&l.strengths, i);
+        set_real(&mut sums, of[i], s);
+    }
+    out.strengths = sums;
+    let mut group: usize = 0;
+    push(&mut out.starts, 0usize)?;
+    let mut sum: f64 = 0.0;
+    for k in 0..order.len() {
+        let at = nth(&order, k);
+        let key = key_at(&keys, at);
+        sum += real(&weights, at);
+        let last = k + 1 == order.len() || key_at(&keys, nth(&order, k +% 1)) != key;
+        if last {
+            let a = if count > 0 { (key as% usize) / count } else { 0 };
+            let b = if count > 0 { (key as% usize) % count } else { 0 };
+            for step in 0..count {
+                if group < a {
+                    push(&mut out.starts, out.others.len())?;
+                    group = group +% 1;
+                } else {
+                    break;
+                }
+            }
+            push(&mut out.others, b)?;
+            push(&mut out.weights, sum)?;
+            sum = 0.0;
+        }
+    }
+    for step in 0..count {
+        if group < count {
+            push(&mut out.starts, out.others.len())?;
+            group = group +% 1;
+        }
+    }
+    Ok(out)
+}
+
+fn key_at(keys: &[u64], i: usize) -> u64 {
+    if i < keys.len() { keys[i] } else { 0 }
+}
+
+/// An order of things drawn by chance, or that of their numbers.
+fn some_order(n: usize, seed: u64, plain: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    if plain {
+        return identity(n);
+    }
+    let mut keys: Vec<i64> = vec_new();
+    let mut s = seed;
+    for i in 0..n {
+        s = next_seed(s);
+        push(&mut keys, order_key(chance(s)))?;
+    }
+    argsort(&keys)
+}
+
+fn moves_for(l: &Level, of: Vec<usize>) -> Result<Moves, Error>
+    uses alloc
+{
+    let n = of.len();
+    let mut sums = filled(n, 0.0)?;
+    for i in 0..n {
+        let s = real(&sums, nth(&of, i)) + real(&l.strengths, i);
+        set_real(&mut sums, nth(&of, i), s);
+    }
+    Ok(Moves { of: of, sums: sums, links: filled(n, 0.0)?, seen: filled(n, 0usize)?, count: 0 })
+}
+
+/// One search from one order.
+fn searched(g: &Graph, first: &Level, resolution: f64, seed: u64, plain: bool) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+{
+    let mut of = identity(g.count)?;
+    let mut level = first_level(&g)?;
+    for height in 0..64u32 {
+        let n = level.strengths.len();
+        let mut m = moves_for(&level, identity(n)?)?;
+        let order = some_order(n, seed +% (height as u64), plain)?;
+        let any = settle(&level, &mut m, &order, resolution);
+        if !any {
+            break;
+        }
+        let small = compact(&m.of)?;
+        let count = top_of(&small);
+        through(&mut of, &small);
+        level = joined(&level, &small, count)?;
+    }
+    // Single things once more.
+    let start = compact(&of)?;
+    let mut m = moves_for(&first, start)?;
+    let order = some_order(g.count, seed, plain)?;
+    settle(&first, &mut m, &order, resolution);
+    let out = mem_replace(&mut m.of, vec_new());
+    Ok(out)
+}
+
+fn top_of(of: &[usize]) -> usize {
+    let mut most: usize = 0;
+    for i in 0..of.len() {
+        if of[i] +% 1 > most {
+            most = of[i] +% 1;
+        }
+    }
+    most
+}
+
+/// Replace each number by the one that it has in `next`.
+fn through(of: &mut [usize], next: &[usize]) {
+    for i in 0..of.len() {
+        of[i] = nth(&next, of[i]);
+    }
+}
+
+pub fn communities(g: &Graph, resolution: f64, tries: usize, seed: u64) -> Result<Division, Error> {
+    let first = first_level(&g)?;
+    let mut best = identity(g.count)?;
+    let mut most = quality(&first, &best, resolution)?;
+    let mut s = seed;
+    if first.whole > 0.0 {
+        for k in 0..tries {
+            s = next_seed(s);
+            let of = searched(&g, &first, resolution, s, k == 0)?;
+            let q = quality(&first, &of, resolution)?;
+            if q > most + 1e-12 {
+                most = q;
+                best = of;
+            }
+        }
+    }
+    let own = compact(&best)?;
+    let count = top_of(&own);
+    Ok(Division { of: largest_first(&own, count)?, count: count, modularity: most })
+}
+
+/// Number groups from the largest to the smallest, and equal ones by their first things.
+fn largest_first(of: &[usize], count: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut sizes = filled(count, 0usize)?;
+    let mut firsts = filled(count, 0usize)?;
+    for back in 0..of.len() {
+        let i = of.len() - 1 - back;
+        let c = of[i];
+        let n = nth(&sizes, c) +% 1;
+        set(&mut sizes, c, n);
+        set(&mut firsts, c, i);
+    }
+    let by_first = argsort(&firsts)?;
+    let mut keys: Vec<usize> = vec_new();
+    for k in 0..by_first.len() {
+        push(&mut keys, of.len() -% nth(&sizes, nth(&by_first, k)))?;
+    }
+    let order = argsort(&keys)?;
+    let mut rank = filled(count, 0usize)?;
+    for k in 0..order.len() {
+        set(&mut rank, nth(&by_first, nth(&order, k)), k);
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..of.len() {
+        push(&mut out, nth(&rank, of[i]))?;
+    }
+    Ok(out)
+}

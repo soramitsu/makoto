@@ -1,0 +1,341 @@
+// The C above each Lean definition is the C that is compiled.
+use cbody::body;
+use plan::cell;
+use plan::entry;
+use plan::rows;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use text::at;
+use text::line_end;
+use text::seek;
+use text::word_end;
+use text::wordy;
+
+pub fn quotation(s: &[u8], from: usize) -> Option<Quote> {
+    let mut i = from;
+    while i < s.len()
+        invariant from <= i
+        decreases s.len()-i
+    {
+        let line = line_end(&s,i);
+        if line < i || line >= s.len() { return None; }
+        if line-i > 5 && at(&s,b"/- ",i) && (s[i+3] == 67 || s[i+3] == 80) && s[i+4] == 32 {
+            let end = ending(&s,line+1);
+            if end > line && end < s.len() {
+                return Some(Quote { kind: s[i+3], name: i+5, name_end: line, start: line+1, end: end });
+            }
+        }
+        i = line+1;
+    }
+    None
+}
+
+// The first line at or after a position that is exactly the end of a
+// comment, or the length of the text.
+fn ending(s: &[u8], from: usize) -> usize
+    ensures result <= s.len()
+    ensures result < s.len() ==> from <= result
+{
+    let mut i = from;
+    while i < s.len()
+        invariant from <= i
+        decreases s.len()-i
+    {
+        let line = line_end(&s,i);
+        if line < i { return s.len(); }
+        if line-i == 2 && at(&s,b"-/",i) { return i; }
+        i = if line < s.len() { line+1 } else { line };
+    }
+    s.len()
+}
+
+fn say(note: &mut Vec<u8>, text: &[u8], name: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&name);
+}
+
+fn known(list: &[Vec<u8>], name: &[u8]) -> bool {
+    for i in 0usize..list.len() {
+        if equal(&list[i],&name) { return true; }
+    }
+    false
+}
+
+fn kept(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    let word = copy(&name)?;
+    let ready = vec_try_reserve(&mut list,1);
+    if !ready { return None; }
+    vec_push(&mut list,word);
+    Some(())
+}
+
+fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> bool uses alloc {
+    let done = kept(&mut list,&name);
+    match done { Some(_) => true, None => false, }
+}
+
+fn less(a: &[u8], b: &[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return false; }
+        if a[i] < b[i] { return true; }
+        if a[i] > b[i] { return false; }
+    }
+    a.len() < b.len()
+}
+
+fn ranked(list: &[Vec<u8>], i: usize, j: usize) -> bool {
+    if i >= list.len() || j >= list.len() { return false; }
+    less(&list[i],&list[j])
+}
+
+// The place of the next name in order after the one at last, or of the
+// first name if there is none at last.
+fn following(list: &[Vec<u8>], last: usize) -> usize {
+    let mut best = list.len();
+    for i in 0usize..list.len() {
+        if last < list.len() && !ranked(&list,last,i) { continue; }
+        if best >= list.len() || ranked(&list,i,best) { best = i; }
+    }
+    best
+}
+
+// The names in only one of two lists, in order, as Python prints a set.
+fn difference(a: &[Vec<u8>], b: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..a.len() {
+        if !known(&b,&a[i]) { let ok = add(&mut out,&a[i]); if !ok { return None; } }
+    }
+    for i in 0usize..b.len() {
+        if !known(&a,&b[i]) { let ok = add(&mut out,&b[i]); if !ok { return None; } }
+    }
+    let mut text: Vec<u8> = vec_new();
+    let mut last = out.len();
+    for turn_in in 0usize..out.len() {
+        let best = following(&out,last);
+        if best >= out.len() { break; }
+        let ok = if turn_in == 0 { append(&mut text,b"{'") } else { append(&mut text,b", '") };
+        let ok = append(&mut text,&out[best]);
+        let ok = append(&mut text,b"'");
+        last = best;
+    }
+    if text.len() == 0 { return copy(b"set()"); }
+    let ok = append(&mut text,b"}");
+    if !ok { return None; }
+    Some(text)
+}
+
+fn record(out: &mut Writer, first: bool, name: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    if !first { put(&mut out,b","); }
+    let key = encode(&name)?;
+    put(&mut out,&key);
+    put(&mut out,b":\"");
+    let sum = std::sha256::hex(&text);
+    put(&mut out,&sum);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn closed(out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Sorted members, one line.
+fn sorted(text: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(out) => out.len() > 0, None => true, }
+{
+    let ordered = sorted_ascii(&text)?;
+    let whole = concat(&ordered,b"\n")?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}
+
+fn compared(source: &[u8], key: &[u8], name: &[u8], quoted: &[u8], strict: bool, note: &mut Vec<u8>) -> Option<()> uses alloc {
+    let text = body(&source,&key,strict,&mut note)?;
+    if !equal(&text,&quoted) {
+        say(&mut note,b"transcribed text differs from the source of ",&name);
+        return None;
+    }
+    Some(())
+}
+
+pub fn transcribed(plan: &[u8], module: &[u8], source: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut from = 0usize;
+    while from < module.len()
+        decreases module.len()-from
+    {
+        let found = quotation(&module,from);
+        let q = match found { Some(x) => x, None => { break; }, };
+        if q.end < from || q.end >= module.len() || q.name > q.name_end || q.start > q.end { return None; }
+        from = q.end+1;
+        if q.kind != 67 || q.name_end > module.len() { continue; }
+        compared(&source,&module[q.name..q.name_end],&module[q.name..q.name_end],&module[q.start..q.end],false,&mut note)?;
+        if known(&names,&module[q.name..q.name_end]) { continue; }
+        record(&mut out,names.len() == 0,&module[q.name..q.name_end],&module[q.start..q.end])?;
+        let ok = add(&mut names,&module[q.name..q.name_end]);
+        if !ok { return None; }
+    }
+    closed(&mut out)?;
+    let mut wanted: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows(&plan,b"functions") {
+        let name = cell(&plan,b"functions",i,1)?;
+        let ok = add(&mut wanted,&name);
+        if !ok { return None; }
+    }
+    for i in 0usize..rows(&plan,b"transcribed") {
+        let name = entry(&plan,b"transcribed",i)?;
+        let ok = add(&mut wanted,&name);
+        if !ok { return None; }
+    }
+    let other = difference(&names,&wanted)?;
+    if !equal(&other,b"set()") || wanted.len() == 0 {
+        say(&mut note,b"transcription inventory ",&other);
+        return None;
+    }
+    let text = finish(out)?;
+    sorted(&text)
+}
+
+fn quoted_module(module: &[u8], original: &[u8], candidate: &[u8], proposal: &[u8], names: &mut Vec<Vec<u8>>, out: &mut Writer, note: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    let mut from = 0usize;
+    while from < module.len()
+        decreases module.len()-from
+    {
+        let found = quotation(&module,from);
+        let q = match found { Some(x) => x, None => { break; }, };
+        if q.end < from || q.end >= module.len() || q.name > q.name_end || q.start > q.end { return None; }
+        from = q.end+1;
+        if q.name_end > module.len() || q.name < 2 { return None; }
+        if equal(&module[q.name..q.name_end],b"original update_fbits") {
+            compared(&original,b"update_fbits",&module[q.name..q.name_end],&module[q.start..q.end],true,&mut note)?;
+        } else if q.kind == 80 {
+            compared(&proposal,&module[q.name..q.name_end],&module[q.name..q.name_end],&module[q.start..q.end],true,&mut note)?;
+        } else {
+            compared(&candidate,&module[q.name..q.name_end],&module[q.name..q.name_end],&module[q.start..q.end],true,&mut note)?;
+        }
+        // The kind letter is a part of the recorded name.
+        if known(&names,&module[q.name-2..q.name_end]) { continue; }
+        record(&mut out,names.len() == 0,&module[q.name-2..q.name_end],&module[q.start..q.end])?;
+        let ok = add(&mut names,&module[q.name-2..q.name_end]);
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+pub fn repaired(modules: &[Vec<u8>], original: &[u8], candidate: &[u8], proposal: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..modules.len() {
+        quoted_module(&modules[i],&original,&candidate,&proposal,&mut names,&mut out,&mut note)?;
+    }
+    closed(&mut out)?;
+    if names.len() != 25 {
+        say(&mut note,b"transcription inventory",b"");
+        return None;
+    }
+    let text = finish(out)?;
+    sorted(&text)
+}
+
+// Collect the words with the prefix of the library.
+fn library(used: &mut Vec<Vec<u8>>, s: &[u8]) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if !wordy(s[p]) { p += 1; continue; }
+        let q = word_end(&s,p);
+        if q <= p || q > s.len() { return None; }
+        if q-p > 4 && at(&s,b"mpz_",p) && !known(&used,&s[p..q]) {
+            let ok = add(&mut used,&s[p..q]);
+            if !ok { return None; }
+        }
+        p = q;
+    }
+    Some(())
+}
+
+// How many lines start with the definition of a name.
+fn defined(module: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let start = concat(b"def ",&name)?;
+    let head = concat(&start,b" ")?;
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < module.len()
+        invariant n <= i
+        decreases module.len()-i
+    {
+        if at(&module,&head,i) { n += 1; }
+        let line = line_end(&module,i);
+        if line < i { return None; }
+        i = if line < module.len() { line+1 } else { line };
+    }
+    Some(n)
+}
+
+pub fn contracts(plan: &[u8], module: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut used: Vec<Vec<u8>> = vec_new();
+    let mut from = 0usize;
+    while from < module.len()
+        decreases module.len()-from
+    {
+        let found = quotation(&module,from);
+        let q = match found { Some(x) => x, None => { break; }, };
+        if q.end < from || q.end >= module.len() || q.start > q.end { return None; }
+        from = q.end+1;
+        if q.kind == 67 { library(&mut used,&module[q.start..q.end])?; }
+    }
+    let count = rows(&plan,b"contracts");
+    let mut wanted: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..count {
+        let name = cell(&plan,b"contracts",i,0)?;
+        let ok = add(&mut wanted,&name);
+        if !ok { return None; }
+    }
+    let other = difference(&used,&wanted)?;
+    if !equal(&other,b"set()") || count == 0 {
+        say(&mut note,b"GMP functions ",&other);
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..count {
+        if i >= wanted.len() { return None; }
+        let lean = cell(&plan,b"contracts",i,1)?;
+        if seek(&lean,b" ",0) >= lean.len() {
+            let n = defined(&module,&lean)?;
+            if n != 1 {
+                say(&mut note,b"contract of ",&wanted[i]);
+                return None;
+            }
+        }
+        if i > 0 { put(&mut out,b","); }
+        let key = encode(&wanted[i])?;
+        put(&mut out,&key);
+        put(&mut out,b":[");
+        let one = encode(&lean)?;
+        put(&mut out,&one);
+        put(&mut out,b",");
+        let sentence = cell(&plan,b"contracts",i,2)?;
+        let two = encode(&sentence)?;
+        put(&mut out,&two);
+        put(&mut out,b"]");
+    }
+    closed(&mut out)?;
+    let text = finish(out)?;
+    sorted(&text)
+}

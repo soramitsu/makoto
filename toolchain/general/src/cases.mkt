@@ -1,0 +1,208 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+
+// The types of patterns and the variables that they bind. Every pattern node
+// keeps the type of the values that it is tried against.
+
+// Set for the alternatives of an or-pattern, which bind nothing.
+pub const NO_NAMES: usize = 256;
+
+fn named(m: &mut Vec<usize>, n: usize, t: usize, flags: usize, mark: usize) uses alloc {
+    let name: usize = get(&m, n, tree::A);
+    let twice: bool = local::repeated(&m, name, mark);
+    let mut own: usize = flags;
+    if get(&m, n, tree::B) == 1 {
+        if mode::logic(&m, n) { blame(&mut m, faults::CONTEXT, n); }
+        own = own | local::MUTABLE;
+    }
+    if twice { blame(&mut m, faults::DUPLICATE, n); }
+    if tree::has(flags, NO_NAMES) { blame(&mut m, faults::CONTEXT, n); }
+    let made: usize = local::declare(&mut m, name, t, own, n);
+    put(&mut m, n, tree::D, made);
+}
+
+fn number(m: &mut [usize], n: usize, t: usize) {
+    let record: usize = get(&m, get(&m, n, tree::A), scanner::NAME);
+    let suffix: usize = get(&m, record, literal::SUFFIX);
+    if !types::whole(&m, t) || (suffix != 0 && suffix != types::base_tag(&m, t)) { blame(&mut m, faults::MISMATCH, n); }
+}
+
+// The types of the parts of a tuple pattern, as a list.
+fn tuple(m: &mut Vec<usize>, n: usize, t: usize) -> usize uses alloc {
+    let count: usize = tree::child_count(&m, n);
+    let mut list: usize = 0;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let part: usize = agree::unknown(&mut m, n);
+        list = types::make(&mut m, types::CONS, part, list);
+        i = i + 1;
+    }
+    let mut whole: usize = types::scalar(&mut m, types::UNIT);
+    if count != 0 { whole = types::make(&mut m, types::TUPLE, list, 0); }
+    let part1: usize = types::base(&m, t);
+    let fine: bool = types::unify(&mut m, part1, whole, 4096);
+    if !fine { blame(&mut m, faults::MISMATCH, n); }
+    return list;
+}
+
+// The variant or the record of a pattern. Its members begin a list, and the
+// result is the list of pairs for their types. The node keeps both.
+fn members(m: &mut Vec<usize>, n: usize, t: usize) -> usize uses alloc {
+    let sort: usize = meaning::of(&mut m, n);
+    let target: usize = global(&m, arena::TARGET);
+    let through: usize = global(&m, arena::TARGET_TYPE);
+    if sort != meaning::VARIANT && sort != meaning::RECORD { blame(&mut m, faults::KIND, n); return 0; }
+    let item: usize = if sort == meaning::VARIANT { call::owner(&m, target) } else { target };
+    let whole: usize = call::whole(&mut m, item, through, 0, n);
+    let part1: usize = types::base(&m, t);
+    let fine: bool = types::unify(&mut m, part1, whole, 4096);
+    if !fine { blame(&mut m, faults::MISMATCH, n); }
+    let mut first: usize = tree::first(&m, target);
+    if sort == meaning::RECORD { first = tree::second(&m, get(&m, item, names::NODE)); }
+    put(&mut m, n, tree::SORT, sort);
+    put(&mut m, n, tree::NOTE, target);
+    put(&mut m, n, tree::INFO, first);
+    let part2: usize = types::second(&m, whole);
+    return scope::bindings(&mut m, item, part2);
+}
+
+// The number of parts that the variant or the record of a pattern declares.
+pub fn declared(m: &[usize], n: usize) -> usize {
+    let mut node: usize = get(&m, n, tree::INFO);
+    let mut count: usize = 0;
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        invariant count + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        count = count + 1;
+        node = tree::next(&m, node);
+    }
+    return count;
+}
+
+pub fn child_at(m: &[usize], n: usize, position: usize) -> usize {
+    let mut node: usize = tree::first(&m, n);
+    let mut left: usize = position;
+    while node != 0 && left > 0
+        decreases left
+    {
+        left = left - 1;
+        node = tree::next(&m, node);
+    }
+    return node;
+}
+
+// The pattern for the member at a position, or zero when it is left out.
+pub fn field_at(m: &[usize], n: usize, position: usize) -> usize {
+    let mut wanted: usize = get(&m, n, tree::INFO);
+    let mut left: usize = position;
+    while left > 0
+        decreases left
+    {
+        left = left - 1;
+        wanted = tree::next(&m, wanted);
+    }
+    let mut node: usize = tree::first(&m, n);
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, node, tree::INFO) == wanted { return tree::first(&m, node); }
+        node = tree::next(&m, node);
+    }
+    return 0;
+}
+
+// How a variant is written in a pattern has to agree with its declaration:
+// 1 for fields by position, 2 for fields by name, 0 for none.
+fn shape(m: &mut [usize], n: usize) {
+    let first: usize = get(&m, n, tree::INFO);
+    let fields: usize = tree::child_count(&m, n);
+    let by_name: bool = tree::has(get(&m, n, tree::D), 1);
+    let open: bool = tree::has(get(&m, n, tree::D), 2);
+    let count: usize = declared(&m, n);
+    let named_fields: bool = tree::kind(&m, first) == tree::MEMBER && get(&m, first, tree::B) != 0;
+    if by_name != named_fields && count != 0 { blame(&mut m, faults::KIND, n); }
+    if fields != count && !(open && fields < count) { blame(&mut m, faults::MEMBERS, n); }
+}
+
+// The member that the part `node` of the pattern `n` is about.
+fn chosen(m: &mut [usize], n: usize, node: usize, position: usize) -> usize {
+    if tree::kind(&m, node) != tree::FIELD_PATTERN { return position; }
+    let name: usize = get(&m, node, tree::A);
+    let found: usize = place::member(&m, get(&m, n, tree::INFO), name);
+    let mut before: usize = tree::first(&m, n);
+    let mut fuel: usize = 65536;
+    while before != node && before != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, before, tree::A) == name { blame(&mut m, faults::DUPLICATE, node); }
+        before = tree::next(&m, before);
+    }
+    if found == 0 { blame(&mut m, faults::NEEDS_FIELDS, node); }
+    if get(&m, n, tree::SORT) == meaning::RECORD && !place::visible(&m, get(&m, tree::up(&m, found), tree::C), found) {
+        blame(&mut m, faults::PRIVATE, node);
+    }
+    put(&mut m, node, tree::INFO, found);
+    return found;
+}
+
+// Check a pattern against values of type `t`. Variables are declared with
+// `flags`. `mark` is the last variable from before the whole pattern.
+pub fn check(m: &mut Vec<usize>, n: usize, t: usize, flags: usize, mark: usize, fuel: usize) {
+    if n == 0 { return; }
+    if fuel == 0 { blame(&mut m, faults::DEEP, n); return; }
+    let kind: usize = tree::kind(&m, n);
+    put(&mut m, n, tree::TYPE, t);
+    if kind == tree::ANY { return; }
+    if kind == tree::BINDING { named(&mut m, n, t, flags, mark); return; }
+    if kind == tree::NUMBER_PATTERN { number(&mut m, n, t); return; }
+    if kind == tree::BOOL_PATTERN {
+        let truth: usize = types::scalar(&mut m, types::BOOL);
+        let part1: usize = types::base(&m, t);
+        let fine: bool = types::unify(&mut m, part1, truth, 4096);
+        if !fine { blame(&mut m, faults::MISMATCH, n); }
+        return;
+    }
+    let mut node: usize = tree::first(&m, n);
+    let mut list: usize = 0;
+    let mut pairs: usize = 0;
+    let mut position: usize = 0;
+    let mut own: usize = flags;
+    if kind == tree::EITHER { own = own | NO_NAMES; }
+    if kind == tree::TUPLE_PATTERN { list = tuple(&mut m, n, t); }
+    if kind == tree::VARIANT_PATTERN {
+        pairs = members(&mut m, n, t);
+        shape(&mut m, n);
+        position = get(&m, n, tree::INFO);
+    }
+    let mut left: usize = 65536;
+    while node != 0 && left > 0 && !arena::failed(&m)
+        decreases left
+    {
+        left = left - 1;
+        let mut part: usize = t;
+        let mut inner: usize = node;
+        if kind == tree::TUPLE_PATTERN {
+            part = get(&m, list, types::A);
+            list = get(&m, list, types::B);
+        }
+        if kind == tree::VARIANT_PATTERN {
+            let about: usize = chosen(&mut m, n, node, position);
+            let declared: usize = facts::member_type(&m, about);
+            part = types::substitute(&mut m, declared, pairs, 4096);
+            position = tree::next(&m, position);
+            if tree::kind(&m, node) == tree::FIELD_PATTERN { inner = tree::first(&m, node); }
+        }
+        check(&mut m, inner, part, own, mark, fuel - 1);
+        node = tree::next(&m, node);
+    }
+}

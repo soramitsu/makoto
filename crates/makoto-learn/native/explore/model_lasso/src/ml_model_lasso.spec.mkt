@@ -1,0 +1,121 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The lasso and the elastic net: the coefficients `b` that minimize
+///
+/// `sum w_i (y_i - x_i b)^2 / (2 W) + lambda (alpha sum s_j |b_j| + (1 - alpha) / 2 sum s_j^2 b_j^2)`
+///
+/// for one or many values of `lambda`. `W` is the sum of the weights. `s_j` is the weighted
+/// standard deviation of column `j` with the divisor `W`, or 1 without `standardize`. `alpha` 1
+/// is the lasso. A constant column is not penalized, so the design holds the intercept as a
+/// column of ones like everywhere in these packages. The coefficients are always those of the
+/// columns as given.
+///
+/// This is the objective of glmnet for a response that is not standardized. With `alpha` 0 it
+/// is `ml_model_ridge` with the penalty `W lambda`.
+///
+/// The search is coordinate descent with direct solutions (`ml_model_descent`), started at the
+/// solution for the value before. It ends when no coefficient misses its condition for the
+/// minimum by more than `tolerance` times the largest slope at `b = 0`: with
+/// `g_j = sum w_i x_ij r_i / W` for centred columns and residuals `r`,
+///
+/// - `g_j = lambda (alpha s_j sign(b_j) + (1 - alpha) s_j^2 b_j)` for `b_j` other than 0,
+/// - `|g_j| <= lambda alpha s_j` for `b_j = 0`.
+///
+/// These conditions hold only at a minimum. The differences are found from the residuals of the
+/// result itself, relative to `s_j` or the norm of the column, and the largest is reported.
+///
+/// When columns are linearly dependent and `alpha` is 1, several `b` can have the same least
+/// value. The one that the search reaches is returned, and the fitted values are the same.
+
+#[derive(Copy)]
+pub struct Options {
+    /// From 0 to 1.
+    pub alpha: f64,
+    pub standardize: bool,
+    /// The largest difference from the conditions of the minimum that passes.
+    pub tolerance: f64,
+    /// The most sweeps for one value of `lambda`.
+    pub limit: usize,
+    /// How many values `path` takes, and the last over the first. `None` stands for 1e-4 with
+    /// more observations than columns and for 1e-2 otherwise.
+    pub count: usize,
+    pub ratio: Option<f64>,
+    /// When a column counts as constant: the share of its norm that its deviations from its
+    /// mean must exceed. `None` is the usual tolerance of the size of the design.
+    pub constancy: Option<f64>,
+}
+
+/// The lasso, standardized, tolerance 1e-9, 10,000 sweeps, 100 values.
+pub fn defaults() -> Options
+    ensures result.standardize;
+
+pub struct Path {
+    pub lambdas: Vec<f64>,
+    /// The coefficients, a row for each `lambda` and a column for each column of the design.
+    pub coefficients: Matrix,
+    /// How many penalized coefficients are not 0. For the lasso this estimates the degrees of
+    /// freedom of the fit without bias (Zou, Hastie and Tibshirani).
+    pub nonzero: Vec<usize>,
+    /// `sum w_i r_i^2`, and 1 minus its share of `sum w_i (y_i - m)^2`. `m` is the mean, or 0
+    /// for a design without a constant column.
+    pub residual_squares: Vec<f64>,
+    pub r_squared: Vec<f64>,
+    /// Sweeps over the coordinates.
+    pub iterations: Vec<usize>,
+    /// The largest difference from the conditions of the minimum, relative to the largest slope
+    /// at `b = 0`.
+    pub violations: Vec<f64>,
+    pub converged: Vec<bool>,
+    /// The least `lambda` with every penalized coefficient 0, raised for the rounding of the
+    /// slopes: by about 2^-47 of itself with `standardize` and a constant column, and otherwise by
+    /// at most about `2^-48 (1 + q)`. There `q` is the largest over the smallest ratio of the norm
+    /// of a column, about its mean when there is a constant column, to its `s_j`. Infinite for
+    /// `alpha` 0.
+    pub largest: f64,
+    /// The constant column that takes the intercept.
+    pub constant: Option<usize>,
+}
+
+/// The parts of `f` belong to `m` values and `p` columns.
+pub spec fn traced(f: Path, m: int, p: int) -> bool {
+    shaped(f.coefficients, m, p)
+        && f.lambdas.len() == m
+        && f.nonzero.len() == m
+        && f.residual_squares.len() == m
+        && f.r_squared.len() == m
+        && f.iterations.len() == m
+        && f.violations.len() == m
+        && f.converged.len() == m
+}
+
+/// Fit for the values `lambdas`, in their order. Falling values are the fastest. `weights` is
+/// empty for weights of 1.
+///
+/// `Error::Shape` when lengths differ. `Error::Domain` for an infinity, a NaN, a negative
+/// weight, no positive weight, a negative `lambda`, an `alpha` outside of 0 to 1 and a tolerance
+/// that is not positive.
+pub fn fit_at(x: &Matrix, y: &[f64], weights: &[f64], lambdas: &[f64], options: &Options) -> Result<
+    Path,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => traced(f, lambdas.len(), x.cols as int),
+        Err(_) => true,
+    };
+
+/// Fit for `options.count` values, from the least one that makes every penalized coefficient 0
+/// down to its product with `ratio`, evenly on a logarithmic scale. The first row of the
+/// coefficients has nothing but the intercept. `Error::Domain` also for `alpha` 0, where no
+/// `lambda` does that, and for a ratio that is not between 0 and 1.
+pub fn path(x: &Matrix, y: &[f64], weights: &[f64], options: &Options) -> Result<Path, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => traced(f, f.lambdas.len(), x.cols as int),
+        Err(_) => true,
+    };
+
+/// The fitted or predicted means for the rows of `x`, with a column for each `lambda`.
+pub fn predict(f: &Path, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc;

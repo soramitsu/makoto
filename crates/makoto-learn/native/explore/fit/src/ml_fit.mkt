@@ -1,0 +1,301 @@
+use ml_fit_closed::{Closed, closed, is_apart};
+use ml_fit_data::{Data, likelihood_between};
+use ml_fit_law::ln_pdf;
+use ml_fit_outer::{outer, outer_covariance};
+use ml_fit_prepare::{Prepared, prepared};
+use ml_fit_result::{Basis, Outcome, Reason, completed, without};
+use ml_fit_search::{Ended, Found, inverse, search, settled};
+use ml_fit_start::{is_closed, start, starts};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, accumulate_product, total};
+
+/// Stands for an infinite second parameter of the F distribution.
+const BEYOND: f64 = 1e100;
+
+pub fn options() -> Options {
+    Options { most_steps: 200 }
+}
+
+/// The logarithm of the likelihood of the family itself.
+fn full_likelihood(family: Family, p: [f64; 3], s: &Sample, between: f64) -> f64 {
+    let mut sum = Pair { hi: between, lo: 0.0 };
+    for i in 0..s.lower.len() {
+        if i < s.upper.len() && s.lower[i] == s.upper[i] {
+            let w = if i < s.weights.len() { s.weights[i] } else { 1.0 };
+            if w > 0.0 {
+                accumulate_product(&mut sum, w, ln_pdf(family, p, s.lower[i]));
+            }
+        }
+    }
+    total(sum)
+}
+
+/// The covariances of the estimates of the family, or NaN.
+fn covariances(d: &Data, r: &Found) -> [f64; 9] {
+    let mut m: [f64; 6] = [0.0; 6];
+    for i in 0..6usize {
+        m[i] = -r.terms.bend[i];
+    }
+    match inverse(m, d.free) {
+        None => [NAN; 9],
+        Some(c) => outer_covariance(d.family, r.at, d.centre, kept(c, d.free)),
+    }
+}
+
+/// Without the numbers that the inverse holds for parameters that do not move.
+fn kept(c: [f64; 6], n: usize) -> [f64; 6] {
+    let mut r = c;
+    if n < 2 {
+        r[3] = 0.0;
+    }
+    if n < 3 {
+        r[5] = 0.0;
+    }
+    r
+}
+
+/// The result of a search that ended at a maximum, or early.
+fn reported(
+    d: &Data,
+    s: &Sample,
+    used: usize,
+    r: &Found,
+    begin: [f64; 3],
+    outcome: Outcome,
+) -> Fit {
+    let mut f = without(d.family, Reason::Impossible, used, d.total);
+    let early: bool = match outcome {
+        Outcome::Stopped => true,
+        _ => false,
+    };
+    f.outcome = outcome;
+    f.basis = if early { Basis::Absent } else { Basis::Observed };
+    f.start = outer(d.family, begin, d.centre);
+    f.steps = r.steps;
+    f.distance = r.distance;
+    let p = outer(d.family, r.at, d.centre);
+    let level = full_likelihood(d.family, p, &s, likelihood_between(&d, r.at));
+    completed(f, p, if early { [NAN; 9] } else { covariances(&d, &r) }, level)
+}
+
+/// The parameter of the family that belongs to an inner one that left its range.
+fn reason(family: Family, i: usize, grown: bool) -> Reason {
+    match family {
+        Family::Weibull => if i == 0 { same(1, grown) } else { same(0, !grown) },
+        Family::Geometric => same(0, !grown),
+        Family::Student => same(if i == 2 { 0 } else { i +% 1 }, grown),
+        Family::ExtremeValue => same(if i == 2 { 0 } else { i +% 1 }, grown),
+        _ => same(i, grown),
+    }
+}
+
+fn same(i: usize, grown: bool) -> Reason {
+    if grown { Reason::Grows(i) } else { Reason::Falls(i) }
+}
+
+/// Whether the second search ended better than the first.
+fn better(a: &Found, b: &Found) -> bool {
+    let first: bool = is_settled(&a);
+    let second: bool = is_settled(&b);
+    if first == second { b.terms.value > a.terms.value } else { second }
+}
+
+fn is_settled(r: &Found) -> bool {
+    match r.ended {
+        Ended::Settled => true,
+        _ => false,
+    }
+}
+
+struct Best {
+    found: Found,
+    begin: [f64; 3],
+}
+
+/// The best of the searches from all starts.
+fn searched(d: &Data, z: &[f64], w: &[f64], most: usize) -> Result<Best, Error>
+    uses alloc
+{
+    let begin = start(d.family, &z, &w, 0)?;
+    let mut best = Best { found: search(&d, begin, most), begin: begin };
+    for which in 1..3usize {
+        if which < starts(d.family) {
+            let other = start(d.family, &z, &w, which)?;
+            let r = search(&d, other, most);
+            if better(&best.found, &r) {
+                best = Best { found: r, begin: other };
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// The same fit with the name and the parameters of the wider family, one of which is infinite.
+fn widened(f: Fit, family: Family, p: [f64; 3], c: [f64; 9]) -> Fit {
+    let mut r = f;
+    r.family = family;
+    r.outcome = Outcome::AtEnd;
+    completed(r, p, c, f.ln_likelihood)
+}
+
+/// Student's distribution without a limit of `df` is the normal one.
+fn as_student(f: Fit) -> Fit {
+    let e = f.estimates;
+    let c = f.covariance;
+    let mut r = widened(
+        f,
+        Family::Student,
+        [INFINITY, e[0], e[1]],
+        [NAN, NAN, NAN, NAN, c[0], c[1], NAN, c[3], c[4]],
+    );
+    r.start = [INFINITY, f.start[0], f.start[1]];
+    r
+}
+
+/// The negative binomial distribution without a limit of the size is the Poisson one.
+fn as_negative_binomial(f: Fit) -> Fit {
+    let mut r = widened(
+        f,
+        Family::NegativeBinomial,
+        [INFINITY, f.estimates[0], 0.0],
+        [NAN, NAN, 0.0, NAN, f.covariance[0], 0.0, 0.0, 0.0, 0.0],
+    );
+    r.start = [INFINITY, f.start[0], 0.0];
+    r
+}
+
+/// The F distribution without a limit of its second parameter, for data of which only the first
+/// parameter moves.
+fn fisher_beyond(e: &Data, s: &Sample, used: usize, begin: f64, most: usize) -> Fit {
+    let from: [f64; 3] = [begin, BEYOND, 0.0];
+    let r = search(&e, from, most);
+    match r.ended {
+        Ended::Settled => {}
+        _ => {
+            return without(Family::Fisher, Reason::Grows(1), used, e.total);
+        }
+    }
+    let f = reported(&e, &s, used, &r, from, Outcome::AtEnd);
+    let mut c: [f64; 9] = [NAN; 9];
+    c[0] = f.covariance[0];
+    let p: [f64; 3] = [r.at[0], INFINITY, 0.0];
+    let mut g = completed(
+        f,
+        p,
+        c,
+        full_likelihood(Family::Fisher, p, &s, likelihood_between(&e, r.at)),
+    );
+    g.start = [begin, INFINITY, 0.0];
+    g
+}
+
+/// The family that a family becomes when its shape is infinite.
+fn limit_of(family: Family) -> Option<Family> {
+    match family {
+        Family::Student => Some(Family::Normal),
+        Family::NegativeBinomial => Some(Family::Poisson),
+        _ => None,
+    }
+}
+
+/// Whether a search ran away toward an infinite parameter.
+fn is_grown(r: &Found) -> bool {
+    match r.ended {
+        Ended::Grown(_) => true,
+        _ => false,
+    }
+}
+
+/// The fit of the wider family from `f`, the fit of the family at its end.
+fn as_wider(family: Family, f: Fit) -> Fit {
+    match family {
+        Family::Student => as_student(f),
+        _ => as_negative_binomial(f),
+    }
+}
+
+fn settled_outcome(family: Family) -> Outcome {
+    match family {
+        Family::Student => Outcome::LocalMaximum,
+        Family::ExtremeValue => Outcome::LocalMaximum,
+        _ => Outcome::Maximum,
+    }
+}
+
+fn is_fisher_end(family: Family, i: usize) -> bool {
+    match family {
+        Family::Fisher => i == 1,
+        _ => false,
+    }
+}
+
+/// What the best search means. `limit` is the fit of the family that this one becomes when its
+/// shape is infinite.
+fn after_search(p: Prepared, s: &Sample, best: Best, most: usize, limit: Option<Fit>) -> Fit {
+    let family = p.data.family;
+    let used = p.used;
+    let begin = best.begin;
+    if let Some(f) = limit {
+        // Also when a maximum was found, because the likelihood of the limit can be greater.
+        let r = reported(&p.data, &s, used, &best.found, begin, Outcome::Stopped);
+        let known: bool = f.ln_likelihood == f.ln_likelihood;
+        if f.ln_likelihood >= r.ln_likelihood || (known && is_grown(&best.found)) {
+            return as_wider(family, f);
+        }
+    }
+    match best.found.ended {
+        Ended::Settled => reported(&p.data, &s, used, &best.found, begin, settled_outcome(family)),
+        Ended::Grown(i) => {
+            if is_fisher_end(family, i) {
+                let mut q = p;
+                q.data.free = 1;
+                return fisher_beyond(&q.data, &s, used, begin[0], most);
+            }
+            without(family, reason(family, i, true), used, p.data.total)
+        }
+        Ended::Shrunk(i) => without(family, reason(family, i, false), used, p.data.total),
+        Ended::Stopped => reported(&p.data, &s, used, &best.found, begin, Outcome::Stopped),
+    }
+}
+
+fn from_closed(c: Closed, d: &Data, s: &Sample, used: usize) -> Fit {
+    let mut f = without(d.family, Reason::Impossible, used, d.total);
+    f.outcome = c.outcome;
+    f.basis = c.basis;
+    f.start = c.estimates;
+    f.distance = 0.0;
+    completed(f, c.estimates, c.covariance, full_likelihood(d.family, c.estimates, &s, 0.0))
+}
+
+/// The fit of one family, given the fit of its limit if it has one.
+fn single(family: Family, s: &Sample, most: usize, limit: Option<Fit>) -> Result<Fit, Error>
+    uses alloc
+{
+    let p = prepared(family, &s)?;
+    if let Some(r) = p.fault {
+        return Ok(without(family, r, p.used, p.data.total));
+    }
+    if p.plain || is_apart(family) {
+        let c = closed(&p.data, p.plain)?;
+        if let Some(e) = c {
+            return Ok(from_closed(e, &p.data, &s, p.used));
+        }
+    }
+    if p.plain && is_closed(family) {
+        let at = start(family, &p.z, &p.v, 0)?;
+        let r = settled(&p.data, at);
+        return Ok(reported(&p.data, &s, p.used, &r, at, Outcome::Maximum));
+    }
+    let best = searched(&p.data, &p.z, &p.v, most)?;
+    Ok(after_search(p, &s, best, most, limit))
+}
+
+pub fn fit(family: Family, s: &Sample, o: Options) -> Result<Fit, Error> {
+    match limit_of(family) {
+        None => single(family, &s, o.most_steps, None),
+        Some(l) => {
+            let f = single(l, &s, o.most_steps, None)?;
+            single(family, &s, o.most_steps, Some(f))
+        }
+    }
+}

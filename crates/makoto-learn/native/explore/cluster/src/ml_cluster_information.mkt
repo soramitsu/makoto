@@ -1,0 +1,251 @@
+use ml_cluster_overlap::{MOST, overlap, same_partition};
+use ml_log::{ln, log1p};
+use ml_sort::sort;
+use ml_sum::{Pair, accumulate, fast_two_sum, pair_div, pair_mul, total};
+use ml_vec::{copied, push};
+
+/// 2^-100, the part of the largest probability below which the others are dropped.
+const DROPPED: f64 = 7.888609052210118e-31;
+
+/// `1 / 3 + z / 5 + z^2 / 7 + ..` for `z` up to 1/9, which needs 17 terms.
+fn odd_series(z: f64) -> f64 {
+    let mut s: f64 = 0.0;
+    for t in 0..17u32 {
+        let odd = 35 - 2 * t;
+        s = s * z + 1.0 / (odd as f64);
+    }
+    s
+}
+
+/// `(1 + e) ln(1 + e) - e`, which is `e^2 / 2` for small `e` and never negative.
+///
+/// With `s = e / (2 + e)` it is `2 (s^2 + (1 + s) (s^3 / 3 + s^5 / 5 + ..)) / (1 - s)`. The first
+/// term dominates for the `e` that use this form, so nothing cancels.
+fn surplus(e: f64) -> f64 {
+    if e <= -1.0 {
+        return 1.0;
+    }
+    if e < -0.5 || e > 1.0 {
+        return (1.0 + e) * log1p(e) - e;
+    }
+    let s = e / (2.0 + e);
+    let z = s * s;
+    2.0 * (z + (1.0 + s) * (s * z * odd_series(z))) / (1.0 - s)
+}
+
+/// `surplus(seen / expected - 1)` from whole numbers.
+fn surplus_of(seen: u64, expected: u64) -> f64 {
+    let below = expected as% f64;
+    if seen >= expected {
+        return surplus((seen -% expected) as% f64 / below);
+    }
+    let e = (expected -% seen) as% f64 / below;
+    surplus(0.0 - e)
+}
+
+const NOTHING: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+fn mutual_of(t: &Overlap, n: u64) -> f64 {
+    let mut s = NOTHING;
+    // The products of sizes add up to n^2 over all pairs of clusters. Pairs without a common
+    // row have the term m.
+    let mut met: u64 = 0;
+    for c in 0..t.common.len() {
+        if c < t.first.len() && c < t.second.len() {
+            let i = t.first[c];
+            let j = t.second[c];
+            if i < t.first_sizes.len() && j < t.second_sizes.len() {
+                let m = (t.first_sizes[i] as% u64) *% (t.second_sizes[j] as% u64);
+                met = met +% m;
+                let x = surplus_of((t.common[c] as% u64) *% n, m);
+                accumulate(&mut s, m as% f64 * x);
+            }
+        }
+    }
+    accumulate(&mut s, (n *% n -% met) as% f64);
+    total(s) / (n *% n) as% f64
+}
+
+/// `ln(n / a)` for `0 < a <= n`.
+fn surprise(a: u64, n: u64) -> f64 {
+    let whole = n as% f64;
+    if a > n / 2 {
+        let rest = (n -% a) as% f64 / whole;
+        return 0.0 - log1p(0.0 - rest);
+    }
+    ln(whole / a as% f64)
+}
+
+fn entropy(sizes: &[usize], n: u64) -> f64 {
+    let mut s = NOTHING;
+    for i in 0..sizes.len() {
+        let a = sizes[i] as% u64;
+        if a > 0 {
+            accumulate(&mut s, a as% f64 * surprise(a, n));
+        }
+    }
+    total(s) / n as% f64
+}
+
+/// `n` without rounding.
+fn exactly(n: u64) -> Pair {
+    let high = (n >> 32) as% f64;
+    let low = (n & 0xffffffff) as% f64;
+    fast_two_sum(high * 4294967296.0, low)
+}
+
+/// Two clusters of `a` and `b` among `n` rows, and the least and greatest numbers of common rows.
+#[derive(Copy)]
+struct Meeting {
+    a: u64,
+    b: u64,
+    n: u64,
+    least: u64,
+    most: u64,
+}
+
+fn meeting(a: u64, b: u64, n: u64) -> Meeting {
+    let most = if a < b { a } else { b };
+    let both = a +% b;
+    let least = if both > n { both -% n } else { 0 };
+    Meeting { a: a, b: b, n: n, least: least, most: most }
+}
+
+/// The probability of `k + 1` common rows divided by that of `k`.
+fn rise(m: Meeting, k: u64) -> Pair {
+    let over = exactly((m.a -% k) *% (m.b -% k));
+    let under = exactly((k +% 1) *% (m.n +% k +% 1 -% m.a -% m.b));
+    pair_div(over, under)
+}
+
+/// The mean of `surplus(k / m - 1)` over the distribution of the number `k` of common rows.
+fn mean_surplus(m: Meeting) -> f64 {
+    let product = m.a *% m.b;
+    let middle: u128 = ((m.a as u128) + 1) *% ((m.b as u128) + 1) / ((m.n as u128) + 2);
+    let mut mode: u64 = middle as% u64;
+    if mode < m.least {
+        mode = m.least;
+    }
+    if mode > m.most {
+        mode = m.most;
+    }
+    let mut weights = Pair { hi: 1.0, lo: 0.0 };
+    let mut s = NOTHING;
+    accumulate(&mut s, surplus_of(mode *% m.n, product));
+    let mut w = Pair { hi: 1.0, lo: 0.0 };
+    let mut k: u64 = mode;
+    while k < m.most && w.hi > DROPPED
+        decreases m.most - k
+    {
+        w = pair_mul(w, rise(m, k));
+        k = k + 1;
+        accumulate(&mut weights, w.hi);
+        accumulate(&mut s, w.hi * surplus_of(k *% m.n, product));
+    }
+    w = Pair { hi: 1.0, lo: 0.0 };
+    k = mode;
+    while k > m.least && w.hi > DROPPED
+        decreases k
+    {
+        k = k - 1;
+        w = pair_div(w, rise(m, k));
+        accumulate(&mut weights, w.hi);
+        accumulate(&mut s, w.hi * surplus_of(k *% m.n, product));
+    }
+    total(s) / total(weights)
+}
+
+/// The different sizes above 0 and how many clusters have each.
+struct Kinds {
+    sizes: Vec<usize>,
+    clusters: Vec<usize>,
+}
+
+fn count_runs(sorted: &[usize]) -> Result<Kinds, Error>
+    uses alloc
+{
+    let mut sizes: Vec<usize> = vec_new();
+    let mut clusters: Vec<usize> = vec_new();
+    let mut run: usize = 0;
+    for i in 0..sorted.len() {
+        run = run +% 1;
+        if i + 1 == sorted.len() || sorted[i + 1] != sorted[i] {
+            if sorted[i] > 0 {
+                push(&mut sizes, sorted[i])?;
+                push(&mut clusters, run)?;
+            }
+            run = 0;
+        }
+    }
+    Ok(Kinds { sizes: sizes, clusters: clusters })
+}
+
+fn kinds(sizes: &[usize]) -> Result<Kinds, Error>
+    uses alloc
+{
+    let mut own = copied(&sizes)?;
+    sort::<usize>(&mut own)?;
+    count_runs(&own)
+}
+
+fn expected_of(first: &Kinds, second: &Kinds, n: u64) -> f64 {
+    let mut s = NOTHING;
+    for i in 0..first.sizes.len() {
+        for j in 0..second.sizes.len() {
+            if i < first.clusters.len() && j < second.clusters.len() {
+                let m = meeting(first.sizes[i] as% u64, second.sizes[j] as% u64, n);
+                let pairs = (first.clusters[i] as% u64) *% (second.clusters[j] as% u64);
+                let weight = (m.a *% m.b) as% f64 * pairs as% f64;
+                accumulate(&mut s, weight * mean_surplus(m));
+            }
+        }
+    }
+    total(s) / (n *% n) as% f64
+}
+
+fn at_most_one(x: f64) -> f64 {
+    if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn information(a: &[usize], a_count: usize, b: &[usize], b_count: usize) -> Result<
+    Information,
+    Error,
+> {
+    let t = overlap(&a, a_count, &b, b_count)?;
+    information_of(&t)
+}
+
+pub fn information_of(t: &Overlap) -> Result<Information, Error> {
+    if t.used == 0 {
+        return Err(Error::Domain);
+    }
+    if t.used > MOST {
+        return Err(Error::Limit);
+    }
+    let n = t.used as% u64;
+    let mutual = mutual_of(&t, n);
+    let first = kinds(&t.first_sizes)?;
+    let second = kinds(&t.second_sizes)?;
+    let expected = expected_of(&first, &second, n);
+    let first_entropy = entropy(&t.first_sizes, n);
+    let second_entropy = entropy(&t.second_sizes, n);
+    let mean = (first_entropy + second_entropy) / 2.0;
+    let mut normalized: f64 = 1.0;
+    let mut adjusted: f64 = 1.0;
+    if !same_partition(&t) {
+        normalized = at_most_one(mutual / mean);
+        adjusted = at_most_one((mutual - expected) / (mean - expected));
+    }
+    Ok(
+        Information {
+            mutual: mutual,
+            expected: expected,
+            first_entropy: first_entropy,
+            second_entropy: second_entropy,
+            normalized: normalized,
+            adjusted: adjusted,
+            used: t.used,
+            left_out: t.left_out,
+        },
+    )
+}

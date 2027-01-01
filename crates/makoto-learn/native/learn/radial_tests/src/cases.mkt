@@ -1,0 +1,284 @@
+use learn_failure::{hushed, made, put, refuse};
+use learn_geometry::Teacher;
+
+pub fn next(state: &mut u64) -> u64 {
+    state = state *% 6364136223846793005 +% 1442695040888963407;
+    let high: u64 = state >> 33;
+    if high < 2147483648 { high } else { 0 }
+}
+
+pub fn below(state: &mut u64, n: u64) -> u64 {
+    let v = next(&mut state);
+    v % n
+}
+
+pub fn signed(state: &mut u64, span: i64) -> i64 {
+    let v = below(&mut state, 2 * (span as u64) + 1);
+    (v as i64) - span
+}
+
+impl Teacher for Table {
+    fn measure(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses io, alloc
+    {
+        let label = self.answer(index);
+        match label {
+            Ok(v) => Ok(v),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}
+
+impl Table {
+    fn answer(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses alloc
+    {
+        if self.asked >= self.stop {
+            return Err(refuse(Error::Shape, "the teacher stopped"));
+        }
+        self.asked = self.asked +% 1;
+        let mut label: Vec<i64> = vec_new();
+        if self.counting {
+            put(&mut label, ((self.asked as u64) % 65536) as i64)?;
+            return Ok(label);
+        }
+        for k in 0..self.width {
+            let at: usize = index *% self.width +% k;
+            if at < self.cells.len() {
+                put(&mut label, self.cells[at])?;
+            }
+        }
+        Ok(label)
+    }
+}
+
+pub fn text(out: &mut Buffer, s: &[u8]) {
+    let mut own = Buffer::new();
+    if s.len() > 400 {
+        digest(&mut own, &s);
+    } else {
+        own.text(" [");
+        own.text(&s);
+        own.text("]");
+    }
+    out.text(&own.data);
+    if own.full {
+        out.full = true;
+    }
+}
+
+fn digest(out: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    let mut h: u64 = 0xcbf29ce484222325;
+    for i in 0..s.len() {
+        h = (h ^ (s[i] as u64)) *% 0x100000001b3;
+    }
+    out.text(" #");
+    out.uint(s.len() as u64);
+    out.text(":");
+    out.uint(h);
+}
+
+pub fn numbers(out: &mut Buffer, v: &[usize]) {
+    let mut own = Buffer::new();
+    for i in 0..v.len() {
+        own.text(" ");
+        own.uint(v[i] as u64);
+    }
+    text(&mut out, &own.data);
+}
+
+fn labels(out: &mut Buffer, v: &[Vec<i64>])
+    uses alloc
+{
+    let mut own = Buffer::new();
+    for i in 0..v.len() {
+        for k in 0..v[i].len() {
+            own.text(" ");
+            own.sint(v[i][k]);
+        }
+    }
+    text(&mut out, &own.data);
+}
+
+fn checked(out: &mut Buffer, t: &Trace)
+    uses alloc
+{
+    let mut own = Buffer::new();
+    for i in 0..t.checks.len() {
+        let c = t.checks[i];
+        own.text(" ");
+        own.uint(c.query as u64);
+        own.text(" ");
+        own.uint(c.index as u64);
+        own.text(" ");
+        c.kind.name(&mut own);
+        own.text(" ");
+        own.sint(c.predicted);
+        own.text(" ");
+        own.uint(c.alternatives as u64);
+    }
+    text(&mut out, &own.data);
+}
+
+fn stepped(out: &mut Buffer, t: &BandTrace)
+    uses alloc
+{
+    let mut own = Buffer::new();
+    for i in 0..t.steps.len() {
+        let c = t.steps[i];
+        own.text(" ");
+        c.kind.name(&mut own);
+        own.text(" ");
+        own.uint(c.candidates as u64);
+        own.text(" ");
+        own.uint(c.votes as u64);
+        own.text(" ");
+        own.uint(c.scale as u64);
+    }
+    text(&mut out, &own.data);
+}
+
+fn sampled(out: &mut Buffer, t: &learn_geometry::Trace)
+    uses alloc
+{
+    out.text(" ");
+    out.uint(t.indices.len() as u64);
+    out.text(";");
+    numbers(&mut out, &t.indices);
+    labels(&mut out, &t.labels);
+}
+
+/// Append the line in `own`, so that the length of `out` cannot fall.
+fn whole(out: &mut Buffer, own: &Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    out.text(&own.data);
+    out.text("\n");
+    if own.full {
+        out.full = true;
+    }
+}
+
+pub fn outcome(out: &mut Buffer, found: &Result<Trace, Failure>) {
+    let mut own = Buffer::new();
+    match found {
+        Ok(t) => {
+            t.stop.name(&mut own);
+            sampled(&mut own, &t.samples);
+            numbers(&mut own, &t.cuts);
+            numbers(&mut own, &t.remaining);
+            checked(&mut own, &t);
+        }
+        Err(e) => {
+            own.text("refused");
+            text(&mut own, &e.text);
+        }
+    }
+    whole(&mut out, &own);
+}
+
+pub fn band_outcome(out: &mut Buffer, found: &Result<BandTrace, Failure>) {
+    let mut own = Buffer::new();
+    match found {
+        Ok(t) => {
+            t.stop.name(&mut own);
+            sampled(&mut own, &t.samples);
+            stepped(&mut own, &t);
+        }
+        Err(e) => {
+            own.text("refused");
+            text(&mut own, &e.text);
+        }
+    }
+    whole(&mut out, &own);
+}
+
+pub fn power(v: i64, half: u64) -> i64 {
+    if v == 0 {
+        return 0;
+    }
+    let s: i64 = v *% v;
+    if half == 0 { s } else if half == 1 { s *% s } else { s *% s *% s }
+}
+
+pub fn pair(x: i64, y: i64) -> Result<Vec<i64>, Failure> {
+    let done = paired(x, y);
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn paired(x: i64, y: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut v = made(1, x)?;
+    put(&mut v, y)?;
+    Ok(v)
+}
+
+pub fn ranges(min: i64, max: i64, low: i64, high: i64) -> [Bounds; 2] {
+    [Bounds { min: min, max: max }, Bounds { min: low, max: high }]
+}
+
+fn fill(out: &mut [usize], step: u64, first: u64) {
+    let n: u64 = out.len() as u64;
+    for p in 0..out.len() {
+        if n > 0 {
+            let row: usize = ((step *% (p as u64) +% first) % n) as usize;
+            if row < out.len() {
+                out[row] = p;
+            }
+        }
+    }
+}
+
+fn placed(count: usize, step: u64, first: u64) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out = made(count, 0usize)?;
+    fill(&mut out, step, first);
+    Ok(out)
+}
+
+pub fn places(count: usize, step: u64, first: u64) -> Result<Vec<usize>, Failure> {
+    let done = placed(count, step, first);
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn rows(low: [i64; 2], place: &[usize]) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i64>> = vec_new();
+    for i in 0..place.len() {
+        let p: usize = place[i];
+        let x: i64 = (p % 256) as i64;
+        let y: i64 = ((p / 256) % 256) as i64;
+        put(&mut out, pair(low[0] +% x, low[1] +% y)?)?;
+    }
+    Ok(out)
+}
+
+fn squared(low: [i64; 2], count: usize, step: u64, first: u64) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+{
+    let place = placed(count, step, first)?;
+    rows(low, &place)
+}
+
+pub fn square(low: [i64; 2], count: usize, step: u64, first: u64) -> Result<
+    Vec<Vec<i64>>,
+    Failure,
+> {
+    let done = squared(low, count, step, first);
+    match done {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}

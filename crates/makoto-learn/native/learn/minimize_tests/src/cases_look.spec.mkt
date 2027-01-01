@@ -1,0 +1,186 @@
+use learn_failure::Failure;
+use learn_minimize::Minimum;
+use ml_check::Report;
+
+// Running a search in a test, and looking at the points that it measured. Rows are counted from 0,
+// so row 13 is call 14.
+
+/// A finished search, with the span of the first axis as a float. The tests multiply it by the
+/// scales of the search.
+pub struct Look {
+    pub end: Minimum,
+    pub span: f64,
+}
+
+pub fn seen(m: Minimum) -> Look;
+
+/// A search whose costs a script gives. The result passed `confirm`.
+pub fn play(
+    r: &mut Report,
+    spans: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    code: &[u8],
+    p: &[u128],
+) -> Result<Look, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => budget > 0,
+        Err(_) => true,
+    };
+
+/// A search whose costs the program of a `Machine` gives. The result passed `confirm`.
+pub fn compute(
+    r: &mut Report,
+    spans: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    code: &[u8],
+    consts: &[u128],
+) -> Result<Look, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => budget > 0,
+        Err(_) => true,
+    };
+
+/// Check what holds for every search: one call for each evaluation and each row of the log, at
+/// most `budget` of them, distinct points in the box, and the first of the lowest costs wins.
+pub fn confirm(r: &mut Report, m: &Look, spans: &[u128], budget: usize, calls: usize)
+    uses io
+    ensures r.checks == old(r).checks +% 1;
+
+/// Coordinate `j` of row `i`, or 0.
+pub fn at(m: &Look, i: usize, j: usize) -> u128
+    ensures m.end.model.observations.len() == 0 ==> result == 0;
+
+/// The cost of row `i`, or 0.
+pub fn cost_at(m: &Look, i: usize) -> u128
+    ensures m.end.model.observations.len() == 0 ==> result == 0;
+
+/// Row `i`, or an empty one.
+pub fn row(m: &Look, i: usize) -> Result<Vec<u128>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(x) => m.end.model.observations.len() == 0 ==> x.len() == 0,
+        Err(_) => true,
+    };
+
+/// The first of the lowest costs among the first `n` rows.
+pub fn best_of(m: &Look, n: usize) -> usize
+    ensures n == 0 ==> result == 0;
+
+/// How many rows there are.
+pub fn count(m: &Look) -> usize
+    ensures result == m.end.model.observations.len();
+
+/// Whether the log of `short` is the first `n` rows of `long`, with their costs.
+pub fn begins(short: &Look, long: &Look, n: usize) -> bool
+    ensures short.end.model.observations.len() != n ==> !result;
+
+/// Whether the rows from `from` up to `to` exist in both logs and have the same points.
+pub fn same_points(a: &Look, b: &Look, from: usize, to: usize) -> bool
+    ensures a.end.model.observations.len() < to ==> !result;
+
+/// Whether two points are equal.
+pub fn equal_points(a: &[u128], b: &[u128]) -> bool
+    ensures a.len() != b.len() ==> !result;
+
+example equal_points([1, 2], [1, 2]) == true;
+example equal_points([1, 2], [1]) != true;
+
+/// Whether row `i` is the point `x`.
+pub fn row_is(m: &Look, i: usize, x: &[u128]) -> bool
+    ensures m.end.model.observations.len() <= i ==> !result;
+
+/// The spans `x[0], x[1], ..`, repeated `n` times.
+pub fn repeated(x: &[u128], n: usize) -> Result<Vec<u128>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => n == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+example repeated([1, 2], 2) == Ok([1, 2, 1, 2]);
+example repeated([1, 2], 0) != Ok([1]);
+
+/// `(a + b) / 2`, rounded down.
+pub fn middle(a: u128, b: u128) -> u128
+    ensures a == b ==> result == a;
+
+example middle(3, 6) == 4;
+example middle(3, 3) != 4;
+
+/// `middle` for each coordinate.
+pub fn midpoints(a: &[u128], b: &[u128]) -> Result<Vec<u128>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => a.len() == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+example midpoints([1, 2], [3, 8]) == Ok([2, 5]);
+example midpoints([], [3, 8]) != Ok([2]);
+
+/// `midpoints` of rows `i` and `k`.
+pub fn between(m: &Look, i: usize, k: usize) -> Result<Vec<u128>, Failure>
+    uses alloc;
+
+/// The point halfway between the winner and the middle of the box.
+pub fn halfway(m: &Look) -> Result<Vec<u128>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => m.end.input.len() == 0 ==> v.len() == 0,
+        Err(_) => true,
+    };
+
+/// In how many coordinates row `i` differs from `x`.
+pub fn moved(m: &Look, i: usize, x: &[u128]) -> usize
+    ensures x.len() == 0 ==> result == 0;
+
+/// The sum of the distances from row `i` to `x` over all coordinates.
+pub fn travel(m: &Look, i: usize, x: &[u128]) -> u128
+    ensures x.len() == 0 ==> result == 0;
+
+/// `x` as an integer, rounded with halves away from zero.
+pub fn whole(x: f64) -> u128;
+
+/// The rounded product of a span and a fraction of it.
+pub fn part(span: f64, scale: f64) -> u128;
+
+/// `span * (scale / (1 + decay * calls / d))`, rounded: the radius of a batch after `calls`
+/// calls of the projection search with `d` movable axes.
+pub fn faded(span: f64, scale: f64, decay: f64, calls: usize, d: usize) -> u128;
+
+/// `faded` with the product before the quotient.
+pub fn faded_late(span: f64, scale: f64, decay: f64, calls: usize, d: usize) -> u128;
+
+/// Whether every movable coordinate of the rows from `from` up to `to` lies `step` below or above
+/// `center`, or at the end of the axis when that is closer.
+pub fn ring(m: &Look, from: usize, to: usize, center: &[u128], step: u128) -> bool
+    ensures m.end.model.observations.len() < to ==> !result;
+
+/// `ring` for the 16 rows from `from` on without row 127, which measures a provisional center.
+pub fn batch(m: &Look, from: usize, center: &[u128], step: u128) -> bool
+    ensures m.end.model.observations.len() < 16 ==> !result;
+
+/// Whether every movable coordinate of the rows from `from` up to `to` lies exactly `step` away
+/// from `center`.
+pub fn exact(m: &Look, from: usize, to: usize, center: &[u128], step: u128) -> bool
+    ensures m.end.model.observations.len() < to ==> !result;
+
+/// Whether every movable coordinate has 8 of the rows from `from` up to `to` at `center - step`
+/// and 8 of them at `center + step`, both kept within the axis.
+pub fn even(m: &Look, from: usize, to: usize, center: &[u128], step: u128) -> bool
+    ensures m.end.model.observations.len() < to ==> !result;
+
+/// Whether the rows after call 384 are a batch around a point `quarters` quarters of the way from
+/// the middle of the box to the winner.
+pub fn delayed(m: &Look, quarters: usize, scale: f64) -> Result<bool, Failure>
+    uses alloc;
+
+/// A search with 545 equal axes whose first 64 calls schedule a delayed projection with a peak
+/// response of 5. `w` has the number of records and the total gain of each window of 64 calls that
+/// follows. A batch of 16 more calls ends the search.
+pub fn windows(r: &mut Report, w: &[u128]) -> Result<Look, Failure>
+    uses io, alloc;

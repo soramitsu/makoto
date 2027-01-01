@@ -1,0 +1,375 @@
+use ml_draw::{normal, uniform};
+use ml_model_choice::{Smoothing, Statistics};
+use ml_model_local::{LocalKernel, Width};
+use ml_random::{Rng, seeded};
+use ml_stats_lowess::{FRACTION, ROUNDS, SKIP, lowess};
+use ml_vec::{filled, push};
+use smooth_data::{Truth, planted};
+use smooth_show::show_numbers;
+
+/// The ways to fit a curve that are compared.
+#[derive(Copy)]
+enum Method {
+    Spline(Smoothing),
+    Penalized(Smoothing),
+    Local(usize),
+    Lowess,
+}
+
+const METHODS: usize = 8;
+
+fn method_of(k: usize) -> Method {
+    if k == 0 {
+        return Method::Spline(Smoothing::Likelihood);
+    }
+    if k == 1 {
+        return Method::Spline(Smoothing::Generalized);
+    }
+    if k == 2 {
+        return Method::Spline(Smoothing::LeaveOneOut);
+    }
+    if k == 3 {
+        return Method::Penalized(Smoothing::Likelihood);
+    }
+    if k == 4 {
+        return Method::Penalized(Smoothing::Generalized);
+    }
+    if k == 5 {
+        return Method::Local(1);
+    }
+    if k == 6 { Method::Local(2) } else { Method::Lowess }
+}
+
+fn truth_of(k: usize) -> Truth {
+    if k == 0 {
+        return Truth::Flat;
+    }
+    if k == 1 {
+        return Truth::Bend;
+    }
+    if k == 2 {
+        return Truth::Step;
+    }
+    if k == 3 { Truth::U } else { Truth::S }
+}
+
+/// How many places the coverage is counted at.
+const PLACES: usize = 50;
+
+/// What the runs of one setting add up to.
+#[derive(Copy)]
+struct Tally {
+    held: usize,
+    count: usize,
+    absent: usize,
+    freedom: f64,
+    /// The estimated residual variance.
+    variance: f64,
+    /// The mean square error of the curve.
+    square: f64,
+    /// The mean square of the standard errors.
+    error: f64,
+    /// Fits that a search ended at an end of its range.
+    edges: usize,
+}
+
+fn no_tally() -> Tally {
+    Tally {
+        held: 0,
+        count: 0,
+        absent: 0,
+        freedom: 0.0,
+        variance: 0.0,
+        square: 0.0,
+        error: 0.0,
+        edges: 0,
+    }
+}
+
+fn place(i: usize) -> f64 {
+    (i as% f64 + 0.5) / (PLACES as% f64)
+}
+
+/// Compare a band with the planted curve.
+fn compared(
+    t: Tally,
+    truth: Truth,
+    values: &[f64],
+    low: &[f64],
+    high: &[f64],
+    factor: f64,
+    held: &mut [f64],
+) -> Tally
+    ensures held.len() == old(held).len()
+{
+    let mut s = t;
+    for i in 0..values.len()
+        invariant held.len() == old(held).len()
+    {
+        if i < low.len() && i < high.len() && i < held.len() && values[i] == values[i] {
+            let f = planted(truth, place(i));
+            let d = values[i] - f;
+            let e = (high[i] - low[i]) / (2.0 * factor);
+            s.square = s.square + d * d;
+            s.error = s.error + e * e;
+            s.count = s.count +% 1;
+            if low[i] <= f && f <= high[i] {
+                s.held = s.held +% 1;
+                held[i] = held[i] + 1.0;
+            }
+        } else {
+            // The curve has no value here: outside the range, or without an observation nearby.
+            s.absent = s.absent +% 1;
+            if i < held.len() {
+                held[i] = held[i] + 1.0;
+            }
+        }
+    }
+    s
+}
+
+fn noted(t: Tally, freedom: f64, variance: f64, edge: bool) -> Tally {
+    let mut s = t;
+    s.freedom = s.freedom + freedom;
+    s.variance = s.variance + variance;
+    if edge {
+        s.edges = s.edges +% 1;
+    }
+    s
+}
+
+fn one_run(
+    m: Method,
+    truth: Truth,
+    xs: &[f64],
+    ys: &[f64],
+    places: &[f64],
+    t: Tally,
+    held: &mut [f64],
+) -> Result<Tally, Error>
+    uses alloc
+    ensures held.len() == old(held).len()
+{
+    let none: [f64; 0] = [];
+    match m {
+        Method::Spline(c) => {
+            let f = ml_model_smooth::fit(&xs, &ys, &none, c)?;
+            let b = ml_model_smooth::band(&f, &places, 0.95)?;
+            let s = f.statistics;
+            let u = compared(t, truth, &b.values, &b.low, &b.high, b.factor, &mut held);
+            Ok(noted(u, s.freedom, s.variance, s.edge))
+        }
+        Method::Penalized(c) => {
+            let o = ml_model_penalized::Options { segments: 40, degree: 3, order: 2, choice: c };
+            let f = ml_model_penalized::fit(&xs, &ys, &none, &o)?;
+            let b = ml_model_penalized::band(&f, &places, 0.95)?;
+            let s = f.statistics;
+            let u = compared(t, truth, &b.values, &b.low, &b.high, b.factor, &mut held);
+            Ok(noted(u, s.freedom, s.variance, s.edge))
+        }
+        Method::Local(d) => {
+            let o = ml_model_local::Options {
+                degree: d,
+                kernel: LocalKernel::Epanechnikov,
+                width: Width::LeaveOneOut,
+            };
+            let f = ml_model_local::fit(&xs, &ys, &none, &o)?;
+            let b = ml_model_local::band(&f, &places, 0.95)?;
+            let s = f.statistics;
+            let u = compared(t, truth, &b.values, &b.low, &b.high, b.factor, &mut held);
+            Ok(noted(u, s.freedom, s.variance, s.edge))
+        }
+        Method::Lowess => Ok(t),
+    }
+}
+
+/// Draw predictors at random places and responses about the curve.
+fn draw(xs: &mut [f64], ys: &mut [f64], truth: Truth, noise: f64, g: &mut Rng)
+    ensures xs.len() == old(xs).len()
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len() && ys.len() == old(ys).len()
+    {
+        let x = uniform(&mut g);
+        let e = normal(&mut g);
+        xs[i] = x;
+        if i < ys.len() {
+            ys[i] = planted(truth, x) + noise * e;
+        }
+    }
+}
+
+fn least_of(v: &[f64]) -> f64 {
+    let mut s = 1.0 / 0.0;
+    for i in 0..v.len() {
+        if v[i] < s {
+            s = v[i];
+        }
+    }
+    s
+}
+
+fn setting(truth: usize, n: usize, noise: f64, runs: usize, seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut places: Vec<f64> = vec_new();
+    for i in 0..PLACES {
+        push(&mut places, place(i))?;
+    }
+    let kind = truth_of(truth);
+    for k in 0..METHODS {
+        if k + 1 == METHODS {
+            break;
+        }
+        let mut g = seeded(seed);
+        let mut held = filled(PLACES, 0.0)?;
+        let mut t = no_tally();
+        for _run in 0..runs {
+            let mut xs = filled(n, 0.0)?;
+            let mut ys = filled(n, 0.0)?;
+            draw(&mut xs, &mut ys, kind, noise, &mut g);
+            t = one_run(method_of(k), kind, &xs, &ys, &places, t, &mut held)?;
+        }
+        let r = runs as% f64;
+        let c = t.count as% f64;
+        let line = [
+            truth as% f64,
+            n as% f64,
+            noise,
+            k as% f64,
+            r,
+            t.held as% f64 / c,
+            least_of(&held) / r,
+            t.freedom / r,
+            f64_sqrt(t.variance / r) / noise,
+            f64_sqrt(t.square / c) / noise,
+            f64_sqrt(t.error / c) / noise,
+            t.edges as% f64 / r,
+            t.absent as% f64 / (r * (PLACES as% f64)),
+        ];
+        show_numbers("cover", &line)?;
+    }
+    Ok(())
+}
+
+/// A quarter of the runs where each takes long.
+fn fewer(runs: usize, n: usize) -> usize {
+    if n >= 1000 { runs / 4 } else { runs }
+}
+
+pub fn coverage(runs: usize, noises: &[f64]) -> Result<(), Error> {
+    let sizes = [20usize, 50, 200, 1000];
+    for truth in 0..3usize {
+        for s in 0..4usize {
+            for e in 0..noises.len() {
+                let seed = 1000 *% truth as u64 +% 10 *% s as u64 +% e as u64;
+                setting(truth, sizes[s], noises[e], fewer(runs, sizes[s]), seed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Systematic errors
+
+/// The curve of a method at each row, for predictors in increasing order.
+fn fitted(m: Method, xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let none: [f64; 0] = [];
+    match m {
+        Method::Spline(c) => {
+            let mut f = ml_model_smooth::fit(&xs, &ys, &none, c)?;
+            let v = mem_replace(&mut f.fitted, vec_new());
+            Ok(v)
+        }
+        Method::Penalized(c) => {
+            let o = ml_model_penalized::Options { segments: 40, degree: 3, order: 2, choice: c };
+            let mut f = ml_model_penalized::fit(&xs, &ys, &none, &o)?;
+            let v = mem_replace(&mut f.fitted, vec_new());
+            Ok(v)
+        }
+        Method::Local(d) => {
+            let o = ml_model_local::Options {
+                degree: d,
+                kernel: LocalKernel::Epanechnikov,
+                width: Width::LeaveOneOut,
+            };
+            let mut f = ml_model_local::fit(&xs, &ys, &none, &o)?;
+            let v = mem_replace(&mut f.fitted, vec_new());
+            Ok(v)
+        }
+        Method::Lowess => {
+            let mut f = lowess(&xs, &ys, FRACTION, ROUNDS, SKIP)?;
+            let v = mem_replace(&mut f.values, vec_new());
+            Ok(v)
+        }
+    }
+}
+
+/// The row whose predictor `(i / (n - 1))^2` is nearest to `x`.
+fn row_at(x: f64, n: usize) -> usize {
+    let k = f64_floor(f64_sqrt(x) * (n as% f64 - 1.0) + 0.5) as% usize;
+    if k < n { k } else { 0 }
+}
+
+fn bias_of(truth: usize, n: usize, noise: f64, runs: usize, seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let kind = truth_of(truth);
+    // Both ends, and the turning point of the U or the two sharpest bends of the S.
+    let spots = [0.0, 1.0, if truth == 3 { 0.5 } else { 0.4375 }, 0.5625];
+    for k in 0..METHODS {
+        let mut g = seeded(seed);
+        let mut mean = [0.0; 4];
+        let mut square = [0.0; 4];
+        for _run in 0..runs {
+            let mut xs = filled(n, 0.0)?;
+            let mut ys = filled(n, 0.0)?;
+            for i in 0..n {
+                let t = i as% f64 / (n as% f64 - 1.0);
+                let e = normal(&mut g);
+                if i < xs.len() && i < ys.len() {
+                    xs[i] = t * t;
+                    ys[i] = planted(kind, t * t) + noise * e;
+                }
+            }
+            let f = fitted(method_of(k), &xs, &ys)?;
+            for j in 0..4usize {
+                let row = row_at(spots[j], n);
+                if row < f.len() && row < xs.len() {
+                    let d = (f[row] - planted(kind, xs[row])) / noise;
+                    mean[j] = mean[j] + d;
+                    square[j] = square[j] + d * d;
+                }
+            }
+        }
+        let r = runs as% f64;
+        let mut line = [0.0; 13];
+        line[0] = truth as% f64;
+        line[1] = n as% f64;
+        line[2] = noise;
+        line[3] = k as% f64;
+        line[4] = r;
+        for j in 0..4usize {
+            line[5 + j] = mean[j] / r;
+            line[9 + j] = f64_sqrt(square[j] / r);
+        }
+        show_numbers("bias", &line)?;
+    }
+    Ok(())
+}
+
+pub fn bias(runs: usize, noises: &[f64]) -> Result<(), Error> {
+    let sizes = [40usize, 200, 1000];
+    for truth in 3..5usize {
+        for s in 0..3usize {
+            for e in 0..noises.len() {
+                let seed = 5000 +% 100 *% truth as u64 +% 10 *% s as u64 +% e as u64;
+                bias_of(truth, sizes[s], noises[e], fewer(runs, sizes[s]), seed)?;
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,129 @@
+// Joins between the reports that qualify the collected chain and the
+// grouped studies. See README.md for the modes.
+mod clocks;
+mod decimals;
+mod joins;
+mod rebuild;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::float_shortest::shortest;
+use std::json_object::checked;
+use std::json_order::compact_ascii;
+use std::json_text::indented;
+use std::json_value::at_path;
+use std::json_value::encoded;
+
+// The end of the string or number that starts at pos in a compact document.
+fn token(doc: &[u8], pos: usize) -> usize
+    requires pos < doc.len()
+    ensures pos < result && result <= doc.len()
+{
+    let quoted = doc[pos] == 34;
+    let mut i = pos+1;
+    while i < doc.len()
+        invariant pos < i && i <= doc.len()
+        decreases doc.len()-i
+    {
+        let c = doc[i];
+        if quoted {
+            if c == 34 { return i+1; }
+            if c == 92 && i+1 < doc.len() { i += 1; }
+        } else if c == 44 || c == 93 || c == 125 { return i; }
+        i += 1;
+    }
+    i
+}
+
+fn is_real(number: &[u8]) -> bool {
+    for i in 0usize..number.len() {
+        if number[i] == 46 || number[i] == 69 || number[i] == 101 { return true; }
+    }
+    false
+}
+
+// The summaries of the studies hold every ratio as an exact decimal. Write
+// it as the shortest text of the same binary64 value.
+fn shown(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact_ascii(&raw)?;
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < doc.len()
+        invariant pos <= doc.len()
+        decreases doc.len()-pos
+    {
+        let c = doc[pos];
+        let plain = c != 34 && c != 45 && (c < 48 || c > 57);
+        let last = if plain { pos+1 } else { token(&doc,pos) };
+        if last <= pos || last > doc.len() { return None; }
+        if !plain && c != 34 && is_real(&doc[pos..last]) {
+            let bits = decimals::binary64(&doc[pos..last])?;
+            let text = shortest(bits)?;
+            put(&mut out,&text);
+        } else { put(&mut out,&doc[pos..last]); }
+        pos = last;
+    }
+    let short = finish(out)?;
+    let text = indented(&short,2)?;
+    concat(&text,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"control") {
+        let k = argument(2,9)?;
+        return joins::control(k as usize);
+    }
+    if equal(&mode,b"inputs") {
+        let kind = path_argument(2)?;
+        return rebuild::inputs(&kind);
+    }
+    let first = read_argument(2,67108864)?;
+    if equal(&mode,b"shown") { return shown(&first); }
+    if equal(&mode,b"unique") { return clocks::unique(&first); }
+    if equal(&mode,b"consistent") {
+        let ok = clocks::consistent(&first)?;
+        return if ok { copy(b"true") } else { copy(b"false") };
+    }
+    if equal(&mode,b"windows") {
+        // windows REPORT GROUP CSV
+        let group = path_argument(3)?;
+        let data = read_argument(4,16777216)?;
+        return clocks::windows(&first,&group,&data);
+    }
+    if equal(&mode,b"regions") {
+        let decoder = path_argument(3)?;
+        return joins::regions(&first,&decoder);
+    }
+    if equal(&mode,b"architecture") {
+        // architecture REPORTS SAIL_DIGEST LAYOUT
+        let decoder = path_argument(3)?;
+        let layout = read_argument(4,1048576)?;
+        return joins::architecture(&first,&decoder,&layout);
+    }
+    if equal(&mode,b"edited") {
+        let k = argument(3,9)?;
+        return joins::edited(&first,k as usize);
+    }
+    if equal(&mode,b"item") {
+        // item DOCUMENT PATH, such as '["studies","collected",0]'
+        let path = path_argument(3)?;
+        let doc = checked(&first)?;
+        let pos = at_path(&doc,0,&path,0)?;
+        return encoded(&doc,pos);
+    }
+    let plan = read_argument(3,65536)?;
+    if equal(&mode,b"measurements") { return joins::measurements(&first,&plan); }
+    if equal(&mode,b"summary") { return joins::summary(&first,&plan); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

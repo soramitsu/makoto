@@ -1,0 +1,55 @@
+use ml_cluster_overlap::Overlap;
+use ml_error::Error;
+
+/// How much one clustering tells about another, in nats.
+///
+/// For a row drawn at random, `p(i, j)` is the probability of cluster `i` in the first clustering
+/// and `j` in the second. With `m = a_i b_j / n` for clusters of `a_i` and `b_j` rows and `k`
+/// common rows, the mutual information is the sum of `(k / n) ln(k / m)`. It is computed as the
+/// sum of `(k ln(k / m) - k + m) / n` over all pairs of clusters, which is the same number,
+/// because the `k` and the `m` have the same sum, and which has no negative terms to cancel.
+///
+/// `expected` is the mean of the mutual information over all ways to deal the rows out to
+/// clusters of the given sizes (Vinh, Epps and Bailey 2010). The common part of two clusters then
+/// has the hypergeometric distribution, and the mean is the sum over all `k` of its
+/// probability times the same term. The probabilities are computed from the most likely `k`
+/// outward with pairs of numbers, and the sum ends where they are below 2^-100 of the largest.
+///
+/// Rows that are noise in either clustering are left out. A cluster of one row counts like any
+/// other. Many such clusters make the mutual information and its expectation large together,
+/// which is why `adjusted` is the number to compare across numbers of clusters.
+#[derive(Copy)]
+pub struct Information {
+    pub mutual: f64,
+    pub expected: f64,
+    /// The entropies of the two clusterings, `-sum (a_i / n) ln(a_i / n)`. `mutual /
+    /// first_entropy` is the homogeneity of the second clustering when the first is the truth,
+    /// and `mutual / second_entropy` its completeness.
+    pub first_entropy: f64,
+    pub second_entropy: f64,
+    /// `mutual` divided by the mean of the two entropies, from 0 to 1. This is also the
+    /// V-measure.
+    pub normalized: f64,
+    /// `(mutual - expected) / (mean entropy - expected)`, at most 1 and 0 on average for
+    /// unrelated clusterings.
+    pub adjusted: f64,
+    /// The number of rows that were counted and of those that were left out as noise.
+    pub used: usize,
+    pub left_out: usize,
+}
+
+/// The information in the labels `a` of `a_count` clusters about `b` of `b_count`. When both
+/// clusterings put the same rows together, `normalized` and `adjusted` are exactly 1, also in the
+/// cases in which the formulas are 0 / 0.
+///
+/// `Error::Domain` when no row is left. The other errors are those of
+/// `ml_cluster_overlap::overlap`.
+pub fn information(a: &[usize], a_count: usize, b: &[usize], b_count: usize) -> Result<
+    Information,
+    Error,
+>
+    uses alloc;
+
+/// The same from a table that `overlap` made.
+pub fn information_of(t: &Overlap) -> Result<Information, Error>
+    uses alloc;

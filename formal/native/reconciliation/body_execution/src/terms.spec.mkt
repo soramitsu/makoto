@@ -1,0 +1,285 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// One value of the interpreter. The sorts below 8 are concrete: 0 for a
+/// missing value, 1 for integers, 2 for truth values, 3 for strings, 4 for
+/// pairs and 5 for opaque tokens. Solver terms have sort 8 for Bool, 9 for
+/// Int and 16 plus the width for bit vectors. The arguments are count
+/// entries of links in Terms from start on.
+pub struct Row {
+    pub op: usize,
+    pub sort: usize,
+    pub n: BigInt,
+    pub hi: usize,
+    pub lo: usize,
+    pub start: usize,
+    pub count: usize,
+}
+
+/// Interned values. Equal contents have one number, and the arguments of a
+/// term have smaller numbers than the term.
+///
+/// Stop is zero while the execution runs. 1 is a refusal, whose text is in
+/// reason. 2 asks for one more branch decision, 3 is an assumed fault of a
+/// record helper, 4 is the alignment abort, and 5 is any other failure,
+/// for which the original raised something else than a ValueError.
+pub struct Terms {
+    pub rows: Vec<Row>,
+    pub links: Vec<usize>,
+    pub keys: Pool,
+    pub names: Pool,
+    pub stop: u8,
+    pub reason: Vec<u8>,
+}
+
+/// A table without values, for examples.
+pub spec fn blank_terms(p: Pool, stop: u8, reason: Vec<u8>) -> Terms {
+    Terms { rows:[], links:[], keys:p, names:p, stop:stop, reason:reason }
+}
+
+pub fn terms() -> Terms
+    uses alloc
+    ensures result.rows.len() == 0 && result.stop == 0 && result.reason.len() == 0;
+example terms() admits blank_terms(empty_pool(),0,[]);
+example terms() forbids blank_terms(empty_pool(),1,[]);
+
+/// Record the first refusal. The result is always None.
+pub fn refuse(t: &mut Terms, reason: &[u8]) -> Option<usize>
+    uses alloc
+    ensures result == None && t.stop != 0;
+example refuse(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),1,[110,111]),b"no") admits None;
+example refuse(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),1,[110,111]),b"no") forbids Some(0);
+
+/// Stop for another cause. An earlier one has priority.
+pub fn halt(t: &mut Terms, code: u8) -> Option<usize>
+    ensures result == None && (old(t).stop != 0 ==> t.stop == old(t).stop);
+example halt(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),2,[]),2) admits None;
+example halt(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),2,[]),2) forbids Some(0);
+
+/// Clear the cause, to go on with another path.
+pub fn resume(t: &mut Terms)
+    ensures t.stop == 0;
+example resume(blank_terms(empty_pool(),1,[33]) => blank_terms(empty_pool(),0,[]));
+example resume(blank_terms(empty_pool(),1,[33]) => blank_terms(empty_pool(),1,[33])) forbids ();
+
+pub fn sort(t: &Terms, id: usize) -> usize
+    ensures result != 0 ==> id < t.rows.len();
+example sort(blank_terms(empty_pool(),0,[]),0) admits 0;
+example sort(blank_terms(empty_pool(),0,[]),0) forbids 1;
+
+pub fn symbolic(t: &Terms, id: usize) -> bool
+    ensures result ==> id < t.rows.len();
+example symbolic(blank_terms(empty_pool(),0,[]),0) admits false;
+example symbolic(blank_terms(empty_pool(),0,[]),0) forbids true;
+
+/// The width of a bit vector, and zero for every other value.
+pub fn width(t: &Terms, id: usize) -> usize
+    ensures result != 0 ==> id < t.rows.len();
+example width(blank_terms(empty_pool(),0,[]),0) admits 0;
+example width(blank_terms(empty_pool(),0,[]),0) forbids 64;
+
+/// The operator, or the name of a constant, string or token.
+pub fn name(t: &Terms, id: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => id < t.rows.len(), None => true, };
+example name(blank_terms(empty_pool(),0,[]),0) admits None;
+example name(blank_terms(empty_pool(),0,[]),0) forbids Some([]);
+
+pub fn is(t: &Terms, id: usize, op: &[u8]) -> bool
+    uses alloc
+    ensures result ==> id < t.rows.len();
+example is(blank_terms(empty_pool(),0,[]),0,b"lit") admits false;
+example is(blank_terms(empty_pool(),0,[]),0,b"lit") forbids true;
+
+pub fn child(t: &Terms, id: usize, i: usize) -> Option<usize>
+    ensures match result { Some(k) => k < t.rows.len() && id < t.rows.len(), None => true, };
+example child(blank_terms(empty_pool(),0,[]),0,0) admits None;
+example child(blank_terms(empty_pool(),0,[]),0,0) forbids Some(0);
+
+pub fn arity(t: &Terms, id: usize) -> usize
+    ensures result != 0 ==> id < t.rows.len();
+example arity(blank_terms(empty_pool(),0,[]),0) admits 0;
+example arity(blank_terms(empty_pool(),0,[]),0) forbids 1;
+
+/// The number of an integer, truth value or literal.
+pub fn value(t: &Terms, id: usize) -> Option<BigInt>
+    uses alloc
+    ensures match result { Some(_) => id < t.rows.len(), None => true, };
+example value(blank_terms(empty_pool(),0,[]),0) admits None;
+example value(blank_terms(empty_pool(),0,[]),0) forbids Some(0);
+
+/// The missing value of the interpreter.
+pub fn nothing(t: &mut Terms) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example nothing(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[])) admits None;
+example nothing(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[])) forbids Some(0);
+
+/// A concrete integer.
+pub fn whole(t: &mut Terms, n: BigInt) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example whole(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),7) admits None;
+example whole(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),7) forbids Some(0);
+
+pub fn truth(t: &mut Terms, b: bool) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example truth(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),true) admits None;
+example truth(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),true) forbids Some(0);
+
+pub fn string(t: &mut Terms, text: &[u8]) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example string(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"a") admits None;
+example string(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"a") forbids Some(0);
+
+pub fn couple(t: &mut Terms, a: usize, b: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example couple(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0) admits None;
+example couple(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0) forbids Some(0);
+
+/// An opaque value that is only passed on.
+pub fn token(t: &mut Terms, kind: &[u8]) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example token(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"AccType") admits None;
+example token(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"AccType") forbids Some(0);
+
+/// Two to the power w. Zero for exponents above 65536.
+pub fn power(w: usize) -> BigInt
+    ensures w > 65536 ==> result == 0;
+example power(65537) admits 0;
+example power(65537) forbids 1;
+
+/// The bit vector of n modulo two to the power w.
+pub fn literal(t: &mut Terms, n: BigInt, w: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example literal(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),1,0) admits None;
+example literal(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),1,0) forbids Some(0);
+
+/// An Int numeral of the solver.
+pub fn integer(t: &mut Terms, n: BigInt) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example integer(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),1) admits None;
+example integer(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),1) forbids Some(0);
+
+/// A Bool constant of the solver.
+pub fn verdict(t: &mut Terms, b: bool) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example verdict(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),true) admits None;
+example verdict(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),true) forbids Some(0);
+
+/// A free constant.
+pub fn variable(t: &mut Terms, key: &[u8], sort: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example variable(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"x",0) admits None;
+example variable(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"x",0) forbids Some(0);
+
+pub fn free(t: &Terms, id: usize) -> bool
+    ensures result ==> id < t.rows.len();
+example free(blank_terms(empty_pool(),0,[]),0) admits false;
+example free(blank_terms(empty_pool(),0,[]),0) forbids true;
+
+/// Apply an operator of the solver with its numeric parameters. Refuse
+/// operators and sorts outside the supported table.
+pub fn apply(t: &mut Terms, op: &[u8], args: &[usize], hi: usize, lo: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example apply(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"bvadd",[],0,0) admits None;
+example apply(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"bvadd",[],0,0) forbids Some(0);
+
+/// Python arithmetic. Op is one of the characters + - * & | and ^.
+pub fn arithmetic(t: &mut Terms, op: u8, a: usize, b: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example arithmetic(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),43,0,0) admits None;
+example arithmetic(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),43,0,0) forbids Some(0);
+
+/// A comparison, from 0 to 5 for == != < <= > and >=. Bit vectors are
+/// compared as signed numbers.
+pub fn relation(t: &mut Terms, op: u8, a: usize, b: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example relation(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0) admits None;
+example relation(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0) forbids Some(0);
+
+/// The unsigned comparison with the same numbers from 2 on.
+pub fn unsigned(t: &mut Terms, op: u8, a: usize, b: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example unsigned(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),2,0,0) admits None;
+example unsigned(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),2,0,0) forbids Some(0);
+
+/// Whether both sides of the equation of a and b are the same term.
+pub fn same(t: &mut Terms, a: usize, b: usize) -> Option<bool>
+    uses alloc
+    ensures match result { Some(_) => t.rows.len() > 0, None => true, };
+example same(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0) admits None;
+example same(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0) forbids Some(true);
+
+pub fn invert(t: &mut Terms, a: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example invert(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0) admits None;
+example invert(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0) forbids Some(0);
+
+pub fn negation(t: &mut Terms, a: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example negation(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0) admits None;
+example negation(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0) forbids Some(0);
+
+/// The value as w bits.
+pub fn bits(t: &mut Terms, a: usize, w: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example bits(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,8) admits None;
+example bits(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,8) forbids Some(0);
+
+/// Bits hi down to lo.
+pub fn slice(t: &mut Terms, a: usize, hi: usize, lo: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example slice(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0) admits None;
+example slice(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0) forbids Some(0);
+
+/// The value with bits hi down to lo replaced by v.
+pub fn update(t: &mut Terms, a: usize, hi: usize, lo: usize, v: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example update(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0,0) admits None;
+example update(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0,0) forbids Some(0);
+
+pub fn choose(t: &mut Terms, test: usize, yes: usize, no: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example choose(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0) admits None;
+example choose(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,0,0) forbids Some(0);
+
+/// The Int of a bit vector.
+pub fn natural(t: &mut Terms, a: usize, signed: bool) -> Option<usize>
+    uses alloc
+    ensures match result { Some(i) => i < t.rows.len(), None => true, };
+example natural(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,false) admits None;
+example natural(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),0,false) forbids Some(0);
+
+/// The JSON tree of the original observer. None for a tree deeper than
+/// 512 and for values that it does not print.
+pub fn tree(t: &Terms, id: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => id < t.rows.len(), None => true, };
+example tree(blank_terms(empty_pool(),0,[]),0) admits None;
+example tree(blank_terms(empty_pool(),0,[]),0) forbids Some([]);
+
+/// The numeric parameters of an operator as a JSON list.
+pub fn parameters(t: &Terms, id: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => id < t.rows.len(), None => true, };
+example parameters(blank_terms(empty_pool(),0,[]),0) admits None;
+example parameters(blank_terms(empty_pool(),0,[]),0) forbids Some([91,93]);

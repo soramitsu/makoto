@@ -1,0 +1,463 @@
+use learn_failure::{put, refuse};
+
+const MOST: usize = 18446744073709551615;
+
+fn plus(a: usize, b: usize) -> Option<usize> {
+    if a > MOST - b {
+        return None;
+    }
+    Some(a + b)
+}
+
+pub fn feature(i: usize) -> Source {
+    Source { kind: 3, field: i }
+}
+
+impl Source {
+    pub fn same(self, other: Source) -> bool {
+        self.kind == other.kind && self.field == other.field
+    }
+
+    pub fn graph(self, g: &Graph, horizon: Option<usize>) -> Option<usize> {
+        match self.kind {
+            0 => horizon,
+            1 => Some(g.nodes.len()),
+            2 => Some(g.edges.len()),
+            3 => added(&g.nodes, self.field),
+            _ => Some(0),
+        }
+    }
+
+    pub fn tree(self, nodes: &[Node], horizon: Option<usize>) -> Option<usize> {
+        match self.kind {
+            0 => horizon,
+            1 => Some(nodes.len()),
+            2 => None,
+            3 => payload(&nodes, self.field),
+            _ => Some(0),
+        }
+    }
+}
+
+/// The sum of feature `i`.
+fn added(nodes: &[Vec<u8>], i: usize) -> Option<usize> {
+    let mut sum: usize = 0;
+    for k in 0..nodes.len() {
+        if i < nodes[k].len() {
+            match plus(sum, nodes[k][i] as usize) {
+                Some(s) => {
+                    sum = s;
+                }
+                None => {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(sum)
+}
+
+/// The sum of payload field `i`.
+fn payload(nodes: &[Node], i: usize) -> Option<usize> {
+    let mut sum: usize = 0;
+    for k in 0..nodes.len() {
+        if i < nodes[k].payload.len() {
+            let x: i64 = nodes[k].payload[i];
+            if x < 0 {
+                return None;
+            }
+            match plus(sum, x as% usize) {
+                Some(s) => {
+                    sum = s;
+                }
+                None => {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(sum)
+}
+
+impl Length {
+    pub fn valid(self, fields: usize, graph: bool) -> bool {
+        if self.bias == -9223372036854775808 {
+            return false;
+        }
+        if self.source.kind == 4 {
+            return self.scale == 0 && self.bias >= 0;
+        }
+        if self.source.kind == 3 && self.source.field >= fields {
+            return false;
+        }
+        if self.source.kind == 2 && !graph {
+            return false;
+        }
+        1 <= self.scale && self.scale <= 4
+    }
+
+    pub fn apply(self, x: usize) -> Option<usize> {
+        if self.scale > 4 || !self.valid(MOST, true) {
+            return None;
+        }
+        if self.scale > 0 && x > MOST / self.scale {
+            return None;
+        }
+        let product: usize = x *% self.scale;
+        if self.bias < 0 {
+            let shift: usize = (0i64 -% self.bias) as% usize;
+            return Some(if product > shift { product - shift } else { 0 });
+        }
+        plus(product, self.bias as% usize)
+    }
+
+    pub fn same(self, other: Length) -> bool {
+        self.source.same(other.source) && self.scale == other.scale && self.bias == other.bias
+    }
+}
+
+fn entry(hs: &[usize], i: usize) -> Option<usize>
+    ensures i >= hs.len() ==> result == None
+{
+    if i < hs.len() {
+        return Some(hs[i]);
+    }
+    None
+}
+
+pub fn horizon(horizons: &Option<Vec<usize>>, i: usize) -> Option<usize> {
+    match horizons {
+        Some(hs) => entry(&hs, i),
+        None => None,
+    }
+}
+
+/// The best rule so far, for the lengths of some labels.
+struct Choice {
+    best: Option<Length>,
+    /// The magnitude of the bias of the best rule, then its scale.
+    bias: u64,
+    scale: usize,
+    /// The first label with a row.
+    positive: usize,
+}
+
+fn magnitude(x: i64) -> u64 {
+    if x < 0 { (0i64 -% x) as% u64 } else { x as% u64 }
+}
+
+/// The offset from `base` to `n`, if it fits.
+fn offset(n: usize, base: usize) -> Option<i64> {
+    if n >= base {
+        let d: usize = n - base;
+        if d > 9223372036854775807 {
+            return None;
+        }
+        return Some(d as% i64);
+    }
+    // The least number is no valid bias.
+    let d: usize = base - n;
+    if d > 9223372036854775807 {
+        return None;
+    }
+    Some(0i64 -% (d as% i64))
+}
+
+/// Whether a rule gives every length.
+fn agrees(rule: Length, values: &[usize], labels: &[Vec<Vec<u8>>]) -> bool {
+    for i in 0..labels.len() {
+        if i < values.len() {
+            match rule.apply(values[i]) {
+                Some(n) => {
+                    if n != labels[i].len() {
+                        return false;
+                    }
+                }
+                None => {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+impl Choice {
+    /// Try the scales 1 to 4 of a source. True when no simpler rule can follow.
+    fn consider(&mut self, source: Source, values: &[usize], labels: &[Vec<Vec<u8>>]) -> bool {
+        let at: usize = self.positive;
+        if at >= values.len() || at >= labels.len() {
+            return false;
+        }
+        for scale in 1..5usize {
+            if at < values.len() && at < labels.len() {
+                if values[at] > MOST / scale {
+                    return false;
+                }
+                match offset(labels[at].len(), values[at] *% scale) {
+                    Some(bias) => {
+                        let rule: Length = Length { source: source, scale: scale, bias: bias };
+                        let size: u64 = magnitude(bias);
+                        if size < self.bias || (size == self.bias && scale < self.scale) {
+                            if agrees(rule, &values, &labels) {
+                                self.best = Some(rule);
+                                self.bias = size;
+                                self.scale = scale;
+                                if size == 0 && scale == 1 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The first label with a row.
+fn first(labels: &[Vec<Vec<u8>>]) -> Option<usize>
+    ensures labels.len() == 0 ==> result == None
+    ensures match result {
+        Some(i) => i < labels.len(),
+        None => true,
+    }
+{
+    for i in 0..labels.len() {
+        if labels[i].len() > 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn all_have(labels: &[Vec<Vec<u8>>], n: usize) -> bool {
+    for i in 0..labels.len() {
+        if labels[i].len() != n {
+            return false;
+        }
+    }
+    true
+}
+
+fn fixed(n: usize) -> Length {
+    Length { source: CONSTANT, scale: 0, bias: n as% i64 }
+}
+
+fn equal_counts(n: usize, count: usize) -> Result<(), Failure>
+    uses alloc
+    ensures n != count ==> is_err(result)
+{
+    if n != count {
+        return Err(refuse(Error::Domain, "expected one horizon per input"));
+    }
+    Ok(())
+}
+
+fn check_horizons(horizons: &Option<Vec<usize>>, count: usize) -> Result<(), Failure>
+    uses alloc
+    ensures match horizons {
+        Some(hs) => hs.len() != count ==> is_err(result),
+        None => true,
+    }
+{
+    match horizons {
+        Some(hs) => equal_counts(hs.len(), count),
+        None => Ok(()),
+    }
+}
+
+/// The sources in the order of the search.
+fn sources(fields: usize, graph: bool, horizons: bool) -> Result<Vec<Source>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Source> = vec_new();
+    if horizons {
+        put(&mut out, HORIZON)?;
+    }
+    put(&mut out, NODES)?;
+    if graph {
+        put(&mut out, EDGES)?;
+    }
+    for i in 0..fields {
+        put(&mut out, feature(i))?;
+    }
+    Ok(out)
+}
+
+fn some(horizons: &Option<Vec<usize>>) -> bool {
+    match horizons {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn choice(positive: usize) -> Choice {
+    Choice { best: None, bias: 18446744073709551615, scale: MOST, positive: positive }
+}
+
+/// The values of a source for some graphs.
+fn graph_values(source: Source, graphs: &[Graph], horizons: &Option<Vec<usize>>) -> Result<
+    Option<Vec<usize>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..graphs.len() {
+        match source.graph(&graphs[i], horizon(&horizons, i)) {
+            Some(x) => {
+                put(&mut out, x)?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn searched_graphs(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    fields: usize,
+    horizons: &Option<Vec<usize>>,
+    positive: usize,
+) -> Result<Option<Length>, Failure>
+    uses alloc
+{
+    let mut search = choice(positive);
+    let list = sources(fields, true, some(&horizons))?;
+    for k in 0..list.len() {
+        if k < list.len() {
+            let source: Source = list[k];
+            match graph_values(source, &graphs, &horizons)? {
+                Some(values) => {
+                    let done = search.consider(source, &values, &labels);
+                    if done {
+                        return Ok(search.best);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(search.best)
+}
+
+pub fn learn_graph(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    fields: usize,
+    horizons: &Option<Vec<usize>>,
+) -> Result<Option<Length>, Failure> {
+    check_horizons(&horizons, labels.len())?;
+    match first(&labels) {
+        Some(positive) => {
+            let n: usize = labels[positive].len();
+            if all_have(&labels, n) {
+                return Ok(Some(fixed(n)));
+            }
+            searched_graphs(&graphs, &labels, fields, &horizons, positive)
+        }
+        None => Ok(Some(fixed(0))),
+    }
+}
+
+pub fn tree_from(roots: &[usize], i: usize) -> usize {
+    if i == 0 || i > roots.len() {
+        return 0;
+    }
+    roots[i - 1] +% 1
+}
+
+pub fn tree_value(
+    source: Source,
+    nodes: &[Node],
+    roots: &[usize],
+    i: usize,
+    horizons: &Option<Vec<usize>>,
+) -> Option<usize> {
+    if i >= roots.len() {
+        return None;
+    }
+    let from: usize = tree_from(&roots, i);
+    let last: usize = roots[i];
+    if last >= nodes.len() || from > last {
+        return None;
+    }
+    source.tree(&nodes[from..last + 1], horizon(&horizons, i))
+}
+
+fn tree_values(
+    source: Source,
+    nodes: &[Node],
+    roots: &[usize],
+    horizons: &Option<Vec<usize>>,
+) -> Result<Option<Vec<usize>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..roots.len() {
+        match tree_value(source, &nodes, &roots, i, &horizons) {
+            Some(x) => {
+                put(&mut out, x)?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn searched_trees(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    fields: usize,
+    horizons: &Option<Vec<usize>>,
+    positive: usize,
+) -> Result<Option<Length>, Failure>
+    uses alloc
+{
+    let mut search = choice(positive);
+    let list = sources(fields, false, some(&horizons))?;
+    for k in 0..list.len() {
+        if k < list.len() {
+            let source: Source = list[k];
+            match tree_values(source, &nodes, &roots, &horizons)? {
+                Some(values) => {
+                    let done = search.consider(source, &values, &labels);
+                    if done {
+                        return Ok(search.best);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(search.best)
+}
+
+pub fn learn_tree(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    fields: usize,
+    horizons: &Option<Vec<usize>>,
+) -> Result<Option<Length>, Failure> {
+    check_horizons(&horizons, labels.len())?;
+    match first(&labels) {
+        Some(positive) => {
+            let n: usize = labels[positive].len();
+            if all_have(&labels, n) {
+                return Ok(Some(fixed(n)));
+            }
+            searched_trees(&nodes, &roots, &labels, fields, &horizons, positive)
+        }
+        None => Ok(Some(fixed(0))),
+    }
+}

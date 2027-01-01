@@ -1,0 +1,267 @@
+// CPU times of the outlier packages on generated data. Argument 1 chooses what to run:
+//
+//   z  modified  tukey  grubbs  deviates     one rule on 10,000,000 normal values
+//   near                                     the local outlier factor, 20 neighbours, 100,000 by 5
+//   classical  robust                        distances of 100,000 rows of 10 columns
+//   forest                                   100 trees of 256 rows, fitted and used on
+//                                            1,000,000 rows of 10 columns
+//   data-single  data-near  data-distance  data-forest     the data alone, to subtract
+//
+// Any other argument, such as the directory that `run_tests.py` gives, runs all of them on small
+// data as a check that the program works. Measure with `/usr/bin/time`; the program prints the
+// number of flagged rows and the threshold.
+
+mod ml_buffer;
+mod ml_chi_squared;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_draw;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_igamma;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_outlier;
+mod ml_outlier_deviates;
+mod ml_outlier_distance;
+mod ml_outlier_forest;
+mod ml_outlier_near;
+mod ml_outlier_reach;
+mod ml_outlier_robust;
+mod ml_outlier_search;
+mod ml_outlier_single;
+mod ml_outlier_steps;
+mod ml_outlier_subsets;
+mod ml_outlier_units;
+mod ml_outlier_tree;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_text;
+mod ml_transition;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_files::argument;
+use ml_matrix::{Matrix, zeros};
+use ml_neighbors::choose;
+use ml_neighbors_metric::Metric;
+use ml_outlier::{Cut, Flagged, Side};
+use ml_outlier_deviates::{extreme_deviates, grubbs, usual_most};
+use ml_outlier_distance::mahalanobis;
+use ml_outlier_forest::{isolation, settings_default};
+use ml_outlier_near::local_outlier_factor;
+use ml_outlier_robust::robust;
+use ml_outlier_search::search_default;
+use ml_outlier_single::{modified_z, tukey, z_scores};
+use ml_random::{Rng, seeded};
+use ml_stats::Estimate;
+use ml_stats_quantile::Method;
+use ml_text::equal;
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let done = select();
+    match done {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn select() -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let word = argument(1)?;
+    let found = one_variable(&word, 10000000)?;
+    if found {
+        return Ok(());
+    }
+    let more = many_variables(&word, 100000, 1000000)?;
+    if more {
+        return Ok(());
+    }
+    print_bytes("small data\n");
+    let a = one_variable("z", 2000)?;
+    let b = one_variable("modified", 2000)?;
+    let c = one_variable("tukey", 2000)?;
+    let d = one_variable("grubbs", 2000)?;
+    let e = one_variable("deviates", 2000)?;
+    let f = many_variables("near", 1000, 1000)?;
+    let g = many_variables("classical", 1000, 1000)?;
+    let h = many_variables("robust", 1000, 1000)?;
+    let i = many_variables("forest", 1000, 1000)?;
+    Ok(())
+}
+
+fn fill(x: &mut [f64], r: &mut Rng) {
+    for i in 0..x.len() {
+        let v = normal(&mut r);
+        x[i] = v;
+    }
+}
+
+fn values(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut r = seeded(1);
+    let mut xs = filled(n, 0.0)?;
+    fill(&mut xs, &mut r);
+    Ok(xs)
+}
+
+fn table(rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut r = seeded(2);
+    let mut x = zeros(rows, cols)?;
+    fill(&mut x.data, &mut r);
+    Ok(x)
+}
+
+fn tell(name: &[u8], f: &Flagged) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(": ");
+    b.uint(f.rows.len() as u64);
+    b.text(" of ");
+    b.uint(f.scores.len() as u64);
+    b.text(" rows flagged, 1000 times the threshold is ");
+    b.sint(ml_real::round(f.threshold * 1000.0) as% i64);
+    b.text("\n");
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn one_variable(word: &[u8], n: usize) -> Result<bool, Error>
+    uses io, alloc
+{
+    if equal(&word, "data-single") {
+        let xs = values(n)?;
+        return Ok(true);
+    }
+    if equal(&word, "z") {
+        let xs = values(n)?;
+        let f = z_scores(&xs, Estimate::Sample, Cut::At(3.0))?;
+        tell(&word, &f)?;
+        return Ok(true);
+    }
+    if equal(&word, "modified") {
+        let xs = values(n)?;
+        let f = modified_z(&xs, Cut::At(3.5))?;
+        tell(&word, &f)?;
+        return Ok(true);
+    }
+    if equal(&word, "tukey") {
+        let xs = values(n)?;
+        let f = tukey(&xs, Method::Linear, Cut::At(1.5))?;
+        tell(&word, &f)?;
+        return Ok(true);
+    }
+    if equal(&word, "grubbs") {
+        let xs = values(n)?;
+        let d = grubbs(&xs, Side::Both, 0.05)?;
+        tell(&word, &d.flagged)?;
+        return Ok(true);
+    }
+    if equal(&word, "deviates") {
+        let xs = values(n)?;
+        let d = extreme_deviates(&xs, usual_most(n), 0.05)?;
+        tell(&word, &d.flagged)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn many_variables(word: &[u8], rows: usize, many: usize) -> Result<bool, Error>
+    uses io, alloc
+{
+    if equal(&word, "data-near") {
+        let x = table(rows, 5)?;
+        return Ok(true);
+    }
+    if equal(&word, "data-distance") {
+        let x = table(rows, 10)?;
+        return Ok(true);
+    }
+    if equal(&word, "data-forest") {
+        let x = table(many, 10)?;
+        return Ok(true);
+    }
+    if equal(&word, "near") {
+        let x = table(rows, 5)?;
+        let m = Metric::Euclidean;
+        let d = local_outlier_factor(&x, 20, &m, choose(x.rows, x.cols, &m), Cut::At(1.5))?;
+        tell(&word, &d.flagged)?;
+        return Ok(true);
+    }
+    if equal(&word, "classical") {
+        let x = table(rows, 10)?;
+        let d = mahalanobis(&x, Cut::Each(0.025))?;
+        tell(&word, &d.flagged)?;
+        return Ok(true);
+    }
+    let mut r = seeded(3);
+    if equal(&word, "robust") {
+        let x = table(rows, 10)?;
+        let config = search_default();
+        let d = robust(&x, &config, Cut::Each(0.025), &mut r)?;
+        tell(&word, &d.flagged)?;
+        return Ok(true);
+    }
+    if equal(&word, "forest") {
+        let x = table(many, 10)?;
+        let config = settings_default();
+        let f = isolation(&x, &config, Cut::At(0.6), &mut r)?;
+        tell(&word, &f)?;
+        return Ok(true);
+    }
+    Ok(false)
+}

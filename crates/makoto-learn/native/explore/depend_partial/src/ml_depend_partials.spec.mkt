@@ -1,0 +1,110 @@
+use ml_depend_covariance::Shrinkage;
+use ml_error::Error;
+use ml_infer::{Options, Test};
+use ml_infer_adjust::Adjustment;
+use ml_matrix::{Matrix, shaped};
+
+/// The partial correlations of every pair of columns of a table, each with all other columns held fixed.
+///
+/// With `P`, the inverse of the matrix of correlations, that of columns `i` and `j` is `-p_ij / sqrt(p_ii
+/// p_jj)`. No matrix is inverted here. For a triangle `R` with `R^T R` equal to the matrix of correlations and the
+/// solution `Y` of `R^T Y = I`, `p_ij` is the product of columns `i` and `j` of `Y`, and the partial
+/// correlation is the cosine of the angle between them with the other sign.
+///
+/// Where the triangle comes from is written in `source`.
+
+#[derive(Copy)]
+pub enum Source {
+    /// Cholesky's factorization of the sample correlations. It is used when the estimate of their
+    /// reciprocal condition number is above `2^-13`.
+    Products,
+    /// Householder's reflections of the centred table, which lose half as many digits when columns nearly
+    /// follow from each other.
+    Reflections,
+    /// Cholesky's factorization of a shrunk estimate (`ml_depend_covariance`), because the sample
+    /// correlations are singular, or because the caller asked for it.
+    Shrunk,
+}
+
+/// Which matrix of correlations to take.
+#[derive(Copy)]
+pub enum Basis {
+    /// The sample correlations when they are not singular, and a shrunk estimate otherwise.
+    Automatic(Shrinkage),
+    /// The sample correlations. `Error::Domain` when they are singular.
+    Sample,
+    Shrunk(Shrinkage),
+}
+
+/// `Automatic` with the target `Identity` and the weight `Oracle`.
+pub fn basis_default() -> Basis;
+
+pub struct Partials {
+    /// The partial correlations, with 1 on the diagonal.
+    pub values: Matrix,
+    /// `1 - r^2` for each partial correlation `r`, the share of the variance that the two columns do not have in common. For
+    /// `r^2 > 1/2` it is the squared length of what is left of one unit vector beside the other, so that it keeps its digits
+    /// for `r` near 1 and -1.
+    pub rest: Matrix,
+    /// `p_ii`, the variance inflation: `1 / (1 - m)` for the share `m` of the variance of column `i` that the
+    /// other columns explain. For a shrunk estimate it describes that estimate.
+    pub inflation: Vec<f64>,
+    pub source: Source,
+    /// The weight of the target, 0 for the sample correlations.
+    pub shrinkage: f64,
+    /// The estimate of the reciprocal condition number of the matrix of correlations that was used.
+    pub reciprocal: f64,
+    /// The rows that were used and those with a missing value.
+    pub used: usize,
+    pub missing: usize,
+}
+
+pub spec fn partials_of(p: Partials, n: int) -> bool {
+    shaped(p.values, n, n) && shaped(p.rest, n, n) && p.inflation.len() == n
+}
+
+/// `Error::Domain` for a NaN or an infinity, for fewer than two rows, for a constant column, and when
+/// `basis` says so. `Error::Shape` for a matrix that is not valid.
+pub fn partials(x: &Matrix, basis: Basis) -> Result<Partials, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => partials_of(p, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The same from the rows without a missing value.
+pub fn partials_present(x: &Matrix, basis: Basis) -> Result<Partials, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => partials_of(p, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The test of `ml_depend_partial::partial_test` for one pair of columns, with `df = rows - columns`.
+/// `Error::Domain` for a shrunk estimate, whose distribution is not that of the test, and for `df < 1`.
+pub fn test_at(p: &Partials, i: usize, j: usize, o: Options) -> Result<Test, Error>;
+
+/// Element `(i, j)` is the correlation of column `i` with what is left of column `j` after all others, the
+/// semi-partial correlation: `r_ij / sqrt(p_ii (1 - r_ij^2))`. This matrix is not symmetric.
+pub fn semipartials(p: &Partials) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, p.values.rows as int, p.values.rows as int),
+        Err(_) => true,
+    };
+
+/// One pair of columns, `first < second`.
+#[derive(Copy)]
+pub struct Relation {
+    pub first: usize,
+    pub second: usize,
+    pub coefficient: f64,
+    pub p_value: f64,
+    /// `p_value` adjusted for the number of pairs.
+    pub adjusted: f64,
+}
+
+/// All pairs, by falling magnitude of the partial correlation, which is by rising probability. Pairs with the
+/// same magnitude stay in the order of the columns. For a shrunk estimate the probabilities are NaN.
+pub fn relations(p: &Partials, how: Adjustment) -> Result<Vec<Relation>, Error>
+    uses alloc;

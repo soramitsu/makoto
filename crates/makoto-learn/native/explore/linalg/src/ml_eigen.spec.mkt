@@ -1,0 +1,74 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_tridiagonal::Progress;
+
+/// The eigenvalues and eigenvectors of a symmetric matrix, `A = V D V^T`. Only the triangle on
+/// and below the diagonal is read. `ml_linalg::asymmetry` tests the rest.
+///
+/// 1. The matrix is multiplied by the power of two that brings its largest element to at least
+///    1/2 and below 1. So the result for `2^k A` is that for `A` with other exponents, unless
+///    elements become subnormal.
+/// 2. `ml_tridiagonal::reduce` turns it into a tridiagonal matrix.
+/// 3. `ml_tridiagonal::diagonalize` finds the eigenvalues.
+/// 4. The eigenvalues are put in falling order. Equal ones keep the order in which the
+///    iteration left them. The eigenvectors get the sign that `ml_linalg::points_down` asks for.
+///
+/// The result is exact for a matrix that differs from `A` by a small multiple of `n 2^-53` times
+/// its norm. So the error of every eigenvalue is a small multiple of `2^-53` times the largest
+/// one, and small eigenvalues can lose all digits. `ml_jacobi` keeps the digits of small
+/// eigenvalues of a positive definite matrix when a scaling of its rows and columns makes them
+/// certain. An eigenvector is only as certain as its eigenvalue is far from the others.
+///
+/// `Error::Shape` for a matrix that is not square, `Error::Domain` for an infinity or a NaN in
+/// the triangle, and when an eigenvalue overflows.
+
+pub struct Eigen {
+    /// The eigenvalues, the largest first.
+    pub values: Vec<f64>,
+    /// Column `j` is the eigenvector of `values[j]` and has the norm 1.
+    pub vectors: Matrix,
+    /// The sweeps of the iteration.
+    pub iterations: usize,
+    /// False when the iteration stopped at its limit. Then the values are approximations.
+    pub converged: bool,
+    /// The norm of what the iteration left beside the diagonal, relative to that of the matrix.
+    /// 0 when `ml_eigen` converged, and a few times `2^-53 sqrt(n)` when `ml_jacobi` did.
+    pub off_diagonal: f64,
+}
+
+pub struct Values {
+    /// The eigenvalues, the largest first.
+    pub values: Vec<f64>,
+    pub iterations: usize,
+    pub converged: bool,
+    /// The norm of what the iteration left beside the diagonal, relative to that of the matrix.
+    /// 0 when it converged.
+    pub off_diagonal: f64,
+}
+
+/// All eigenvalues with their eigenvectors.
+pub fn decompose(a: &Matrix) -> Result<Eigen, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.values.len() == a.rows && shaped(r.vectors, a.rows as int, a.rows as int),
+        Err(_) => true,
+    };
+
+/// The eigenvalues alone, to the same bits.
+pub fn values(a: &Matrix) -> Result<Values, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.values.len() == a.rows,
+        Err(_) => true,
+    };
+
+/// The last step, which `ml_jacobi` shares: put the eigenvalues `d` in falling order, multiply
+/// them by `2^exponent`, and write their vectors, the rows of the table `z`, into the columns of
+/// a matrix with the sign rule applied.
+pub fn arranged(d: &[f64], z: &[f64], exponent: i32, progress: Progress) -> Result<Eigen, Error>
+    uses alloc
+    requires z.len() == d.len() * d.len()
+    ensures match result {
+        Ok(r) => r.values.len() == d.len() && shaped(r.vectors, d.len(), d.len()),
+        Err(_) => true,
+    };

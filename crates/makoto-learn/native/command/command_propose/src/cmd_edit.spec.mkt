@@ -1,0 +1,96 @@
+use cmd_expression::Signature;
+use cmd_rename::Names;
+use cmd_tree::Tree;
+use cmd_value::Value;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// The most bodies that a search for a refinement tries.
+pub const ATTEMPTS: usize = 16;
+
+/// How a body differs from the original one.
+#[derive(Copy)]
+pub enum Family {
+    /// No statement `if c { return e; }`.
+    RemoveGuard,
+    /// Only the value of such a statement.
+    LiftReturn,
+    /// One branch of the last expression, without the test.
+    SelectBranch,
+    /// One operand of the last expression.
+    ProjectOperand,
+    /// Another expression of the same type in the place of the last one.
+    ReplaceResult,
+    /// Such an expression alone.
+    DirectResult,
+    /// Such an expression in the place of one exit.
+    ReplaceArm,
+    /// Another value for an argument that the function assigns to.
+    ReplaceWrite,
+}
+
+/// Append the name of a family, as in `remove-guard`.
+pub fn put_family(b: &mut Buffer, f: Family)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_family(
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+    Family::RemoveGuard,
+);
+example put_family(
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+    Family::RemoveGuard,
+) forbids ();
+
+/// The function to start from and the one that gets the new body.
+pub struct Subject {
+    /// The text of their file, its tree, and the nodes of the two functions.
+    pub source: Vec<u8>,
+    pub tree: Tree,
+    pub base: usize,
+    pub student: usize,
+}
+
+/// Whether the body of the first function is too long for this search.
+pub fn too_large(s: &Subject) -> Result<bool, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    };
+
+/// Bodies in the order in which they are tried, and how each one came about.
+pub struct Found {
+    pub families: Vec<Family>,
+    pub bodies: Vec<Vec<u8>>,
+}
+
+/// Add the changes of the body of `base` for `student`. `out` then has at most `ATTEMPTS` bodies,
+/// and no two alike. Each one replaces one place. The bodies of other functions play no part.
+pub fn edits(s: &Subject, types: &Signature, out: &mut Found) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => out.families.len() == out.bodies.len(),
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example edits(
+    Subject { source: [], tree: Tree { bytes: [], nodes: [] }, base: 0, student: 0 },
+    Signature { answer: Value { bytes: [], nodes: [] }, at: 0 },
+    Found { families: [], bodies: [] } => Found { families: [], bodies: [] },
+) == Ok(());
+example edits(
+    Subject { source: [], tree: Tree { bytes: [], nodes: [] }, base: 0, student: 0 },
+    Signature { answer: Value { bytes: [], nodes: [] }, at: 0 },
+    Found { families: [], bodies: [] } => Found { families: [], bodies: [[1]] },
+) forbids Ok(());
+example too_large(
+    Subject { source: [], tree: Tree { bytes: [], nodes: [] }, base: 0, student: 0 },
+) == Ok(false);
+example too_large(
+    Subject { source: [], tree: Tree { bytes: [], nodes: [] }, base: 0, student: 0 },
+) != Err(Error::Shape);

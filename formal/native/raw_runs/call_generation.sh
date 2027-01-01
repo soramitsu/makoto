@@ -3,9 +3,8 @@
 # family. The obligations for calls take part only in the three loan families.
 #   call_generation.sh FAMILY TREE SCHEDULE RAW_RUNS DRIVER WORK
 # TREE is the checkout whose toolchain and generators take part. SCHEDULE has
-# FAMILY.runs with the controls and changes.json with the edits of the
-# validator. The compiler is makoto-seed in MAKOTO_TOOLS or in the target
-# directory of TREE.
+# FAMILY.runs with the controls and plans.json with their edits. The compiler
+# is makoto-seed in MAKOTO_TOOLS or in the target directory of TREE.
 set -eu
 family=$1 tree=$2 assets=$3 bin=$4 driver=$5 work=$6
 case "$family" in
@@ -35,7 +34,7 @@ while read -r mode label cases; do
             mkdir "$programs/$label" "$output"
             changed=
             for module in val_body val_flow; do
-                if "$driver" validator "$family" "$assets/changes.json" "$label" "$tree/toolchain/validate/$module.mkt" \
+                if "$driver" validator "$family" "$assets/plans.json" "$label" "$tree/toolchain/validate/$module.mkt" \
                         >"$programs/$label/$module.mkt" 2>/dev/null; then
                     changed="$changed $module"
                 fi

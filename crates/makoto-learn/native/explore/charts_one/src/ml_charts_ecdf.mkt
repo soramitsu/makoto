@@ -1,0 +1,140 @@
+use ml_buffer::Buffer;
+use ml_charts_data::present;
+use ml_charts_page::{blank, plain_name, say_counts, tell_all, title_from, x_axis};
+use ml_charts_spread::{folded, is_log, unfolded};
+use ml_charts_text::{count, counted, number};
+use ml_log::ln;
+use ml_plot_scale::Scale;
+use ml_plot_theme::{column, hue};
+use ml_real::{max, min};
+use ml_stats_ecdf::Steps;
+use ml_vec::push;
+
+pub fn ecdf_options() -> EcdfOptions {
+    EcdfOptions { theme: column(), axis: Spread::Automatic, level: 0.95, stated: true }
+}
+
+pub fn ecdf(x: &Numbers, o: EcdfOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    ecdf_on(&mut f, &x, o)?;
+    Ok(f)
+}
+
+pub fn band_reach(n: usize, level: f64) -> f64 {
+    if n == 0 || !(level > 0.0) || !(level < 1.0) {
+        return 0.0 / 0.0;
+    }
+    f64_sqrt(ln(2.0 / (1.0 - level)) / (2.0 * n as% f64))
+}
+
+/// A staircase as a line through its corners, with a band around it.
+struct Stairs {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    low: Vec<f64>,
+    high: Vec<f64>,
+}
+
+fn corner(s: &mut Stairs, x: f64, y: f64, reach: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut s.x, x)?;
+    push(&mut s.y, y)?;
+    push(&mut s.low, max(y - reach, 0.0))?;
+    push(&mut s.high, min(y + reach, 1.0))
+}
+
+fn stairs(e: &Steps, reach: f64) -> Result<Stairs, Error>
+    uses alloc
+{
+    let mut s = Stairs { x: vec_new(), y: vec_new(), low: vec_new(), high: vec_new() };
+    let n = e.values.len();
+    if n == 0 {
+        return Ok(s);
+    }
+    let first = e.values[0];
+    let last = e.values[n - 1];
+    // The function is 0 up to the first value and 1 from the last one on.
+    let room = 0.03 * (last - first);
+    corner(&mut s, first - room, 0.0, reach)?;
+    corner(&mut s, first, 0.0, reach)?;
+    let mut height: f64 = 0.0;
+    let mut when: f64 = first;
+    let fine = n > 2000;
+    for i in 0..n {
+        if i < e.heights.len() && i < e.values.len() {
+            let x = e.values[i];
+            let y = e.heights[i];
+            let far = y - height >= 0.0005 || x - when >= 0.0005 * (last - first);
+            if !fine || far || i == 0 || i + 1 == n {
+                if i > 0 {
+                    corner(&mut s, x, height, reach)?;
+                }
+                corner(&mut s, x, y, reach)?;
+                height = y;
+                when = x;
+            }
+        }
+    }
+    corner(&mut s, last + room, 1.0, reach)?;
+    Ok(s)
+}
+
+pub fn ecdf_on(f: &mut Figure, x: &Numbers, o: EcdfOptions) -> Result<(), Error> {
+    x_axis(&mut f, &x);
+    f.y_label("Cumulative share");
+    let xs = present(&x)?;
+    let banded = o.level > 0.0 && o.level < 1.0;
+    if o.stated {
+        let mut b = Buffer::new();
+        say_counts(&mut b, x.used, x.missing, x.infinite);
+        if banded && x.used > 0 {
+            b.text(", ");
+            number(&mut b, 100.0 * o.level, 3);
+            b.text("% band");
+        }
+        title_from(&mut f, b);
+    }
+    if xs.len() == 0 {
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    let log = is_log(&xs, o.axis)?;
+    if log {
+        f.x_scale(Scale::Log);
+    }
+    let own = folded(&xs, log)?;
+    let e = ml_stats_ecdf::ecdf(&own)?;
+    let reach = if banded { band_reach(xs.len(), o.level) } else { 0.0 };
+    let s = stairs(&e, reach)?;
+    let across = unfolded(&s.x, log)?;
+    let c = hue(&f.theme, 0);
+    if banded {
+        f.band(&across, &s.low, &s.high);
+        f.color(c);
+        f.fade(0.2);
+    }
+    f.line(&across, &s.y);
+    f.color(c);
+    f.y_range(0.0, 1.0);
+    let mut b = Buffer::new();
+    b.text("Empirical distribution function of ");
+    plain_name(&mut b, &x.name);
+    b.text(": ");
+    counted(&mut b, x.used, "value");
+    if x.missing > 0 {
+        b.text(", ");
+        count(&mut b, x.missing);
+        b.text(" missing");
+    }
+    b.text(".");
+    if banded {
+        b.text(" The band holds the whole distribution function with a probability of at least ");
+        number(&mut b, 100.0 * o.level, 3);
+        b.text("% (Dvoretzky, Kiefer, Wolfowitz and Massart) and reaches ");
+        number(&mut b, reach, 2);
+        b.text(" up and down.");
+    }
+    tell_all(&mut f, b);
+    Ok(())
+}

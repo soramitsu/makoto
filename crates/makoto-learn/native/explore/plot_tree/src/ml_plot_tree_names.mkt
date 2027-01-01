@@ -1,0 +1,238 @@
+use ml_diagram::{Role, Spot, level_spot, quad};
+use ml_diagram_block::{STEPS, share};
+use ml_diagram_curve::clock;
+use ml_diagram_place::{is_free, take};
+use ml_diagram_text::{is_empty, trimmed};
+use ml_geometry::{Turn, point, quarter};
+use ml_font_face::Face;
+use ml_label::{Anchor, Baseline, blank};
+use ml_paint::Rgba;
+use ml_plot_tree::{at, index};
+use ml_plot_tree_look::{Way, has_kids};
+use ml_real::max;
+use ml_vec::{extend, push};
+
+pub fn place(all: &[Point], i: usize) -> Point {
+    if i < all.len() { all[i] } else { point(0.0, 0.0) }
+}
+
+pub fn names_of(fonts: &[Loaded], ty: Type, t: &Tree, most: f64) -> Result<Names, Error> {
+    let mut out: Vec<Label> = vec_new();
+    let mut cut: Vec<usize> = vec_new();
+    for i in 0..t.names.len() {
+        let mut l = trimmed(&fonts, ty, &t.names[i], most)?;
+        if l.cut {
+            push(&mut cut, i)?;
+        }
+        let own = mem_replace(&mut l.label, blank(Face::Helvetica, ty.size));
+        push(&mut out, own)?;
+    }
+    Ok(Names { labels: out, cut: cut })
+}
+
+pub fn sized(ty: Type, k: usize, least: f64) -> Type {
+    Type { font: ty.font, size: ty.size * share(k, least), markup: ty.markup }
+}
+
+/// The step of the size at which the names of neighbours without parts have room beside each other, or the last one.
+fn leaf_step(near: f64, line: f64, least: f64) -> usize {
+    for k in 0..STEPS {
+        if line * share(k, least) <= near {
+            return k;
+        }
+    }
+    STEPS - 1
+}
+
+pub fn dot_names(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    fonts: &[Loaded],
+    t: &Tree,
+    p: &Plan,
+    m: &Spread,
+    radii: &[f64],
+    names: &Names,
+    o: &TreeOptions,
+    ty: Type,
+) -> Result<(), Error> {
+    let first = leaf_step(m.near, line_of(&names.labels), o.least);
+    for d in 0..p.deepest +% 1 {
+        for i in 0..names.labels.len() {
+            if index(&p.depths, i) == d && !is_empty(&names.labels[i]) && i < t.names.len() {
+                let leaf = i > 0 && !has_kids(&p, i);
+                let from = if leaf { first } else { 0 };
+                sized_name(
+                    &mut s,
+                    &mut page,
+                    &fonts,
+                    &t.names[i],
+                    &names.labels[i],
+                    from,
+                    i,
+                    &p,
+                    &m,
+                    at(&radii, d),
+                    &o,
+                    ty,
+                )?;
+            }
+        }
+    }
+    extend(&mut s.cut, &names.cut)
+}
+
+/// The height of the highest name.
+fn line_of(labels: &[Label]) -> f64 {
+    let mut high: f64 = 0.0;
+    for i in 0..labels.len() {
+        high = max(high, labels[i].ascent + labels[i].descent);
+    }
+    high
+}
+
+/// Write a name in the first size from step `from` on that has a free place.
+fn sized_name(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    fonts: &[Loaded],
+    name: &[u8],
+    whole: &Label,
+    from: usize,
+    i: usize,
+    p: &Plan,
+    m: &Spread,
+    r: f64,
+    o: &TreeOptions,
+    ty: Type,
+) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..STEPS {
+        if k == 0 && from == 0 {
+            let done = beside(&mut s, &mut page, &whole, i, &p, &m, r, &o, ty.size)?;
+            if done {
+                return Ok(());
+            }
+        }
+        if k > 0 && k >= from {
+            let own = sized(ty, k, o.least);
+            // Cut at the same letter as the name in the full size.
+            let l = trimmed(&fonts, own, &name, 14.0 * own.size)?;
+            let done = beside(&mut s, &mut page, &l.label, i, &p, &m, r, &o, own.size)?;
+            if done {
+                return push(&mut s.reduced, i);
+            }
+        }
+    }
+    push(&mut s.unnamed, i)
+}
+
+/// Write a name at the first free one of its places.
+fn beside(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    l: &Label,
+    i: usize,
+    p: &Plan,
+    m: &Spread,
+    r: f64,
+    o: &TreeOptions,
+    size: f64,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let c = place(&m.points, i);
+    let leaf = !has_kids(&p, i);
+    let gap = r + 0.3 * size;
+    if leaf && i > 0 {
+        let flat = l.width <= 0.95 * m.near;
+        let mut hangs = false;
+        let spot = match o.way {
+            Way::Around => ray_spot(c, at(&m.turns, i), gap),
+            Way::Down => {
+                hangs = true;
+                hanging_spot(c, gap, flat)
+            }
+            Way::Across => level_spot(c.x + gap, c.y, Anchor::Left, Baseline::Middle),
+        };
+        let done = try_spot(&mut s, &mut page, &l, i, spot, o.theme.ink)?;
+        if done || !(hangs && flat) {
+            return Ok(done);
+        }
+        // The level name of the first or last node can reach beyond the page.
+        return try_spot(&mut s, &mut page, &l, i, hanging_spot(c, gap, false), o.theme.ink);
+    }
+    for k in 0..6usize {
+        let spot = side_spot(c, gap, k, i == 0, o.way);
+        let done = try_spot(&mut s, &mut page, &l, i, spot, o.theme.ink)?;
+        if done {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn try_spot(s: &mut Sheet, page: &mut Crowd, l: &Label, i: usize, spot: Spot, ink: Rgba) -> Result<
+    bool,
+    Error,
+>
+    uses alloc
+{
+    let q = quad(&l, spot);
+    if !is_free(&page, q) {
+        return Ok(false);
+    }
+    take(&mut page, q, false)?;
+    s.write(Role::Name, i, &l, spot, ink)?;
+    Ok(true)
+}
+
+/// The spot of a name that goes on outward from a node on a ring, and reads from the left to the right.
+fn ray_spot(c: Point, u: f64, gap: f64) -> Spot {
+    let d = clock(u);
+    let at = point(c.x + gap * d.cos, c.y + gap * d.sin);
+    if d.cos >= 0.0 {
+        return Spot { at: at, anchor: Anchor::Left, baseline: Baseline::Middle, turn: d };
+    }
+    let back = Turn { cos: 0.0 - d.cos, sin: 0.0 - d.sin };
+    Spot { at: at, anchor: Anchor::Right, baseline: Baseline::Middle, turn: back }
+}
+
+/// The spot of a name below a node: level if all siblings have room for that, and reading upward otherwise.
+fn hanging_spot(c: Point, gap: f64, flat: bool) -> Spot {
+    if flat {
+        return level_spot(c.x, c.y - gap, Anchor::Center, Baseline::Top);
+    }
+    Spot {
+        at: point(c.x, c.y - gap),
+        anchor: Anchor::Right,
+        baseline: Baseline::Middle,
+        turn: quarter(1),
+    }
+}
+
+/// One of six places of a name around a node with parts. The first ones are those where links run least.
+fn side_spot(c: Point, gap: f64, k: usize, root: bool, way: Way) -> Spot {
+    let up = 0.6 * gap;
+    let above = level_spot(c.x, c.y + gap, Anchor::Center, Baseline::Bottom);
+    let below = level_spot(c.x, c.y - gap, Anchor::Center, Baseline::Top);
+    let left = level_spot(c.x - gap, c.y, Anchor::Right, Baseline::Middle);
+    let right = level_spot(c.x + gap, c.y, Anchor::Left, Baseline::Middle);
+    let over = level_spot(c.x + up, c.y + gap, Anchor::Right, Baseline::Bottom);
+    let under = level_spot(c.x + up, c.y - gap, Anchor::Right, Baseline::Top);
+    let all = match way {
+        Way::Across => if root {
+            [left, above, below, over, under, right]
+        } else {
+            [over, under, above, below, left, right]
+        },
+        Way::Down => if root {
+            [above, right, left, over, below, under]
+        } else {
+            [right, left, above, below, over, under]
+        },
+        Way::Around => [above, below, right, left, over, under],
+    };
+    if k < 6 { all[k] } else { above }
+}

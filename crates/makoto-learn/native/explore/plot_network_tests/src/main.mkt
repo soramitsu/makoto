@@ -1,0 +1,478 @@
+// Checks of `ml_plot_network` and `ml_plot_network_layout`. With an argument the program runs its own checks: what is refused and the
+// smallest cases. Without one it answers the requests of `verify.py` with counts, orders, layouts and drawings.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_diagram;
+mod ml_diagram_testing;
+mod ml_error;
+mod ml_geometry;
+mod ml_graph;
+mod ml_graph_communities;
+mod ml_graph_forces;
+mod ml_graph_order;
+mod ml_graph_stress;
+mod ml_graph_survey;
+mod ml_label_fonts;
+mod ml_order_links;
+mod ml_plot_network;
+mod ml_plot_network_layers;
+mod ml_plot_network_matrix;
+mod ml_plot_network_picture;
+mod ml_plot_theme;
+mod ml_real;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_diagram_testing::{
+    Request,
+    at_end,
+    count_of,
+    counts_of,
+    fonts_of,
+    number_of,
+    numbers_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_numbers,
+    show_sheet,
+    take_request,
+    text_of,
+    texts_from,
+    theme_of,
+};
+use ml_error::Error;
+use ml_geometry::{Point, point};
+use ml_graph::{Graph, components, degree, graph, hops, piece, strength};
+use ml_graph_communities::{communities, modularity};
+use ml_graph_forces::{forces, pulled, rules};
+use ml_graph_order::{arranged, reach_of};
+use ml_graph_stress::{relative_stress, relaxed, stress};
+use ml_graph_survey::surveyed;
+use ml_label_fonts::Loaded;
+use ml_order_links::{nth, real};
+use ml_plot_network::{Layout, Network, NetworkOptions, group, network_options};
+use ml_plot_network_layers::layered;
+use ml_plot_network_matrix::{Rows, matrix};
+use ml_plot_network_picture::{Picture, correlations, network, network_at};
+use ml_vec::push;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = own_checks(&mut r);
+    if let Err(_) = done {
+        r.expect("no error stops the checks", false);
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    let mut fonts: Vec<Loaded> = vec_new();
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        if q.which == 9 {
+            // The fonts of all requests from here on.
+            let read = fonts_of(&q);
+            match read {
+                Ok(v) => {
+                    fonts = v;
+                    b.text("fonts:|");
+                }
+                Err(e) => show_error(&mut b, e),
+            }
+        } else {
+            let done = answer(&mut b, &q, &fonts);
+            if let Err(e) = done {
+                show_error(&mut b, e);
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn answer(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    if q.which == 0 {
+        return figure(&mut b, &q, &fonts);
+    }
+    if q.which == 6 {
+        return in_rows(&mut b, &q);
+    }
+    let from = counts_of(&q, 1)?;
+    let to = counts_of(&q, 2)?;
+    let weights = numbers_of(&q, 1)?;
+    let g = graph(count_of(&q, 0), &from, &to, &weights)?;
+    if q.which == 1 {
+        return facts(&mut b, &q, &g);
+    }
+    if q.which == 2 {
+        return by_forces(&mut b, &q, &g);
+    }
+    if q.which == 3 {
+        return by_stress(&mut b, &q, &g);
+    }
+    if q.which == 4 {
+        return in_order(&mut b, &q, &g);
+    }
+    if q.which == 5 {
+        let at = surveyed(&g, count_of(&q, 1))?;
+        return show_points(&mut b, "at", &at);
+    }
+    Err(Error::Shape)
+}
+
+// What can be counted in a graph
+
+/// Links, strengths, parts and hops from `counts[0][1]` on, the modularity of the division `counts[3]`, and the division that is found with
+/// `counts[0][2]` tries. Each part is also a graph of its own, and `starts` has the number of links in each of them.
+fn facts(b: &mut Buffer, q: &Request, g: &Graph) -> Result<(), Error>
+    uses alloc
+{
+    let mut degrees: Vec<usize> = vec_new();
+    let mut strengths: Vec<f64> = vec_new();
+    for i in 0..g.count {
+        push(&mut degrees, degree(&g, i))?;
+        push(&mut strengths, strength(&g, i))?;
+    }
+    show_counts(&mut b, "depths", &degrees);
+    show_numbers(&mut b, "strengths", &strengths);
+    let c = components(&g)?;
+    show_counts(&mut b, "layers", &c.of);
+    show_counts(&mut b, "keys", &c.sizes);
+    let mut inside: Vec<usize> = vec_new();
+    let mut members: Vec<usize> = vec_new();
+    for k in 0..c.sizes.len() {
+        let p = piece(&g, &c, k)?;
+        push(&mut inside, p.graph.from.len())?;
+        ml_vec::extend(&mut members, &p.members)?;
+    }
+    show_counts(&mut b, "starts", &inside);
+    show_counts(&mut b, "kids", &members);
+    if g.count > 0 {
+        let far = hops(&g, count_of(&q, 1))?;
+        show_counts(&mut b, "all_layers", &far);
+    }
+    let resolution = number_of(&q, 0);
+    let groups = counts_of(&q, 3)?;
+    if groups.len() > 0 {
+        let own = [modularity(&g, &groups, resolution)?];
+        show_numbers(&mut b, "given", &own);
+    }
+    let d = communities(&g, resolution, count_of(&q, 2), 1)?;
+    show_counts(&mut b, "branches", &d.of);
+    let found = [d.modularity];
+    show_numbers(&mut b, "modularity", &found);
+    Ok(())
+}
+
+// Layouts
+
+fn points_of(q: &Request, k: usize) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let v = numbers_of(&q, k)?;
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..v.len() / 2 {
+        push(&mut out, point(real(&v, 2 *% i), real(&v, 2 *% i +% 1)))?;
+    }
+    Ok(out)
+}
+
+fn show_points(b: &mut Buffer, name: &[u8], at: &[Point]) -> Result<(), Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        push(&mut v, at[i].x)?;
+        push(&mut v, at[i].y)?;
+    }
+    show_numbers(&mut b, &name, &v);
+    Ok(())
+}
+
+/// The forces at the points `numbers[2]`, exact and with far things taken together, and the drawing from there on if `counts[0][1]`.
+fn by_forces(b: &mut Buffer, q: &Request, g: &Graph) -> Result<(), Error>
+    uses alloc
+{
+    let at = points_of(&q, 2)?;
+    if count_of(&q, 1) > 0 {
+        let r = rules();
+        let done = pulled(&g, &at, &r)?;
+        return show_points(&mut b, "at", &done);
+    }
+    let near = forces(&g, &at, false)?;
+    show_points(&mut b, "forces", &near)?;
+    if count_of(&q, 2) == 0 {
+        let all = forces(&g, &at, true)?;
+        show_points(&mut b, "exact", &all)?;
+    }
+    Ok(())
+}
+
+/// The stress of the points `numbers[2]`, and that of the drawing from there on in `counts[0][1]` rounds.
+fn by_stress(b: &mut Buffer, q: &Request, g: &Graph) -> Result<(), Error>
+    uses alloc
+{
+    let at = points_of(&q, 2)?;
+    let first = [stress(&g, &at)?, relative_stress(&g, &at)?];
+    show_numbers(&mut b, "first", &first);
+    let done = relaxed(&g, &at, count_of(&q, 1))?;
+    let last = [stress(&g, &done)?, relative_stress(&g, &done)?];
+    show_numbers(&mut b, "last", &last);
+    show_points(&mut b, "at", &done)
+}
+
+/// The reach of the order `counts[3]`, and an order with a small reach.
+fn in_order(b: &mut Buffer, q: &Request, g: &Graph) -> Result<(), Error>
+    uses alloc
+{
+    let own = counts_of(&q, 3)?;
+    let first = [reach_of(&g, &own)?];
+    show_numbers(&mut b, "first", &first);
+    let found = arranged(&g, count_of(&q, 1))?;
+    show_counts(&mut b, "row", &found);
+    let last = [reach_of(&g, &found)?];
+    show_numbers(&mut b, "last", &last);
+    Ok(())
+}
+
+fn in_rows(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let from = counts_of(&q, 1)?;
+    let to = counts_of(&q, 2)?;
+    let l = layered(count_of(&q, 0), &from, &to)?;
+    show_points(&mut b, "at", &l.at)?;
+    show_counts(&mut b, "starts", &l.starts);
+    show_points(&mut b, "bends", &l.bends)
+}
+
+// Figures
+
+fn layout_of(k: usize) -> Layout {
+    if k == 0 {
+        return Layout::Forces;
+    }
+    if k == 1 {
+        return Layout::Stress;
+    }
+    if k == 2 { Layout::Circle } else { Layout::Layers }
+}
+
+fn rows_of(k: usize) -> Rows {
+    if k == 0 {
+        return Rows::Near;
+    }
+    if k == 1 { Rows::Grouped } else { Rows::Given }
+}
+
+fn options_in(q: &Request) -> NetworkOptions {
+    let mut o = network_options();
+    o.theme = theme_of(count_of(&q, 2), number_of(&q, 0), number_of(&q, 1));
+    o.markup = count_of(&q, 3) > 0;
+    o.layout = layout_of(count_of(&q, 4));
+    o.seed = count_of(&q, 5) as u64;
+    o.directed = count_of(&q, 6) > 0;
+    o.curved = count_of(&q, 7) > 0;
+    o.largest = number_of(&q, 2);
+    o.thick = number_of(&q, 3);
+    o.span = number_of(&q, 4);
+    if number_of(&q, 5) > 0.0 {
+        o.least = number_of(&q, 5);
+    }
+    o
+}
+
+/// The first `counts[0][10]` texts from the fifth one on are the names of the things, and the others those of the groups.
+fn network_in(q: &Request) -> Result<Network, Error>
+    uses alloc
+{
+    let mut w = Network::new();
+    let all = texts_from(&q, 4)?;
+    named(&mut w, &all, count_of(&q, 10))?;
+    w.from = counts_of(&q, 1)?;
+    w.to = counts_of(&q, 2)?;
+    w.groups = counts_of(&q, 3)?;
+    w.weights = numbers_of(&q, 1)?;
+    w.tones = numbers_of(&q, 2)?;
+    w.sizes = numbers_of(&q, 3)?;
+    w.values = numbers_of(&q, 4)?;
+    w.tone_name = text_of(&q, 1)?;
+    w.value_name = text_of(&q, 2)?;
+    w.note = text_of(&q, 3)?;
+    Ok(w)
+}
+
+fn named(w: &mut Network, all: &[Vec<u8>], count: usize) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..all.len() {
+        if i < count {
+            w.node(&all[i])?;
+        } else {
+            let mut own: Vec<u8> = vec_new();
+            ml_vec::extend(&mut own, &all[i])?;
+            push(&mut w.kinds, own)?;
+        }
+    }
+    Ok(())
+}
+
+/// `counts[0]` has the kind, whether files are wanted, the options, from 8 on whether groups are looked for, the order of rows and the number
+/// of things.
+fn figure(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    let o = options_in(&q);
+    let mut w = network_in(&q)?;
+    let title = text_of(&q, 0)?;
+    let files = count_of(&q, 1) > 0;
+    let kind = count_of(&q, 0);
+    if count_of(&q, 8) > 0 {
+        let much = group(&mut w, 1.0, o.seed)?;
+        let found = [much];
+        show_numbers(&mut b, "modularity", &found);
+        show_counts(&mut b, "branches", &w.groups);
+    }
+    if kind == 2 {
+        let m = matrix(&fonts, &w, rows_of(count_of(&q, 9)), &title, &o)?;
+        show_sheet(&mut b, &m.sheet, &fonts, files);
+        show_counts(&mut b, "row", &m.order);
+        return Ok(());
+    }
+    if kind == 3 {
+        let table = numbers_of(&q, 5)?;
+        let p = correlations(&fonts, &w.names, &table, number_of(&q, 6), &title, &o)?;
+        return show_picture(&mut b, &p, &fonts, files);
+    }
+    if kind == 1 {
+        let places = points_of(&q, 5)?;
+        let p = network_at(&fonts, &w, &places, &title, &o)?;
+        return show_picture(&mut b, &p, &fonts, files);
+    }
+    let p = network(&fonts, &w, &title, &o)?;
+    show_picture(&mut b, &p, &fonts, files)
+}
+
+fn show_picture(b: &mut Buffer, p: &Picture, fonts: &[Loaded], files: bool) -> Result<(), Error>
+    uses alloc
+{
+    show_sheet(&mut b, &p.sheet, &fonts, files);
+    show_numbers(&mut b, "radii", &p.radii);
+    show_points(&mut b, "at", &p.at)
+}
+
+// Own checks
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let none: [usize; 0] = [];
+    let no: [f64; 0] = [];
+    let zero = [0usize];
+    let one = [1usize];
+    let five = [5usize];
+    let minus = [-1.0];
+    let missing = [ml_real::NAN];
+    let two = [1.0, 2.0];
+    r.expect("a link to an unknown thing", refused(2, &zero, &five, &no, Error::Shape));
+    r.expect("lists of links that differ in length", refused(2, &zero, &none, &no, Error::Shape));
+    r.expect("more weights than links", refused(2, &zero, &one, &two, Error::Shape));
+    r.expect("a negative weight", refused(2, &zero, &one, &minus, Error::Domain));
+    r.expect("a weight that is not a number", refused(2, &zero, &one, &missing, Error::Domain));
+    let empty = graph(0, &none, &none, &no)?;
+    let c = components(&empty)?;
+    r.expect("a graph without things", c.sizes.len() == 0);
+    let d = communities(&empty, 1.0, 3, 1)?;
+    r.expect("groups of no things", d.count == 0 && d.modularity == 0.0);
+    let pair = graph(2, &zero, &one, &no)?;
+    let start = [point(0.0, 0.0), point(5.0, 0.0)];
+    let rule = rules();
+    let at = pulled(&pair, &start, &rule)?;
+    r.expect("a single link has the length 1", near(&at, 1.0));
+    let still = relaxed(&pair, &start, 100)?;
+    r.expect("so it has by the stress", near(&still, 1.0));
+    let loose = graph(2, &none, &none, &no)?;
+    let apart = relaxed(&loose, &start, 100);
+    r.expect("two things without a link have no stress", is(&apart, Error::Domain));
+    let short = [point(0.0, 0.0)];
+    let few = pulled(&pair, &short, &rule);
+    r.expect("a point for each thing", is(&few, Error::Shape));
+    let there = [0usize, 1];
+    let back = [1usize, 0];
+    let cycle = layered(2, &there, &back);
+    let is_cycle = match cycle {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("no rows for a cycle", is_cycle);
+    let fonts: Vec<Loaded> = vec_new();
+    let mut o = network_options();
+    let nothing = Network::new();
+    let blank = network(&fonts, &nothing, "", &o);
+    r.expect("a figure of nothing is refused or empty", tolerated(&blank));
+    let mut w = Network::new();
+    w.node("a")?;
+    let single = network(&fonts, &w, "", &o)?;
+    r.expect("a single thing", single.at.len() == 1);
+    o.theme.width = 12.0;
+    o.theme.height = 9.0;
+    let tiny = network(&fonts, &w, "", &o);
+    r.expect("a tiny page is drawn or refused", tolerated(&tiny));
+    Ok(())
+}
+
+fn tolerated(p: &Result<Picture, Error>) -> bool {
+    match p {
+        Ok(_) => true,
+        Err(e) => e == Error::Limit || e == Error::Domain,
+    }
+}
+
+fn near(at: &[Point], want: f64) -> bool {
+    if at.len() != 2 {
+        return false;
+    }
+    let dx = at[1].x - at[0].x;
+    let dy = at[1].y - at[0].y;
+    f64_abs(f64_sqrt(dx * dx + dy * dy) - want) < 0.01
+}
+
+fn is(x: &Result<Vec<Point>, Error>, want: Error) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}
+
+fn refused(n: usize, from: &[usize], to: &[usize], weights: &[f64], want: Error) -> bool
+    uses alloc
+{
+    match graph(n, &from, &to, &weights) {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}

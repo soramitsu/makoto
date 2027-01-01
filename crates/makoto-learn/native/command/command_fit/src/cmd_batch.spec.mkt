@@ -1,0 +1,134 @@
+use cmd_shape::Shape;
+use learn_failure::Failure;
+use learn_general::Search;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// The rows that a function is compared on. A table of rows is one vector of cells, one row after
+// another. The interpreter copies a field that is lent, so the functions here take the cells of a
+// few rows, and a long text grows in a vector.
+
+/// Rows in one request.
+pub const BATCH: usize = 4096;
+
+/// How a candidate does on the rows.
+#[derive(Copy)]
+pub struct Measure {
+    /// The rows without error.
+    pub exact: u64,
+    pub worst: u64,
+    pub total: u64,
+    /// The work of the interpreter.
+    pub steps: u64,
+}
+
+/// Append the arguments for the rows in `cells`, for `teach`, `compare` and `run`.
+pub fn encode(cells: &[i64], s: &Shape, out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+    ensures out.len() >= old(out).len();
+
+example encode(
+    [],
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    [5] => [5],
+) == Ok(());
+example encode(
+    [],
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    [5] => [],
+) forbids Ok(());
+
+/// Compare the results of the candidate `name` with the labels and with the models that it was
+/// written from, and add them to `sum`. `cells` and `labels` belong to the rows from `first` on.
+pub fn check(
+    cells: &[i64],
+    labels: &[i64],
+    s: &Shape,
+    searches: &[Search],
+    ranks: &[usize],
+    first: usize,
+    results: &[u8],
+    name: &[u8],
+    sum: &mut Measure,
+) -> Result<(), Failure>
+    uses alloc
+    ensures labels.len() == 0 ==> sum.worst == old(sum).worst;
+
+example check(
+    [],
+    [],
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    [],
+    [],
+    0,
+    [],
+    "a",
+    Measure { exact: 1, worst: 2, total: 3, steps: 4 } => Measure {
+        exact: 1,
+        worst: 2,
+        total: 3,
+        steps: 4,
+    },
+) == Ok(());
+example check(
+    [],
+    [],
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    [],
+    [],
+    0,
+    [],
+    "a",
+    Measure { exact: 1, worst: 2, total: 3, steps: 4 } => Measure {
+        exact: 1,
+        worst: 3,
+        total: 3,
+        steps: 4,
+    },
+) forbids Ok(());
+
+/// Append the labels in the results of a function on `count` rows. An outcome that is no result
+/// is a failure that names the row, counted from `first`. The steps are added to `steps`.
+pub fn label(
+    results: &[u8],
+    count: usize,
+    s: &Shape,
+    first: usize,
+    name: &[u8],
+    labels: &mut Vec<i64>,
+    steps: &mut u64,
+) -> Result<(), Failure>
+    uses alloc
+    ensures count == 0 ==> steps == old(steps);
+
+example label(
+    [],
+    0,
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    0,
+    "a",
+    [] => [],
+    5 => 5,
+) == Ok(());
+example label(
+    [],
+    0,
+    Shape { names: [], inputs: [], outputs: [], pieces: [], channel: false },
+    0,
+    "a",
+    [] => [],
+    5 => 6,
+) forbids Ok(());
+
+/// Append the name of a table of rows with `width` cells each, which is the digest of its JSON
+/// text. A refused reservation leaves `b` full.
+pub fn put_digest(cells: &[i64], width: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_digest([1], 1, Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_digest(
+    [1],
+    1,
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();

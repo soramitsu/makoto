@@ -1,0 +1,602 @@
+use ml_buffer::Buffer;
+use ml_charts_cells::{Cells, Shading, cells_on};
+use ml_charts_density::{Account, account, density_of, tell_density};
+use ml_charts_page::{
+    blank,
+    brief,
+    height_for_rows,
+    panels_that_fit,
+    plain_name,
+    tell,
+    tell_all,
+    title_from,
+};
+use ml_charts_text::{count, counted, percent};
+use ml_colormap::Map;
+use ml_plot::{Place, Share};
+use ml_plot_theme::page;
+use ml_real::NAN;
+use ml_sort::argsort;
+use ml_stats_density::Density;
+use ml_vec::{filled, push};
+
+pub fn impute_options() -> ImputeOptions {
+    ImputeOptions { theme: page(), most: 6, patterns: 20, columns: 30, grow: true, stated: true }
+}
+
+fn at(x: &[usize], i: usize) -> usize {
+    if i < x.len() { x[i] } else { 0 }
+}
+
+/// A name without its styles, and not longer than suits a panel.
+fn name_of(names: &[Vec<u8>], j: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if j >= names.len() {
+        return Err(Error::Shape);
+    }
+    brief(&names[j], 24)
+}
+
+// The patterns
+
+/// The columns with holes, the one with the fewest first, and of more than `most` those with the most holes.
+fn pierced_columns(by_column: &[usize], most: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let order = argsort(&by_column)?;
+    let mut all: usize = 0;
+    for i in 0..by_column.len() {
+        if by_column[i] > 0 {
+            all = all +% 1;
+        }
+    }
+    let shown = if all < most { all } else { most };
+    let first = order.len() -% shown;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        if i >= first {
+            push(&mut out, at(&order, i))?;
+        }
+    }
+    Ok(out)
+}
+
+fn pierced_count(by_column: &[usize]) -> usize {
+    let mut all: usize = 0;
+    for i in 0..by_column.len() {
+        if by_column[i] > 0 {
+            all = all +% 1;
+        }
+    }
+    all
+}
+
+/// The label of a pattern: its rows and their share.
+fn pattern_name(size: usize, rows: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    count(&mut b, size);
+    b.text(" (");
+    percent(&mut b, size, rows);
+    b.text(")");
+    b.finish()
+}
+
+/// The label of a column: its name and its number of holes.
+fn column_name(names: &[Vec<u8>], j: usize, holes: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let name = name_of(&names, j)?;
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(" (");
+    count(&mut b, holes);
+    b.text(")");
+    b.finish()
+}
+
+fn contains(x: &[usize], v: usize) -> bool {
+    for i in 0..x.len() {
+        if x[i] == v {
+            return true;
+        }
+    }
+    false
+}
+
+/// The columns with holes that are not in `own`.
+fn others(by_column: &[usize], own: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..by_column.len() {
+        if by_column[j] > 0 && !contains(&own, j) {
+            push(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+fn others_name(p: &Patterns, rest: &[usize]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut all: usize = 0;
+    for i in 0..rest.len() {
+        all = all +% at(&p.by_column, rest[i]);
+    }
+    let mut b = Buffer::new();
+    counted(&mut b, rest.len(), "other");
+    b.text(" (");
+    count(&mut b, all);
+    b.text(")");
+    b.finish()
+}
+
+/// 1 when pattern `i` misses one of the columns, and 0 otherwise.
+fn misses(p: &Patterns, i: usize, columns: &[usize]) -> f64 {
+    for a in 0..columns.len() {
+        let k = i *% p.cols +% columns[a];
+        if k < p.missing.len() && p.missing[k] {
+            return 1.0;
+        }
+    }
+    0.0
+}
+
+/// A cell for each pattern and each column in `own`, and before them one for all other columns with
+/// holes. Without it a pattern that misses only those would look complete.
+fn pattern_cells(p: &Patterns, names: &[Vec<u8>], own: &[usize], shown: usize) -> Result<
+    Cells,
+    Error,
+>
+    uses alloc
+{
+    let mut c = Cells { rows: vec_new(), cols: vec_new(), values: vec_new(), texts: vec_new() };
+    let rest = others(&p.by_column, &own)?;
+    if rest.len() > 0 {
+        push(&mut c.cols, others_name(&p, &rest)?)?;
+    }
+    for a in 0..own.len() {
+        push(&mut c.cols, column_name(&names, own[a], at(&p.by_column, own[a]))?)?;
+    }
+    for i in 0..shown {
+        push(&mut c.rows, pattern_name(at(&p.sizes, i), p.rows)?)?;
+        if rest.len() > 0 {
+            push(&mut c.values, misses(&p, i, &rest))?;
+            push(&mut c.texts, vec_new())?;
+        }
+        for a in 0..own.len() {
+            let one = [own[a]];
+            push(&mut c.values, misses(&p, i, &one))?;
+            push(&mut c.texts, vec_new())?;
+        }
+    }
+    Ok(c)
+}
+
+fn describe_patterns(f: &mut Figure, p: &Patterns, columns: usize, shown: usize, stated: bool)
+    uses alloc
+{
+    let any = pierced_count(&p.by_column);
+    if stated {
+        let mut b = Buffer::new();
+        counted(&mut b, p.rows, "row");
+        b.text(", ");
+        percent(&mut b, p.complete, p.rows);
+        b.text(" complete, ");
+        counted(&mut b, p.count, "pattern");
+        if shown < p.count {
+            b.text(", ");
+            count(&mut b, shown);
+            b.text(" shown");
+        }
+        b.text(", missing dark");
+        title_from(&mut f, b);
+    }
+    f.y_label("Rows with the pattern");
+    f.x_label("Column (missing cells)");
+    let mut b = Buffer::new();
+    b.text(
+        "The patterns of missing cells, the one with the most rows at the top. Missing cells are dark. Of ",
+    );
+    counted(&mut b, p.cols, "column");
+    b.text(", ");
+    count(&mut b, p.cols -% any);
+    b.text(" have no missing cell and are left out.");
+    if columns < any {
+        b.text(" Of the others, the ");
+        count(&mut b, columns);
+        b.text(" with the most missing cells have a column of their own.");
+        b.text(" The first column is dark where a pattern misses one of the rest.");
+    }
+    if p.monotone && any > 1 {
+        b.text(
+            " The pattern is monotone: a row that misses a column also misses all that have more missing cells.",
+        );
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn pattern_map(p: &Patterns, names: &[Vec<u8>], o: ImputeOptions) -> Result<Figure, Error> {
+    if names.len() != p.cols {
+        return Err(Error::Shape);
+    }
+    let own = pierced_columns(&p.by_column, o.columns)?;
+    let shown = if p.count < o.patterns { p.count } else { o.patterns };
+    let mut t = o.theme;
+    if o.grow {
+        t.height = height_for_rows(&t, shown, 1.7);
+    }
+    let mut f = Figure::new(t);
+    describe_patterns(&mut f, &p, own.len(), shown, o.stated);
+    if own.len() == 0 || shown == 0 {
+        blank(&mut f, "No missing values");
+        return Ok(f);
+    }
+    let c = pattern_cells(&p, &names, &own, shown)?;
+    let look = Shading { map: Map::Blue, reversed: true, diverging: false, low: 0.0, high: 1.0 };
+    cells_on(&mut f, &c, look, "")?;
+    f.no_bar();
+    Ok(f)
+}
+
+// The columns of a chain
+
+/// The places in `c.order` of the columns to show, those with the most holes first.
+fn chosen(c: &Chain, most: usize) -> Vec<usize>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let n = c.order.len();
+    for i in 0..n {
+        if i < most {
+            let done = push(&mut out, n - 1 - i);
+        }
+    }
+    out
+}
+
+/// The values of the table in column `j` that were there.
+fn seen(c: &Chain, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..c.data.x.rows {
+        let k = i *% c.data.x.cols +% j;
+        if k < c.data.x.data.len() {
+            let v = c.data.x.data[k];
+            if v == v {
+                push(&mut out, v)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The filled values of place `i` in `c.order`, of all tables.
+fn drawn(c: &Chain, i: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let from = at(&c.starts, i);
+    let to = at(&c.starts, i +% 1);
+    for t in 0..c.options.tables {
+        for l in 0..c.rows.len() {
+            let k = t *% c.rows.len() +% l;
+            if l >= from && l < to && k < c.values.len() {
+                push(&mut out, c.values[k])?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `n` panels in a grid that suits the page.
+fn grid(f: &mut Figure, n: usize, across: usize) -> usize {
+    let cols = if across == 0 { 1 } else { across };
+    let rows = (n +% cols -% 1) / cols;
+    if n == 0 {
+        f.panels(1, 1);
+    } else {
+        f.panels(rows, if n < cols { n } else { cols });
+    }
+    cols
+}
+
+struct Ends {
+    low: f64,
+    high: f64,
+}
+
+/// The ends of both samples, a twentieth of the range further apart.
+fn ends(a: &[f64], b: &[f64]) -> Ends {
+    let mut e = Ends { low: ml_real::INFINITY, high: -ml_real::INFINITY };
+    widen(&mut e, &a);
+    widen(&mut e, &b);
+    let more = 0.05 * (e.high - e.low);
+    Ends { low: e.low - more, high: e.high + more }
+}
+
+fn widen(e: &mut Ends, x: &[f64]) {
+    for i in 0..x.len() {
+        if x[i] < e.low {
+            e.low = x[i];
+        }
+        if x[i] > e.high {
+            e.high = x[i];
+        }
+    }
+}
+
+fn sorted(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..x.len() {
+        push(&mut keys, ml_real::order_key(x[i]))?;
+    }
+    let order = argsort(&keys)?;
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..order.len() {
+        let k = at(&order, i);
+        if k < x.len() {
+            push(&mut out, x[k])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The density of a sample as a line. A sample without one gets a point for each value on the axis.
+fn curve(f: &mut Figure, x: &[f64], e: &Ends, area: bool, a: &mut Account) -> Result<(), Error>
+    uses alloc
+{
+    let own = sorted(&x)?;
+    let found: Option<Density> = density_of(&own, None, e.low, e.high, 181, false, &mut a)?;
+    match found {
+        Some(d) => {
+            if area {
+                f.area(&d.grid, &d.values);
+                f.fade(0.25);
+            }
+            f.line(&d.grid, &d.values);
+        }
+        None => {
+            f.rug(&own);
+        }
+    }
+    Ok(())
+}
+
+/// The share of each class.
+fn shares(x: &[f64], levels: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut n = filled(levels, 0.0)?;
+    let all = x.len() as% f64;
+    for i in 0..x.len() {
+        let k = x[i] as% usize;
+        if k < n.len() {
+            n[k] = n[k] + 1.0 / all;
+        }
+    }
+    Ok(n)
+}
+
+fn class_names(f: &mut Figure, levels: usize) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..levels {
+        let mut b = Buffer::new();
+        count(&mut b, k);
+        let name = b.finish()?;
+        f.x_name(&name);
+    }
+    Ok(())
+}
+
+fn values_panel(f: &mut Figure, c: &Chain, i: usize, name: &[u8], a: &mut Account) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let j = at(&c.order, i);
+    let there = seen(&c, j)?;
+    let filled_in = drawn(&c, i)?;
+    let levels = at(&c.data.levels, j);
+    if levels > 0 {
+        class_names(&mut f, levels)?;
+        f.series("Observed");
+        let first = shares(&there, levels)?;
+        f.bars(&first);
+        f.series("Imputed");
+        let second = shares(&filled_in, levels)?;
+        f.bars(&second);
+        f.y_label("Share");
+    } else {
+        let e = ends(&there, &filled_in);
+        f.series("Observed");
+        curve(&mut f, &there, &e, true, &mut a)?;
+        f.series("Imputed");
+        curve(&mut f, &filled_in, &e, false, &mut a)?;
+        f.y_label("Density");
+    }
+    f.x_label(&name);
+    Ok(())
+}
+
+fn say_chain(f: &mut Figure, c: &Chain, shown: usize, stated: bool)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    counted(&mut b, c.rows.len(), "missing cell");
+    b.text(" in ");
+    counted(&mut b, c.order.len(), "column");
+    b.text(", ");
+    counted(&mut b, c.options.tables, "table");
+    b.text(", ");
+    counted(&mut b, c.options.rounds, "round");
+    if shown < c.order.len() {
+        b.text(", ");
+        count(&mut b, shown);
+        b.text(" columns shown");
+    }
+    match b.finish() {
+        Ok(text) => {
+            if stated {
+                f.heading(&text);
+            }
+            let mut whole = Buffer::new();
+            whole.text(&text);
+            whole.text(".");
+            tell_all(&mut f, whole);
+        }
+        Err(e) => f.failed(e),
+    }
+}
+
+/// The page for `rows` rows of panels.
+fn sized(o: ImputeOptions, rows: usize) -> Theme {
+    let mut t = o.theme;
+    if o.grow {
+        let shown = if rows == 0 { 1 } else { rows };
+        t.height = 9.0 * t.small + 17.0 * t.small * (shown as% f64);
+    }
+    t
+}
+
+pub fn imputed_values(c: &Chain, names: &[Vec<u8>], o: ImputeOptions) -> Result<Figure, Error> {
+    if names.len() != c.data.levels.len() {
+        return Err(Error::Shape);
+    }
+    let own = chosen(&c, o.most);
+    let n = own.len();
+    let room = panels_that_fit(&o.theme, false);
+    let across: usize = if room < 3 { room } else { 3 };
+    let rows = if across == 0 { n } else { (n +% across -% 1) / across };
+    let mut f = Figure::new(sized(o, rows));
+    let cols = grid(&mut f, n, across);
+    say_chain(&mut f, &c, n, o.stated);
+    if n == 0 || c.options.tables == 0 {
+        blank(&mut f, "No missing values");
+        return Ok(f);
+    }
+    let mut a = account();
+    for k in 0..n {
+        if cols > 0 {
+            f.panel(k / cols, k % cols);
+            let i = at(&own, k);
+            let name = name_of(&names, at(&c.order, i))?;
+            values_panel(&mut f, &c, i, &name, &mut a)?;
+            f.legend(if k == 0 { Place::Auto } else { Place::Hidden });
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("The values that were there, and those of all tables that were filled in.");
+    tell_density(&mut b, a);
+    tell_all(&mut f, b);
+    Ok(f)
+}
+
+// Traces
+
+/// Ticks at whole rounds only: every one up to 6, and otherwise every second, fifth, tenth and so on.
+fn round_ticks(f: &mut Figure, rounds: usize)
+    uses alloc
+{
+    let mut step: usize = 1;
+    let mut k: usize = 0;
+    for _i in 0..60
+        invariant step >= 1
+    {
+        if rounds / step > 6 {
+            let next = if k % 3 == 1 { step / 2 *% 5 } else { step *% 2 };
+            step = if next == 0 { 1 } else { next };
+            k = k +% 1;
+        }
+    }
+    let mut places = [0.0; 7];
+    let mut n: usize = 0;
+    for i in 0..7usize {
+        if i <= rounds / step {
+            places[i] = (i *% step) as% f64;
+            n = i + 1;
+        }
+    }
+    if n <= 7 {
+        f.x_ticks(&places[0..n]);
+    }
+}
+
+/// A line for each table.
+fn trace_panel(f: &mut Figure, c: &Chain, x: &[f64], i: usize) -> Result<(), Error>
+    uses alloc
+{
+    let width = c.options.rounds +% 1;
+    let mut rounds: Vec<f64> = vec_new();
+    for r in 0..width {
+        push(&mut rounds, r as% f64)?;
+    }
+    f.series("Table");
+    for t in 0..c.options.tables {
+        let mut y: Vec<f64> = vec_new();
+        for r in 0..width {
+            let k = (t *% width +% r) *% c.order.len() +% i;
+            push(&mut y, if k < x.len() { x[k] } else { NAN })?;
+        }
+        f.line(&rounds, &y);
+        f.width(0.6);
+        f.fade(0.6);
+    }
+    round_ticks(&mut f, c.options.rounds);
+    f.legend(Place::Hidden);
+    Ok(())
+}
+
+pub fn traces(c: &Chain, names: &[Vec<u8>], o: ImputeOptions) -> Result<Figure, Error> {
+    if names.len() != c.data.levels.len() {
+        return Err(Error::Shape);
+    }
+    let own = chosen(&c, o.most);
+    let n = own.len();
+    let mut f = Figure::new(sized(o, n));
+    let cols = grid(&mut f, n *% 2, 2);
+    f.share_x(Share::All);
+    say_chain(&mut f, &c, n, o.stated);
+    if n == 0 || c.options.tables == 0 {
+        blank(&mut f, "No missing values");
+        return Ok(f);
+    }
+    for k in 0..n {
+        let i = at(&own, k);
+        let name = name_of(&names, at(&c.order, i))?;
+        f.panel(k, 0);
+        trace_panel(&mut f, &c, &c.means, i)?;
+        label(&mut f, "Mean of ", &name);
+        f.x_label("Round");
+        f.panel(k, 1);
+        trace_panel(&mut f, &c, &c.deviations, i)?;
+        label(&mut f, "Deviation of ", &name);
+        f.x_label("Round");
+    }
+    tell(
+        &mut f,
+        "The mean and the standard deviation of the filled values after each round, a line for each table.",
+    );
+    tell(&mut f, "Round 0 is the random start.");
+    Ok(f)
+}
+
+fn label(f: &mut Figure, what: &[u8], name: &[u8])
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&what);
+    b.text(&name);
+    match b.finish() {
+        Ok(text) => f.y_label(&text),
+        Err(e) => f.failed(e),
+    }
+}

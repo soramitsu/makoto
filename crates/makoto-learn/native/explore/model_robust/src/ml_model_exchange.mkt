@@ -1,0 +1,388 @@
+use ml_lu::{Lu, factor, solve_anyway, solve_refined, solve_transposed};
+use ml_matrix::is_valid;
+use ml_matrix_parts::take_rows;
+use ml_model_numbers::order_of;
+use ml_random::{next, seeded};
+use ml_sum::{Pair, accumulate_product, total};
+use ml_vec::{copied, filled, push, row_fits};
+
+/// A residual of at most this share of the terms in it is 0, 2^-46.
+const NOTHING: f64 = 1.4210854715202004e-14;
+
+/// A slope of at least minus this does not count as falling, 2^-40.
+const LEVEL: f64 = 9.094947017729282e-13;
+
+// One vertex
+
+/// The numbers that belong to a vertex. `r` holds the residuals and `s` their second parts.
+struct Place {
+    lu: Lu,
+    b: Vec<f64>,
+    r: Vec<f64>,
+    s: Vec<f64>,
+}
+
+fn pick(x: &[f64], at: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        if at[i] >= x.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut out, x[at[i]])?;
+    }
+    Ok(out)
+}
+
+fn magnitude(row: &[f64], b: &[f64]) -> f64
+    requires row.len() == b.len()
+{
+    let mut s = 0.0;
+    for j in 0..b.len() {
+        s = s + f64_abs(row[j] * b[j]);
+    }
+    s
+}
+
+/// `y - row b`, compensated.
+fn rest(row: &[f64], b: &[f64], y: f64) -> f64
+    requires row.len() == b.len()
+{
+    let mut s = Pair { hi: y, lo: 0.0 };
+    for j in 0..b.len() {
+        accumulate_product(&mut s, -row[j], b[j]);
+    }
+    total(s)
+}
+
+/// `out[i] = y[i] - a_i b`, 0 when that is only rounding.
+fn residuals(a: &[f64], n: usize, k: usize, y: &[f64], b: &[f64], out: &mut [f64])
+    requires a.len() == n * k && y.len() == n && b.len() == k && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, k as int);
+        }
+        let v = rest(&a[i * k..i * k + k], &b, y[i]);
+        let size = f64_abs(y[i]) + magnitude(&a[i * k..i * k + k], &b);
+        out[i] = if f64_abs(v) <= NOTHING * size { 0.0 } else { v };
+    }
+}
+
+fn clear_at(x: &mut [f64], at: &[usize])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..at.len() {
+        if at[i] < x.len() {
+            x[at[i]] = 0.0;
+        }
+    }
+}
+
+fn placed(a: &Matrix, y: &[f64], second: &[f64], rows: &[usize]) -> Result<Place, Error>
+    uses alloc
+{
+    let (n, k) = (a.rows, a.cols);
+    let own = take_rows(&a, &rows)?;
+    let lu = factor(&own)?;
+    let right = pick(&y, &rows)?;
+    let found = solve_refined(&own, &lu, &right)?;
+    let b = copied(&found.x)?;
+    let other = pick(&second, &rows)?;
+    let d = solve_anyway(&lu, &other)?;
+    let mut r = filled(n, 0.0)?;
+    let mut s = filled(n, 0.0)?;
+    if !is_valid(&a) || y.len() != n || second.len() != n || b.len() != k || d.len() != k {
+        return Err(Error::Shape);
+    }
+    residuals(&a.data, n, k, &y, &b, &mut r);
+    residuals(&a.data, n, k, &second, &d, &mut s);
+    clear_at(&mut r, &rows);
+    clear_at(&mut s, &rows);
+    Ok(Place { lu: lu, b: b, r: r, s: s })
+}
+
+/// `tau` above the fit, `tau - 1` below it, and 0 for an observation of the vertex.
+fn scores(p: &Place, tau: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..p.r.len() {
+        let mut v = p.r[i];
+        if v == 0.0 && i < p.s.len() {
+            v = p.s[i];
+        }
+        push(&mut out, if v > 0.0 { tau } else if v < 0.0 { tau - 1.0 } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+/// An edge: which observation leaves, whether its residual becomes negative, and the slope of
+/// the function along it. `least` is the least slope of all edges.
+#[derive(Copy)]
+struct Edge {
+    at: usize,
+    down: bool,
+    slope: f64,
+}
+
+/// The edge on which the function falls fastest. `g` holds the slopes of the observations off
+/// the vertex.
+fn steepest(g: &[f64], tau: f64) -> Edge {
+    let mut e = Edge { at: 0, down: true, slope: 1.0 / 0.0 };
+    for j in 0..g.len() {
+        let down = 1.0 - tau - g[j];
+        let up = tau + g[j];
+        if down < e.slope {
+            e = Edge { at: j, down: true, slope: down };
+        }
+        if up < e.slope {
+            e = Edge { at: j, down: false, slope: up };
+        }
+    }
+    e
+}
+
+/// The planes that the edge meets: the observations, how far away they are, and how much the
+/// slope rises at each.
+struct Meetings {
+    at: Vec<usize>,
+    first: Vec<f64>,
+    second: Vec<f64>,
+    rise: Vec<f64>,
+}
+
+/// `u` is the change of the residuals along the edge with its sign turned around.
+fn meetings(p: &Place, u: &[f64]) -> Result<Meetings, Error>
+    uses alloc
+{
+    let mut m = Meetings { at: vec_new(), first: vec_new(), second: vec_new(), rise: vec_new() };
+    for i in 0..p.r.len() {
+        if i < u.len() && i < p.s.len() && u[i] != 0.0 {
+            let one = p.r[i] / u[i];
+            let two = p.s[i] / u[i];
+            if one > 0.0 || (one == 0.0 && two > 0.0) {
+                push(&mut m.at, i)?;
+                push(&mut m.first, one)?;
+                push(&mut m.second, two)?;
+                push(&mut m.rise, f64_abs(u[i]))?;
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// The observation at which the function stops falling along the edge, or nothing when it
+/// falls for ever.
+fn stop(m: &Meetings, slope: f64) -> Result<Option<usize>, Error>
+    uses alloc
+{
+    let order = order_of(&m.first)?;
+    passed(&m, &order, slope)
+}
+
+/// `stop` for the planes in the order of their distances.
+fn passed(m: &Meetings, order: &[usize], slope: f64) -> Result<Option<usize>, Error>
+    uses alloc
+{
+    let n = order.len();
+    let mut now = slope;
+    let mut start: usize = 0;
+    for round in 0..n
+        invariant start <= n && n == order.len()
+    {
+        if start >= n {
+            break;
+        }
+        // Planes that are met together are taken in the order of the second parts.
+        let end = together(&m.first, &order, start);
+        if end <= start || end > n {
+            break;
+        }
+        let group = in_order(&m.second, &order[start..end])?;
+        now = match turn(&m, &group, now) {
+            Turn::Here(i) => {
+                return Ok(Some(i));
+            }
+            Turn::Beyond(slope) => slope,
+        };
+        start = end;
+    }
+    Ok(None)
+}
+
+/// The end of the planes from `start` on that are as far away as the first of them.
+fn together(first: &[f64], order: &[usize], start: usize) -> usize {
+    if start >= order.len() || order[start] >= first.len() {
+        return start;
+    }
+    let here = first[order[start]];
+    for i in start..order.len() {
+        if order[i] >= first.len() || first[order[i]] > here * (1.0 + LEVEL) {
+            return i;
+        }
+    }
+    order.len()
+}
+
+/// Where the function stops falling, or its slope after all of the planes.
+enum Turn {
+    Here(usize),
+    Beyond(f64),
+}
+
+fn turn(m: &Meetings, group: &[usize], slope: f64) -> Turn {
+    let mut now = slope;
+    for i in 0..group.len() {
+        let j = group[i];
+        if j < m.rise.len() && j < m.at.len() {
+            now = now + m.rise[j];
+            if now >= -LEVEL {
+                return Turn::Here(m.at[j]);
+            }
+        }
+    }
+    Turn::Beyond(now)
+}
+
+/// The positions `at` in the order of their numbers in `x`.
+fn in_order(x: &[f64], at: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let own = pick(&x, &at)?;
+    let order = order_of(&own)?;
+    reordered(&at, &order)
+}
+
+fn reordered(at: &[usize], order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        if order[i] < at.len() {
+            push(&mut out, at[order[i]])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The products of the rows with the direction `h`, 0 where that is only rounding.
+fn products(a: &[f64], n: usize, k: usize, h: &[f64], out: &mut [f64])
+    requires a.len() == n * k && h.len() == k && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, k as int);
+        }
+        let v = rest(&a[i * k..i * k + k], &h, 0.0);
+        let size = magnitude(&a[i * k..i * k + k], &h);
+        out[i] = if f64_abs(v) <= NOTHING * size { 0.0 } else { -v };
+    }
+}
+
+/// The observation that takes the place of the one that leaves along the edge `e`.
+fn entering(a: &Matrix, p: &Place, e: Edge, rows: &[usize]) -> Result<Option<usize>, Error>
+    uses alloc
+{
+    let (n, k) = (a.rows, a.cols);
+    let mut unit = filled(k, 0.0)?;
+    if e.at < unit.len() {
+        unit[e.at] = if e.down { 1.0 } else { -1.0 };
+    }
+    let h = solve_anyway(&p.lu, &unit)?;
+    let mut u = filled(n, 0.0)?;
+    if !is_valid(&a) || h.len() != k {
+        return Err(Error::Shape);
+    }
+    products(&a.data, n, k, &h, &mut u);
+    clear_at(&mut u, &rows);
+    let m = meetings(&p, &u)?;
+    stop(&m, e.slope)
+}
+
+fn objective(r: &[f64], tau: f64) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..r.len() {
+        accumulate_product(&mut s, if r[i] >= 0.0 { tau } else { tau - 1.0 }, r[i]);
+    }
+    total(s)
+}
+
+/// The second parts of the responses: numbers from 1 to 2 without a pattern.
+fn second_parts(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g = seeded(2);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let v = next(&mut g);
+        push(&mut out, 1.0 + (v >> 11) as% f64 * 1.1102230246251565e-16)?;
+    }
+    Ok(out)
+}
+
+fn vertex(
+    rows: &[usize],
+    p: &Place,
+    tau: f64,
+    exchanges: usize,
+    least: f64,
+    optimal: bool,
+) -> Result<Vertex, Error>
+    uses alloc
+{
+    Ok(
+        Vertex {
+            rows: copied(&rows)?,
+            b: copied(&p.b)?,
+            objective: objective(&p.r, tau),
+            exchanges: exchanges,
+            violation: if least < 0.0 { -least } else { 0.0 },
+            optimal: optimal,
+            unique: optimal && least > LEVEL,
+        },
+    )
+}
+
+pub fn search(a: &Matrix, y: &[f64], tau: f64, rows: &[usize], limit: usize) -> Result<
+    Vertex,
+    Error,
+> {
+    let second = second_parts(a.rows)?;
+    let mut own = copied(&rows)?;
+    let mut done: usize = 0;
+    for round in 0..usize::MAX {
+        let p = placed(&a, &y, &second, &own)?;
+        let c = scores(&p, tau)?;
+        let sums = ml_matrix_product::multiply_transposed(&a, &c)?;
+        let g = solve_transposed(&p.lu, &sums)?;
+        let e = steepest(&g, tau);
+        if e.slope >= -LEVEL {
+            return vertex(&own, &p, tau, done, e.slope, true);
+        }
+        if done >= limit {
+            return vertex(&own, &p, tau, done, e.slope, false);
+        }
+        match entering(&a, &p, e, &own)? {
+            Some(i) => {
+                if e.at < own.len() {
+                    own[e.at] = i;
+                }
+            }
+            None => {
+                return vertex(&own, &p, tau, done, e.slope, false);
+            }
+        }
+        if done < usize::MAX {
+            done = done + 1;
+        }
+    }
+    Err(Error::Limit)
+}

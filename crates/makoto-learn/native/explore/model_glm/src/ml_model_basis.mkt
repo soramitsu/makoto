@@ -1,0 +1,266 @@
+use ml_matrix_cells::cell_fits;
+use ml_model_frame::is_shaped;
+use ml_model_row::evaluate;
+use ml_real::{INFINITY, NAN, ldexp};
+use ml_vec::{filled, row_fits};
+use ml_vector::norm;
+
+pub fn is_based(b: &Basis) -> bool {
+    let k = b.kept.len();
+    if !is_shaped(&b.aliases, b.aliased.len(), k) || !is_shaped(&b.root, k, k) {
+        return false;
+    }
+    is_shaped(&b.directions, b.directions.rows, b.coefficients.len())
+}
+
+/// Exponent `at[l]`, within the range of a frame.
+fn exponent_of(exponents: &[i32], at: &[usize], l: usize) -> i32
+    ensures -2000 <= result && result <= 2000
+{
+    if l < at.len() {
+        let j = at[l];
+        if j < exponents.len() {
+            let e = exponents[j];
+            if e >= -2000 && e <= 2000 {
+                return e;
+            }
+        }
+    }
+    0
+}
+
+/// Row `i` times `2^(up of i)` and column `l` times `2^-(down of l)`. `with_rows` and
+/// `with_columns` say which of the two happen.
+fn shift_cells(
+    a: &mut [f64],
+    m: usize,
+    k: usize,
+    rows: &[usize],
+    columns: &[usize],
+    exponents: &[i32],
+    row_sign: i32,
+    column_sign: i32,
+)
+    requires a.len() == m * k
+    requires -1 <= row_sign && row_sign <= 1 && -1 <= column_sign && column_sign <= 1
+{
+    for i in 0..m
+        invariant a.len() == m * k
+    {
+        let up = if row_sign == 0 { 0 } else { exponent_of(&exponents, &rows, i) };
+        let up = if row_sign < 0 { -up } else { up };
+        for l in 0..k
+            invariant a.len() == m * k && -2000 <= up && up <= 2000
+        {
+            let e = if column_sign == 0 { 0 } else { exponent_of(&exponents, &columns, l) };
+            let e = if column_sign < 0 { -e } else { e };
+            proof {
+                cell_fits(i as int, l as int, m as int, k as int);
+            }
+            a[i * k + l] = ldexp(a[i * k + l], up + e);
+        }
+    }
+}
+
+/// `shift_cells` on a copy of a matrix.
+fn shifted(
+    m: &Matrix,
+    rows: &[usize],
+    columns: &[usize],
+    exponents: &[i32],
+    row_sign: i32,
+    column_sign: i32,
+) -> Result<Matrix, Error>
+    uses alloc
+    requires -1 <= row_sign && row_sign <= 1 && -1 <= column_sign && column_sign <= 1
+{
+    let mut out = ml_matrix::copied(&m)?;
+    let (r, c) = (out.rows, out.cols);
+    if !is_shaped(&out, r, c) {
+        return Err(Error::Shape);
+    }
+    shift_cells(&mut out.data, r, c, &rows, &columns, &exponents, row_sign, column_sign);
+    Ok(out)
+}
+
+pub fn unscaled_factors(
+    aliases: &Matrix,
+    kept: &[usize],
+    aliased: &[usize],
+    exponents: &[i32],
+) -> Result<Matrix, Error> {
+    shifted(&aliases, &aliased, &kept, &exponents, 1, -1)
+}
+
+fn spread_scaled(b: &[f64], kept: &[usize], exponents: &[i32], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for l in 0..b.len() {
+        if l < kept.len() && kept[l] < out.len() {
+            out[kept[l]] = ldexp(b[l], -exponent_of(&exponents, &kept, l));
+        }
+    }
+}
+
+fn collected(l: &Limit, exponents: &[i32]) -> Result<Basis, Error>
+    uses alloc
+{
+    let p = exponents.len();
+    let all = ml_vec::identity(p)?;
+    let mut b = filled(p, 0.0)?;
+    spread_scaled(&l.b, &l.kept, &exponents, &mut b);
+    Ok(
+        Basis {
+            kept: ml_vec::copied(&l.kept)?,
+            aliased: ml_vec::copied(&l.aliased)?,
+            aliases: unscaled_factors(&l.aliases, &l.kept, &l.aliased, &exponents)?,
+            coefficients: b,
+            root: shifted(&l.root, &l.kept, &l.kept, &exponents, -1, 0)?,
+            directions: shifted(&l.directions, &all, &all, &exponents, 0, -1)?,
+        },
+    )
+}
+
+pub fn unscaled(l: &Limit, exponents: &[i32]) -> Result<Basis, Error> {
+    let b = collected(&l, &exponents)?;
+    if !is_based(&b) || b.coefficients.len() != exponents.len() {
+        return Err(Error::Shape);
+    }
+    Ok(b)
+}
+
+fn contains(list: &[usize], j: usize) -> bool {
+    for i in 0..list.len() {
+        if list[i] == j {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the directions say of coefficient `j`: the side of the first that moves it, or a NaN.
+fn side(directions: &[f64], stages: usize, p: usize, j: usize) -> f64
+    requires directions.len() == stages * p && j < p
+{
+    for s in 0..stages {
+        proof {
+            cell_fits(s as int, j as int, stages as int, p as int);
+        }
+        let d = directions[s * p + j];
+        if d > 0.0 {
+            return INFINITY;
+        }
+        if d < 0.0 {
+            return -INFINITY;
+        }
+    }
+    NAN
+}
+
+/// Whether kept column `l` enters a column that depends on others only in the last fit.
+fn entangled(b: &Basis, whole_aliased: &[usize], l: usize) -> bool
+    requires based(b, b.coefficients.len()) && l < b.kept.len()
+{
+    let k = b.kept.len();
+    for i in 0..b.aliased.len() {
+        proof {
+            cell_fits(i as int, l as int, b.aliased.len() as int, k as int);
+        }
+        if b.aliases.data[i * k + l] != 0.0 && !contains(&whole_aliased, b.aliased[i]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn know(b: &Basis, whole_aliased: &[usize], out: &mut [f64], errors: &mut [f64])
+    requires based(b, b.coefficients.len())
+    requires out.len() == b.coefficients.len() && errors.len() == b.coefficients.len()
+    ensures out.len() == old(out).len()
+    ensures errors.len() == old(errors).len()
+{
+    let (p, k) = (b.coefficients.len(), b.kept.len());
+    for i in 0..b.aliased.len()
+        invariant out.len() == p && errors.len() == p
+    {
+        let j = b.aliased[i];
+        if j < p && !contains(&whole_aliased, j) {
+            out[j] = side(&b.directions.data, b.directions.rows, p, j);
+        }
+    }
+    for l in 0..k
+        invariant out.len() == p && errors.len() == p
+    {
+        let j = b.kept[l];
+        if j < p {
+            if entangled(&b, &whole_aliased, l) {
+                out[j] = side(&b.directions.data, b.directions.rows, p, j);
+            } else {
+                proof {
+                    row_fits(l as int, k as int, k as int);
+                }
+                out[j] = b.coefficients[j];
+                errors[j] = norm(&b.root.data[l * k..l * k + k]);
+            }
+        }
+    }
+}
+
+pub fn known(b: &Basis, whole_aliased: &[usize]) -> Result<Known, Error> {
+    let p = b.coefficients.len();
+    let mut out = filled(p, NAN)?;
+    let mut errors = filled(p, NAN)?;
+    know(&b, &whole_aliased, &mut out, &mut errors);
+    Ok(Known { coefficients: out, errors: errors })
+}
+
+/// The side to which the direction `d` moves the row: 1, -1, or 0 when it does not.
+fn push_of(row: &[f64], d: &[f64]) -> f64
+    requires row.len() == d.len()
+{
+    let mut s = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+    let mut size = 0.0;
+    for j in 0..d.len() {
+        ml_sum::accumulate_product(&mut s, row[j], d[j]);
+        size = size + f64_abs(row[j] * d[j]);
+    }
+    let v = ml_sum::total(s);
+    if f64_abs(v) <= 9.313225746154785e-10 * size {
+        return 0.0;
+    }
+    if v > 0.0 { 1.0 } else { -1.0 }
+}
+
+/// The side to which the first direction that moves the row moves it, 0 when none does.
+fn first_push(directions: &[f64], stages: usize, p: usize, row: &[f64]) -> f64
+    requires directions.len() == stages * p && row.len() == p
+{
+    for s in 0..stages {
+        proof {
+            row_fits(s as int, stages as int, p as int);
+        }
+        let g = push_of(&row, &directions[s * p..s * p + p]);
+        if g != 0.0 {
+            return g;
+        }
+    }
+    0.0
+}
+
+pub fn place(b: &Basis, row: &[f64], picked: &mut [f64], spare: &mut [f64]) -> Place {
+    let g = first_push(&b.directions.data, b.directions.rows, row.len(), &row);
+    if g != 0.0 {
+        return Place { u: g * INFINITY, lever: 0.0, determined: true };
+    }
+    let v = evaluate(
+        &row,
+        &b.kept,
+        &b.aliased,
+        &b.aliases.data,
+        &b.coefficients,
+        &b.root.data,
+        &mut picked,
+        &mut spare,
+    );
+    Place { u: v.mean, lever: v.lever, determined: v.determined }
+}

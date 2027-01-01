@@ -1,0 +1,155 @@
+use cases_draw::below;
+use cases_draw::next;
+use cases_draw::text;
+use learn_body::lookup_body;
+use learn_body::preview_body;
+use learn_divisor::fit_scale;
+use learn_divisor::fit_stride;
+use learn_failure::hushed;
+use learn_failure::put;
+
+fn scaled(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..count {
+        let n = below(&mut state, 12);
+        let extra = below(&mut state, 65280);
+        let scale: u64 = 256 + extra;
+        let mut samples: Vec<(u16, u8)> = vec_new();
+        for j in 0..n {
+            let x = below(&mut state, 65536);
+            let noise = below(&mut state, 4);
+            let other = below(&mut state, 256);
+            let y: u64 = if noise == 0 { other } else { x / scale };
+            put(&mut samples, (x as u16, (y % 256) as u8))?;
+        }
+        let k = below(&mut state, 5);
+        let tolerances: [u8; 5] = [0, 1, 7, 55, 255];
+        out.text("scale ");
+        out.uint(i);
+        match fit_scale(&samples, tolerances[k as usize]) {
+            Ok(v) => {
+                out.text(" ");
+                out.uint(v as u64);
+            }
+            Err(e) => text(&mut out, &e.text),
+        }
+        out.text("\n");
+    }
+    Ok(())
+}
+
+/// One key and its rank, which is mostly the quotient by the stride.
+fn ranked(state: &mut u64, m: u64, stride: u64) -> (u32, usize)
+    requires 0 < m && m <= 4294967296 && stride > 0
+{
+    let high = next(&mut state);
+    let low = below(&mut state, 2);
+    let x: u64 = (2 * high + low) % m;
+    let kind = below(&mut state, 50);
+    let other = below(&mut state, 13);
+    let y: usize = if kind == 0 {
+        usize::MAX
+    } else if kind < 15 {
+        other as usize
+    } else {
+        (x / stride) as usize
+    };
+    (x as u32, y)
+}
+
+fn strode(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..count {
+        let n = below(&mut state, 20);
+        let k = below(&mut state, 4);
+        let m: u64 = if k == 0 {
+            64
+        } else if k == 1 {
+            5000
+        } else if k == 2 {
+            1048576
+        } else {
+            4294967296
+        };
+        let extra = below(&mut state, 100);
+        let mut samples: Vec<(u32, usize)> = vec_new();
+        for j in 0..n {
+            let pair = ranked(&mut state, m, extra + 1);
+            put(&mut samples, pair)?;
+        }
+        out.text("stride ");
+        out.uint(i);
+        match fit_stride(&samples) {
+            Ok(v) => {
+                out.text(" ");
+                out.uint(v as u64);
+            }
+            Err(e) => text(&mut out, &e.text),
+        }
+        out.text("\n");
+    }
+    Ok(())
+}
+
+fn name(k: u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match k {
+        0 => b.text("k"),
+        1 => b.text("k_"),
+        2 => b.text("k__"),
+        3 => b.text("data"),
+        4 => b.text("target"),
+        _ => b.text("x"),
+    }
+    learn_failure::closed(b)
+}
+
+fn bodied(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..count {
+        let a = below(&mut state, 6);
+        let b = below(&mut state, 6);
+        let c = below(&mut state, 6);
+        let n = next(&mut state);
+        let first = name(a)?;
+        let second = name(b)?;
+        let third = name(c)?;
+        out.text("body ");
+        out.uint(i);
+        let preview = preview_body(&first, (n % 65536) as u16)?;
+        text(&mut out, &preview);
+        let lookup = lookup_body(&first, &second, &third, n as u32)?;
+        text(&mut out, &lookup);
+        out.text("\n");
+    }
+    Ok(())
+}
+
+pub fn scales(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = scaled(&mut out, &mut state, count);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+pub fn strides(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = strode(&mut out, &mut state, count);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+pub fn bodies(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = bodied(&mut out, &mut state, count);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}

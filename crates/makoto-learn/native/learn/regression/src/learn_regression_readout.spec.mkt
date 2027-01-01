@@ -1,0 +1,89 @@
+use learn_failure::{Failure, silent};
+use learn_model::Model;
+use learn_sample::{Bounds, Sample};
+use ml_error::Error;
+
+// The integer half of the regression fits. Floating point only proposes weights. These functions
+// choose the bias for proposed weights and score the exact signed integer division and clipping
+// used at inference.
+//
+// Every value of a row is within 33 bits and there are at most 17 columns, so with weights in an
+// i64 no sum leaves an i128. The operators that wrap are used for that reason.
+
+/// Add `weight` times a column to the numerators.
+pub fn accumulate(sums: &mut Vec<i128>, weight: i64, column: &[i64])
+    ensures sums.len() == old(sums).len();
+
+example accumulate([1i128, 2i128] => [16i128, -13i128], 5, [3, -3]);
+example accumulate([1i128, 2i128] => [16i128], 5, [3, -3]) forbids ();
+
+/// The bias for some numerators and a denominator. For each target derive the interval of biases
+/// which produce it. Truncation is toward zero, and clipping removes one bound at each endpoint.
+/// If the intervals disagree, balance the two worst misses. `None` when the bias does not fit in
+/// an i64, and for a denominator below 1.
+pub fn bias(sums: &[i128], rows: &[Sample], output: Bounds, divisor: i64) -> Option<i64>
+    ensures divisor < 1 ==> result == None;
+
+example bias([0i128], [Sample { x: [], y: 5 }], Bounds { min: 0, max: 9 }, 2) == Some(10);
+example bias([0i128], [Sample { x: [], y: 5 }], Bounds { min: 0, max: 9 }, 0) != Some(10);
+example bias(
+    [-10000000000000000000i128],
+    [Sample { x: [], y: 5 }],
+    Bounds { min: 0, max: 9 },
+    2,
+) == None;
+
+/// How far a readout misses its targets: the greatest error, and the sum of all errors.
+#[derive(Copy)]
+pub struct Loss {
+    pub worst: i64,
+    pub total: i128,
+}
+
+impl Loss {
+    /// More than any loss, the start of a search for the least one.
+    pub fn most() -> Loss
+        ensures result.worst == i64::MAX;
+
+    /// Whether this loss is less than another. The greatest error decides first.
+    pub fn below(&self, other: Loss) -> bool
+        ensures self.worst > other.worst ==> !result;
+}
+
+example Loss::most() == Loss {
+    worst: 9223372036854775807,
+    total: 170141183460469231731687303715884105727i128,
+};
+example Loss::most() != Loss { worst: 0, total: 0i128 };
+example Loss::below(Loss { worst: 1, total: 5i128 }, Loss { worst: 1, total: 6i128 }) == true;
+example Loss::below(Loss { worst: 2, total: 5i128 }, Loss { worst: 1, total: 6i128 }) != true;
+
+/// The loss of a readout: numerators plus a bias, divided toward zero and clipped to the output
+/// range. A denominator below 1 or an empty range gives `Loss::most()`.
+pub fn loss(sums: &[i128], bias: i64, divisor: i64, rows: &[Sample], output: Bounds) -> Loss
+    ensures divisor < 1 ==> result.worst == i64::MAX;
+
+example loss([7i128], 0, 2, [Sample { x: [], y: 5 }], Bounds { min: 0, max: 9 }) == Loss {
+    worst: 2,
+    total: 2i128,
+};
+example loss([7i128], 0, 0, [Sample { x: [], y: 5 }], Bounds { min: 0, max: 9 }) != Loss {
+    worst: 2,
+    total: 2i128,
+};
+
+/// The greatest error of a model over some rows and the sum of all errors. `None` when some row
+/// has no prediction.
+pub fn errors(model: &Model, rows: &[Sample], output: Bounds) -> Result<Option<(u64, u64)>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example errors(Model::Constant(3), [Sample { x: [], y: 5 }], Bounds { min: 0, max: 9 }) == Ok(
+    Some((2, 2)),
+);
+example errors(Model::Constant(3), [], Bounds { min: 0, max: 9 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);

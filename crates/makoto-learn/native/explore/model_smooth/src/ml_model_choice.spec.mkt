@@ -1,0 +1,104 @@
+use ml_error::Error;
+
+/// How smooth a curve is to be, and the numbers that describe a smooth fit.
+///
+/// A smoothing spline and a penalized spline minimize `sum w (y - f(x))^2 + penalty R(f)`, where
+/// `R` measures how much the curve bends. The fitted values are `H y` with a matrix `H` that
+/// depends on the penalty. Its diagonal holds the leverages, and their sum is the *effective
+/// degrees of freedom*: 2 for a straight line, and more the more the curve bends. Below, `n` is
+/// the number of observations of positive weight, `p` the effective degrees of freedom, `r` a
+/// residual and `h` a leverage.
+
+#[derive(Copy)]
+pub enum Smoothing {
+    /// This penalty, from 0 (the curve through the means at all predictors) to infinity (the
+    /// straight line, or what else is without penalty).
+    Penalty(f64),
+    /// The penalty that gives these effective degrees of freedom.
+    Freedom(f64),
+    /// The least generalized cross-validation score, `n sum w r^2 / (n - p)^2`.
+    Generalized,
+    /// The least mean square error of predicting each observation from the others,
+    /// `sum w (r / (1 - h))^2 / n`. No fit is repeated for this.
+    LeaveOneOut,
+    /// The greatest restricted likelihood of the penalty, when the curve is taken as a random
+    /// one whose bending has the prior variance `variance / penalty`.
+    Likelihood,
+}
+
+#[derive(Copy)]
+pub struct Statistics {
+    /// `n`.
+    pub observations: usize,
+    /// The number of different predictors among them.
+    pub distinct: usize,
+    /// The penalty in use. Infinite when the best curve is the one without any penalty.
+    pub penalty: f64,
+    /// `p`.
+    pub freedom: f64,
+    /// `n - p`.
+    pub residual_freedom: f64,
+    /// `sum w r^2`.
+    pub residual_squares: f64,
+    /// `R(f)`.
+    pub roughness: f64,
+    /// `sum w r^2 / (n - p)`, the estimate of the variance of an observation of weight 1. NaN
+    /// without residual degrees of freedom.
+    pub variance: f64,
+    /// The score that `Smoothing::Generalized` makes least.
+    pub generalized: f64,
+    /// The score that `Smoothing::LeaveOneOut` makes least.
+    pub leave_one_out: f64,
+    /// The score that `Smoothing::Likelihood` makes least: `-2 l` for the restricted likelihood `l`
+    /// with the best residual variance, up to a constant that depends on the units and on the
+    /// predictors and weights, and not on the responses or the penalty.
+    pub restricted: f64,
+    /// How many penalties were tried.
+    pub trials: usize,
+    /// Whether the search ended at an end of its range. At the smooth end the penalty is then
+    /// infinite. At the other end the curve follows nearly every point, which means that the
+    /// score has no minimum of use.
+    pub edge: bool,
+}
+
+/// A curve at one place.
+#[derive(Copy)]
+pub struct Place {
+    pub value: f64,
+    /// The first derivative.
+    pub slope: f64,
+    /// The second derivative.
+    pub bend: f64,
+    /// The standard error of `value`. The description of the fit says of which kind.
+    pub error: f64,
+    /// The standard error of `slope`.
+    pub slope_error: f64,
+}
+
+/// A curve with limits below and above it at a list of places.
+pub struct Band {
+    pub values: Vec<f64>,
+    pub low: Vec<f64>,
+    pub high: Vec<f64>,
+    /// The factor of the standard errors.
+    pub factor: f64,
+}
+
+/// The values with the limits `factor` times their standard errors away. `Error::Shape` when the
+/// lengths differ.
+pub fn around(values: Vec<f64>, errors: &[f64], factor: f64) -> Result<Band, Error>
+    uses alloc
+    ensures match result {
+        Ok(b) => b.values.len() == errors.len()
+            && b.low.len() == errors.len()
+            && b.high.len() == errors.len(),
+        Err(_) => true,
+    };
+
+/// The factor by which a standard error is multiplied for limits of this level, such as 0.95:
+/// the quantile of Student's t distribution with the residual degrees of freedom. NaN for a
+/// level outside 0 to 1 and without degrees of freedom.
+pub fn factor(level: f64, residual_freedom: f64) -> f64;
+
+/// `n squares / (n - p)^2`.
+pub fn generalized(observations: usize, freedom: f64, squares: f64) -> f64;

@@ -1,0 +1,75 @@
+use learn_extrema_types::{Level, Observation, Reader};
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+/// Exact extrema with absolute observation times in the recording.
+#[derive(Copy)]
+pub struct WindowExtrema {
+    /// First time in the window, inclusive.
+    pub start: usize,
+    pub min: Observation,
+    pub max: Observation,
+}
+
+/// Where the windows go: the closure `emit` of Rust `windows`, which cannot fail. A failure here
+/// ends the scan.
+pub trait WindowSink {
+    fn window(&mut self, w: WindowExtrema) -> Result<(), Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// Read each time once in order and emit both extrema of every complete window of `width`
+/// consecutive counts. Windows advance one tick at a time. The earliest occurrence in each window
+/// wins ties. The scan takes O(len) time and O(width) auxiliary space.
+///
+/// A width outside `1..=len` fails before reading. A read error or a count outside `0..=256` stops
+/// the scan immediately. Windows already emitted remain valid.
+pub fn windows<T: Reader, S: WindowSink>(
+    len: usize,
+    width: usize,
+    read: &mut T,
+    emit: &mut S,
+) -> Result<(), Failure>
+    uses io, alloc
+    ensures width == 0 ==> is_err(result);
+
+/// The number of windows, for examples.
+#[derive(Copy)]
+pub struct WindowCount {
+    pub windows: usize,
+    /// The start of the last one.
+    pub last: usize,
+}
+
+example WindowCount::window(
+    WindowCount { windows: 1, last: 0 } => WindowCount { windows: 2, last: 1 },
+    WindowExtrema {
+        start: 1,
+        min: Observation { time: 1, count: 5 },
+        max: Observation { time: 1, count: 5 },
+    },
+) == Ok(());
+example WindowCount::window(
+    WindowCount { windows: 1, last: 0 } => WindowCount { windows: 1, last: 0 },
+    WindowExtrema {
+        start: 1,
+        min: Observation { time: 1, count: 5 },
+        max: Observation { time: 1, count: 5 },
+    },
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example windows(
+    3,
+    2,
+    Level { count: 5 } => Level { count: 5 },
+    WindowCount { windows: 0, last: 0 } => WindowCount { windows: 2, last: 1 },
+) == Ok(());
+example windows(
+    3,
+    0,
+    Level { count: 5 } => Level { count: 5 },
+    WindowCount { windows: 0, last: 0 } => WindowCount { windows: 0, last: 0 },
+) != Ok(());

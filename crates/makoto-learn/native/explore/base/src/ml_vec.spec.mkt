@@ -1,0 +1,100 @@
+use ml_error::Error;
+
+/// Every entry of `s` is below `bound`, so each one indexes a table of `bound` rows.
+pub spec fn within(s: Seq<usize>, bound: int) -> bool {
+    forall |i in 0..s.len()| s[i] < bound
+}
+
+/// `s` has no repeated entry.
+pub spec fn distinct(s: Seq<usize>) -> bool {
+    forall |i in 0..s.len()| forall |j in 0..i| s[j] != s[i]
+}
+
+/// Append one element. A failure leaves `v` unchanged.
+pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> v.len() == old(v).len() + 1 && v@ == old(v)@.push(x)
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example push([1] => [1, 2], 2u64) == Ok(());
+example push([1] => [1], 2u64) != Ok(());
+
+/// Append a copy of every element of `s`. A failure leaves `v` unchanged.
+pub fn extend<T: Copy>(v: &mut Vec<T>, s: &[T]) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> v.len() == old(v).len() + s.len() && v@ == old(v)@.concat(s@)
+    ensures is_err(result) ==> v@ == old(v)@;
+
+example extend([1] => [1, 2, 3], [2u64, 3]) == Ok(());
+example extend([1] => [1, 2], [2u64, 3]) != Ok(());
+
+/// A vector of `n` copies of `x`. The contract states only the length, because most callers
+/// need nothing else and each further fact slows their proofs. `fill` states the values.
+pub fn filled<T: Copy>(n: usize, x: T) -> Result<Vec<T>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    };
+
+example filled(2, 7u64) == Ok([7, 7]);
+example filled(2, 7u64) != Ok([7]);
+
+/// Set every element of `s` to `x`.
+pub fn fill<T: Copy>(s: &mut [T], x: T)
+    ensures s.len() == old(s).len()
+    ensures forall |i in 0..s.len()| s[i] == x;
+
+example fill([1, 2] => [7, 7], 7u64);
+example fill([1, 2] => [7, 2], 7u64) forbids ();
+
+/// A vector holding a copy of `s`.
+pub fn copied<T: Copy>(s: &[T]) -> Result<Vec<T>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == s.len() && v@ == s@,
+        Err(_) => true,
+    };
+
+example copied([1u64, 2]) == Ok([1, 2]);
+example copied([1u64, 2]) != Ok([1]);
+
+/// The vector `0, 1, .., n - 1`.
+pub fn identity(n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => forall |i in 0..n| v[i] == i,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, n as int) && distinct(v@),
+        Err(_) => true,
+    };
+
+example identity(3) == Ok([0, 1, 2]);
+example identity(3) != Ok([0, 2, 1]);
+
+/// Remove and return the last element, or `None` when there is none. The length facts of
+/// sequences whose elements own memory are out of the checker's reach, hence `Copy`.
+pub fn pop<T: Copy>(v: &mut Vec<T>) -> Option<T>
+    ensures match result {
+        Some(x) => old(v).len() > 0 && v.len() == old(v).len() - 1 && x == old(v)[old(v).len() - 1],
+        None => old(v).len() == 0 && v@ == old(v)@,
+    };
+
+example pop([4u64, 5u64] => [4u64]) == Some(5u64);
+example pop([4u64, 5u64] => [4u64, 5u64]) != Some(5u64);
+
+/// `a * b` when it fits, for the length of a table with `a` rows of `b` cells.
+pub fn product(a: usize, b: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => n == a * b,
+        None => true,
+    };
+
+example product(3, 4) == Some(12);
+example product(3, 4) != Some(7);

@@ -1,0 +1,531 @@
+use cmd_table::{greatest, least, output, put_type};
+use cmd_value::{after, contents, count, field, tag, unsigned};
+use cmd_type::{
+    LEVELS,
+    after_head,
+    definition,
+    eligible,
+    holds,
+    home,
+    need,
+    prefix,
+    put_contents,
+    put_type_name,
+    put_unknown,
+    says,
+    mode,
+};
+use learn_failure::{closed, cloned, described, plain, put, refuse};
+use ml_text::{Span, equal, find};
+
+/// The most scalars that a model reads and returns.
+const INPUTS: usize = 16;
+const OUTPUTS: usize = 8;
+
+/// The scalars found so far. `text` is the source text after the last one.
+struct Flat {
+    columns: Vec<Column>,
+    pieces: Vec<Vec<u8>>,
+    text: Buffer,
+}
+
+fn same(a: Type, b: Type) -> bool {
+    least(a) == least(b) && greatest(a) == greatest(b)
+}
+
+/// Append `x` and the number of a parameter.
+fn numbered(i: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.byte(120);
+    b.uint(i as u64);
+    closed(b)
+}
+
+pub fn scalars(t: &Table) -> Result<Shape, Failure> {
+    if t.inputs == 0 || t.inputs > INPUTS || t.outputs == 0 || t.outputs > OUTPUTS {
+        let e = refuse(
+            Error::Limit,
+            "learning requires 1..=16 inputs and 1..=8 result coordinates",
+        );
+        return Err(e);
+    }
+    if t.types.len() <= t.inputs {
+        return Err(plain(Error::Shape));
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut inputs: Vec<Column> = vec_new();
+    for i in 0..t.inputs
+        invariant t.inputs < t.types.len()
+    {
+        let name = numbered(i)?;
+        put(&mut names, name)?;
+        let path = numbered(i)?;
+        put(&mut inputs, Column { path: path, kind: t.types[i] })?;
+    }
+    let mut outputs: Vec<Column> = vec_new();
+    let mut pieces: Vec<Vec<u8>> = vec_new();
+    for i in 0..t.outputs {
+        let mut path = Buffer::new();
+        let mut piece = Buffer::new();
+        path.text("result");
+        if t.outputs > 1 {
+            path.byte(91);
+            path.uint(i as u64);
+            path.byte(93);
+            if i == 0 {
+                piece.byte(91);
+            } else {
+                piece.text(", ");
+            }
+        }
+        let path = closed(path)?;
+        put(&mut outputs, Column { path: path, kind: output(&t) })?;
+        let piece = closed(piece)?;
+        put(&mut pieces, piece)?;
+    }
+    let mut last = Buffer::new();
+    if t.outputs > 1 {
+        last.byte(93);
+    }
+    let last = closed(last)?;
+    put(&mut pieces, last)?;
+    let channel = t.inputs == 1
+        && t.outputs == 1
+        && same(t.types[0], Type::U16)
+        && same(output(&t), Type::U8);
+    Ok(Shape { names: names, inputs: inputs, outputs: outputs, pieces: pieces, channel: channel })
+}
+
+/// The type of a scalar that a model can have.
+fn scalar(v: &Value, k: usize) -> Option<Type> {
+    if says(&v, k, "bool") {
+        Some(Type::Bool)
+    } else if says(&v, k, "u8") {
+        Some(Type::U8)
+    } else if says(&v, k, "u16") {
+        Some(Type::U16)
+    } else if says(&v, k, "u32") {
+        Some(Type::U32)
+    } else if says(&v, k, "i8") {
+        Some(Type::I8)
+    } else if says(&v, k, "i16") {
+        Some(Type::I16)
+    } else if says(&v, k, "i32") {
+        Some(Type::I32)
+    } else {
+        None
+    }
+}
+
+fn unsupported(v: &Value, types: usize, k: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("unsupported type ");
+    put_unknown(&v, types, k, LEVELS, &mut b);
+    b.text(", expected bool, an 8/16/32-bit integer, a nonempty fixed array or a Copy struct");
+    described(Error::Domain, b)
+}
+
+/// What does not change on the way through a type.
+#[derive(Copy)]
+struct Place {
+    /// The definitions of the types.
+    types: usize,
+    /// The most columns.
+    most: usize,
+    /// The module of the function, whose types have no prefix.
+    module: Span,
+}
+
+fn leaf(out: &mut Flat, path: &[u8], kind: Type) -> Result<(), Failure>
+    uses alloc
+{
+    let own = cloned::<u8>(&path)?;
+    put(&mut out.columns, Column { path: own, kind: kind })?;
+    let mut piece = Buffer::new();
+    piece.text(&out.text.data);
+    if out.text.full {
+        return Err(plain(Error::Memory));
+    }
+    let piece = closed(piece)?;
+    put(&mut out.pieces, piece)?;
+    out.text = Buffer::new();
+    Ok(())
+}
+
+/// The fields of the struct defined at node `d`, or `None` when a model cannot have it.
+fn fields(v: &Value, d: usize) -> Option<usize> {
+    let declared = match field(&v, d, "origin") {
+        Some(k) => says(&v, k, "declared"),
+        None => false,
+    };
+    if !declared || !holds(&v, d, "copy", true) || !holds(&v, d, "linear", false) {
+        return None;
+    }
+    match field(&v, d, "fields") {
+        Some(k) => if count(&v, k) > 0 { Some(k) } else { None },
+        None => None,
+    }
+}
+
+/// The parts of an array or a struct.
+#[derive(Copy)]
+struct Group {
+    /// The definition of a struct, or 0 for an array.
+    definition: usize,
+    count: u64,
+    /// The node of the element type, or of the first field.
+    first: usize,
+}
+
+fn group(v: &Value, types: usize, k: usize) -> Result<Group, Failure>
+    uses alloc
+{
+    let kind = after_head(k);
+    if tag(&v, k) == 7 && says(&v, kind, "array") {
+        let inner = after(&v, kind);
+        match unsigned(&v, after(&v, inner)) {
+            Some(n) => if n > 0 {
+                return Ok(Group { definition: 0, count: n, first: inner });
+            },
+            None => {}
+        }
+    }
+    if tag(&v, k) == 7 && says(&v, kind, "struct") {
+        match definition(&v, types, kind) {
+            Some(d) => match fields(&v, d) {
+                Some(list) => {
+                    let n = count(&v, list) as u64;
+                    return Ok(Group { definition: d, count: n, first: after_head(list) });
+                }
+                None => {
+                    let mut b = Buffer::new();
+                    b.text("learning requires a nonempty named Copy struct, got ");
+                    put_type_name(&v, d, Span { start: 0, end: 0 }, &mut b);
+                    let e = described(Error::Domain, b);
+                    return Err(e);
+                }
+            },
+            None => {}
+        }
+    }
+    let e = unsupported(&v, types, k);
+    Err(e)
+}
+
+/// Append how an expression for the group starts.
+fn put_start(v: &Value, g: Group, module: Span, b: &mut Buffer)
+    uses alloc
+{
+    if g.definition == 0 {
+        b.byte(91);
+    } else {
+        put_type_name(&v, g.definition, module, &mut b);
+        b.text(" { ");
+    }
+}
+
+/// Append the path of part `i`, whose node is `entry`.
+fn part(v: &Value, g: Group, path: &[u8], i: u64, entry: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&path);
+    if g.definition == 0 {
+        b.byte(91);
+        b.uint(i);
+        b.byte(93);
+    } else {
+        b.byte(46);
+        put_contents(&v, after_head(entry), &mut b);
+    }
+    closed(b)
+}
+
+/// Refuse a type that has too many parts or levels.
+fn room(columns: usize, most: usize, fuel: usize) -> Result<(), Failure>
+    uses alloc
+    ensures fuel == 0 ==> is_err(result)
+{
+    if columns >= most {
+        let e = refuse(Error::Limit, "learning supports at most 16 input and 8 result coordinates");
+        return Err(e);
+    }
+    if fuel == 0 {
+        let e = refuse(Error::Limit, "learning supports up to 32 levels of nesting");
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Add the scalars of the type at node `k`.
+fn walk(v: &Value, at: Place, k: usize, path: &[u8], fuel: usize, out: &mut Flat) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    decreases fuel
+{
+    room(out.columns.len(), at.most, fuel)?;
+    if fuel == 0 {
+        return Ok(());
+    }
+    match scalar(&v, k) {
+        Some(kind) => {
+            leaf(&mut out, &path, kind)?;
+            return Ok(());
+        }
+        None => {}
+    }
+    let g = group(&v, at.types, k)?;
+    put_start(&v, g, at.module, &mut out.text);
+    let mut entry = g.first;
+    for i in 0..g.count {
+        if i > 0 {
+            out.text.text(", ");
+        }
+        let next = part(&v, g, &path, i, entry)?;
+        if g.definition == 0 {
+            walk(&v, at, entry, &next, fuel - 1, &mut out)?;
+        } else {
+            // A field is a list of its name and its type.
+            let key = after_head(entry);
+            put_contents(&v, key, &mut out.text);
+            out.text.text(": ");
+            walk(&v, at, after(&v, key), &next, fuel - 1, &mut out)?;
+            entry = after(&v, entry);
+        }
+    }
+    if g.definition != 0 {
+        out.text.byte(32);
+    }
+    out.text.byte(if g.definition == 0 { 93 } else { 125 });
+    Ok(())
+}
+
+/// The scalars of the result.
+fn answers(v: &Value, types: usize, answer: usize, module: Span) -> Result<Flat, Failure>
+    uses alloc
+{
+    let mut returned = Flat { columns: vec_new(), pieces: vec_new(), text: Buffer::new() };
+    let taken = Place { types: types, most: OUTPUTS, module: module };
+    walk(&v, taken, answer, "result", LEVELS, &mut returned)?;
+    let last = mem_replace(&mut returned.text, Buffer::new());
+    let last = closed(last)?;
+    put(&mut returned.pieces, last)?;
+    Ok(returned)
+}
+
+pub fn reduced(v: &Value, features: &[Vec<u8>]) -> Result<Shape, Failure> {
+    if v.nodes.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let f = need(&v, 0, "function")?;
+    let params = need(&v, f, "params")?;
+    let types = need(&v, f, "types")?;
+    let answer = need(&v, f, "result")?;
+    eligible(&v, f, params)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut at = after_head(params);
+    for i in 0..count(&v, params) {
+        let label = need(&v, at, "name")?;
+        let mut name = Buffer::new();
+        put_contents(&v, label, &mut name);
+        let name = closed(name)?;
+        put(&mut names, name)?;
+        at = after(&v, at);
+    }
+    let mut inputs: Vec<Column> = vec_new();
+    for i in 0..features.len() {
+        let path = cloned::<u8>(&features[i])?;
+        put(&mut inputs, Column { path: path, kind: Type::U32 })?;
+    }
+    let mut returned = answers(&v, types, answer, home(&v, f))?;
+    let outputs = mem_replace(&mut returned.columns, vec_new());
+    let pieces = mem_replace(&mut returned.pieces, vec_new());
+    Ok(Shape { names: names, inputs: inputs, outputs: outputs, pieces: pieces, channel: false })
+}
+
+pub fn declared(v: &Value) -> Result<Shape, Failure> {
+    let f = need(&v, 0, "function")?;
+    let params = need(&v, f, "params")?;
+    let types = need(&v, f, "types")?;
+    let answer = need(&v, f, "result")?;
+    eligible(&v, f, params)?;
+    let module = home(&v, f);
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut arguments = Flat { columns: vec_new(), pieces: vec_new(), text: Buffer::new() };
+    let given = Place { types: types, most: INPUTS, module: module };
+    let mut at = after_head(params);
+    let mut channel = count(&v, params) == 1 && mode(&v, at, "value") && says(&v, answer, "u8");
+    for i in 0..count(&v, params) {
+        let label = need(&v, at, "name")?;
+        let mut name = Buffer::new();
+        put_contents(&v, label, &mut name);
+        let name = closed(name)?;
+        let kind = need(&v, at, "type")?;
+        channel = channel && says(&v, kind, "u16");
+        walk(&v, given, kind, &name, LEVELS, &mut arguments)?;
+        put(&mut names, name)?;
+        at = after(&v, at);
+    }
+    let mut returned = answers(&v, types, answer, module)?;
+    let inputs = mem_replace(&mut arguments.columns, vec_new());
+    let outputs = mem_replace(&mut returned.columns, vec_new());
+    let pieces = mem_replace(&mut returned.pieces, vec_new());
+    Ok(Shape { names: names, inputs: inputs, outputs: outputs, pieces: pieces, channel: channel })
+}
+
+fn columns(from: &[Column]) -> Result<Vec<Column>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Column> = vec_new();
+    for i in 0..from.len() {
+        let path = cloned(&from[i].path)?;
+        put(&mut out, Column { path: path, kind: from[i].kind })?;
+    }
+    Ok(out)
+}
+
+fn texts(from: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..from.len() {
+        let text = cloned(&from[i])?;
+        put(&mut out, text)?;
+    }
+    Ok(out)
+}
+
+pub fn twin(s: &Shape) -> Result<Shape, Failure> {
+    let names = texts(&s.names)?;
+    let inputs = columns(&s.inputs)?;
+    let outputs = columns(&s.outputs)?;
+    let pieces = texts(&s.pieces)?;
+    Ok(Shape { names: names, inputs: inputs, outputs: outputs, pieces: pieces, channel: s.channel })
+}
+
+pub fn around(v: &Value) -> Result<Vec<Vec<u8>>, Failure> {
+    if v.nodes.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let f = need(&v, 0, "function")?;
+    let params = need(&v, f, "params")?;
+    let types = need(&v, f, "types")?;
+    let mut arguments = Flat { columns: vec_new(), pieces: vec_new(), text: Buffer::new() };
+    let given = Place { types: types, most: INPUTS, module: home(&v, f) };
+    let mut at = after_head(params);
+    for i in 0..count(&v, params) {
+        let kind = need(&v, at, "type")?;
+        if i > 0 {
+            arguments.text.text(", ");
+        }
+        walk(&v, given, kind, "x", LEVELS, &mut arguments)?;
+        at = after(&v, at);
+    }
+    let last = mem_replace(&mut arguments.text, Buffer::new());
+    let last = closed(last)?;
+    put(&mut arguments.pieces, last)?;
+    let pieces = mem_replace(&mut arguments.pieces, vec_new());
+    Ok(pieces)
+}
+
+/// Refuse the wrong number of columns.
+fn wants(n: usize, kind: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("--examples needs ");
+    b.uint(n as u64);
+    b.byte(32);
+    b.text(&kind);
+    b.text(" coordinates for this target");
+    described(Error::Shape, b)
+}
+
+fn other(i: usize, kind: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("--examples ");
+    b.text(&kind);
+    b.byte(32);
+    b.uint(i as u64);
+    b.text(" does not match target type");
+    described(Error::Shape, b)
+}
+
+/// Whether a column of the table with type `a` can go to one with type `b`.
+fn fits_type(a: Type, b: Type, declared: bool) -> bool {
+    same(a, Type::Bool) == same(b, Type::Bool) && (!declared || same(a, b))
+}
+
+pub fn agrees(t: &Table, s: &Shape) -> Result<(), Failure> {
+    if t.inputs != s.inputs.len() {
+        let e = wants(s.inputs.len(), "input");
+        return Err(e);
+    }
+    if t.types.len() < s.inputs.len() {
+        return Err(plain(Error::Shape));
+    }
+    for i in 0..s.inputs.len()
+        invariant t.types.len() >= s.inputs.len()
+    {
+        if !fits_type(t.types[i], s.inputs[i].kind, t.declared_inputs) {
+            let e = other(i, "input");
+            return Err(e);
+        }
+    }
+    if t.outputs != s.outputs.len() {
+        let e = wants(s.outputs.len(), "output");
+        return Err(e);
+    }
+    for i in 0..s.outputs.len() {
+        if !fits_type(output(&t), s.outputs[i].kind, t.declared_output) {
+            let e = other(i, "output");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+pub fn ranges(columns: &[Column]) -> Result<Vec<Bounds>, Failure> {
+    let mut v: Vec<Bounds> = vec_new();
+    for i in 0..columns.len()
+        invariant v.len() == i
+    {
+        let kind = columns[i].kind;
+        put(&mut v, Bounds { min: least(kind), max: greatest(kind) })?;
+    }
+    Ok(v)
+}
+
+pub fn put_condition(c: &Column, x: i64, b: &mut Buffer) {
+    if same(c.kind, Type::Bool) {
+        if x == 0 {
+            b.byte(33);
+        }
+        b.text(&c.path);
+    } else {
+        b.text(&c.path);
+        b.text(" == ");
+        b.sint(x);
+    }
+}
+
+pub fn put_literal(t: Type, x: i64, b: &mut Buffer) {
+    if same(t, Type::Bool) {
+        if x == 0 {
+            b.text("false");
+        } else {
+            b.text("true");
+        }
+    } else {
+        b.sint(x);
+        put_type(t, &mut b);
+    }
+}

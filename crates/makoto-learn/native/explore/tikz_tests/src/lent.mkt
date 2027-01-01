@@ -1,0 +1,142 @@
+use ml_font_face::Face;
+use ml_fontfile::FontFile;
+use ml_fontfile_characters::{Coding, Map};
+use ml_fontfile_container::{Part, Tables};
+use ml_fontfile_seal::seal;
+use ml_geometry::{level, point};
+use ml_label::{Anchor, Baseline, Font, append_in, blank_in, plain};
+use ml_paint::grey;
+use ml_vec::{copied, extend, push};
+
+pub fn invented(count: usize) -> Result<Vec<Loaded>, Error> {
+    if count == 0 {
+        return Ok(vec_new());
+    }
+    first_fonts(count)
+}
+
+fn first_fonts(count: usize) -> Result<Vec<Loaded>, Error>
+    uses alloc
+{
+    let mut fonts: Vec<Loaded> = vec_new();
+    let heros: [u16; 4] = [1, 2, 3, 4];
+    let alone: [u16; 4] = [0; 4];
+    for k in 0..7usize {
+        if k < count {
+            let mut one = match k {
+                0 => font("TeXGyreHeros-Regular", heros, 0)?,
+                1 => font("TeXGyreHeros-Bold", heros, 1)?,
+                2 => font("TeXGyreHeros-Italic", heros, 2)?,
+                3 => font("TeXGyreHeros-BoldItalic", heros, 3)?,
+                4 => font("TeXGyreTermes-Regular", alone, 0)?,
+                5 => font("TeXGyreCursor-Regular", alone, 0)?,
+                _ => font("No}Name%", alone, 0)?,
+            };
+            for i in 8..12usize {
+                one.instead[i] = k == 5;
+            }
+            push(&mut fonts, one)?;
+        }
+    }
+    Ok(fonts)
+}
+
+fn font(name: &[u8], family: [u16; 4], style: u8) -> Result<Loaded, Error>
+    uses alloc
+{
+    let bytes = copied::<u8>(&name)?;
+    let file = FontFile {
+        data: vec_new(),
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: bytes,
+        seal: seal(&name, 0),
+    };
+    Ok(
+        Loaded {
+            file: file,
+            ascent: 700,
+            descent: -200,
+            cap: 700,
+            family: family,
+            style: style,
+            next: 0,
+            instead: [false; 12],
+        },
+    )
+}
+
+/// Add text behind a label. The layout chooses the font, and the width is that of Helvetica.
+fn add(l: &mut Label, fonts: &[Loaded], k: u16, size: f64, rise: f64, text: &[u8]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let face = match k {
+        1 => Face::HelveticaBold,
+        2 => Face::HelveticaOblique,
+        3 => Face::HelveticaBoldOblique,
+        _ => Face::Helvetica,
+    };
+    let like = plain(face, size, &text, true)?;
+    let x = l.width;
+    let end = append_in(&mut l, &fonts, Font::Loaded(k), size, x, rise, &text, true)?;
+    let n = l.spans.len();
+    if n > 0 {
+        l.spans[n - 1].width = like.width;
+    }
+    l.width = x + like.width;
+    Ok(())
+}
+
+pub fn alone(fonts: &[Loaded], k: u16, text: &[u8]) -> Result<Label, Error> {
+    let mut l = blank_in(&fonts, Font::Loaded(k), 9.0)?;
+    add(&mut l, &fonts, k, 9.0, 0.0, &text)?;
+    Ok(l)
+}
+
+fn line(s: &mut Scene, words: &mut Vec<u8>, label: &Label, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let y = 185.0 - 20.0 * (n as% f64);
+    s.label(&label, point(10.0, y), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    extend::<u8>(&mut words, &label.text)?;
+    push(&mut words, 10)
+}
+
+pub fn lent(fonts: &[Loaded], words: &mut Vec<u8>) -> Result<Scene, Error> {
+    let mut s = Scene::new(200.0, 200.0);
+    for i in 0..4usize {
+        let l = alone(&fonts, i as u16, "Dose of 5 µg, café 20 °C")?;
+        line(&mut s, &mut words, &l, i)?;
+    }
+    let mut mixed = alone(&fonts, 0, "A ")?;
+    add(&mut mixed, &fonts, 1, 9.0, 0.0, "bold")?;
+    add(&mut mixed, &fonts, 0, 9.0, 0.0, " and ")?;
+    add(&mut mixed, &fonts, 2, 9.0, 0.0, "slanted")?;
+    add(&mut mixed, &fonts, 0, 9.0, 0.0, " word, mL")?;
+    add(&mut mixed, &fonts, 0, 0.7 * 9.0, 0.36 * 9.0, "−1")?;
+    line(&mut s, &mut words, &mixed, 4)?;
+    // The signs have a font of their own at the start and in the middle of a label.
+    let mut signs = alone(&fonts, 4, "α")?;
+    add(&mut signs, &fonts, 1, 9.0, 0.0, " = −3 ")?;
+    add(&mut signs, &fonts, 4, 9.0, 0.0, "≤")?;
+    add(&mut signs, &fonts, 1, 9.0, 0.0, " x")?;
+    line(&mut s, &mut words, &signs, 5)?;
+    // Courier has a font in its place here, and Times has none.
+    let fixed = plain(Face::Courier, 9.0, "ACGT_acgt", true)?;
+    line(&mut s, &mut words, &fixed, 6)?;
+    let times = plain(Face::TimesItalic, 9.0, "Times", true)?;
+    line(&mut s, &mut words, &times, 7)?;
+    let other = alone(&fonts, 6, "nameless")?;
+    line(&mut s, &mut words, &other, 8)?;
+    Ok(s)
+}

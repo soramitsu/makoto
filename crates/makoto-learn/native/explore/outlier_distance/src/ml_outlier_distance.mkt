@@ -1,0 +1,256 @@
+use ml_chi_squared::sf_quantile;
+use ml_matrix::{assemble, is_valid};
+use ml_matrix_columns::{centre, column_means};
+use ml_matrix_gram::gram;
+use ml_matrix_parts::take_rows;
+use ml_outlier::{Rule, above, chance_of_one, complete_rows, share_threshold, spread};
+use ml_outlier_units::prepared;
+use ml_qr::{factor_pivoted, independent, thin_q};
+use ml_real::ldexp;
+use ml_vec::{copied, filled, row_fits};
+
+pub fn distance_cut_default() -> Cut {
+    Cut::Each(0.025)
+}
+
+fn known(scores: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..scores.len() {
+        if scores[i] == scores[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn distance_threshold(cut: Cut, scores: &[f64], cols: usize) -> Result<f64, Error> {
+    if cols == 0 {
+        return Err(Error::Domain);
+    }
+    match cut {
+        Cut::At(t) => {
+            if t >= 0.0 {
+                return Ok(t);
+            }
+            Err(Error::Domain)
+        }
+        Cut::Share(p) => share_threshold(&scores, p),
+        Cut::Each(_) => {
+            let p = chance_of_one(cut, 1)?;
+            Ok(f64_sqrt(sf_quantile(p, cols as% f64)))
+        }
+        Cut::Any(_) => {
+            let p = chance_of_one(cut, known(&scores))?;
+            Ok(f64_sqrt(sf_quantile(p, cols as% f64)))
+        }
+    }
+}
+
+/// `sqrt(sum of squares)` of each row, multiplied with `times`.
+fn row_norms(q: &[f64], n: usize, p: usize, times: f64, out: &mut [f64])
+    requires q.len() == n * p && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let s = squares(&q[i * p..i * p + p]);
+        out[i] = times * f64_sqrt(s);
+    }
+}
+
+fn squares(x: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for j in 0..x.len() {
+        s = s + x[j] * x[j];
+    }
+    s
+}
+
+pub fn in_units(s: &Matrix, exponents: &[i32], times: f64) -> Result<Matrix, Error> {
+    let mut data = copied(&s.data)?;
+    if data.len() != s.data.len() || !is_valid(&s) || exponents.len() != s.cols {
+        return Err(Error::Shape);
+    }
+    if s.rows != s.cols {
+        return Err(Error::Shape);
+    }
+    convert(&mut data, s.cols, &exponents, times);
+    Ok(assemble(data, s.rows, s.cols))
+}
+
+fn convert(s: &mut [f64], p: usize, e: &[i32], times: f64)
+    ensures s.len() == old(s).len()
+{
+    if p == 0 {
+        return;
+    }
+    for k in 0..s.len()
+        invariant s.len() == old(s).len()
+    {
+        let i = k / p;
+        let j = k % p;
+        if i < e.len() && j < e.len() {
+            s[k] = ldexp(s[k] * times, e[i] +% e[j]);
+        }
+    }
+}
+
+pub fn place_in_units(centres: &[f64], offset: &[f64], exponents: &[i32]) -> Result<
+    Vec<f64>,
+    Error,
+> {
+    let mut v = filled(offset.len(), 0.0)?;
+    lay_out(&centres, &offset, &exponents, &mut v);
+    Ok(v)
+}
+
+fn lay_out(centres: &[f64], offset: &[f64], exponents: &[i32], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if j < centres.len() && j < offset.len() && j < exponents.len() {
+            out[j] = centres[j] + ldexp(offset[j], exponents[j]);
+        }
+    }
+}
+
+/// `to[j] = to[j] + more[j]`.
+fn add(more: &[f64], to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for j in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        if j < more.len() {
+            to[j] = to[j] + more[j];
+        }
+    }
+}
+
+/// Everything but the flags. The scores go to `scores`.
+fn estimated(x: &Matrix, scores: &mut Vec<f64>) -> Result<Distances, Error>
+    uses alloc
+{
+    if x.rows <= x.cols {
+        return Err(Error::Domain);
+    }
+    let mut p = prepared(&x, false)?;
+    // The second round removes the rounding error of the first mean.
+    let mut offset = column_means(&p.z)?;
+    centre(&mut p.z, &offset)?;
+    let rest = column_means(&p.z)?;
+    centre(&mut p.z, &rest)?;
+    add(&rest, &mut offset);
+    // Pivoting puts a column that others explain last, in whatever order the table has them.
+    let f = factor_pivoted(&p.z)?;
+    let determined = independent(&f)?;
+    if !determined {
+        return Err(Error::Domain);
+    }
+    let q = thin_q(&f)?;
+    let free = (x.rows - 1) as% f64;
+    let norms = norms_of(&q, f64_sqrt(free))?;
+    scores = norms;
+    let s = gram(&p.z)?;
+    let covariance = in_units(&s, &p.exponents, 1.0 / free)?;
+    let place = place_in_units(&p.centres, &offset, &p.exponents)?;
+    let none = above(Rule::Mahalanobis, vec_new(), Cut::At(0.0), 0.0, None)?;
+    Ok(Distances { flagged: none, centre: place, covariance: covariance })
+}
+
+fn norms_of(q: &Matrix, times: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if !is_valid(&q) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(q.rows, 0.0)?;
+    row_norms(&q.data, q.rows, q.cols, times, &mut out);
+    Ok(out)
+}
+
+fn joined(d: Distances, f: Flagged, rows: usize, cols: usize) -> Distances
+    requires covers(f, rows as int) && shaped(d.covariance, cols as int, cols as int)
+    ensures covers(result.flagged, rows as int)
+    ensures shaped(result.covariance, cols as int, cols as int)
+{
+    let mut own = d;
+    own.flagged = f;
+    own
+}
+
+fn has_size(m: &Matrix, n: usize) -> bool
+    ensures result ==> shaped(m, n as int, n as int)
+{
+    is_valid(&m) && m.rows == n && m.cols == n
+}
+
+/// `d` with the record for `scores`.
+fn labelled(d: Distances, scores: Vec<f64>, cut: Cut, rows: usize, cols: usize) -> Result<
+    Distances,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(e) => covers(e.flagged, rows as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(e) => shaped(e.covariance, cols as int, cols as int),
+        Err(_) => true,
+    }
+{
+    if scores.len() != rows || !has_size(&d.covariance, cols) {
+        return Err(Error::Shape);
+    }
+    let t = distance_threshold(cut, &scores, cols)?;
+    match above(Rule::Mahalanobis, scores, cut, t, None) {
+        Ok(f) => Ok(joined(d, f, rows, cols)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn mahalanobis(x: &Matrix, cut: Cut) -> Result<Distances, Error> {
+    let mut scores: Vec<f64> = vec_new();
+    let d = estimated(&x, &mut scores);
+    match d {
+        Ok(e) => labelled(e, scores, cut, x.rows, x.cols),
+        Err(e) => Err(e),
+    }
+}
+
+/// `d` with its record laid over `n` rows.
+fn widened(d: Distances, kept: &[usize], n: usize) -> Result<Distances, Error>
+    uses alloc
+    ensures match result {
+        Ok(e) => covers(e.flagged, n as int),
+        Err(_) => true,
+    }
+{
+    match spread(&d.flagged, &kept, n) {
+        Ok(f) => Ok(relabelled(d, f, n)),
+        Err(e) => Err(e),
+    }
+}
+
+fn relabelled(d: Distances, f: Flagged, n: usize) -> Distances
+    requires covers(f, n as int)
+    ensures covers(result.flagged, n as int)
+{
+    let mut own = d;
+    own.flagged = f;
+    own
+}
+
+pub fn mahalanobis_present(x: &Matrix, cut: Cut) -> Result<Distances, Error> {
+    let kept = complete_rows(&x)?;
+    let part = take_rows(&x, &kept)?;
+    let d = mahalanobis(&part, cut)?;
+    widened(d, &kept, x.rows)
+}

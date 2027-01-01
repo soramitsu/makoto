@@ -1,0 +1,48 @@
+use ml_error::Error;
+use ml_infer::{Options, Test};
+
+/// Tables with two rows and two columns in several strata, such as hospitals or age groups.
+///
+/// `counts` holds four numbers for each stratum: `a`, `b` in the first row of its table and `c`, `d`
+/// in the second. `n` is their sum. A stratum with an empty row or column says nothing about the
+/// ratio of odds, and is left out.
+
+/// The test of Cochran, Mantel and Haenszel: whether rows and columns are independent within every
+/// stratum, against the alternative of a ratio of odds that differs from 1 in the same direction
+/// in most of them.
+///
+/// - `statistic` is `z`, the sum of `a - (a + b)(a + c) / n` over the strata divided by the root of
+///   the sum of the hypergeometric variances
+///   `(a + b)(c + d)(a + c)(b + d) / (n^2 (n - 1))`. With `o.continuity` the sum is first moved by
+///   1/2 toward 0, and for `TwoSided` not past it. `z^2` is the statistic with a chi-squared
+///   distribution. `Greater` means a ratio of odds above 1. The probability is the one of the
+///   normal distribution, a limit for a large sum of the variances. `caution` is `SmallSample`
+///   when that is below 5.
+/// - `effect` and `estimate` are the common ratio of odds of Mantel and Haenszel,
+///   `sum (a d / n) / sum (b c / n)`. It is 0 or infinite when one of the sums is 0, and a NaN when
+///   both are.
+/// - The interval comes from the normal distribution of its logarithm with the variance of Robins,
+///   Breslow and Greenland, which holds both for few large strata and for many small ones. It has
+///   no bounds when the ratio is 0, infinite or a NaN.
+/// - `first` is the number of observations in the strata that are used, and `groups` the number of
+///   these strata.
+///
+/// `o.null` and `o.method` are ignored. `Error::Shape` when the length is not a multiple of 4.
+/// `Error::Domain` when no stratum can be used. `Error::Limit` from 2^32 observations in a stratum
+/// on.
+pub fn cochran_mantel_haenszel(counts: &[usize], o: Options) -> Result<Test, Error>;
+
+/// The test of Breslow and Day: whether the ratio of odds is the same in all strata.
+///
+/// In every stratum the first cell `A` is found that has the common ratio of odds of
+/// `cochran_mantel_haenszel` with the totals of the table. `statistic` is the sum of
+/// `(a - A)^2 / V` with `1 / V = 1 / A + 1 / B + 1 / C + 1 / D` for the four fitted cells. With `tarone`
+/// it is reduced by `(sum (a - A))^2 / sum V`. This is the correction of Tarone for the use of an
+/// estimate that is not the one of the greatest likelihood. The probability comes from the
+/// chi-squared distribution with one degree of freedom less than there are strata. It is a limit
+/// for large tables, and `caution` is `SmallExpected` when a fitted cell is below 1 or more than a
+/// fifth of them are below 5.
+///
+/// `effect` is the common ratio of odds. `Error::Domain` when fewer than two strata can be used, and
+/// when the common ratio is 0, infinite or a NaN. The other errors are as above.
+pub fn breslow_day(counts: &[usize], tarone: bool) -> Result<Test, Error>;

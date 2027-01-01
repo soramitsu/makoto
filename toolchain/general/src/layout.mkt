@@ -1,0 +1,295 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use arena::set_global;
+
+// The C types behind the types of the program. A refinement has the C type of
+// its base, so every type is first freed of refinements.
+
+// What has been asked for and what has been written, in the word STATE.
+pub const LISTED: usize = 1;
+pub const DEFINED: usize = 2;
+pub const DROP: usize = 4;
+pub const KEEP: usize = 8;
+pub const SAME: usize = 16;
+
+pub fn plain(m: &mut Vec<usize>, t: usize, fuel: usize) -> usize {
+    if fuel == 0 || t == 0 { return 0; }
+    let at: usize = types::base(&m, t);
+    let known: usize = get(&m, at, types::PLAIN);
+    let kind: usize = get(&m, at, types::TAG);
+    if known != 0 { return known; }
+    if kind < types::CONS || kind >= types::PARAM { return at; }
+    let mut a: usize = get(&m, at, types::A);
+    let mut b: usize = get(&m, at, types::B);
+    if kind != types::DATA { a = plain(&mut m, a, fuel - 1); }
+    if kind != types::REF { b = plain(&mut m, b, fuel - 1); }
+    let made: usize = types::make(&mut m, kind, a, b);
+    put(&mut m, at, types::PLAIN, made);
+    return made;
+}
+
+// A type of the function that is being written, with its parameters replaced.
+pub fn here(m: &mut Vec<usize>, t: usize) -> usize {
+    let pairs: usize = global(&m, arena::PAIRS);
+    let given: usize = types::substitute(&mut m, t, pairs, 4096);
+    return plain(&mut m, given, 4096);
+}
+
+// Whether the type becomes a C structure with a name of its own.
+fn structured(tag: usize) -> bool {
+    return tag == types::TUPLE || tag == types::ARRAY || tag == types::DATA;
+}
+
+pub fn need(m: &mut [usize], part: usize) {
+    let known: usize = global(&m, arena::NEEDS);
+    set_global(&mut m, arena::NEEDS, known | part);
+}
+
+// Put a type on the list of those that need text, and ask for `what`.
+pub fn ask(m: &mut [usize], t: usize, what: usize) {
+    let state: usize = get(&m, t, types::STATE);
+    put(&mut m, t, types::STATE, state | what | LISTED);
+    if t == 0 || tree::has(state, LISTED) { return; }
+    let last: usize = global(&m, arena::LAYOUT_LAST);
+    if last == 0 { set_global(&mut m, arena::LAYOUTS, t); }
+    else { put(&mut m, last, types::AFTER, t); }
+    set_global(&mut m, arena::LAYOUT_LAST, t);
+}
+
+fn scalar(tag: usize) -> usize {
+    if tag == types::USIZE { return types::U64; }
+    return tag;
+}
+
+// The ending of the runtime functions for a machine integer.
+pub fn suffix(o: &mut Vec<u8>, tag: usize) {
+    let mut unsigned: bool = true;
+    if types::signed(tag) { unsigned = false; }
+    if unsigned { output::text(&mut o, b"u"); } else { output::text(&mut o, b"i"); }
+    output::number(&mut o, types::width(tag));
+}
+
+pub fn name(m: &mut [usize], o: &mut Vec<u8>, t: usize) {
+    let mut at: usize = t;
+    let mut stars: usize = 0;
+    let mut fuel: usize = 4096;
+    while fuel > 0 && get(&m, at, types::TAG) == types::BOX
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        stars = stars +% 1;
+        at = get(&m, at, types::A);
+    }
+    let tag: usize = get(&m, at, types::TAG);
+    if structured(tag) {
+        ask(&mut m, at, 0);
+        output::text(&mut o, b"T");
+        output::number(&mut o, get(&m, at, types::NUMBER));
+    } else if types::machine(tag) {
+        output::text(&mut o, b"m_");
+        suffix(&mut o, tag);
+    } else if tag == types::BOOL { output::text(&mut o, b"m_bool"); }
+    else if tag == types::VEC { output::text(&mut o, b"m_vec"); }
+    else if tag == types::SLICE || tag == types::STR { output::text(&mut o, b"m_slice"); }
+    else if tag == types::F64 { need(&mut m, runtime::FLOATS); output::text(&mut o, b"m_f64"); }
+    else if tag == types::BIGINT || tag == types::BIGUINT { need(&mut m, runtime::BIG); output::text(&mut o, b"m_big"); }
+    else { output::text(&mut o, b"m_u8"); }
+    if stars > 0 { output::text(&mut o, b" "); }
+    while stars > 0
+        decreases stars
+    {
+        stars = stars - 1;
+        output::text(&mut o, b"*");
+    }
+}
+
+// The types of the fields of a record, of a variant, or of a tuple.
+pub fn parts(m: &mut Vec<usize>, t: usize, variant: usize) -> usize {
+    if get(&m, t, types::TAG) == types::TUPLE { return get(&m, t, types::A); }
+    let item: usize = get(&m, t, types::A);
+    let args: usize = get(&m, t, types::B);
+    let pairs: usize = scope::bindings(&mut m, item, args);
+    let mut node: usize = tree::first(&m, variant);
+    if variant == 0 { node = tree::second(&m, get(&m, item, names::NODE)); }
+    let mut turned: usize = 0;
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let declared: usize = facts::member_type(&m, node);
+        let given: usize = types::substitute(&mut m, declared, pairs, 4096);
+        let bare: usize = plain(&mut m, given, 4096);
+        turned = types::make(&mut m, types::CONS, bare, turned);
+        node = tree::next(&m, node);
+    }
+    return types::reverse(&mut m, turned);
+}
+
+// The place of a node among its brothers, counted from the first that is not
+// a list of parameters.
+pub fn position(m: &[usize], n: usize) -> usize {
+    let mut at: usize = tree::first(&m, tree::up(&m, n));
+    let mut count: usize = 0;
+    let mut fuel: usize = 65536;
+    if tree::kind(&m, at) == tree::GENERICS { at = tree::next(&m, at); }
+    while at != n && at != 0 && fuel > 0
+        invariant count + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        count = count + 1;
+        at = tree::next(&m, at);
+    }
+    return count;
+}
+
+// The first variant of an enumeration, or zero for any other type.
+pub fn variants(m: &[usize], t: usize) -> usize {
+    let item: usize = get(&m, t, types::A);
+    if get(&m, t, types::TAG) != types::DATA || get(&m, item, names::KIND) != tree::ENUM { return 0; }
+    return tree::second(&m, get(&m, item, names::NODE));
+}
+
+fn fields(m: &mut [usize], o: &mut Vec<u8>, list: usize) uses alloc {
+    let mut at: usize = list;
+    let mut count: usize = 0;
+    let mut fuel: usize = 65536;
+    while at != 0 && fuel > 0
+        invariant count + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let part: usize = get(&m, at, types::A);
+        name(&mut m, &mut o, part);
+        output::text(&mut o, b" f");
+        output::number(&mut o, count);
+        output::text(&mut o, b"; ");
+        count = count + 1;
+        at = get(&m, at, types::B);
+    }
+}
+
+fn choice(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize) uses alloc {
+    let mut variant: usize = variants(&m, t);
+    let mut count: usize = 0;
+    let mut open: bool = false;
+    let mut fuel: usize = 65536;
+    output::text(&mut o, b"m_u32 tag; ");
+    while variant != 0 && fuel > 0
+        invariant count + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let list: usize = parts(&mut m, t, variant);
+        if list != 0 {
+            if !open { output::text(&mut o, b"union { "); }
+            open = true;
+            output::text(&mut o, b"struct { ");
+            fields(&mut m, &mut o, list);
+            output::text(&mut o, b"} v");
+            output::number(&mut o, count);
+            output::text(&mut o, b"; ");
+        }
+        count = count + 1;
+        variant = tree::next(&m, variant);
+    }
+    if open { output::text(&mut o, b"} u; "); }
+}
+
+// The text between the braces of a structure.
+fn body(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize) uses alloc {
+    let tag: usize = get(&m, t, types::TAG);
+    if tag == types::ARRAY {
+        let size: usize = get(&m, get(&m, t, types::B), types::A);
+        let part: usize = get(&m, t, types::A);
+        if size == 0 { output::text(&mut o, b"m_u8 none; "); return; }
+        name(&mut m, &mut o, part);
+        output::text(&mut o, b" at[");
+        output::number(&mut o, size);
+        output::text(&mut o, b"]; ");
+        return;
+    }
+    if variants(&m, t) != 0 { choice(&mut m, &mut o, t); return; }
+    let list: usize = parts(&mut m, t, 0);
+    if list == 0 { output::text(&mut o, b"m_u8 none; "); return; }
+    fields(&mut m, &mut o, list);
+}
+
+// Define a structure after the structures inside it. `list` walks a list of
+// parts, and `variant` the variants of an enumeration.
+pub fn define(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, list: usize, variant: usize, fuel: usize) {
+    if fuel == 0 { return; }
+    if variant != 0 {
+        let inner: usize = parts(&mut m, t, variant);
+        let next: usize = tree::next(&m, variant);
+        define(&mut m, &mut o, 0, inner, 0, fuel - 1);
+        define(&mut m, &mut o, t, 0, next, fuel - 1);
+        return;
+    }
+    if list != 0 {
+        let head: usize = get(&m, list, types::A);
+        let rest: usize = get(&m, list, types::B);
+        define(&mut m, &mut o, head, 0, 0, fuel - 1);
+        define(&mut m, &mut o, 0, rest, 0, fuel - 1);
+        return;
+    }
+    let tag: usize = get(&m, t, types::TAG);
+    if !structured(tag) || tree::has(get(&m, t, types::STATE), DEFINED) { return; }
+    ask(&mut m, t, DEFINED);
+    if tag == types::ARRAY {
+        let part: usize = get(&m, t, types::A);
+        define(&mut m, &mut o, part, 0, 0, fuel - 1);
+    } else {
+        let first: usize = variants(&m, t);
+        if first != 0 { define(&mut m, &mut o, t, 0, first, fuel - 1); }
+        else {
+            let inner: usize = parts(&mut m, t, 0);
+            define(&mut m, &mut o, 0, inner, 0, fuel - 1);
+        }
+    }
+    output::text(&mut o, b"struct T");
+    output::number(&mut o, get(&m, t, types::NUMBER));
+    output::text(&mut o, b" { ");
+    body(&mut m, &mut o, t);
+    output::text(&mut o, b"};\n");
+}
+
+// The names of all structures, which may refer to each other through boxes.
+fn announce(m: &[usize], o: &mut Vec<u8>) uses alloc {
+    let mut t: usize = global(&m, arena::LAYOUTS);
+    let mut fuel: usize = m.len();
+    while t != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if structured(get(&m, t, types::TAG)) {
+            let number: usize = get(&m, t, types::NUMBER);
+            output::text(&mut o, b"typedef struct T");
+            output::number(&mut o, number);
+            output::text(&mut o, b" T");
+            output::number(&mut o, number);
+            output::text(&mut o, b";\n");
+        }
+        t = get(&m, t, types::AFTER);
+    }
+}
+
+// All structures. The first pass only finds the types that they mention.
+pub fn all(m: &mut Vec<usize>, o: &mut Vec<u8>) {
+    let mut t: usize = global(&m, arena::LAYOUTS);
+    let mut body_text: Vec<u8> = vec_new();
+    let begun: bool = output::start(&mut body_text, b"\n");
+    let mut fuel: usize = m.len();
+    while t != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        define(&mut m, &mut body_text, t, 0, 0, 4096);
+        t = get(&m, t, types::AFTER);
+    }
+    announce(&m, &mut o);
+    if !begun || !output::complete(&body_text) { arena::fail(&mut m, faults::MEMORY, 0); }
+    output::text(&mut o, &body_text);
+}

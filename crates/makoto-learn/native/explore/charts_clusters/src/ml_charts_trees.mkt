@@ -1,0 +1,511 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{
+    Hold,
+    blank,
+    grid_length,
+    laid_out,
+    note_width,
+    plain_name,
+    row_name,
+    tell_all,
+    title_from,
+    write_at,
+};
+use ml_charts_text::{count, counted, number};
+use ml_colormap::Map;
+use ml_paint::Rgba;
+use ml_plot::Place;
+use ml_plot_theme::{Pattern, column, hue};
+use ml_real::{is_finite, max, min};
+use ml_vec::{filled, push};
+
+pub fn tree_options() -> TreeOptions {
+    TreeOptions { theme: column(), cut: 0.0 / 0.0, most_names: 60, stated: true }
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn index_at(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+/// Whether the merges are one less than the leaves and have all their places, and every row is one of the leaves.
+fn sound(t: &Tree) -> bool {
+    let n = t.order.len();
+    let k = t.heights.len();
+    if t.left.len() != k
+        || t.right.len() != k
+        || t.left_base.len() != k
+        || t.right_base.len() != k {
+        return false;
+    }
+    if n == 0 {
+        return k == 0;
+    }
+    if k +% 1 != n {
+        return false;
+    }
+    for i in 0..n {
+        if t.order[i] >= n {
+            return false;
+        }
+    }
+    for i in 0..k {
+        if !(at(&t.left, i) >= 0.0)
+            || !(at(&t.right, i) <= n as% f64)
+            || !is_finite(at(&t.heights, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The leaf at or before a place.
+fn leaf_at(x: f64) -> usize {
+    f64_floor(x) as% usize
+}
+
+/// The first leaf of the set that a leaf is in.
+fn root(sets: &[usize], leaf: usize) -> usize {
+    let mut k = leaf;
+    for step in 0..sets.len() {
+        let up = index_at(&sets, k);
+        if up == k {
+            return k;
+        }
+        k = up;
+    }
+    k
+}
+
+fn put(xs: &mut [usize], i: usize, v: usize) {
+    if i < xs.len() {
+        xs[i] = v;
+    }
+}
+
+/// The number of the cluster of each leaf below the cut, counted from the first leaf on, and how many there are.
+struct Groups {
+    of_leaf: Vec<usize>,
+    count: usize,
+}
+
+/// The merges up to the cut join the sets of their leaves.
+fn groups(t: &Tree, cut: f64) -> Result<Groups, Error>
+    uses alloc
+{
+    let n = t.order.len();
+    let mut sets: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut sets, i)?;
+    }
+    for i in 0..t.heights.len() {
+        if at(&t.heights, i) <= cut {
+            let a = root(&sets, leaf_at(at(&t.left, i)));
+            let b = root(&sets, leaf_at(at(&t.right, i)));
+            if a < b {
+                put(&mut sets, b, a);
+            } else {
+                put(&mut sets, a, b);
+            }
+        }
+    }
+    let mut out = Groups { of_leaf: vec_new(), count: 0 };
+    let mut last = n;
+    for i in 0..n {
+        let r = root(&sets, i);
+        if r != last {
+            out.count = out.count +% 1;
+            last = r;
+        }
+        push(&mut out.of_leaf, out.count -% 1)?;
+    }
+    Ok(out)
+}
+
+/// The lines of some merges as one line with gaps: heights and places.
+struct Lines {
+    heights: Vec<f64>,
+    places: Vec<f64>,
+}
+
+fn add(l: &mut Lines, height: f64, place: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut l.heights, height)?;
+    push(&mut l.places, place)
+}
+
+/// The merges of cluster `which`, or those above the cut for a number that no cluster has.
+fn lines_of(t: &Tree, g: &Groups, cut: f64, which: usize) -> Result<Lines, Error>
+    uses alloc
+{
+    let mut out = Lines { heights: vec_new(), places: vec_new() };
+    for i in 0..t.heights.len() {
+        let h = at(&t.heights, i);
+        let own = if h <= cut { index_at(&g.of_leaf, leaf_at(at(&t.left, i))) } else { g.count };
+        if own == which {
+            add(&mut out, at(&t.left_base, i), at(&t.left, i))?;
+            add(&mut out, h, at(&t.left, i))?;
+            add(&mut out, h, at(&t.right, i))?;
+            add(&mut out, at(&t.right_base, i), at(&t.right, i))?;
+            add(&mut out, 0.0 / 0.0, 0.0 / 0.0)?;
+        }
+    }
+    Ok(out)
+}
+
+fn trace(f: &mut Figure, l: &Lines, lying: bool, color: Rgba)
+    uses alloc
+{
+    if l.places.len() == 0 {
+        return;
+    }
+    let line = f.theme.line;
+    if lying {
+        f.line(&l.heights, &l.places);
+    } else {
+        f.line(&l.places, &l.heights);
+    }
+    f.color(color);
+    f.width(0.75 * line);
+}
+
+/// Draw the lines, lying with the heights to the right, or upright.
+fn draw(f: &mut Figure, t: &Tree, o: TreeOptions, lying: bool) -> Result<usize, Error>
+    uses alloc
+{
+    let th = f.theme;
+    let g = groups(&t, o.cut)?;
+    for k in 0..g.count {
+        let l = lines_of(&t, &g, o.cut, k)?;
+        trace(&mut f, &l, lying, hue(&th, k));
+    }
+    // The merges above the cut, or all of them without one.
+    let rest = lines_of(&t, &g, o.cut, g.count)?;
+    trace(&mut f, &rest, lying, th.ink);
+    if o.cut == o.cut {
+        if lying {
+            f.upright(o.cut);
+        } else {
+            f.level(o.cut);
+        }
+        f.color(th.quiet);
+        f.dash(Pattern::Dashed);
+    }
+    Ok(g.count)
+}
+
+fn highest(t: &Tree) -> f64 {
+    let mut top: f64 = 0.0;
+    for i in 0..t.heights.len() {
+        top = max(top, at(&t.heights, i));
+    }
+    if top > 0.0 { top } else { 1.0 }
+}
+
+/// The names of the leaves on the left axis.
+fn leaf_names(f: &mut Figure, t: &Tree, names: &[Vec<u8>]) -> Result<(), Error>
+    uses alloc
+{
+    let th = f.theme;
+    for i in 0..t.order.len() {
+        let k = t.order[i];
+        if k < names.len() {
+            let name = row_name(&names[k], &th)?;
+            f.y_name(&name);
+        }
+    }
+    Ok(())
+}
+
+pub fn tree_on(f: &mut Figure, t: &Tree, names: &[Vec<u8>], what: &[u8], o: TreeOptions) -> Result<
+    (),
+    Error,
+> {
+    let n = t.order.len();
+    if !sound(&t) || names.len() > 0 && names.len() != n {
+        return Err(Error::Shape);
+    }
+    f.x_label(&what);
+    let nothing: Vec<f64> = vec_new();
+    if n == 0 {
+        blank(&mut f, "No rows");
+        return Ok(());
+    }
+    let named = names.len() > 0 && n <= o.most_names;
+    if named {
+        leaf_names(&mut f, &t, &names)?;
+    } else {
+        f.y_ticks(&nothing);
+        f.y_label("Rows");
+    }
+    let found = draw(&mut f, &t, o, true)?;
+    f.x_range(0.0, 1.03 * highest(&t));
+    f.y_range(n as% f64 - 0.5, -0.5);
+    say(&mut f, n, found, names.len() > 0 && !named, &what, o);
+    Ok(())
+}
+
+fn say(f: &mut Figure, n: usize, found: usize, unnamed: bool, what: &[u8], o: TreeOptions)
+    uses alloc
+{
+    let cut = o.cut == o.cut;
+    if o.stated {
+        let mut b = Buffer::new();
+        b.text("\\it{n} = ");
+        count(&mut b, n);
+        if cut {
+            b.text(", ");
+            counted(&mut b, found, "cluster");
+        }
+        if unnamed {
+            b.text(", names left out");
+        }
+        title_from(&mut f, b);
+    }
+    let mut b = Buffer::new();
+    b.text("Tree of the merges of ");
+    counted(&mut b, n, "row");
+    b.text(". Each upright line joins two clusters at its height, the ");
+    plain_name(&mut b, &what);
+    b.byte(46);
+    if cut {
+        b.text(" The cut at ");
+        number(&mut b, o.cut, 3);
+        b.text(" gives ");
+        counted(&mut b, found, "cluster");
+        b.byte(46);
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn tree(t: &Tree, names: &[Vec<u8>], what: &[u8], o: TreeOptions) -> Result<Figure, Error> {
+    let mut th = o.theme;
+    let n = t.order.len();
+    if names.len() > 0 && n <= o.most_names {
+        th.height = 7.0 * th.small + 1.3 * th.small * max(n as% f64, 8.0);
+    }
+    let mut f = Figure::new(th);
+    tree_on(&mut f, &t, &names, &what, o)?;
+    Ok(f)
+}
+
+/// The numbers in the order of both trees, the first row on top, where the row of a heat map at 0 is the lowest.
+fn arranged(d: &Ordered, rows: &[usize], cols: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let wide = d.col_names.len();
+    let mut out: Vec<f64> = vec_new();
+    let n = rows.len();
+    for i in 0..n {
+        let r = rows[n - 1 - i];
+        for j in 0..cols.len() {
+            push(&mut out, at(&d.values, r *% wide +% cols[j]))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The order of a tree, or 0, 1, 2 and so on without one.
+fn order_of(t: &Tree, n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut out, if t.order.len() == n { index_at(&t.order, i) } else { i })?;
+    }
+    Ok(out)
+}
+
+/// The ends of the colours.
+#[derive(Copy)]
+struct Reach {
+    low: f64,
+    high: f64,
+}
+
+fn reach(d: &Ordered) -> Reach {
+    let mut r = Reach { low: 1.0 / 0.0, high: -1.0 / 0.0 };
+    for i in 0..d.values.len() {
+        if is_finite(d.values[i]) {
+            r.low = min(r.low, d.values[i]);
+            r.high = max(r.high, d.values[i]);
+        }
+    }
+    if !(r.low <= r.high) {
+        return Reach { low: 0.0, high: 1.0 };
+    }
+    if d.around_zero {
+        let far = max(f64_abs(r.low), f64_abs(r.high));
+        r = Reach { low: 0.0 - far, high: far };
+    }
+    if r.low == r.high {
+        return Reach { low: r.low - 0.5, high: r.high + 0.5 };
+    }
+    r
+}
+
+fn colored(f: &mut Figure, r: Reach, around_zero: bool) {
+    f.map(if around_zero { Map::BlueRed } else { Map::Lagoon });
+    f.map_range(r.low, r.high);
+}
+
+/// The names of rows or columns where they have room, and otherwise a bare axis with a word for them.
+fn side_names(
+    f: &mut Figure,
+    names: &[Vec<u8>],
+    order: &[usize],
+    most: usize,
+    down: bool,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let n = order.len();
+    if n > most {
+        let nothing: Vec<f64> = vec_new();
+        if down {
+            f.y_ticks(&nothing);
+            f.y_label("Rows");
+        } else {
+            f.x_ticks(&nothing);
+            f.x_label("Columns");
+        }
+        return Ok(false);
+    }
+    let t = f.theme;
+    for i in 0..n {
+        // The lowest row of a heat map is the last one of the data.
+        let k = if down { order[n - 1 - i] } else { order[i] };
+        if k < names.len() {
+            let name = row_name(&names[k], &t)?;
+            if down {
+                f.y_name(&name);
+            } else {
+                f.x_name(&name);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub fn ordered_map(d: &Ordered, rows: &Tree, cols: &Tree, what: &[u8], o: TreeOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let n = d.row_names.len();
+    let k = d.col_names.len();
+    let fits = rows.order.len() == 0 || rows.order.len() == n;
+    let fits_too = cols.order.len() == 0 || cols.order.len() == k;
+    if ml_vec::product(n, k) != Some(d.values.len())
+        || !fits
+        || !fits_too
+        || !sound(&rows)
+        || !sound(&cols) {
+        return Err(Error::Shape);
+    }
+    let mut t = o.theme;
+    t.width = max(max(t.width, ml_plot_theme::page().width * 0.75), grid_length(&t, 6, false));
+    // Rows without names need less room.
+    let few = if n > o.most_names { 25.0 } else { n as% f64 };
+    t.height = max(
+        max(0.55 * t.width, 14.0 * t.small + 1.6 * t.small * few),
+        grid_length(&t, 6, true),
+    );
+    let mut f = Figure::new(t);
+    if n == 0 || k == 0 {
+        blank(&mut f, "No numbers");
+        return Ok(f);
+    }
+    f.panels(6, 6);
+    f.panel(1, 0);
+    f.spanning(5, 5);
+    let down = order_of(&rows, n)?;
+    let across = order_of(&cols, k)?;
+    let z = arranged(&d, &down, &across)?;
+    let r = reach(&d);
+    f.heat(&z, k);
+    colored(&mut f, r, d.around_zero);
+    f.no_bar();
+    let first = side_names(&mut f, &d.row_names, &down, o.most_names, true)?;
+    let second = side_names(&mut f, &d.col_names, &across, o.most_names, false)?;
+    if rows.order.len() > 0 {
+        f.panel(1, 5);
+        f.spanning(5, 1);
+        f.no_axes();
+        draw(&mut f, &rows, o, true)?;
+        f.x_range(0.0, 1.03 * highest(&rows));
+        f.y_range(n as% f64 - 0.5, -0.5);
+    }
+    if cols.order.len() > 0 {
+        f.panel(0, 0);
+        f.spanning(1, 5);
+        f.no_axes();
+        let mut plain = o;
+        plain.cut = 0.0 / 0.0;
+        draw(&mut f, &cols, plain, false)?;
+        f.x_range(-0.5, k as% f64 - 0.5);
+        f.y_range(0.0, 1.03 * highest(&cols));
+    }
+    key(&mut f, r, d.around_zero, &what)?;
+    if o.stated {
+        let mut b = Buffer::new();
+        counted(&mut b, n, "row");
+        b.text(" by ");
+        counted(&mut b, k, "column");
+        if !first || !second {
+            b.text(", names left out");
+        }
+        let text = b.finish()?;
+        f.heading(&text);
+    }
+    let mut b = Buffer::new();
+    b.text("A table of ");
+    counted(&mut b, n, "row");
+    b.text(" and ");
+    counted(&mut b, k, "column");
+    b.text(" as colours, in the order of the trees beside it.");
+    tell_all(&mut f, b);
+    Ok(f)
+}
+
+/// The colours with the numbers at their ends, in the corner between the trees.
+fn key(f: &mut Figure, r: Reach, around_zero: bool, what: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    f.panel(0, 5);
+    f.no_axes();
+    let mut edges: Vec<f64> = vec_new();
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..65usize {
+        push(&mut edges, i as% f64 / 64.0)?;
+        if i < 64 {
+            push(&mut z, r.low + (r.high - r.low) * (i as% f64 + 0.5) / 64.0)?;
+        }
+    }
+    let ys = [0.42, 0.62];
+    f.heat_on(&edges, &ys, &z);
+    colored(&mut f, r, around_zero);
+    f.no_bar();
+    // The panel has a frame, from which the scale and its texts stand off.
+    f.x_range(-0.07, 1.07);
+    f.y_range(0.0, 1.0);
+    let here = f.here;
+    let p = laid_out(&f, here)?;
+    let small = f.theme.small;
+    let mut a = Buffer::new();
+    number(&mut a, r.low, 2);
+    let low = a.finish()?;
+    let mut b = Buffer::new();
+    number(&mut b, r.high, 2);
+    let high = b.finish()?;
+    let need = note_width(&f.theme, &low)? + note_width(&f.theme, &high)? + 0.8 * small;
+    // Two lines if both have no room beside each other.
+    let down = if need > 0.87 * (p.area.right - p.area.left) { -2.1 * small } else { -0.8 * small };
+    write_at(&mut f, &p, 0.0, 0.42, 0.0, -0.8 * small, Hold::Left, &low);
+    write_at(&mut f, &p, 1.0, 0.42, 0.0, down, Hold::Right, &high);
+    write_at(&mut f, &p, 0.0, 0.62, 0.0, 0.9 * small, Hold::Left, &what);
+    Ok(())
+}

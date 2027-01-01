@@ -1,0 +1,253 @@
+use learn_failure::{closed, made, plain, put, refuse};
+use learn_induction_operators::{arith, bits, infix, integer, prefix, signed, word};
+use learn_interventions::limit;
+
+/// The largest total length of the texts of all instructions.
+const SOURCE: usize = 262144;
+
+impl Op {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Op::Field(_) => out.text("field"),
+            Op::Literal(_) => out.text("literal"),
+            Op::If => out.text("if"),
+            Op::Cast { wrapping } => converted(wrapping, &mut out),
+            Op::Unary(op) => prefix(op, &mut out),
+            Op::Binary(op, _) => infix(op, &mut out),
+        }
+    }
+}
+
+fn converted(wrapping: bool, out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    if wrapping {
+        out.text("as%");
+    } else {
+        out.text("as");
+    }
+}
+
+pub fn apply(op: Op, width: u32, x: Option<u64>, y: Option<u64>, z: Option<u64>) -> Option<u64> {
+    match op {
+        Op::Field(_) => None,
+        Op::Literal(n) => Some(n),
+        Op::If => {
+            let test = x?;
+            if test == 1 { y } else { z }
+        }
+        Op::Cast { wrapping } => {
+            let a = x?;
+            if wrapping {
+                return Some(a & limit(width));
+            }
+            if a > limit(width) {
+                return None;
+            }
+            Some(a)
+        }
+        Op::Unary(op) => {
+            let a = x?;
+            match op {
+                UnOp::Not => {
+                    if a == 0 {
+                        return Some(1);
+                    }
+                    Some(0)
+                }
+                UnOp::BitNot => Some(!a & limit(width)),
+                // Signed types are outside this layout.
+                UnOp::Neg => None,
+            }
+        }
+        Op::Binary(op, ty) => {
+            let a = x?;
+            let b = y?;
+            operate(op, ty, a, b)
+        }
+    }
+}
+
+/// The learner builds instructions at unsigned types only. The other types are here for
+/// programs that a caller builds.
+fn operate(op: BinOp, ty: IntTy, a: u64, b: u64) -> Option<u64> {
+    if !signed(ty) {
+        let v = word(op, bits(ty), a, b);
+        return match v {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        };
+    }
+    let v = arith(op, ty, a as i128, b as i128);
+    match v {
+        Ok(v) => {
+            if v < 0 || v > u64::MAX as i128 {
+                return None;
+            }
+            Some(v as u64)
+        }
+        Err(_) => None,
+    }
+}
+
+pub fn evaluate(code: &[Step], row: &[u64], values: &mut [Option<u64>]) -> Option<u64> {
+    if code.len() == 0 || values.len() != code.len() {
+        return None;
+    }
+    for i in 0..code.len()
+        invariant values.len() == code.len()
+    {
+        values[i] = outcome(&code[i], &row, &values);
+    }
+    values[code.len() - 1]
+}
+
+fn outcome(step: &Step, row: &[u64], values: &[Option<u64>]) -> Option<u64> {
+    match step.op {
+        Op::Field(j) => {
+            if j >= row.len() || row[j] > limit(step.width) {
+                return None;
+            }
+            Some(row[j])
+        }
+        _ => apply(
+            step.op,
+            step.width,
+            argument(&step.args, 0, &values),
+            argument(&step.args, 1, &values),
+            argument(&step.args, 2, &values),
+        ),
+    }
+}
+
+/// The value of argument `n`, or `None` when the instruction has fewer.
+fn argument(args: &[usize], n: usize, values: &[Option<u64>]) -> Option<u64> {
+    if n >= args.len() || args[n] >= values.len() {
+        return None;
+    }
+    values[args[n]]
+}
+
+impl Program {
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure> {
+        let none: Option<u64> = None;
+        let mut values = made(self.code.len(), none)?;
+        let y = evaluate(&self.code, &row, &mut values);
+        Ok(y)
+    }
+
+    pub fn expression(&self, names: &[Vec<u8>]) -> Result<Vec<u8>, Failure> {
+        if self.code.len() == 0 {
+            return Err(refuse(Error::Domain, "empty induced program"));
+        }
+        render(&self.code, &names)
+    }
+}
+
+fn render(code: &[Step], names: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    let mut left: usize = SOURCE;
+    for i in 0..code.len() {
+        let text = spelled(&code[i], &names, &texts, i + 1 == code.len())?;
+        if text.len() > left {
+            return Err(refuse(Error::Limit, "induced expression exceeds source budget"));
+        }
+        left = left - text.len();
+        put(&mut texts, text)?;
+    }
+    let last: usize = texts.len();
+    if last == 0 {
+        return Err(refuse(Error::Domain, "empty induced program"));
+    }
+    let text = mem_replace(&mut texts[last - 1], vec_new());
+    Ok(text)
+}
+
+/// The text of one instruction. `texts` has those of the instructions before it.
+fn spelled(step: &Step, names: &[Vec<u8>], texts: &[Vec<u8>], last: bool) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out = Buffer::new();
+    match step.op {
+        Op::Field(j) => {
+            if j >= names.len() {
+                return Err(refuse(Error::Shape, "missing input field"));
+            }
+            out.text(&names[j]);
+        }
+        Op::Literal(x) => literal(x, step.width, &mut out),
+        Op::Cast { wrapping } => {
+            out.text("(");
+            insert(&step.args, 0, &texts, &mut out);
+            out.text(" ");
+            converted(wrapping, &mut out);
+            out.text(" u");
+            out.uint(step.width as u64);
+            out.text(")");
+        }
+        Op::Unary(op) => {
+            out.text("(");
+            prefix(op, &mut out);
+            insert(&step.args, 0, &texts, &mut out);
+            out.text(")");
+        }
+        Op::Binary(op, _) => {
+            out.text("(");
+            insert(&step.args, 0, &texts, &mut out);
+            out.text(" ");
+            infix(op, &mut out);
+            out.text(" ");
+            insert(&step.args, 1, &texts, &mut out);
+            out.text(")");
+        }
+        Op::If => choice(&step.args, &texts, last, &mut out),
+    }
+    closed(out)
+}
+
+fn literal(x: u64, width: u32, out: &mut Buffer)
+    uses alloc
+{
+    if width != 1 {
+        out.uint(x);
+        out.text("u");
+        out.uint(width as u64);
+    } else if x != 0 {
+        out.text("true");
+    } else {
+        out.text("false");
+    }
+}
+
+/// A conditional. Parentheses are needed unless it is the whole expression.
+fn choice(args: &[usize], texts: &[Vec<u8>], last: bool, out: &mut Buffer)
+    uses alloc
+{
+    if !last {
+        out.text("(");
+    }
+    out.text("if ");
+    insert(&args, 0, &texts, &mut out);
+    out.text(" { ");
+    insert(&args, 1, &texts, &mut out);
+    out.text(" } else { ");
+    insert(&args, 2, &texts, &mut out);
+    out.text(" }");
+    if !last {
+        out.text(")");
+    }
+}
+
+fn insert(args: &[usize], n: usize, texts: &[Vec<u8>], out: &mut Buffer)
+    uses alloc
+{
+    if n < args.len() && args[n] < texts.len() {
+        out.text(&texts[args[n]]);
+    }
+}

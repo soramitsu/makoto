@@ -86,7 +86,7 @@ if [ -z "$stages" ]; then
     gzip -dc toolchain/seed.c.gz > "$tmp/seed.c"
     [ "$(hash "$tmp/seed.c")" = "$(cat toolchain/seed.sha256)" ] || fail 'the stored compiler has another digest'
     "$host_cc" -std=c11 -O2 -Werror=return-type "$tmp/seed.c" -o "$tmp/seed"
-    JOBS=$jobs sh toolchain/driver/build.sh "$tmp/seed" "$tmp/tree"
+    HOST_CC=$host_cc JOBS=$jobs sh toolchain/driver/build.sh "$tmp/seed" "$tmp/tree"
     stages=$tmp/tree
 else
     mkdir "$tmp/tree"

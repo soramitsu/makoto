@@ -1,0 +1,406 @@
+use ml_charts_page::{Hold, Plot, count_ticks, laid_out, note_width, plain_name, row_name, write_at};
+use ml_charts_text::{count, decimals};
+use ml_plot_theme::hue;
+use ml_real::{is_finite, max, min};
+use ml_shapes::Marker;
+use ml_survival_sample::{at_risk, chosen};
+use ml_vec::{copied, extend, push};
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The corners of the steps of a list: before each time the old value and at it the new one.
+fn corners(t: &Trace, value: &[f64], start: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    push(&mut out, start)?;
+    let mut before = start;
+    for i in 0..t.times.len() {
+        let v = at(&value, i);
+        push(&mut out, before)?;
+        push(&mut out, v)?;
+        before = v;
+    }
+    push(&mut out, before)?;
+    Ok(out)
+}
+
+fn corner_times(t: &Trace) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    push(&mut out, 0.0)?;
+    for i in 0..t.times.len() {
+        push(&mut out, t.times[i])?;
+        push(&mut out, t.times[i])?;
+    }
+    push(&mut out, t.until)?;
+    Ok(out)
+}
+
+/// The number of steps up to `x`, of which `place` are known to come before it.
+fn steps_to(times: &[f64], place: usize, x: f64) -> usize {
+    let mut k = place;
+    for _i in 0..times.len() {
+        if k < times.len() && times[k] <= x {
+            k = k +% 1;
+        } else {
+            break;
+        }
+    }
+    k
+}
+
+/// Marks where observations were cut off, at most one in each thousandth of the axis.
+fn draw_marks(f: &mut Figure, t: &Trace) -> Result<(), Error>
+    uses alloc
+{
+    let mut xs: Vec<f64> = vec_new();
+    let mut ys: Vec<f64> = vec_new();
+    let mut place: usize = 0;
+    let gap = t.until / 1000.0;
+    let mut last = 0.0 - 1.0 / 0.0;
+    for i in 0..t.cut.len() {
+        let x = t.cut[i];
+        if x >= last + gap {
+            place = steps_to(&t.times, place, x);
+            let y = if place == 0 { t.start } else { at(&t.value, place -% 1) };
+            push(&mut xs, x)?;
+            push(&mut ys, y)?;
+            last = x;
+        }
+    }
+    if xs.len() > 0 {
+        let size = f.theme.marker;
+        f.scatter(&xs, &ys);
+        f.marker(Marker::Plus);
+        f.size(size);
+    }
+    Ok(())
+}
+
+pub fn draw_traces(f: &mut Figure, ts: &[Trace], band: bool, marks: bool) -> Result<(), Error> {
+    for i in 0..ts.len() {
+        draw_trace(&mut f, &ts[i], band, marks)?;
+    }
+    Ok(())
+}
+
+fn draw_trace(f: &mut Figure, t: &Trace, band: bool, marks: bool) -> Result<(), Error>
+    uses alloc
+{
+    let n = t.times.len();
+    if t.value.len() != n || t.low.len() != t.high.len() || (t.low.len() != n && t.low.len() != 0) {
+        return Err(Error::Shape);
+    }
+    let own = t.name.len() == 0;
+    let first = hue(&f.theme, 0);
+    if !own {
+        f.series(&t.name);
+    }
+    let xs = corner_times(&t)?;
+    if band && t.low.len() > 0 {
+        let low = corners(&t, &t.low, t.start)?;
+        let high = corners(&t, &t.high, t.start)?;
+        f.band(&xs, &low, &high);
+        if own {
+            f.color(first);
+        }
+    }
+    let ys = corners(&t, &t.value, t.start)?;
+    f.line(&xs, &ys);
+    if own {
+        f.color(first);
+    }
+    if marks {
+        draw_marks(&mut f, &t)?;
+        if own && t.cut.len() > 0 {
+            f.color(first);
+        }
+    }
+    Ok(())
+}
+
+// Axes
+
+pub fn clock(last: f64, until: f64, every: f64) -> Result<Clock, Error> {
+    let end = if until == 0.0 { last } else { until };
+    if !(end > 0.0) || !is_finite(end) || !(every >= 0.0) || !is_finite(every) {
+        return Err(Error::Domain);
+    }
+    if every == 0.0 {
+        let all = count_ticks(end, false)?;
+        let ticks = within(&all, end)?;
+        return Ok(Clock { end: end, ticks: ticks });
+    }
+    if end / every > 100.0 {
+        return Err(Error::Domain);
+    }
+    let mut ticks: Vec<f64> = vec_new();
+    for k in 0..101usize {
+        let t = k as% f64 * every;
+        if t <= end * (1.0 + 1.0e-12) {
+            push(&mut ticks, t)?;
+        }
+    }
+    Ok(Clock { end: end, ticks: ticks })
+}
+
+fn within(xs: &[f64], end: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] <= end * (1.0 + 1.0e-12) {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn time_axis(f: &mut Figure, c: &Clock, label: &[u8]) {
+    f.x_label(&label);
+    f.x_range(0.0, c.end);
+    f.x_ticks(&c.ticks);
+}
+
+// The table
+
+/// The sample of group `g` with those observed from the start entering before the time 0, so that they
+/// count there.
+fn group_of(s: &Sample, codes: &[usize], g: usize) -> Result<Sample, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..s.times.len() {
+        if codes.len() == 0 || (i < codes.len() && codes[i] == g) {
+            push(&mut rows, i)?;
+        }
+    }
+    let mut out = chosen(&s, &rows)?;
+    from_start(&mut out.entries);
+    Ok(out)
+}
+
+fn from_start(entries: &mut [f64]) {
+    for i in 0..entries.len() {
+        if entries[i] <= 0.0 {
+            entries[i] = 0.0 - 1.0 / 0.0;
+        }
+    }
+}
+
+pub fn numbers_at_risk(s: &Sample, codes: &[usize], names: &[Vec<u8>], c: &Clock) -> Result<
+    Counts,
+    Error,
+> {
+    let mut out = Counts { names: vec_new(), numbers: vec_new() };
+    let groups = if names.len() == 0 { 1 } else { names.len() };
+    for g in 0..groups {
+        let own = group_of(&s, &codes, g)?;
+        let there = at_risk(&own, &c.ticks)?;
+        extend(&mut out.numbers, &there)?;
+        let name = if g < names.len() { copied(&names[g])? } else { copied(b"All")? };
+        push(&mut out.names, name)?;
+    }
+    Ok(out)
+}
+
+/// The height of a table of `rows` rows. A plot is at least twice as high as small type.
+fn table_height(t: &Theme, rows: usize) -> f64 {
+    t.small * max(1.5 * rows as% f64, 2.4)
+}
+
+pub fn taller(t: Theme, rows: usize) -> Theme {
+    let mut out = t;
+    // The names of more curves than two often stand above the plot, about two of them on a line.
+    let names = if rows > 2 { 0.8 * t.small * (rows as% f64) } else { 0.0 };
+    out.height = t.height + table_height(&t, rows) + 2.0 * t.size + names;
+    out
+}
+
+pub fn divide(f: &mut Figure, rows: usize) {
+    let t = f.theme;
+    // What stands around the two plots: a line above, numbers and a name between them, and the title of
+    // the table. The rows of a grid are equally high, with a space between each two of them.
+    let around = 2.0 * t.margin + 7.0 * t.size;
+    let apart = 1.2 * t.size;
+    let parts = f64_floor((t.height - around + apart) / (table_height(&t, rows) + apart));
+    let upper = max(min(parts, 60.0) - 1.0, 1.0) as% usize;
+    f.panels(upper +% 1, 1);
+    f.panel(0, 0);
+    f.spanning(upper, 1);
+}
+
+pub fn weight_text(b: &mut Buffer, x: f64) {
+    if x == f64_floor(x) && x >= 0.0 && x < 1.0e15 {
+        count(&mut b, x as% usize);
+    } else {
+        decimals(&mut b, x, 1);
+    }
+}
+
+pub fn named(b: &mut Buffer, name: &[u8]) {
+    if name.len() > 0 {
+        plain_name(&mut b, &name);
+        b.text(": ");
+    }
+}
+
+/// The texts of the numbers, and the greatest width of each column.
+struct Texts {
+    all: Vec<Vec<u8>>,
+    widths: Vec<f64>,
+}
+
+fn texts_of(t: &Theme, n: &Counts, columns: usize) -> Result<Texts, Error>
+    uses alloc
+{
+    let mut out = Texts { all: vec_new(), widths: vec_new() };
+    for i in 0..n.numbers.len() {
+        let mut b = Buffer::new();
+        weight_text(&mut b, n.numbers[i]);
+        let text = b.finish()?;
+        push(&mut out.all, text)?;
+    }
+    for j in 0..columns {
+        let wide = widest(&t, &out.all, columns, j)?;
+        push(&mut out.widths, wide)?;
+    }
+    Ok(out)
+}
+
+/// The greatest width in column `j`.
+fn widest(t: &Theme, all: &[Vec<u8>], columns: usize, j: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let mut out: f64 = 0.0;
+    let mut column: usize = 0;
+    for i in 0..all.len() {
+        if column == j {
+            out = max(out, note_width(&t, &all[i])?);
+        }
+        column = if column +% 1 >= columns { 0 } else { column +% 1 };
+    }
+    Ok(out)
+}
+
+fn last_of(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[xs.len() - 1] } else { 0.0 }
+}
+
+/// The ends of an axis `long` points long on which the first and the last number have room to both
+/// sides of their ticks.
+fn roomy(c: &Clock, widths: &[f64], long: f64) -> (f64, f64) {
+    let left = at(&widths, 0) / 2.0 + 1.0;
+    let right = last_of(&widths) / 2.0 + 1.0;
+    let mut from = 0.0;
+    let mut to = c.end;
+    for _i in 0..40usize {
+        let unit = (to - from) / long;
+        from = 0.0 - left * unit;
+        to = max(c.end, last_of(&c.ticks) + right * unit);
+    }
+    // On a page without room for the numbers themselves the axis stays as it was.
+    if is_finite(from) && is_finite(to) && c.end > 0.4 * (to - from) {
+        (from, to)
+    } else {
+        (0.0, c.end)
+    }
+}
+
+/// Every how manieth column has room, for the least distance between two ticks.
+fn stride(c: &Clock, widths: &[f64], p: &Plot, space: f64) -> usize {
+    let mut wide: f64 = 0.0;
+    for j in 0..widths.len() {
+        wide = max(wide, widths[j]);
+    }
+    let long = p.area.right - p.area.left;
+    let unit = f64_abs(p.x.to - p.x.from) / long;
+    let apart = at(&c.ticks, 1) - at(&c.ticks, 0);
+    let n = f64_ceil((wide + space) * unit / apart);
+    if n >= 1.0 && n < 1000.0 { n as% usize } else { 1 }
+}
+
+/// Make the page higher until panel `table` has room for `rows` rows. What stands above the curves is
+/// known only now: a line that was broken and the names of many groups take height from every row.
+fn make_room(f: &mut Figure, table: usize, rows: usize) -> Result<(), Error>
+    uses alloc
+{
+    let want = table_height(&f.theme, rows);
+    for _i in 0..8usize {
+        let mut high: f64 = 0.0;
+        match laid_out(&f, table) {
+            Ok(p) => {
+                high = f64_abs(p.area.top - p.area.bottom);
+            }
+            Err(e) => {
+                // There was no room at all.
+                if e != Error::Limit {
+                    return Err(e);
+                }
+            }
+        }
+        if high >= want - 0.01 {
+            return Ok(());
+        }
+        f.theme.height = f.theme.height + (want - high) * (f.rows as% f64);
+    }
+    Ok(())
+}
+
+pub fn fill_table(f: &mut Figure, c: &Clock, n: &Counts, title: &[u8]) -> Result<(), Error> {
+    let rows = n.names.len();
+    let columns = c.ticks.len();
+    if rows as% f64 * columns as% f64 != n.numbers.len() as% f64 {
+        return Err(Error::Shape);
+    }
+    let t = f.theme;
+    let texts = texts_of(&t, &n, columns)?;
+    let upper = f.rows -% 1;
+    f.panel(upper, 0);
+    let table = f.here;
+    f.title(&title);
+    let none: Vec<f64> = vec_new();
+    f.x_ticks(&none);
+    for i in 0..rows {
+        let name = row_name(&n.names[i], &t)?;
+        f.y_name(&name);
+    }
+    f.y_range(rows as% f64 - 0.5, -0.5);
+    f.x_range(0.0, c.end);
+    make_room(&mut f, table, rows)?;
+    let first = laid_out(&f, table)?;
+    let ends = roomy(&c, &texts.widths, first.area.right - first.area.left);
+    f.x_range(ends.0, ends.1);
+    f.panel(0, 0);
+    f.x_range(ends.0, ends.1);
+    f.panel(upper, 0);
+    let p = laid_out(&f, table)?;
+    let step = stride(&c, &texts.widths, &p, 0.6 * t.small);
+    let mut row: usize = 0;
+    let mut column: usize = 0;
+    for i in 0..texts.all.len() {
+        if step > 0 && column % step == 0 {
+            write_at(
+                &mut f,
+                &p,
+                at(&c.ticks, column),
+                row as% f64,
+                0.0,
+                0.0,
+                Hold::Middle,
+                &texts.all[i],
+            );
+        }
+        column = column +% 1;
+        if column >= columns {
+            column = 0;
+            row = row +% 1;
+        }
+    }
+    f.panel(0, 0);
+    Ok(())
+}

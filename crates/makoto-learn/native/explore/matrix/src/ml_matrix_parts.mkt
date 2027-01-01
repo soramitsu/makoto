@@ -1,0 +1,283 @@
+use ml_matrix::{assemble, constant, is_valid, valid, zeros};
+use ml_matrix_cells::{copy, rows_fit, strip_fits, write_column, write_row};
+use ml_vec::{filled, product, row_fits, within};
+
+/// Whether every index is below `bound`.
+fn all_below(s: &[usize], bound: usize) -> bool
+    ensures result ==> within(s@, bound as int)
+{
+    for i in 0..s.len()
+        invariant forall |k in 0..i| s[k] < bound
+    {
+        if s[i] >= bound {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_rows(a: &[f64], rows: usize, cols: usize, picks: &[usize], out: &mut [f64])
+    requires a.len() == rows * cols && out.len() == picks.len() * cols
+    requires within(picks@, rows as int)
+{
+    for k in 0..picks.len() {
+        let i = picks[k];
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        write_row(&mut out, picks.len(), cols, k, &a[i * cols..i * cols + cols]);
+    }
+}
+
+pub fn take_rows(m: &Matrix, rows: &[usize]) -> Result<Matrix, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if !all_below(&rows, m.rows) {
+        return Err(Error::Domain);
+    }
+    let n = rows.len();
+    match product(n, m.cols) {
+        Some(size) => {
+            let mut out = filled(size, 0.0)?;
+            copy_rows(&m.data, m.rows, m.cols, &rows, &mut out);
+            Ok(assemble(out, n, m.cols))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// `out[k] = x[picks[k]]`.
+fn pick(x: &[f64], picks: &[usize], out: &mut [f64])
+    requires out.len() == picks.len() && within(picks@, x.len())
+{
+    for k in 0..picks.len() {
+        out[k] = x[picks[k]];
+    }
+}
+
+fn copy_columns(a: &[f64], rows: usize, cols: usize, picks: &[usize], out: &mut [f64])
+    requires a.len() == rows * cols && out.len() == rows * picks.len()
+    requires within(picks@, cols as int)
+{
+    let width = picks.len();
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+            row_fits(i as int, rows as int, width as int);
+        }
+        pick(&a[i * cols..i * cols + cols], &picks, &mut out[i * width..i * width + width]);
+    }
+}
+
+pub fn take_columns(m: &Matrix, cols: &[usize]) -> Result<Matrix, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if !all_below(&cols, m.cols) {
+        return Err(Error::Domain);
+    }
+    let p = cols.len();
+    match product(m.rows, p) {
+        Some(size) => {
+            let mut out = filled(size, 0.0)?;
+            copy_columns(&m.data, m.rows, m.cols, &cols, &mut out);
+            Ok(assemble(out, m.rows, p))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// Copy the `width` columns from `from` on of the first `rows` rows of `a` over the columns
+/// of `out` that begin at `to`.
+fn copy_strip(
+    a: &[f64],
+    a_cols: usize,
+    from: usize,
+    out: &mut [f64],
+    out_cols: usize,
+    to: usize,
+    rows: usize,
+    width: usize,
+)
+    requires a.len() == rows * a_cols && from + width <= a_cols
+    requires out.len() == rows * out_cols && to + width <= out_cols
+{
+    let from_end = from + width;
+    let to_end = to + width;
+    for i in 0..rows {
+        proof {
+            strip_fits(i as int, rows as int, a_cols as int, from as int, from_end as int);
+            strip_fits(i as int, rows as int, out_cols as int, to as int, to_end as int);
+        }
+        copy(
+            &a[i * a_cols + from..i * a_cols + from_end],
+            &mut out[i * out_cols + to..i * out_cols + to_end],
+        );
+    }
+}
+
+/// Copy a block out of the rows from `top` on.
+fn copy_block(
+    a: &[f64],
+    a_rows: usize,
+    a_cols: usize,
+    top: usize,
+    left: usize,
+    out: &mut [f64],
+    rows: usize,
+    cols: usize,
+)
+    requires a.len() == a_rows * a_cols && top + rows <= a_rows && left + cols <= a_cols
+    requires out.len() == rows * cols
+{
+    let bottom = top + rows;
+    proof {
+        rows_fit(top as int, bottom as int, a_rows as int, a_cols as int);
+    }
+    copy_strip(&a[top * a_cols..bottom * a_cols], a_cols, left, &mut out, cols, 0, rows, cols);
+}
+
+pub fn block(m: &Matrix, top: usize, left: usize, rows: usize, cols: usize) -> Result<
+    Matrix,
+    Error,
+> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    if top > m.rows || rows > m.rows - top || left > m.cols || cols > m.cols - left {
+        return Err(Error::Domain);
+    }
+    match product(rows, cols) {
+        Some(size) => {
+            let mut out = filled(size, 0.0)?;
+            copy_block(&m.data, m.rows, m.cols, top, left, &mut out, rows, cols);
+            Ok(assemble(out, rows, cols))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// `out` is `a` and then `b`.
+fn join(a: &[f64], b: &[f64], out: &mut [f64])
+    requires out.len() == a.len() + b.len()
+{
+    let n = a.len();
+    copy(&a, &mut out[0..n]);
+    copy(&b, &mut out[n..n + b.len()]);
+}
+
+pub fn stack(a: &Matrix, b: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&a) || !is_valid(&b) || a.cols != b.cols {
+        return Err(Error::Shape);
+    }
+    if a.data.len() > usize::MAX - b.data.len() || a.rows > usize::MAX - b.rows {
+        return Err(Error::Limit);
+    }
+    let mut out = filled(a.data.len() + b.data.len(), 0.0)?;
+    join(&a.data, &b.data, &mut out);
+    proof {
+        parts_add(a.rows as int, b.rows as int, a.cols as int);
+    }
+    Ok(assemble(out, a.rows + b.rows, a.cols))
+}
+
+/// Fill the table `out` with the columns of `a` and then those of `b`.
+fn lay_beside(a: &[f64], p: usize, b: &[f64], q: usize, rows: usize, out: &mut [f64], width: usize)
+    requires a.len() == rows * p && b.len() == rows * q
+    requires width == p + q && out.len() == rows * width
+{
+    copy_strip(&a, p, 0, &mut out, width, 0, rows, p);
+    copy_strip(&b, q, 0, &mut out, width, p, rows, q);
+}
+
+fn beside_of(a: &Matrix, b: &Matrix, width: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires valid(a) && valid(b) && a.rows == b.rows && width == a.cols + b.cols
+    ensures match result {
+        Ok(r) => shaped(r, a.rows as int, width as int),
+        Err(_) => true,
+    }
+{
+    let mut r = zeros(a.rows, width)?;
+    lay_beside(&a.data, a.cols, &b.data, b.cols, a.rows, &mut r.data, width);
+    proof {
+        assert shaped(r, a.rows as int, width as int);
+    }
+    Ok(r)
+}
+
+pub fn beside(a: &Matrix, b: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&a) || !is_valid(&b) || a.rows != b.rows {
+        return Err(Error::Shape);
+    }
+    if a.cols > usize::MAX - b.cols {
+        return Err(Error::Limit);
+    }
+    beside_of(&a, &b, a.cols + b.cols)
+}
+
+pub fn with_ones(m: &Matrix) -> Result<Matrix, Error> {
+    let ones = constant(m.rows, 1, 1.0)?;
+    if m.cols == usize::MAX {
+        return Err(Error::Limit);
+    }
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    beside_of(&ones, &m, m.cols + 1)
+}
+
+/// Copy a table over a block of `a`.
+fn paste(
+    a: &mut [f64],
+    a_rows: usize,
+    a_cols: usize,
+    top: usize,
+    left: usize,
+    part: &[f64],
+    rows: usize,
+    cols: usize,
+)
+    requires a.len() == a_rows * a_cols && top + rows <= a_rows && left + cols <= a_cols
+    requires part.len() == rows * cols
+{
+    let bottom = top + rows;
+    proof {
+        rows_fit(top as int, bottom as int, a_rows as int, a_cols as int);
+    }
+    copy_strip(&part, cols, 0, &mut a[top * a_cols..bottom * a_cols], a_cols, left, rows, cols);
+}
+
+pub fn put_block(m: &mut Matrix, top: usize, left: usize, part: &Matrix) -> Result<(), Error> {
+    if !is_valid(&m) || !is_valid(&part) {
+        return Err(Error::Shape);
+    }
+    if top > m.rows || part.rows > m.rows - top || left > m.cols || part.cols > m.cols - left {
+        return Err(Error::Domain);
+    }
+    paste(&mut m.data, m.rows, m.cols, top, left, &part.data, part.rows, part.cols);
+    Ok(())
+}
+
+pub fn put_row(m: &mut Matrix, i: usize, x: &[f64]) -> Result<(), Error> {
+    if !is_valid(&m) || x.len() != m.cols {
+        return Err(Error::Shape);
+    }
+    if i >= m.rows {
+        return Err(Error::Domain);
+    }
+    write_row(&mut m.data, m.rows, m.cols, i, &x);
+    Ok(())
+}
+
+pub fn put_column(m: &mut Matrix, j: usize, x: &[f64]) -> Result<(), Error> {
+    if !is_valid(&m) || x.len() != m.rows {
+        return Err(Error::Shape);
+    }
+    if j >= m.cols {
+        return Err(Error::Domain);
+    }
+    write_column(&mut m.data, m.rows, m.cols, j, &x);
+    Ok(())
+}

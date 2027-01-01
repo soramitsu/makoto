@@ -1,0 +1,88 @@
+use learn_failure::Failure;
+use learn_minimize_block_model::{Observation, Point};
+
+/// The inputs already measured: Rust `minimize::Visited`.
+///
+/// Rows are indexed by the weighted distance of their input from the lower corner, modulo
+/// 2^128. A block updates just the changed terms. Equal distances (including wraparound) only
+/// narrow the comparison: exact rows decide equality. The rows stay in one place, the
+/// observation log.
+pub struct Visited {
+    /// The keys of the observations, in their order.
+    pub keys: Vec<u128>,
+    /// Zero for an empty slot, else a row number plus one. The number of slots is a power of two
+    /// and at most half of them are filled.
+    pub slots: Vec<usize>,
+}
+
+/// The part of the key that coordinate `j` with value `x` contributes: `x (2 j + 1)`, wrapping.
+pub fn term(j: usize, x: u128) -> u128
+    ensures result == x *% ((2 * j + 1) as u128);
+
+example term(1, 5) == 15;
+example term(0, 5) != 6;
+
+/// The sum of the terms of all coordinates.
+pub fn key(x: &[u128]) -> u128
+    ensures x.len() == 0 ==> result == 0;
+
+example key([1, 2, 3]) == 22;
+example key([]) != 1;
+
+/// `key` for the center of a fit. A box whose largest coordinate `max` is below 2^48 and that
+/// has at most 2^11 coordinates needs only one word for sixteen terms, since each odd weight is
+/// below 2^12. `None` stands for a box whose spans differ.
+pub fn step_key(input: &[u128], max: Option<u128>) -> u128
+    ensures input.len() == 0 ==> result == 0;
+
+example step_key([1, 2, 3], Some(9)) == 22;
+example step_key([], Some(9)) != 1;
+
+/// A point with its key.
+pub fn point(x: Vec<u128>) -> Point
+    ensures result.input@ == x@;
+
+example point([1, 2, 3]) == Point { input: [1, 2, 3], key: 22 };
+example point([1, 2, 3]) != Point { input: [1, 2], key: 22 };
+
+impl Visited {
+    /// An empty index. The budget of the search only sets how many slots there are at first.
+    pub fn new(budget: usize) -> Result<Visited, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.keys.len() == 0,
+            Err(_) => true,
+        };
+
+    /// Whether the input `x` with the key `key` was measured. `rows` is the log.
+    pub fn contains(&self, rows: &[Observation], x: &[u128], key: u128) -> bool
+        ensures self.slots.len() == 0 ==> !result;
+
+    /// Enter `x` as the next row of the log, unless it is there. The answer is whether it was
+    /// new. The caller appends the measurement to the log.
+    pub fn insert(&mut self, rows: &[Observation], x: &[u128], key: u128) -> Result<bool, Failure>
+        uses alloc
+        ensures match result {
+            Ok(new) => self.keys.len() == old(self).keys.len() + (if new { 1 } else { 0 }),
+            Err(_) => true,
+        };
+}
+
+example Visited::new(0) == Ok(Visited { keys: [], slots: [0, 0] });
+example Visited::new(0) != Ok(Visited { keys: [1], slots: [0, 0] });
+
+example Visited::contains(Visited { keys: [], slots: [] }, [], [], 0) == false;
+example Visited::contains(Visited { keys: [], slots: [] }, [], [], 0) != true;
+
+example Visited::insert(
+    Visited { keys: [], slots: [0, 0] } => Visited { keys: [0], slots: [1, 0] },
+    [],
+    [],
+    0,
+) == Ok(true);
+example Visited::insert(
+    Visited { keys: [], slots: [0, 0] } => Visited { keys: [], slots: [1, 0] },
+    [],
+    [],
+    0,
+) != Ok(true);

@@ -1,0 +1,79 @@
+use learn_failure::{made, plain, put};
+use ml_error::Error;
+
+/// No allocation can hold more numbers than this.
+const LIMIT: usize = 1152921504606846975;
+
+/// Write the results of the children from place `at` on, and their presence bits after them.
+fn link(children: &[Option<usize>], results: &[i64], x: &mut [i64], at: usize) -> bool
+    ensures x.len() == old(x).len()
+{
+    for c in 0..children.len()
+        invariant x.len() == old(x).len()
+    {
+        let mut value: i64 = 0;
+        let mut present: i64 = 0;
+        match children[c] {
+            Some(j) => {
+                if j >= results.len() {
+                    return false;
+                }
+                value = results[j];
+                present = 1;
+            }
+            None => {}
+        }
+        let p: usize = at +% c;
+        let q: usize = p +% children.len();
+        if p < x.len() && q < x.len() {
+            x[p] = value;
+            x[q] = present;
+        }
+    }
+    true
+}
+
+pub fn features(node: &Node, results: &[i64], x: &mut Vec<i64>) -> Result<bool, Failure> {
+    let fields: usize = node.payload.len();
+    let links: usize = node.children.len();
+    if fields > LIMIT || links > LIMIT {
+        return Err(plain(Error::Memory));
+    }
+    let count: usize = fields + 2 * links;
+    if x.len() != count {
+        let last = mem_replace(&mut x, made(count, 0i64)?);
+    }
+    for i in 0..node.payload.len()
+        invariant x.len() == count
+    {
+        if i < x.len() {
+            x[i] = node.payload[i];
+        }
+    }
+    let ready = link(&node.children, &results, &mut x, node.payload.len());
+    Ok(ready)
+}
+
+pub fn predict(nodes: &[Node], model: &Model, output: Bounds) -> Result<Option<Vec<i64>>, Failure> {
+    let mut results: Vec<i64> = vec_new();
+    // Only the child predictions survive the current step. Reuse the
+    // same feature buffer for leaves, internal nodes and successive roots.
+    let mut x: Vec<i64> = vec_new();
+    for i in 0..nodes.len()
+        invariant results.len() == i
+    {
+        let ready = features(&nodes[i], &results, &mut x)?;
+        if !ready {
+            return Ok(None);
+        }
+        match model.predict(&x, output)? {
+            Some(y) => {
+                put(&mut results, y)?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(results))
+}

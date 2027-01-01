@@ -1,0 +1,104 @@
+use learn_extrema_types::{Direction, checked_read, lost, score};
+use learn_failure::{made, put, refuse};
+use ml_vec::pop;
+
+impl WindowSink for WindowCount {
+    fn window(&mut self, w: WindowExtrema) -> Result<(), Failure>
+        uses io, alloc
+    {
+        self.windows = self.windows +% 1;
+        self.last = w.start;
+        Ok(())
+    }
+}
+
+/// A queue whose front is `items[head]`.
+struct Queue {
+    items: Vec<Observation>,
+    head: usize,
+}
+
+fn shift(to: &mut [Observation], from: &[Observation], head: usize) {
+    for i in 0..to.len() {
+        if head < from.len() && i < from.len() - head {
+            to[i] = from[head + i];
+        }
+    }
+}
+
+/// Drop the used places before the front once they outnumber the others.
+fn settle(q: &mut Queue) -> Result<(), Failure>
+    uses alloc
+{
+    let n: usize = q.items.len();
+    if q.head < 32 || q.head > n || q.head < n - q.head {
+        return Ok(());
+    }
+    let mut kept = made(n - q.head, Observation { time: 0, count: 0 })?;
+    shift(&mut kept, &q.items, q.head);
+    q.items = kept;
+    q.head = 0;
+    Ok(())
+}
+
+/// Remove the candidates at the back that a new reading displaces.
+fn displace(q: &mut Queue, direction: Direction, s: u16) {
+    for _ in 0..usize::MAX {
+        let n: usize = q.items.len();
+        if n <= q.head {
+            break;
+        }
+        let back: u16 = q.items[n - 1].count;
+        if back > 256 || score(direction, back) >= s {
+            break;
+        }
+        let gone = pop(&mut q.items);
+    }
+}
+
+fn update(q: &mut Queue, direction: Direction, start: usize, reading: Observation) -> Result<
+    Observation,
+    Failure,
+>
+    uses alloc
+    requires reading.count <= 256
+{
+    if q.head < q.items.len() && q.items[q.head].time < start {
+        q.head = q.head + 1;
+    }
+    // A strictly better new reading outlasts every weaker candidate it displaces. Keep equal
+    // counts in chronological order until they expire.
+    displace(&mut q, direction, score(direction, reading.count));
+    put(&mut q.items, reading)?;
+    settle(&mut q)?;
+    if q.head >= q.items.len() {
+        return Err(lost());
+    }
+    Ok(q.items[q.head])
+}
+
+pub fn windows<T: Reader, S: WindowSink>(
+    len: usize,
+    width: usize,
+    read: &mut T,
+    emit: &mut S,
+) -> Result<(), Failure> {
+    if width == 0 || width > len {
+        return Err(
+            refuse(Error::Domain, "window width must be between one and the recording length"),
+        );
+    }
+    let mut minima = Queue { items: vec_new(), head: 0 };
+    let mut maxima = Queue { items: vec_new(), head: 0 };
+    for time in 0..len {
+        let count = checked_read(&mut read, time)?;
+        let reading = Observation { time: time, count: count };
+        let start: usize = if time + 1 > width { time + 1 - width } else { 0 };
+        let min = update(&mut minima, Direction::Min, start, reading)?;
+        let max = update(&mut maxima, Direction::Max, start, reading)?;
+        if time + 1 >= width {
+            emit.window(WindowExtrema { start: start, min: min, max: max })?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,387 @@
+use ml_real::NAN;
+use ml_trees::{LEAF, nodes};
+use ml_trees_bins::{GAP, edge_of};
+use ml_trees_cells::{gain_of, no_split, worth};
+use ml_trees_table::{Table, best_split, count_leaf, subtract, table_of};
+use ml_vec::{filled, push, row_fits};
+
+/// Find the best split of a leaf from the sums in its slot.
+fn look(t: &Table, b: &Bins, chosen: &[usize], rules: &Rules, leaf: &mut Leaf) {
+    let found = best_split(&t, leaf.slot, &b, &chosen, leaf.whole, &rules);
+    leaf.split = found;
+    leaf.gain = gain_of(&found, leaf.whole, &rules);
+}
+
+/// Whether row `row` goes left.
+fn goes_left(codes: &[u8], row: usize, split: &Split) -> bool {
+    if row >= codes.len() {
+        return false;
+    }
+    let c = codes[row];
+    if c == GAP { split.missing_left } else { c as usize <= split.bin }
+}
+
+/// Move the entries of the left side before the others, both in their order, and return how
+/// many there are.
+fn part(seg: &mut [Entry], codes: &[u8], split: &Split, spare: &mut [Entry]) -> usize
+    ensures seg.len() == old(seg).len()
+    ensures spare.len() == old(spare).len()
+    ensures result <= seg.len()
+{
+    let n = seg.len();
+    if spare.len() < n {
+        return 0;
+    }
+    let mut a: usize = 0;
+    let mut b: usize = 0;
+    for i in 0..n
+        invariant seg.len() == n
+        invariant spare.len() == old(spare).len()
+        invariant a + b == i
+    {
+        let e = seg[i];
+        seg[a] = e;
+        spare[b] = e;
+        if goes_left(&codes, e.row as usize, &split) {
+            a = a + 1;
+        } else {
+            b = b + 1;
+        }
+    }
+    let first = a;
+    for i in first..n
+        invariant seg.len() == n
+        invariant spare.len() == old(spare).len()
+    {
+        seg[i] = spare[i - first];
+    }
+    first
+}
+
+fn step_of(whole: Cell, rules: &Rules) -> f64 {
+    let g = whole.first as% f64 * rules.first_unit;
+    let h = whole.second as% f64 * rules.second_unit + rules.l2;
+    if h > 0.0 && whole.first != 0 { -g / h } else { 0.0 }
+}
+
+/// Append a leaf with the sums `whole`.
+fn push_leaf(tree: &mut Tree, whole: Cell, rules: &Rules, rate: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut tree.feature, LEAF)?;
+    push(&mut tree.threshold, NAN)?;
+    push(&mut tree.missing_left, false)?;
+    push(&mut tree.left, LEAF)?;
+    push(&mut tree.right, LEAF)?;
+    push(&mut tree.rows, whole.rows as usize)?;
+    push(&mut tree.weight, whole.second as% f64 * rules.second_unit)?;
+    push(&mut tree.impurity, 0.0 - worth(whole, &rules) / 2.0)?;
+    push(&mut tree.decrease, 0.0)?;
+    push(&mut tree.value, rate * step_of(whole, &rules))
+}
+
+/// Turn a leaf into a node that is divided, with the next two nodes as children.
+fn put_split(tree: &mut Tree, b: &Bins, leaf: &Leaf) {
+    let at = leaf.node;
+    let s = leaf.split;
+    let next = nodes(&tree);
+    let heavier = s.left.second >= leaf.whole.second -% s.left.second;
+    if at < tree.feature.len() {
+        tree.feature[at] = s.feature;
+    }
+    if at < tree.threshold.len() {
+        tree.threshold[at] = edge_of(&b, s.feature, s.bin);
+    }
+    if at < tree.missing_left.len() {
+        tree.missing_left[at] = if s.gaps { s.missing_left } else { heavier };
+    }
+    if at < tree.left.len() {
+        tree.left[at] = next;
+    }
+    if at < tree.right.len() {
+        tree.right[at] = next +% 1;
+    }
+    if at < tree.decrease.len() {
+        tree.decrease[at] = leaf.gain;
+    }
+}
+
+fn blank_tree(features: usize) -> Tree {
+    Tree {
+        features: features,
+        outputs: 1,
+        feature: vec_new(),
+        threshold: vec_new(),
+        missing_left: vec_new(),
+        left: vec_new(),
+        right: vec_new(),
+        rows: vec_new(),
+        weight: vec_new(),
+        impurity: vec_new(),
+        decrease: vec_new(),
+        value: vec_new(),
+    }
+}
+
+/// Whether a leaf is worth a search.
+fn may_split(leaf: &Leaf, shape: &Shape, rules: &Rules) -> bool {
+    leaf.depth < shape.max_depth
+        && leaf.whole.rows >= 2
+        && leaf.whole.rows / 2 >= rules.min_leaf as u64
+}
+
+/// The place of the leaf to divide next, or `None`.
+fn choose(leaves: &[Leaf], min_gain: f64) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut gain = min_gain;
+    let mut node: usize = LEAF;
+    for i in 0..leaves.len() {
+        let l = leaves[i];
+        if l.gain > gain || (l.gain == gain && l.node < node && gain > min_gain) {
+            found = Some(i);
+            gain = l.gain;
+            node = l.node;
+        }
+    }
+    found
+}
+
+/// The parts of a leaf after its split, without splits of their own.
+fn halves(leaf: &Leaf, middle: usize, next: usize) -> (Leaf, Leaf) {
+    let w = leaf.whole;
+    let l = leaf.split.left;
+    let r = Cell {
+        first: w.first -% l.first,
+        second: w.second -% l.second,
+        rows: w.rows -% l.rows,
+    };
+    let depth = leaf.depth +% 1;
+    let left = Leaf {
+        node: next,
+        start: leaf.start,
+        end: middle,
+        depth: depth,
+        slot: leaf.slot,
+        whole: l,
+        split: no_split(),
+        gain: 0.0,
+    };
+    let right = Leaf {
+        node: next +% 1,
+        start: middle,
+        end: leaf.end,
+        depth: depth,
+        slot: leaf.slot,
+        whole: r,
+        split: no_split(),
+        gain: 0.0,
+    };
+    (left, right)
+}
+
+/// Count and search both parts of a leaf. The smaller one is counted in the slot `spare`, and
+/// the counts of the other one are what that leaves of the parent's.
+fn look_both(
+    t: &mut Table,
+    b: &Bins,
+    entries: &[Entry],
+    chosen: &[usize],
+    rules: &Rules,
+    shape: &Shape,
+    left: &mut Leaf,
+    right: &mut Leaf,
+    spare: usize,
+)
+    requires binned(b)
+{
+    let small_left = left.whole.rows <= right.whole.rows;
+    let from = if small_left { left.start } else { right.start };
+    let to = if small_left { left.end } else { right.end };
+    if from > to || to > entries.len() {
+        return;
+    }
+    count_leaf(&mut t, spare, &b, &entries[from..to], &chosen);
+    subtract(&mut t, left.slot, spare);
+    if small_left {
+        left.slot = spare;
+    } else {
+        right.slot = spare;
+    }
+    if may_split(&left, &shape, &rules) {
+        look(&t, &b, &chosen, &rules, &mut left);
+    }
+    if may_split(&right, &shape, &rules) {
+        look(&t, &b, &chosen, &rules, &mut right);
+    }
+}
+
+/// Divide the rows of a leaf and return where the right part starts.
+fn part_leaf(b: &Bins, entries: &mut [Entry], leaf: &Leaf, spare: &mut [Entry]) -> usize
+    requires binned(b)
+    ensures entries.len() == old(entries).len()
+    ensures spare.len() == old(spare).len()
+{
+    let j = leaf.split.feature;
+    if j >= b.cols || leaf.start > leaf.end || leaf.end > entries.len() {
+        return leaf.start;
+    }
+    proof {
+        row_fits(j as int, b.cols as int, b.rows as int);
+    }
+    let from = j * b.rows;
+    let n = part(
+        &mut entries[leaf.start..leaf.end],
+        &b.codes[from..from + b.rows],
+        &leaf.split,
+        &mut spare,
+    );
+    leaf.start + n
+}
+
+/// Divide the leaf at place `i`.
+fn divide(
+    t: &mut Table,
+    b: &Bins,
+    entries: &mut [Entry],
+    chosen: &[usize],
+    shape: &Shape,
+    rules: &Rules,
+    leaves: &mut Vec<Leaf>,
+    i: usize,
+    spare: &mut [Entry],
+    tree: &mut Tree,
+) -> Result<(), Error>
+    uses alloc
+    requires binned(b)
+    ensures entries.len() == old(entries).len()
+    ensures spare.len() == old(spare).len()
+{
+    if i >= leaves.len() {
+        return Ok(());
+    }
+    let leaf = leaves[i];
+    let middle = part_leaf(&b, &mut entries, &leaf, &mut spare);
+    let pair = halves(&leaf, middle, nodes(&tree));
+    let mut left = pair.0;
+    let mut right = pair.1;
+    put_split(&mut tree, &b, &leaf);
+    push_leaf(&mut tree, left.whole, &rules, shape.rate)?;
+    push_leaf(&mut tree, right.whole, &rules, shape.rate)?;
+    let used = leaves.len();
+    // After the last split nothing needs to be counted.
+    let more = used +% 1 < shape.max_leaves;
+    if more && (may_split(&left, &shape, &rules) || may_split(&right, &shape, &rules)) {
+        look_both(&mut t, &b, &entries, &chosen, &rules, &shape, &mut left, &mut right, used);
+    }
+    leaves[i] = left;
+    push(&mut leaves, right)
+}
+
+/// How many leaves there can be, which is how many slots the table needs.
+fn most_leaves(shape: &Shape, rows: usize, min_leaf: usize) -> usize
+    ensures result >= 1
+{
+    let least = if min_leaf == 0 { 1 } else { min_leaf };
+    let room = rows / least;
+    let most = if shape.max_leaves < room { shape.max_leaves } else { room };
+    if most == 0 { 1 } else { most }
+}
+
+/// The sums over all entries.
+fn sum_entries(entries: &[Entry]) -> Cell {
+    let mut s = Cell { first: 0, second: 0, rows: 0 };
+    for i in 0..entries.len() {
+        s.first = s.first +% entries[i].first;
+        s.second = s.second +% entries[i].second;
+        s.rows = s.rows +% 1;
+    }
+    s
+}
+
+fn root_of(entries: &[Entry]) -> Leaf {
+    Leaf {
+        node: 0,
+        start: 0,
+        end: entries.len(),
+        depth: 0,
+        slot: 0,
+        whole: sum_entries(&entries),
+        split: no_split(),
+        gain: 0.0,
+    }
+}
+
+/// Divide leaves until there are `most` or no gain is large enough.
+fn divide_all(
+    t: &mut Table,
+    b: &Bins,
+    entries: &mut [Entry],
+    chosen: &[usize],
+    shape: &Shape,
+    rules: &Rules,
+    leaves: &mut Vec<Leaf>,
+    most: usize,
+    spare: &mut [Entry],
+    tree: &mut Tree,
+) -> Result<(), Error>
+    uses alloc
+    requires binned(b) && most >= 1
+    ensures entries.len() == old(entries).len()
+{
+    for step in 1..most
+        invariant entries.len() == old(entries).len()
+    {
+        let next = choose(&leaves, rules.min_gain);
+        let Some(i) = next else {
+            break;
+        };
+        divide(
+            &mut t,
+            &b,
+            &mut entries,
+            &chosen,
+            &shape,
+            &rules,
+            &mut leaves,
+            i,
+            &mut spare,
+            &mut tree,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn grow_leaves(
+    b: &Bins,
+    entries: &mut [Entry],
+    chosen: &[usize],
+    shape: &Shape,
+    rules: &Rules,
+    leaves: &mut Vec<Leaf>,
+) -> Result<Tree, Error> {
+    let most = most_leaves(&shape, entries.len(), rules.min_leaf);
+    let mut table = table_of(most, chosen.len())?;
+    let mut spare = filled(entries.len(), Entry { first: 0, second: 0, row: 0 })?;
+    let mut tree = blank_tree(b.cols);
+    let mut root = root_of(&entries);
+    push_leaf(&mut tree, root.whole, &rules, shape.rate)?;
+    if most > 1 && may_split(&root, &shape, &rules) {
+        count_leaf(&mut table, 0, &b, &entries, &chosen);
+        look(&table, &b, &chosen, &rules, &mut root);
+    }
+    leaves = vec_new();
+    push(&mut leaves, root)?;
+    divide_all(
+        &mut table,
+        &b,
+        &mut entries,
+        &chosen,
+        &shape,
+        &rules,
+        &mut leaves,
+        most,
+        &mut spare,
+        &mut tree,
+    )?;
+    Ok(tree)
+}

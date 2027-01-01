@@ -1,0 +1,333 @@
+use ml_text::{is_digit, is_letter, lower};
+
+pub fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+pub fn digits(s: &[u8], from: usize) -> Digits {
+    let mut value: i64 = 0;
+    let mut n: usize = 0;
+    while n < 10 && is_digit(at(&s, from +% n))
+        invariant n <= 10
+        decreases 10 - n
+    {
+        value = value *% 10 +% (at(&s, from +% n) -% 48) as i64;
+        n = n + 1;
+    }
+    if n == 10 && is_digit(at(&s, from +% 10)) {
+        n = 11;
+    }
+    // Ten digits stay below 10^10, so the last two tests only tell the checker.
+    if n == 0 || value < 0 || value > 9999999999 {
+        return Digits { value: 0, count: 0, next: from };
+    }
+    Digits { value: value, count: n, next: from +% n }
+}
+
+pub fn past_spaces(s: &[u8], from: usize) -> usize {
+    if from >= s.len() {
+        return from;
+    }
+    for i in from..s.len() {
+        if s[i] != 32 {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn lost(next: usize) -> Told
+    ensures !result.found && result.offset == 0
+{
+    Told { found: false, real: false, nano: 0, digits: 0, zoned: false, offset: 0, next: next }
+}
+
+/// Hours, minutes and seconds as they are written, and where they end.
+#[derive(Copy)]
+struct Hands {
+    found: bool,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    seconds: bool,
+    next: usize,
+}
+
+fn no_hands(next: usize) -> Hands {
+    Hands { found: false, hour: 0, minute: 0, second: 0, seconds: false, next: next }
+}
+
+/// Hands from digits without colons.
+fn compact(d: Digits) -> Hands {
+    let v: i64 = d.value;
+    if d.count == 2 {
+        return Hands { found: true, hour: v, minute: 0, second: 0, seconds: false, next: d.next };
+    }
+    if d.count == 4 {
+        return Hands {
+            found: true,
+            hour: v / 100,
+            minute: v % 100,
+            second: 0,
+            seconds: false,
+            next: d.next,
+        };
+    }
+    if d.count == 6 {
+        return Hands {
+            found: true,
+            hour: v / 10000,
+            minute: v / 100 % 100,
+            second: v % 100,
+            seconds: true,
+            next: d.next,
+        };
+    }
+    no_hands(d.next)
+}
+
+fn hands(s: &[u8], from: usize, basic: bool) -> Hands {
+    let h = digits(&s, from);
+    if h.count == 0 {
+        return no_hands(from);
+    }
+    if at(&s, h.next) != 58 {
+        if basic {
+            return compact(h);
+        }
+        // `6 PM` has no minutes.
+        if h.count <= 2 && half_at(&s, past_spaces(&s, h.next)) != 0 {
+            return Hands {
+                found: true,
+                hour: h.value,
+                minute: 0,
+                second: 0,
+                seconds: false,
+                next: h.next,
+            };
+        }
+        return no_hands(h.next);
+    }
+    if h.count > 2 {
+        return no_hands(h.next);
+    }
+    let m = digits(&s, h.next +% 1);
+    if m.count != 2 {
+        return no_hands(m.next);
+    }
+    if at(&s, m.next) != 58 {
+        return Hands {
+            found: true,
+            hour: h.value,
+            minute: m.value,
+            second: 0,
+            seconds: false,
+            next: m.next,
+        };
+    }
+    let q = digits(&s, m.next +% 1);
+    Hands {
+        found: q.count == 2,
+        hour: h.value,
+        minute: m.value,
+        second: q.value,
+        seconds: true,
+        next: q.next,
+    }
+}
+
+/// The powers of ten.
+const TEN: [i64; 11] = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+];
+
+/// The digits of a fraction as billionths.
+fn billionths(d: Digits) -> i64 {
+    if d.count > 9 {
+        return 0;
+    }
+    d.value *% TEN[9 - d.count]
+}
+
+pub fn half_at(s: &[u8], from: usize) -> u8 {
+    if from >= s.len() {
+        return 0;
+    }
+    let first: u8 = lower(s[from]);
+    if first != 97 && first != 112 {
+        return 0;
+    }
+    let point = at(&s, from +% 1) == 46;
+    let m: usize = if point { from +% 2 } else { from +% 1 };
+    if lower(at(&s, m)) != 109 || is_letter(at(&s, m +% 1)) {
+        return 0;
+    }
+    if point && at(&s, m +% 1) != 46 {
+        return 0;
+    }
+    if first == 97 { 1 } else { 2 }
+}
+
+/// How far a clock is ahead of UTC, and where the text goes on.
+#[derive(Copy)]
+struct Zone {
+    zoned: bool,
+    real: bool,
+    offset: i64,
+    next: usize,
+    broken: bool,
+}
+
+fn no_zone(next: usize) -> Zone
+    ensures result.offset == 0
+{
+    Zone { zoned: false, real: true, offset: 0, next: next, broken: false }
+}
+
+fn utc(next: usize) -> Zone
+    ensures result.offset == 0
+{
+    Zone { zoned: true, real: true, offset: 0, next: next, broken: false }
+}
+
+/// The offset that may follow at `from`, after spaces.
+fn zone(s: &[u8], from: usize) -> Zone
+    ensures -90000 <= result.offset && result.offset <= 90000
+{
+    let p: usize = past_spaces(&s, from);
+    let b: u8 = at(&s, p);
+    if (b == 90 || b == 122) && !is_letter(at(&s, p +% 1)) {
+        return utc(p +% 1);
+    }
+    if is_letter(b) {
+        let three = [lower(b), lower(at(&s, p +% 1)), lower(at(&s, p +% 2))];
+        let named = three == [117u8, 116u8, 99u8] || three == [103u8, 109u8, 116u8];
+        let more: u8 = at(&s, p +% 3);
+        // `GMT+2` is not read: some programs mean two hours behind by it.
+        if named && !is_letter(more) && more != 43 && more != 45 {
+            return utc(p +% 3);
+        }
+        return no_zone(from);
+    }
+    if b != 43 && b != 45 {
+        return no_zone(from);
+    }
+    offset(&s, p +% 1, b == 45)
+}
+
+/// The offset whose digits start at `from`.
+fn offset(s: &[u8], from: usize, behind: bool) -> Zone
+    ensures -90000 <= result.offset && result.offset <= 90000
+{
+    let h = digits(&s, from);
+    let mut hours: i64 = h.value;
+    let mut minutes: i64 = 0;
+    let mut next: usize = h.next;
+    let mut good = h.count == 2;
+    if h.count == 4 {
+        hours = h.value / 100;
+        minutes = h.value % 100;
+        good = true;
+    } else if h.count == 2 && at(&s, h.next) == 58 {
+        let m = digits(&s, h.next +% 1);
+        minutes = m.value;
+        next = m.next;
+        good = m.count == 2;
+    }
+    if !good {
+        return Zone { zoned: false, real: false, offset: 0, next: next, broken: true };
+    }
+    if hours > 23 || minutes > 59 || hours < 0 || minutes < 0 {
+        return Zone { zoned: true, real: false, offset: 0, next: next, broken: false };
+    }
+    let n: i64 = hours * 3600 + minutes * 60;
+    Zone {
+        zoned: true,
+        real: true,
+        offset: if behind { 0 - n } else { n },
+        next: next,
+        broken: false,
+    }
+}
+
+/// The hour on a clock with 24 hours, or 99 for one that a clock with twelve does not have.
+fn full_hour(hour: i64, half: u8) -> i64 {
+    if half == 0 {
+        return hour;
+    }
+    if hour < 1 || hour > 12 {
+        return 99;
+    }
+    let h: i64 = if hour == 12 { 0 } else { hour };
+    if half == 2 { h + 12 } else { h }
+}
+
+/// Billionths of a second since midnight, or -1 when no day has such a time.
+fn nanos(h: Hands, hour: i64, fraction: i64) -> i64
+    ensures -1 <= result && result <= 86400000000000
+{
+    if hour == 24 && h.minute == 0 && h.second == 0 && fraction == 0 {
+        return 86400000000000;
+    }
+    if hour < 0 || hour > 23 || h.minute < 0 || h.minute > 59 {
+        return -1;
+    }
+    if h.second < 0 || h.second > 59 || fraction < 0 || fraction > 999999999 {
+        return -1;
+    }
+    ((hour * 60 + h.minute) * 60 + h.second) * 1000000000 + fraction
+}
+
+pub fn clock_at(s: &[u8], from: usize, basic: bool) -> Told {
+    if from >= s.len() {
+        return lost(from);
+    }
+    let h = hands(&s, from, basic);
+    if !h.found {
+        return lost(h.next);
+    }
+    let mark: u8 = at(&s, h.next);
+    if h.seconds && (mark == 46 || mark == 44) {
+        let f = digits(&s, h.next +% 1);
+        if f.count == 0 || f.count > 9 {
+            return lost(if f.count == 0 { h.next } else { h.next +% 10 });
+        }
+        return told(&s, h, billionths(f), f.count, f.next);
+    }
+    told(&s, h, 0, 0, h.next)
+}
+
+/// The rest of a time from `next` on: `AM` or `PM`, and an offset.
+fn told(s: &[u8], h: Hands, fraction: i64, count: usize, next: usize) -> Told
+    ensures result.found && result.real ==> 0 <= result.nano && result.nano <= 86400000000000
+    ensures -90000 <= result.offset && result.offset <= 90000
+{
+    let p: usize = past_spaces(&s, next);
+    let half: u8 = half_at(&s, p);
+    // The byte after `p` is a point in `p.m.` alone.
+    let width: usize = if at(&s, p +% 1) == 46 { 4 } else { 2 };
+    let z = zone(&s, if half == 0 { next } else { p +% width });
+    if z.broken {
+        return lost(z.next);
+    }
+    let n: i64 = nanos(h, full_hour(h.hour, half), fraction);
+    Told {
+        found: true,
+        real: z.real && n >= 0,
+        nano: n,
+        digits: count,
+        zoned: z.zoned,
+        offset: z.offset,
+        next: z.next,
+    }
+}

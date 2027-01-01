@@ -1,0 +1,600 @@
+use ml_charts_effects::{Effects, coefficients, effect_options};
+use ml_charts_page::tell;
+use ml_charts_record::{record_codes, record_numbers};
+use ml_cox_stage::{Study, study};
+use ml_draw::{exponential, normal, uniform};
+use ml_matrix::Matrix;
+use ml_plot_theme::{Theme, column, greyscale, page, talk};
+use ml_random::{Rng, seeded};
+use ml_survival_baseline::{Expected, expected, expected_options};
+use ml_survival_causes::{Risks, risks};
+use ml_survival_chart_curves::{Shown, SurvivalChart, survival, survival_chart, survival_on};
+use ml_survival_chart_incidence::{by_cause, by_group, causes_on, incidence_chart};
+use ml_survival_chart_parts::{Trace, clock, draw_traces, time_axis};
+use ml_survival_chart_residuals::{
+    deviances,
+    deviances_on,
+    ratio_over_time,
+    ratio_over_time_on,
+    residual_chart,
+    shape_of_predictor,
+};
+use ml_survival_cox::{Cox, cox, cox_options};
+use ml_survival_curve::{curve_options, curves};
+use ml_survival_incidence::{incidence_options, incidences};
+use ml_survival_residuals::schoenfeld;
+use ml_survival_sample::{Sample, sample};
+use ml_vec::{copied, extend, filled, push};
+
+/// Rows of several groups. A row of group `g` has the event at a rate of `0.05 * factor^g` in a month, and
+/// is cut off at a time up to `longest`, spread evenly from half of it on.
+struct Trial {
+    sample: Sample,
+    codes: Vec<usize>,
+}
+
+fn trial(n: usize, groups: usize, factor: f64, longest: f64, seed: u64) -> Result<Trial, Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut times: Vec<f64> = vec_new();
+    let mut seen: Vec<bool> = vec_new();
+    let mut codes: Vec<usize> = vec_new();
+    let mut rate = 0.05;
+    for k in 0..groups {
+        for _i in 0..n {
+            let e = exponential(&mut g);
+            let u = uniform(&mut g);
+            let t = e / rate;
+            let c = longest * (0.5 + 0.5 * u);
+            push(&mut times, if t <= c { t } else { c })?;
+            push(&mut seen, t <= c)?;
+            push(&mut codes, k)?;
+        }
+        rate = rate * factor;
+    }
+    Ok(Trial { sample: sample(times, seen), codes: codes })
+}
+
+fn whole_numbers(seen: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..seen.len() {
+        push(&mut out, if seen[i] { 1 } else { 0 })?;
+    }
+    Ok(out)
+}
+
+fn record(b: &mut Buffer, s: &Sample, codes: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    record_numbers(&mut b, "times", &s.times);
+    let seen = whole_numbers(&s.seen)?;
+    record_codes(&mut b, "seen", &seen);
+    record_codes(&mut b, "groups", &codes);
+    record_numbers(&mut b, "entries", &s.entries);
+    record_numbers(&mut b, "weights", &s.weights);
+    Ok(())
+}
+
+fn names_of(count: usize) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for k in 0..count {
+        let name = match k {
+            0 => copied(b"Usual care")?,
+            1 => copied(b"Treatment")?,
+            2 => copied(b"Both, with a longer name")?,
+            3 => copied(b"\\it{hsp104}\\Delta")?,
+            4 => copied(b"Dose 5 mg")?,
+            _ => copied(b"Dose 10 mg")?,
+        };
+        push(&mut out, name)?;
+    }
+    Ok(out)
+}
+
+fn two(a: &[u8], b: &[u8]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let x = copied(&a)?;
+    let y = copied(&b)?;
+    push(&mut out, x)?;
+    push(&mut out, y)?;
+    Ok(out)
+}
+
+fn trial_figure(
+    n: usize,
+    groups: usize,
+    factor: f64,
+    seed: u64,
+    o: SurvivalChart,
+    b: &mut Buffer,
+) -> Result<Figure, Error>
+    uses alloc
+{
+    let t = trial(n, groups, factor, 36.0, seed)?;
+    let names = names_of(groups)?;
+    record(&mut b, &t.sample, &t.codes)?;
+    survival(&t.sample, &t.codes, &names, "Time (months)", o)
+}
+
+fn single(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let t = trial(60, 1, 1.0, 36.0, 3)?;
+    let mut o = survival_chart();
+    o.shown = Shown::Hazard;
+    record(&mut b, &t.sample, &t.codes)?;
+    let none: Vec<usize> = vec_new();
+    let nobody: Vec<Vec<u8>> = vec_new();
+    survival(&t.sample, &none, &nobody, "Time (months)", o)
+}
+
+/// Late entry and weights that are not whole.
+fn weighted(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut t = trial(80, 2, 0.5, 36.0, 5)?;
+    let mut g = seeded(6);
+    for i in 0..t.sample.times.len() {
+        let u = uniform(&mut g);
+        let v = uniform(&mut g);
+        let end = if i < t.sample.times.len() { t.sample.times[i] } else { 0.0 };
+        push(&mut t.sample.entries, if u < 0.6 { 0.0 } else { end * v * 0.8 })?;
+        push(&mut t.sample.weights, 0.5 + f64_floor(u * 16.0) / 8.0)?;
+    }
+    let names = names_of(2)?;
+    let mut o = survival_chart();
+    o.shown = Shown::Events;
+    o.curves.robust = true;
+    record(&mut b, &t.sample, &t.codes)?;
+    survival(&t.sample, &t.codes, &names, "Time (months)", o)
+}
+
+/// Rows of two groups with two causes. The first comes at the rate `a` or `b` in a group, the second at
+/// 0.03.
+struct Causes {
+    risks: Risks,
+    codes: Vec<usize>,
+}
+
+fn causes(n: usize, a: f64, b: f64, seed: u64) -> Result<Causes, Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut times: Vec<f64> = vec_new();
+    let mut which: Vec<usize> = vec_new();
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..n {
+        let own = if i % 2 == 0 { a } else { b };
+        let first = exponential(&mut g);
+        let second = exponential(&mut g);
+        let u = uniform(&mut g);
+        let x = first / own;
+        let y = second / 0.03;
+        let c = 24.0 + 24.0 * u;
+        let t = if x < y { x } else { y };
+        push(&mut times, if t <= c { t } else { c })?;
+        push(&mut which, if t > c { 0 } else if x < y { 1 } else { 2 })?;
+        push(&mut codes, i % 2)?;
+    }
+    Ok(Causes { risks: risks(times, which), codes: codes })
+}
+
+fn record_risks(b: &mut Buffer, r: &Risks, codes: &[usize])
+    uses alloc
+{
+    record_numbers(&mut b, "times", &r.times);
+    record_codes(&mut b, "causes", &r.causes);
+    record_codes(&mut b, "groups", &codes);
+}
+
+/// A study with a number that acts on the hazard in a curve, a treatment whose effect fades, and its fit.
+struct Fitted {
+    study: Study,
+    fit: Cox,
+}
+
+fn regression(n: usize, seed: u64, with_number: bool) -> Result<Fitted, Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut times: Vec<f64> = vec_new();
+    let mut seen: Vec<bool> = vec_new();
+    let mut data: Vec<f64> = vec_new();
+    for i in 0..n {
+        let x = normal(&mut g);
+        let e = exponential(&mut g);
+        let u = uniform(&mut g);
+        let own = if i % 2 == 0 { 0.0 } else { 1.0 };
+        // The treatment multiplies the hazard by 0.25 up to the month 8, and by 1 later.
+        let base = 0.05 * ml_exp::exp(0.5 * x * x - 0.5);
+        let early = if own > 0.0 { 0.25 * base } else { base };
+        let t = if e <= 8.0 * early { e / early } else { 8.0 + (e - 8.0 * early) / base };
+        let c = 12.0 + 24.0 * u;
+        push(&mut times, if t <= c { t } else { c })?;
+        push(&mut seen, t <= c)?;
+        push(&mut data, own)?;
+        if with_number {
+            push(&mut data, x)?;
+        }
+    }
+    let design = Matrix { rows: n, cols: if with_number { 2 } else { 1 }, data: data };
+    let s = study(design, sample(times, seen));
+    let o = cox_options();
+    let f = cox(&s, &o)?;
+    Ok(Fitted { study: s, fit: f })
+}
+
+fn first_of(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[0] } else { 0.0 / 0.0 }
+}
+
+fn trace_of_model(e: &Expected, name: &[u8]) -> Result<Trace, Error>
+    uses alloc
+{
+    Ok(
+        Trace {
+            name: copied(&name)?,
+            times: copied(&e.times)?,
+            value: copied(&e.survival)?,
+            low: copied(&e.low)?,
+            high: copied(&e.high)?,
+            start: 1.0,
+            until: e.until,
+            cut: vec_new(),
+        },
+    )
+}
+
+fn record_expected(b: &mut Buffer, i: usize, e: &Expected)
+    uses alloc
+{
+    if i == 0 {
+        record_numbers(&mut b, "times0", &e.times);
+        record_numbers(&mut b, "value0", &e.survival);
+        record_numbers(&mut b, "low0", &e.low);
+        record_numbers(&mut b, "high0", &e.high);
+    } else {
+        record_numbers(&mut b, "times1", &e.times);
+        record_numbers(&mut b, "value1", &e.survival);
+        record_numbers(&mut b, "low1", &e.low);
+        record_numbers(&mut b, "high1", &e.high);
+    }
+}
+
+fn expected_traces(es: &[Expected], names: &[Vec<u8>], b: &mut Buffer) -> Result<Vec<Trace>, Error>
+    uses alloc
+{
+    let mut out: Vec<Trace> = vec_new();
+    for i in 0..es.len() {
+        if i < names.len() {
+            record_expected(&mut b, i, &es[i]);
+            let t = trace_of_model(&es[i], &names[i])?;
+            push(&mut out, t)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The survival that a model expects with and without the treatment.
+fn of_model(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let r = regression(300, 7, true)?;
+    let mut data: Vec<f64> = vec_new();
+    let rows: [f64; 4] = [0.0, 0.5, 1.0, 0.5];
+    extend(&mut data, &rows)?;
+    let xs = Matrix { rows: 2, cols: 2, data: data };
+    let es = expected(&r.study, &r.fit, &xs, expected_options())?;
+    let names = names_of(2)?;
+    let ts = expected_traces(&es, &names, &mut b)?;
+    let mut end = 0.0;
+    for i in 0..ts.len() {
+        end = ts[i].until;
+    }
+    let mut f = Figure::new(column());
+    let c = clock(end, 0.0, 0.0)?;
+    time_axis(&mut f, &c, "Time (months)");
+    f.y_label("Survival expected by the model");
+    f.y_range(0.0, 1.0);
+    draw_traces(&mut f, &ts, true, false)?;
+    tell(&mut f, "Survival for the number 0.5 with and without the treatment.");
+    Ok(f)
+}
+
+/// The column `j` of a matrix.
+fn column_of(m: &Matrix, j: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..m.data.len() {
+        if m.cols > 0 && i % m.cols == j {
+            push(&mut out, m.data[i])?;
+        }
+    }
+    Ok(out)
+}
+
+fn fading(o: Theme, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let r = regression(400, 8, true)?;
+    let s = schoenfeld(&r.study, &r.fit)?;
+    let mut c = residual_chart();
+    c.theme = o;
+    let scaled = column_of(&s.scaled, 0)?;
+    let own: [f64; 1] = [first_of(&r.fit.coefficients)];
+    record_numbers(&mut b, "x", &s.times);
+    record_numbers(&mut b, "y", &scaled);
+    record_numbers(&mut b, "level", &own);
+    ratio_over_time(
+        &s.times,
+        &scaled,
+        first_of(&r.fit.coefficients),
+        "treatment",
+        "Time (months)",
+        c,
+    )
+}
+
+/// Martingale residuals of a model without the number, over it.
+fn shape(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let with = regression(400, 9, true)?;
+    let without = regression(400, 9, false)?;
+    let x = column_of(&with.study.design, 1)?;
+    let none: [f64; 1] = [0.0];
+    record_numbers(&mut b, "x", &x);
+    record_numbers(&mut b, "y", &without.fit.martingale);
+    record_numbers(&mut b, "level", &none);
+    shape_of_predictor(&x, &without.fit.martingale, "Number (standard units)", residual_chart())
+}
+
+/// Four panels of one page.
+fn sheet() -> Result<Figure, Error>
+    uses alloc
+{
+    let mut f = Figure::new(page());
+    f.panels(2, 2);
+    f.letters();
+    f.panel(0, 0);
+    let t = trial(100, 2, 0.5, 36.0, 10)?;
+    let names = names_of(2)?;
+    let cs = curves(&t.sample, &t.codes, 2, curve_options())?;
+    let mut o = survival_chart();
+    survival_on(&mut f, &cs, &names, "Time (months)", o)?;
+    f.panel(0, 1);
+    o.shown = Shown::Hazard;
+    survival_on(&mut f, &cs, &names, "Time (months)", o)?;
+    f.panel(1, 0);
+    let c = causes(200, 0.03, 0.02, 11)?;
+    let i = incidences(&c.risks, 2, incidence_options())?;
+    let events = two(b"Relapse", b"Death")?;
+    causes_on(&mut f, &i, &events, "Time (months)", incidence_chart())?;
+    f.panel(1, 1);
+    let r = regression(200, 12, true)?;
+    let mut small = residual_chart();
+    small.stated = false;
+    deviances_on(&mut f, &r.fit.linear, &r.fit.deviances, &r.study.sample.seen, small)?;
+    Ok(f)
+}
+
+pub fn figure(n: usize, inputs: &mut Buffer) -> Result<Figure, Error> {
+    let mut b = Buffer::new();
+    b.text("figure ");
+    b.uint(n as u64);
+    b.byte(10);
+    let head = b.finish()?;
+    inputs.text(&head);
+    let mut o = survival_chart();
+    match n {
+        0 => trial_figure(120, 2, 0.5, 1, o, &mut inputs),
+        1 => {
+            o.theme = page();
+            o.every = 3.0;
+            trial_figure(1200, 3, 0.6, 2, o, &mut inputs)
+        }
+        2 => single(&mut inputs),
+        3 => weighted(&mut inputs),
+        4 => {
+            let c = causes(300, 0.04, 0.02, 13)?;
+            let events = two(b"Relapse", b"Death without relapse")?;
+            record_risks(&mut inputs, &c.risks, &c.codes);
+            by_cause(&c.risks, &events, "Time (months)", incidence_chart())
+        }
+        5 => {
+            let c = causes(400, 0.04, 0.02, 14)?;
+            let names = names_of(2)?;
+            record_risks(&mut inputs, &c.risks, &c.codes);
+            by_group(&c.risks, &c.codes, &names, 1, "relapse", "Time (months)", incidence_chart())
+        }
+        6 => {
+            let c = causes(400, 0.002, 0.004, 15)?;
+            let names = names_of(2)?;
+            let mut w = incidence_chart();
+            w.whole = false;
+            record_risks(&mut inputs, &c.risks, &c.codes);
+            by_group(&c.risks, &c.codes, &names, 1, "infection", "Time (months)", w)
+        }
+        7 => of_model(&mut inputs),
+        8 => fading(column(), &mut inputs),
+        9 => shape(&mut inputs),
+        10 => {
+            let r = regression(300, 16, true)?;
+            let none: [f64; 1] = [0.0];
+            let seen = whole_numbers(&r.study.sample.seen)?;
+            record_numbers(&mut inputs, "x", &r.fit.linear);
+            record_numbers(&mut inputs, "y", &r.fit.deviances);
+            record_numbers(&mut inputs, "level", &none);
+            record_codes(&mut inputs, "seen", &seen);
+            deviances(&r.fit.linear, &r.fit.deviances, &r.study.sample.seen, residual_chart())
+        }
+        11 => {
+            o.theme = greyscale(column());
+            trial_figure(80, 3, 0.5, 17, o, &mut inputs)
+        }
+        12 => {
+            o.band = false;
+            trial_figure(40, 6, 0.7, 18, o, &mut inputs)
+        }
+        13 => {
+            o.theme = talk();
+            trial_figure(150, 2, 0.6, 19, o, &mut inputs)
+        }
+        14 => sheet(),
+        15 => forest(few_terms()?, &mut inputs),
+        _ => forest(many_terms()?, &mut inputs),
+    }
+}
+
+/// A fit with the names of its columns.
+struct Named {
+    fit: Cox,
+    names: Vec<Vec<u8>>,
+}
+
+fn add_name(names: &mut Vec<Vec<u8>>, name: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let own = copied(&name)?;
+    push(&mut names, own)
+}
+
+/// Rows with normal columns of which every second is 0 or 1, and a hazard of 0.05 times `exp` of the
+/// sum of the columns times `b`. With `spared` a last column of 0 and 1 marks rows that never have
+/// the event.
+fn many_columns(n: usize, b: &[f64], spared: bool, seed: u64) -> Result<Study, Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut times: Vec<f64> = vec_new();
+    let mut seen: Vec<bool> = vec_new();
+    let mut data: Vec<f64> = vec_new();
+    for i in 0..n {
+        let mut u = 0.0;
+        for j in 0..b.len() {
+            let z = normal(&mut g);
+            let x = if j % 2 == 1 { z } else if z > 0.0 { 1.0 } else { 0.0 };
+            push(&mut data, x)?;
+            u = u + x * b[j];
+        }
+        let safe = spared && i % 6 == 0;
+        if spared {
+            push(&mut data, if safe { 1.0 } else { 0.0 })?;
+        }
+        let e = exponential(&mut g);
+        let v = uniform(&mut g);
+        let t = e / (0.05 * ml_exp::exp(u));
+        let c = 12.0 + 24.0 * v;
+        let own = t <= c && !safe;
+        push(&mut times, if own { t } else { c })?;
+        push(&mut seen, own)?;
+    }
+    let cols = if spared { b.len() +% 1 } else { b.len() };
+    Ok(study(Matrix { rows: n, cols: cols, data: data }, sample(times, seen)))
+}
+
+/// Three terms and one that marks rows without an event.
+fn few_terms() -> Result<Named, Error>
+    uses alloc
+{
+    let b: [f64; 3] = [-0.7, 0.35, 0.1];
+    let s = many_columns(240, &b, true, 31)?;
+    let o = cox_options();
+    let f = cox(&s, &o)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    add_name(&mut names, "Treatment")?;
+    add_name(&mut names, "Age (10 years)")?;
+    add_name(&mut names, "Male")?;
+    add_name(&mut names, "Vaccinated")?;
+    Ok(Named { fit: f, names: names })
+}
+
+fn many_terms() -> Result<Named, Error>
+    uses alloc
+{
+    let mut b: Vec<f64> = vec_new();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for j in 0..20usize {
+        push(&mut b, 0.09 * (j as% f64 - 9.0))?;
+        let mut t = Buffer::new();
+        t.text("Term ");
+        t.uint(j as u64 +% 1);
+        let name = t.finish()?;
+        push(&mut names, name)?;
+    }
+    let s = many_columns(500, &b, false, 32)?;
+    let o = cox_options();
+    let f = cox(&s, &o)?;
+    Ok(Named { fit: f, names: names })
+}
+
+/// The hazard ratios of a fit. A coefficient without a standard error has no interval.
+fn forest(m: Named, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let own = copied(&m.fit.coefficients)?;
+    let errors = copied(&m.fit.errors)?;
+    record_numbers(&mut b, "coefficients", &own);
+    record_numbers(&mut b, "errors", &errors);
+    let mut e = Effects { names: vec_new(), values: vec_new(), low: vec_new(), high: vec_new() };
+    for j in 0..own.len() {
+        if j < own.len() && j < errors.len() && j < m.names.len() {
+            add_name(&mut e.names, &m.names[j])?;
+            let half = 1.959963984540054 * errors[j];
+            push(&mut e.values, ml_exp::exp(own[j]))?;
+            push(&mut e.low, ml_exp::exp(own[j] - half))?;
+            push(&mut e.high, ml_exp::exp(own[j] + half))?;
+        }
+    }
+    let mut o = effect_options();
+    o.ratios = true;
+    coefficients(&e, "Hazard ratio (95% interval)", o)
+}
+
+/// A page between a small column and a slide, with type to match.
+fn random_theme(g: &mut Rng) -> Theme {
+    let u = uniform(&mut g);
+    let v = uniform(&mut g);
+    let w = uniform(&mut g);
+    let mut t = column();
+    t.width = 170.0 + 430.0 * u;
+    t.height = 170.0 + 250.0 * v;
+    if w < 0.3 {
+        t.size = 10.0;
+        t.small = 9.0;
+    }
+    t
+}
+
+pub fn random_figure(n: usize, inputs: &mut Buffer) -> Result<Figure, Error> {
+    let mut g = seeded(5000 +% n as% u64);
+    let theme = random_theme(&mut g);
+    let a = uniform(&mut g);
+    let c = uniform(&mut g);
+    let d = uniform(&mut g);
+    let mut b = Buffer::new();
+    b.text("figure ");
+    b.uint(n as u64);
+    b.byte(10);
+    let head = b.finish()?;
+    inputs.text(&head);
+    let groups: usize = 1 +% (a * 5.0) as% usize;
+    let mut t = trial(5 +% (c * 40.0) as% usize, groups, 0.7, 10.0 + 200.0 * d, n as% u64)?;
+    // Weights up to a million make the numbers under the axis wide.
+    let e = uniform(&mut g);
+    let size = f64_floor(ml_exp::exp(10.0 * e));
+    t.sample.weights = filled(t.sample.times.len(), size)?;
+    let names = names_of(groups)?;
+    let mut o = survival_chart();
+    o.theme = theme;
+    record(&mut inputs, &t.sample, &t.codes)?;
+    survival(&t.sample, &t.codes, &names, "Time (days)", o)
+}

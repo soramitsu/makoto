@@ -25,16 +25,16 @@ argument. Its saved observations cover twelve expressions, eight guarded
 control stack (GCS) profiles, and two independent event templates.
 The test checks two altered transcripts and 32 refusals.
 
-To run the solver, use a Python 3.12 environment with the
-[Sail execution dependencies](../grouped-arm64.md#sail-execution).
+The solver runs need Z3 5.5.0 and a Kamotsu built from this checkout, or
+`BODY_EXECUTION` with an executable of [body_execution](../body_execution/README.md).
 The second command needs the original pinned source and compressed
 model. The [synthetic schedule](fixtures/schedule.json) exercises all
 five routines without the correspondence archive.
 
 ```sh
-PYTHON="$py" sh "$d/branch_operands.sh" --controls
+sh "$d/branch_operands.sh" --controls
 MAKOTO_TEST_SAIL_SOURCE="$new/instrs64.sail" MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" \
-    PYTHON="$py" sh "$d/branch_terms/test.sh"
+    sh "$d/branch_terms/test.sh"
 ```
 
 ## Evidence and limits
@@ -45,7 +45,7 @@ MAKOTO_TEST_SAIL_SOURCE="$new/instrs64.sail" MAKOTO_TEST_SAIL_SNAPSHOT="$snapsho
   checks all ten definition digests and the sorted request inventory
   before issuing mutations. The regenerated model path supplies its own
   already extracted pairs and uses only the unmodified requests.
-* [execute_bodies](../execute_bodies.py) remains the independent symbolic
+* [body_execution](../body_execution/README.md) is the independent symbolic
   execution and Z3 binding. It records unsimplified expression trees and
   the shared solver nodes of each path. [program](src/program.mkt) checks
   the use of PC, register replies, Boolean inputs, bit widths and masks.

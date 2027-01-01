@@ -30,7 +30,7 @@ cp "$image" "$temp/program"
 cp "$core" "$temp/core"
 mkdir -p "$out"
 out=$(CDPATH='' cd -- "$out" && pwd)
-"${PYTHON:-python3}" -B "$here/core_verify.py" --core "$temp/core" --object "$temp/program" \
+bash "$here/core_verify.sh" --core "$temp/core" --object "$temp/program" \
     --only payload::read_word --output "$out/dependency"
 for package in image core_tables length_read; do
     mkdir "$temp/$package"

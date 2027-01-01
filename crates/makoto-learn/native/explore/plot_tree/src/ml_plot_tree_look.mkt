@@ -1,0 +1,197 @@
+use ml_diagram::{has_room, inside};
+use ml_diagram_block::{Room, fitted, write_fitted};
+use ml_diagram_ink::{branch, on_color, shade, shades};
+use ml_diagram_key::{color_bar, legend, title};
+use ml_diagram_text::small_type;
+use ml_geometry::{level, point, quarter};
+use ml_label::Anchor;
+use ml_plot_theme::column;
+use ml_plot_tree::{at, index, kids_of};
+use ml_vec::{copied, push};
+
+pub fn tree_options() -> TreeOptions {
+    TreeOptions {
+        theme: column(),
+        markup: false,
+        numbers: false,
+        digits: 3,
+        least: 0.7,
+        map: Map::Lagoon,
+        around: 0.0 / 0.0,
+        tiling: Tiling::Squarified,
+        strips: Strips::Auto,
+        equal: false,
+        way: Way::Across,
+        form: Form::Auto,
+    }
+}
+
+pub fn has_kids(p: &Plan, node: usize) -> bool {
+    let k = kids_of(&p, node);
+    k.first < k.end
+}
+
+pub fn paint(t: &Tree, p: &Plan, o: &TreeOptions) -> Result<Paint, Error> {
+    if t.values.len() > 0 {
+        let light_first = match o.map {
+            Map::BlueRed => false,
+            Map::PurpleGreen => false,
+            Map::Cycle => false,
+            _ => true,
+        };
+        let own = shades(&o.theme, o.map, &t.values, o.around, light_first)?;
+        return Ok(Paint { shades: Some(own), apart: false });
+    }
+    Ok(Paint { shades: None, apart: p.deepest >= 2 })
+}
+
+pub fn node_color(c: &Paint, t: &Tree, p: &Plan, theme: &Theme, node: usize) -> Rgba {
+    match c.shades {
+        Some(s) => {
+            return shade(&s, if node < t.values.len() { t.values[node] } else { 0.0 / 0.0 });
+        }
+        None => {}
+    }
+    if node == 0 {
+        return ml_diagram_ink::tinted(&theme, theme.quiet, 0.35);
+    }
+    if !c.apart {
+        return branch(&theme, 0, 0);
+    }
+    branch(&theme, index(&p.branches, node), index(&p.depths, node) -% 1)
+}
+
+pub fn explained(c: &Paint, p: &Plan, theme: &Theme) -> bool {
+    if !c.apart {
+        return false;
+    }
+    let k = kids_of(&p, 0);
+    let n = k.end - k.first;
+    let mut grown: usize = 0;
+    for i in 0..p.kids.len() {
+        if i >= k.first && i < k.end && has_kids(&p, p.kids[i]) {
+            grown = grown +% 1;
+        }
+    }
+    grown >= 2 && n <= theme.count
+}
+
+pub fn stage(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    t: &Tree,
+    p: &Plan,
+    heading: &[u8],
+    what: &[u8],
+    o: &TreeOptions,
+    keyed: bool,
+) -> Result<Stage, Error> {
+    let own = paint(&t, &p, &o)?;
+    let mut area = title(&mut s, &fonts, inside(&o.theme), &heading)?;
+    match own.shades {
+        Some(c) => {
+            area = color_bar(&mut s, &fonts, area, &c, &what)?;
+        }
+        None => {
+            if keyed && explained(&own, &p, &o.theme) {
+                area = branch_key(&mut s, &fonts, area, &t, &p, &own, &o)?;
+            }
+        }
+    }
+    if !has_room(area) {
+        return Err(Error::Limit);
+    }
+    Ok(Stage { area: area, paint: own })
+}
+
+/// The legend of the parts of the whole, in the order of the diagram.
+fn branch_key(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    area: Rect,
+    t: &Tree,
+    p: &Plan,
+    c: &Paint,
+    o: &TreeOptions,
+) -> Result<Rect, Error>
+    uses alloc
+{
+    let k = kids_of(&p, 0);
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut colors: Vec<Rgba> = vec_new();
+    for i in 0..p.kids.len() {
+        if i >= k.first && i < k.end {
+            let node = p.kids[i];
+            if node < t.names.len() {
+                push(&mut names, copied(&t.names[node])?)?;
+                push(&mut colors, node_color(&c, &t, &p, &o.theme, node))?;
+            }
+        }
+    }
+    legend(&mut s, &fonts, area, small_type(&fonts, &o.theme, o.markup), &names, &colors)
+}
+
+pub fn cell_name(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    owner: usize,
+    number: f64,
+    r: Rect,
+    under: Rgba,
+    seat: Seat,
+    o: &TreeOptions,
+) -> Result<(), Error> {
+    let wide = r.right - r.left;
+    let high = r.top - r.bottom;
+    let flat = Room::Cell(wide, high);
+    let corner = match seat {
+        Seat::Corner => true,
+        Seat::Side => false,
+    };
+    let rooms = [flat, if high > wide { Room::Cell(high, wide) } else { flat }];
+    let mut b = fitted(
+        &fonts,
+        ty,
+        &name,
+        number,
+        o.digits,
+        &rooms[0..if corner { 1 } else { 2 }],
+        0.35,
+        4,
+        o.least,
+    )?;
+    if corner && b.lines.len() == 0 && high > wide {
+        b = fitted(&fonts, ty, &name, number, o.digits, &rooms[1..2], 0.35, 4, o.least)?;
+        b.room = 1;
+    }
+    let pad = 0.35 * b.size;
+    let ink = on_color(&s.theme, under);
+    let x = 0.5 * (r.left + r.right);
+    let y = 0.5 * (r.bottom + r.top);
+    let mut at = point(r.left + pad, if corner { r.top - pad } else { y + 0.5 * b.tall });
+    let mut turn = level();
+    let mut side = Anchor::Left;
+    if b.room == 1 {
+        // Upward the upper edge of the block is at its left.
+        at = if corner { point(r.left + pad, r.top - pad) } else { point(x - 0.5 * b.tall, y) };
+        turn = quarter(1);
+        side = if corner { Anchor::Right } else { Anchor::Center };
+    }
+    write_fitted(&mut s, &b, owner, at, turn, side, ink, ty.size, &name, number)
+}
+
+pub fn unit_of(t: &Tree, p: &Plan) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..t.sizes.len() {
+        if !has_kids(&p, i) && t.sizes[i] > most {
+            most = t.sizes[i];
+        }
+    }
+    most
+}
+
+pub fn size_of(t: &Tree, p: &Plan, unit: f64, node: usize) -> f64 {
+    if has_kids(&p, node) { at(&p.totals, node) * unit } else { at(&t.sizes, node) }
+}

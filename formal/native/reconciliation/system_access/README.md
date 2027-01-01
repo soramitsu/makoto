@@ -3,7 +3,7 @@
 The [system-access checker](src/main.mkt) reads the permission cases
 from Sail and resolves the corresponding C through the
 [statement parser](../helper_syntax/src/main.mkt). The
-[packet runner](../operand_proofs.py) supplies the original helper
+[packet runner](../operand_proofs.sh) supplies the original helper
 bodies, derived statements and pinned model to the following commands.
 
 * `inspect` pairs all 32 arms, including failed guards, cleanup labels,
@@ -28,5 +28,5 @@ Lean source are checked against digests from the earlier independent
 enumerator and writer. It exercises 25 rejection controls.
 For the pinned model and request evidence use
 [`check_inner system`](../inner-paths.md#reproduction), which calls
-`operand_proofs.py --run-system`. The [evidence notes](../inner-system.md)
+`operand_proofs.sh --run-system`. The [evidence notes](../inner-system.md)
 describe the scope of that replay and its remaining assumptions.

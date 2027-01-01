@@ -1,0 +1,75 @@
+// Parse decimal texts out of a larger buffer and write each amount back, once
+// with room to spare and once into four bytes.
+// packages: iroha_primitives
+// plain: quantity biguint
+mod probe;
+use quantity::Quantity;
+use std::bytes::equal;
+
+// Whether the start of the buffer holds the text and the rest its old bytes.
+fn written(buffer: &[u8], text: &[u8], filler: u8) -> bool {
+    if buffer.len() < text.len() || !equal(&buffer[0..text.len()], &text) { return false; }
+    for i in text.len()..buffer.len() { if buffer[i] != filler { return false; } }
+    true
+}
+
+fn wide(q: Quantity, text: &[u8]) -> bool {
+    let mut out = [165u8; 156];
+    let size = quantity::write_decimal(q, &mut out);
+    size == Some(text.len()) && written(&out, &text, 165)
+}
+
+fn narrow(q: Quantity, text: &[u8]) -> bool {
+    let mut out = [90u8; 4];
+    let size = quantity::write_decimal(q, &mut out);
+    if text.len() > 4 { return size == None && written(&out, b"", 90); }
+    size == Some(text.len()) && written(&out, &text, 90)
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(16777216);
+    let mut accepted = probe::calls();
+    let mut refused = probe::calls();
+    let mut fits = probe::calls();
+    let mut short = probe::calls();
+    while probe::more(&cases) {
+        let start = probe::number(&mut cases) as usize;
+        let end = probe::number(&mut cases) as usize;
+        let data = probe::octets(&mut cases);
+        let scale = probe::optional(&mut cases);
+        match scale {
+            None => {
+                if probe::complete(&cases) {
+                    let found = quantity::parse_decimal(&data, start, end);
+                    probe::record(&mut refused, found == None);
+                }
+            }
+            Some(places) => {
+                let magnitude = probe::octets(&mut cases);
+                let text = probe::octets(&mut cases);
+                if magnitude.len() != 64 { probe::refuse(&mut cases); }
+                if probe::complete(&cases) {
+                    let found = quantity::parse_decimal(&data, start, end);
+                    match found {
+                        Some(q) => {
+                            let same = q.scale as u64 == places && equal(&q.magnitude, &magnitude);
+                            probe::record(&mut accepted, same);
+                            probe::record(&mut fits, wide(q, &text));
+                            if text.len() <= 4 {
+                                probe::record(&mut fits, narrow(q, &text));
+                            } else {
+                                probe::record(&mut short, narrow(q, &text));
+                            }
+                        }
+                        None => { probe::record(&mut accepted, false); }
+                    }
+                }
+            }
+        }
+    }
+    let a = probe::plain_report(&accepted, b"quantity::parse_decimal accepting");
+    let b = probe::plain_report(&refused, b"quantity::parse_decimal refusing");
+    let c = probe::plain_report(&fits, b"quantity::write_decimal with room");
+    let d = probe::plain_report(&short, b"quantity::write_decimal without room");
+    probe::status(&cases, a && b && c && d)
+}

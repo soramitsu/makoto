@@ -1,0 +1,194 @@
+use ml_diagram_curve::on_clock;
+use ml_geometry::point;
+use ml_plot_tree::{at, index};
+use ml_plot_tree_tidy::{extent, tidy};
+use ml_real::{INFINITY, TAU, max, min};
+use ml_vec::{filled, push};
+
+fn put(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+pub fn boxes(p: &Plan, area: Rect, wides: &[f64], high: f64, gap: f64, across: bool) -> Result<
+    Option<Spread>,
+    Error,
+> {
+    let n = p.totals.len();
+    let mut halves = filled(n, 0.5 * high)?;
+    if !across {
+        for i in 0..n {
+            put(&mut halves, i, 0.5 * at(&wides, i));
+        }
+    }
+    let one: [f64; 1] = [gap];
+    let two: [f64; 1] = [2.0 * gap];
+    let mut places = tidy(&p, &halves, &one, &two)?;
+    let room = if across { area.top - area.bottom } else { area.right - area.left };
+    let e = extent(&places, &halves);
+    if !(e.high - e.low <= room) {
+        return Ok(None);
+    }
+    stretch(&mut places, min(2.5, room / max(e.high - e.low, 1e-3)));
+    let f = extent(&places, &halves);
+    let long = if across { area.right - area.left } else { area.top - area.bottom };
+    // Where each level begins, and the room between two levels.
+    let depth = p.deepest as% f64;
+    let mut begins = filled(p.deepest +% 1, 0.0)?;
+    let mut thick = high;
+    let mut free = min((long - (depth + 1.0) * high) / max(depth, 1.0), 5.0 * high);
+    if across {
+        let all = columns(&p, &wides, &mut begins)?;
+        free = min((long - all) / max(depth, 1.0), 5.0 * high);
+        thick = 0.0;
+        part(&mut begins, free);
+    }
+    if !(free >= 0.5 * high) {
+        return Ok(None);
+    }
+    let shift = 0.5 * (room - (f.high + f.low));
+    let mut points: Vec<Point> = vec_new();
+    for i in 0..n {
+        let d = index(&p.depths, i);
+        if across {
+            let x = area.left + at(&begins, d) + 0.5 * at(&wides, i);
+            push(&mut points, point(x, area.top - shift - at(&places, i)))?;
+        } else {
+            let y = area.top - 0.5 * high - (d as% f64) * (thick + free);
+            push(&mut points, point(area.left + shift + at(&places, i), y))?;
+        }
+    }
+    Ok(Some(Spread { points: points, turns: vec_new(), pitch: thick + free, near: gap }))
+}
+
+/// Leave the room `free` before every column but the first.
+fn part(begins: &mut [f64], free: f64) {
+    for d in 0..begins.len() {
+        begins[d] = begins[d] + (d as% f64) * free;
+    }
+}
+
+fn stretch(places: &mut [f64], f: f64) {
+    if f > 1.0 {
+        for i in 0..places.len() {
+            places[i] = places[i] * f;
+        }
+    }
+}
+
+/// Where the column of each level begins if they follow each other without a gap. Returns the width of all.
+fn columns(p: &Plan, wides: &[f64], begins: &mut [f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut most = filled(begins.len(), 0.0)?;
+    for i in 0..wides.len() {
+        let d = index(&p.depths, i);
+        let w = max(at(&most, d), wides[i]);
+        put(&mut most, d, w);
+    }
+    let mut sum: f64 = 0.0;
+    for d in 0..begins.len() {
+        begins[d] = sum;
+        sum += at(&most, d);
+    }
+    Ok(sum)
+}
+
+/// The distance of levels with which the names behind all levels have room, and at least six tenths of what it would be without
+/// names.
+fn pitch_for(long: f64, deepest: usize, after: &[f64]) -> f64 {
+    let mut pitch = long / max(deepest as% f64, 1.0);
+    let least = 0.6 * pitch;
+    for d in 0..after.len() {
+        if d > 0 {
+            pitch = min(pitch, (long - after[d]) / (d as% f64));
+        }
+    }
+    max(pitch, least)
+}
+
+pub fn dots(p: &Plan, area: Rect, before: f64, after: &[f64], widest: f64, across: bool) -> Result<
+    Spread,
+    Error,
+> {
+    let n = p.totals.len();
+    let none: [f64; 0] = [];
+    let one: [f64; 1] = [1.0];
+    let far: [f64; 1] = [1.6];
+    let places = tidy(&p, &none, &one, &far)?;
+    let e = extent(&places, &none);
+    let room = if across { area.top - area.bottom } else { area.right - area.left };
+    // The outer names need room for half their height.
+    let inner = max(room - 2.0 * widest, 0.5 * room);
+    let scale = min(inner / max(e.high - e.low, 1e-3), 6.0 * widest);
+    let long = (if across { area.right - area.left } else { area.top - area.bottom }) - before;
+    let pitch = pitch_for(long, p.deepest, &after);
+    let middle = 0.5 * (e.high + e.low);
+    let mut points: Vec<Point> = vec_new();
+    for i in 0..n {
+        let along = before + (index(&p.depths, i) as% f64) * pitch;
+        let side = scale * (at(&places, i) - middle);
+        if across {
+            push(&mut points, point(area.left + along, 0.5 * (area.bottom + area.top) - side))?;
+        } else {
+            push(&mut points, point(0.5 * (area.left + area.right) + side, area.top - along))?;
+        }
+    }
+    Ok(Spread { points: points, turns: vec_new(), pitch: pitch, near: scale })
+}
+
+/// Divide the distance of each level by the number of the level.
+fn shrink(gaps: &mut [f64]) {
+    for d in 0..gaps.len() {
+        if d > 0 {
+            gaps[d] = gaps[d] / (d as% f64);
+        }
+    }
+}
+
+/// The width of the widest level, with a gap behind its last node.
+fn girth(p: &Plan, places: &[f64], far: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut low = filled(p.deepest +% 1, INFINITY)?;
+    let mut high = filled(p.deepest +% 1, 0.0 - INFINITY)?;
+    for i in 0..places.len() {
+        let d = index(&p.depths, i);
+        let a = min(at(&low, d), places[i]);
+        let b = max(at(&high, d), places[i]);
+        put(&mut low, d, a);
+        put(&mut high, d, b);
+    }
+    let mut whole: f64 = 1e-3;
+    for d in 0..low.len() {
+        if d > 0 {
+            whole = max(whole, at(&high, d) - low[d] + at(&far, d));
+        }
+    }
+    Ok(whole)
+}
+
+pub fn rings(p: &Plan, middle: Point, r: f64, after: &[f64]) -> Result<Spread, Error> {
+    let n = p.totals.len();
+    let none: [f64; 0] = [];
+    let mut gaps = filled(p.deepest +% 1, 1.0)?;
+    let mut far = filled(p.deepest +% 1, 1.6)?;
+    shrink(&mut gaps);
+    shrink(&mut far);
+    let places = tidy(&p, &none, &gaps, &far)?;
+    let whole = girth(&p, &places, &far)?;
+    // The middle of the tree is opposite to the seam, which is at the top.
+    let e = extent(&places, &none);
+    let centre = 0.5 * (e.low + e.high);
+    let pitch = pitch_for(r, p.deepest, &after);
+    let mut points: Vec<Point> = vec_new();
+    let mut turns: Vec<f64> = vec_new();
+    for i in 0..n {
+        let u = 0.5 + (at(&places, i) - centre) / whole;
+        let d = index(&p.depths, i);
+        push(&mut turns, u)?;
+        push(&mut points, if d == 0 { middle } else { on_clock(middle, pitch * (d as% f64), u) })?;
+    }
+    Ok(Spread { points: points, turns: turns, pitch: pitch, near: TAU * pitch / whole })
+}

@@ -1,0 +1,125 @@
+use ml_neighbors_pairs::{pair_count, pair_index};
+use ml_real::INFINITY;
+use ml_vec::{filled, push};
+use ml_vector::all_finite;
+
+/// An edge from the row `other` outside the tree to its nearest row `inside`.
+#[derive(Copy)]
+struct Edge {
+    length: f64,
+    inside: usize,
+    other: usize,
+}
+
+fn low(e: Edge) -> usize {
+    if e.inside < e.other { e.inside } else { e.other }
+}
+
+fn high(e: Edge) -> usize {
+    if e.inside < e.other { e.other } else { e.inside }
+}
+
+/// Whether `a` comes before `b` in the order of the edges.
+fn before(a: Edge, b: Edge) -> bool {
+    if a.length != b.length {
+        return a.length < b.length;
+    }
+    if low(a) != low(b) {
+        return low(a) < low(b);
+    }
+    high(a) < high(b)
+}
+
+/// The distance between two different rows.
+fn between(condensed: &[f64], rows: usize, i: usize, j: usize) -> f64
+    requires i < rows && j < rows && rows <= 0x100000000
+{
+    if i == j {
+        return INFINITY;
+    }
+    let k = if i < j { pair_index(rows, i, j) } else { pair_index(rows, j, i) };
+    if k < condensed.len() { condensed[k] } else { INFINITY }
+}
+
+/// Offer each row outside the tree the way to the row `at`, which has joined it, and return the
+/// first of all edges that lead out of the tree.
+fn renew(
+    condensed: &[f64],
+    rows: usize,
+    at: usize,
+    joined: &[bool],
+    lengths: &mut [f64],
+    inside: &mut [usize],
+) -> Edge
+    requires at < rows && rows <= 0x100000000
+    requires joined.len() == rows && lengths.len() == rows && inside.len() == rows
+    ensures lengths.len() == old(lengths).len()
+    ensures inside.len() == old(inside).len()
+{
+    let mut best = Edge { length: INFINITY, inside: rows, other: rows };
+    for j in 0..rows
+        invariant lengths.len() == rows
+        invariant inside.len() == rows
+    {
+        if !joined[j] {
+            let offer = Edge { length: between(&condensed, rows, at, j), inside: at, other: j };
+            let own = Edge { length: lengths[j], inside: inside[j], other: j };
+            let e = if before(offer, own) { offer } else { own };
+            lengths[j] = e.length;
+            inside[j] = e.inside;
+            if before(e, best) {
+                best = e;
+            }
+        }
+    }
+    best
+}
+
+/// Grow the tree from row 0. `lengths` and `inside` hold the nearest way in for each row.
+fn grow(
+    condensed: &[f64],
+    rows: usize,
+    joined: &mut [bool],
+    lengths: &mut [f64],
+    inside: &mut [usize],
+) -> Result<Merges, Error>
+    uses alloc
+    requires rows >= 1 && rows <= 0x100000000
+    requires joined.len() == rows && lengths.len() == rows && inside.len() == rows
+{
+    let mut t = Merges { first: vec_new(), second: vec_new(), heights: vec_new() };
+    let mut at: usize = 0;
+    joined[0] = true;
+    for _s in 1..rows
+        invariant at < rows
+        invariant joined.len() == rows && lengths.len() == rows && inside.len() == rows
+    {
+        let e = renew(&condensed, rows, at, &joined, &mut lengths, &mut inside);
+        if e.other >= rows {
+            return Err(Error::Domain);
+        }
+        push(&mut t.first, low(e))?;
+        push(&mut t.second, high(e))?;
+        push(&mut t.heights, e.length)?;
+        at = e.other;
+        joined[at] = true;
+    }
+    Ok(t)
+}
+
+pub fn spanning(condensed: &[f64], rows: usize) -> Result<Merges, Error> {
+    if rows == 0 || !all_finite(&condensed) {
+        return Err(Error::Domain);
+    }
+    if rows > 0x100000000 {
+        return Err(Error::Limit);
+    }
+    if pair_count(rows) != Some(condensed.len()) {
+        return Err(Error::Shape);
+    }
+    let mut joined = filled(rows, false)?;
+    let mut lengths = filled(rows, INFINITY)?;
+    let mut inside = filled(rows, rows)?;
+    let t = grow(&condensed, rows, &mut joined, &mut lengths, &mut inside);
+    t
+}

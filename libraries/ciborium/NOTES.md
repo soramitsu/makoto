@@ -67,6 +67,15 @@ Encoding writes shortest form only. Each function writes at `out[at..]` and retu
   does.
 - Duplicate map keys are refused. Keys compare by decoded value, so without `canonical`,
   `0x01` and `0x18 0x01` are the same key, as with the gateway's `map_get`.
+- The duplicate check compares every pair of keys in a map, so its cost grows with the
+  square of the pair count, which `max_items` bounds. It steps over the values once per
+  block of 64 keys. Before 2026-12-31 it stepped over all earlier values for each key, so
+  one large value ahead of many small entries was read again for every one of them, at each
+  nesting level. A 42,301-byte attestation object took 0.95 s of CPU under the webauthn
+  backend policy, and now takes 0.02 s.
+  The pairs themselves remain quadratic: with `max_items` at 100,000, a map of 10,000
+  entries in 40,003 bytes takes 2.8 s of CPU in the self-hosted build (4.6 s before), so
+  keep `max_items` near the 64 and 256 that webauthn sets.
 - Error order: `item` validates well-formedness and the bounds over the whole item first,
   then checks every map in it for duplicate keys. `exact` then checks for trailing bytes.
   An item with both a duplicate key and a later malformation therefore reports the
@@ -149,9 +158,10 @@ Dropped contracts (weaker than first written):
 
 ## Conformance
 
-`conformance/reference.py` is an independent decoder and encoder written from RFC 8949 and
-the gateway's rules, using the standard library only. `conformance/compare.py` builds the
-Makoto driver in `conformance/` and compares every output line exactly:
+[model](conformance/model) is an independent decoder and encoder written in Makoto from
+RFC 8949 and the gateway's rules. [reference](conformance/reference) uses it to write
+the inputs and the lines that the [driver](conformance/src/main.mkt) must print.
+[compare.sh](conformance/compare.sh) compares them exactly:
 - decision and refusal reason;
 - end position;
 - decoded value, read back through `child`;
@@ -161,11 +171,24 @@ Makoto driver in `conformance/` and compares every output line exactly:
 Each input is run under 4 modes (canonical, exact, prefix) and 5 limit pairs
 ((8,64), (16,256), (2,3), (0,64), (64,1000)).
 
-    K=target/head-d5d61bd/kamotsu
-    $K --package libraries/ciborium/conformance build
-    python3.12 libraries/ciborium/conformance/compare.py --kamotsu $K --skip-build
+The gateway's known answers also run once under its own limits.
 
-Last run (2026-12-18), with seed 20261218 and 4000 random values:
+The script also times one map with its large value in the first entry and in the last,
+and fails if the first order costs more than 4 times the second. The ratio was 11.6 for
+the check before 2026-12-31 and is 1.0 to 1.1 now. With the self-hosted compiler
+(2027-01-01) the old check has 6.7 in the ordinary and 19.0 in the checked build, and the
+present one 1.0 and 1.2.
+
+```sh
+sh libraries/ciborium/conformance/compare.sh    # from the repository root
+```
+
+`BIN` names the directory of the [self-hosted tools](../../toolchain/README.md) and
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer. The script builds the
+driver with and without the companion contracts. It pins the SHA-256 digests of all
+records and lines, which are those of the Python reference that this one replaced
+(`reference.py` and `compare.py` in this directory at revision `81332960b`, seed
+20261218, Python 3.12).
 
 | Corpus | Inputs | Records | Accepted | Mismatches |
 | --- | --- | --- | --- | --- |
@@ -173,16 +196,19 @@ Last run (2026-12-18), with seed 20261218 and 4000 random values:
 | Appendix A outside the subset (floats, tags, indefinite, simple values) | 44 | 880 | 0 | 0 |
 | Gateway known answers (test 7 of `webauthn.rs`) | 9 | 180 | 46 | 0 |
 | Malformed | 862 | 17240 | 3850 | 0 |
+| Maps of 63 to 256 pairs, with and without one repeated key | 58 | 1160 | 36 | 0 |
 | Truncated prefixes | 212 | 4240 | 20 | 0 |
 | Random | 4000 | 80000 | 70282 | 0 |
 | Random mutated | 4000 | 80000 | 25185 | 0 |
-| Total | 9164 | 183280 | | 0 |
+| Gateway known answers under the gateway's limits | 9 | 9 | 2 | 0 |
+| Total | 9231 | 184449 | | 0 |
 
 ## Verification
 
     K=target/head-d5d61bd/kamotsu
     $K --package libraries/ciborium check
-        Kamotsu  check passed: 39 functions, 7 spec functions, 0 lemmas, 41 examples
+        Makotoc  proof replay accepted all 740 obligations (makoto-linear/4)
+        Kamotsu  check passed: 41 functions, 7 spec functions, 0 lemmas, 41 examples
     $K --package libraries/ciborium test --native
         Interpreter  41 of 41 tests and examples passed
         Native  41 agree with the interpreter, 0 disagree, 0 not run natively

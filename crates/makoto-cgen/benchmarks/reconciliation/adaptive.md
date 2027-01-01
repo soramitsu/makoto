@@ -84,7 +84,7 @@ The [archive reader](adaptive_checks.py) checks input and object digests,
 the linked batch and Rust loop, adapter and 16 timing calls, the raw clocks
 and the exact reference totals. The Rust links differ only at eight call
 offsets to the same slice failure routine. All 27 timing blocks must be
-distinct. The [stack reader](../../../../formal/native/reconciliation/arm.py)
+distinct. The [stack reader](../../../../formal/native/reconciliation/timed_closure/README.md)
 pins the complete adaptive routines for the caller's stack requirement.
 The private bounds are 672 and 560 bytes. Changing one bit in each
 instruction rejected 1,083 and 1,001 variants. The stack bounds do not

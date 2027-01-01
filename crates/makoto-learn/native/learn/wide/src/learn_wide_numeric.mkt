@@ -1,0 +1,261 @@
+use learn_config::{Architecture, Config};
+use learn_failure::{made, plain, put};
+use learn_sample::Sample;
+use ml_sort::argsort;
+
+pub fn bounds(width: u32) -> Bounds {
+    if width >= 32 {
+        return Bounds { min: 0, max: 0xffffffff };
+    }
+    let count: u64 = 1u64 <<% width;
+    if count == 0 || count > 0xffffffff {
+        return Bounds { min: 0, max: 0xffffffff };
+    }
+    Bounds { min: 0, max: (count - 1) as i64 }
+}
+
+/// The largest value of a word of 32 bits, and its square.
+const MOST: u64 = 0xffffffff;
+const SQUARE: u128 = 0xfffffffe00000001;
+
+pub fn score(covariance: u128, variance: u128) -> f64 {
+    let c: f64 = covariance as% f64;
+    let v: f64 = (if variance == 0 { 1 } else { variance }) as% f64;
+    c * c / v
+}
+
+/// Sums over the training rows of one column.
+#[derive(Copy)]
+struct Moments {
+    x: u128,
+    xx: u128,
+    xy: u128,
+    y: u128,
+    /// Whether the column equals the output on every row.
+    identity: bool,
+}
+
+/// The value of a column and the output at row `i`, or `None` when one is missing or too large.
+fn observed(rows: &[Vec<u64>], outputs: &[u64], i: usize, column: usize) -> Option<(u32, u32)> {
+    if i >= rows.len() || i >= outputs.len() {
+        return None;
+    }
+    if column >= rows[i].len() {
+        return None;
+    }
+    let x: u64 = rows[i][column];
+    let y: u64 = outputs[i];
+    if x > MOST || y > MOST {
+        return None;
+    }
+    Some((x as u32, y as u32))
+}
+
+fn times(x: u32, y: u32) -> u128
+    ensures result <= SQUARE
+{
+    (x as u128) * (y as u128)
+}
+
+fn moments(rows: &[Vec<u64>], outputs: &[u64], train: &[usize], column: usize) -> Option<Moments>
+    requires train.len() <= 65536
+    ensures match result {
+        Some(m) => m.x <= 65536 * MOST && m.y <= 65536 * MOST,
+        None => true,
+    }
+    ensures match result {
+        Some(m) => m.xx <= 65536 * SQUARE && m.xy <= 65536 * SQUARE,
+        None => true,
+    }
+{
+    let mut m = Moments { x: 0, xx: 0, xy: 0, y: 0, identity: true };
+    for k in 0..train.len()
+        invariant m.x <= k * MOST
+        invariant m.y <= k * MOST
+        invariant m.xx <= k * SQUARE
+        invariant m.xy <= k * SQUARE
+    {
+        match observed(&rows, &outputs, train[k], column) {
+            Some(p) => {
+                let x: u32 = p.0;
+                let y: u32 = p.1;
+                m.x = m.x + x as u128;
+                m.y = m.y + y as u128;
+                m.xx = m.xx + times(x, x);
+                m.xy = m.xy + times(x, y);
+                m.identity = m.identity && x == y;
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    Some(m)
+}
+
+/// The place of a column in a sort by copy first, then by falling score. A score is never
+/// negative and never a NaN, so its bits have its order.
+fn key(m: Moments, n: u128) -> u128
+    requires n <= 65536
+    requires m.x <= 65536 * MOST && m.y <= 65536 * MOST
+    requires m.xx <= 65536 * SQUARE && m.xy <= 65536 * SQUARE
+{
+    let square: u128 = m.x * m.x;
+    let spread: u128 = n * m.xx;
+    // The spread is at least the square, by the inequality of Cauchy and Schwarz.
+    let variance: u128 = if spread < square { 0 } else { spread - square };
+    let joint: u128 = n * m.xy;
+    let apart: u128 = m.x * m.y;
+    let covariance: u128 = if joint < apart { apart - joint } else { joint - apart };
+    let falling: u64 = u64::MAX - f64_to_bits(score(covariance, variance));
+    if m.identity { falling as u128 } else { falling as u128 + 0x10000000000000000 }
+}
+
+pub fn screen(rows: &[Vec<u64>], widths: &[u32], outputs: &[u64], train: &[usize]) -> Result<
+    Vec<usize>,
+    Failure,
+> {
+    if train.len() > 65536 {
+        return Err(plain(Error::Shape));
+    }
+    let mut columns: Vec<usize> = vec_new();
+    let mut keys: Vec<u128> = vec_new();
+    for column in 0..widths.len() {
+        if widths[column] <= 32 {
+            match moments(&rows, &outputs, &train, column) {
+                Some(m) => {
+                    put(&mut columns, column)?;
+                    put(&mut keys, key(m, train.len() as u128))?;
+                }
+                None => {
+                    return Err(plain(Error::Shape));
+                }
+            }
+        }
+    }
+    let order = match argsort(&keys) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    best(&columns, &order)
+}
+
+/// The columns at the first 16 places of `order`.
+fn best(columns: &[usize], order: &[usize]) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= 16,
+        Err(_) => true,
+    }
+{
+    let n: usize = if order.len() < 16 { order.len() } else { 16 };
+    let mut out = made(n, 0usize)?;
+    let known = gather(&columns, &order, &mut out);
+    if !known || out.len() != n {
+        return Err(plain(Error::Shape));
+    }
+    Ok(out)
+}
+
+fn gather(columns: &[usize], order: &[usize], out: &mut [usize]) -> bool
+    requires out.len() <= order.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        let j: usize = order[i];
+        if j >= columns.len() {
+            return false;
+        }
+        out[i] = columns[j];
+    }
+    true
+}
+
+/// The ranges of the chosen columns.
+fn ranges(widths: &[u32], columns: &[usize]) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bounds> = vec_new();
+    for i in 0..columns.len() {
+        if columns[i] >= widths.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut out, bounds(widths[columns[i]]))?;
+    }
+    Ok(out)
+}
+
+/// The chosen features of one row.
+fn features(row: &[u64], columns: &[usize]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..columns.len() {
+        let j: usize = columns[i];
+        if j >= row.len() {
+            return Err(plain(Error::Shape));
+        }
+        let x: u64 = row[j];
+        if x > MOST {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut out, x as i64)?;
+    }
+    Ok(out)
+}
+
+/// Every row as a sample of the chosen columns. Preserve row order so the numeric search uses the
+/// same training split.
+fn samples(rows: &[Vec<u64>], outputs: &[u64], columns: &[usize]) -> Result<Vec<Sample>, Failure>
+    uses alloc
+{
+    if outputs.len() != rows.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut out: Vec<Sample> = vec_new();
+    for i in 0..rows.len() {
+        let y: u64 = outputs[i];
+        if y > MOST {
+            return Err(plain(Error::Shape));
+        }
+        let x = features(&rows[i], &columns)?;
+        put(&mut out, Sample { x: x, y: y as i64 })?;
+    }
+    Ok(out)
+}
+
+pub fn search(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    objective: Objective,
+    train: &[usize],
+) -> Result<Option<Numeric>, Failure> {
+    if output_width > 32 {
+        return Ok(None);
+    }
+    let columns = screen(&rows, &widths, &outputs, &train)?;
+    if columns.len() == 0 {
+        return Ok(None);
+    }
+    let inputs = ranges(&widths, &columns)?;
+    let table = samples(&rows, &outputs, &columns)?;
+    let output = bounds(output_width);
+    let config = Config { architecture: Architecture::Auto, objective: objective, max_error: 0 };
+    let found = learn_general::search(&table, &inputs, output, config)?;
+    Ok(Some(Numeric { columns: columns, inputs: inputs, output: output, found: found }))
+}
+
+pub fn ranked(found: &[Candidate], trial: usize) -> Result<Option<Model>, Failure> {
+    for c in 0..found.len() {
+        if found[c].trial == trial {
+            let mut own = Model::Constant(0);
+            found[c].model.copy_to(&mut own)?;
+            return Ok(Some(own));
+        }
+    }
+    Ok(None)
+}

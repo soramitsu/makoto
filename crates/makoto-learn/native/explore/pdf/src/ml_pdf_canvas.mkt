@@ -1,0 +1,331 @@
+use ml_pdf_file::put_code;
+use ml_float_format::{coordinate, line_length};
+use ml_paint::{Cap, Join};
+use ml_path::{Pen, trace};
+
+pub fn unknown() -> Paint {
+    let nan = 0.0 / 0.0;
+    let color = Rgba { r: nan, g: nan, b: nan, a: nan };
+    Paint {
+        area: color,
+        line: color,
+        area_alpha: 10000,
+        line_alpha: 10000,
+        width: nan,
+        cap: 9,
+        join: 9,
+        miter: nan,
+        dash: Dash { lengths: [0.0; 6], count: 9, phase: 0.0 },
+        font: 0,
+        size: nan,
+    }
+}
+
+pub fn put_number(b: &mut Buffer, x: f64, places: usize) {
+    coordinate(&mut b, f64_to_bits(x), places);
+    b.byte(32);
+}
+
+pub fn put_length(b: &mut Buffer, x: f64, places: usize) {
+    let mut least: f64 = 1.0;
+    for i in 0..15usize {
+        if i < places {
+            least = least / 10.0;
+        }
+    }
+    put_number(&mut b, if x < least { least } else { x }, places);
+}
+
+pub fn put_box(b: &mut Buffer, r: Rect, places: usize) {
+    put_number(&mut b, r.left, places);
+    put_number(&mut b, r.bottom, places);
+    put_number(&mut b, r.right, places);
+    put_number(&mut b, r.top, places);
+    b.byte(93);
+}
+
+impl Canvas {
+    pub fn new(digits: usize) -> Canvas {
+        Canvas { body: Buffer::new(), digits: digits, now: unknown() }
+    }
+
+    pub fn at(&mut self, x: f64, y: f64) {
+        put_number(&mut self.body, x, self.digits);
+        put_number(&mut self.body, y, self.digits);
+    }
+
+    pub fn color_area(&mut self, c: Rgba) {
+        if same_color(c, self.now.area) {
+            return;
+        }
+        self.now.area = c;
+        put_color(&mut self.body, c);
+        if is_grey(c) {
+            self.body.text("g\n");
+        } else {
+            self.body.text("rg\n");
+        }
+    }
+
+    pub fn color_line(&mut self, c: Rgba) {
+        if same_color(c, self.now.line) {
+            return;
+        }
+        self.now.line = c;
+        put_color(&mut self.body, c);
+        if is_grey(c) {
+            self.body.text("G\n");
+        } else {
+            self.body.text("RG\n");
+        }
+    }
+
+    pub fn set_line(&mut self, t: &Stroke) {
+        if t.width != self.now.width {
+            self.now.width = t.width;
+            put_length(&mut self.body, t.width, self.digits +% 2);
+            self.body.text("w\n");
+        }
+        let cap = cap_code(t.cap);
+        let other = cap != self.now.cap && t.dash.count > 0;
+        if cap != self.now.cap {
+            self.now.cap = cap;
+            self.body.byte(48 +% cap);
+            self.body.text(" J\n");
+        }
+        let join = join_code(t.join);
+        if join != self.now.join {
+            self.now.join = join;
+            self.body.byte(48 +% join);
+            self.body.text(" j\n");
+        }
+        // The limit matters to one kind of corner alone.
+        if join == 0 && t.miter != self.now.miter {
+            self.now.miter = t.miter;
+            put_number(&mut self.body, t.miter, 3);
+            self.body.text("M\n");
+        }
+        if other || !same_dash(&t.dash, &self.now.dash) {
+            self.now.dash = t.dash;
+            put_dash(&mut self.body, &t, 1.0, self.digits +% 1);
+            self.body.byte(10);
+        }
+    }
+
+    pub fn thin_line(&mut self, t: &Stroke, size: f64, digits: usize) {
+        put_length(&mut self.body, t.width / size, digits +% 2);
+        self.body.text("w ");
+        if t.dash.count > 0 {
+            put_dash(&mut self.body, &t, size, digits +% 1);
+            self.body.byte(32);
+        }
+    }
+
+    pub fn steps(&mut self, verbs: &[Verb], points: &[Point]) {
+        trace(&verbs, &points, &mut self);
+    }
+
+    pub fn paint(&mut self, steps: &[u8], mode: Mode) {
+        self.body.text(&steps);
+        match mode {
+            Mode::Area(rule) => put_fill(&mut self.body, rule),
+            Mode::Line => self.body.text("S\n"),
+            Mode::Both(rule) => {
+                if rule == Rule::EvenOdd {
+                    self.body.text("B*\n");
+                } else {
+                    self.body.text("B\n");
+                }
+            }
+            Mode::Apart(rule) => {
+                put_fill(&mut self.body, rule);
+                self.body.text(&steps);
+                self.body.text("S\n");
+            }
+        }
+    }
+
+    pub fn concat(&mut self, m: &Affine) {
+        if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 {
+            return;
+        }
+        put_number(&mut self.body, m.a, 9);
+        put_number(&mut self.body, m.b, 9);
+        put_number(&mut self.body, m.c, 9);
+        put_number(&mut self.body, m.d, 9);
+        self.at(m.e, m.f);
+        self.body.text("cm\n");
+    }
+
+    pub fn show(&mut self, glyphs: &[Glyph]) {
+        let kerned = is_kerned(&glyphs);
+        if kerned {
+            self.body.byte(91);
+        }
+        self.body.byte(40);
+        for i in 0..glyphs.len() {
+            put_code(&mut self.body, (glyphs[i].code % 256) as u8);
+            // The kerning behind the last glyph moves nothing.
+            if glyphs[i].kern != 0 && i +% 1 < glyphs.len() {
+                self.body.byte(41);
+                self.body.sint(-(glyphs[i].kern as i64));
+                self.body.byte(40);
+            }
+        }
+        if kerned {
+            self.body.text(")] TJ\n");
+        } else {
+            self.body.text(") Tj\n");
+        }
+    }
+}
+
+impl Pen for Canvas {
+    fn move_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.at(p.x, p.y);
+        self.body.text("m\n");
+    }
+
+    fn line_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.at(p.x, p.y);
+        self.body.text("l\n");
+    }
+
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc
+    {
+        self.at(a.x, a.y);
+        self.at(b.x, b.y);
+        self.at(c.x, c.y);
+        self.body.text("c\n");
+    }
+
+    fn close(&mut self, at: Point)
+        uses alloc
+    {
+        self.body.text("h\n");
+    }
+}
+
+fn put_fill(b: &mut Buffer, rule: Rule)
+    uses alloc
+{
+    if rule == Rule::EvenOdd {
+        b.text("f*\n");
+    } else {
+        b.text("f\n");
+    }
+}
+
+fn is_grey(c: Rgba) -> bool {
+    c.r == c.g && c.g == c.b
+}
+
+/// One number for a grey, and three for any other colour. Greys stay on the black plate in
+/// print.
+fn put_color(b: &mut Buffer, c: Rgba)
+    uses alloc
+{
+    put_number(&mut b, c.r, 4);
+    if !is_grey(c) {
+        put_number(&mut b, c.g, 4);
+        put_number(&mut b, c.b, 4);
+    }
+}
+
+fn same_color(a: Rgba, b: Rgba) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b
+}
+
+fn cap_code(c: Cap) -> u8 {
+    match c {
+        Cap::Butt => 0,
+        Cap::Round => 1,
+        Cap::Square => 2,
+    }
+}
+
+fn join_code(j: Join) -> u8 {
+    match j {
+        Join::Miter => 0,
+        Join::Round => 1,
+        Join::Bevel => 2,
+    }
+}
+
+fn same_dash(a: &Dash, b: &Dash) -> bool {
+    if a.count != b.count {
+        return false;
+    }
+    if a.count == 0 {
+        return true;
+    }
+    for i in 0..6usize {
+        if i < a.count && a.lengths[i] != b.lengths[i] {
+            return false;
+        }
+    }
+    a.phase == b.phase
+}
+
+/// `[dash gap …] phase d` with every length divided by `size`. A dash of length 0 shows its
+/// caps. Poppler leaves out square ones, and Ghostscript adds one where the line ends, so such
+/// a dash gets the least length that prints. Without caps it stays 0 and shows nothing.
+fn put_dash(b: &mut Buffer, t: &Stroke, size: f64, digits: usize)
+    uses alloc
+{
+    let d = t.dash;
+    b.byte(91);
+    for i in 0..6usize {
+        if i < d.count {
+            if t.cap == Cap::Butt {
+                // A genuine zero stays invisible. Rounding every positive
+                // component to zero would produce an invalid PDF dash array.
+                line_length(&mut b, f64_to_bits(d.lengths[i] / size), digits);
+                b.byte(32);
+            } else {
+                put_length(&mut b, d.lengths[i] / size, digits);
+            }
+        }
+    }
+    b.text("] ");
+    put_number(&mut b, if d.count == 0 { 0.0 } else { d.phase / size }, digits);
+    b.byte(100);
+}
+
+pub fn magnification(m: &Affine) -> f64 {
+    let x = f64_abs(m.a) + f64_abs(m.c);
+    let y = f64_abs(m.b) + f64_abs(m.d);
+    if x < y { y } else { x }
+}
+
+pub fn decimals(places: usize, scale: f64) -> usize {
+    let mut n: usize = if places < 9 { places } else { 9 };
+    let mut s = scale;
+    for i in 0..12usize {
+        if s > 1.5 && n < 15 {
+            s = s / 10.0;
+            n = n +% 1;
+        }
+    }
+    for i in 0..9usize {
+        if s <= 0.1 && n > 0 {
+            s = s * 10.0;
+            n = n - 1;
+        }
+    }
+    n
+}
+
+fn is_kerned(glyphs: &[Glyph]) -> bool {
+    for i in 0..glyphs.len() {
+        if glyphs[i].kern != 0 && i +% 1 < glyphs.len() {
+            return true;
+        }
+    }
+    false
+}

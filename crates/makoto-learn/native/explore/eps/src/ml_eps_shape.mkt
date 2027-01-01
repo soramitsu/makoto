@@ -1,0 +1,221 @@
+use ml_bounds::bounds_of;
+use ml_path::{Pen, trace};
+
+pub fn shape(verbs: &[Verb], points: &[Point]) -> Shape {
+    let mut s = Shape {
+        area: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+        reach: 0.0,
+        square: false,
+        point: 1.0,
+        flat: true,
+        mixed: false,
+    };
+    if let Some(r) = bounds_of(&verbs, &points) {
+        s.area = r;
+        s.reach = largest(largest(-r.left, r.right), largest(-r.bottom, r.top));
+    }
+    if let Some(_) = corners(&verbs, &points) {
+        s.square = true;
+    }
+    let mut c = Corners {
+        from: Point { x: 0.0, y: 0.0 },
+        last: Point { x: 0.0, y: 0.0 },
+        first: Point { x: 0.0, y: 0.0 },
+        some: false,
+        least: 1.0,
+    };
+    trace(&verbs, &points, &mut c);
+    s.point = 1.0 / f64_sqrt(c.least);
+    let mut flats = false;
+    let mut v: usize = 0;
+    let mut p: usize = 0;
+    while v < verbs.len()
+        invariant p <= points.len()
+        decreases verbs.len() - v
+    {
+        let e = part_end(&verbs, v);
+        let n = points_taken(&verbs[v..e], points.len() - p);
+        if is_flat(&points[p..p + n]) {
+            flats = true;
+        } else {
+            s.flat = false;
+        }
+        v = e;
+        p = p + n;
+    }
+    s.mixed = flats && !s.flat;
+    s
+}
+
+fn largest(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+/// Finds the sharpest corner of a path.
+struct Corners {
+    from: Point,
+    /// The direction at the end of the last step and at the beginning of the first one, as
+    /// vectors of length 1, once there is a step.
+    last: Point,
+    first: Point,
+    some: bool,
+    /// The least square of the sine of half the angle in a corner.
+    least: f64,
+}
+
+impl Corners {
+    /// Take a step that begins in direction `d` and ends in direction `e`. One without a length
+    /// has none and makes no corner.
+    fn step(&mut self, d: Option<Point>, e: Option<Point>) {
+        let Some(begin) = d else {
+            return;
+        };
+        if self.some {
+            let last = self.last;
+            self.join(last, begin);
+        } else {
+            self.first = begin;
+        }
+        if let Some(end) = e {
+            self.last = end;
+        }
+        self.some = true;
+    }
+
+    fn join(&mut self, a: Point, b: Point) {
+        let square = 0.5 * (1.0 + a.x * b.x + a.y * b.y);
+        if square < self.least {
+            self.least = if square > 0.0 { square } else { 0.0 };
+        }
+    }
+}
+
+/// The vector of length 1 from `a` towards `b`.
+fn direction(a: Point, b: Point) -> Option<Point> {
+    let x = b.x - a.x;
+    let y = b.y - a.y;
+    let size = f64_sqrt(x * x + y * y);
+    if size > 0.0 { Some(Point { x: x / size, y: y / size }) } else { None }
+}
+
+fn either(a: Option<Point>, b: Option<Point>) -> Option<Point> {
+    match a {
+        Some(d) => Some(d),
+        None => b,
+    }
+}
+
+impl Pen for Corners {
+    fn move_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.from = p;
+        self.some = false;
+    }
+
+    fn line_to(&mut self, p: Point)
+        uses alloc
+    {
+        let d = direction(self.from, p);
+        self.step(d, d);
+        self.from = p;
+    }
+
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc
+    {
+        // A curve leaves and arrives along the lines to its control points.
+        let d = either(
+            direction(self.from, a),
+            either(direction(self.from, b), direction(self.from, c)),
+        );
+        let e = either(direction(b, c), either(direction(a, c), direction(self.from, c)));
+        self.step(d, e);
+        self.from = c;
+    }
+
+    fn close(&mut self, at: Point)
+        uses alloc
+    {
+        let d = direction(self.from, at);
+        self.step(d, d);
+        if self.some {
+            let last = self.last;
+            let first = self.first;
+            self.join(last, first);
+        }
+        self.from = at;
+        self.some = false;
+    }
+}
+
+pub fn part_end(verbs: &[Verb], from: usize) -> usize {
+    let mut e: usize = from + 1;
+    while e < verbs.len()
+        invariant from < e && e <= verbs.len()
+        decreases verbs.len() - e
+    {
+        if verbs[e] == Verb::Move {
+            return e;
+        }
+        e = e + 1;
+    }
+    e
+}
+
+pub fn points_taken(verbs: &[Verb], limit: usize) -> usize {
+    let mut left: usize = limit;
+    for i in 0..verbs.len()
+        invariant left <= limit
+    {
+        let n: usize = match verbs[i] {
+            Verb::Move => 1,
+            Verb::Line => 1,
+            Verb::Curve => 3,
+            Verb::Close => 0,
+        };
+        left = if left < n { 0 } else { left - n };
+    }
+    limit - left
+}
+
+pub fn is_flat(points: &[Point]) -> bool {
+    if points.len() == 0 {
+        return true;
+    }
+    let a = points[0];
+    let mut dx: f64 = 0.0;
+    let mut dy: f64 = 0.0;
+    for i in 0..points.len() {
+        let x = points[i].x - a.x;
+        let y = points[i].y - a.y;
+        if dx == 0.0 && dy == 0.0 {
+            dx = x;
+            dy = y;
+        }
+        // The products of nearly parallel vectors cancel up to rounding.
+        let size = (f64_abs(dx) + f64_abs(dy)) * (f64_abs(x) + f64_abs(y));
+        if f64_abs(dx * y - dy * x) > 1e-12 * size {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn corners(verbs: &[Verb], points: &[Point]) -> Option<Rect> {
+    if verbs.len() != 5 || points.len() != 4 {
+        return None;
+    }
+    if verbs[1] != Verb::Line || verbs[2] != Verb::Line {
+        return None;
+    }
+    if verbs[3] != Verb::Line || verbs[4] != Verb::Close {
+        return None;
+    }
+    let a = points[0];
+    let c = points[2];
+    if points[1].y != a.y || points[1].x != c.x || points[3].x != a.x || points[3].y != c.y {
+        return None;
+    }
+    Some(Rect { left: a.x, bottom: a.y, right: c.x, top: c.y })
+}

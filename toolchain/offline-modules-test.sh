@@ -70,7 +70,7 @@ group_test() {
     echo "$group passed both clients and $count proposals"
 }
 
-group_test tonic 85 tn_status tn_call tn_meta hpack huffman tn_body <<'MKT'
+group_test tonic 88 tn_status tn_call tn_meta hpack huffman tn_body <<'MKT'
 fn main() uses alloc {
     let setup = tn_call::new_link();
     match setup {
@@ -106,7 +106,7 @@ fn main() {
 }
 MKT
 
-group_test actix_web 173 aw_request h1_fields h1_bytes h1_target aw_route aw_response h1_writer h1_framing aw_config aw_date <<'MKT'
+group_test actix_web 199 aw_request h1_fields h1_bytes h1_target aw_route aw_response h1_writer h1_framing h1_cors aw_config aw_date <<'MKT'
 
 use aw_request::RequestData;
 #[linear]
@@ -195,7 +195,7 @@ fn main() uses alloc {
 }
 MKT
 
-group_test iroha_json 232 chain_id_json json_read json_scan chain_label json_write json_canon data_space_id_json numeric_json quantity biguint payload simdutf8 <<'MKT'
+group_test iroha_json 268 chain_id_json json_read json_scan chain_label json_write json_canon data_space_id_json numeric_json quantity biguint payload simdutf8 <<'MKT'
 fn main() {
     let mut out: [u8; 4] = [0; 4];
     let span = json_scan::Span { start: 0, end: 5 };

@@ -1,0 +1,191 @@
+// Request targets: form, percent decoding, query lookup and routes.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+
+const PERCENT: i64 = -40;
+const SLASH: i64 = -41;
+const CONTROL: i64 = -42;
+const NO_ROOM: i64 = -43;
+const PATTERN: i64 = -15;
+
+fn index_of(v: &[u8], b: u8, from: usize, end: usize) -> usize {
+    let mut i = from;
+    while i < end && v[i] != b { i += 1; }
+    i
+}
+
+/// 1 origin, 2 absolute, 3 authority, 4 asterisk, -1 none of them.
+fn form(t: &[u8]) -> i64 {
+    if equal(&t, b"*") { return 4; }
+    if t.len() == 0 { return -1; }
+    if t[0] == 47 { return 1; }
+    if grammar::alpha(t[0]) {
+        let mut i: usize = 1;
+        while i < t.len() && (grammar::alpha(t[i]) || grammar::digit(t[i]) || grammar::listed(b"+.-", t[i])) { i += 1; }
+        if t.len() - i >= 3 && equal(&t[i..i + 3], b"://") { return 2; }
+    }
+    for i in 0usize..t.len() {
+        if !grammar::target_byte(t[i]) || grammar::listed(b"/?@", t[i]) { return -1; }
+    }
+    3
+}
+
+struct Decoded {
+    code: i64,
+    data: Vec<u8>,
+}
+
+fn failed(code: i64) -> Decoded uses alloc { return Decoded { code: code, data: vec_new() }; }
+
+/// What percent decoding does with "+", an encoded "/" and controls.
+#[derive(Copy)]
+struct Rules {
+    plus: bool,
+    slash: bool,
+    control: bool,
+}
+
+fn decode(v: &[u8], rules: Rules, most: usize) -> Decoded uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, v.len());
+    if !room { return failed(NO_ROOM); }
+    let mut i: usize = 0;
+    while i < v.len() {
+        let mut b = v[i];
+        if b == 37 {
+            if v.len() - i < 3 { return failed(PERCENT); }
+            let high = grammar::hex_value(v[i + 1]);
+            let low = grammar::hex_value(v[i + 2]);
+            if high > 15 || low > 15 { return failed(PERCENT); }
+            b = 16 * high + low;
+            if b == 47 && !rules.slash { return failed(SLASH); }
+            if (b < 32 || b == 127) && !rules.control { return failed(CONTROL); }
+            i += 3;
+        } else {
+            if b == 43 && rules.plus { b = 32; }
+            i += 1;
+        }
+        if out.len() >= most { return failed(NO_ROOM); }
+        vec_push(&mut out, b);
+    }
+    let size = out.len() as i64;
+    return Decoded { code: size, data: out };
+}
+
+fn decoded(out: &mut Writer, v: &[u8], rules: Rules, most: usize) uses alloc {
+    let done = decode(&v, rules, most);
+    text::code(&mut out, done.code);
+    if done.code < 0 { return; }
+    put(&mut out, b" ");
+    text::hex(&mut out, &done.data);
+}
+
+/// The number of pairs with the name and the span of the first one's value.
+fn query(out: &mut Writer, t: &[u8], from: usize, name: &[u8]) uses alloc {
+    let all = Rules { plus: true, slash: true, control: true };
+    let mut count: usize = 0;
+    let mut first: usize = 0;
+    let mut first_end: usize = 0;
+    let mut at = from;
+    while at <= t.len()
+        decreases t.len() + 1 - at
+    {
+        let end = index_of(&t, 38, at, t.len());
+        if end > at {
+            let split = index_of(&t, 61, at, end);
+            let done = decode(&t[at..split], all, t.len());
+            if done.code < 0 {
+                put(&mut out, b" -40");
+                return;
+            }
+            if equal(&done.data, &name) {
+                if count == 0 {
+                    first = if split < end { split + 1 } else { end };
+                    first_end = end;
+                }
+                count += 1;
+            }
+        }
+        at = end + 1;
+    }
+    text::count(&mut out, count);
+    if count > 0 {
+        text::count(&mut out, first);
+        text::count(&mut out, first_end);
+    }
+}
+
+/// Match path[0..end] from the left. A bad brace in the pattern counts only
+/// once matching reaches it. Report at most two captured segments.
+fn route(out: &mut Writer, pattern: &[u8], t: &[u8], end: usize) uses alloc {
+    let mut spans = [0usize; 4];
+    let mut found: usize = 0;
+    let mut code: i64 = 0;
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    while code == 0 && (i < pattern.len() || k < end) {
+        if i == pattern.len() || k == end {
+            code = -1;
+        } else if pattern[i] == 123 {
+            let close = index_of(&pattern, 125, i + 1, pattern.len());
+            let stop = index_of(&t, 47, k, end);
+            if close == pattern.len() || close == i + 1
+                || (close + 1 < pattern.len() && pattern[close + 1] != 47) {
+                code = PATTERN;
+            } else if stop == k {
+                code = -1;
+            } else if found == 2 {
+                code = -2;
+            } else {
+                spans[2 * found] = k;
+                spans[2 * found + 1] = stop;
+                found += 1;
+                i = close + 1;
+                k = stop;
+            }
+        } else if pattern[i] != t[k] {
+            code = -1;
+        } else {
+            i += 1;
+            k += 1;
+        }
+    }
+    if code < 0 {
+        text::code(&mut out, code);
+        return;
+    }
+    text::count(&mut out, found);
+    for j in 0usize..2 * found { text::count(&mut out, spans[j]); }
+}
+
+fn routed(out: &mut Writer, which: u32, t: &[u8], end: usize) uses alloc {
+    let k = which % 10;
+    if k == 0 { route(&mut out, b"/healthz", &t, end); }
+    else if k == 1 { route(&mut out, b"/redemptions/{operation_id}/maker", &t, end); }
+    else if k == 2 { route(&mut out, b"/v1/kyc/submissions/{submissionId}", &t, end); }
+    else if k == 3 { route(&mut out, b"/validation-fee/accounts/{account_id}/statement/head", &t, end); }
+    else if k == 4 { route(&mut out, b"/{a}/{b}", &t, end); }
+    else if k == 5 { route(&mut out, b"/v1/{x}", &t, end); }
+    else if k == 6 { route(&mut out, b"/{a}{b}", &t, end); }
+    else if k == 7 { route(&mut out, b"/a/{b", &t, end); }
+    else if k == 8 { route(&mut out, b"/{a}/{b}/{c}", &t, end); }
+    else { route(&mut out, b"/x/{}", &t, end); }
+}
+
+pub fn report(out: &mut Writer, t: &[u8], pattern: u32, name: u32, most: u32) uses alloc {
+    let end = index_of(&t, 63, 0, t.len());
+    let room = if most < 4096 { most as usize } else { 4096 };
+    number(&mut out, end as u64);
+    text::code(&mut out, form(&t));
+    decoded(&mut out, &t[0..end], Rules { plus: false, slash: false, control: false }, room);
+    let start = if end < t.len() { end + 1 } else { end };
+    decoded(&mut out, &t[start..t.len()], Rules { plus: true, slash: true, control: false }, room);
+    let k = name % 4;
+    if k == 0 { query(&mut out, &t, start, b"id"); }
+    else if k == 1 { query(&mut out, &t, start, b"page"); }
+    else if k == 2 { query(&mut out, &t, start, b"a b"); }
+    else { query(&mut out, &t, start, b"q"); }
+    routed(&mut out, pattern, &t, end);
+}

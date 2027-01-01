@@ -1,0 +1,65 @@
+use ml_error::Error;
+
+// The shape of a search tree. It is stored flat, because the language has no recursive types.
+//
+// A node is a range of panels of the store, and an inner node is cut in the middle into two
+// children that stand side by side. The shape depends on the number of panels alone. What a
+// tree knows about the points is a row of numbers for each pair of children, from which a
+// query gets a bound for each child (see `ml_neighbors_box` and `ml_neighbors_ball`).
+pub struct Tree {
+    /// The number of nodes, 0 for no tree. Node 0 is the root.
+    pub nodes: usize,
+    /// Node `i` holds the panels `from[i]` to `to[i]`.
+    pub from: Vec<usize>,
+    pub to: Vec<usize>,
+    /// The first of the two children of node `i`, or 0 for a leaf.
+    pub child: Vec<usize>,
+    /// The children `c` and `c + 1` are pair `(c - 1) / 2`. It has `width` numbers in `bounds`.
+    pub pairs: usize,
+    pub width: usize,
+    pub bounds: Vec<f64>,
+    /// Whether these are the numbers of balls and not those of boxes.
+    pub round: bool,
+}
+
+/// The numbers for a pair of children in `dims` dimensions.
+pub fn width_of(round: bool, dims: usize) -> usize
+    requires dims <= 0x1fffffffffffffff
+    ensures round ==> result == 2 * dims + 2
+    ensures !round ==> result == 4 * dims;
+
+example width_of(true, 3) == 8;
+example width_of(false, 3) != 8;
+
+/// The lengths agree.
+pub spec fn grown(t: Tree) -> bool {
+    t.from.len() == t.nodes
+        && t.to.len() == t.nodes
+        && t.child.len() == t.nodes
+        && t.bounds.len() == t.pairs * t.width
+}
+
+/// A tree without nodes, or one for points of `dims` coordinates.
+pub spec fn fits(t: Tree, dims: int) -> bool {
+    grown(t)
+        && (t.nodes > 0 && t.round ==> t.width == 2 * dims + 2)
+        && (t.nodes > 0 && !t.round ==> t.width == 4 * dims)
+}
+
+/// Whether the lengths agree, for a tree that arrives without a proof of it.
+pub fn is_grown(t: &Tree) -> bool
+    ensures result == grown(t);
+
+/// No tree.
+pub fn no_tree() -> Tree
+    ensures grown(result)
+    ensures result.nodes == 0;
+
+/// A tree over `panels` panels, whose leaves have at most `leaf` of them, with a row of `width`
+/// zeros for each pair.
+pub fn shape(panels: usize, leaf: usize, width: usize, round: bool) -> Result<Tree, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => grown(t) && t.width == width && t.round == round,
+        Err(_) => true,
+    };

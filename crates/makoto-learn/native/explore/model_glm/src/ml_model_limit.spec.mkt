@@ -1,0 +1,64 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_model_family::{Family, Link};
+use ml_model_frame::{Frame, framed};
+
+/// The maximum of a likelihood, also where it lies at infinity.
+///
+/// When `ml_model_separation` finds a direction, the observations that it moves are fitted
+/// exactly in the limit: their linear predictors are infinite and they add nothing to the
+/// deviance. The others are then fitted by themselves, with the columns that they can tell
+/// apart. They may be separated again, so this repeats until they are not, or until none is
+/// left. The result is the limit of the fit along the directions, in the order in which they
+/// were found.
+
+/// All tables are in the units of the frame, and all vectors of observations follow its rows.
+pub struct Limit {
+    /// The columns of the whole design that are not combinations of columns before them, and
+    /// the others with their factors.
+    pub whole_kept: Vec<usize>,
+    pub whole_aliased: Vec<usize>,
+    pub whole_aliases: Matrix,
+    /// The same for the rows of the last fit. Equal to the above without a separation.
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    pub aliases: Matrix,
+    /// The coefficients of the last fit, one for each of `kept`.
+    pub b: Vec<f64>,
+    /// `G` with `G G^T = (A^T W A)^-1` for the last fit with its working weights `W`.
+    pub root: Matrix,
+    /// The linear predictors. Infinite for the observations that a direction moves.
+    pub u: Vec<f64>,
+    /// The diagonal of the matrix that projects on the weighted columns, 0 where `u` is
+    /// infinite.
+    pub leverage: Vec<f64>,
+    /// A row for each direction that was found and a column for each column of the design.
+    pub directions: Matrix,
+    pub deviance: f64,
+    pub iterations: usize,
+    pub halvings: usize,
+    pub converged: bool,
+    /// Whether the whole design can give a constant.
+    pub centred: bool,
+    /// The number of observations of the last fit.
+    pub remaining: usize,
+}
+
+/// What to fit.
+pub struct Task {
+    /// The response, the weights and the offset in the units of the caller, for the rows of the
+    /// frame.
+    pub y: Vec<f64>,
+    pub weights: Vec<f64>,
+    pub offset: Vec<f64>,
+    pub family: Family,
+    pub link: Link,
+    /// The tolerances of the columns and of the steps, and the most iterations of one fit.
+    pub dependence: f64,
+    pub tolerance: f64,
+    pub limit: usize,
+}
+
+pub fn maximize(f: &Frame, t: &Task) -> Result<Limit, Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int);

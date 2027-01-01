@@ -1,0 +1,251 @@
+use ml_erf::{erf_near, scaled_erfc};
+use ml_exp::{exp, expm1};
+use ml_extended::{
+    complement,
+    exactly,
+    expm1_extended,
+    ln_extended,
+    logarithm,
+    negated,
+    over,
+    rounded,
+    times,
+    value,
+    whole,
+};
+use ml_family_parts::{enlarged, power};
+use ml_family_tables::{NODE_HIGH, NODE_LOW, WEIGHT_HIGH, WEIGHT_LOW};
+use ml_real::{INFINITY, NAN};
+use ml_special_tables::ROOT_PI_INVERSE;
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_sum};
+
+/// Beyond this quotient of `x` and the mean, or below its reciprocal, no accepted shape keeps a
+/// tail from 0.
+const FAR: f64 = 1e130;
+
+/// 2^-512.
+const DOWN: f64 = 7.458340731200207e-155;
+
+fn accepted(v: f64) -> bool {
+    v >= 1e-60 && v <= 1e60
+}
+
+fn valid(mean: f64, shape: f64) -> bool {
+    accepted(mean) && accepted(shape)
+}
+
+/// `a` and `root = sqrt(shape / (2 x))`, half the distance from `a` to `b`.
+struct Reduced {
+    a: Pair,
+    root: Pair,
+}
+
+fn reduced(x: f64, mean: f64, shape: f64) -> Reduced {
+    let root = pair_sqrt(pair_div(exactly(0.5 * shape), exactly(x)));
+    let d = pair_div(two_sum(x, -mean), exactly(mean));
+    Reduced { a: pair_mul(root, d), root: root }
+}
+
+/// `-a^2` far from the mean, where it is `-shape / (2 x)` or `-shape x / (2 mean^2)`.
+fn far_exponent(x: f64, mean: f64, shape: f64) -> Pair {
+    if x < mean {
+        // A single division for the least numbers, beside which nothing else counts.
+        return if x < 1e-200 {
+            exactly(-0.5 * shape / x)
+        } else {
+            pair_div(exactly(-0.5 * shape), exactly(x))
+        };
+    }
+    let small = x * DOWN;
+    if 0.5 * shape * small / mean / mean > 1e200 {
+        return exactly(-INFINITY);
+    }
+    let p = pair_div(pair_mul(exactly(-0.5 * shape), exactly(small)), exactly(mean));
+    enlarged(pair_div(p, exactly(mean)))
+}
+
+fn is_far(x: f64, mean: f64) -> bool {
+    let r = x / mean;
+    r > FAR || r < 1.0 / FAR
+}
+
+pub fn density(x: f64, mean: f64, shape: f64) -> Tail {
+    if x <= 0.0 || x == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    if is_far(x, mean) {
+        let e = far_exponent(x, mean, shape);
+        if e.hi < -1e200 {
+            return Tail { log: e, factor: exactly(1.0) };
+        }
+        // `sqrt(shape / (2 pi x^3))` by its logarithm, because the cube can overflow.
+        let c = Pair { hi: ROOT_PI_INVERSE[0], lo: ROOT_PI_INVERSE[1] };
+        let l = pair_add(
+            ln_extended(exactly(0.5 * shape)),
+            pair_mul(ln_extended(exactly(x)), exactly(-3.0)),
+        );
+        return Tail { log: pair_add(e, times(l, 0.5)), factor: c };
+    }
+    let r = reduced(x, mean, shape);
+    let c = Pair { hi: ROOT_PI_INVERSE[0], lo: ROOT_PI_INVERSE[1] };
+    over(Tail { log: negated(pair_mul(r.a, r.a)), factor: pair_mul(r.root, c) }, x)
+}
+
+/// `e^(a^2) erfc a` for `a > -0.75`.
+fn scaled(a: Pair) -> Pair {
+    if a.hi >= 0.75 {
+        return scaled_erfc(a);
+    }
+    pair_mul(power(pair_mul(a, a)), pair_add(exactly(1.0), negated(erf_near(a))))
+}
+
+/// `scaled(a) - scaled(a + h)` for `a > -0.75`, as an integral of a positive function. For an `h`
+/// up to where the difference is half of `scaled(a)`, the error of the rule is below 2^-63.
+fn gap(a: Pair, h: Pair) -> Pair {
+    // Beyond `end` the exponential is below e^-48.
+    let end = 48.0 / (f64_sqrt(a.hi * a.hi + 48.0) + a.hi);
+    let mut s = exactly(0.0);
+    for i in 0..16usize {
+        let node = Pair { hi: NODE_HIGH[i], lo: NODE_LOW[i] };
+        let both = pair_add(part(negated(node), end, a, h), part(node, end, a, h));
+        s = pair_add(s, pair_mul(both, Pair { hi: WEIGHT_HIGH[i], lo: WEIGHT_LOW[i] }));
+    }
+    let c = Pair { hi: ROOT_PI_INVERSE[0], lo: ROOT_PI_INVERSE[1] };
+    pair_mul(pair_mul(s, c), exactly(end))
+}
+
+/// The function at the point of the interval from 0 to `end` that belongs to a node.
+fn part(node: Pair, end: f64, a: Pair, h: Pair) -> Pair {
+    let u = pair_mul(pair_add(exactly(1.0), node), exactly(0.5 * end));
+    let fall = pair_mul(u, pair_add(u, times(a, 2.0)));
+    let rest = expm1_extended(times(pair_mul(u, h), -2.0));
+    negated(pair_mul(power(negated(fall)), rest))
+}
+
+/// The probability above `x` for `a > -0.75`.
+fn above(r: &Reduced) -> Tail {
+    let h = times(r.root, 2.0);
+    let near = scaled(r.a);
+    let far = scaled(pair_add(r.a, h));
+    let d = if far.hi <= 0.5 * near.hi { pair_add(near, negated(far)) } else { gap(r.a, h) };
+    Tail { log: negated(pair_mul(r.a, r.a)), factor: times(d, 0.5) }
+}
+
+pub fn tail(x: f64, mean: f64, shape: f64, upper: bool) -> Tail {
+    if x <= 0.0 || x == INFINITY || is_far(x, mean) {
+        return whole((x < mean) == upper);
+    }
+    let r = reduced(x, mean, shape);
+    if r.a.hi >= 0.0 {
+        let t = above(&r);
+        return if upper { t } else { complement(t) };
+    }
+    let a = negated(r.a);
+    let both = pair_add(scaled(a), scaled(pair_add(times(r.root, 2.0), r.a)));
+    let t = Tail { log: negated(pair_mul(a, a)), factor: times(both, 0.5) };
+    if !upper {
+        return t;
+    }
+    if value(t).hi < 0.75 { complement(t) } else { above(&r) }
+}
+
+pub fn pdf(x: f64, mean: f64, shape: f64) -> f64 {
+    if x != x || !valid(mean, shape) { NAN } else { rounded(density(x, mean, shape)) }
+}
+
+pub fn ln_pdf(x: f64, mean: f64, shape: f64) -> f64 {
+    if x != x || !valid(mean, shape) { NAN } else { logarithm(density(x, mean, shape)) }
+}
+
+pub fn cdf(x: f64, mean: f64, shape: f64) -> f64 {
+    if x != x || !valid(mean, shape) { NAN } else { rounded(tail(x, mean, shape, false)) }
+}
+
+pub fn sf(x: f64, mean: f64, shape: f64) -> f64 {
+    if x != x || !valid(mean, shape) { NAN } else { rounded(tail(x, mean, shape, true)) }
+}
+
+/// The `x / mean` at which `sqrt(2) a` is `c sqrt(shape / mean)`.
+fn quotient_at(c: f64) -> f64 {
+    let s = f64_sqrt(c * c + 4.0);
+    let r = if c < 0.0 { 2.0 / (s - c) } else { 0.5 * (s + c) };
+    r * r
+}
+
+/// A place on the side from which Newton's method runs to the answer without a detour. The
+/// lower tail lies between the normal probability of `sqrt(2) a` and twice that. The upper one is
+/// below it, and below that of a motion without drift.
+fn start(q: f64, mean: f64, shape: f64, upper: bool) -> f64 {
+    let root = f64_sqrt(shape / mean);
+    if !upper {
+        return mean * quotient_at(ml_normal::quantile(0.5 * q) / root);
+    }
+    let x = mean * quotient_at(ml_normal::sf_quantile(q) / root);
+    let e = ml_erf::erf_inv(q);
+    let free = 0.5 * shape / e / e;
+    if free < x { free } else { x }
+}
+
+/// The same for a `shape / mean` of 2^62 or more. The two tails are then those of the normal
+/// distribution at `sqrt(2) a`, but for a shift of `x` by less than 2^-63 of itself. The standard
+/// deviation can be far below the distance of two numbers, so there is nothing to search.
+fn beside_mean(q: f64, mean: f64, shape: f64, upper: bool) -> f64 {
+    let z = if upper { ml_normal::sf_quantile(q) } else { ml_normal::quantile(q) };
+    let c = z / f64_sqrt(shape / mean);
+    // `quotient_at(c) - 1`.
+    mean + mean * (0.5 * c * (c + f64_sqrt(c * c + 4.0)))
+}
+
+/// The `x` whose tail is `q`, for `0 < q <= 1/2`.
+fn place(q: f64, mean: f64, shape: f64, upper: bool) -> f64 {
+    if shape / mean >= 4.611686018427388e18 {
+        return beside_mean(q, mean, shape, upper);
+    }
+    let wanted = ln_extended(exactly(q));
+    let mut x = start(q, mean, shape, upper);
+    let mut step: f64 = 0.0;
+    for _round in 0..100u32 {
+        let t = tail(x, mean, shape, upper);
+        let d = density(x, mean, shape);
+        let l = pair_add(t.log, ln_extended(t.factor));
+        let miss = pair_add(l, negated(wanted)).hi;
+        // The derivative of the logarithm of the tail with respect to `ln x`.
+        let slope = exp(d.log.hi - t.log.hi) * (d.factor.hi / t.factor.hi) * x;
+        step = if upper { miss / slope } else { -miss / slope };
+        step = if step > 30.0 { 30.0 } else if step < -30.0 { -30.0 } else { step };
+        let next = x + x * expm1(step);
+        if next == x || f64_abs(step) < 1e-9 && f64_abs(miss) < 1e-7 {
+            break;
+        }
+        x = next;
+    }
+    x + x * (step + 0.5 * step * step)
+}
+
+fn either_quantile(q: f64, mean: f64, shape: f64, upper: bool) -> f64 {
+    if !(valid(mean, shape) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 {
+        return if (q == 0.0) == upper { INFINITY } else { 0.0 };
+    }
+    // `1 - q` is exact for `q` above 1/2.
+    if q <= 0.5 { place(q, mean, shape, upper) } else { place(1.0 - q, mean, shape, !upper) }
+}
+
+pub fn quantile(p: f64, mean: f64, shape: f64) -> f64 {
+    either_quantile(p, mean, shape, false)
+}
+
+pub fn sf_quantile(q: f64, mean: f64, shape: f64) -> f64 {
+    either_quantile(q, mean, shape, true)
+}
+
+pub fn variance(mean: f64, shape: f64) -> f64 {
+    if !valid(mean, shape) {
+        return NAN;
+    }
+    let square = pair_mul(exactly(mean), exactly(mean));
+    let v = pair_mul(square, pair_div(exactly(mean), exactly(shape)));
+    v.hi + v.lo
+}

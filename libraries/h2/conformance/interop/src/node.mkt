@@ -1,0 +1,429 @@
+// The engine against Node's http2 module (nghttp2). See node_server.js for
+// the routes. Node writes each request that it decodes to a log, so its
+// decoder checks the header blocks of the engine.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use report::Report;
+use report::check;
+use headers::Coder;
+use client::Client;
+use client::flush;
+use draws::Random;
+use lists::add;
+use lists::built;
+
+struct Session {
+    client: Client,
+    handle: i64,
+    tls: bool,
+    port: u64,
+    closed: bool,
+    /// Every request, as an event of kind 0, and every event.
+    requests: Writer,
+    seen: Vec<u8>,
+    /// The response after Node's PING was right.
+    pinged: bool,
+}
+
+/// The argument that names Node's log.
+const LOG: usize = 3;
+
+/// What to wait for besides a kind of event: the end of a stream, or any
+/// event.
+const DONE: u8 = 200;
+const MORE: u8 = 201;
+
+/// Whether the stream has ended.
+fn done(s: &Session, stream: u32) -> bool {
+    let mut start: usize = 0;
+    while start < s.seen.len()
+        decreases s.seen.len() - start
+    {
+        let e = events::at(&s.seen, start);
+        if e.stream == stream && (e.end || e.kind == events::RESET || e.kind == events::STREAM_ERROR) { return true; }
+        start = e.next;
+    }
+    false
+}
+
+/// The first event of a kind on a stream, or one of kind 0.
+fn event(s: &Session, kind: u8, stream: u32) -> events::Event {
+    let mut start: usize = 0;
+    while start < s.seen.len()
+        decreases s.seen.len() - start
+    {
+        let e = events::at(&s.seen, start);
+        if e.kind == kind && (stream == 0 || e.stream == stream) { return e; }
+        start = e.next;
+    }
+    events::find(b"", kind, 0)
+}
+
+fn reached(s: &Session, kind: u8, stream: u32, before: usize) -> bool {
+    if kind == DONE { return done(&s, stream); }
+    if kind == MORE { return s.seen.len() > before; }
+    let e = event(&s, kind, stream);
+    e.kind == kind
+}
+
+/// Move bytes both ways until the event comes, for at most two minutes.
+fn wait(r: &mut Report, k: &Coder, s: &mut Session, kind: u8, stream: u32) -> bool uses io, net, time, alloc {
+    let deadline = link::after(120000);
+    let before = s.seen.len();
+    while true {
+        flush(&mut r, &k, &mut s.client);
+        let sent = link::send(s.handle, &s.client.output);
+        if !sent { s.closed = true; }
+        if reached(&s, kind, stream, before) { return true; }
+        let late = link::passed(deadline);
+        if s.closed || late { return false; }
+        let read = link::receive(s.handle, 500);
+        if read.closed { s.closed = true; }
+        if read.bytes.len() > 0 {
+            let got = client::step(&mut r, &k, &mut s.client, &read.bytes, true);
+            let kept = std::bytes::append(&mut s.seen, &got);
+            if !kept || s.client.last == events::CONNECTION_ERROR { s.closed = true; }
+        }
+    }
+    false
+}
+
+fn request(s: &Session, path: &[u8]) -> Vec<u8> uses alloc {
+    let mut authority = writer();
+    put(&mut authority, b"127.0.0.1:");
+    std::byte_writer::number(&mut authority, s.port);
+    let host = built(&mut authority);
+    let mut out = writer();
+    add(&mut out, b":method", b"POST");
+    if s.tls { add(&mut out, b":scheme", b"https"); } else { add(&mut out, b":scheme", b"http"); }
+    add(&mut out, b":path", &path);
+    add(&mut out, b":authority", &host);
+    add(&mut out, b"content-type", b"application/grpc");
+    add(&mut out, b"te", b"trailers");
+    add(&mut out, b"user-agent", b"makoto-h2/0.1");
+    built(&mut out)
+}
+
+fn open(r: &mut Report, k: &Coder, s: &mut Session, fields: &[u8], end: bool) -> u32 uses io, net, time, alloc {
+    let reply = client::request(&mut r, &k, &mut s.client, &fields, end, client::ROOM);
+    let sent = link::send(s.handle, &s.client.output);
+    check(&mut r, report::NODE, sent && reply.code == conn::SENT, b"a request was refused");
+    events::add(&mut s.requests, 0, reply.stream, 0, end, &fields);
+    reply.stream
+}
+
+/// Open a stream for a path and wait for its end.
+fn visit(r: &mut Report, k: &Coder, s: &mut Session, path: &[u8]) -> u32 uses io, net, time, alloc {
+    let fields = request(&s, &path);
+    let stream = open(&mut r, &k, &mut s, &fields, true);
+    let ended = wait(&mut r, &k, &mut s, DONE, stream);
+    if ended { stream } else { 0 }
+}
+
+/// Send a body as the windows allow, then the end of the stream.
+fn upload(r: &mut Report, k: &Coder, s: &mut Session, stream: u32, body: &[u8]) -> bool uses io, net, time, alloc {
+    let mut sent: usize = 0;
+    while true {
+        let reply = client::send(&mut r, &k, &mut s.client, stream, &body[sent..body.len()], true, client::ROOM);
+        if reply.code == conn::SENT {
+            let written = link::send(s.handle, &s.client.output);
+            sent += reply.sent;
+            if !written || sent == body.len() { return written; }
+        } else {
+            if reply.code != conn::SEND_BLOCKED { return false; }
+            let more = wait(&mut r, &k, &mut s, MORE, 0);
+            if !more { return false; }
+        }
+    }
+    false
+}
+
+/// All DATA of a stream.
+fn received(s: &Session, stream: u32) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    let mut start: usize = 0;
+    while start < s.seen.len()
+        decreases s.seen.len() - start
+    {
+        let e = events::at(&s.seen, start);
+        if e.kind == events::DATA && e.stream == stream { put(&mut out, &s.seen[e.start..e.next]); }
+        start = e.next;
+    }
+    built(&mut out)
+}
+
+/// Whether the header list of an event of the stream has this field.
+fn field(s: &Session, kind: u8, stream: u32, name: &[u8], value: &[u8]) -> bool {
+    let e = event(&s, kind, stream);
+    e.kind == kind && tables::find(&s.seen[e.start..e.next], &name, &value, true) > 0
+}
+
+/// Eight calls at once with bodies and long metadata.
+fn echoes(r: &mut Report, k: &Coder, s: &mut Session) uses io, net, time, alloc {
+    let mut random = draws::random(3);
+    let mut printable = [0u8; 94];
+    for i in 0usize..94 { printable[i] = (33 + i) as u8; }
+    let sizes = [0usize, 10, 1000, 20000];
+    let mut streams = [0u32; 8];
+    let mut bodies = writer();
+    for i in 0usize..8 {
+        let base = request(&s, b"/echo");
+        let mut list = writer();
+        put(&mut list, &base);
+        let digit = [48u8 + i as u8];
+        add(&mut list, b"x-call", &digit);
+        let blob = draws::bytes(&mut random, 0, 3000, &printable);
+        add(&mut list, b"x-blob", &blob);
+        add(&mut list, b"grpc-timeout", b"10S");
+        let fields = built(&mut list);
+        streams[i] = open(&mut r, &k, &mut s, &fields, false);
+        let size = draws::choice(&mut random, &sizes);
+        let payload = draws::sized(&mut random, size, b"");
+        let mut message = writer();
+        put(&mut message, b"\0");
+        frames::put_word(&mut message, size as u32);
+        put(&mut message, &payload);
+        let body = built(&mut message);
+        add(&mut bodies, &body, b"");
+    }
+    let all = built(&mut bodies);
+    let mut start: usize = 0;
+    for i in 0usize..8 {
+        let f = lists::at(&all, start);
+        let sent = upload(&mut r, &k, &mut s, streams[i], &all[f.name..f.value]);
+        check(&mut r, report::NODE, sent, b"an upload failed");
+        start = f.end;
+    }
+    start = 0;
+    for i in 0usize..8 {
+        let ended = wait(&mut r, &k, &mut s, DONE, streams[i]);
+        let f = lists::at(&all, start);
+        let body = received(&s, streams[i]);
+        let e = event(&s, events::HEADERS, streams[i]);
+        // The status comes first.
+        let good = ended && e.kind == events::HEADERS
+            && std::bytes::starts_with(&s.seen[e.start..e.next], b"\0\x07\0\x03:status200")
+            && equal(&body, &all[f.name..f.value]) && field(&s, events::TRAILERS, streams[i], b"grpc-status", b"0");
+        check(&mut r, report::NODE_ECHO, good, b"an echo differs");
+        start = f.end;
+    }
+}
+
+/// Bodies far above the windows, both ways.
+fn large(r: &mut Report, k: &Coder, s: &mut Session) uses io, net, time, alloc {
+    let stream = visit(&mut r, &k, &mut s, b"/big/1000000");
+    let body = received(&s, stream);
+    let mut good = stream > 0 && body.len() == 1000000;
+    for i in 0usize..body.len() {
+        if body[i] as usize != i % 251 { good = false; }
+    }
+    check(&mut r, report::NODE_BIG, good && field(&s, events::TRAILERS, stream, b"grpc-status", b"0"),
+        b"a response of 1000000 bytes");
+    sink(&mut r, &k, &mut s, report::NODE_SINK, 300000, b"300000", false);
+}
+
+/// Send `size` zeros. Node answers with their number. With `large`, some
+/// frames must have more than 16384 bytes.
+fn sink(r: &mut Report, k: &Coder, s: &mut Session, kind: usize, size: usize, want: &[u8], large: bool)
+    uses io, net, time, alloc
+{
+    let before = s.client.peer.large;
+    let fields = request(&s, b"/sink");
+    let stream = open(&mut r, &k, &mut s, &fields, false);
+    let body = talk::copies(0, size);
+    let sent = upload(&mut r, &k, &mut s, stream, &body);
+    check(&mut r, kind, sent, b"a long upload failed");
+    let ended = wait(&mut r, &k, &mut s, DONE, stream);
+    let answer = received(&s, stream);
+    let framed = !large || s.client.peer.large > before;
+    check(&mut r, kind, ended && equal(&answer, &want) && framed, b"the size of an upload or of its frames");
+}
+
+/// The offset of the last log entry with this event, or the log's length.
+fn entry(log: &[u8], name: &[u8]) -> usize {
+    let mut found = log.len();
+    let mut start: usize = 0;
+    while start < log.len()
+        decreases log.len() - start
+    {
+        let place = std::json::field(&log, start, b"event");
+        if place < log.len() && std::json::is_value(&log, place, &name) { found = start; }
+        let end = std::json::end(&log, start);
+        if end <= start { return found; }
+        start = end + 1;
+    }
+    found
+}
+
+/// Whether the last entry with this event has this value.
+fn logged(log: &[u8], name: &[u8], key: &[u8], value: &[u8]) -> bool {
+    let start = entry(&log, &name);
+    if start >= log.len() { return false; }
+    let place = std::json::field(&log, start, &key);
+    place < log.len() && std::json::is_value(&log, place, &value)
+}
+
+/// The server's reset, PING and SETTINGS, and the client's PING.
+fn control(r: &mut Report, k: &Coder, s: &mut Session) uses io, net, time, alloc {
+    let fields = request(&s, b"/cancel");
+    let cancelled = open(&mut r, &k, &mut s, &fields, false);
+    let reset = wait(&mut r, &k, &mut s, events::RESET, cancelled);
+    let e = event(&s, events::RESET, cancelled);
+    let head = event(&s, events::HEADERS, cancelled);
+    check(&mut r, report::NODE_CANCEL, reset && e.code == 8 && head.kind == events::HEADERS, b"the server's RST_STREAM");
+    let pinged = visit(&mut r, &k, &mut s, b"/ping");
+    let body = received(&s, pinged);
+    s.pinged = pinged > 0 && equal(&body, b"pinged");
+    let changed = visit(&mut r, &k, &mut s, b"/settings");
+    check(&mut r, report::NODE_SETTINGS, changed > 0 && s.client.peer.frame_limit == 20000
+        && s.client.peer.server_window == 100000, b"the server's SETTINGS");
+    sink(&mut r, &k, &mut s, report::NODE_LARGER, 250000, b"250000", true);
+    let ping = client::ping(&mut r, &mut s.client, b"mkt-ping");
+    check(&mut r, report::NODE_PONG, ping, b"a PING was refused");
+    let pong = wait(&mut r, &k, &mut s, events::PONG, 0);
+    check(&mut r, report::NODE_PONG, pong, b"no answer to a PING");
+}
+
+/// An error without a message, then the end of the connection.
+fn endings(r: &mut Report, k: &Coder, s: &mut Session) uses io, net, time, alloc {
+    let failed = visit(&mut r, &k, &mut s, b"/fail");
+    let tail = event(&s, events::TRAILERS, failed);
+    check(&mut r, report::NODE_FAIL, failed > 0 && field(&s, events::HEADERS, failed, b"grpc-status", b"13")
+        && tail.kind == 0, b"a gRPC error");
+    let fields = request(&s, b"/goaway");
+    let last = open(&mut r, &k, &mut s, &fields, true);
+    let left = wait(&mut r, &k, &mut s, events::GOAWAY, 0);
+    let e = event(&s, events::GOAWAY, 0);
+    check(&mut r, report::NODE_GOAWAY, left && e.code == 0 && e.stream == last && equal(&s.seen[e.start..e.next], b"bye"),
+        b"the server's GOAWAY");
+    let again = request(&s, b"/echo");
+    let reply = client::request(&mut r, &k, &mut s.client, &again, false, client::ROOM);
+    check(&mut r, report::NODE_GOAWAY, reply.code == conn::SEND_CLOSED, b"a request after GOAWAY");
+    client::goaway(&mut r, &mut s.client, 0);
+    flush(&mut r, &k, &mut s.client);
+    let sent = link::send(s.handle, &s.client.output);
+}
+
+/// The place of the member after this one, or the log's length.
+fn following(log: &[u8], at: usize) -> usize {
+    let colon = std::json::end(&log, at);
+    let comma = std::json::end(&log, colon + 1);
+    if comma < log.len() && log[comma] == 44 { comma + 1 } else { log.len() }
+}
+
+/// Whether Node decoded exactly these fields. It adds names in brackets.
+fn decoded(log: &[u8], object: usize, list: &[u8]) -> bool uses alloc {
+    let mut count: usize = 0;
+    let mut start: usize = 0;
+    while start < list.len()
+        decreases list.len() - start
+    {
+        let f = lists::at(&list, start);
+        let place = std::json::field(&log, object, &list[f.name..f.value]);
+        let text = std::json_value::string(&log, place);
+        let same = match text { Some(v) => equal(&v, &list[f.value..f.end]), None => false };
+        if !same { return false; }
+        count += 1;
+        start = f.end;
+    }
+    let mut names: usize = 0;
+    let mut next = object + 1;
+    while next < log.len()
+        decreases log.len() - next
+    {
+        if log[next + 1] != 91 { names += 1; }
+        next = following(&log, next);
+    }
+    names == count
+}
+
+/// The headers of a request in the log, or the log's length.
+fn request_entry(log: &[u8], stream: u32) -> usize {
+    let mut start: usize = 0;
+    while start < log.len()
+        decreases log.len() - start
+    {
+        let place = std::json::field(&log, start, b"event");
+        let id = std::json::field(&log, start, b"id");
+        let number = std::json_value::unsigned(&log, id);
+        if place < log.len() && std::json::is_value(&log, place, b"\"request\"") && number == Some(stream as u64) {
+            return std::json::field(&log, start, b"headers");
+        }
+        let end = std::json::end(&log, start);
+        if end <= start { return log.len(); }
+        start = end + 1;
+    }
+    log.len()
+}
+
+fn requests(r: &mut Report, s: &mut Session, log: &[u8]) uses io, alloc {
+    let sent = built(&mut s.requests);
+    let mut start: usize = 0;
+    while start < sent.len()
+        decreases sent.len() - start
+    {
+        let e = events::at(&sent, start);
+        let headers = request_entry(&log, e.stream);
+        let same = decoded(&log, headers, &sent[e.start..e.next]);
+        check(&mut r, report::NODE_REQUESTS, same, b"Node decoded another request");
+        start = e.next;
+    }
+}
+
+/// What Node saw.
+fn compare_log(r: &mut Report, s: &mut Session, log: &[u8]) uses io, alloc {
+    check(&mut r, report::NODE_PING, s.pinged && logged(&log, b"\"pong\"", b"error", b"null")
+        && logged(&log, b"\"pong\"", b"payload", b"\"nodeping\""), b"the answer to Node's PING");
+    check(&mut r, report::NODE_SETTINGS, logged(&log, b"\"settings-acked\"", b"error", b"null"),
+        b"the acknowledgement of Node's SETTINGS");
+    requests(&mut r, &mut s, &log);
+    let session = entry(&log, b"\"session-error\"") < log.len();
+    let frame = entry(&log, b"\"frame-error\"") < log.len();
+    let stream = entry(&log, b"\"stream-error\"") < log.len();
+    let farewell = entry(&log, b"\"goaway-received\"") == log.len() || logged(&log, b"\"goaway-received\"", b"code", b"0");
+    check(&mut r, report::NODE_ERRORS, !session && !frame && !stream && farewell, b"Node reported an error");
+    if s.tls {
+        check(&mut r, report::NODE_CERTIFICATE, logged(&log, b"\"session\"", b"alpn", b"\"h2\"")
+            && logged(&log, b"\"session\"", b"authorized", b"true")
+            && logged(&log, b"\"session\"", b"client_cn", b"\"h2-interop-test-client\"")
+            && logged(&log, b"\"session\"", b"protocol", b"\"TLSv1.3\""), b"the TLS session");
+    }
+}
+
+/// The log so far. Its path is an argument of the program.
+fn file() -> Vec<u8> uses env, fs, alloc {
+    let found = std::file_args::read_argument(LOG, 16777216);
+    let bytes: Vec<u8> = match found { Some(v) => v, None => { return vec_new(); } };
+    return bytes;
+}
+
+/// Read the log once Node has written the end of the session to it.
+fn read_log() -> Vec<u8> uses env, fs, time, alloc {
+    let deadline = link::after(120000);
+    while true {
+        let log = file();
+        let late = link::passed(deadline);
+        if late || entry(&log, b"\"session-close\"") < log.len() { return log; }
+        let slept = os_sleep_ms(100);
+    }
+    return vec_new();
+}
+
+/// Talk to Node on `port`.
+pub fn run(r: &mut Report, k: &Coder, handle: i64, port: u64, tls: bool) uses io, env, fs, net, time, alloc {
+    let client = client::client(&mut r, 65535, 1048576, 16384);
+    let seen: Vec<u8> = vec_new();
+    let requests = writer();
+    let mut s = Session { client: client, handle: handle, tls: tls, port: port, closed: false, requests: requests, seen: seen, pinged: false };
+    let greeted = wait(&mut r, &k, &mut s, events::SETTINGS, 0);
+    check(&mut r, report::NODE, greeted, b"no SETTINGS from Node");
+    echoes(&mut r, &k, &mut s);
+    large(&mut r, &k, &mut s);
+    control(&mut r, &k, &mut s);
+    endings(&mut r, &k, &mut s);
+    let text = read_log();
+    compare_log(&mut r, &mut s, &text);
+    check(&mut r, report::NODE_OUTPUT, s.client.peer.errors == 0, &s.client.peer.message);
+}

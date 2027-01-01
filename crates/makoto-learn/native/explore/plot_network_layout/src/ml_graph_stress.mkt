@@ -1,0 +1,149 @@
+use ml_geometry::point;
+use ml_graph::{FAR, hops, same};
+use ml_order_links::nth;
+use ml_vec::push;
+
+fn place(all: &[Point], i: usize) -> Point {
+    if i < all.len() { all[i] } else { point(0.0, 0.0) }
+}
+
+fn put(all: &mut [Point], i: usize, p: Point) {
+    if i < all.len() {
+        all[i] = p;
+    }
+}
+
+/// The distances between all things, row by row.
+fn table_of(g: &Graph) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut out: Vec<u32> = vec_new();
+    for i in 0..g.count {
+        let far = hops(&g, i)?;
+        for j in 0..far.len() {
+            push(&mut out, nth(&far, j) as% u32)?;
+        }
+    }
+    Ok(out)
+}
+
+fn between(p: Point, q: Point) -> f64 {
+    let dx = p.x - q.x;
+    let dy = p.y - q.y;
+    f64_sqrt(dx * dx + dy * dy)
+}
+
+fn whole_at(table: &[u32], k: usize) -> u32 {
+    if k < table.len() { table[k] } else { 0 }
+}
+
+fn wanted(table: &[u32], k: usize) -> f64 {
+    if k < table.len() { table[k] as% f64 } else { 0.0 }
+}
+
+fn stress_in(table: &[u32], n: usize, at: &[Point], scale: f64) -> f64 {
+    let mut sum: f64 = 0.0;
+    for i in 0..n {
+        for j in 0..i {
+            let d = wanted(&table, i *% n +% j);
+            if d < FAR as% f64 {
+                let e = (scale * between(place(&at, i), place(&at, j)) - d) / d;
+                sum += e * e;
+            }
+        }
+    }
+    sum
+}
+
+pub fn stress(g: &Graph, at: &[Point]) -> Result<f64, Error> {
+    if at.len() != g.count {
+        return Err(Error::Shape);
+    }
+    if g.count > MOST {
+        return Err(Error::Limit);
+    }
+    let table = table_of(&g)?;
+    Ok(stress_in(&table, g.count, &at, 1.0))
+}
+
+pub fn relative_stress(g: &Graph, at: &[Point]) -> Result<f64, Error> {
+    if at.len() != g.count {
+        return Err(Error::Shape);
+    }
+    if g.count > MOST {
+        return Err(Error::Limit);
+    }
+    let table = table_of(&g)?;
+    let mut above: f64 = 0.0;
+    let mut below: f64 = 0.0;
+    let mut pairs: f64 = 0.0;
+    for i in 0..g.count {
+        for j in 0..i {
+            let d = wanted(&table, i *% g.count +% j);
+            if d < FAR as% f64 {
+                let r = between(place(&at, i), place(&at, j)) / d;
+                above += r;
+                below += r * r;
+                pairs += 1.0;
+            }
+        }
+    }
+    if !(pairs > 0.0) {
+        return Ok(0.0);
+    }
+    let scale = if below > 0.0 { above / below } else { 1.0 };
+    Ok(stress_in(&table, g.count, &at, scale) / pairs)
+}
+
+pub fn relaxed(g: &Graph, from: &[Point], rounds: usize) -> Result<Vec<Point>, Error> {
+    let n = g.count;
+    if from.len() != n {
+        return Err(Error::Shape);
+    }
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    let table = table_of(&g)?;
+    for k in 0..table.len() {
+        if whole_at(&table, k) as usize == FAR {
+            return Err(Error::Domain);
+        }
+    }
+    let mut at = same(&from)?;
+    let mut last = stress_in(&table, n, &at, 1.0);
+    for round in 0..rounds {
+        for i in 0..n {
+            let p = settled(&table, n, &at, i);
+            put(&mut at, i, p);
+        }
+        let now = stress_in(&table, n, &at, 1.0);
+        if last - now <= 1e-5 * last {
+            break;
+        }
+        last = now;
+    }
+    Ok(at)
+}
+
+/// The mean of the places at the right distance from each other thing, in the direction in which the thing is now.
+fn settled(table: &[u32], n: usize, at: &[Point], i: usize) -> Point {
+    let own = place(&at, i);
+    let mut x: f64 = 0.0;
+    let mut y: f64 = 0.0;
+    let mut all: f64 = 0.0;
+    for j in 0..at.len() {
+        if j != i {
+            let q = at[j];
+            let d = wanted(&table, i *% n +% j);
+            let r = between(own, q);
+            let w = 1.0 / (d * d);
+            // Two things at one place go apart along the first axis.
+            let ux = if r > 0.0 { (own.x - q.x) / r } else { if i < j { 1.0 } else { -1.0 } };
+            let uy = if r > 0.0 { (own.y - q.y) / r } else { 0.0 };
+            x += w * (q.x + d * ux);
+            y += w * (q.y + d * uy);
+            all += w;
+        }
+    }
+    if all > 0.0 { point(x / all, y / all) } else { own }
+}

@@ -1,0 +1,73 @@
+use learn_exact_grid::along;
+use learn_exact_integer::{floor, larger, nearest};
+use learn_exact_order::ends;
+use learn_failure::{plain, put};
+use ml_error::Error;
+
+/// The numerators whose truncated quotient by `divisor` lies from `low` to `high`.
+fn dividends(low: BigInt, high: BigInt, divisor: Positive) -> (BigInt, BigInt) {
+    let a: BigInt = if low >= 1 { low * divisor } else { (low - 1) * divisor + 1 };
+    let b: BigInt = if high < 0 { high * divisor } else { (high + 1) * divisor - 1 };
+    (a, b)
+}
+
+/// The constants that keep every rounded error within `error`, as an interval. It is empty when
+/// its first end exceeds the second.
+fn window(sums: &[BigInt], labels: &[BigInt], divisor: Positive, error: BigInt) -> (BigInt, BigInt)
+    requires sums.len() == labels.len() && sums.len() >= 1
+{
+    let mut first: BigInt = 0;
+    let mut last: BigInt = 0;
+    for i in 0..sums.len() {
+        let (a, b) = dividends(labels[i] - error, labels[i] + error, divisor);
+        if i == 0 || a - sums[i] > first {
+            first = a - sums[i];
+        }
+        if i == 0 || b - sums[i] < last {
+            last = b - sums[i];
+        }
+    }
+    (first, last)
+}
+
+/// The middle of an interval, or an integer offset after division when one is inside, or 0.
+fn chosen(a: BigInt, b: BigInt, divisor: Positive) -> BigInt {
+    if a <= 0 && b >= 0 {
+        return 0;
+    }
+    let middle = floor(a + b, 2);
+    // A multiple of the divisor is an integer offset after division.
+    let whole: BigInt = nearest(middle, divisor) * divisor;
+    if a <= whole && whole <= b { whole } else { middle }
+}
+
+pub fn center(matrix: &Grid, labels: &[BigInt], slopes: &[BigInt], divisor: Positive) -> Result<
+    (BigInt, BigInt),
+    Failure,
+> {
+    let mut sums: Vec<BigInt> = vec_new();
+    let mut residuals: Vec<BigInt> = vec_new();
+    for i in 0..matrix.rows
+        invariant sums.len() == i
+    {
+        let s = along(&matrix, i, &slopes);
+        put(&mut sums, s)?;
+        put(&mut residuals, labels[i] * divisor - s)?;
+    }
+    // Rounding toward zero moves a quotient by less than one. The optimum is within one of half
+    // the spread of the unrounded residuals.
+    let (low, high) = ends(&residuals);
+    let start = larger(floor(high - low, divisor * 2) - 1, 0);
+    let mut error: BigInt = start;
+    for step in 0..8
+        invariant error >= 0
+        invariant sums.len() == matrix.rows
+    {
+        let (a, b) = window(&sums, &labels, divisor, error);
+        if a <= b {
+            return Ok((chosen(a, b, divisor), error));
+        }
+        error = error + 1;
+    }
+    Err(plain(Error::Limit))
+}

@@ -1,0 +1,417 @@
+use learn_extrema::policy;
+use learn_extrema_combined::CombinedModel;
+use learn_extrema_lag::LagModel;
+use learn_extrema_lines::{listed, same_claim, same_report};
+use learn_extrema_tape::{Tape, distinct, first, flat, tape, winner};
+use learn_extrema_types::{Claim, Direction, Observation, Reader, StopReason, Target, score};
+use learn_failure::{cloned, made, put};
+use ml_text::equal;
+
+const LONG: usize = 10000;
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+fn way(i: usize) -> Direction {
+    if i == 0 { Direction::Max } else { Direction::Min }
+}
+
+fn certain(c: Claim) -> bool {
+    same_claim(c, Claim::Deterministic { gap: 0 })
+}
+
+fn empirical(c: Claim) -> bool {
+    same_claim(c, Claim::Empirical)
+}
+
+fn item(times: &[usize], i: usize) -> usize {
+    if i < times.len() { times[i] } else { usize::MAX }
+}
+
+fn holds(times: &[usize], t: usize) -> bool {
+    for i in 0..times.len() {
+        if times[i] == t {
+            return true;
+        }
+    }
+    false
+}
+
+fn set(row: &mut [u16], at: usize, count: u16) {
+    if at < row.len() {
+        row[at] = count;
+    }
+}
+
+/// A row, and the row `n` times in a row, as training recordings.
+fn with_repeats(a: &[u16], n: usize) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    let one = cloned(&a)?;
+    put(&mut rows, one)?;
+    let mut row: Vec<u16> = vec_new();
+    for _ in 0..n {
+        for t in 0..a.len() {
+            put(&mut row, a[t])?;
+        }
+    }
+    put(&mut rows, row)?;
+    Ok(rows)
+}
+
+/// Recordings of `n` and `m` times 128. Without `m` there is one.
+fn level(n: usize, m: usize) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    let one = made(n, 128u16)?;
+    put(&mut rows, one)?;
+    if m > 0 {
+        let two = made(m, 128u16)?;
+        put(&mut rows, two)?;
+    }
+    Ok(rows)
+}
+
+fn single(a: &[u8]) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    let one = listed(&a)?;
+    put(&mut rows, one)?;
+    Ok(rows)
+}
+
+fn two(a: &[u8], b: &[u8]) -> Result<Vec<Vec<u16>>, Failure>
+    uses alloc
+{
+    let mut rows = single(&a)?;
+    let other = listed(&b)?;
+    put(&mut rows, other)?;
+    Ok(rows)
+}
+
+/// A tape that gives `count` until read `stop`, and there `fault` or a failure.
+fn stopping(count: u16, stop: usize, fault: Option<u16>) -> Tape
+    requires stop > 0
+{
+    let mut t = flat(count);
+    t.good = stop - 1;
+    t.fault = fault;
+    t
+}
+
+fn a_low_scoring_marker_predicts_an_extreme_eight_ticks_later(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..2usize {
+        let d = way(i);
+        let marker: u16 = score(d, 80);
+        let extreme: u16 = score(d, 200);
+        let mut row = made(100, 128u16)?;
+        set(&mut row, 3, marker);
+        set(&mut row, 11, extreme);
+        let rows = with_repeats(&row, 20)?;
+        let model = LagModel::fit(d, &rows)?;
+        let mut pilot = policy(d, 3, Target::Best);
+        pilot.seed = Some(1234);
+        let mut pilots = flat(128);
+        let start = learn_extrema::search(pilot, LONG, &mut pilots)?;
+        let source: usize = item(&pilots.times, 0);
+        let target: usize = source +% 8;
+        r.expect("a new target", target < LONG && !holds(&pilots.times, target));
+        let mut counts = made(LONG, 128u16)?;
+        set(&mut counts, source, marker);
+        set(&mut counts, target, extreme);
+        let mut observed = tape(&counts)?;
+        let best = learn_extrema_lag::search(&model, LONG, 4, Some(1234), &mut observed)?;
+        put(&mut pilots.times, target)?;
+        r.expect("the order", first(&observed.times, &pilots.times, 4));
+        r.expect("the best", best.best == Observation { time: target, count: extreme });
+        r.expect("three uniform calls", best.uniform_calls == 3);
+    }
+    Ok(())
+}
+
+fn fifths(len: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u16> = vec_new();
+    for t in 0..len {
+        put(&mut row, 100 + (t % 5) as u16)?;
+    }
+    Ok(row)
+}
+
+fn charged(r: &mut Report, model: &LagModel, counts: &[u16], cap: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let len: usize = counts.len();
+    let mut t = tape(&counts)?;
+    let got = learn_extrema_lag::search(&model, len, cap, Some(7), &mut t)?;
+    let calls: usize = if cap < len { cap } else { len };
+    r.expect("distinct times", distinct(&t.times) && t.times.len() == calls);
+    r.expect("the first best", got.best == winner(model.direction, &counts, &t.times));
+    r.expect("the calls", got.calls == calls);
+    r.expect("the uniform calls", got.uniform_calls == calls - calls / 4);
+    r.expect("the claim", if cap >= len { certain(got.claim) } else { empirical(got.claim) });
+    Ok(())
+}
+
+fn no_duplicate_or_hidden_calls_even_near_exhaustion(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let caps = [1usize, 7, 21, 40];
+    for i in 0..2usize {
+        let rows = level(100, 0)?;
+        let model = LagModel::fit(way(i), &rows)?;
+        for len in 1..40usize {
+            let counts = fifths(len)?;
+            for j in 0..4usize {
+                charged(&mut r, &model, &counts, caps[j])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refused(r: &mut Report, d: Direction, rows: &[Vec<u16>])
+    uses io, alloc
+{
+    let got = LagModel::fit(d, &rows);
+    r.expect("malformed training", failed(&got));
+}
+
+fn stopped(r: &mut Report, model: &LagModel, stop: usize) -> Result<(), Failure>
+    uses io, alloc
+    requires stop > 0
+{
+    let mut top = stopping(128, stop, Some(256));
+    let hit = learn_extrema_lag::search(&model, 20, 8, None, &mut top)?;
+    r.expect("the calls", hit.calls == stop && top.times.len() == stop);
+    r.expect("the uniform calls", hit.uniform_calls == (if stop < 6 { stop } else { 6 }));
+    r.expect("a limit", hit.stop == StopReason::PhysicalLimit);
+    r.expect("a certain optimum", certain(hit.claim));
+    let mut high = stopping(128, stop, Some(257));
+    let bad = learn_extrema_lag::search(&model, 20, 8, None, &mut high);
+    r.expect("a count above 256", failed(&bad) && high.times.len() == stop);
+    let mut broken = stopping(128, stop, None);
+    let off = learn_extrema_lag::search(&model, 20, 8, None, &mut broken);
+    r.expect("a failed read", failed(&off) && broken.times.len() == stop);
+    Ok(())
+}
+
+fn invalid_inputs_and_physical_limit_are_handled_in_both_phases(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let none: Vec<Vec<u16>> = vec_new();
+    refused(&mut r, Direction::Min, &none);
+    let empty = single("")?;
+    refused(&mut r, Direction::Max, &empty);
+    let high = single("257")?;
+    refused(&mut r, Direction::Max, &high);
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    let row = made(20, 100u16)?;
+    put(&mut rows, row)?;
+    let model = LagModel::fit(Direction::Max, &rows)?;
+    let mut unread = flat(1);
+    let nothing = learn_extrema_lag::search(&model, 0, 8, None, &mut unread);
+    r.expect("nothing to search", failed(&nothing));
+    let free = learn_extrema_lag::search(&model, 10, 0, None, &mut unread);
+    r.expect("no budget", failed(&free) && unread.times.len() == 0);
+    stopped(&mut r, &model, 1)?;
+    stopped(&mut r, &model, 7)?;
+    let mut top = flat(256);
+    let vast = learn_extrema_lag::search(&model, usize::MAX, usize::MAX, None, &mut top)?;
+    r.expect("one call", vast.calls == 1);
+    Ok(())
+}
+
+// The combined model.
+
+/// The first marker predicts a tail reading at +8. Only that reading predicts the winner at +16,
+/// since +24 is outside the lag family.
+fn markers(d: Direction) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let mut row = made(200, 128u16)?;
+    set(&mut row, 3, score(d, 80));
+    set(&mut row, 11, score(d, 190));
+    set(&mut row, 27, score(d, 200));
+    Ok(row)
+}
+
+fn regional_pilot_can_trigger_two_successive_learned_offsets(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..2usize {
+        let d = way(i);
+        let row = markers(d)?;
+        let rows = with_repeats(&row, 5)?;
+        let model = CombinedModel::fit(d, &rows)?;
+        let mut pilots = flat(128);
+        let seed: Option<u64> = Some(1234);
+        let start = learn_extrema_region::search(&model.region, LONG, 6, seed, &mut pilots)?;
+        let source: usize = item(&pilots.times, 0);
+        let step: usize = source +% 8;
+        let target: usize = source +% 24;
+        r.expect("a target of the recording", target < LONG);
+        r.expect("new times", !holds(&pilots.times, step) && !holds(&pilots.times, target));
+        put(&mut pilots.times, step)?;
+        put(&mut pilots.times, target)?;
+        // An unseen bin, so these readings have no learned lift.
+        let mut counts = made(LONG, 124u16)?;
+        set(&mut counts, source, score(d, 80));
+        set(&mut counts, step, score(d, 190));
+        set(&mut counts, target, score(d, 200));
+        let mut observed = tape(&counts)?;
+        let got = learn_extrema_combined::search(&model, LONG, 8, seed, &mut observed)?;
+        r.expect("the order", first(&observed.times, &pilots.times, 8));
+        r.expect("the best", got.best == Observation { time: target, count: score(d, 200) });
+        r.expect("eight calls", got.calls == 8 && got.uniform_calls == 0);
+        r.expect("empirical", empirical(got.claim));
+    }
+    Ok(())
+}
+
+fn tiebreak_keeps_uniform_pilot_then_prefers_the_target_region(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let row = markers(Direction::Max)?;
+    let rows = with_repeats(&row, 5)?;
+    let model = CombinedModel::fit(Direction::Max, &rows)?;
+    let seed: Option<u64> = Some(3);
+    // All three pilot observations are the same marker. The first +8
+    // proposal wins in LagModel, but only the last +8 is preferred.
+    let mut plain = flat(80);
+    let base = learn_extrema_lag::search(&model.lag, LONG, 4, seed, &mut plain)?;
+    let a: usize = item(&plain.times, 0) +% 8;
+    let b: usize = item(&plain.times, 1) +% 8;
+    let c: usize = item(&plain.times, 2) +% 8;
+    r.expect("the first source", item(&plain.times, 3) == a);
+    r.expect("the first is not preferred", !model.region.prefers(a, LONG));
+    r.expect("the second is not preferred", !model.region.prefers(b, LONG));
+    r.expect("the third is preferred", model.region.prefers(c, LONG));
+    let mut guided = flat(80);
+    let report = learn_extrema_combined::search_tiebreak(&model, LONG, 4, seed, &mut guided)?;
+    for i in 0..3usize {
+        r.expect("the same pilot", item(&guided.times, i) == item(&plain.times, i));
+    }
+    r.expect("the preferred target", item(&guided.times, 3) == c);
+    r.expect("the calls", report.calls == 4 && report.uniform_calls == 3);
+    Ok(())
+}
+
+fn covered(r: &mut Report, model: &CombinedModel, len: usize, budget: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut t = flat(128);
+    let got = learn_extrema_combined::search(&model, len, budget, None, &mut t)?;
+    let calls: usize = if len < budget { len } else { budget };
+    r.expect("distinct times", distinct(&t.times) && t.times.len() == calls);
+    for i in 0..t.times.len() {
+        r.expect("a time of the recording", t.times[i] < len);
+    }
+    r.expect("the calls", got.calls == calls && got.uniform_calls == 0);
+    r.expect("the first tie", got.best.time == item(&t.times, 0));
+    if budget >= len {
+        r.expect("exhausted", got.stop == StopReason::Exhausted);
+        r.expect("a certain optimum", certain(got.claim));
+    } else {
+        r.expect("the budget", got.stop == StopReason::BudgetReached);
+        r.expect("empirical", empirical(got.claim));
+    }
+    r.expect("a seed", got.seed != None);
+    let mut replay = flat(128);
+    let again = learn_extrema_combined::search(&model, len, budget, got.seed, &mut replay)?;
+    r.expect("the same times", first(&replay.times, &t.times, calls));
+    r.expect("the same report", same_report(&got, &again));
+    Ok(())
+}
+
+fn one_budget_and_replay_seed_cover_both_phases(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let rows = level(100, 120)?;
+    let model = CombinedModel::fit(Direction::Max, &rows)?;
+    covered(&mut r, &model, 19, 3)?;
+    covered(&mut r, &model, 19, 11)?;
+    covered(&mut r, &model, 19, 18)?;
+    covered(&mut r, &model, 19, 30)?;
+    covered(&mut r, &model, usize::MAX, 11)
+}
+
+fn halted(r: &mut Report, model: &CombinedModel, stop: usize) -> Result<(), Failure>
+    uses io, alloc
+    requires stop > 0
+{
+    let seed: Option<u64> = Some(42);
+    let mut low = stopping(128, stop, Some(0));
+    let hit = learn_extrema_combined::search(&model, 20, 8, seed, &mut low)?;
+    r.expect("the calls", hit.calls == stop && low.times.len() == stop);
+    r.expect("no uniform call", hit.uniform_calls == 0);
+    r.expect("a limit", hit.stop == StopReason::PhysicalLimit);
+    r.expect("a certain optimum", certain(hit.claim));
+    r.expect("the count", hit.best.count == 0);
+    let mut high = stopping(128, stop, Some(257));
+    let bad = learn_extrema_combined::search(&model, 20, 8, seed, &mut high);
+    r.expect("a count above 256", failed(&bad) && high.times.len() == stop);
+    let mut broken = stopping(128, stop, None);
+    let off = learn_extrema_combined::search(&model, 20, 8, seed, &mut broken);
+    r.expect("the message", says(&off, "offline") && broken.times.len() == stop);
+    Ok(())
+}
+
+fn errors_and_physical_limits_stop_at_the_phase_boundary(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let one = single("128")?;
+    let alone = CombinedModel::fit(Direction::Min, &one);
+    r.expect("one recording", failed(&alone));
+    let high = two("128", "257")?;
+    let above = CombinedModel::fit(Direction::Min, &high);
+    r.expect("a count above 256", failed(&above));
+    let rows = two("128", "129")?;
+    let model = CombinedModel::fit(Direction::Min, &rows)?;
+    let mut unread = flat(1);
+    let nothing = learn_extrema_combined::search(&model, 0, 8, None, &mut unread);
+    r.expect("nothing to search", failed(&nothing));
+    let free = learn_extrema_combined::search(&model, 20, 0, None, &mut unread);
+    r.expect("no budget", failed(&free) && unread.times.len() == 0);
+    // Last regional draw, then first lag draw.
+    halted(&mut r, &model, 6)?;
+    halted(&mut r, &model, 7)
+}
+
+pub fn offset_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    a_low_scoring_marker_predicts_an_extreme_eight_ticks_later(&mut r)?;
+    no_duplicate_or_hidden_calls_even_near_exhaustion(&mut r)?;
+    invalid_inputs_and_physical_limit_are_handled_in_both_phases(&mut r)?;
+    regional_pilot_can_trigger_two_successive_learned_offsets(&mut r)?;
+    tiebreak_keeps_uniform_pilot_then_prefers_the_target_region(&mut r)?;
+    one_budget_and_replay_seed_cover_both_phases(&mut r)?;
+    errors_and_physical_limits_stop_at_the_phase_boundary(&mut r)
+}

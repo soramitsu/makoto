@@ -1,0 +1,71 @@
+use ml_error::Error;
+use ml_impute::Filled;
+use ml_impute_data::Data;
+use ml_matrix::{Matrix, shaped};
+
+/// Fill holes from the rows that are nearest in the other columns.
+///
+/// The square of the distance of two rows is `p / |S|` times the sum over the columns `S` that both
+/// have, of `((a - b) / s)^2` for numbers, with the standard deviation `s` of the column, and of 1 for
+/// different classes and 0 for equal ones. `p` is the number of all columns. The factor makes up for the
+/// columns that are left out, as if they differed as much as the others. A column whose numbers are all
+/// equal adds 0 and counts as shared.
+///
+/// A donor must have the missing column, and share at least `least` columns with the row. Two rows
+/// that share none have no distance, so neither can be a donor for the other. Of donors at the same
+/// distance the earlier row comes first. Fewer than `k` donors are used when there are no more. A hole
+/// without a donor gets the centre of its column, and its record says so.
+///
+/// A number becomes the mean of those of its donors, and a class the most frequent one, of several
+/// equally frequent ones that of the nearest donor.
+///
+/// The work grows with the number of rows with holes times that of the rows that can be donors. `pool`
+/// limits the latter to a random sample.
+
+#[derive(Copy)]
+pub struct NearestOptions {
+    /// The number of donors.
+    pub k: usize,
+    /// The least number of columns that a donor shares with the row.
+    pub least: usize,
+    /// The most rows that can be donors, 0 for all.
+    pub pool: usize,
+    /// For the sample of the rows.
+    pub seed: u64,
+}
+
+/// 5 donors, 1 shared column, all rows.
+pub fn nearest_options() -> NearestOptions
+    ensures result.k == 5 && result.least == 1;
+
+example nearest_options() == NearestOptions { k: 5, least: 1, pool: 0, seed: 1 };
+example nearest_options() != NearestOptions { k: 1, least: 1, pool: 0, seed: 1 };
+
+/// A filler made from data. The rows that can be donors, in the units of the distance.
+pub struct Nearest {
+    pub options: NearestOptions,
+    pub levels: Vec<usize>,
+    /// The standard deviation of each column of numbers, 0 where it has no spread and for classes.
+    pub scales: Vec<f64>,
+    /// The centre of each column.
+    pub centres: Vec<f64>,
+    /// The number of each row in the data.
+    pub rows: Vec<usize>,
+    /// The rows themselves.
+    pub x: Matrix,
+}
+
+/// `Error::Domain` for `k` or `least` of 0. The errors for `d` are those of
+/// `ml_impute_data::check`.
+pub fn fit(d: &Data, o: NearestOptions) -> Result<Nearest, Error>
+    uses alloc;
+
+/// Fill rows, which can be those of the data or new ones. A row that is among the donors itself lacks
+/// the column, so it is never its own donor. `Error::Shape` for another number of columns or other
+/// numbers of classes than in the data.
+pub fn fill(m: &Nearest, d: &Data) -> Result<Filled, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => shaped(f.values, d.x.rows as int, d.x.cols as int),
+        Err(_) => true,
+    };

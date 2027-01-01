@@ -1,0 +1,302 @@
+use ml_matrix_cells::{cell_fits, strip_fits};
+use ml_pow::hypot;
+use ml_real::{LEAST_NORMAL, SQRT_2};
+use ml_reflect::reflection;
+use ml_rotate::{between, place, record, rotation, turn_rows};
+use ml_vec::filled;
+use ml_vector::{add_scaled, dot, norm, scale};
+
+/// The square of the unit roundoff, `2^-106`.
+const SMALL: f64 = 1.232595164407831e-32;
+
+/// The number of sweeps whose rotations are applied together.
+const TOGETHER: usize = 16;
+
+/// `p = p + alpha x`, and the sum of `x[i] v[i]` in lanes.
+fn add_and_dot(alpha: f64, x: &[f64], v: &[f64], p: &mut [f64]) -> f64
+    requires x.len() == v.len() && p.len() == x.len()
+    ensures p.len() == old(p).len()
+{
+    add_scaled(alpha, &x, &mut p);
+    dot(&x, &v)
+}
+
+/// `p = B v` for the rows and columns of the triangle from `top` on.
+fn symmetric_product(b: &[f64], n: usize, top: usize, v: &[f64], p: &mut [f64])
+    requires b.len() == n * n && top <= n && v.len() == n && p.len() == n
+    ensures p.len() == old(p).len()
+{
+    for i in top..n {
+        proof {
+            strip_fits(i as int, n as int, n as int, top as int, i as int);
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        let s = add_and_dot(v[i], &b[i * n + top..i * n + i], &v[top..i], &mut p[top..i]);
+        p[i] = s + b[i * n + i] * v[i];
+    }
+}
+
+/// `x = (x - a w) - b v`.
+fn subtract_two(x: &mut [f64], a: f64, w: &[f64], b: f64, v: &[f64])
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    if w.len() != n || v.len() != n {
+        return;
+    }
+    for i in 0..n {
+        x[i] = x[i] - a * w[i] - b * v[i];
+    }
+}
+
+fn subtract_products(b: &mut [f64], n: usize, top: usize, v: &[f64], w: &[f64])
+    requires b.len() == n * n && top <= n && v.len() == n && w.len() == n
+    ensures b.len() == old(b).len()
+{
+    for i in top..n {
+        let end = i + 1;
+        proof {
+            strip_fits(i as int, n as int, n as int, top as int, end as int);
+        }
+        subtract_two(&mut b[i * n + top..i * n + end], v[i], &w[top..end], w[i], &v[top..end]);
+    }
+}
+
+/// Reflect column `j` below the diagonal. `v` holds the vector from `j + 1` on afterwards.
+fn reflect_column(a: &mut [f64], n: usize, j: usize, v: &mut [f64], e: &mut [f64]) -> f64
+    requires a.len() == n * n && j + 1 < n && v.len() == n && e.len() + 1 == n
+    ensures a.len() == old(a).len()
+    ensures v.len() == old(v).len()
+    ensures e.len() == old(e).len()
+{
+    for i in j + 1..n {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+        }
+        v[i] = a[i * n + j];
+    }
+    let r = reflection(&mut v[j + 1..n]);
+    for i in j + 1..n {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+        }
+        a[i * n + j] = v[i];
+    }
+    e[j] = r.beta;
+    r.tau
+}
+
+fn reduce_all(
+    a: &mut [f64],
+    n: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    taus: &mut [f64],
+    v: &mut [f64],
+    p: &mut [f64],
+)
+    requires a.len() == n * n && d.len() == n && e.len() + 1 == n && taus.len() + 1 == n
+    requires v.len() == n && p.len() == n
+{
+    for j in 0..n - 1 {
+        let top = j + 1;
+        let tau = reflect_column(&mut a, n, j, &mut v, &mut e);
+        taus[j] = tau;
+        if tau != 0.0 {
+            symmetric_product(&a, n, top, &v, &mut p);
+            scale(tau, &mut p[top..n]);
+            let h = -0.5 * tau * dot(&p[top..n], &v[top..n]);
+            add_scaled(h, &v[top..n], &mut p[top..n]);
+            subtract_products(&mut a, n, top, &v, &p);
+        }
+    }
+    ml_matrix_cells::read_diagonal(&a, n, n, &mut d);
+}
+
+pub fn reduce(a: &mut [f64], n: usize, d: &mut [f64], e: &mut [f64], taus: &mut [f64]) -> Result<
+    (),
+    Error,
+> {
+    let mut v = filled(n, 0.0)?;
+    let mut p = filled(n, 0.0)?;
+    reduce_all(&mut a, n, &mut d, &mut e, &mut taus, &mut v, &mut p);
+    Ok(())
+}
+
+/// Whether `e` beside `a` and `b` counts as zero.
+fn negligible(e: f64, a: f64, b: f64) -> bool {
+    e * e <= SMALL * f64_abs(a) * f64_abs(b) + LEAST_NORMAL
+}
+
+/// The end of the run that starts at `lo`: the first position whose next element counts as
+/// zero. That element is set to zero.
+fn run_end(d: &[f64], e: &mut [f64], lo: usize) -> usize
+    requires e.len() + 1 == d.len() && lo < d.len()
+    ensures lo <= result
+    ensures result < d.len()
+    ensures e.len() == old(e).len()
+{
+    let n = d.len();
+    let mut hi = lo;
+    while hi + 1 < n
+        invariant lo <= hi && hi < n
+        invariant e.len() + 1 == n
+        decreases n - hi
+    {
+        if negligible(e[hi], d[hi], d[hi + 1]) {
+            e[hi] = 0.0;
+            return hi;
+        }
+        hi = hi + 1;
+    }
+    hi
+}
+
+/// The shift for the end at `a`, less the element `far` at the other end: `e` is beside `a`
+/// and `b` follows it.
+fn shifted(far: f64, a: f64, e: f64, b: f64) -> f64 {
+    let g = (b - a) / (2.0 * e);
+    let r = ml_pow::hypot(g, 1.0);
+    far - a + e / (if g >= 0.0 { g + r } else { g - r })
+}
+
+/// One sweep over the run from `lo` to `hi`, which makes `hi - lo` rotations. They are written
+/// to the list from `at` on. The run converges at the place of step 0.
+fn sweep(
+    d: &mut [f64],
+    e: &mut [f64],
+    lo: usize,
+    hi: usize,
+    forward: bool,
+    at: usize,
+    rows: &mut [usize],
+    cosines: &mut [f64],
+    sines: &mut [f64],
+)
+    requires e.len() + 1 == d.len() && lo < hi && hi < d.len() && at + (hi - lo) <= rows.len()
+    ensures d.len() == old(d).len()
+    ensures e.len() == old(e).len()
+    ensures rows.len() == old(rows).len()
+    ensures cosines.len() == old(cosines).len()
+    ensures sines.len() == old(sines).len()
+{
+    let m = hi - lo;
+    let start = place(lo, hi, 0, forward);
+    let first = between(lo, hi, 0, forward);
+    let mut g = shifted(
+        d[place(lo, hi, m, forward)],
+        d[start],
+        e[first],
+        d[place(lo, hi, 1, forward)],
+    );
+    let mut s = 1.0;
+    let mut c = 1.0;
+    let mut p = 0.0;
+    for k in 0..m
+        invariant d.len() == old(d).len() && e.len() == old(e).len()
+        invariant rows.len() == old(rows).len()
+        invariant cosines.len() == old(cosines).len() && sines.len() == old(sines).len()
+    {
+        let i = m - 1 - k;
+        let here = place(lo, hi, i, forward);
+        let next = place(lo, hi, i + 1, forward);
+        let beside = between(lo, hi, i, forward);
+        let f = s * e[beside];
+        let b = c * e[beside];
+        let r = rotation(g, f);
+        if k > 0 {
+            e[between(lo, hi, i + 1, forward)] = r.r;
+        }
+        c = r.c;
+        s = r.s;
+        g = d[next] - p;
+        let t = (d[here] - g) * s + 2.0 * c * b;
+        p = s * t;
+        d[next] = g + p;
+        g = c * t - b;
+        // The vectors turn as `z[next] = c z[next] + s z[here]` and
+        // `z[here] = c z[here] - s z[next]`.
+        record(
+            at + k,
+            beside,
+            c,
+            if forward { -s } else { s },
+            &mut rows,
+            &mut cosines,
+            &mut sines,
+        );
+    }
+    d[start] = d[start] - p;
+    e[first] = g;
+}
+
+/// The iteration with room for the rotations of some sweeps.
+fn iterate(
+    d: &mut [f64],
+    e: &mut [f64],
+    z: &mut [f64],
+    cols: usize,
+    rows: &mut [usize],
+    cosines: &mut [f64],
+    sines: &mut [f64],
+) -> Progress
+    requires e.len() + 1 == d.len() && z.len() == d.len() * cols && rows.len() >= d.len()
+    ensures d.len() == old(d).len()
+    ensures z.len() == old(z).len()
+{
+    let n = d.len();
+    let limit = if n < 1000000000000 { 30 * n } else { n };
+    let mut sweeps: usize = 0;
+    let mut count: usize = 0;
+    let mut lo: usize = 0;
+    let mut last_lo = n;
+    let mut last_hi = n;
+    let mut forward = true;
+    let mut converged = true;
+    while lo < n
+        invariant lo <= n && count <= rows.len() && sweeps <= limit
+        invariant d.len() == n && e.len() + 1 == n && z.len() == n * cols && rows.len() >= n
+        decreases limit - sweeps + (n - lo)
+    {
+        let hi = run_end(&d, &mut e, lo);
+        if hi == lo {
+            lo = lo + 1;
+        } else if sweeps == limit {
+            converged = false;
+            lo = n;
+        } else {
+            if lo != last_lo || hi != last_hi {
+                forward = f64_abs(d[lo]) <= f64_abs(d[hi]);
+                last_lo = lo;
+                last_hi = hi;
+            }
+            if rows.len() - count < hi - lo {
+                turn_rows(&mut z, n, cols, &rows, &cosines, &sines, count);
+                count = 0;
+            }
+            sweep(&mut d, &mut e, lo, hi, forward, count, &mut rows, &mut cosines, &mut sines);
+            count = count + (hi - lo);
+            sweeps = sweeps + 1;
+        }
+    }
+    turn_rows(&mut z, n, cols, &rows, &cosines, &sines, count);
+    let left = share(norm(&d), SQRT_2 * norm(&e));
+    Progress { sweeps: sweeps, converged: converged, off_diagonal: left }
+}
+
+pub fn share(diagonal: f64, beside: f64) -> f64 {
+    if beside == 0.0 { 0.0 } else { beside / hypot(diagonal, beside) }
+}
+
+pub fn diagonalize(d: &mut [f64], e: &mut [f64], z: &mut [f64], cols: usize) -> Result<
+    Progress,
+    Error,
+> {
+    let n = d.len();
+    let room = if cols == 0 || n > 1000000000000 { n } else { TOGETHER * n };
+    let mut rows = filled(room, 0usize)?;
+    let mut cosines = filled(room, 0.0)?;
+    let mut sines = filled(room, 0.0)?;
+    let progress = iterate(&mut d, &mut e, &mut z, cols, &mut rows, &mut cosines, &mut sines);
+    Ok(progress)
+}

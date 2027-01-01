@@ -1,0 +1,1004 @@
+// The Arm address translation wrapper as a list of ordered effects.
+//
+// AArch64_FullTranslate, debug, granule protection and the context helpers
+// are external. The reader tells an early debug exception from a fault that
+// is returned as data. It does not select output by the retail address.
+use std::byte_pattern::match_at;
+use std::byte_pattern::search;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::sail_syntax::Reader;
+use std::sail_syntax::reader;
+use std::source_text::replace_all;
+use tree::Code;
+use tree::child;
+use tree::code;
+use tree::count;
+use tree::fixed;
+use tree::member;
+use tree::is;
+use tree::is_boolean;
+use tree::no;
+use tree::no_name;
+use tree::numbered;
+use tree::op;
+use tree::program;
+use tree::same;
+use tree::set;
+use tree::slot;
+use tree::stop;
+use tree::symbol;
+use tree::tail;
+use tree::target;
+use tree::term;
+use tree::unread;
+use tree::zeroes;
+
+// The first terms of every reading, so that each has a fixed value.
+const ADDRESS: usize = 4;
+const ACCESS: usize = 6;
+const ALIGNED: usize = 8;
+const SIZE: usize = 10;
+const LEVEL: usize = 12;
+const SECURITY: usize = 14;
+const IFETCH: usize = 16;
+const SPE: usize = 18;
+const DC: usize = 20;
+const DATA: usize = 22;
+const LATENCY: usize = 24;
+const GPCF: usize = 26;
+const NONE: usize = 28;
+const UNIT: usize = 30;
+const DESCRIPTOR: usize = 32;
+const FAULT: usize = 34;
+const GPC: usize = 36;
+const PHYSICAL: usize = 38;
+const BLOCKED: usize = 40;
+const INFO: usize = 42;
+const REGIME: usize = 44;
+const DEBUG: usize = 46;
+const GRANULE: usize = 48;
+const OUT: usize = 23;
+const SLOT_DEBUG: usize = 24;
+const SLOT_GPC: usize = 25;
+const RESULT_FAULT: usize = 26;
+const RESULT_DETAIL: usize = 27;
+const FALSE: usize = 1;
+const TRUE: usize = 2;
+const ZERO: usize = 5;
+const WIDTH: usize = 133;
+
+// The access type depends on the case. No value is this number.
+const MODE: usize = 3;
+
+const START_COUNTER: u8 = 0;
+const FIND_REGIME: u8 = 1;
+const FIND_INFO: u8 = 2;
+const START: u8 = 3;
+const WALK: u8 = 4;
+const CHECK: u8 = 5;
+const TRAP: u8 = 6;
+const PROTECT: u8 = 7;
+const STATUS: u8 = 8;
+const WRITE: u8 = 9;
+const STOP_COUNTER: u8 = 10;
+const VIRTUAL: u8 = 11;
+const FINISH: u8 = 12;
+const PUBLISH: u8 = 13;
+
+pub fn events() -> Option<Vec<Vec<u8>>> {
+    let names = std::byte_fields::split_words(b"counterStart regime info start walk debug trap protect status physical counterStop virtual finish publish")?;
+    if names.len() != 14 { return None; }
+    Some(names)
+}
+
+struct Program {
+    steps: Vec<usize>,
+    cell: usize,
+    c: bool,
+    constants: Vec<usize>,
+}
+
+struct Case {
+    mode: usize,
+    before: usize,
+    after: usize,
+    rme: usize,
+    initial: usize,
+    debug: usize,
+    denied: usize,
+}
+
+struct State {
+    bound: Vec<usize>,
+    values: Vec<usize>,
+    kinds: Vec<usize>,
+    events: Vec<u8>,
+    fault: usize,
+    raised: bool,
+    protected: bool,
+    walked: bool,
+}
+
+fn constant(name: &[u8], c: bool) -> usize {
+    if equal(&name,b"UNIT") { return UNIT; }
+    if equal(&name,b"true") { return TRUE; }
+    if equal(&name,b"false") { return FALSE; }
+    if c {
+        if equal(&name,b"zva") { return ADDRESS; }
+        if equal(&name,b"zaccdesc") { return ACCESS; }
+        if equal(&name,b"zaligned") { return ALIGNED; }
+        if equal(&name,b"zsizze") { return SIZE; }
+        if equal(&name,b"zaccdesc.zel") { return LEVEL; }
+        if equal(&name,b"zaccdesc.zss") { return SECURITY; }
+        if equal(&name,b"zaccdesc.zacctype") { return MODE; }
+        if equal(&name,b"zAccessType_IFETCH") { return IFETCH; }
+        if equal(&name,b"zAccessType_SPE") { return SPE; }
+        if equal(&name,b"zAccessType_DC") { return DC; }
+        if equal(&name,b"zSPECounterPosTranslationLatency") { return LATENCY; }
+        if equal(&name,b"zFault_GPCFOnOutput") { return GPCF; }
+        if equal(&name,b"zGPCF_None") { return NONE; }
+        return 0;
+    }
+    if equal(&name,b"va") { return ADDRESS; }
+    if equal(&name,b"accdesc") { return ACCESS; }
+    if equal(&name,b"aligned") { return ALIGNED; }
+    if equal(&name,b"size") { return SIZE; }
+    if equal(&name,b"accdesc.el") { return LEVEL; }
+    if equal(&name,b"accdesc.ss") { return SECURITY; }
+    if equal(&name,b"accdesc.acctype") { return MODE; }
+    if equal(&name,b"AccessType_IFETCH") { return IFETCH; }
+    if equal(&name,b"AccessType_SPE") { return SPE; }
+    if equal(&name,b"AccessType_DC") { return DC; }
+    if equal(&name,b"SPECounterPosTranslationLatency") { return LATENCY; }
+    if equal(&name,b"Fault_GPCFOnOutput") { return GPCF; }
+    if equal(&name,b"GPCF_None") { return NONE; }
+    0
+}
+
+struct Source {
+    text: Vec<u8>,
+    cell: Vec<u8>,
+}
+
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let first = concat(&a,&b)?;
+    concat(&first,&c)
+}
+
+fn plain(text: &[u8], c: bool, why: &mut Reason) -> Option<Source> uses alloc {
+    if c { return generated(&text,&mut why); }
+    written(&text,&mut why)
+}
+
+// Only these field paths have a name here. No general pointer dereference
+// or alias expression is admitted.
+fn generated(text: &[u8], why: &mut Reason) -> Option<Source> uses alloc {
+    let pattern = b"void zAArch64_TranslateAddress(struct zAddressDescriptor *zcbz3@d@, uint64_t zva, struct zAccessDescriptor zaccdesc, bool zaligned, sail_int zsizze)\n";
+    let hit = match match_at(&text,&pattern,0) {
+        Some(h) => h,
+        None => { no(&mut why,b"bad C translation signature")?; return None; },
+    };
+    if hit.end > text.len() || hit.captures.len() != 1 { return None; }
+    let out = concat(b"zcbz3",&hit.captures[0])?;
+    let mut raw = copy(&text[hit.end..text.len()])?;
+    let found = std::byte_pattern::all(&raw,b"zAArch64_FullTranslate(&zghz3@d@,")?;
+    let mut n = 0usize;
+    let mut cell: Vec<u8> = vec_new();
+    for i in 0usize..found.len() {
+        if i >= found.len() { return None; }
+        let at = found[i].start;
+        if at > 0 && at <= raw.len() && word_byte(raw[at-1]) { continue; }
+        if found[i].captures.len() != 1 || n >= 1000 { return None; }
+        cell = concat(b"zghz3",&found[i].captures[0])?;
+        n += 1;
+    }
+    tree::arity(&mut why,1,n)?;
+    let protection = joined(b"&((&((&",&cell,b")->zfault))->zgpcf)")?;
+    raw = replace_all(&raw,&protection,b"&slot_gpc")?;
+    let fault = joined(b"&((&",&cell,b")->zfault)")?;
+    raw = replace_all(&raw,&fault,b"&slot_debug")?;
+    let publication = joined(b"(*(&",&out,b"))")?;
+    raw = replace_all(&raw,&publication,b"&out")?;
+    let nested = concat(&cell,b".zfault.z")?;
+    let flat = concat(&cell,b".zfault_")?;
+    raw = replace_all(&raw,&nested,&flat)?;
+    Some(Source { text:raw, cell:cell })
+}
+
+fn word_byte(c: u8) -> bool {
+    c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn written(text: &[u8], why: &mut Reason) -> Option<Source> uses alloc {
+    let header = b"function AArch64_TranslateAddress (va, accdesc, aligned, size) = ";
+    if !starts_with(&text,&header) || header.len() > text.len() {
+        no(&mut why,b"bad Sail translation signature")?;
+        return None;
+    }
+    let mut raw = tree::uncommented(&text[header.len()..text.len()])?;
+    raw = replace_all(&raw,b"result.fault.gpcf.gpf",b"result_fault_gpcf_gpf")?;
+    raw = replace_all(&raw,b"result.fault.",b"result_fault_")?;
+    raw = replace_all(&raw,b"result.fault",b"result_fault")?;
+    raw = replace_all(&raw,b"result.vaddress",b"result_vaddress")?;
+    let cell = copy(b"result")?;
+    Some(Source { text:raw, cell:cell })
+}
+
+fn read(r: &mut Reader, why: &mut Reason) -> Option<usize> uses alloc {
+    let parsed = program(&mut r,b"trailing translation statements");
+    match parsed {
+        Some(id) => Some(id),
+        None => unread(&mut why,&r.error),
+    }
+}
+
+fn known(k: &Code, c: bool) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..k.texts.len() {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,constant(&k.texts[i],c));
+    }
+    Some(out)
+}
+
+fn note(s: &mut State, event: u8) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut s.events,1);
+    if !room { return None; }
+    if event == WALK { s.walked = true; }
+    vec_push(&mut s.events,event);
+    Some(())
+}
+
+fn field(k: &Code, p: &Program, id: usize, word: &[u8]) -> bool uses alloc {
+    if is(&k,id,&word) { return true; }
+    if !p.c { return false; }
+    match concat(b"z",&word) { Some(key) => is(&k,id,&key), None => false, }
+}
+
+// Zero stands for a field without a value.
+fn part(k: &Code, p: &Program, q: &Case, s: &State, base: usize, id: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    if base == GPC && !s.protected { return no(&mut why,b"GPCF read before protection"); }
+    if base == DESCRIPTOR && field(&k,&p,id,b"paddress") { return Some(PHYSICAL); }
+    if base == DESCRIPTOR && field(&k,&p,id,b"fault") { return Some(FAULT); }
+    if base == FAULT && field(&k,&p,id,b"gpcf") { return Some(GPC); }
+    if base == GPC && field(&k,&p,id,b"gpf") { return Some(q.denied); }
+    if base == ACCESS && field(&k,&p,id,b"ss") { return Some(SECURITY); }
+    if base == ACCESS && field(&k,&p,id,b"el") { return Some(LEVEL); }
+    Some(0)
+}
+
+fn unresolved(k: &Code, p: &Program, id: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    if id >= k.texts.len() { return None; }
+    no_name(&mut why,b"unresolved read ",&k.texts[id])
+}
+
+// A name without a dot.
+fn simple(k: &Code, p: &Program, q: &Case, s: &State, id: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    let flight = if p.c { is(&k,id,b"zSPESampleInFlight") } else { is(&k,id,b"SPESampleInFlight") };
+    if flight { return Some(if s.walked { q.after } else { q.before }); }
+    if p.c && is(&k,id,b"have_exception") { return Some(tree::boolean(s.raised)); }
+    if !p.c && is(&k,id,b"result_fault_gpcf_gpf") {
+        if !s.protected { return no(&mut why,b"premature gpcf"); }
+        return Some(q.denied);
+    }
+    let known = slot(&p.constants,id);
+    if known == MODE { return Some(q.mode); }
+    if known != 0 { return Some(known); }
+    let v = slot(&s.values,id);
+    if v == 0 { return unresolved(&k,&p,id,&mut why); }
+    Some(v)
+}
+
+fn lookup(k: &Code, p: &Program, q: &Case, s: &State, id: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    if slot(&p.constants,id) != 0 { return simple(&k,&p,&q,&s,id,&mut why); }
+    match member(&k,id) {
+        Some(left) => {
+            let right = tail(&k,id)?;
+            let base = simple(&k,&p,&q,&s,left,&mut why)?;
+            let v = part(&k,&p,&q,&s,base,right,&mut why)?;
+            if v == 0 { return unresolved(&k,&p,id,&mut why); }
+            Some(v)
+        },
+        None => simple(&k,&p,&q,&s,id,&mut why),
+    }
+}
+
+// The three tracked writes, each to its own field.
+fn path(k: &Code, p: &Program, id: usize) -> u8 {
+    if !p.c {
+        if is(&k,id,b"result_fault_statuscode") { return STATUS; }
+        if is(&k,id,b"result_fault_paddress") { return WRITE; }
+        if is(&k,id,b"result_vaddress") { return VIRTUAL; }
+        return 255;
+    }
+    if member(&k,id) != Some(p.cell) { return 255; }
+    match tail(&k,id) {
+        Some(part) => {
+            if is(&k,part,b"zfault_statuscode") { return STATUS; }
+            if is(&k,part,b"zfault_paddress") { return WRITE; }
+            if is(&k,part,b"zvaddress") { return VIRTUAL; }
+        },
+        None => (),
+    }
+    255
+}
+
+fn expected(k: &Code, p: &Program, val: usize) -> usize {
+    if val == DESCRIPTOR { return p.cell; }
+    if val == DEBUG { return if p.c { SLOT_DEBUG } else { RESULT_FAULT }; }
+    if p.c { SLOT_GPC } else { RESULT_DETAIL }
+}
+
+fn store(k: &Code, p: &Program, q: &Case, s: &mut State, key: usize, val: usize, why: &mut Reason)
+    -> Option<usize> uses alloc
+{
+    if val == DEBUG || val == GRANULE || val == DESCRIPTOR {
+        if expected(&k,&p,val) != key {
+            let id = term(val)?;
+            if id >= k.texts.len() { return None; }
+            let text = joined(b"discarded or redirected ",&k.texts[id],b" result")?;
+            return no(&mut why,&text);
+        }
+        if val != DESCRIPTOR {
+            if slot(&s.values,p.cell) != DESCRIPTOR { return no(&mut why,b"missing address descriptor"); }
+            if val == GRANULE { s.protected = true; }
+            else if !s.raised { s.fault = if q.debug == 1 { TRUE } else { FALSE }; }
+            return Some(UNIT);
+        }
+        s.fault = q.initial;
+    }
+    let event = path(&k,&p,key);
+    if event != 255 {
+        let want = if event == STATUS { GPCF } else if event == WRITE { PHYSICAL } else { ADDRESS };
+        if want != val || slot(&s.values,p.cell) != DESCRIPTOR {
+            if event == STATUS { return no(&mut why,b"wrong status field"); }
+            if event == WRITE { return no(&mut why,b"wrong physical field"); }
+            return no(&mut why,b"wrong virtual field");
+        }
+        if event != VIRTUAL && !s.protected { return no(&mut why,b"update before protection"); }
+        note(&mut s,event)?;
+        if event == STATUS { s.fault = TRUE; }
+        return Some(UNIT);
+    }
+    if !p.c && (key == RESULT_FAULT || key == RESULT_DETAIL) { return no(&mut why,b"wrong record write"); }
+    if key >= k.texts.len() { return stop(&mut why,b"assignment to a value"); }
+    if slot(&p.constants,key) != 0 || (p.c && slot(&s.bound,key) == 0) {
+        return no_name(&mut why,b"unbound assignment ",&k.texts[key]);
+    }
+    let kind = slot(&s.kinds,key);
+    if kind != 0 && is(&k,kind-1,b"bool") && !is_boolean(val) {
+        return no(&mut why,b"non-Boolean guard");
+    }
+    let bound = set(&mut s.bound,key,1);
+    let kept = set(&mut s.values,key,val);
+    if !bound || !kept { return None; }
+    Some(UNIT)
+}
+
+// A name given as a value, for a target cell.
+fn cell(v: usize) -> usize {
+    match term(v) { Some(id) => id, None => usize::MAX, }
+}
+
+fn scratch(k: &Code, p: &Program, s: &mut State, v: usize, kind: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    let id = match term(v) {
+        Some(name) => name,
+        None => { return stop(&mut why,b"expected string or bytes-like object"); },
+    };
+    if id >= k.texts.len() { return None; }
+    if !numbered(&k.texts[id],b"zghz3") || slot(&s.bound,id) != 0 {
+        return no(&mut why,b"bad translation scratch");
+    }
+    if kind == usize::MAX { return None; }
+    let bound = set(&mut s.bound,id,1);
+    let typed = set(&mut s.kinds,id,kind+1);
+    if !bound || !typed { return None; }
+    Some(UNIT)
+}
+
+// The type in a macro name such as COPY:zFaultRecord.
+fn family(k: &Code, p: &Program, id: usize) -> Option<usize> {
+    let rest = tail(&k,id)?;
+    match tree::head(&k,rest) { Some(first) => Some(first), None => Some(rest), }
+}
+
+fn copied(k: &Code, p: &Program, q: &Case, s: &mut State, fn_id: usize, xs: &[usize], why: &mut Reason)
+    -> Option<usize> uses alloc
+{
+    tree::arity(&mut why,2,xs.len())?;
+    if xs.len() != 2 { return None; }
+    let ty = family(&k,&p,fn_id)?;
+    let key = cell(xs[0]);
+    let val = xs[1];
+    if key == OUT {
+        if val != DESCRIPTOR || !is(&k,ty,b"zAddressDescriptor") {
+            return no(&mut why,b"wrong result copy");
+        }
+        note(&mut s,PUBLISH)?;
+        return Some(UNIT);
+    }
+    let known = slot(&s.kinds,key);
+    if known == 0 { return tree::lost(&mut why,b"copy to an undeclared cell"); }
+    let record = is(&k,ty,b"zFaultRecord") && val == FAULT;
+    let detail = is(&k,ty,b"zGPCFRecord") && val == GPC;
+    if known-1 != ty || !(record || detail) { return no(&mut why,b"wrong field copy"); }
+    store(&k,&p,&q,&mut s,key,val,&mut why)
+}
+
+fn unhandled(k: &Code, p: &Program, name: &[u8], xs: &[usize], why: &mut Reason) -> Option<usize> uses alloc {
+    let args = tree::spelled(&k,&xs)?;
+    let text = joined(b"unhandled ",&name,&args)?;
+    no(&mut why,&text)
+}
+
+fn three(xs: &[usize], from: usize, a: usize, b: usize, c: usize) -> bool {
+    if from > 1 || xs.len() != from+3 { return false; }
+    same(xs[from],a) && same(xs[from+1],b) && same(xs[from+2],c)
+}
+
+fn two(xs: &[usize], from: usize, a: usize, b: usize) -> bool {
+    if from > 1 || xs.len() != from+2 { return false; }
+    same(xs[from],a) && same(xs[from+1],b)
+}
+
+fn one(xs: &[usize], a: usize) -> bool {
+    if xs.len() != 1 { return false; }
+    same(xs[0],a)
+}
+
+// The four external operations that make a value.
+fn external(k: &Code, p: &Program, q: &Case, s: &mut State, name: &[u8], xs: &[usize], why: &mut Reason)
+    -> Option<usize> uses alloc
+{
+    let from = if p.c { 1usize } else { 0usize };
+    if xs.len() < from { return stop(&mut why,b"tuple index out of range"); }
+    let dst = if from == 1 && xs.len() > 0 { cell(xs[0]) } else { usize::MAX };
+    let mut value = 0usize;
+    if equal(&name,b"AArch64_GetTranslationStartInfo") && xs.len() == from+5 {
+        if !three(&xs[0..from+3],from,REGIME,SECURITY,ACCESS)
+            || !same(xs[from+3],ADDRESS) || !same(xs[from+4],SIZE) {
+            return unhandled(&k,&p,&name,&xs,&mut why);
+        }
+        note(&mut s,FIND_INFO)?;
+        value = INFO;
+    } else if equal(&name,b"AArch64_FullTranslate") && three(&xs,from,ADDRESS,ACCESS,ALIGNED) {
+        if p.c {
+            let known = slot(&s.kinds,p.cell);
+            if dst != p.cell { return no(&mut why,b"wrong walk output"); }
+            if known == 0 { return tree::lost(&mut why,b"walk to an undeclared cell"); }
+            if !is(&k,known-1,b"zAddressDescriptor") { return no(&mut why,b"wrong walk output"); }
+        }
+        note(&mut s,WALK)?;
+        value = DESCRIPTOR;
+    } else if equal(&name,b"AArch64_CheckDebug") && three(&xs,from,ADDRESS,ACCESS,SIZE) {
+        if p.c && dst != SLOT_DEBUG { return no(&mut why,b"wrong debug output"); }
+        note(&mut s,CHECK)?;
+        s.raised = q.debug == 2;
+        if s.raised { note(&mut s,TRAP)?; }
+        if !p.c { return Some(DEBUG); }
+        return store(&k,&p,&q,&mut s,dst,DEBUG,&mut why);
+    } else if equal(&name,b"GranuleProtectionCheck") && two(&xs,from,DESCRIPTOR,ACCESS) {
+        if p.c && dst != SLOT_GPC { return no(&mut why,b"wrong gpc output"); }
+        note(&mut s,PROTECT)?;
+        if !p.c { return Some(GRANULE); }
+        return store(&k,&p,&q,&mut s,dst,GRANULE,&mut why);
+    } else { return unhandled(&k,&p,&name,&xs,&mut why); }
+    if p.c { return store(&k,&p,&q,&mut s,dst,value,&mut why); }
+    Some(value)
+}
+
+fn invoke(k: &Code, p: &Program, q: &Case, s: &mut State, id: usize, name: &[u8], xs: &[usize], why: &mut Reason)
+    -> Option<usize> uses alloc
+{
+    let equality = equal(&name,b"eq_zAccessType");
+    if equality || equal(&name,b"neq_anyzIEAccessTypez5zK") || equal(&name,b"neq_anyzIEGPCFz5zK") {
+        tree::arity(&mut why,2,xs.len())?;
+        if xs.len() != 2 { return None; }
+        return Some(tree::boolean(same(xs[0],xs[1]) == equality));
+    }
+    if equal(&name,b"not") || equal(&name,b"not_bool") {
+        tree::arity(&mut why,1,xs.len())?;
+        if xs.len() != 1 { return None; }
+        if !is_boolean(xs[0]) { return no(&mut why,b"invalid negation"); }
+        return Some(tree::boolean(xs[0] == FALSE));
+    }
+    if equal(&name,b"INT64_C") || equal(&name,b"UINT64_C") {
+        tree::arity(&mut why,1,xs.len())?;
+        if xs.len() != 1 { return None; }
+        return Some(xs[0]);
+    }
+    if equal(&name,b"__IMPDEF_boolean") && xs.len() == 1 && is(&k,cell(xs[0]),b"\"GPC Fault on DC operations\"") {
+        return Some(TRUE);
+    }
+    if equal(&name,b"HaveRME") && (if p.c { one(&xs,UNIT) } else { xs.len() == 0 }) { return Some(q.rme); }
+    if equal(&name,b"IsFault") && one(&xs,DESCRIPTOR) {
+        if s.fault == 0 { return no(&mut why,b"fault tested before walk"); }
+        return Some(s.fault);
+    }
+    let begin = equal(&name,b"SPEStartCounter");
+    if (begin || equal(&name,b"SPEStopCounter")) && one(&xs,LATENCY) {
+        note(&mut s,if begin { START_COUNTER } else { STOP_COUNTER })?;
+        return Some(UNIT);
+    }
+    if equal(&name,b"TranslationRegime") && one(&xs,LEVEL) {
+        note(&mut s,FIND_REGIME)?;
+        return Some(REGIME);
+    }
+    let start = equal(&name,b"start_translation");
+    if start || equal(&name,b"end_translation") {
+        if !one(&xs,if start { INFO } else { DESCRIPTOR }) { return no(&mut why,b"bad notification"); }
+        note(&mut s,if start { START } else { FINISH })?;
+        return Some(UNIT);
+    }
+    if equal(&name,b"return") && one(&xs,DESCRIPTOR) {
+        note(&mut s,PUBLISH)?;
+        return Some(UNIT);
+    }
+    if equal(&name,b"ZeroExtend") && two(&xs,0,ADDRESS,WIDTH) { return Some(ADDRESS); }
+    if equal(&name,b"CONVERT_OF:fbits:lbits") && two(&xs,0,ADDRESS,TRUE) { return Some(ADDRESS); }
+    if equal(&name,b"CONVERT_OF:sail_int:mach_int") && xs.len() == 2
+        && (same(xs[1],WIDTH) || same(xs[1],LATENCY)) {
+        return store(&k,&p,&q,&mut s,cell(xs[0]),xs[1],&mut why);
+    }
+    let widened = equal(&name,b"CONVERT_OF:lbits:fbits");
+    if widened || equal(&name,b"zero_extend") {
+        let good = if widened { three(&xs,1,ADDRESS,WIDTH,TRUE) } else { two(&xs,1,ADDRESS,WIDTH) };
+        if !good { return no(&mut why,b"wrong extension width or operand"); }
+        if xs.len() == 0 { return None; }
+        return store(&k,&p,&q,&mut s,cell(xs[0]),ADDRESS,&mut why);
+    }
+    if starts_with(&name,b"RECREATE:") {
+        tree::arity(&mut why,1,xs.len())?;
+        if xs.len() != 1 { return None; }
+        let ty = family(&k,&p,id)?;
+        return scratch(&k,&p,&mut s,xs[0],ty,&mut why);
+    }
+    if starts_with(&name,b"COPY:") { return copied(&k,&p,&q,&mut s,id,&xs,&mut why); }
+    external(&k,&p,&q,&mut s,&name,&xs,&mut why)
+}
+
+// A C name has one more letter than its Sail name.
+fn apply(k: &Code, p: &Program, q: &Case, s: &mut State, id: usize, name: &[u8], xs: &[usize], why: &mut Reason)
+    -> Option<usize> uses alloc
+{
+    if !p.c || name.len() == 0 || name[0] != 122 || equal(&name,b"zero_extend") {
+        return invoke(&k,&p,&q,&mut s,id,&name,&xs,&mut why);
+    }
+    invoke(&k,&p,&q,&mut s,id,&name[1..name.len()],&xs,&mut why)
+}
+
+fn expression(k: &Code, p: &Program, q: &Case, s: &mut State, t: usize, depth: usize, why: &mut Reason)
+    -> Option<usize>
+    uses alloc
+    decreases depth
+{
+    if depth == 0 { return stop(&mut why,b"nested source limit"); }
+    let kind = op(&k,t);
+    let id = tree::name(&k,t);
+    if kind == tree::LIT {
+        if id == 0 { return no(&mut why,b"unsupported integer literal"); }
+        return Some(id);
+    }
+    if kind == tree::STRING || kind == tree::REFERENCE { return Some(symbol(id)); }
+    if kind == tree::VARIABLE { return lookup(&k,&p,&q,&s,id,&mut why); }
+    if kind == tree::CALL {
+        let args = child(&k,t,2)?;
+        let n = count(&k,args);
+        let mut xs: Vec<usize> = vec_new();
+        for i in 0usize..n {
+            let arg = child(&k,args,i)?;
+            let v = expression(&k,&p,&q,&mut s,arg,depth-1,&mut why)?;
+            let room = vec_try_reserve(&mut xs,1);
+            if !room { return None; }
+            vec_push(&mut xs,v);
+        }
+        if id >= k.texts.len() { return None; }
+        return apply(&k,&p,&q,&mut s,id,&k.texts[id],&xs,&mut why);
+    }
+    if kind == tree::EQUAL || kind == tree::UNEQUAL {
+        let right = child(&k,t,2)?;
+        let a = expression(&k,&p,&q,&mut s,id,depth-1,&mut why)?;
+        let b = expression(&k,&p,&q,&mut s,right,depth-1,&mut why)?;
+        return Some(tree::boolean(same(a,b) == (kind == tree::EQUAL)));
+    }
+    if kind == tree::AND || kind == tree::OR {
+        let right = child(&k,t,2)?;
+        let a = expression(&k,&p,&q,&mut s,id,depth-1,&mut why)?;
+        if !is_boolean(a) { return no(&mut why,b"invalid Boolean connective"); }
+        if (a == TRUE) == (kind == tree::OR) { return Some(a); }
+        return expression(&k,&p,&q,&mut s,right,depth-1,&mut why);
+    }
+    let tag = child(&k,t,0)?;
+    if tag >= k.texts.len() { return None; }
+    no_name(&mut why,b"unexpected expression ",&k.texts[tag])
+}
+
+fn declare(k: &Code, p: &Program, s: &mut State, t: usize, why: &mut Reason) -> Option<usize> uses alloc {
+    let id = tree::name(&k,t);
+    let ty = child(&k,t,2)?;
+    if slot(&p.constants,id) != 0 || slot(&s.bound,id) != 0 { return no(&mut why,b"shadowed temporary"); }
+    if ty == usize::MAX { return None; }
+    let bound = set(&mut s.bound,id,1);
+    let typed = set(&mut s.kinds,id,ty+1);
+    if !bound || !typed { return None; }
+    Some(UNIT)
+}
+
+fn execute(k: &Code, p: &Program, q: &Case, why: &mut Reason) -> Option<Vec<u8>> uses alloc {
+    let n = k.texts.len();
+    let bound = zeroes(n)?;
+    let values = zeroes(n)?;
+    let kinds = zeroes(n)?;
+    let mut s = State { bound:bound, values:values, kinds:kinds, events:vec_new(), fault:0,
+                        raised:false, protected:false, walked:false };
+    let mut pc = 0usize;
+    while pc < p.steps.len()
+        decreases p.steps.len()-pc
+    {
+        let t = p.steps[pc];
+        pc += 1;
+        let kind = op(&k,t);
+        if kind == tree::DECLARE { declare(&k,&p,&mut s,t,&mut why)?; }
+        else if kind == tree::ASSIGN {
+            let value = child(&k,t,2)?;
+            let v = expression(&k,&p,&q,&mut s,value,900,&mut why)?;
+            store(&k,&p,&q,&mut s,tree::name(&k,t),v,&mut why)?;
+        } else if kind == tree::EVALUATE {
+            let v = expression(&k,&p,&q,&mut s,tree::name(&k,t),900,&mut why)?;
+            if !same(v,UNIT) && !same(v,ZERO) { no(&mut why,b"unused value")?; return None; }
+        } else if kind == tree::TEST || kind == tree::JUMP {
+            let to = target(&k,t)?;
+            if to < pc || to > p.steps.len() { no(&mut why,b"nonforward address control")?; return None; }
+            let mut taken = true;
+            if kind == tree::TEST {
+                let v = expression(&k,&p,&q,&mut s,tree::name(&k,t),900,&mut why)?;
+                if !is_boolean(v) { no(&mut why,b"non-Boolean test")?; return None; }
+                taken = v == FALSE;
+            }
+            if taken { pc = to; }
+        } else {
+            let tag = child(&k,t,0)?;
+            if tag >= k.texts.len() { return None; }
+            no_name(&mut why,b"unexpected statement ",&k.texts[tag])?;
+            return None;
+        }
+        if !p.c && (s.raised || last(&s.events) == PUBLISH) { break; }
+    }
+    if last(&s.events) != (if s.raised { TRAP } else { PUBLISH }) { no(&mut why,b"incorrect exit")?; return None; }
+    copy(&s.events)
+}
+
+fn last(events: &[u8]) -> u8 {
+    if events.len() == 0 { return 255; }
+    events[events.len()-1]
+}
+
+fn bit(n: usize) -> usize { if n % 2 == 1 { TRUE } else { FALSE } }
+
+fn configuration(n: usize) -> Case {
+    let mode = n/96;
+    Case { mode:if mode == 0 { IFETCH } else if mode == 1 { SPE } else if mode == 2 { DC } else { DATA },
+           before:bit(n/48), after:bit(n/24), rme:bit(n/12), initial:bit(n/6), debug:n/2 % 3,
+           denied:if n % 2 == 1 { BLOCKED } else { NONE } }
+}
+
+pub fn observe(body: &[u8], c: bool, why: &mut Reason) -> Option<Vec<Vec<u8>>> {
+    let source = plain(&body,c,&mut why)?;
+    let mut r = reader(&source.text,c);
+    fixed(&mut r,b"address access aligned size level security ifetch spe dc data latency gpcf none unit descriptor fault gpc physical blocked info regime debug granule out slot_debug slot_gpc result_fault result_fault_gpcf")?;
+    let cell = std::json_pool::text(&mut r.terms,&source.cell)?;
+    let block = read(&mut r,&mut why)?;
+    let k = code(&mut r)?;
+    let steps = tree::steps(&k,block)?;
+    let constants = known(&k,c)?;
+    let p = Program { steps:steps, cell:cell, c:c, constants:constants };
+    let mut rows: Vec<Vec<u8>> = vec_new();
+    for n in 0usize..384 {
+        let q = configuration(n);
+        let row = execute(&k,&p,&q,&mut why)?;
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,row);
+    }
+    if rows.len() != 384 { return None; }
+    Some(rows)
+}
+
+fn row_json(out: &mut Writer, names: &[Vec<u8>], row: &[u8]) uses alloc {
+    put(&mut out,b"[");
+    for j in 0usize..row.len() {
+        if j > 0 { put(&mut out,b","); }
+        let k = row[j] as usize;
+        put(&mut out,b"\"");
+        if k < names.len() { put(&mut out,&names[k]); }
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+}
+
+pub fn rows_json(names: &[Vec<u8>], rows: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i > 0 { put(&mut out,b","); }
+        row_json(&mut out,&names,&rows[i]);
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() < 2 { return None; }
+    Some(text)
+}
+
+// Each control edits one body and has to change a trace or be refused.
+fn controls() -> Option<Vec<u8>> uses alloc {
+    copy(b"[[\"discard-debug\", false, \"result.fault = AArch64_CheckDebug(\", \"let ignored = AArch64_CheckDebug(\"],
+[\"discard-granule\", false, \"result.fault.gpcf = GranuleProtectionCheck(\", \"let ignored = GranuleProtectionCheck(\"],
+[\"early-fault\", false, \"result.fault.statuscode = Fault_GPCFOnOutput;\", \"result.fault.statuscode = Fault_None;\"],
+[\"granule-before-debug\", false, \"accdesc.acctype != AccessType_IFETCH then\", \"accdesc.acctype == AccessType_IFETCH then\"],
+[\"missing-start\", false, \"start_translation(tsi);\", \"() ;\"],
+[\"missing-finish\", false, \"end_translation(result);\", \"() ;\"],
+[\"wrong-address\", true, \", zva, zaccdesc, zaligned);\", \", zaligned, zaccdesc, zva);\"],
+[\"exception\", true, \"if (have_exception)\", \"if (false)\"],
+[\"zero-extend\", true, \"INT64_C(64)\", \"INT64_C(32)\"],
+[\"counter\", true, \"zSPEStopCounter(\", \"zSPEStartCounter(\"]]")
+}
+
+fn changed(rows: &[Vec<u8>], reference: &[Vec<u8>]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..rows.len()
+        invariant n <= i
+    {
+        if i >= reference.len() || !equal(&rows[i],&reference[i]) { n += 1; }
+    }
+    n
+}
+
+fn moved(body: &[u8], c: bool, reference: &[Vec<u8>], why: &mut Reason) -> Option<usize> uses alloc {
+    let rows = observe(&body,c,&mut why)?;
+    Some(changed(&rows,&reference))
+}
+
+fn outcome(out: &mut Writer, name: &[u8], body: &[u8], c: bool, reference: &[Vec<u8>], why: &mut Reason)
+    -> Option<()> uses alloc
+{
+    let mut own = tree::reason();
+    let count = moved(&body,c,&reference,&mut own);
+    match count {
+        Some(n) => {
+            if n == 0 { no_name(&mut why,b"ineffective translation control ",&name)?; }
+            number(&mut out,n as u64);
+        },
+        None => {
+            if own.kind != 0 || own.text.len() == 0 { stop(&mut why,&own.text)?; }
+            put(&mut out,b"\"rejected\"");
+        },
+    }
+    Some(())
+}
+
+fn mutate(out: &mut Writer, source: &[u8], target: &[u8], reference: &[Vec<u8>], why: &mut Reason)
+    -> Option<()> uses alloc
+{
+    let table = controls()?;
+    let doc = std::json_object::checked(&table)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    if rows.len() != 10 { return None; }
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = std::json_value::string(&doc,std::json::item(&doc,row,0))?;
+        let c = std::json_value::boolean(&doc,std::json::item(&doc,row,1))?;
+        let before = std::json_value::string(&doc,std::json::item(&doc,row,2))?;
+        let after = std::json_value::string(&doc,std::json::item(&doc,row,3))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":");
+        control(&mut out,&source,&target,&name,c,&before,&after,&reference,&mut why)?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn control(out: &mut Writer, source: &[u8], target: &[u8], name: &[u8], c: bool, before: &[u8], after: &[u8],
+           reference: &[Vec<u8>], why: &mut Reason) -> Option<()> uses alloc
+{
+    let missing = b"missing translation control ";
+    if c {
+        let body = bodies::edited(&target,&before,&after,&missing,&name,&mut why)?;
+        return outcome(&mut out,&name,&body,c,&reference,&mut why);
+    }
+    let body = bodies::edited(&source,&before,&after,&missing,&name,&mut why)?;
+    outcome(&mut out,&name,&body,c,&reference,&mut why)
+}
+
+pub fn project(before: &[u8], after: &[u8], snapshot: &[u8], current: &[u8], why: &mut Reason)
+    -> Option<Vec<u8>>
+{
+    let header = b"function AArch64_TranslateAddress ";
+    let prefix = b"void zAArch64_TranslateAddress(struct zAddressDescriptor *zcbz3";
+    bodies::decoded(&before,&mut why)?;
+    bodies::decoded(&after,&mut why)?;
+    let first = bodies::written(&before,&header,&mut why)?;
+    let second = bodies::written(&after,&header,&mut why)?;
+    let a = bodies::emitted(&snapshot,&prefix,&mut why)?;
+    let b = bodies::emitted(&current,&prefix,&mut why)?;
+    let earlier = observe(&first,false,&mut why)?;
+    let archived = observe(&a,true,&mut why)?;
+    let source = observe(&second,false,&mut why)?;
+    let output = observe(&b,true,&mut why)?;
+    if changed(&earlier,&archived) != 0 { no(&mut why,b"different historical address effects")?; }
+    if changed(&source,&output) != 0 { no(&mut why,b"different new address effects")?; }
+    let names = events()?;
+    let mut out = writer();
+    put(&mut out,b"{\"controls\":");
+    mutate(&mut out,&second,&b,&source,&mut why)?;
+    put(&mut out,b",\"current\":");
+    let source_rows = rows_json(&names,&source)?;
+    put(&mut out,&source_rows);
+    put(&mut out,b",\"earlier\":");
+    let earlier_rows = rows_json(&names,&earlier)?;
+    put(&mut out,&earlier_rows);
+    put(&mut out,b",\"output\":");
+    let output_rows = rows_json(&names,&output)?;
+    put(&mut out,&output_rows);
+    put(&mut out,b",\"snapshot\":");
+    let archived_rows = rows_json(&names,&archived)?;
+    put(&mut out,&archived_rows);
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    tree::canonical(&data)
+}
+
+pub fn wrapper(after: &[u8], model: &[u8], why: &mut Reason) -> Option<Vec<u8>> {
+    bodies::decoded(&after,&mut why)?;
+    let written = bodies::written(&after,b"function AArch64_TranslateAddress ",&mut why)?;
+    let emitted = bodies::emitted(&model,b"void zAArch64_TranslateAddress(struct zAddressDescriptor *zcbz3",&mut why)?;
+    let source = observe(&written,false,&mut why)?;
+    let output = observe(&emitted,true,&mut why)?;
+    if changed(&source,&output) != 0 { no(&mut why,b"different new address effects")?; }
+    let names = events()?;
+    let mut out = writer();
+    put(&mut out,b"{\"controls\":");
+    mutate(&mut out,&written,&emitted,&source,&mut why)?;
+    put(&mut out,b",\"current\":");
+    let source_rows = rows_json(&names,&source)?;
+    put(&mut out,&source_rows);
+    put(&mut out,b",\"output\":");
+    let output_rows = rows_json(&names,&output)?;
+    put(&mut out,&output_rows);
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    tree::canonical(&data)
+}
+
+fn consequences(out: &mut Writer) uses alloc {
+    put(&mut out,b"
+variable {α : Type}
+
+theorem matched (f : α → Event → Option α) (s : α) (q : Query) :
+    play f s earlier q = play f s snapshot q ∧ play f s current q = play f s output q :=
+  ⟨corresponding earlierOk snapshotOk f s q,corresponding currentOk outputOk f s q⟩
+
+theorem cross (f : α → Event → Option α)
+    (idle : ∀ e, added e = true → ∀ x, f x e = some x) (s : α) (q : Query) :
+    play f s output q = play f s snapshot q :=
+  stable snapshotOk outputOk f idle s q
+
+theorem boundary (q : Query) :
+    ∃ es, output[index q]? = some es ∧ Exits es := AddressFlow.exit outputOk q
+
+/-- A context observer distinguishes the two C emissions, even if it
+ignores the actual translation. -/
+theorem distinguish :
+    let f := fun n e => some (if added e then n+1 else n)
+    let q : Query := ⟨0,false,false,false,false,0,false⟩
+    play f 0 output q = some 4 ∧ play f 0 snapshot q = some 0 := by decide +kernel
+
+#print axioms matched
+#print axioms cross
+#print axioms boundary
+#print axioms distinguish
+end NiuePay.AddressInstances
+");
+}
+
+// The trace constructors of a row in Lean, or a refusal.
+fn constructors(doc: &[u8], names: &[Vec<u8>], why: &mut Reason) -> Option<Vec<u8>> uses alloc {
+    if doc.len() == 0 || doc[0] != 91 { no(&mut why,b"invalid address operation")?; }
+    let words = std::json_value::array_offsets(&doc,0)?;
+    if words.len() == 0 || words.len() > 18 { no(&mut why,b"invalid address operation")?; }
+    let mut out = writer();
+    put(&mut out,b"[.");
+    for i in 0usize..words.len() {
+        if i >= words.len() || words[i] >= doc.len() { return None; }
+        if doc[words[i]] != 34 { no(&mut why,b"invalid address operation")?; }
+        let word = std::json_value::string(&doc,words[i])?;
+        if !listed(&names,&word) { no(&mut why,b"invalid address operation")?; }
+        if i > 0 { put(&mut out,b",."); }
+        put(&mut out,&word);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn listed(names: &[Vec<u8>], word: &[u8]) -> bool {
+    for i in 0usize..names.len() {
+        if equal(&names[i],&word) { return true; }
+    }
+    false
+}
+
+// Tables share a definition when their rows agree. Every row keeps its
+// place, even where both readings are the same.
+fn table(out: &mut Writer, labels: &mut std::byte_pool::Pool, doc: &[u8], name: &[u8], added: bool, why: &mut Reason)
+    -> Option<()> uses alloc
+{
+    let names = events()?;
+    let at = std::json::field(&doc,0,&name);
+    if at >= doc.len() {
+        let shown = concat(b"missing table ",&name)?;
+        tree::lost(&mut why,&shown)?;
+    }
+    let rows = std::json_value::array_offsets(&doc,at)?;
+    if rows.len() != 384 { no(&mut why,b"incomplete address coverage")?; }
+    let mut list = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let raw = std::json_value::encoded(&doc,rows[i])?;
+        let row = constructors(&raw,&names,&mut why)?;
+        let next = std::byte_pool::size(&labels);
+        let id = std::byte_pool::intern(&mut labels,&row)?;
+        if id == next {
+            put(&mut out,b"def trace");
+            number(&mut out,id as u64);
+            put(&mut out,b" : Trace := ");
+            put(&mut out,&row);
+            put(&mut out,b"\n");
+        }
+        if i > 0 { put(&mut list,b","); }
+        if i > 0 && i % 16 == 0 { put(&mut list,b"\n  "); }
+        put(&mut list,b"trace");
+        number(&mut list,id as u64);
+    }
+    let text = finish(list)?;
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" : Table := #[\n  ");
+    put(&mut out,&text);
+    put(&mut out,b"]\ntheorem ");
+    put(&mut out,&name);
+    put(&mut out,b"Ok : Covers ");
+    put(&mut out,&name);
+    if added { put(&mut out,b" true"); } else { put(&mut out,b" false"); }
+    put(&mut out,b" := by decide +kernel\n#print axioms ");
+    put(&mut out,&name);
+    put(&mut out,b"Ok\n");
+    Some(())
+}
+
+pub fn witness(record: &[u8], why: &mut Reason) -> Option<Vec<u8>> {
+    let doc = std::json_order::sorted_ascii(&record)?;
+    let mut labels = std::byte_pool::pool();
+    let mut out = writer();
+    put(&mut out,b"import AddressFlow\nnamespace NiuePay.AddressInstances\nopen AddressFlow\nset_option autoImplicit false\nset_option maxRecDepth 65536\nset_option maxHeartbeats 100000000\n");
+    table(&mut out,&mut labels,&doc,b"earlier",false,&mut why)?;
+    table(&mut out,&mut labels,&doc,b"snapshot",false,&mut why)?;
+    table(&mut out,&mut labels,&doc,b"current",true,&mut why)?;
+    table(&mut out,&mut labels,&doc,b"output",true,&mut why)?;
+    consequences(&mut out);
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

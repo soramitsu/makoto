@@ -1,0 +1,684 @@
+// Calls whose theorem does not allow the result to share a cell with one
+// operand. A parameter is followed through every caller, so a cell with
+// two names is seen. The scan trusts the shape of the generated C: each
+// variable has its own cell, and only the runtime copies lbits values.
+// It is not a proof about C pointers.
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use text::extend;
+use text::seek;
+use text::split;
+use text::strip;
+use text::word_end;
+use text::wordy;
+use words::get;
+use words::note;
+use words::row;
+use words::set;
+
+fn say(note: &mut Vec<u8>, text: &[u8], name: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&name);
+}
+
+fn kinds() -> Option<Vec<Vec<u8>>> uses alloc {
+    split(b"append,append_64,arith_shiftr,replicate_bits,set_slice,set_slice_int,slice,vector_update_subrange_lbits")
+}
+
+// The argument that may not share the result cell, 0 for append_64.
+fn excluded(kind: usize) -> usize {
+    if kind == 0 { return 2; }
+    if kind == 1 { return 0; }
+    if kind == 4 { return 5; }
+    if kind == 5 { return 4; }
+    if kind == 7 { return 4; }
+    1
+}
+
+// The operand that is updated in place.
+fn place(kind: usize) -> usize {
+    if kind == 4 { return 3; }
+    if kind == 5 { return 2; }
+    1
+}
+
+fn kind(list: &[Vec<u8>], s: &[u8]) -> usize {
+    if s.len() < 5 { return KINDS; }
+    if s[0] != 97 && s[0] != 114 && s[0] != 115 && s[0] != 118 { return KINDS; }
+    for i in 0usize..list.len() {
+        if i < KINDS && equal(&list[i],&s) { return i; }
+    }
+    KINDS
+}
+
+// The parameter list that opens in one head line, or the end of the line.
+// The name before it is z with more characters, after a space or a star.
+fn opening(s: &[u8], start: usize, end: usize) -> usize
+    requires start <= end && end <= s.len()
+    ensures result >= start && result <= end
+    ensures result < end ==> result >= start+2
+{
+    if start == end || !wordy(s[start]) { return end; }
+    let mut p = start+1;
+    while p < end && (wordy(s[p]) || s[p] == 32)
+        invariant start < p && p <= end
+        decreases end-p
+    {
+        p += 1;
+    }
+    if p < end && s[p] == 42 {
+        let q = word_end(&s,p+1);
+        return if q < end && q > p+2 && s[p+1] == 122 && s[q] == 40 { q } else { end };
+    }
+    if p >= end || s[p] != 40 || p-start < 2 { return end; }
+    let mut q = p;
+    while q > start && wordy(s[q-1])
+        invariant start <= q && q <= p && p < end
+        decreases q
+    {
+        q -= 1;
+    }
+    if q <= start || s[q-1] != 32 || p-q < 2 || s[q] != 122 { return end; }
+    p
+}
+
+fn clear(s: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= s.len()
+{
+    for i in start..end {
+        if s[i] == 59 || s[i] == 123 { return false; }
+    }
+    true
+}
+
+// The original pattern lets a parameter list continue on the next line.
+// The compiler never prints one, so refuse it.
+fn divided(s: &[u8], at: usize, start: usize, note: &mut Vec<u8>) -> bool uses alloc
+    requires at <= start && start <= s.len()
+{
+    let mut line = start;
+    while line > at
+        invariant at <= line && line <= s.len()
+        decreases line
+    {
+        let end = line-1;
+        let mut head = end;
+        while head > at && s[head-1] != 10
+            invariant at <= head && head <= end && end < s.len()
+            decreases head
+        {
+            head -= 1;
+        }
+        if !clear(&s,head,end) { return false; }
+        let open = opening(&s,head,end);
+        if open < end {
+            let mut from = open;
+            while from > head && wordy(s[from-1])
+                invariant head <= from && from <= open && open < s.len()
+                decreases from
+            {
+                from -= 1;
+            }
+            say(&mut note,b"parameter list of ",&s[from..open]);
+            return true;
+        }
+        line = head;
+    }
+    false
+}
+
+// Find the definition at or after a position. The result is the position
+// after it, or the length of the text after the last one.
+fn define(t: &mut Scan, s: &[u8], at: usize, note: &mut Vec<u8>) -> Option<usize> uses alloc
+    ensures match result { Some(next) => next > at, None => true, }
+{
+    let brace = seek(&s,b")\n{\n",at);
+    if brace >= s.len() || s.len()-brace < 5 || brace < at { return if s.len() > at { Some(s.len()) } else { None }; }
+    let mut start = brace;
+    while start > at && s[start-1] != 10
+        invariant at <= start && start <= brace
+        decreases start
+    {
+        start -= 1;
+    }
+    let split = divided(&s,at,start,&mut note);
+    if split { return None; }
+    let open = opening(&s,start,brace);
+    if open >= brace || !clear(&s,open+1,brace) { return Some(brace+3); }
+    let first = brace+4;
+    let mut end = first;
+    if s[first] != 125 {
+        let last = seek(&s,b"\n}",first);
+        if last < first || last >= s.len() { return Some(brace+3); }
+        end = last+1;
+    }
+    let mut from = open;
+    while from > start && wordy(s[from-1])
+        invariant start <= from && from <= open
+        decreases from
+    {
+        from -= 1;
+    }
+    let before = size(&t.names);
+    let f = intern(&mut t.names,&s[from..open])?;
+    if f != before {
+        say(&mut note,b"generated function repeated ",&s[from..open]);
+        return None;
+    }
+    let ok = row(&mut t.shape,open+1,brace,first);
+    if !ok { return None; }
+    let ok = note_end(&mut t.shape,end);
+    if !ok { return None; }
+    Some(end+1)
+}
+
+fn note_end(out: &mut Vec<usize>, n: usize) -> bool uses alloc {
+    let ok = words::note(&mut out,n);
+    ok
+}
+
+// Two numbers for each argument of the call whose parenthesis is at a
+// position. The call has to close before the limit.
+fn arguments(s: &[u8], open: usize, limit: usize, note: &mut Vec<u8>) -> Option<Vec<usize>> uses alloc {
+    if limit > s.len() || open >= limit { return None; }
+    let mut out: Vec<usize> = vec_new();
+    let mut depth = 0usize;
+    let mut last = open+1;
+    for i in open..limit
+        invariant depth <= i-open
+    {
+        let c = s[i];
+        if c == 40 { depth += 1; }
+        let ends = c == 41 && depth == 1;
+        if c == 41 && depth > 0 { depth -= 1; }
+        if ends || (c == 44 && depth == 1) {
+            if last > i { return None; }
+            let part = strip(&s,last,i);
+            let ok = words::note(&mut out,part.start);
+            if !ok { return None; }
+            let ok = words::note(&mut out,part.end);
+            if !ok { return None; }
+            if ends { return Some(out); }
+            last = i+1;
+        }
+    }
+    say(&mut note,b"unclosed call",b"");
+    None
+}
+
+fn dropped(c: u8) -> bool { c == 38 || c == 42 || c == 40 || c == 41 || c == 32 }
+
+// The text of argument i without addresses, dereferences and spaces.
+fn plain_argument(s: &[u8], args: &[usize], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= args.len()/2 { return None; }
+    let from = args[2*i];
+    let to = args[2*i+1];
+    if from > to || to > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for k in from..to {
+        if dropped(s[k]) { continue; }
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,s[k]);
+    }
+    Some(out)
+}
+
+// The variable that argument i names, without its fields or index.
+fn root(s: &[u8], args: &[usize], i: usize) -> Option<Vec<u8>> uses alloc {
+    let text = plain_argument(&s,&args,i)?;
+    let end = word_end(&text,0);
+    if end == 0 || end > text.len() { return None; }
+    copy(&text[0..end])
+}
+
+// The names of the parameters of one function.
+fn parameters(t: &Scan, s: &[u8], f: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    if f >= t.shape.len()/4 { return None; }
+    let from = t.shape[4*f];
+    let to = t.shape[4*f+1];
+    if from > to || to >= s.len() { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut last = from;
+    for i in from..to+1
+        invariant from <= last && last <= i
+    {
+        if i > to || i > s.len() || last > i { return None; }
+        if i < to && s[i] != 44 { continue; }
+        let part = strip(&s,last,i);
+        last = i+1;
+        if part.start == part.end || equal(&s[part.start..part.end],b"void") { continue; }
+        let mut start = part.end;
+        while start > part.start && s[start-1] != 32 && s[start-1] != 42
+            invariant part.start <= start && start <= part.end && part.end <= s.len()
+            decreases start
+        {
+            start -= 1;
+        }
+        let name = copy(&s[start..part.end])?;
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,name);
+    }
+    Some(out)
+}
+
+fn position(list: &[Vec<u8>], name: &[u8]) -> usize {
+    for i in 0usize..list.len() {
+        if equal(&list[i],&name) { return i; }
+    }
+    list.len()
+}
+
+fn bump(tally: &mut Vec<usize>, k: usize, column: usize) {
+    if k < KINDS && column < 4 {
+        let at = 4*k+column;
+        let n = get(&tally,at);
+        let ok = set(&mut tally,at,if n < 1000000000 { n+1 } else { n });
+    }
+}
+
+fn helper_call(t: &mut Scan, s: &[u8], f: usize, k: usize, open: usize, limit: usize, note: &mut Vec<u8>) -> Option<()> uses alloc {
+    let args = arguments(&s,open,limit,&mut note)?;
+    bump(&mut t.tally,k,0);
+    let one = plain_argument(&s,&args,0)?;
+    let two = plain_argument(&s,&args,place(k))?;
+    let same = equal(&one,&two);
+    if same { bump(&mut t.tally,k,1); }
+    if k == 1 {
+        if !same { bump(&mut t.tally,k,3); }
+        return Some(());
+    }
+    let r = root(&s,&args,0)?;
+    let o = root(&s,&args,excluded(k))?;
+    let params = parameters(&t,&s,f)?;
+    if position(&params,&r) < params.len() || position(&params,&o) < params.len() { bump(&mut t.tally,k,2); }
+    let a = t.roots.len();
+    let ok = extend(&mut t.roots,&r);
+    if !ok { return None; }
+    let b = t.roots.len();
+    let ok = extend(&mut t.roots,&o);
+    if !ok { return None; }
+    let c = t.roots.len();
+    let ok = row(&mut t.sites,k,f,a);
+    if !ok { return None; }
+    let ok = row(&mut t.sites,b,b,c);
+    if !ok { return None; }
+    Some(())
+}
+
+// Every word that an opening parenthesis follows, in and outside of the
+// bodies. Outside, a helper call is a refusal.
+fn mentions(t: &mut Scan, s: &[u8], note: &mut Vec<u8>) -> Option<()> uses alloc {
+    let list = kinds()?;
+    let count = t.shape.len()/4;
+    let mut last: Vec<usize> = vec_new();
+    for i in 0usize..count {
+        let ok = words::note(&mut last,0);
+        if !ok { return None; }
+        let ok = words::note(&mut t.first,0);
+        if !ok { return None; }
+    }
+    for i in 0usize..KINDS {
+        let ok = row(&mut t.tally,0,0,0);
+        if !ok { return None; }
+        let ok = words::note(&mut t.tally,0);
+        if !ok { return None; }
+    }
+    let mut f = 0usize;
+    let mut outside = false;
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if !wordy(s[p]) { p += 1; continue; }
+        let q = word_end(&s,p);
+        if q <= p || q >= s.len() { break; }
+        if s[q] == 40 {
+            for turn_in in 0usize..count {
+                if f < count && p >= get(&t.shape,twice_two(f)+3) { f += 1; } else { break; }
+            }
+            let within = f < count && p >= get(&t.shape,twice_two(f)+2);
+            let limit = if within { get(&t.shape,twice_two(f)+3) } else { s.len() };
+            if s[p] == 122 && within {
+                call(&mut t,&mut last,&s[p..q],f,q)?;
+            } else {
+                let k = kind(&list,&s[p..q]);
+                if k < KINDS {
+                    if within { helper_call(&mut t,&s,f,k,q,limit,&mut note)?; } else { outside = true; }
+                }
+            }
+        }
+        p = q+1;
+    }
+    if outside {
+        say(&mut note,b"call outside a generated function",b"");
+        return None;
+    }
+    Some(())
+}
+
+fn twice_two(f: usize) -> usize
+    ensures result <= 4611686018427387904
+{
+    if f < 1152921504606846976 { 4*f } else { 4611686018427387904 }
+}
+
+// Chain one call to the earlier calls of the same function.
+fn call(t: &mut Scan, last: &mut Vec<usize>, name: &[u8], caller: usize, open: usize) -> Option<()> uses alloc {
+    let found = locate(&t.names,&name);
+    let g = match found { Some(k) => k, None => { return Some(()); }, };
+    let ok = row(&mut t.calls,caller,open,0);
+    if !ok { return None; }
+    let id = t.calls.len()/3;
+    let before = get(&last,g);
+    if before == 0 {
+        let ok = set(&mut t.first,g,id);
+        if !ok { return None; }
+    } else {
+        if before > t.calls.len()/3 { return None; }
+        let ok = set(&mut t.calls,3*before-1,id);
+        if !ok { return None; }
+    }
+    let ok = set(&mut last,g,id);
+    if !ok { return None; }
+    Some(())
+}
+
+fn pair(f: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = digits(f as u64)?;
+    let ok = append(&mut out,b":");
+    if !ok { return None; }
+    let ok = append(&mut out,&name);
+    if !ok { return None; }
+    Some(out)
+}
+
+// Follow a parameter into every caller. New pairs of a function and a
+// variable go to todo. Other variables are the origins.
+fn follow(t: &Scan, s: &[u8], todo: &mut Pool, origins: &mut Pool, followed: &mut Pool, item: &[u8], note: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    let colon = seek(&item,b":",0);
+    if colon >= item.len() { return None; }
+    let f = parse_u64(&item[0..colon])?;
+    let who = f as usize;
+    let params = parameters(&t,&s,who)?;
+    let at = position(&params,&item[colon+1..item.len()]);
+    if at >= params.len() {
+        let id = intern(&mut origins,&item[colon+1..item.len()])?;
+        return Some(());
+    }
+    let mut next = get(&t.first,who);
+    for turn_in in 0usize..t.calls.len() {
+        if next == 0 { break; }
+        if next > t.calls.len()/3 { return None; }
+        let caller = t.calls[3*next-3];
+        let open = t.calls[3*next-2];
+        next = t.calls[3*next-1];
+        if caller >= t.shape.len()/4 { return None; }
+        let args = arguments(&s,open,t.shape[4*caller+3],&mut note)?;
+        if args.len()/2 != params.len() {
+            let name = entry(&t.names,who)?;
+            say(&mut note,b"arguments of ",&name);
+            return None;
+        }
+        let edge = digits(caller as u64)?;
+        let link = pair(who,&edge)?;
+        let id = intern(&mut followed,&link)?;
+        let variable = root(&s,&args,at)?;
+        let more = pair(caller,&variable)?;
+        let id = intern(&mut todo,&more)?;
+    }
+    Some(())
+}
+
+// The variables that a name in a function can stand for.
+fn origins(t: &Scan, s: &[u8], f: usize, variable: &[u8], followed: &mut Pool, note: &mut Vec<u8>) -> Option<Pool> uses alloc {
+    let mut found = pool();
+    let mut todo = pool();
+    let start = pair(f,&variable)?;
+    let id = intern(&mut todo,&start)?;
+    for i in 0usize..1000000000usize {
+        if i >= size(&todo) { return Some(found); }
+        let item = entry(&todo,i)?;
+        follow(&t,&s,&mut todo,&mut found,&mut followed,&item,&mut note)?;
+    }
+    None
+}
+
+fn meet(a: &Pool, b: &Pool) -> Option<bool> uses alloc {
+    for i in 0usize..size(&a) {
+        let name = entry(&a,i)?;
+        let there = locate(&b,&name);
+        let both = match there { Some(k) => true, None => false, };
+        if both { return Some(true); }
+    }
+    Some(false)
+}
+
+fn site(t: &mut Scan, s: &[u8], i: usize, followed: &mut Pool, note: &mut Vec<u8>) -> Option<()> uses alloc {
+    if i >= t.sites.len()/6 { return None; }
+    let k = t.sites[6*i];
+    let f = t.sites[6*i+1];
+    let from = t.sites[6*i+2];
+    let mid = t.sites[6*i+3];
+    let to = t.sites[6*i+5];
+    if from > mid || mid > to || to > t.roots.len() { return None; }
+    let r = copy(&t.roots[from..mid])?;
+    let o = copy(&t.roots[mid..to])?;
+    let a = origins(&t,&s,f,&r,&mut followed,&mut note)?;
+    let b = origins(&t,&s,f,&o,&mut followed,&mut note)?;
+    if size(&a) == 0 || size(&b) == 0 {
+        let name = entry(&t.names,f)?;
+        say(&mut note,b"unreached parameter in ",&name);
+        return None;
+    }
+    let both = meet(&a,&b)?;
+    if both { bump(&mut t.tally,k,3); }
+    Some(())
+}
+
+fn scan(s: &[u8], followed: &mut Pool, note: &mut Vec<u8>) -> Option<Scan> uses alloc {
+    let mut t = Scan { names: pool(), shape: vec_new(), calls: vec_new(), first: vec_new(), sites: vec_new(),
+                       roots: vec_new(), tally: vec_new() };
+    let mut at = 0usize;
+    while at < s.len()
+        decreases s.len()-at
+    {
+        at = define(&mut t,&s,at,&mut note)?;
+    }
+    mentions(&mut t,&s,&mut note)?;
+    for i in 0usize..t.sites.len()/6 {
+        site(&mut t,&s,i,&mut followed,&mut note)?;
+    }
+    Some(t)
+}
+
+fn column(out: &mut Writer, name: &[u8], n: usize) uses alloc {
+    put(&mut out,&name);
+    number(&mut out,n as u64);
+}
+
+pub fn aliases(src: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut followed = pool();
+    let t = scan(&src,&mut followed,&mut note)?;
+    let list = kinds()?;
+    let mut out = writer();
+    column(&mut out,b"{\"callersFollowed\":",size(&followed));
+    column(&mut out,b",\"functions\":",size(&t.names));
+    put(&mut out,b",\"helpers\":{");
+    let mut some = false;
+    for k in 0usize..KINDS {
+        if k >= list.len() { return None; }
+        let calls = get(&t.tally,4*k);
+        if calls == 0 { continue; }
+        if some { put(&mut out,b","); }
+        some = true;
+        put(&mut out,b"\"");
+        put(&mut out,&list[k]);
+        put(&mut out,b"\":{");
+        column(&mut out,b"\"calls\":",calls);
+        column(&mut out,b",\"excluded\":",get(&t.tally,4*k+3));
+        column(&mut out,b",\"inPlace\":",get(&t.tally,4*k+1));
+        column(&mut out,b",\"parameters\":",get(&t.tally,4*k+2));
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}}\n");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// The excluded calls of one kind after a cell name has been replaced.
+fn replaced(src: &[u8], from: usize, to: usize, name: &[u8], k: usize, note: &mut Vec<u8>) -> Option<usize> uses alloc {
+    if from > to || to > src.len() { return None; }
+    let mut text: Vec<u8> = vec_new();
+    let ok = extend(&mut text,&src[0..from]);
+    if !ok { return None; }
+    let ok = extend(&mut text,&name);
+    if !ok { return None; }
+    let ok = extend(&mut text,&src[to..src.len()]);
+    if !ok { return None; }
+    let mut followed = pool();
+    let t = scan(&text,&mut followed,&mut note)?;
+    if k >= KINDS { return None; }
+    Some(get(&t.tally,4*k+3))
+}
+
+// The end of a scratch cell name zghz3 with more digits, or the position.
+fn cell(s: &[u8], at: usize) -> usize
+    ensures result >= at
+{
+    if at >= s.len() || s.len()-at < 6 { return at; }
+    if s[at] != 122 || s[at+1] != 103 || s[at+2] != 104 || s[at+3] != 122 { return at; }
+    let mut p = at+4;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        invariant at+4 <= p
+        decreases s.len()-p
+    {
+        p += 1;
+    }
+    if p == at+4 { at } else { p }
+}
+
+// The first call of slice with two scratch cells.
+fn direct(src: &[u8], note: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let mut at = 0usize;
+    while at < src.len()
+        decreases src.len()-at
+    {
+        let i = seek(&src,b"slice(&",at);
+        if i < at || i >= src.len() || src.len()-i < 7 { return None; }
+        let one = i+7;
+        let one_end = cell(&src,one);
+        if (i == 0 || !wordy(src[i-1])) && one_end > one && one_end < src.len() && src.len()-one_end > 2
+            && src[one_end] == 44 && src[one_end+1] == 32 {
+            let two = one_end+2;
+            let two_end = cell(&src,two);
+            if two_end > two && two_end < src.len() && src[two_end] == 44 {
+                return replaced(&src,two,two_end,&src[one..one_end],6,&mut note);
+            }
+        }
+        at = i+1;
+    }
+    None
+}
+
+// The last argument of the first zElem_set call that ends with a scratch
+// cell, replaced by the result cell of an update within zElem_set.
+fn through(src: &[u8], note: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let head = seek(&src,b"\nvoid zElem_set(lbits *",0);
+    if head >= src.len() {
+        say(&mut note,b"subsection not found",b"");
+        return None;
+    }
+    let mut at = head;
+    let mut one = src.len();
+    let mut one_end = src.len();
+    while at < src.len()
+        decreases src.len()-at
+    {
+        let i = seek(&src,b"vector_update_subrange_lbits(&",at);
+        if i < at || i >= src.len() || src.len()-i < 30 { return None; }
+        let end = cell(&src,i+30);
+        if end > i+30 && end < src.len() && src[end] == 44 {
+            one = i+30;
+            one_end = end;
+            break;
+        }
+        at = i+1;
+    }
+    if one >= one_end || one_end > src.len() { return None; }
+    at = head;
+    while at < src.len()
+        decreases src.len()-at
+    {
+        let i = seek(&src,b"zElem_set(",at);
+        if i < at || i >= src.len() { return None; }
+        let two = final_cell(&src,i);
+        if (i == 0 || !wordy(src[i-1])) && two < src.len() {
+            return replaced(&src,two,cell(&src,two),&src[one..one_end],7,&mut note);
+        }
+        at = i+1;
+    }
+    None
+}
+
+// The last ", cell);" of a line before any other semicolon.
+fn final_cell(s: &[u8], at: usize) -> usize {
+    let mut p = at;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 10 || s[p] == 59 { break; }
+        p += 1;
+    }
+    if p >= s.len() || s[p] != 59 || p < at || p-at < 3 || s[p-1] != 41 { return s.len(); }
+    let mut from = p-1;
+    while from > at && wordy(s[from-1])
+        invariant at <= from && from < p && p < s.len()
+        decreases from
+    {
+        from -= 1;
+    }
+    if from < at || from-at < 2 || s[from-1] != 32 || s[from-2] != 44 || cell(&s,from) != p-1 { return s.len(); }
+    from
+}
+
+pub fn shared(src: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let one = direct(&src,&mut note)?;
+    let two = through(&src,&mut note)?;
+    let failed = one != 1 || two != 1;
+    let mut out = writer();
+    // A refusal has the list as Python prints it.
+    if failed {
+        column(&mut out,b"[['slice over its operand', ",one);
+        column(&mut out,b"], ['shared cell through a parameter', ",two);
+        put(&mut out,b"]]");
+    } else {
+        column(&mut out,b"[[\"slice over its operand\",",one);
+        column(&mut out,b"],[\"shared cell through a parameter\",",two);
+        put(&mut out,b"]]\n");
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    if failed {
+        say(&mut note,b"alias controls ",&text);
+        return None;
+    }
+    Some(text)
+}

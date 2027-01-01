@@ -1,0 +1,248 @@
+use ml_impute::{Source, begin, finished, put};
+use ml_impute_data::check;
+use ml_matrix_cells::read_column;
+use ml_random::below;
+use ml_real::NAN;
+use ml_vec::{filled, push, row_fits};
+
+/// The group of row `i`, or `groups` for one of no known group.
+fn group_of(group: &[usize], groups: usize, i: usize) -> usize
+    ensures result <= groups
+{
+    if i >= group.len() {
+        // Without groups there is one.
+        return 0;
+    }
+    if group[i] < groups { group[i] } else { groups }
+}
+
+/// Count the rows of each group that have the column, those of no known group last.
+fn count(column: &[f64], group: &[usize], groups: usize, counts: &mut [usize])
+    ensures counts.len() == old(counts).len()
+{
+    for i in 0..column.len() {
+        let known = group_of(&group, groups, i);
+        if column[i] == column[i] && known < counts.len() {
+            counts[known] = counts[known] +% 1;
+        }
+    }
+}
+
+/// Turn counts into the places where the groups begin, from `first` on.
+fn accumulate(counts: &mut [usize], first: usize)
+    ensures counts.len() == old(counts).len()
+{
+    let mut at = first;
+    for g in 0..counts.len() {
+        let n = counts[g];
+        counts[g] = at;
+        at = at +% n;
+    }
+}
+
+/// Put each row in the next place of its group.
+fn distribute(
+    column: &[f64],
+    group: &[usize],
+    groups: usize,
+    next: &mut [usize],
+    rows: &mut [usize],
+    values: &mut [f64],
+)
+    ensures next.len() == old(next).len()
+    ensures rows.len() == old(rows).len()
+    ensures values.len() == old(values).len()
+{
+    for i in 0..column.len() {
+        let known = group_of(&group, groups, i);
+        if column[i] == column[i] && known < next.len() {
+            let at = next[known];
+            if at < rows.len() && at < values.len() {
+                rows[at] = i;
+                values[at] = column[i];
+            }
+            next[known] = at +% 1;
+        }
+    }
+}
+
+fn count_present(x: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..x.len() {
+        if x[i] == x[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn pool(d: &Data, group: &[usize], groups: usize) -> Result<Pool, Error> {
+    check(&d)?;
+    if groups == 0 || groups == usize::MAX {
+        return Err(Error::Domain);
+    }
+    if group.len() != d.x.rows && !(group.len() == 0 && groups == 1) {
+        return Err(Error::Shape);
+    }
+    let total = count_present(&d.x.data);
+    let mut rows = filled(total, 0usize)?;
+    let mut values = filled(total, 0.0)?;
+    let mut starts: Vec<usize> = vec_new();
+    let mut column = filled(d.x.rows, 0.0)?;
+    let mut first: usize = 0;
+    for j in 0..d.x.cols
+        invariant column.len() == d.x.rows
+    {
+        let mut next = filled(groups + 1, 0usize)?;
+        read_column(&d.x.data, d.x.rows, d.x.cols, j, &mut column);
+        count(&column, &group, groups, &mut next);
+        accumulate(&mut next, first);
+        ml_vec::extend(&mut starts, &next)?;
+        distribute(&column, &group, groups, &mut next, &mut rows, &mut values);
+        first = first +% count_present(&column);
+    }
+    push(&mut starts, first)?;
+    let levels = ml_vec::copied(&d.levels)?;
+    Ok(
+        Pool {
+            columns: d.x.cols,
+            groups: groups,
+            levels: levels,
+            starts: starts,
+            rows: rows,
+            values: values,
+        },
+    )
+}
+
+// Filling
+
+/// Some of the rows of the pool.
+#[derive(Copy)]
+struct Stretch {
+    from: usize,
+    to: usize,
+}
+
+/// From start `a` to start `b`.
+fn stretch(p: &Pool, a: usize, b: usize) -> Stretch
+    ensures result.from <= result.to && result.to <= p.rows.len() && result.to <= p.values.len()
+{
+    if a < p.starts.len() && b < p.starts.len() {
+        let from = p.starts[a];
+        let to = p.starts[b];
+        if from <= to && to <= p.rows.len() && to <= p.values.len() {
+            return Stretch { from: from, to: to };
+        }
+    }
+    Stretch { from: 0, to: 0 }
+}
+
+/// Fill the hole in row `i` and column `j` of a row of group `own`.
+fn fill_hole(p: &Pool, own: usize, i: usize, j: usize, g: &mut Rng, f: &mut Filled) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+    ensures f.values.data.len() == old(f).values.data.len()
+{
+    let width = p.groups +% 1;
+    let first = j *% width;
+    let mut s = stretch(&p, first +% own, first +% own +% 1);
+    let mut how = if p.groups > 1 { Source::Group } else { Source::Random };
+    if own >= p.groups || s.from == s.to {
+        s = stretch(&p, first, first +% width);
+        how = Source::Random;
+    }
+    if s.from == s.to {
+        let none: [usize; 0] = [];
+        return put(&mut f, i, j, NAN, how, &none);
+    }
+    let k = below(&mut g, (s.to - s.from) as% u64);
+    let at = s.from +% k as% usize;
+    if at >= p.rows.len() || at >= p.values.len() {
+        return Err(Error::Shape);
+    }
+    let donor = [p.rows[at]];
+    put(&mut f, i, j, p.values[at], how, &donor)
+}
+
+fn fill_row(p: &Pool, row: &[f64], own: usize, i: usize, g: &mut Rng, f: &mut Filled) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+    ensures f.values.data.len() == old(f).values.data.len()
+{
+    for j in 0..row.len()
+        invariant f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+        invariant f.values.data.len() == old(f).values.data.len()
+    {
+        if row[j] != row[j] {
+            fill_hole(&p, own, i, j, &mut g, &mut f)?;
+        }
+    }
+    Ok(())
+}
+
+fn same_levels(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fill(p: &Pool, d: &Data, group: &[usize], g: &mut Rng) -> Result<Filled, Error> {
+    let f = fill_rows(&p, &d, &group, &mut g)?;
+    finished(f, d.x.rows, d.x.cols)
+}
+
+fn fill_rows(p: &Pool, d: &Data, group: &[usize], g: &mut Rng) -> Result<Filled, Error>
+    uses alloc
+{
+    check(&d)?;
+    if p.columns != d.x.cols || !same_levels(&p.levels, &d.levels) || p.groups == usize::MAX {
+        return Err(Error::Shape);
+    }
+    if group.len() != d.x.rows && !(group.len() == 0 && p.groups == 1) {
+        return Err(Error::Shape);
+    }
+    let mut f = begin(&d.x)?;
+    for i in 0..d.x.rows {
+        proof {
+            row_fits(i as int, d.x.rows as int, d.x.cols as int);
+        }
+        let own = group_of(&group, p.groups, i);
+        fill_row(&p, &d.x.data[i * d.x.cols..i * d.x.cols + d.x.cols], own, i, &mut g, &mut f)?;
+    }
+    Ok(f)
+}
+
+fn put_groups(x: &[f64], levels: usize, out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < x.len() {
+            out[i] = if x[i] == x[i] { x[i] as% usize } else { levels };
+        }
+    }
+}
+
+pub fn groups_by(d: &Data, j: usize) -> Result<Vec<usize>, Error> {
+    check(&d)?;
+    if j >= d.x.cols || d.levels[j] == 0 {
+        return Err(Error::Domain);
+    }
+    let mut column = filled(d.x.rows, 0.0)?;
+    let mut out = filled(d.x.rows, 0usize)?;
+    read_column(&d.x.data, d.x.rows, d.x.cols, j, &mut column);
+    put_groups(&column, d.levels[j], &mut out);
+    Ok(out)
+}

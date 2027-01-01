@@ -1,0 +1,113 @@
+use cmd_table::Type;
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// The rows of a function that reads slices, graphs or trees, from the JSON text of a file or from
+// a generator.
+
+/// The most elements of a slice, and the most rows.
+pub const LENGTH: usize = 4096;
+pub const ROWS: usize = 4096;
+/// The most elements of all rows together.
+pub const ELEMENTS: usize = 262144;
+
+/// The next of the numbers below `n`, from the generator of the Rust learner. 0 for an `n` of 0.
+pub fn index(state: &mut u64, n: u64) -> u64
+    ensures n > 0 ==> result < n;
+
+example index(1 => 1082269761, 1000) == 761;
+example index(1 => 1082269761, 1000) != 1000;
+
+/// The state that every command starts with.
+pub fn seed() -> u64
+    ensures result == 120265181721711;
+
+example seed() == 120265181721711;
+example seed() != 0;
+
+/// The next value of a type.
+pub fn scalar(state: &mut u64, t: Type) -> i64
+    ensures t == Type::Bool ==> 0 <= result && result <= 1;
+
+example scalar(1 => 1082269761, Type::Bool) == 1;
+example scalar(1 => 1082269761, Type::Bool) != 2;
+
+/// The 2 to 4096 rows in the text of a file, as a list at node 0. The failure has the words of the
+/// learner written in Rust.
+pub fn listed(s: &[u8]) -> Result<Value, Failure>
+    uses alloc
+    ensures s.len() == 0 ==> is_err(result);
+
+example listed("") admits Err(Failure { kind: Error::Memory, text: [] });
+example listed("") forbids Ok(Value { bytes: [], nodes: [] });
+
+/// The elements of the list at node `k`, which are of this type. `left` is the number of elements
+/// that all further rows may have.
+pub fn elements(v: &Value, k: usize, t: Type, left: &mut usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() <= 4096 && x.len() <= old(left),
+        Err(_) => true,
+    };
+
+example elements(Value { bytes: [], nodes: [] }, 0, Type::U8, 5 => 5) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example elements(Value { bytes: [], nodes: [] }, 0, Type::U8, 0 => 0) forbids Ok([1]);
+
+/// The number of different keys of the map at node `k`, or `most + 1` for more than `most`. It is
+/// 0 for any other node.
+pub fn keys(v: &Value, k: usize, most: usize) -> Result<usize, Failure>
+    uses alloc
+    requires most < 1000000
+    ensures match result {
+        Ok(n) => n <= most + 1,
+        Err(_) => true,
+    };
+
+example keys(Value { bytes: [], nodes: [] }, 0, 3) admits Ok(0);
+example keys(Value { bytes: [], nodes: [] }, 0, 3) forbids Ok(5);
+
+/// Append the name of a list of rows without fractions and texts, as in `sha256:0a1b…`. It is the
+/// digest of the shortest JSON text of the list.
+pub fn put_name(v: &Value, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_name(
+    Value { bytes: [], nodes: [] },
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example put_name(
+    Value { bytes: [], nodes: [] },
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// The bytes of a value of this type in the arguments of a call.
+pub fn size(t: Type) -> usize
+    ensures 1 <= result && result <= 4;
+
+example size(Type::I16) == 2;
+example size(Type::I16) != 0;
+
+/// Append the arguments for a slice.
+pub fn put_slice(xs: &[i64], t: Type, out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+    ensures out.len() >= old(out).len();
+
+example put_slice([], Type::U8, [5] => [5, 0, 0, 0, 0]) admits Ok(());
+example put_slice([], Type::U8, [5] => []) forbids Ok(());
+
+/// Append an expression of type `i64` for the value of `x`, which has this type.
+pub fn put_wide(x: &[u8], t: Type, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_wide("", Type::U8, Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_wide(
+    "",
+    Type::U8,
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();

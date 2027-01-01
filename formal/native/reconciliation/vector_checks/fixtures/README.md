@@ -56,9 +56,9 @@ the portable controls. From the repository root, use the environment in
 for the independent symbolic checks.
 
 ```sh
-"$py" -OB "$d/vector_scalar.py" --selector --controls
+sh "$d/vector_scalar.sh" --selector --controls
 for kind in chain slices; do
-  "$py" -OB "$d/vector_scalar.py" --selector --kind "$kind" --mutations \
+  sh "$d/vector_scalar.sh" --selector --kind "$kind" --mutations \
     --image "$e/niuepay-vector/$kind/measure"
 done
 ```
@@ -70,8 +70,8 @@ Each input read must lie inside the 257-byte sample. After substitution
 the independent sum check must account for every adjacent pair exactly
 once. The native reader checks the three feasible loop entries, counts
 paths, selects the three instruction edits and checks the reasons for
-rejection. The solver and decoder still run through
-[the scalar observer](../../vector_scalar.py).
+rejection. The [scalar program](../../scalar_suffix/README.md) decodes
+the words and asks the solver.
 
 * `selector-wire.gz` records a synthetic 577-word transfer with 17
   column reads and a 16-byte store and reload at offset 464. The test

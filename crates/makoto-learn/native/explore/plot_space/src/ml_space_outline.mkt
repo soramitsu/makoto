@@ -1,0 +1,144 @@
+use ml_real::{max, min};
+use ml_space_camera::{seen, solid};
+use ml_space_facet::{MOST, Place, add};
+use ml_space_room::within;
+use ml_vec::push;
+
+fn blank() -> Outline {
+    Outline { corners: vec_new(), flags: vec_new() }
+}
+
+fn put_corner(o: &mut Outline, p: Solid, flag: bool) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut o.corners, p)?;
+    push(&mut o.flags, flag)
+}
+
+pub fn triangle(a: Solid, b: Solid, c: Solid, ab: bool, bc: bool, ca: bool) -> Result<
+    Outline,
+    Error,
+> {
+    let mut o = blank();
+    put_corner(&mut o, a, ab)?;
+    put_corner(&mut o, b, bc)?;
+    put_corner(&mut o, c, ca)?;
+    Ok(o)
+}
+
+/// How far a point lies inside face `k` of the box.
+fn depth_in(p: Solid, r: &Room, k: usize) -> f64 {
+    match k {
+        0 => r.half.x - p.x,
+        1 => r.half.x + p.x,
+        2 => r.half.y - p.y,
+        3 => r.half.y + p.y,
+        4 => r.half.z - p.z,
+        _ => r.half.z + p.z,
+    }
+}
+
+fn between(a: Solid, b: Solid, t: f64) -> Solid {
+    solid(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z))
+}
+
+fn corner_of(o: &Outline, i: usize) -> Solid {
+    if i < o.corners.len() { o.corners[i] } else { solid(0.0, 0.0, 0.0) }
+}
+
+fn flag_of(o: &Outline, i: usize) -> bool {
+    if i < o.flags.len() { o.flags[i] } else { false }
+}
+
+/// The part of an outline on the inner side of a face.
+fn halved(o: &Outline, r: &Room, k: usize) -> Result<Outline, Error>
+    uses alloc
+{
+    let mut out = blank();
+    let n = o.corners.len();
+    for i in 0..n {
+        let p = corner_of(&o, i);
+        let q = corner_of(&o, if i +% 1 < n { i +% 1 } else { 0 });
+        let a = depth_in(p, &r, k);
+        let b = depth_in(q, &r, k);
+        if a >= 0.0 {
+            put_corner(&mut out, p, flag_of(&o, i))?;
+            if b < 0.0 && a > 0.0 {
+                put_corner(&mut out, between(p, q, a / (a - b)), false)?;
+            }
+            if b < 0.0 && a == 0.0 {
+                let last = out.flags.len();
+                if last > 0 {
+                    out.flags[last - 1] = false;
+                }
+            }
+        } else {
+            if b > 0.0 {
+                put_corner(&mut out, between(p, q, a / (a - b)), flag_of(&o, i))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn trimmed(o: Outline, r: &Room) -> Result<Outline, Error> {
+    let mut inside = true;
+    for i in 0..o.corners.len() {
+        inside = inside && within(&r, o.corners[i]);
+    }
+    let mut out = o;
+    if inside {
+        return Ok(out);
+    }
+    for k in 0..6usize {
+        let next = halved(&out, &r, k)?;
+        out = next;
+    }
+    if out.corners.len() < 3 {
+        return Ok(blank());
+    }
+    Ok(out)
+}
+
+pub fn put(f: &mut Facets, o: &Outline, v: &View, source: usize, clear: bool) -> Result<
+    bool,
+    Error,
+> {
+    let n = o.corners.len();
+    if n < 3 || n > MOST {
+        return Ok(false);
+    }
+    let mut on: Vec<Place> = vec_new();
+    let mut sides: u32 = 0;
+    for i in 0..n {
+        push(&mut on, seen(&v, corner_of(&o, i)))?;
+        if flag_of(&o, i) && i < 32 {
+            sides = sides | 1u32 << i as u32;
+        }
+    }
+    add(&mut f, &on, source, sides, clear)
+}
+
+pub fn shortened(a: Solid, b: Solid, r: &Room) -> Option<Piece> {
+    let mut from: f64 = 0.0;
+    let mut to: f64 = 1.0;
+    for k in 0..6usize {
+        let p = depth_in(a, &r, k);
+        let q = depth_in(b, &r, k);
+        if !(p >= 0.0) && !(q >= 0.0) {
+            return None;
+        }
+        if p < 0.0 {
+            from = max(from, p / (p - q));
+        }
+        if q < 0.0 {
+            to = min(to, p / (p - q));
+        }
+    }
+    if !(from <= to) {
+        return None;
+    }
+    let start = if from == 0.0 { a } else { between(a, b, from) };
+    let end = if to == 1.0 { b } else { between(a, b, to) };
+    Some(Piece { from: start, to: end })
+}

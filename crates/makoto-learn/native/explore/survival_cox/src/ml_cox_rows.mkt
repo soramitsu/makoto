@@ -1,0 +1,192 @@
+use ml_cox_layout::{Moment, moment_of};
+use ml_exp::exp;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{filled, product};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+/// `out[(e + 1) k + j]` is the sum of `x[i k + j]` over `i` up to `e`.
+fn add_up(x: &[f64], k: usize, out: &mut [Pair])
+    ensures out.len() == old(out).len()
+{
+    for at in 0..x.len()
+        invariant out.len() == old(out).len()
+    {
+        if at < out.len() {
+            let mut s = out[at];
+            accumulate(&mut s, x[at]);
+            if k <= out.len() && at < out.len() - k {
+                out[at + k] = s;
+            }
+        }
+    }
+}
+
+/// Sums over the moments before each, `k` numbers for each moment and for the end.
+fn sums_before(x: &[f64], k: usize) -> Result<Vec<Pair>, Error>
+    uses alloc
+{
+    if x.len() > usize::MAX - k {
+        return Err(Error::Limit);
+    }
+    let mut out = filled(x.len() + k, ZERO)?;
+    add_up(&x, k, &mut out);
+    Ok(out)
+}
+
+fn at(x: &[Pair], i: usize) -> Pair {
+    if i < x.len() { x[i] } else { ZERO }
+}
+
+/// `a - b + c`.
+fn between(a: Pair, b: Pair, c: f64) -> Pair {
+    let mut s = a;
+    accumulate(&mut s, -b.hi);
+    accumulate(&mut s, -b.lo);
+    accumulate(&mut s, c);
+    s
+}
+
+/// The sum over the moments from the first of the row at place `p` to `e`, its last. `shared` is
+/// what counts of the last when the row has its event there.
+fn own_sum(
+    sums: &[Pair],
+    shared: &[f64],
+    k: usize,
+    j: usize,
+    since: usize,
+    e: usize,
+    seen: bool,
+) -> Pair {
+    let from = at(&sums, since *% k +% j);
+    let here = e *% k +% j;
+    if seen {
+        let last = if here < shared.len() { shared[here] } else { 0.0 };
+        return between(at(&sums, here), from, last);
+    }
+    between(at(&sums, here +% k), from, 0.0)
+}
+
+fn fill_hazards(
+    l: &Layout,
+    moment: &[usize],
+    linear: &[f64],
+    shift: f64,
+    sums: &[Pair],
+    shared: &[f64],
+    out: &mut [f64],
+)
+    ensures out.len() == old(out).len()
+{
+    for p in 0..linear.len()
+        invariant out.len() == old(out).len()
+    {
+        if p < l.since.len() && p < moment.len() && p < out.len() && moment[p] < l.moments.len() {
+            let m = l.moments[moment[p]];
+            let h = own_sum(&sums, &shared, 1, 0, l.since[p], moment[p], p < m.seen);
+            out[p] = exp(linear[p] - shift) * total(h);
+        }
+    }
+}
+
+pub fn hazards(l: &Layout, linear: &[f64], t: &Trace) -> Result<Vec<f64>, Error> {
+    let moment = moment_of(&l)?;
+    let sums = sums_before(&t.hazard, 1)?;
+    let mut out = filled(linear.len(), 0.0)?;
+    fill_hazards(&l, &moment, &linear, t.shift, &sums, &t.shared, &mut out);
+    Ok(out)
+}
+
+/// The sums that the rows of the score need.
+struct Sums {
+    hazard: Vec<Pair>,
+    moved: Vec<Pair>,
+}
+
+/// The row at place `p`, which has its last moment at `e`.
+fn fill_row(
+    out: &mut [f64],
+    x: &[f64],
+    t: &Trace,
+    s: &Sums,
+    k: usize,
+    since: usize,
+    e: usize,
+    seen: bool,
+    risk: f64,
+)
+    ensures out.len() == old(out).len()
+{
+    let h = own_sum(&s.hazard, &t.shared, 1, 0, since, e, seen);
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if j < x.len() {
+            let moved = own_sum(&s.moved, &t.moved_shared, k, j, since, e, seen);
+            // x h - moved, and the part of the event.
+            let mut d = Pair { hi: -moved.hi, lo: -moved.lo };
+            accumulate_product(&mut d, x[j], h.hi);
+            accumulate_product(&mut d, x[j], h.lo);
+            let here = e *% k +% j;
+            let own = if seen && here < t.means.len() { x[j] - t.means[here] } else { 0.0 };
+            out[j] = own - risk * total(d);
+        }
+    }
+}
+
+fn fill_scores(
+    l: &Layout,
+    moment: &[usize],
+    a: &[f64],
+    m: usize,
+    q: usize,
+    k: usize,
+    linear: &[f64],
+    t: &Trace,
+    s: &Sums,
+    out: &mut [f64],
+)
+    requires a.len() == m * q && out.len() == m * k && k <= q && linear.len() == m
+    requires l.since.len() == m && moment.len() == m
+{
+    for p in 0..m
+        invariant out.len() == m * k
+    {
+        let e = moment[p];
+        if e < l.moments.len() {
+            proof {
+                ml_vec::row_fits(p as int, m as int, k as int);
+                ml_vec::row_fits(p as int, m as int, q as int);
+            }
+            let x = l.moments[e];
+            fill_row(
+                &mut out[p * k..p * k + k],
+                &a[p * q..p * q + q],
+                &t,
+                &s,
+                k,
+                l.since[p],
+                e,
+                p < x.seen,
+                exp(linear[p] - t.shift),
+            );
+        }
+    }
+}
+
+pub fn score_rows(g: &Stage, linear: &[f64], t: &Trace) -> Result<Matrix, Error> {
+    let (m, q, k) = (g.table.wide.rows, g.table.wide.cols, g.table.k);
+    let moment = moment_of(&g.layout)?;
+    if !is_valid(&g.table.wide) || k > q || linear.len() != m || g.layout.since.len() != m {
+        return Err(Error::Shape);
+    }
+    if moment.len() != m {
+        return Err(Error::Shape);
+    }
+    let s = Sums { hazard: sums_before(&t.hazard, 1)?, moved: sums_before(&t.moved, k)? };
+    let mut out = zeros(m, k)?;
+    fill_scores(&g.layout, &moment, &g.table.wide.data, m, q, k, &linear, &t, &s, &mut out.data);
+    Ok(out)
+}

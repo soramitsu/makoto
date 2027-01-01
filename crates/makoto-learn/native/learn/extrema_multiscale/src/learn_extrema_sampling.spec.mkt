@@ -1,0 +1,91 @@
+use learn_extrema_points::Point;
+use learn_extrema_series::{Found, Rows, Run};
+use learn_extrema_types::Direction;
+use learn_failure::Failure;
+use ml_error::Error;
+
+// Where the first quarter of a budget goes, and the correlation length that it shows.
+
+/// Probe short and long lags even with just four partners. Each block of twelve visits all powers of
+/// two from 1 through 2,048 rows.
+pub const LAGS: usize = 12;
+
+/// Lag `k % LAGS`: 1, 8, 64, 512, 2, 16, 128, 1024, 4, 32, 256, 2048.
+pub fn lag(k: usize) -> usize
+    ensures 1 <= result && result <= 2048 && (k == 1 ==> result == 8);
+
+example lag(1) == 8;
+example lag(1) != 2;
+
+/// How to spend the first quarter of the budget. All designs use the same multiscale refinement and
+/// keep every observed value.
+///
+/// Paired designs draw anchors uniformly without replacement, then add partners at distances from
+/// `lag`. If neither side of any anchor is available, the requested distance is halved.
+///
+/// With `Predictors::Correlation`, all designs except `Uniform` fit an exponential correlation model
+/// to the nearest half of the pilot around its best reading (at least eight readings). The candidate
+/// lengths are powers of two from 1 to 2,048 retained rows.
+#[derive(Copy)]
+pub enum Sampling {
+    /// Original uniform positions and binned semivariogram.
+    Uniform,
+    /// Uniform positions with the same lag estimator as paired sampling.
+    UniformLags,
+    /// One partner per uniform anchor, rounding down the number of pairs.
+    Paired,
+    /// Reserve one quarter of the pilot for partners, rounding down.
+    Sparse,
+}
+
+/// Number of uniform draws in a pilot of the given size.
+pub fn anchors(sampling: Sampling, pilot: usize) -> usize
+    ensures result <= pilot && pilot - result <= result;
+
+example anchors(Sampling::Paired, 7) == 4;
+example anchors(Sampling::Paired, 7) != 3;
+
+/// The rows of a pilot in the order of their measurement, the anchors first. It needs
+/// `pilot <= len`.
+pub fn positions(sampling: Sampling, len: usize, pilot: usize, seed: u64) -> Result<
+    Vec<usize>,
+    Failure,
+>
+    uses alloc
+    ensures pilot > len ==> is_err(result);
+
+example positions(Sampling::Paired, 0, 1, 7) != Ok([]);
+example positions(Sampling::Paired, 0, 1, 7) == Err(Failure { kind: Error::Limit, text: [] });
+
+/// Begin a no-training control with the same pilot as the corresponding fit. Only uniform anchors
+/// count toward `uniform_calls`.
+pub fn begin_fixed(
+    sampling: Sampling,
+    direction: Direction,
+    budget: usize,
+    stride: usize,
+    len: usize,
+    seed: Option<u64>,
+) -> Result<Run, Failure>
+    uses alloc;
+
+/// The search of `begin_fixed`.
+pub fn search_fixed<T: Rows>(
+    sampling: Sampling,
+    direction: Direction,
+    budget: usize,
+    stride: usize,
+    len: usize,
+    seed: Option<u64>,
+    rows: &mut T,
+) -> Result<Found, Failure>
+    uses io, alloc;
+
+/// The length of a local exponential covariance model on irregularly spaced points, which are in the
+/// order of their rows. For consecutive readings separated by h, the correlation is exp(-h / length).
+/// The common mean and variance are profiled out for each candidate length. `None` for equal
+/// values.
+///
+/// The choice among the twelve lengths compares sums of rounded logarithms, so the last bit of `exp`
+/// and `ln` can decide between two lengths that fit equally well.
+pub fn estimate(window: &[Point]) -> Option<f64>;

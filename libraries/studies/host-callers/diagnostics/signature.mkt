@@ -1,28 +1,32 @@
-// Modules: signed_payload
-// The compact signature reader against rows of a wire image and either the
-// 64 decoded bytes or a dash for a refusal.
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    let mut n: usize = 0;
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        assert row.count == 2;
-        let mut wire: Vec<u8> = vec_new();
-        trial::decode(&data[row.start[0]..row.stop[0]], &mut wire);
-        let refused: bool = row.stop[1] - row.start[1] == 1 && data[row.start[1]] == 45;
-        assert refused || row.stop[1] - row.start[1] == 128;
-        let mut good: bool = false;
-        match signed_payload::trial_signature(&wire) {
-            Some(bytes) => { good = !refused && trial::shows(&data[row.start[1]..row.stop[1]], &bytes); }
-            None => { good = refused; }
-        }
-        trial::check(good, b"signed_payload::decode_signature", &mut n);
-        at = stop + 1;
+// Decode compact signature frames before any cryptographic check, with the
+// linked reader and the one it replaced. Each line of standard input holds a
+// frame and the expected bytes, or a minus sign.
+// packages: iroha_data_model norito
+// public: signed_payload::decode_signature
+mod probe;
+mod wire_prior;
+use std::bytes::equal;
+
+fn same(found: Option<[u8; 64]>, expected: &[u8]) -> bool {
+    match found {
+        Some(raw) => equal(&raw, &expected),
+        None => expected.len() == 0,
     }
-    trial::matched(b"signed_payload::decode_signature", n);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(1048576);
+    let mut calls = probe::calls();
+    while probe::more(&cases) {
+        let wire = probe::octets(&mut cases);
+        let expected = probe::octets(&mut cases);
+        if expected.len() != 0 && expected.len() != 64 { probe::refuse(&mut cases); }
+        if probe::complete(&cases) {
+            let now = same(signed_payload::decode_signature(&wire), &expected);
+            let before = same(wire_prior::decode_signature(&wire), &expected);
+            probe::record(&mut calls, now && before);
+        }
+    }
+    let matched = probe::report(&calls, b"signed_payload::decode_signature");
+    probe::status(&cases, matched)
 }

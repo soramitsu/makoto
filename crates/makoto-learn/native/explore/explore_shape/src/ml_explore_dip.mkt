@@ -1,0 +1,270 @@
+use ml_draw::{exponential, uniform};
+use ml_real::{from_order_key, is_finite, order_key};
+use ml_sort::sort;
+use ml_vec::{filled, pop, push};
+
+/// The greatest distance between two hulls of the distribution function, in steps of `1 / n`, and
+/// the interval between the parts that touch there.
+#[derive(Copy)]
+struct Width {
+    gap: f64,
+    lo: usize,
+    hi: usize,
+}
+
+pub fn dip(xs: &[f64]) -> Result<Dip, Error> {
+    let n = xs.len();
+    if n == 0 || !rises(&xs) {
+        return Err(Error::Domain);
+    }
+    // Twice `n` times the dip.
+    let mut most: f64 = 1.0;
+    let mut lo: usize = 0;
+    let mut hi: usize = n - 1;
+    let mut on = true;
+    for _ in 0..n {
+        if on {
+            let g = hull(&xs, lo, hi, false)?;
+            let l = hull(&xs, lo, hi, true)?;
+            let w = widest(&xs, &g, &l, lo, hi);
+            on = w.gap > most;
+            if on {
+                let a = departure(&xs, &g, lo, w.lo, false);
+                let b = departure(&xs, &l, w.hi, hi, true);
+                most = larger(most, larger(a, b));
+                on = w.lo != lo || w.hi != hi;
+                lo = w.lo;
+                hi = w.hi;
+            }
+        }
+    }
+    Ok(Dip { value: most / (2.0 * n as% f64), low: value(&xs, lo), high: value(&xs, hi), count: n })
+}
+
+fn larger(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
+fn value(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { f64_from_bits(0x7ff8000000000000) }
+}
+
+fn rises(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if !is_finite(xs[i]) || i > 0 && xs[i] < xs[i - 1] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The corners, from `lo` to `hi`, of the greatest convex function below the points `(xs[i], i)`, or
+/// of the least concave one above them.
+fn hull(xs: &[f64], lo: usize, hi: usize, above: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    let mut i = lo;
+    while i <= hi && i < xs.len()
+        decreases xs.len() - i
+    {
+        let m = kept(&xs, &v, i, above);
+        while v.len() > m
+            decreases v.len()
+        {
+            pop(&mut v);
+        }
+        push(&mut v, i)?;
+        i = i + 1;
+    }
+    Ok(v)
+}
+
+/// How many of the corners `v` stay when point `i` follows them.
+fn kept(xs: &[f64], v: &[usize], i: usize, above: bool) -> usize
+    ensures result <= v.len()
+{
+    let mut m = v.len();
+    while m >= 2
+        invariant m <= v.len()
+        decreases m
+    {
+        let a = v[m - 2];
+        let b = v[m - 1];
+        let first = (b as% f64 - a as% f64) * (value(&xs, i) - value(&xs, b));
+        let then = (i as% f64 - b as% f64) * (value(&xs, b) - value(&xs, a));
+        let stays = if above { first > then } else { first < then };
+        if stays {
+            return m;
+        }
+        m = m - 1;
+    }
+    m
+}
+
+/// The height of a hull above the point `xs[i]`, which lies from corner `k` to the next.
+fn height(xs: &[f64], v: &[usize], k: usize, i: usize) -> f64 {
+    if k >= v.len() {
+        return 0.0;
+    }
+    let a = v[k];
+    if a == i || k + 1 >= v.len() {
+        return a as% f64;
+    }
+    let b = v[k + 1];
+    let wide = value(&xs, b) - value(&xs, a);
+    if !(wide > 0.0) {
+        return a as% f64;
+    }
+    a as% f64 + (value(&xs, i) - value(&xs, a)) / wide * (b as% f64 - a as% f64)
+}
+
+/// The corner at or before point `i`, looking from corner `k` on.
+fn before(v: &[usize], k: usize, i: usize) -> usize {
+    let mut at = k;
+    while at < v.len() && v.len() - at > 1 && v[at + 1] <= i
+        decreases v.len() - at
+    {
+        at = at + 1;
+    }
+    at
+}
+
+/// Where the hull `l` above is farthest from the hull `g` below.
+fn widest(xs: &[f64], g: &[usize], l: &[usize], lo: usize, hi: usize) -> Width {
+    let mut w = Width { gap: 0.0, lo: lo, hi: hi };
+    let mut k: usize = 0;
+    for p in 0..g.len() {
+        let i = g[p];
+        k = before(&l, k, i);
+        let gap = height(&xs, &l, k, i) + 1.0 - i as% f64;
+        if gap > w.gap {
+            let after = if k < l.len() && l[k] < i && l.len() - k > 1 { l[k + 1] } else { i };
+            w = Width { gap: gap, lo: i, hi: after };
+        }
+    }
+    k = 0;
+    for p in 0..l.len() {
+        let j = l[p];
+        k = before(&g, k, j);
+        let gap = j as% f64 + 1.0 - height(&xs, &g, k, j);
+        if gap > w.gap {
+            w = Width { gap: gap, lo: if k < g.len() { g[k] } else { lo }, hi: j };
+        }
+    }
+    w
+}
+
+/// The greatest distance of the distribution function from a hull between two points.
+fn departure(xs: &[f64], v: &[usize], from: usize, to: usize, above: bool) -> f64 {
+    let mut most: f64 = 0.0;
+    let mut k: usize = 0;
+    let mut i = from;
+    while i <= to && i < xs.len()
+        decreases xs.len() - i
+    {
+        k = before(&v, k, i);
+        let h = height(&xs, &v, k, i);
+        let d = if above { h + 1.0 - i as% f64 } else { i as% f64 + 1.0 - h };
+        most = larger(most, d);
+        i = i + 1;
+    }
+    most
+}
+
+pub fn standing_for(n: usize) -> usize {
+    if n > 1024 {
+        return 1024;
+    }
+    let mut k: usize = 8;
+    for _ in 0..8usize
+        invariant k >= 8 && k <= 1024
+    {
+        if n > k {
+            if n <= k + k / 2 && k + k / 2 <= 1024 {
+                return k + k / 2;
+            }
+            k = if k <= 512 { 2 * k } else { 1024 };
+        }
+    }
+    if n > k { 1024 } else { k }
+}
+
+pub fn uniform_dips(n: usize, repeats: usize, r: &mut Rng) -> Result<Vec<f64>, Error> {
+    let mut found: Vec<f64> = vec_new();
+    let mut xs: Vec<f64> = filled(n, 0.0)?;
+    for _ in 0..repeats {
+        steps(&mut xs, &mut r);
+        let d = dip(&xs)?;
+        push(&mut found, d.value * f64_sqrt(n as% f64))?;
+    }
+    rising(&found)
+}
+
+/// Sums of exponential numbers lie like uniform numbers in rising order.
+fn steps(xs: &mut [f64], r: &mut Rng) {
+    let mut sum: f64 = 0.0;
+    for i in 0..xs.len() {
+        let e = exponential(&mut r);
+        sum = sum + e;
+        xs[i] = sum;
+    }
+}
+
+pub fn dip_chance(d: Dip, reference: &[f64]) -> f64 {
+    let own = d.value * f64_sqrt(d.count as% f64);
+    let mut n: usize = 0;
+    for i in 0..reference.len() {
+        if reference[i] >= own {
+            n = n +% 1;
+        }
+    }
+    (n as% f64 + 1.0) / (reference.len() as% f64 + 1.0)
+}
+
+pub fn spacing(xs: &[f64]) -> f64 {
+    let mut least: f64 = 0.0;
+    let mut same = false;
+    for i in 0..xs.len() {
+        if i > 0 {
+            let d = xs[i] - xs[i - 1];
+            if d == 0.0 {
+                same = true;
+            } else if least == 0.0 || d < least {
+                least = d;
+            }
+        }
+    }
+    if same { least } else { 0.0 }
+}
+
+pub fn loosened(xs: &[f64], r: &mut Rng) -> Result<Vec<f64>, Error> {
+    let least = spacing(&xs);
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let u = uniform(&mut r);
+        push(&mut v, xs[i] + (u - 0.5) * least)?;
+    }
+    rising(&v)
+}
+
+pub fn rising(xs: &[f64]) -> Result<Vec<f64>, Error> {
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..xs.len() {
+        if is_finite(xs[i]) {
+            push(&mut keys, order_key(xs[i]))?;
+        }
+    }
+    sort(&mut keys)?;
+    numbers(&keys)
+}
+
+fn numbers(keys: &[i64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..keys.len() {
+        push(&mut v, from_order_key(keys[i]))?;
+    }
+    Ok(v)
+}

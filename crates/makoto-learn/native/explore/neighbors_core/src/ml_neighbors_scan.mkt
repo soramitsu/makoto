@@ -1,0 +1,396 @@
+use ml_neighbors_heap::offer;
+use ml_neighbors_kernel::{reach, seek, settle};
+use ml_real::INFINITY;
+use ml_vec::{push, row_fits};
+
+/// Offer the points of one panel whose totals are at most `limit`.
+fn offer_panel(
+    m: Measure,
+    panel: &[f64],
+    order: &[usize],
+    count: usize,
+    q: &[f64],
+    skipped: usize,
+    total: &[f64],
+    limit: f64,
+    ds: &mut [f64],
+    rows: &mut [usize],
+)
+    requires panel.len() == 8 * q.len() && order.len() == 8 && total.len() == 8
+    requires ds.len() == rows.len() && ds.len() > 0
+    ensures ds.len() == old(ds).len()
+    ensures rows.len() == old(rows).len()
+{
+    for b in 0..8usize
+        invariant ds.len() == old(ds).len()
+        invariant rows.len() == old(rows).len()
+    {
+        if total[b] <= limit {
+            let i = order[b];
+            if i < count && i != skipped {
+                let d = settle(m, total[b], &panel, b, &q);
+                offer(&mut ds, &mut rows, d, i);
+            }
+        }
+    }
+}
+
+/// `scan` over the parts of a store.
+fn scan_panels(
+    m: Measure,
+    data: &[f64],
+    order: &[usize],
+    panels: usize,
+    size: usize,
+    count: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    skipped: usize,
+    ds: &mut [f64],
+    rows: &mut [usize],
+)
+    requires data.len() == panels * size && order.len() == 8 * panels && size == 8 * q.len()
+    requires from <= to && to <= panels
+    requires ds.len() == rows.len() && ds.len() > 0
+    ensures ds.len() == old(ds).len()
+    ensures rows.len() == old(rows).len()
+{
+    let mut total: [f64; 8] = [0.0; 8];
+    let mut at: usize = from;
+    while at < to
+        invariant from <= at && at <= to
+        invariant ds.len() == old(ds).len()
+        invariant rows.len() == old(rows).len()
+        decreases to - at
+    {
+        let limit = reach(m, ds[0]);
+        let k = seek(m, &data, panels, size, at, to, &q, limit, &mut total);
+        if k < to {
+            proof {
+                row_fits(k as int, panels as int, size as int);
+            }
+            offer_panel(
+                m,
+                &data[k * size..k * size + size],
+                &order[8 * k..8 * k + 8],
+                count,
+                &q,
+                skipped,
+                &total,
+                limit,
+                &mut ds,
+                &mut rows,
+            );
+            at = k + 1;
+        } else {
+            at = to;
+        }
+    }
+}
+
+pub fn scan(
+    s: &Store,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    skipped: usize,
+    ds: &mut [f64],
+    rows: &mut [usize],
+) {
+    scan_panels(
+        s.measure,
+        &s.data,
+        &s.order,
+        s.panels,
+        s.size,
+        s.count,
+        from,
+        to,
+        &q,
+        skipped,
+        &mut ds,
+        &mut rows,
+    );
+}
+
+/// Append the points of one panel that are at most `radius` away.
+fn gather_panel(
+    m: Measure,
+    panel: &[f64],
+    order: &[usize],
+    count: usize,
+    q: &[f64],
+    skipped: usize,
+    total: &[f64],
+    radius: f64,
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+    requires panel.len() == 8 * q.len() && order.len() == 8 && total.len() == 8
+{
+    let limit = reach(m, radius);
+    for b in 0..8usize {
+        if total[b] <= limit {
+            let i = order[b];
+            if i < count && i != skipped {
+                let d = settle(m, total[b], &panel, b, &q);
+                if d <= radius {
+                    push(&mut ds, d)?;
+                    push(&mut rows, i)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gather_panels(
+    m: Measure,
+    data: &[f64],
+    order: &[usize],
+    panels: usize,
+    size: usize,
+    count: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    skipped: usize,
+    radius: f64,
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+    requires data.len() == panels * size && order.len() == 8 * panels && size == 8 * q.len()
+    requires from <= to && to <= panels
+{
+    let limit = reach(m, radius);
+    let mut total: [f64; 8] = [0.0; 8];
+    let mut at: usize = from;
+    while at < to
+        invariant from <= at && at <= to
+        decreases to - at
+    {
+        let k = seek(m, &data, panels, size, at, to, &q, limit, &mut total);
+        if k < to {
+            proof {
+                row_fits(k as int, panels as int, size as int);
+            }
+            gather_panel(
+                m,
+                &data[k * size..k * size + size],
+                &order[8 * k..8 * k + 8],
+                count,
+                &q,
+                skipped,
+                &total,
+                radius,
+                &mut ds,
+                &mut rows,
+            )?;
+            at = k + 1;
+        } else {
+            at = to;
+        }
+    }
+    Ok(())
+}
+
+pub fn gather(
+    s: &Store,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    skipped: usize,
+    radius: f64,
+    ds: &mut Vec<f64>,
+    rows: &mut Vec<usize>,
+) -> Result<(), Error> {
+    gather_panels(
+        s.measure,
+        &s.data,
+        &s.order,
+        s.panels,
+        s.size,
+        s.count,
+        from,
+        to,
+        &q,
+        skipped,
+        radius,
+        &mut ds,
+        &mut rows,
+    )
+}
+
+/// The distances to the lanes `lane`, `lane + 1`, .. of a panel.
+fn measure_panel(m: Measure, panel: &[f64], q: &[f64], lane: usize, out: &mut [f64])
+    requires panel.len() == 8 * q.len() && lane + out.len() <= 8
+    ensures out.len() == old(out).len()
+{
+    let mut total: [f64; 8] = [0.0; 8];
+    let _k = seek(m, &panel, 1, panel.len(), 0, 1, &q, INFINITY, &mut total);
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[t] = settle(m, total[lane + t], &panel, lane + t, &q);
+    }
+}
+
+fn measure_panels(
+    m: Measure,
+    data: &[f64],
+    panels: usize,
+    size: usize,
+    q: &[f64],
+    first: usize,
+    out: &mut [f64],
+)
+    requires data.len() == panels * size && size == 8 * q.len()
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    let mut done: usize = 0;
+    while done < n
+        invariant done <= n
+        invariant out.len() == n
+        decreases n - done
+    {
+        if first > usize::MAX - done {
+            return;
+        }
+        let at = first + done;
+        let k = at / 8;
+        let lane = at % 8;
+        if k >= panels {
+            return;
+        }
+        let step: usize = if n - done < 8 - lane { n - done } else { 8 - lane };
+        proof {
+            row_fits(k as int, panels as int, size as int);
+        }
+        measure_panel(m, &data[k * size..k * size + size], &q, lane, &mut out[done..done + step]);
+        done = done + step;
+    }
+}
+
+pub fn measure_row(s: &Store, q: &[f64], first: usize, out: &mut [f64]) {
+    measure_panels(s.measure, &s.data, s.panels, s.size, &q, first, &mut out);
+}
+
+/// The queries that go over a stretch of points together, and the bytes of such a stretch. It
+/// stays in the first cache while they do.
+const GROUP: usize = 32;
+const STRETCH: usize = 49152;
+
+/// The panels in a stretch.
+fn stretch(size: usize) -> usize
+    ensures result >= 1
+{
+    if size == 0 || size > STRETCH / 8 { 1 } else { STRETCH / 8 / size }
+}
+
+/// The end of a part of at most `step` that begins at `at`.
+fn part_end(at: usize, step: usize, n: usize) -> usize
+    requires at < n && step >= 1
+    ensures at < result && result <= n
+{
+    if n - at > step { at + step } else { n }
+}
+
+/// The queries `low` to `high` against the panels `from` to `to`.
+fn scan_group(
+    s: &Store,
+    from: usize,
+    to: usize,
+    queries: &[f64],
+    count: usize,
+    dims: usize,
+    owner: &[usize],
+    own: bool,
+    low: usize,
+    high: usize,
+    ds: &mut [f64],
+    rows: &mut [usize],
+    k: usize,
+)
+    requires stored(s) && dims == s.dims && from <= to && to <= s.panels
+    requires queries.len() == count * dims && owner.len() == count
+    requires low <= high && high <= count
+    requires ds.len() == count * k && rows.len() == count * k && k > 0
+    ensures ds.len() == old(ds).len()
+    ensures rows.len() == old(rows).len()
+{
+    for i in low..high
+        invariant ds.len() == old(ds).len()
+        invariant rows.len() == old(rows).len()
+    {
+        let o = owner[i];
+        if o < count {
+            proof {
+                row_fits(i as int, count as int, dims as int);
+                row_fits(o as int, count as int, k as int);
+            }
+            scan(
+                &s,
+                from,
+                to,
+                &queries[i * dims..i * dims + dims],
+                if own { usize::MAX } else { o },
+                &mut ds[o * k..o * k + k],
+                &mut rows[o * k..o * k + k],
+            );
+        }
+    }
+}
+
+pub fn scan_all(
+    s: &Store,
+    queries: &[f64],
+    count: usize,
+    owner: &[usize],
+    own: bool,
+    ds: &mut [f64],
+    rows: &mut [usize],
+    k: usize,
+) {
+    let step = stretch(s.size);
+    let dims = s.dims;
+    let panels = s.panels;
+    let mut low: usize = 0;
+    while low < count
+        invariant low <= count
+        invariant ds.len() == old(ds).len()
+        invariant rows.len() == old(rows).len()
+        decreases count - low
+    {
+        let high = part_end(low, GROUP, count);
+        let mut from: usize = 0;
+        while from < panels
+            invariant from <= panels
+            invariant ds.len() == old(ds).len()
+            invariant rows.len() == old(rows).len()
+            decreases panels - from
+        {
+            let to = part_end(from, step, panels);
+            scan_group(
+                &s,
+                from,
+                to,
+                &queries,
+                count,
+                dims,
+                &owner,
+                own,
+                low,
+                high,
+                &mut ds,
+                &mut rows,
+                k,
+            );
+            from = to;
+        }
+        low = high;
+    }
+}

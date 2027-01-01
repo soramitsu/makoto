@@ -136,7 +136,7 @@ p="$q/qualification-closure-20261222"
 d=formal/native/reconciliation
 sh "$d/initial_bank/test.sh"
 sh "$d/closure_trials/test.sh"
-python3.12 -OBS "$d/semantics_packet.py" --stage closure "$p" --jobs 3
+sh "$d/semantics_packet.sh" --stage closure "$p" --jobs 3
 ```
 
 For fresh runs, follow the [prior setup](concrete.md#reproduction).
@@ -152,12 +152,12 @@ concrete="$q/qualification-concrete-20261222"
 work=$(mktemp -d)
 set -- --packet "$packet" --arm "$arm" --build "$q/armv9-policy-20261222" \
   --gmp /opt/homebrew/opt/gmp
-python3.12 -OBS "$d/closure_execution.py" --run-storage "$@" --execution "$p/execution" \
+sh "$d/closure_execution.sh" --run-storage "$@" --execution "$p/execution" \
   --lean-bin "$leanbin" --out "$work/storage"
 set -- "$@" --effects "$q/qualification-effects-20261221" \
   --switch "$switch" --z3 "$z3" --memo "$concrete/z3_problems"
-python3.12 -OBS "$d/closure_execution.py" "$@" --concrete "$concrete" \
+sh "$d/closure_execution.sh" "$@" --concrete "$concrete" \
   --out "$work/execution"
-python3.12 -OBS "$d/closure_execution.py" --run-atomic "$@" --execution "$work/execution" \
+sh "$d/closure_execution.sh" --run-atomic "$@" --execution "$work/execution" \
   --out "$work/atomic"
 ```

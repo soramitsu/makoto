@@ -1,0 +1,415 @@
+use cmd_expression::{arity, changes, expressions, kind, name};
+use cmd_node::{Body, Form, body, branch, definition, first, following, form, returned, span};
+use cmd_rename::{parameters, rename};
+use ml_text::{Span, equal};
+use ml_vec::push;
+
+/// Limits of the body to start from.
+const BYTES: usize = 65536;
+const STATEMENTS: usize = 128;
+
+pub fn put_family(b: &mut Buffer, f: Family) {
+    match f {
+        Family::RemoveGuard => b.text("remove-guard"),
+        Family::LiftReturn => b.text("lift-return"),
+        Family::SelectBranch => b.text("select-branch"),
+        Family::ProjectOperand => b.text("project-operand"),
+        Family::ReplaceResult => b.text("replace-result"),
+        Family::DirectResult => b.text("direct-result"),
+        Family::ReplaceArm => b.text("replace-arm"),
+        Family::ReplaceWrite => b.text("replace-write"),
+    }
+}
+
+/// What every edit needs.
+struct Search {
+    /// The range of the original body.
+    whole: Span,
+    names: Names,
+}
+
+/// The error that this module promises.
+fn broken(e: Error) -> Error
+    ensures match result {
+        Error::Shape => false,
+        _ => true,
+    }
+{
+    if e == Error::Memory {
+        return Error::Memory;
+    }
+    Error::Io(-5)
+}
+
+/// Add the original body with `with` in the place of `at`, unless there is such a body.
+fn suggest(
+    search: &Search,
+    out: &mut Found,
+    s: &Subject,
+    family: Family,
+    at: Span,
+    with: &[u8],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let whole = search.whole;
+    if out.bodies.len() >= ATTEMPTS
+        || whole.end > s.source.len()
+        || at.start < whole.start
+        || at.start > at.end
+        || at.end > whole.end {
+        return Ok(());
+    }
+    if equal(&s.source[at.start..at.end], &with) {
+        return Ok(());
+    }
+    let mut b = Buffer::new();
+    b.text(&s.source[whole.start..at.start]);
+    b.text(&with);
+    b.text(&s.source[at.end..whole.end]);
+    let edited = b.finish()?;
+    let made = rename(edited, &s.tree, &search.names)?;
+    for i in 0..out.bodies.len() {
+        if equal(&out.bodies[i], &made) {
+            return Ok(());
+        }
+    }
+    push(&mut out.bodies, made)?;
+    push(&mut out.families, family)
+}
+
+/// `s` between braces.
+fn alone(s: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("{ ");
+    b.text(&s);
+    b.text(" }");
+    b.finish()
+}
+
+fn text(s: &Subject, i: usize) -> Span
+    ensures result.start <= result.end && result.end <= s.source.len()
+{
+    span(&s.tree, i, &s.source)
+}
+
+/// The values of the first statements `if c { … return e; }`, without which a call that they
+/// guard can run.
+fn guards(
+    search: &Search,
+    out: &mut Found,
+    s: &Subject,
+    statements: &[usize],
+    exits: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in &statements {
+        let value = if form(&s.tree, k) == Form::Expression {
+            match first(&s.tree, k) {
+                Some(e) => match branch(&s.tree, e) {
+                    Some(g) => last(&s, g.block)?,
+                    None => None,
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        match value {
+            Some(v) => {
+                push(&mut exits, v)?;
+                if exits.len() <= 2 {
+                    let whole = search.whole;
+                    let at = text(&s, k);
+                    suggest(&search, &mut out, &s, Family::RemoveGuard, at, "")?;
+                    let x = text(&s, v);
+                    let lifted = alone(&s.source[x.start..x.end])?;
+                    suggest(&search, &mut out, &s, Family::LiftReturn, whole, &lifted)?;
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// The value that the last statement of a block returns.
+fn last(s: &Subject, block: usize) -> Result<Option<usize>, Error>
+    uses alloc
+{
+    let inner = body(&s.tree, block)?;
+    let n: usize = inner.statements.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(returned(&s.tree, inner.statements[n - 1]))
+}
+
+/// The expression without a semicolon at the end of a block.
+fn tail_of(s: &Subject, block: usize) -> Result<Option<usize>, Error>
+    uses alloc
+{
+    let inner = body(&s.tree, block)?;
+    Ok(inner.tail)
+}
+
+/// Replace the last expression by one of its parts, and collect the exits inside it.
+fn parts(
+    search: &Search,
+    out: &mut Found,
+    s: &Subject,
+    end: usize,
+    exits: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let at = text(&s, end);
+    match form(&s.tree, end) {
+        Form::If => match branch(&s.tree, end) {
+            Some(g) => {
+                let x = text(&s, g.block);
+                suggest(
+                    &search,
+                    &mut out,
+                    &s,
+                    Family::SelectBranch,
+                    at,
+                    &s.source[x.start..x.end],
+                )?;
+                match g.otherwise {
+                    Some(other) => if form(&s.tree, other) == Form::Block {
+                        let y = text(&s, other);
+                        suggest(
+                            &search,
+                            &mut out,
+                            &s,
+                            Family::SelectBranch,
+                            at,
+                            &s.source[y.start..y.end],
+                        )?;
+                        let value = tail_of(&s, other)?;
+                        match value {
+                            Some(v) => push(&mut exits, v)?,
+                            None => {}
+                        }
+                    },
+                    None => {}
+                }
+                let value = tail_of(&s, g.block)?;
+                match value {
+                    Some(v) => push(&mut exits, v)?,
+                    None => {}
+                }
+            }
+            None => {}
+        },
+        Form::Match => {
+            let mut at = match first(&s.tree, end) {
+                Some(k) => following(&s.tree, end, k),
+                None => None,
+            };
+            let limit: usize = s.tree.nodes.len();
+            for _ in 0..limit {
+                match at {
+                    Some(k) => {
+                        match first(&s.tree, k) {
+                            Some(pattern) => match following(&s.tree, k, pattern) {
+                                Some(value) => push(&mut exits, value)?,
+                                None => {}
+                            },
+                            None => {}
+                        }
+                        at = following(&s.tree, end, k);
+                    }
+                    None => {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Form::Binary => {
+            let mut side = first(&s.tree, end);
+            for _ in 0..2 {
+                match side {
+                    Some(k) => {
+                        let x = text(&s, k);
+                        suggest(
+                            &search,
+                            &mut out,
+                            &s,
+                            Family::ProjectOperand,
+                            at,
+                            &s.source[x.start..x.end],
+                        )?;
+                        side = following(&s.tree, end, k);
+                    }
+                    None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The place of the first value that a statement assigns to the parameter `name` as a whole.
+fn assigned(s: &Subject, statements: &[usize], name: &[u8]) -> Option<usize> {
+    for k in &statements {
+        let f = form(&s.tree, k);
+        if f == Form::Assign || f == Form::Update {
+            match first(&s.tree, k) {
+                Some(place) => {
+                    let x = text(&s, place);
+                    if equal(&s.source[x.start..x.end], &name) {
+                        return following(&s.tree, k, place);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+/// The values for the parameters that the function changes, and where they go. At most two
+/// parameters take part.
+struct Writes {
+    values: Vec<Vec<u8>>,
+    /// The end in `values` and the node of the present value for each of them.
+    ends: Vec<usize>,
+    places: Vec<Option<usize>>,
+}
+
+/// The end of the values for the argument `j`.
+fn end_of(w: &Writes, j: usize) -> usize {
+    if j < w.ends.len() { w.ends[j] } else { 0 }
+}
+
+fn writes(s: &Subject, types: &Signature, statements: &[usize]) -> Result<Writes, Error>
+    uses alloc
+{
+    let mut values: Vec<Vec<u8>> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut places: Vec<Option<usize>> = vec_new();
+    for i in 0..arity(&types) {
+        if ends.len() < 2 && changes(&types, i) {
+            expressions(&types, kind(&types, i), &mut values)?;
+            push(&mut ends, values.len())?;
+            let x = name(&types, i);
+            let at = assigned(&s, &statements, &types.answer.bytes[x.start..x.end]);
+            push(&mut places, at)?;
+        }
+    }
+    Ok(Writes { values: values, ends: ends, places: places })
+}
+
+fn walk(s: &Subject, types: &Signature, out: &mut Found) -> Result<(), Error>
+    uses io, alloc
+{
+    let block = match definition(&s.tree, s.base) {
+        Some(k) => k,
+        None => {
+            return Ok(());
+        }
+    };
+    let before = parameters(&s.tree, s.base)?;
+    let after = parameters(&s.tree, s.student)?;
+    let whole = text(&s, block);
+    let search = Search { whole: whole, names: Names { before: before, after: after } };
+    let Body { statements, tail } = body(&s.tree, block)?;
+    let mut exits: Vec<usize> = vec_new();
+    guards(&search, &mut out, &s, &statements, &mut exits)?;
+    let count: usize = statements.len();
+    let end = match tail {
+        Some(k) => Some(k),
+        None => if count > 0 { returned(&s.tree, statements[count - 1]) } else { None },
+    };
+    match end {
+        Some(k) => parts(&search, &mut out, &s, k, &mut exits)?,
+        None => {}
+    }
+    let mut choices: Vec<Vec<u8>> = vec_new();
+    expressions(&types, kind(&types, usize::MAX), &mut choices)?;
+    let states = writes(&s, &types, &statements)?;
+    for i in 0..ATTEMPTS {
+        if i < choices.len() {
+            match end {
+                Some(k) => {
+                    let at = text(&s, k);
+                    suggest(&search, &mut out, &s, Family::ReplaceResult, at, &choices[i])?;
+                }
+                None => {}
+            }
+            if count > 0 {
+                let direct = alone(&choices[i])?;
+                suggest(&search, &mut out, &s, Family::DirectResult, whole, &direct)?;
+            }
+            for j in 0..exits.len() {
+                if j < 3 && j < exits.len() && i < choices.len() {
+                    let at = text(&s, exits[j]);
+                    suggest(&search, &mut out, &s, Family::ReplaceArm, at, &choices[i])?;
+                }
+            }
+        }
+        for j in 0..states.ends.len() {
+            let start = if j > 0 { end_of(&states, j - 1) } else { 0 };
+            let stop = end_of(&states, j);
+            if start <= stop
+                && stop <= states.values.len()
+                && i < stop - start
+                && j < states.places.len() {
+                match states.places[j] {
+                    Some(k) => {
+                        let at = text(&s, k);
+                        suggest(
+                            &search,
+                            &mut out,
+                            &s,
+                            Family::ReplaceWrite,
+                            at,
+                            &states.values[start + i],
+                        )?;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn too_large(s: &Subject) -> Result<bool, Error> {
+    match definition(&s.tree, s.base) {
+        Some(block) => {
+            let at = text(&s, block);
+            let inner = body(&s.tree, block)?;
+            Ok(at.end - at.start > BYTES || inner.statements.len() > STATEMENTS)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Whether every body has its family.
+fn paired(out: &Found) -> bool
+    ensures result == (out.families.len() == out.bodies.len())
+{
+    out.families.len() == out.bodies.len()
+}
+
+pub fn edits(s: &Subject, types: &Signature, out: &mut Found) -> Result<(), Error> {
+    let done = walk(&s, &types, &mut out);
+    match done {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(broken(e));
+        }
+    }
+    // The writers above append to both lists. This states it for the caller.
+    if !paired(&out) {
+        return Err(Error::Io(-5));
+    }
+    Ok(())
+}

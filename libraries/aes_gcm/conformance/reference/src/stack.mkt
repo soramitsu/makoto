@@ -1,0 +1,248 @@
+// Look for secrets in the stack that seal_into and open_into leave behind.
+// Reading dead stack is outside the C semantics, so a result describes one
+// compiler and its flags. Registers are not examined.
+use gcm::Cipher;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+
+const DEPTH: usize = 65536;
+const TEXT: usize = 100;
+/// The three calls: seal, open, and open with a changed tag.
+pub const SEAL: u8 = 0;
+pub const OPEN: u8 = 1;
+pub const REFUSED: u8 = 2;
+
+fn key() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0usize..32 { out[i] = ((0xa0 + 7 * i) % 256) as u8; }
+    return out;
+}
+
+fn nonce() -> [u8; 12] {
+    let mut out = [0u8; 12];
+    for i in 0usize..12 { out[i] = (0x31 + i) as u8; }
+    return out;
+}
+
+fn aad() -> [u8; 40] {
+    let mut out = [0u8; 40];
+    for i in 0usize..40 { out[i] = (0x50 + i) as u8; }
+    return out;
+}
+
+fn plain() -> [u8; 100] {
+    let mut out = [0u8; 100];
+    for i in 0usize..100 { out[i] = ((0x21 + 13 * i) % 256) as u8; }
+    return out;
+}
+
+fn sealed(call: u8) -> Vec<u8> uses alloc {
+    let k = key();
+    let n = nonce();
+    let a = aad();
+    let p = plain();
+    let mut s = gcm::seal(&k, &n, &a, &p);
+    if call == REFUSED { s[TEXT + 15] = s[TEXT + 15] ^ 1; }
+    return s;
+}
+
+// Length of the output buffer.
+fn size(call: u8) -> usize {
+    if call == SEAL { TEXT + 16 } else { TEXT }
+}
+
+fn array(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    put(&mut out, b"static uint8_t ");
+    put(&mut out, &name);
+    put(&mut out, b"[] = {");
+    for i in 0usize..data.len() {
+        if i > 0 { put(&mut out, b","); }
+        number(&mut out, data[i] as u64);
+    }
+    put(&mut out, b"};\n");
+}
+
+/// Write another main for the program, in which `name` is seal_into or
+/// open_into. It makes one call and then copies the stack below its own frame
+/// to standard output.
+pub fn harness(name: &[u8], call: u8) -> bool uses io, alloc {
+    let k = key();
+    let n = nonce();
+    let a = aad();
+    let p = plain();
+    let s = sealed(call);
+    let mut out = writer();
+    array(&mut out, b"KEY", &k);
+    array(&mut out, b"NONCE", &n);
+    array(&mut out, b"AAD", &a);
+    if call == SEAL { array(&mut out, b"INPUT", &p); } else { array(&mut out, b"INPUT", &s); }
+    put(&mut out, b"static uint8_t OUT[");
+    number(&mut out, size(call) as u64);
+    put(&mut out, b"];\nstatic uint8_t SNAP[65536];\n__attribute__((noinline)) static int call(void) {\n    m_outcome r = ");
+    put(&mut out, &name);
+    put(&mut out, b"((m_slice){KEY, sizeof KEY}, (m_slice){NONCE, sizeof NONCE}, (m_slice){AAD, sizeof AAD},\n        (m_slice){INPUT, sizeof INPUT}, (m_bytes){OUT, sizeof OUT}, 0);\n    return !r.some;\n}\n");
+    put(&mut out, b"__attribute__((noinline)) static uint8_t *frame_top(void) {\n    volatile uint8_t marker = 0;\n    return (uint8_t *)&marker;\n}\n");
+    put(&mut out, b"__attribute__((noinline)) static void snapshot(uint8_t *top) {\n    volatile uint8_t *p = (volatile uint8_t *)(top - 65536);\n    for (int i = 0; i < 65536; ++i) SNAP[i] = p[i];\n}\n");
+    put(&mut out, b"int main(void) {\n    int refused = call();\n    uint8_t *top = frame_top();\n    snapshot(top);\n    putchar(refused);\n    fwrite(OUT, 1, sizeof OUT, stdout);\n    fwrite(SNAP, 1, sizeof SNAP, stdout);\n    return 0;\n}\n");
+    let made = finish(out);
+    match made {
+        Some(v) => {
+            print_bytes(&v);
+            true
+        },
+        None => false,
+    }
+}
+
+// The first place of `secret` at or after `start`, or the length of the stack.
+fn place(stack: &[u8], secret: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < stack.len() && secret.len() <= stack.len() - i
+        decreases stack.len() - i
+    {
+        if stack[i] == secret[0] && equal(&stack[i..i + secret.len()], &secret) { return i; }
+        i += 1;
+    }
+    stack.len()
+}
+
+struct Scan {
+    out: Writer,
+    bad: bool,
+}
+
+// Report one secret. Finding a guarded one is an error: the library wipes its
+// copy, and nothing it calls should leave another. The others are the state of
+// aes, ghash and polyval, which aes_gcm can't reach. aes leaves its last output
+// there: the tag mask after sealing, the last keystream block after opening.
+fn search(s: &mut Scan, stack: &[u8], what: &[u8], secret: &[u8], guarded: bool) uses alloc {
+    let mut at = place(&stack, &secret, 0);
+    if at < stack.len() {
+        put(&mut s.out, b"  FOUND  ");
+        if guarded { s.bad = true; }
+    } else { put(&mut s.out, b"  absent "); }
+    put(&mut s.out, &what);
+    let mut shown: usize = 0;
+    while at < stack.len() && shown < 6
+        decreases 6 - shown
+    {
+        if shown == 0 { put(&mut s.out, b" at -"); } else { put(&mut s.out, b", -"); }
+        number(&mut s.out, (stack.len() - at) as u64);
+        at = place(&stack, &secret, at + 1);
+        shown += 1;
+    }
+    if shown > 0 { put(&mut s.out, b" bytes below the frame"); }
+    put(&mut s.out, b"\n");
+}
+
+fn reversed(data: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0usize..16 { out[i] = data[15 - i]; }
+    return out;
+}
+
+fn little(n: u128) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut left = n;
+    for i in 0usize..16 {
+        out[i] = (left % 256) as u8;
+        left = left / 256;
+    }
+    return out;
+}
+
+// The forms of the hash subkey that ghash and polyval hold (RFC 8452,
+// appendix A): x times the reversed key, and the state words after that.
+fn derived(h: &[u8; 16], state: bool) -> [u8; 16] {
+    let mut n: u128 = 0;
+    for i in 0usize..16 { n = (n <<% 8) | (h[i] as u128); }
+    let high = n >> 127 == 1;
+    n = n <<% 1;
+    if high { n = n ^ 0xc2000000000000000000000000000001; }
+    if !state { return little(n); }
+    let odd = n % 2 == 1;
+    n = n >> 1;
+    if odd { n = n ^ 0xe1000000000000000000000000000000; }
+    little((n >> 64) | (n <<% 64))
+}
+
+fn keys(s: &mut Scan, stack: &[u8], c: &Cipher) uses alloc {
+    let k = key();
+    search(&mut s, &stack, b"key, round keys 0 and 1", &k, false);
+    for round in 2usize..15 {
+        let mut what = writer();
+        put(&mut what, b"round key ");
+        number(&mut what, round as u64);
+        let one = gcm::round_key(&c, round);
+        let made = finish(what);
+        match made { Some(v) => { search(&mut s, &stack, &v, &one, false); } None => { s.bad = true; } }
+    }
+}
+
+fn answered(call: u8, refused: u8, answer: &[u8], right: &[u8]) -> bool {
+    let p = plain();
+    let zeroes = [0u8; 100];
+    if call == REFUSED { return refused == 1 && equal(&answer, &zeroes); }
+    if call == OPEN { return refused == 0 && equal(&answer, &p); }
+    refused == 0 && equal(&answer, &right)
+}
+
+/// Check the answer of a harness and list which secrets of its call remain in
+/// the 64 KiB below its frame. False if a guarded secret is there.
+pub fn scan(output: &[u8], call: u8) -> bool uses io, alloc {
+    let n = size(call);
+    if output.len() != 1 + n + DEPTH { return false; }
+    let right = sealed(SEAL);
+    if !answered(call, output[0], &output[1..1 + n], &right) { return false; }
+    look(&output[1 + n..output.len()], call, &right)
+}
+
+fn look(stack: &[u8], call: u8, right: &[u8]) -> bool uses io, alloc {
+    let given = sealed(call);
+    let p = plain();
+    let k = key();
+    let n = nonce();
+    let a = aad();
+    let c = gcm::cipher(&k);
+    let mut s = Scan { out: writer(), bad: false };
+    keys(&mut s, &stack, &c);
+    let block = [0u8; 16];
+    let h = gcm::encrypt(&c, &block);
+    search(&mut s, &stack, b"H = E_K(0)", &h, true);
+    let back = reversed(&h);
+    search(&mut s, &stack, b"H reversed", &back, true);
+    let product = derived(&h, false);
+    search(&mut s, &stack, b"H reversed times x", &product, false);
+    let words = derived(&h, true);
+    search(&mut s, &stack, b"POLYVAL key words", &words, false);
+    let mut counter = gcm::first_counter(&h, &n);
+    let mask = gcm::encrypt(&c, &counter);
+    search(&mut s, &stack, b"tag mask E_K(J0)", &mask, false);
+    for i in 0usize..7 {
+        gcm::step(&mut counter);
+        let stream = gcm::encrypt(&c, &counter);
+        if i == 0 { search(&mut s, &stack, b"first keystream block", &stream, true); }
+        if i == 6 { search(&mut s, &stack, b"last keystream block", &stream, false); }
+    }
+    let sum = gcm::ghash(&h, &a, &given[0..TEXT]);
+    search(&mut s, &stack, b"GHASH output S", &sum, false);
+    let turned = reversed(&sum);
+    search(&mut s, &stack, b"S reversed", &turned, false);
+    if call == REFUSED { search(&mut s, &stack, b"expected tag", &right[TEXT..TEXT + 16], true); }
+    if call != SEAL { search(&mut s, &stack, b"plaintext, first 16 bytes", &p[0..16], call == REFUSED); }
+    let bad = s.bad;
+    let made = take(&mut s.out);
+    match made {
+        Some(v) => {
+            print_bytes(&v);
+            !bad
+        },
+        None => false,
+    }
+}

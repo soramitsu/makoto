@@ -1,0 +1,247 @@
+use cmd_call::text_at;
+use cmd_end::reason;
+use cmd_host::request;
+use cmd_integer::put_decimal;
+use cmd_kind::scalar_at;
+use cmd_fields::put_scalars;
+use cmd_value::{contents, field, put_bytes, put_key, put_map, put_null, put_text, put_uint};
+use learn_failure::{closed, hushed, plain, refuse};
+
+const SAVE: u8 = 5;
+const RUN: u8 = 12;
+
+/// The bytes before the value of an answer: whether there is none, and the steps.
+const HEAD: usize = 9;
+
+/// Append an integer as JSON text.
+fn put_quoted(n: BigInt, b: &mut Buffer)
+    uses alloc
+{
+    b.byte(34);
+    put_decimal(n, &mut b);
+    b.byte(34);
+}
+
+/// The text of one measurement.
+fn saved(index: Option<usize>, input: &[BigInt], value: BigInt) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.byte(123);
+    match index {
+        Some(i) => {
+            b.text("\"index\":");
+            b.uint(i as u64);
+            b.byte(44);
+        }
+        None => {}
+    }
+    if input.len() > 0 {
+        b.text("\"input\":[");
+        for j in 0..input.len() {
+            if j > 0 {
+                b.byte(44);
+            }
+            put_quoted(input[j], &mut b);
+        }
+        b.text("],");
+    }
+    b.text("\"value\":");
+    put_quoted(value, &mut b);
+    b.byte(125);
+    b
+}
+
+pub fn put_saved(index: Option<usize>, input: &[BigInt], value: BigInt, b: &mut Buffer) {
+    let one = saved(index, &input, value);
+    b.text(&one.data);
+    if one.full {
+        b.full = true;
+    }
+}
+
+/// The arguments of an input in the form of the host.
+fn arguments(s: &State, x: &[BigInt], index: Option<usize>) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match index {
+        Some(i) => if i < s.encoded.len() {
+            b.text(&s.encoded[i]);
+        } else if i < s.rows.len() {
+            put_scalars(&s.kinds, &s.rows[i], &mut b);
+        },
+        None => put_scalars(&s.kinds, &x, &mut b),
+    }
+    b
+}
+
+/// Run one of the two functions, whose result has the type `kind`. An answer without a value is
+/// `None`.
+fn run(of: &[u8], kind: Kind, index: Option<usize>, row: Buffer) -> Result<Option<BigInt>, Failure>
+    uses io, alloc
+{
+    let row = closed(row)?;
+    let mut b = Buffer::new();
+    put_map(&mut b, 4);
+    put_key(&mut b, "index");
+    match index {
+        Some(i) => put_uint(&mut b, i as u64),
+        None => put_null(&mut b),
+    }
+    put_key(&mut b, "mode");
+    put_text(&mut b, "minimize");
+    put_key(&mut b, "of");
+    put_text(&mut b, &of);
+    put_key(&mut b, "rows");
+    put_bytes(&mut b, &row);
+    let v = match request(RUN, b) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    match text_at(&v, "error") {
+        Ok(t) => match t {
+            Some(s) => {
+                let e = refuse(Error::Domain, &s);
+                return Err(e);
+            }
+            None => {}
+        },
+        Err(e) => {
+            return Err(plain(e));
+        }
+    }
+    let at = match field(&v, 0, "value") {
+        Some(k) => contents(&v, k),
+        None => None,
+    };
+    match at {
+        Some(x) => {
+            if x.end - x.start == HEAD && v.bytes[x.start] == 1 {
+                return Ok(None);
+            }
+            if x.end - x.start > HEAD {
+                match scalar_at(kind, &v.bytes, x.start + HEAD) {
+                    Some(found) => {
+                        return Ok(Some(found.value));
+                    }
+                    None => {}
+                }
+            }
+            Err(plain(Error::Shape))
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+/// The value of the function, or why there is none.
+fn valued(s: &State, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure>
+    uses io, alloc
+{
+    let row = arguments(&s, &x, index);
+    let found = run("objective", s.output, index, row)?;
+    match found {
+        Some(y) => Ok(y),
+        None => {
+            let mut b = Buffer::new();
+            b.text(&s.item);
+            b.text(" failed during minimization");
+            let e = reason(b);
+            Err(e)
+        }
+    }
+}
+
+/// Have the host add a measurement to the file.
+fn keep(s: &mut State, x: &[BigInt], index: Option<usize>, y: BigInt) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut text = Buffer::new();
+    if s.started {
+        text.byte(44);
+    }
+    text.byte(10);
+    match index {
+        Some(i) => if i < s.rows.len() {
+            put_saved(index, &s.rows[i], y, &mut text);
+        } else {
+            put_saved(index, &x, y, &mut text);
+        },
+        None => put_saved(None, &x, y, &mut text),
+    }
+    s.started = true;
+    let text = closed(text)?;
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "minimize");
+    put_key(&mut b, "text");
+    put_text(&mut b, &text);
+    put_key(&mut b, "what");
+    put_text(&mut b, "row");
+    match request(SAVE, b) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+fn kept(s: &mut State, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure>
+    uses io, alloc
+{
+    let y = valued(&s, &x, index)?;
+    if s.save {
+        keep(&mut s, &x, index, y)?;
+    }
+    Ok(y)
+}
+
+pub fn evaluate(m: &mut Meter, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure> {
+    let r = match m.state {
+        Some(s) => valued(&s, &x, index),
+        None => Err(plain(Error::Shape)),
+    };
+    match r {
+        Ok(y) => Ok(y),
+        Err(f) => Err(hushed(f)),
+    }
+}
+
+/// `measure` without its promise.
+fn metered(m: &mut Meter, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure>
+    uses io, alloc
+{
+    let held = mem_replace(&mut m.state, None);
+    match held {
+        Some(s) => {
+            let mut s = s;
+            let r = kept(&mut s, &x, index);
+            let gone = mem_replace(&mut m.state, Some(s));
+            r
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+pub fn measure(m: &mut Meter, x: &[BigInt], index: Option<usize>) -> Result<BigInt, Failure> {
+    let r = metered(&mut m, &x, index);
+    match r {
+        Ok(y) => Ok(y),
+        Err(f) => Err(hushed(f)),
+    }
+}
+
+pub fn advise(m: &mut Meter, x: &[BigInt], index: Option<usize>) -> Option<BigInt> {
+    match m.state {
+        Some(s) => {
+            let kind = s.guide?;
+            let row = arguments(&s, &x, index);
+            match run("guide", kind, index, row) {
+                Ok(y) => y,
+                Err(_) => None,
+            }
+        }
+        None => None,
+    }
+}

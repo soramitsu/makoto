@@ -1,0 +1,46 @@
+use learn_failure::{Failure, silent};
+use learn_geometry::Teacher;
+use learn_geometry_blend::Geometry;
+
+// Adaptive teacher queries on a finite pool. Views compete on predictions
+// made *before* each observation. Their weights guide sampling only. The
+// integer source fitter and the proof checker never use predicted labels.
+
+/// Acquisition order and outcomes. Each entry in `views` is a geometry and
+/// its final normalized prediction weight, not a calibrated probability.
+pub struct Trace {
+    pub samples: learn_geometry::Trace,
+    pub views: Vec<(Geometry, f64)>,
+}
+
+/// Choose exactly `budget` distinct pool indices and call `measure` once per
+/// index. Supports 2..=65536 rows with 1..=16 scalar features and 1..=8
+/// output coordinates. Identical feature rows may represent distinct inputs.
+/// The callback can fail and is the only source of labels.
+///
+/// The first two probes span the pool, then every eighth probe is reserved
+/// for coverage. All others maximize mixture variance plus a distance bonus.
+/// Ties use pool order. No early termination or guarantee on unobserved rows.
+pub fn probe<T: Teacher>(rows: &[Vec<i64>], budget: usize, teacher: &mut T) -> Result<
+    Trace,
+    Failure,
+>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+/// If a more specific acquisition model fails, initialize the interpolators
+/// from its actual transcript without asking the teacher for any repeats.
+pub fn resume<T: Teacher>(
+    rows: &[Vec<i64>],
+    budget: usize,
+    teacher: &mut T,
+    prefix: learn_geometry::Trace,
+) -> Result<Trace, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };

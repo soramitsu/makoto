@@ -1,0 +1,427 @@
+use learn_extrema_features::describe;
+use learn_extrema_key::number;
+use learn_extrema_points::{bounds, finite, scale};
+use learn_extrema_sampling::{anchors, positions};
+use learn_extrema_series::{Goal, Strategy, begin_with, complete_numbers, finish, follow, plan};
+use learn_extrema_types::lost;
+use learn_failure::{cloned, put, refuse};
+use ml_error::Error;
+use ml_real::{clamp, is_finite, max, order_key};
+
+pub fn candidate(i: usize) -> usize {
+    let strides = [16usize, 32, 64, 128, 256, 512, 1024, 2048];
+    if i < 8 { strides[i] } else { 2048 }
+}
+
+fn bad(text: &[u8]) -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, &text)
+}
+
+fn quarter(n: usize) -> usize
+    ensures result <= n
+{
+    let whole: usize = n / 4;
+    if n % 4 == 0 { whole } else { whole + 1 }
+}
+
+/// The costs of all strides after the same pilot, in fractions of the range.
+fn continuations(
+    values: &[f64],
+    direction: Direction,
+    budget: usize,
+    rows: &[usize],
+    first: usize,
+    seed: u64,
+) -> Result<[f64; 8], Failure>
+    uses alloc
+{
+    let b = bounds(&values);
+    let best: f64 = if direction == Direction::Max { b.high } else { b.low };
+    let k: f64 = scale(b);
+    let span: f64 = b.high * k - b.low * k;
+    let mut p = plan(direction, budget, Goal::Best);
+    p.strategy = Strategy::Refined { uniform_budget: quarter(budget) };
+    p.seed = Some(seed);
+    let mut costs = [0.0f64; 8];
+    for i in 0..8usize {
+        let mut run = begin_with(p, values.len(), None, candidate(i))?;
+        let listed = cloned(&rows)?;
+        follow(&mut run, listed, first)?;
+        let found = complete_numbers(&mut run, &values)?;
+        if found.index >= values.len() {
+            return Err(lost());
+        }
+        costs[i] = f64_abs(best * k - values[found.index] * k) / span;
+    }
+    Ok(costs)
+}
+
+/// The points of some rows of a recording.
+fn read_points(values: &[f64], rows: &[usize]) -> Result<Vec<Point>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i] >= values.len() {
+            return Err(lost());
+        }
+        put(&mut out, Point { row: rows[i], value: values[rows[i]] })?;
+    }
+    Ok(out)
+}
+
+/// Add one example to the statistics.
+fn accumulate(g: &mut Group, weight: f64, x: &[f64; 11], costs: &[f64; 8]) {
+    for i in 0..11usize {
+        g.x[i] = g.x[i] + weight * x[i];
+        for j in 0..11usize {
+            g.xx[i * 11 + j] = g.xx[i * 11 + j] + weight * x[i] * x[j];
+        }
+        for j in 0..8usize {
+            g.xy[i * 8 + j] = g.xy[i * 8 + j] + weight * x[i] * costs[j];
+        }
+    }
+    for j in 0..8usize {
+        g.y[j] = g.y[j] + weight * costs[j];
+    }
+}
+
+/// Add the examples of one recording.
+fn learn(g: &mut Group, values: &[f64], seeds: &[u64], weight: f64) -> Result<(), Failure>
+    uses alloc
+{
+    if values.len() == 0 || !finite(&values) {
+        return Err(bad("expected nonempty finite training data"));
+    }
+    let b = bounds(&values);
+    if b.low == b.high || g.budget >= values.len() {
+        return Ok(());
+    }
+    let pilot: usize = quarter(g.budget);
+    let first: usize = anchors(g.sampling, pilot);
+    for i in 0..seeds.len() {
+        let rows = positions(g.sampling, values.len(), pilot, seeds[i])?;
+        let costs = continuations(&values, g.direction, g.budget, &rows, first, seeds[i])?;
+        let points = read_points(&values, &rows)?;
+        // Measure the superset once so the two fits use exactly the same observed prefixes and
+        // continuation costs.
+        let d = describe(&points, values.len(), g.direction, Predictors::Correlation, g.sampling)?;
+        accumulate(&mut g, weight, &d.x, &costs);
+    }
+    Ok(())
+}
+
+/// Add a share of a group to a mean.
+fn blend(mean: &mut Group, g: &Group, n: f64) {
+    for i in 0..11usize {
+        mean.x[i] = mean.x[i] + g.x[i] / n;
+    }
+    for i in 0..8usize {
+        mean.y[i] = mean.y[i] + g.y[i] / n;
+    }
+    for i in 0..121usize {
+        mean.xx[i] = mean.xx[i] + g.xx[i] / n;
+    }
+    for i in 0..88usize {
+        mean.xy[i] = mean.xy[i] + g.xy[i] / n;
+    }
+}
+
+impl Group {
+    pub fn empty(direction: Direction, budget: usize) -> Group {
+        Group {
+            sampling: Sampling::Uniform,
+            direction: direction,
+            budget: budget,
+            x: [0.0f64; 11],
+            y: [0.0f64; 8],
+            xx: [0.0f64; 121],
+            xy: [0.0f64; 88],
+        }
+    }
+
+    pub fn measure(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+    ) -> Result<Group, Failure> {
+        Group::measure_with(direction, budget, &recordings, &seeds, Sampling::Uniform)
+    }
+
+    pub fn measure_with(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+        sampling: Sampling,
+    ) -> Result<Group, Failure> {
+        if recordings.len() == 0 || seeds.len() == 0 || budget == 0 {
+            return Err(bad("expected a positive budget, training recordings and seeds"));
+        }
+        let mut g = Group::empty(direction, budget);
+        g.sampling = sampling;
+        let weight: f64 = 1.0 / (recordings.len() as% f64) / (seeds.len() as% f64);
+        for i in 0..recordings.len() {
+            learn(&mut g, &recordings[i], &seeds, weight)?;
+        }
+        Ok(g)
+    }
+
+    pub fn mean(groups: &[Group]) -> Result<Group, Failure> {
+        Group::mean_without(&groups, usize::MAX)
+    }
+
+    pub fn mean_without(groups: &[Group], omit: usize) -> Result<Group, Failure> {
+        let n: usize = if omit < groups.len() { groups.len() - 1 } else { groups.len() };
+        let first: usize = if omit == 0 { 1 } else { 0 };
+        if first >= groups.len() {
+            return Err(bad("missing training groups"));
+        }
+        let mut mean = Group::empty(groups[first].direction, groups[first].budget);
+        mean.sampling = groups[first].sampling;
+        for i in 0..groups.len() {
+            if i != omit {
+                if groups[i].sampling != mean.sampling {
+                    return Err(bad("training groups need the same pilot design"));
+                }
+                if groups[i].direction != mean.direction || groups[i].budget != mean.budget {
+                    return Err(bad("training groups need the same direction and budget"));
+                }
+                blend(&mut mean, &groups[i], n as% f64);
+            }
+        }
+        Ok(mean)
+    }
+}
+
+pub fn lowest(costs: &[f64; 8]) -> usize {
+    let mut best: usize = 0;
+    for i in 0..8usize
+        invariant best < 8
+    {
+        if order_key(costs[i]) < order_key(costs[best]) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// Divide row `i` of both matrices by its pivot.
+fn pivot(a: &mut [f64; 121], b: &mut [f64; 88], i: usize)
+    requires i < 11
+{
+    let p: f64 = a[i * 11 + i];
+    for j in 0..11usize {
+        a[i * 11 + j] = a[i * 11 + j] / p;
+    }
+    for j in 0..8usize {
+        b[i * 8 + j] = b[i * 8 + j] / p;
+    }
+}
+
+/// Subtract a multiple of row `i` from row `j`, so that column `i` vanishes there.
+fn eliminate(a: &mut [f64; 121], b: &mut [f64; 88], i: usize, j: usize)
+    requires i < 11 && j < 11
+{
+    let factor: f64 = a[j * 11 + i];
+    for k in 0..11usize {
+        a[j * 11 + k] = a[j * 11 + k] - factor * a[i * 11 + k];
+    }
+    for k in 0..8usize {
+        b[j * 8 + k] = b[j * 8 + k] - factor * b[i * 8 + k];
+    }
+}
+
+fn scales(g: &Group) -> [f64; 11] {
+    let mut s = [0.0f64; 11];
+    for i in 0..11usize {
+        s[i] = max(f64_sqrt(max(g.xx[i * 11 + i] - g.x[i] * g.x[i], 0.0)), 0.02);
+    }
+    s
+}
+
+pub fn regress(g: &Group, predictors: Predictors) -> PilotModel {
+    let n: usize = if predictors == Predictors::Basic { 10 } else { 11 };
+    let s = scales(&g);
+    let mut a = [0.0f64; 121];
+    let mut b = [0.0f64; 88];
+    for i in 0..11usize {
+        if i < n {
+            for j in 0..11usize {
+                if j < n {
+                    a[i * 11 + j] = (g.xx[i * 11 + j] - g.x[i] * g.x[j]) / (s[i] * s[j]);
+                }
+            }
+            a[i * 11 + i] = a[i * 11 + i] + 0.5;
+            for j in 0..8usize {
+                b[i * 8 + j] = (g.xy[i * 8 + j] - g.x[i] * g.y[j]) / s[i];
+            }
+        }
+    }
+    // The ridge penalty makes the covariance positive definite. Solve all eight right hand sides
+    // with the same elimination steps.
+    for i in 0..11usize {
+        if i < n {
+            pivot(&mut a, &mut b, i);
+            for j in 0..11usize {
+                if j < n && i != j {
+                    eliminate(&mut a, &mut b, i, j);
+                }
+            }
+        }
+    }
+    PilotModel {
+        sampling: g.sampling,
+        direction: g.direction,
+        budget: g.budget,
+        center: g.x,
+        scale: s,
+        intercept: g.y,
+        slopes: b,
+    }
+}
+
+impl PilotModel {
+    pub fn fit(groups: &[Group]) -> Result<PilotModel, Failure> {
+        let mean = Group::mean(&groups)?;
+        Ok(regress(&mean, Predictors::Basic))
+    }
+
+    pub fn static_stride(&self) -> usize {
+        candidate(lowest(&self.intercept))
+    }
+
+    pub fn costs(&self, x: &[f64; 11]) -> [f64; 8] {
+        let mut costs = self.intercept;
+        for i in 0..11usize {
+            // Limit extrapolation when a new domain has a different scale.
+            let z: f64 = clamp((x[i] - self.center[i]) / self.scale[i], -3.0, 3.0);
+            for j in 0..8usize {
+                costs[j] = costs[j] + z * self.slopes[i * 8 + j];
+            }
+        }
+        costs
+    }
+
+    pub fn begin(&self, len: usize, seed: Option<u64>) -> Result<PilotRun, Failure> {
+        let cap: usize = if self.budget < len { self.budget } else { len };
+        let mut p = plan(self.direction, cap, Goal::Best);
+        p.seed = seed;
+        p.strategy = Strategy::Refined { uniform_budget: quarter(cap) };
+        let stride: usize = self.static_stride();
+        let mut run = begin_with(p, len, None, stride)?;
+        let rows = positions(self.sampling, len, run.pilot, run.state)?;
+        let first: usize = anchors(self.sampling, run.pilot);
+        follow(&mut run, rows, first)?;
+        Ok(PilotRun { run: run, prefix: vec_new(), stride: stride })
+    }
+}
+
+pub fn next(run: &mut PilotRun) -> Result<Option<usize>, Failure> {
+    learn_extrema_series::next(&mut run.run)
+}
+
+pub fn wanted(run: &PilotRun) -> bool {
+    run.run.refined && run.run.calls < run.run.pilot
+}
+
+pub fn gather(run: &mut PilotRun, projection: f64) -> Result<bool, Failure> {
+    if !wanted(&run) {
+        return Ok(false);
+    }
+    if !is_finite(projection) {
+        return Err(bad("expected a finite pilot projection"));
+    }
+    match run.run.current {
+        Some(row) => {
+            put(&mut run.prefix, Point { row: row, value: projection })?;
+        }
+        None => {
+            return Err(lost());
+        }
+    }
+    Ok(run.prefix.len() == run.run.pilot)
+}
+
+pub fn settle(run: &mut PilotRun, stride: usize) {
+    run.stride = stride;
+    run.run.stride = stride;
+}
+
+fn select(run: &PilotRun, model: &PilotModel) -> Result<usize, Failure>
+    uses alloc
+{
+    let d = describe(&run.prefix, run.run.len, model.direction, Predictors::Basic, model.sampling)?;
+    let costs = model.costs(&d.x);
+    Ok(candidate(lowest(&costs)))
+}
+
+pub fn tell(run: &mut PilotRun, model: &PilotModel, key: Option<Key>, projection: f64) -> Result<
+    bool,
+    Failure,
+> {
+    if key != None {
+        let last = gather(&mut run, projection)?;
+        if last {
+            let stride = select(&run, &model)?;
+            settle(&mut run, stride);
+        }
+    }
+    learn_extrema_series::tell(&mut run.run, key)
+}
+
+fn outcome(run: &PilotRun) -> Result<Chosen, Failure> {
+    let found = finish(&run.run)?;
+    Ok(Chosen { stride: run.stride, found: found })
+}
+
+pub fn search<T: Signals>(
+    model: &PilotModel,
+    len: usize,
+    seed: Option<u64>,
+    signals: &mut T,
+) -> Result<Chosen, Failure> {
+    let mut run = model.begin(len, seed)?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                let key = signals.read(r)?;
+                let mut projection: f64 = 0.0;
+                if key != None && wanted(&run) {
+                    projection = signals.project();
+                }
+                let better = tell(&mut run, &model, key, projection)?;
+            }
+        }
+    }
+    outcome(&run)
+}
+
+pub fn search_numbers(model: &PilotModel, values: &[f64], seed: Option<u64>) -> Result<
+    Chosen,
+    Failure,
+> {
+    let mut run = model.begin(values.len(), seed)?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                if r >= values.len() {
+                    return Err(lost());
+                }
+                let better = tell(&mut run, &model, number(values[r]), values[r])?;
+            }
+        }
+    }
+    outcome(&run)
+}

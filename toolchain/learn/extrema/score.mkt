@@ -8,23 +8,55 @@ pub const SEEDS: usize = 101;
 #[derive(Copy)]
 pub struct Truth { pub minimum: bool, pub best: u64, pub cutoff: u64, pub optimum: u64, pub span: u64 }
 
+// recorded::ranks numbers a row from one. Store each frequency at rank - 1.
+// For arbitrary ranks outside that range, reuse the space for the sorted
+// row and return false. Gaps within range just have frequency zero.
+pub fn rank_counts(row: &[u64], table: &mut Vec<u64>) -> bool uses alloc {
+    assert table.len() == 0 && vec_try_reserve(&mut table, row.len());
+    for i in 0usize..row.len() { vec_push(&mut table, 0u64); }
+    for i in 0usize..row.len() {
+        let rank = row[i];
+        if rank == 0 || rank > row.len() as u64 {
+            for j in 0usize..row.len() { table[j] = row[j]; }
+            heap::sort(&mut table);
+            return false;
+        }
+        table[(rank - 1) as usize] += 1;
+    }
+    true
+}
+
+fn cutoff(row: &[u64], minimum: bool) -> u64 uses alloc {
+    let len = row.len();
+    let tail = (len + 99) / 100;
+    let mut table: Vec<u64> = vec_new();
+    if !rank_counts(&row, &mut table) {
+        return if minimum { table[tail - 1] } else { table[len - tail] };
+    }
+    let mut seen = 0u64;
+    for i in 0usize..len {
+        let slot = if minimum { i } else { len - 1 - i };
+        seen += table[slot];
+        if seen >= tail as u64 { return (slot + 1) as u64; }
+    }
+    assert false;
+    0
+}
+
 pub fn truth(c: &Cohort, r: usize, minimum: bool) -> Truth uses alloc {
     let base = c.starts[r];
-    let len = c.starts[r + 1] - base;
-    let mut sorted: Vec<u64> = vec_new();
-    assert vec_try_reserve(&mut sorted, len);
-    for i in 0usize..len { vec_push(&mut sorted, c.ranks[base + i]); }
-    heap::sort(&mut sorted);
-    let mut low = 0u64;
-    let mut high = 0u64;
-    for i in 0usize..len {
-        if c.ranks[base + i] == sorted[0] { low = c.values[base + i]; }
-        if c.ranks[base + i] == sorted[len - 1] { high = c.values[base + i]; }
+    let end = c.starts[r + 1];
+    let limit = cutoff(&c.ranks[base..end], minimum);
+    // Keep the last occurrence of each extreme, including its zero sign.
+    let mut low = base;
+    let mut high = base;
+    for i in base + 1..end {
+        if c.ranks[i] <= c.ranks[low] { low = i; }
+        if c.ranks[i] >= c.ranks[high] { high = i; }
     }
-    let tail = (len + 99) / 100;
-    let span = real::sub(high, low);
-    if minimum { return Truth { minimum: true, best: sorted[0], cutoff: sorted[tail - 1], optimum: low, span: span }; }
-    Truth { minimum: false, best: sorted[len - 1], cutoff: sorted[len - tail], optimum: high, span: span }
+    let best = if minimum { low } else { high };
+    let span = real::sub(c.values[high], c.values[low]);
+    Truth { minimum: minimum, best: c.ranks[best], cutoff: limit, optimum: c.values[best], span: span }
 }
 
 pub fn field(value: u64, places: usize) uses io { print_str(","); chance::decimal(value, places); }

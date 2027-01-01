@@ -1,0 +1,114 @@
+use ml_real::max;
+use ml_space_bins::entry;
+use ml_space_camera::{dot, minus, solid};
+use ml_vec::push;
+
+/// How many steps of `k` cover `n` intervals.
+fn steps(n: usize, k: usize) -> usize {
+    if k == 0 { n } else { n / k +% (if n % k == 0 { 0 } else { 1 }) }
+}
+
+/// Every `k`th number below `n`, and the last one.
+fn every(n: usize, k: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        if k <= 1 || i % k == 0 || i +% 1 == n {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn picks(rows: usize, cols: usize, most: usize) -> Result<Picks, Error> {
+    let k = coarseness(rows, cols, most)?;
+    let r = every(rows, k)?;
+    let c = every(cols, k)?;
+    chosen(r, c)
+}
+
+fn chosen(rows: Vec<usize>, cols: Vec<usize>) -> Result<Picks, Error>
+    ensures match result {
+        Ok(p) => p.rows.len() >= 2 && p.cols.len() >= 2,
+        Err(_) => true,
+    }
+{
+    if rows.len() < 2 || cols.len() < 2 {
+        return Err(Error::Shape);
+    }
+    Ok(Picks { rows: rows, cols: cols })
+}
+
+/// The smallest step that leaves few enough cells.
+fn coarseness(rows: usize, cols: usize, most: usize) -> Result<usize, Error> {
+    if rows < 2 || cols < 2 || rows > 1000000000 || cols > 1000000000 {
+        return Err(Error::Shape);
+    }
+    let mut k: usize = 1;
+    for i in 0..1000000000usize {
+        if steps(rows - 1, k) *% steps(cols - 1, k) <= most || k >= rows && k >= cols {
+            break;
+        }
+        k = k +% 1;
+    }
+    Ok(k)
+}
+
+fn point_at(points: &[Solid], i: usize) -> Solid {
+    if i < points.len() { points[i] } else { solid(0.0 / 0.0, 0.0, 0.0) }
+}
+
+/// The point at the shares `u` and `v` of a cell with these corners, which is two triangles that meet between `a` and `c`.
+fn between(a: Solid, b: Solid, c: Solid, d: Solid, u: f64, v: f64) -> Solid {
+    // `u` runs from `a` to `b`, and `v` from `a` to `d`.
+    let e = if u >= v { b } else { d };
+    let most = if u >= v { u } else { v };
+    let least = if u >= v { v } else { u };
+    solid(
+        a.x + (most - least) * (e.x - a.x) + least * (c.x - a.x),
+        a.y + (most - least) * (e.y - a.y) + least * (c.y - a.y),
+        a.z + (most - least) * (e.z - a.z) + least * (c.z - a.z),
+    )
+}
+
+/// The greatest departure in the cell between two kept rows and two kept columns.
+fn in_cell(points: &[Solid], cols: usize, r0: usize, r1: usize, c0: usize, c1: usize) -> f64 {
+    let a = point_at(&points, r0 *% cols +% c0);
+    let b = point_at(&points, r0 *% cols +% c1);
+    let c = point_at(&points, r1 *% cols +% c1);
+    let d = point_at(&points, r1 *% cols +% c0);
+    let mut far: f64 = 0.0;
+    if r0 > r1 || c0 > c1 {
+        return far;
+    }
+    // The last row and the last column belong to no other cell at the edge of the grid.
+    for i in 0..r1 - r0 +% 1 {
+        for j in 0..c1 - c0 +% 1 {
+            let u = j as% f64 / (c1 -% c0) as% f64;
+            let v = i as% f64 / (r1 -% r0) as% f64;
+            let own = point_at(&points, (r0 +% i) *% cols +% c0 +% j);
+            let gap = minus(own, between(a, b, c, d, u, v));
+            let long = dot(gap, gap);
+            // A missing coordinate gives a NaN, which is not greater.
+            if long > far {
+                far = long;
+            }
+        }
+    }
+    far
+}
+
+pub fn departure(points: &[Solid], cols: usize, p: &Picks) -> f64 {
+    let mut far: f64 = 0.0;
+    for i in 0..p.rows.len() {
+        for j in 0..p.cols.len() {
+            if i > 0 && j > 0 {
+                let r0 = entry(&p.rows, i -% 1);
+                let c0 = entry(&p.cols, j -% 1);
+                far = max(far, in_cell(&points, cols, r0, p.rows[i], c0, entry(&p.cols, j)));
+            }
+        }
+    }
+    f64_sqrt(far)
+}

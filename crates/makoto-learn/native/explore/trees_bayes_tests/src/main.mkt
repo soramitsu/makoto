@@ -1,0 +1,746 @@
+// Checks of `ml_trees_bayes`, `ml_trees_discriminant` and `ml_trees_classes`. The program fits
+// models on generated data and writes data, parameters and scores to `bayes.txt` in the
+// directory named by argument 1. `verify.py` computes them again with fractions and 50 digits.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_trees;
+mod ml_trees_bayes;
+mod ml_trees_classes;
+mod ml_trees_discriminant;
+mod ml_trees_fixed;
+mod ml_trees_samples;
+mod ml_trees_text;
+mod ml_trees_units;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_random::{Rng, permutation, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_trees::largest;
+use ml_trees_bayes::{
+    bernoulli_scores,
+    fit_bernoulli,
+    fit_gaussian,
+    fit_multinomial,
+    gaussian_scores,
+    multinomial_scores,
+};
+use ml_trees_classes::probabilities;
+use ml_trees_discriminant::{
+    Discriminant,
+    DiscriminantConfig,
+    coefficients,
+    discriminant_default,
+    discriminant_scores,
+    fit_discriminant,
+};
+use ml_trees_samples::{fill_labels, fill_levels, fill_normals, fill_small, fill_uniform, pick};
+use ml_trees_text::{counts, flags, floats, same_floats};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let done = run(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut b = Buffer::new();
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            for k in 0..1500usize {
+                write_case(&mut b, k)?;
+            }
+            let text = b.finish()?;
+            let mut place = d;
+            ml_vec::extend(&mut place, "/bayes.txt")?;
+            let n = write_file(&place, &text)?;
+            orders(&mut r)?;
+            normals(&mut r)?;
+            sums(&mut r)?;
+            dependent(&mut r, 40)?;
+            refusals(&mut r)
+        }
+        Err(_) => {
+            for k in 0..12usize {
+                write_case(&mut b, k)?;
+            }
+            let text = b.finish()?;
+            print_bytes(&text);
+            dependent(&mut r, 6)?;
+            refusals(&mut r)
+        }
+    }
+}
+
+// ---- Data ----
+
+struct Case {
+    x: Matrix,
+    classes: usize,
+    labels: Vec<usize>,
+    weights: Vec<f64>,
+    /// Rows to classify.
+    z: Matrix,
+}
+
+/// Values that are not negative, for the multinomial model.
+fn fold(x: &mut [f64]) {
+    for i in 0..x.len() {
+        x[i] = f64_abs(x[i]);
+    }
+}
+
+/// The last of `cols` columns becomes the sum of the first one and 1.
+fn repeat_column(x: &mut [f64], cols: usize) {
+    if cols < 2 {
+        return;
+    }
+    for i in 0..x.len() {
+        if i % cols == cols - 1 && i >= cols - 1 {
+            x[i] = x[i - (cols - 1)] + 1.0;
+        }
+    }
+}
+
+fn case_of(seed: u64) -> Result<Case, Error>
+    uses alloc
+{
+    let mut r = seeded(seed +% 170000);
+    let a = pick(&mut r, 24);
+    let rows = 3 + (a % 24) as usize;
+    let b = pick(&mut r, 4);
+    let cols = 1 + (b % 4) as usize;
+    let mut x = zeros(rows, cols)?;
+    let mut z = zeros(3, cols)?;
+    if seed % 2 == 0 {
+        fill_small(&mut x.data, &mut r, 7);
+        fill_small(&mut z.data, &mut r, 9);
+    } else {
+        fill_normals(&mut x.data, &mut r, false);
+        fill_normals(&mut z.data, &mut r, false);
+    }
+    let c = pick(&mut r, 3);
+    let classes = 2 + (c % 3) as usize;
+    let mut labels = filled(rows, 0usize)?;
+    fill_labels(&mut labels, classes, &mut r);
+    let mut weights: Vec<f64> = vec_new();
+    let v = pick(&mut r, 3);
+    if v == 0 {
+        weights = filled(rows, 0.0)?;
+        fill_uniform(&mut weights, &mut r);
+    }
+    if v == 1 {
+        weights = filled(rows, 0.0)?;
+        fill_levels(&mut weights, 3, &mut r, 0);
+        weights[0] = 2.0;
+    }
+    Ok(Case { x: x, classes: classes, labels: labels, weights: weights, z: z })
+}
+
+fn write_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut c = case_of(k as u64)?;
+    let kind = (k / 2) % 4;
+    if kind == 1 {
+        fold(&mut c.x.data);
+        fold(&mut c.z.data);
+    }
+    if kind == 3 && k % 5 == 0 {
+        repeat_column(&mut c.x.data, c.x.cols);
+    }
+    b.text("case ");
+    b.uint(k as u64);
+    b.byte(10);
+    let sizes = [c.x.rows, c.x.cols, c.classes, kind];
+    counts(&mut b, "sizes", &sizes);
+    floats(&mut b, "x", &c.x.data);
+    counts(&mut b, "labels", &c.labels);
+    floats(&mut b, "weights", &c.weights);
+    floats(&mut b, "queries", &c.z.data);
+    if kind == 0 {
+        put_gaussian(&mut b, &c, k)?;
+    } else if kind == 1 {
+        put_multinomial(&mut b, &c, k)?;
+    } else if kind == 2 {
+        put_bernoulli(&mut b, &c, k)?;
+    } else {
+        put_discriminant(&mut b, &c, k)?;
+    }
+    b.text("end\n");
+    Ok(())
+}
+
+fn put_scores(b: &mut Buffer, s: &Matrix) -> Result<(), Error>
+    uses alloc
+{
+    floats(&mut b, "scores", &s.data);
+    let p = probabilities(&s)?;
+    floats(&mut b, "predicted", &p.data);
+    Ok(())
+}
+
+fn put_gaussian(b: &mut Buffer, c: &Case, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let choices = [0.0, 1e-9, 0.01];
+    let smoothing = choices[k % 3];
+    let amounts = [smoothing];
+    floats(&mut b, "amounts", &amounts);
+    let m = match fit_gaussian(&c.x, &c.labels, c.classes, &c.weights, smoothing) {
+        Ok(m) => m,
+        Err(_) => {
+            b.text("refused 1\n");
+            return Ok(());
+        }
+    };
+    floats(&mut b, "log_share", &m.log_share);
+    floats(&mut b, "mean", &m.mean.data);
+    floats(&mut b, "variance", &m.variance.data);
+    let s = gaussian_scores(&m, &c.z)?;
+    put_scores(&mut b, &s)
+}
+
+fn put_multinomial(b: &mut Buffer, c: &Case, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let alpha = if k % 3 == 0 { 1.0 } else { 0.25 };
+    let m = fit_multinomial(&c.x, &c.labels, c.classes, &c.weights, alpha)?;
+    let amounts = [alpha];
+    floats(&mut b, "amounts", &amounts);
+    floats(&mut b, "log_share", &m.log_share);
+    floats(&mut b, "log_rate", &m.log_rate.data);
+    let s = multinomial_scores(&m, &c.z)?;
+    put_scores(&mut b, &s)
+}
+
+fn put_bernoulli(b: &mut Buffer, c: &Case, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let alpha = if k % 3 == 0 { 1.0 } else { 0.25 };
+    let threshold = if k % 5 < 2 { 0.0 } else { 1.0 };
+    let m = fit_bernoulli(&c.x, &c.labels, c.classes, &c.weights, alpha, threshold)?;
+    let amounts = [alpha, threshold];
+    floats(&mut b, "amounts", &amounts);
+    floats(&mut b, "log_share", &m.log_share);
+    floats(&mut b, "log_above", &m.log_above.data);
+    floats(&mut b, "log_below", &m.log_below.data);
+    let s = bernoulli_scores(&m, &c.z)?;
+    put_scores(&mut b, &s)
+}
+
+fn chosen(k: usize) -> DiscriminantConfig {
+    let mut config = discriminant_default();
+    let pools = [1.0, 0.0, 0.5];
+    config.pool = pools[(k / 8) % 3];
+    config.shrinkage = if (k / 24) % 2 == 0 { 0.0 } else { 0.25 };
+    config.unbiased = (k / 48) % 3 != 0;
+    config
+}
+
+fn put_discriminant(b: &mut Buffer, c: &Case, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let config = chosen(k);
+    let m = fit_discriminant(&c.x, &c.labels, c.classes, &c.weights, &config)?;
+    let amounts = [
+        config.pool,
+        config.shrinkage,
+        if config.unbiased { 1.0 } else { 0.0 },
+        config.tolerance,
+    ];
+    floats(&mut b, "amounts", &amounts);
+    floats(&mut b, "log_share", &m.log_share);
+    floats(&mut b, "mean", &m.mean.data);
+    floats(&mut b, "covariance", &m.covariance.data);
+    floats(&mut b, "factor", &m.factor.data);
+    floats(&mut b, "log_determinant", &m.log_determinant);
+    flags(&mut b, "singular", &m.singular);
+    if m.linear {
+        match coefficients(&m) {
+            Ok(a) => floats(&mut b, "coefficients", &a.data),
+            Err(_) => {}
+        }
+    }
+    match discriminant_scores(&m, &c.z) {
+        Ok(s) => put_scores(&mut b, &s),
+        Err(_) => {
+            b.text("refused 1\n");
+            Ok(())
+        }
+    }
+}
+
+// ---- Properties ----
+
+fn put_row(from: &Matrix, i: usize, to: &mut [f64], at: usize)
+    ensures to.len() == old(to).len()
+{
+    for j in 0..from.cols
+        invariant to.len() == old(to).len()
+    {
+        let a = (i as u128) * (from.cols as u128) + (j as u128);
+        let b = (at as u128) * (from.cols as u128) + (j as u128);
+        if a < from.data.len() as u128 && b < to.len() as u128 {
+            to[b as usize] = from.data[a as usize];
+        }
+    }
+}
+
+fn put_label(from: &[usize], i: usize, to: &mut [usize], at: usize)
+    ensures to.len() == old(to).len()
+{
+    if i < from.len() && at < to.len() {
+        to[at] = from[i];
+    }
+}
+
+fn put_weight(from: &[f64], i: usize, to: &mut [f64], at: usize)
+    ensures to.len() == old(to).len()
+{
+    if i < from.len() && at < to.len() {
+        to[at] = from[i];
+    }
+}
+
+/// The same rows in another order.
+fn shuffled(c: &Case, r: &mut Rng) -> Result<Case, Error>
+    uses alloc
+{
+    let order = permutation(c.x.rows, &mut r)?;
+    let mut x = zeros(c.x.rows, c.x.cols)?;
+    let mut labels = filled(c.x.rows, 0usize)?;
+    let mut weights = filled(c.weights.len(), 0.0)?;
+    for at in 0..order.len() {
+        put_row(&c.x, order[at], &mut x.data, at);
+        put_label(&c.labels, order[at], &mut labels, at);
+        put_weight(&c.weights, order[at], &mut weights, at);
+    }
+    let z = ml_matrix::copied(&c.z)?;
+    Ok(Case { x: x, classes: c.classes, labels: labels, weights: weights, z: z })
+}
+
+fn near(a: &[f64], b: &[f64], most: f64) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let same = f64_to_bits(a[i]) == f64_to_bits(b[i]);
+        if !same && !(f64_abs(a[i] - b[i]) <= most * (1.0 + f64_abs(a[i]))) {
+            return false;
+        }
+    }
+    true
+}
+
+fn gaussian_of(c: &Case) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let m = fit_gaussian(&c.x, &c.labels, c.classes, &c.weights, 0.01)?;
+    let mut s = gaussian_scores(&m, &c.z)?;
+    let data = mem_replace(&mut s.data, vec_new());
+    Ok(data)
+}
+
+fn multinomial_of(c: &Case) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let m = fit_multinomial(&c.x, &c.labels, c.classes, &c.weights, 0.5)?;
+    let mut s = multinomial_scores(&m, &c.z)?;
+    let data = mem_replace(&mut s.data, vec_new());
+    Ok(data)
+}
+
+fn bernoulli_of(c: &Case) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let m = fit_bernoulli(&c.x, &c.labels, c.classes, &c.weights, 0.5, 0.0)?;
+    let mut s = bernoulli_scores(&m, &c.z)?;
+    let data = mem_replace(&mut s.data, vec_new());
+    Ok(data)
+}
+
+fn discriminant_of(c: &Case) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut config = discriminant_default();
+    config.pool = 0.5;
+    config.shrinkage = 0.5;
+    let m = fit_discriminant(&c.x, &c.labels, c.classes, &c.weights, &config)?;
+    if has(&m.singular) {
+        return Ok(vec_new());
+    }
+    let mut s = discriminant_scores(&m, &c.z)?;
+    let data = mem_replace(&mut s.data, vec_new());
+    Ok(data)
+}
+
+fn has(v: &[bool]) -> bool {
+    for i in 0..v.len() {
+        if v[i] {
+            return true;
+        }
+    }
+    false
+}
+
+/// The order of the rows changes no bit of naive Bayes, and the last digits of a discriminant.
+fn orders(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut exact = true;
+    let mut close = true;
+    let mut g = seeded(4);
+    for k in 0..200u64 {
+        let mut c = case_of(k)?;
+        let mut d = shuffled(&c, &mut g)?;
+        let a = gaussian_or_none(&c)?;
+        let b = gaussian_or_none(&d)?;
+        exact = exact && same_floats(&a, &b);
+        let e = bernoulli_of(&c)?;
+        let f = bernoulli_of(&d)?;
+        exact = exact && same_floats(&e, &f);
+        let p = discriminant_of(&c)?;
+        let q = discriminant_of(&d)?;
+        close = close && near(&p, &q, 1e-9);
+        fold(&mut c.x.data);
+        fold(&mut c.z.data);
+        fold(&mut d.x.data);
+        fold(&mut d.z.data);
+        let s = multinomial_of(&c)?;
+        let t = multinomial_of(&d)?;
+        exact = exact && same_floats(&s, &t);
+    }
+    r.expect("naive Bayes does not depend on the order of the rows", exact);
+    r.expect("a discriminant nearly so", close);
+    Ok(())
+}
+
+/// Nothing when a class has no variance.
+fn gaussian_or_none(c: &Case) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match gaussian_of(&c) {
+        Ok(v) => Ok(v),
+        Err(e) => match e {
+            Error::Domain => Ok(vec_new()),
+            _ => Err(e),
+        },
+    }
+}
+
+struct Known {
+    x: Matrix,
+    labels: Vec<usize>,
+}
+
+/// Rows of two classes in turn. The columns are normal with variance 1 and covariance 0.6, and
+/// the mean of the first column is 2 in class 1.
+fn two(rows: usize, r: &mut Rng) -> Result<Known, Error>
+    uses alloc
+{
+    let mut x = zeros(rows, 2)?;
+    let mut labels = filled(rows, 0usize)?;
+    draw_two(&mut x.data, &mut labels, &mut r);
+    Ok(Known { x: x, labels: labels })
+}
+
+fn draw_two(x: &mut [f64], labels: &mut [usize], r: &mut Rng) {
+    for i in 0..labels.len() {
+        let u = normal(&mut r);
+        let v = normal(&mut r);
+        let k = i % 2;
+        labels[i] = k;
+        let at = (i as u128) * 2;
+        if at + 1 < x.len() as u128 {
+            x[at as usize] = u + 2.0 * (k as% f64);
+            x[at as usize + 1] = 0.6 * u + 0.8 * v;
+        }
+    }
+}
+
+/// The share of rows whose largest score is not that of their label.
+fn misses(s: &Matrix, labels: &[usize]) -> Result<f64, Error>
+    uses alloc
+{
+    let guess = largest(&s)?;
+    let mut n: usize = 0;
+    for i in 0..guess.len() {
+        if i < labels.len() && guess[i] != labels[i] {
+            n = n +% 1;
+        }
+    }
+    Ok((n as% f64) / (labels.len() as% f64))
+}
+
+/// The least error is known. The squared distance of the means is `4 / (1 - 0.36) = 6.25`, so
+/// it is the normal probability below -1.25, 0.10565. Without the covariance the boundary is
+/// `x_1 = 1`, and the error the probability below -1, 0.15866.
+fn normals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(12);
+    let old_rows = two(20000, &mut g)?;
+    let new_rows = two(100000, &mut g)?;
+    let none: [f64; 0] = [];
+    let mut config = discriminant_default();
+    let a = fit_discriminant(&old_rows.x, &old_rows.labels, 2, &none, &config)?;
+    let first = discriminant_scores(&a, &new_rows.x)?;
+    let linear = misses(&first, &new_rows.labels)?;
+    config.pool = 0.0;
+    let b = fit_discriminant(&old_rows.x, &old_rows.labels, 2, &none, &config)?;
+    let second = discriminant_scores(&b, &new_rows.x)?;
+    let quadratic = misses(&second, &new_rows.labels)?;
+    let c = fit_gaussian(&old_rows.x, &old_rows.labels, 2, &none, 1e-9)?;
+    let third = gaussian_scores(&c, &new_rows.x)?;
+    let bayes = misses(&third, &new_rows.labels)?;
+    let mut t = Buffer::new();
+    t.text("errors of the linear and quadratic discriminant and naive Bayes in millionths: ");
+    t.uint((linear * 1e6) as% u64);
+    t.byte(32);
+    t.uint((quadratic * 1e6) as% u64);
+    t.byte(32);
+    t.uint((bayes * 1e6) as% u64);
+    t.byte(10);
+    let text = t.finish()?;
+    print_bytes(&text);
+    // Four standard errors on 100,000 rows are 0.004.
+    r.expect("the linear discriminant has the least error", f64_abs(linear - 0.10565) < 0.004);
+    r.expect("and the quadratic one", f64_abs(quadratic - 0.10565) < 0.004);
+    r.expect("naive Bayes misses the covariance", f64_abs(bayes - 0.15866) < 0.005);
+    Ok(())
+}
+
+/// Probabilities add up to 1, also far away from the data.
+fn sums(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut good = true;
+    for k in 0..200u64 {
+        let mut c = case_of(k)?;
+        stretch(&mut c.z.data);
+        let s = adds_up(&c)?;
+        good = good && s;
+    }
+    r.expect("probabilities add up to 1", good);
+    let far = ml_matrix::from_vec(vec_new(), 0, 3)?;
+    let p = probabilities(&far)?;
+    r.expect("no rows, no probabilities", p.data.len() == 0);
+    let mut one = zeros(1, 3)?;
+    set(&mut one.data, 0, -INFINITY);
+    set(&mut one.data, 1, -5000.0);
+    set(&mut one.data, 2, -5000.0);
+    let q = probabilities(&one)?;
+    r.expect("small scores", q.data[0] == 0.0 && q.data[1] == 0.5 && q.data[2] == 0.5);
+    Ok(())
+}
+
+fn set(v: &mut [f64], i: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn stretch(v: &mut [f64]) {
+    for i in 0..v.len() {
+        v[i] = v[i] * 100.0;
+    }
+}
+
+fn adds_up(c: &Case) -> Result<bool, Error>
+    uses alloc
+{
+    let mut config = discriminant_default();
+    config.shrinkage = 0.5;
+    let m = fit_discriminant(&c.x, &c.labels, c.classes, &c.weights, &config)?;
+    if has(&m.singular) {
+        return Ok(true);
+    }
+    let s = discriminant_scores(&m, &c.z)?;
+    let p = probabilities(&s)?;
+    let sums = ml_matrix_columns::row_sums(&p)?;
+    Ok(ones(&sums))
+}
+
+fn ones(v: &[f64]) -> bool {
+    for i in 0..v.len() {
+        if !(f64_abs(v[i] - 1.0) <= 1e-15) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---- Dependent columns ----
+
+/// The six orders of three columns.
+const PLACES: [usize; 18] = [0, 1, 2, 0, 2, 1, 1, 0, 2, 1, 2, 0, 2, 0, 1, 2, 1, 0];
+
+/// Whole numbers `a`, `b` and `a + b`, of which `b` is 1000 times as large as `a`.
+fn with_sum(rows: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for _row in 0..rows {
+        let first = pick(&mut g, 19);
+        let second = pick(&mut g, 19);
+        let small = first as% f64 - 9.0;
+        let large = 1000.0 * (second as% f64 - 9.0);
+        ml_vec::push(&mut v, small)?;
+        ml_vec::push(&mut v, large)?;
+        ml_vec::push(&mut v, small + large)?;
+    }
+    ml_matrix::from_vec(v, rows, 3)
+}
+
+/// A column that is the sum of two others makes every covariance matrix singular.
+fn dependent(r: &mut Report, tables: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let places = PLACES;
+    let none: [f64; 0] = [];
+    let mut g = seeded(91);
+    let mut found: usize = 0;
+    let mut independent: usize = 0;
+    for _table in 0..tables {
+        let x = with_sum(60, &mut g)?;
+        let mut labels = filled_labels(60)?;
+        for k in 0..6usize {
+            let y = ml_matrix_parts::take_columns(&x, &places[3 * k..3 * k + 3])?;
+            let mut config = discriminant_default();
+            config.pool = (k % 3) as% f64 / 2.0;
+            let m = fit_discriminant(&y, &labels, 2, &none, &config)?;
+            if m.singular.len() == 2 && m.singular[0] && m.singular[1] {
+                found = found +% 1;
+            }
+        }
+        let two = ml_matrix_parts::take_columns(&x, &places[0..2])?;
+        let config = discriminant_default();
+        let m = fit_discriminant(&two, &labels, 2, &none, &config)?;
+        if !has(&m.singular) {
+            independent = independent +% 1;
+        }
+    }
+    r.expect("a sum of columns is singular in every order", found == 6 *% tables);
+    r.expect("the columns without the sum are not", independent == tables);
+    Ok(())
+}
+
+/// The labels 0 and 1 in turn.
+fn filled_labels(rows: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..rows {
+        ml_vec::push(&mut out, i % 2)?;
+    }
+    Ok(out)
+}
+
+// ---- Refusals ----
+
+fn no_model(m: Result<Discriminant, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn is_domain<T>(m: Result<T, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape<T>(m: Result<T, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let none: [f64; 0] = [];
+    let labels = [0usize, 0, 1, 1];
+    let config = discriminant_default();
+    let mut x = zeros(4, 2)?;
+    let a = fit_discriminant(&x, &labels, 2, &none, &config)?;
+    r.expect("a matrix of zeros is singular", has(&a.singular));
+    r.expect("and gives no scores", is_domain(discriminant_scores(&a, &x)));
+    r.expect("or coefficients", is_domain(coefficients(&a)));
+    r.expect("no variance", is_domain(fit_gaussian(&x, &labels, 2, &none, 0.1)));
+    r.expect("alpha of 0", is_domain(fit_multinomial(&x, &labels, 2, &none, 0.0)));
+    r.expect("alpha below 0", is_domain(fit_bernoulli(&x, &labels, 2, &none, -1.0, 0.0)));
+    r.expect("a label too high", is_domain(fit_bernoulli(&x, &labels, 1, &none, 1.0, 0.0)));
+    let few = [0usize, 1];
+    r.expect("few labels", is_shape(fit_bernoulli(&x, &few, 2, &none, 1.0, 0.0)));
+    let light = [0.0, 0.0, 0.0, 0.0];
+    r.expect("no weight", is_domain(fit_bernoulli(&x, &labels, 2, &light, 1.0, 0.0)));
+    set(&mut x.data, 3, -1.0);
+    r.expect("a count below 0", is_domain(fit_multinomial(&x, &labels, 2, &none, 1.0)));
+    set(&mut x.data, 3, NAN);
+    r.expect("a missing value", is_domain(fit_bernoulli(&x, &labels, 2, &none, 1.0, 0.0)));
+    let mut bad = config;
+    bad.shrinkage = 1.5;
+    set(&mut x.data, 3, 1.0);
+    r.expect("a share above 1", no_model(fit_discriminant(&x, &labels, 2, &none, &bad)));
+    let b = fit_bernoulli(&x, &labels, 3, &none, 1.0, 0.0)?;
+    let wide = zeros(1, 3)?;
+    r.expect("another number of columns", is_shape(bernoulli_scores(&b, &wide)));
+    let s = bernoulli_scores(&b, &x)?;
+    let empty = match ml_matrix::get(&s, 0, 2) {
+        Some(v) => v == -INFINITY,
+        None => false,
+    };
+    r.expect("a class without rows", empty);
+    Ok(())
+}

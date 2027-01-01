@@ -1,0 +1,159 @@
+use learn_failure::{Failure, silent};
+use learn_radial_axis::{Axis, Reading};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Bands a quarter or half a grid unit wide on a byte square, counted out one by one. The
+// prior that a band is this thin chooses queries only.
+//
+// A place on the square is the number `x + 256 * y`.
+
+/// The coordinates of a place.
+pub fn spot(place: usize) -> [i64; 2]
+    ensures place < 256 ==> result[1] == 0;
+
+example spot(515) == [3, 2];
+example spot(3) != [3, 1];
+
+/// Why a place was measured. The Rust field is one of the strings that `name` appends.
+#[derive(Copy)]
+pub enum Phase {
+    /// The given order, while all responses are equal.
+    Cover,
+    /// The place that divides the candidate bands best.
+    Split,
+    /// A place at an end of the only band left.
+    Boundary,
+    /// A place that the unrestricted radial models want.
+    Fit,
+}
+
+impl Phase {
+    /// Append `cover`, `split`, `boundary` or `fit`.
+    pub fn name(&self, out: &mut Buffer)
+        uses alloc
+        ensures out.data.len() >= old(out).data.len();
+}
+
+example Phase::name(
+    Phase::Fit,
+    Buffer { data: [], full: false } => Buffer { data: [102, 105, 116], full: false },
+);
+example Phase::name(
+    Phase::Fit,
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Metadata for a probe, computed before receiving its answer.
+#[derive(Copy)]
+pub struct BandStep {
+    pub kind: Phase,
+    /// Candidate bands before a split or boundary check. Zero in other phases.
+    pub candidates: usize,
+    /// Number of those bands predicting the second observed label.
+    pub votes: usize,
+    /// Ticks per unit of radius. Zero outside the discrete band search.
+    pub scale: usize,
+}
+
+/// A place that a bank wants measured, with the number of its bands that expect the second
+/// class there.
+#[derive(Copy)]
+pub struct Query {
+    pub place: usize,
+    pub kind: Phase,
+    pub votes: usize,
+}
+
+/// For one power, every signed offset once, ordered by the smallest integer tick `t` with a
+/// score of at most `(t / scale)^degree`. `bounds[t]` is that score rounded down, and
+/// `offsets[ends[t - 1]..ends[t]]` are the offsets of tick `t`.
+pub struct Lattice {
+    pub degree: u32,
+    pub bounds: Vec<i64>,
+    pub ends: Vec<usize>,
+    pub offsets: Vec<[i16; 2]>,
+}
+
+/// The scores in `(lo, hi]` around a center carry the class `label`, which can be either one.
+/// The places with such a score are the offsets `from..to` of the lattice for its degree.
+#[derive(Copy)]
+pub struct Band {
+    pub axis: Axis,
+    pub lo: i64,
+    pub hi: i64,
+    pub label: usize,
+    pub from: usize,
+    pub to: usize,
+}
+
+/// The bands that agree with all readings.
+pub struct Bank {
+    pub live: Vec<Band>,
+    /// For each place the bands that expect the second class there, less `outside`.
+    pub votes: Vec<i32>,
+    /// The bands on which the first class lies.
+    pub outside: i64,
+    /// Ticks per unit of radius: 4, 16, or 0 for a bank without bands.
+    pub scale: usize,
+    /// The lattices of degree 2, 4 and 6.
+    pub grids: Vec<Lattice>,
+}
+
+impl Bank {
+    /// A bank without bands.
+    pub fn empty() -> Bank
+        ensures result.scale == 0;
+
+    /// Every band of width `scale / 4` or `scale / 2` ticks that agrees with the readings,
+    /// which should hold both classes. A `scale` other than 4 counts as 16. Without readings
+    /// the bank is empty.
+    pub fn new(scale: usize, points: &[Reading]) -> Result<Bank, Failure>
+        uses alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+
+    /// Drop the bands that do not expect class `label` at `place`.
+    pub fn update(&mut self, place: usize, label: usize)
+        ensures self.scale == old(self).scale;
+}
+
+/// The place that divides the bands of a bank best, given its fields. When all of them predict
+/// the same square, the first place without a reading at an inclusive end of the first band or
+/// just beyond it. `None` without bands, and when those places have all been measured.
+pub fn wanted(live: &[Band], votes: &[i32], outside: i64, seen: &[bool]) -> Option<Query>
+    ensures match result {
+        Some(q) => q.place < 65536 && seen.len() == 65536,
+        None => true,
+    };
+
+example Bank::empty() == Bank { live: [], votes: [], outside: 0, scale: 0, grids: [] };
+example Bank::empty() != Bank { live: [], votes: [], outside: 0, scale: 4, grids: [] };
+example Bank::new(4, []) == Ok(Bank { live: [], votes: [], outside: 0, scale: 0, grids: [] });
+example Bank::new(4, []) != Err(Failure { kind: Error::Memory, text: [65] });
+example Bank::update(
+    Bank { live: [], votes: [], outside: 0, scale: 0, grids: [] } => Bank {
+        live: [],
+        votes: [],
+        outside: 0,
+        scale: 0,
+        grids: [],
+    },
+    0,
+    1,
+);
+example Bank::update(
+    Bank { live: [], votes: [], outside: 0, scale: 0, grids: [] } => Bank {
+        live: [],
+        votes: [],
+        outside: 0,
+        scale: 4,
+        grids: [],
+    },
+    0,
+    1,
+) forbids ();
+example wanted([], [], 0, []) == None;
+example wanted([], [], 0, []) != Some(Query { place: 0, kind: Phase::Split, votes: 0 });

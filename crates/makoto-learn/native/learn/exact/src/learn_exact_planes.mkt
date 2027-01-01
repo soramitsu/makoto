@@ -1,0 +1,377 @@
+use learn_exact_algebra::independent;
+use learn_exact_compact::{fits, interpolate, matrix};
+use learn_exact_grid::{cell, crossings, picked};
+use learn_exact_integer::{Positive, larger, magnitude};
+use learn_exact_model::{Monomial, monomials};
+use learn_exact_order::{levels, ranking};
+use learn_failure::{cloned, made, plain, put};
+use ml_error::Error;
+use ml_vec::{pop, product, row_fits};
+
+const MAX_SEEDS: usize = 128;
+const MAX_PLANES: usize = 12;
+
+/// A piece and the rows that it explains.
+struct Piece {
+    formula: Formula,
+    inliers: Vec<bool>,
+}
+
+fn every(n: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut all: Vec<usize> = vec_new();
+    for i in 0..n {
+        put(&mut all, i)?;
+    }
+    Ok(all)
+}
+
+/// The inputs with two values. They usually select a rule.
+fn selectors(rows: &Grid) -> Result<Vec<usize>, Failure>
+    uses alloc
+    requires full(rows)
+{
+    let all = every(rows.rows)?;
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..rows.cols {
+        let values = levels(&rows, &all, j)?;
+        if values.len() == 2 {
+            put(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The largest distance between two rows in one input.
+fn distance(rows: &Grid, a: usize, b: usize) -> BigInt
+    requires full(rows) && a < rows.rows && b < rows.rows
+{
+    let mut most: BigInt = 0;
+    for j in 0..rows.cols {
+        most = larger(most, magnitude(cell(&rows, a, j) - cell(&rows, b, j)));
+    }
+    most
+}
+
+/// The rows by their distance from one of them.
+fn neighbors(rows: &Grid, seed: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+    requires full(rows) && seed < rows.rows
+{
+    let mut keys: Vec<BigInt> = vec_new();
+    for i in 0..rows.rows {
+        put(&mut keys, distance(&rows, i, seed))?;
+    }
+    ranking(&keys)
+}
+
+fn agrees(rows: &Grid, a: usize, b: usize, inputs: &[usize]) -> bool
+    requires full(rows) && a < rows.rows && b < rows.rows
+{
+    for k in 0..inputs.len() {
+        if inputs[k] < rows.cols && cell(&rows, a, inputs[k]) != cell(&rows, b, inputs[k]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The rows in `order` that agree with `seed` in some inputs.
+fn alike(rows: &Grid, order: &[usize], seed: usize, inputs: &[usize]) -> Result<Vec<usize>, Failure>
+    uses alloc
+    requires full(rows) && seed < rows.rows
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..order.len() {
+        if order[k] < rows.rows && agrees(&rows, order[k], seed, &inputs) {
+            put(&mut out, order[k])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The affine function through the first independent observations in `order`.
+fn local(matrix: &Grid, labels: &[BigInt], features: &[Monomial], order: &[usize]) -> Result<
+    Option<Formula>,
+    Failure,
+>
+    uses alloc
+    requires full(matrix)
+{
+    let most: usize = features.len() *% 4 +% 8;
+    let near: usize = if order.len() < most { order.len() } else { most };
+    let found = independent(&matrix, &order[0..near], features.len() +% 1)?;
+    let square = crossings(&matrix, &found.rows, &found.columns)?;
+    let right = picked(&labels, &found.rows)?;
+    let all = every(found.rows.len())?;
+    let solved = interpolate(&square, &right, &all)?;
+    match solved {
+        None => Ok(None),
+        Some(s) => {
+            let f = through(&features, &found.columns, &s.x, s.divisor)?;
+            Ok(Some(f))
+        }
+    }
+}
+
+/// The formula with the values `x` for some columns, where column 0 is the constant one.
+fn through(features: &[Monomial], columns: &[usize], x: &[BigInt], divisor: Positive) -> Result<
+    Formula,
+    Failure,
+>
+    uses alloc
+{
+    if x.len() == 0 || x.len() != columns.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut terms: Vec<(Monomial, BigInt)> = vec_new();
+    for k in 1..x.len() {
+        let j: usize = columns[k];
+        if j == 0 || j > features.len() {
+            return Err(plain(Error::Shape));
+        }
+        if x[k] != 0 {
+            let powers = cloned(&features[j - 1])?;
+            put(&mut terms, (powers, x[k]))?;
+        }
+    }
+    Ok(Formula { terms: terms, constant: x[0], divisor: divisor })
+}
+
+fn known(found: &[Piece], f: &Formula) -> bool {
+    for i in 0..found.len() {
+        if found[i].formula.same(&f) {
+            return true;
+        }
+    }
+    false
+}
+
+fn count(flags: &[bool]) -> usize
+    ensures result <= flags.len()
+{
+    let mut n: usize = 0;
+    for i in 0..flags.len()
+        invariant n <= i
+    {
+        if flags[i] {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Which rows `f` explains.
+fn explained(f: &Formula, rows: &Grid, labels: &[BigInt], config: &Config) -> Result<
+    Vec<bool>,
+    Failure,
+>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..rows.rows {
+        proof {
+            row_fits(i as int, rows.rows as int, rows.cols as int);
+        }
+        let x = fits(&f, &rows.data[i * rows.cols..i * rows.cols + rows.cols], labels[i], &config);
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// Add the piece near the first rows of `order` when it is new and predicts something.
+fn consider(
+    found: &mut Vec<Piece>,
+    rows: &Grid,
+    labels: &[BigInt],
+    config: &Config,
+    matrix: &Grid,
+    features: &[Monomial],
+    order: &[usize],
+) -> Result<(), Failure>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows && full(matrix)
+{
+    let piece = local(&matrix, &labels, &features, &order)?;
+    match piece {
+        None => Ok(()),
+        Some(f) => {
+            if known(&found, &f) {
+                return Ok(());
+            }
+            let inliers = explained(&f, &rows, &labels, &config)?;
+            if count(&inliers) > f.terms.len() +% 1 {
+                put(&mut found, Piece { formula: f, inliers: inliers })?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Position `k * count / seeds`.
+fn spread(k: usize, count: usize, seeds: usize) -> Result<usize, Failure>
+    requires seeds >= 1
+{
+    match product(k, count) {
+        Some(n) => Ok(n / seeds),
+        None => Err(plain(Error::Limit)),
+    }
+}
+
+/// How many of the open rows a piece explains.
+fn gain(inliers: &[bool], open: &[bool]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..open.len() {
+        if i < inliers.len() && inliers[i] && open[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn close(open: &mut [bool], inliers: &[bool]) {
+    for i in 0..open.len() {
+        if i < inliers.len() && inliers[i] {
+            open[i] = false;
+        }
+    }
+}
+
+/// The position in `alive` of the piece that explains the most open rows, the first of equals.
+fn richest(found: &[Piece], alive: &[usize], open: &[bool]) -> Option<usize>
+    ensures match result {
+        Some(k) => k < alive.len(),
+        None => true,
+    }
+{
+    let mut best: Option<usize> = None;
+    let mut most: usize = 0;
+    for k in 0..alive.len()
+        invariant match best {
+            Some(b) => b < k,
+            None => true,
+        }
+    {
+        if alive[k] < found.len() {
+            let n = gain(&found[alive[k]].inliers, &open);
+            if n > most {
+                best = Some(k);
+                most = n;
+            }
+        }
+    }
+    best
+}
+
+/// Choose pieces until every row is explained. The last remaining piece takes the place of the
+/// chosen one, so later ties are decided as in the Rust crate.
+fn cover(found: &[Piece], open: &mut [bool]) -> Result<Vec<Formula>, Failure>
+    uses alloc
+    ensures open.len() == old(open).len()
+{
+    let mut alive = every(found.len())?;
+    let mut chosen: Vec<Formula> = vec_new();
+    for step in 0..MAX_PLANES {
+        if count(&open) == 0 {
+            break;
+        }
+        match richest(&found, &alive, &open) {
+            None => {
+                break;
+            }
+            Some(k) => {
+                let i: usize = alive[k];
+                if i >= found.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let last = pop(&mut alive);
+                if let Some(other) = last {
+                    if k < alive.len() {
+                        alive[k] = other;
+                    }
+                }
+                close(&mut open, &found[i].inliers);
+                let f = found[i].formula.copied()?;
+                put(&mut chosen, f)?;
+            }
+        }
+    }
+    Ok(chosen)
+}
+
+/// The positions of the flags that are set.
+fn remaining(open: &[bool]) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= open.len(),
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..open.len()
+        invariant out.len() <= i
+    {
+        if open[i] {
+            put(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Pieces near rows spread over the observations.
+fn pieces(rows: &Grid, labels: &[BigInt], config: &Config) -> Result<Vec<Piece>, Failure>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows
+{
+    let features = monomials(rows.cols, 1)?;
+    if features.len() == usize::MAX {
+        return Err(plain(Error::Limit));
+    }
+    let table = matrix(&rows, &features)?;
+    // Compare neighbors with the same selection as well as neighbors across it.
+    let binary = selectors(&rows)?;
+    seeded(&rows, &labels, &config, &table, &features, &binary)
+}
+
+/// The search of `pieces` with the features of the rows and the inputs with two values.
+fn seeded(
+    rows: &Grid,
+    labels: &[BigInt],
+    config: &Config,
+    matrix: &Grid,
+    features: &[Monomial],
+    binary: &[usize],
+) -> Result<Vec<Piece>, Failure>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows && full(matrix)
+{
+    let count: usize = rows.rows;
+    let seeds: usize = if count < MAX_SEEDS { count } else { MAX_SEEDS };
+    let mut found: Vec<Piece> = vec_new();
+    for k in 0..seeds {
+        let seed = spread(k, count, seeds)?;
+        if seed >= rows.rows {
+            return Err(plain(Error::Shape));
+        }
+        let near = neighbors(&rows, seed)?;
+        consider(&mut found, &rows, &labels, &config, &matrix, &features, &near)?;
+        if binary.len() != 0 {
+            let same = alike(&rows, &near, seed, &binary)?;
+            consider(&mut found, &rows, &labels, &config, &matrix, &features, &same)?;
+        }
+    }
+    Ok(found)
+}
+
+pub fn planes(rows: &Grid, labels: &[BigInt], config: &Config) -> Result<Planes, Failure> {
+    let found = pieces(&rows, &labels, &config)?;
+    let mut open = made(rows.rows, true)?;
+    let formulas = cover(&found, &mut open)?;
+    let left = remaining(&open)?;
+    if left.len() > rows.rows {
+        return Err(plain(Error::Shape));
+    }
+    Ok(Planes { formulas: formulas, left: left })
+}

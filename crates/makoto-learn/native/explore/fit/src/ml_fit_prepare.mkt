@@ -1,0 +1,313 @@
+use ml_fit_data::inner_form;
+use ml_fit_family::{can_have, is_count, parameters};
+use ml_real::{INFINITY, NAN};
+use ml_stats_order::{order, select};
+use ml_vec::{copied, push};
+
+fn weight(w: &[f64], i: usize) -> f64 {
+    if i < w.len() { w[i] } else { 1.0 }
+}
+
+/// The least number that the family cannot have or that is its lower end.
+fn floor_of(family: Family) -> f64 {
+    if is_count(family) {
+        return -1.0;
+    }
+    match family {
+        Family::Normal => -INFINITY,
+        Family::Student => -INFINITY,
+        Family::Uniform => -INFINITY,
+        Family::Logistic => -INFINITY,
+        Family::Laplace => -INFINITY,
+        Family::Gumbel => -INFINITY,
+        Family::GumbelSmallest => -INFINITY,
+        Family::Cauchy => -INFINITY,
+        Family::ExtremeValue => -INFINITY,
+        _ => 0.0,
+    }
+}
+
+fn ceiling_of(family: Family) -> f64 {
+    match family {
+        Family::Beta => 1.0,
+        Family::Binomial(n) => n as% f64,
+        _ => INFINITY,
+    }
+}
+
+/// Whether the family can have a number above `low` and up to `high`.
+fn can_lie_between(family: Family, low: f64, high: f64) -> bool {
+    if is_count(family) {
+        return high >= 0.0 && low < ceiling_of(family) && f64_floor(high) > f64_floor(low);
+    }
+    high > floor_of(family) && low < ceiling_of(family)
+}
+
+/// A single number for an observation.
+fn single(family: Family, low: f64, high: f64) -> f64 {
+    if low == high {
+        return low;
+    }
+    let a = ml_real::max(
+        low,
+        ml_real::max(floor_of(family), if is_count(family) { 0.0 } else { -INFINITY }),
+    );
+    let b = ml_real::min(high, ceiling_of(family));
+    if a == -INFINITY {
+        b
+    } else if b == INFINITY {
+        if a > 0.0 { 1.1 * a } else { a }
+    } else {
+        0.5 * a + 0.5 * b
+    }
+}
+
+fn is_logarithmic(family: Family) -> bool {
+    match family {
+        Family::LogNormal => true,
+        Family::Weibull => true,
+        _ => false,
+    }
+}
+
+/// The number of observations of positive weight and what is wrong with one of them.
+struct Look {
+    used: usize,
+    total: f64,
+    plain: bool,
+    possible: bool,
+}
+
+fn looked(family: Family, s: &Sample) -> Look {
+    let mut l = Look { used: 0, total: 0.0, plain: true, possible: true };
+    for i in 0..s.lower.len() {
+        if i < s.upper.len() && weight(&s.weights, i) > 0.0 {
+            let a = s.lower[i];
+            let b = s.upper[i];
+            l.used = l.used +% 1;
+            l.total = l.total + weight(&s.weights, i);
+            l.plain = l.plain && a == b;
+            l.possible = l.possible
+                && if a == b { can_have(family, a) } else { can_lie_between(family, a, b) };
+        }
+    }
+    l.plain = l.plain && s.from == -INFINITY && s.to == INFINITY;
+    l
+}
+
+/// Whether some equal numbers in the sorted `x` hold half of the weight.
+fn is_tied(x: &[f64], w: &[f64], total: f64) -> bool {
+    let mut last = NAN;
+    let mut sum = 0.0;
+    for i in 0..x.len() {
+        sum = if x[i] == last { sum + weight(&w, i) } else { weight(&w, i) };
+        last = x[i];
+        if sum >= 0.5 * total {
+            return true;
+        }
+    }
+    false
+}
+
+/// Equal numbers of the sorted `x` become one, with the sum of their weights.
+struct Merged {
+    x: Vec<f64>,
+    w: Vec<f64>,
+}
+
+fn sorted_together(x: &[f64], w: &[f64]) -> Result<Merged, Error>
+    uses alloc
+{
+    let at = order(&x)?;
+    let mut r = Merged { x: vec_new(), w: vec_new() };
+    for i in 0..at.len() {
+        let j = if i < at.len() { at[i] } else { x.len() };
+        if j < x.len() {
+            push(&mut r.x, x[j])?;
+            push(&mut r.w, weight(&w, j))?;
+        }
+    }
+    Ok(r)
+}
+
+fn merged(x: &[f64], w: &[f64]) -> Result<Merged, Error>
+    uses alloc
+{
+    let s = sorted_together(&x, &w)?;
+    let mut r = Merged { x: vec_new(), w: vec_new() };
+    let mut sum = 0.0;
+    for i in 0..s.x.len() {
+        sum = sum + weight(&s.w, i);
+        if i < s.x.len() && !next_is(&s.x, i, s.x[i]) {
+            push(&mut r.x, s.x[i])?;
+            push(&mut r.w, sum)?;
+            sum = 0.0;
+        }
+    }
+    Ok(r)
+}
+
+fn next_is(x: &[f64], i: usize, a: f64) -> bool {
+    let j = i +% 1;
+    j < x.len() && x[j] == a
+}
+
+fn all_equal(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if x[i] != x[0] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the likelihood of equal numbers has no maximum.
+fn needs_spread(family: Family, x: f64) -> bool {
+    if is_count(family) {
+        return false;
+    }
+    match family {
+        Family::Exponential => x == 0.0,
+        Family::ChiSquared => false,
+        _ => true,
+    }
+}
+
+/// A number in the middle of the data for the families that need one, and else 1.
+fn centre(family: Family, z: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut some: Vec<f64> = vec_new();
+    let log: bool = is_logarithmic(family);
+    for i in 0..z.len() {
+        if !log || z[i] > 0.0 {
+            push(&mut some, z[i])?;
+        }
+    }
+    let n = some.len();
+    if n == 0 {
+        return Ok(if log { 1.0 } else { 0.0 });
+    }
+    let m = select(&mut some, n / 2);
+    Ok(m)
+}
+
+/// Whether at most one count lies above `from` and up to `to`.
+fn is_single(family: Family, from: f64, to: f64) -> bool {
+    let low = ml_real::max(f64_floor(from), -1.0);
+    ml_real::min(f64_floor(to), ceiling_of(family)) - low <= 1.0
+}
+
+fn fault(family: Family, l: &Look, x: &[f64], w: &[f64], from: f64, to: f64) -> Result<
+    Option<Reason>,
+    Error,
+>
+    uses alloc
+{
+    if !l.possible {
+        return Ok(Some(Reason::Impossible));
+    }
+    if l.plain && x.len() > 0 && all_equal(&x) && needs_spread(family, x[0]) {
+        return Ok(Some(Reason::AllEqual));
+    }
+    if is_count(family) && is_single(family, from, to) {
+        return Ok(Some(Reason::Flat));
+    }
+    match family {
+        Family::Cauchy => {
+            let m = sorted_together(&x, &w)?;
+            Ok(if l.plain && is_tied(&m.x, &m.w, l.total) { Some(Reason::Tied) } else { None })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Single numbers for all observations of positive weight, with their weights.
+fn singles(family: Family, s: &Sample) -> Result<Merged, Error>
+    uses alloc
+{
+    let mut r = Merged { x: vec_new(), w: vec_new() };
+    for i in 0..s.lower.len() {
+        let w = weight(&s.weights, i);
+        if i < s.upper.len() && w > 0.0 {
+            push(&mut r.x, single(family, s.lower[i], s.upper[i]))?;
+            if s.weights.len() > 0 {
+                push(&mut r.w, w)?;
+            }
+        }
+    }
+    Ok(r)
+}
+
+fn empty(family: Family, s: &Sample, total: f64, middle: f64) -> Data {
+    Data {
+        family: family,
+        x: vec_new(),
+        w: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+        v: vec_new(),
+        from: if s.from == -INFINITY { s.from } else { inner_form(family, s.from, middle) },
+        to: if s.to == INFINITY { s.to } else { inner_form(family, s.to, middle) },
+        centre: middle,
+        total: total,
+        free: parameters(family),
+    }
+}
+
+/// The limit in the form of `Data`.
+fn limit(family: Family, x: f64, middle: f64) -> f64 {
+    if f64_abs(x) == INFINITY { x } else { inner_form(family, x, middle) }
+}
+
+fn filled(family: Family, s: &Sample, total: f64, middle: f64) -> Result<Data, Error>
+    uses alloc
+{
+    let mut d = empty(family, &s, total, middle);
+    let some: bool = s.weights.len() > 0;
+    for i in 0..s.lower.len() {
+        let w = weight(&s.weights, i);
+        if i < s.upper.len() && w > 0.0 {
+            let a = s.lower[i];
+            let b = s.upper[i];
+            if a == b {
+                push(&mut d.x, inner_form(family, a, middle))?;
+                if some {
+                    push(&mut d.w, w)?;
+                }
+            } else {
+                push(&mut d.low, limit(family, a, middle))?;
+                push(&mut d.high, limit(family, b, middle))?;
+                push(&mut d.v, w)?;
+            }
+        }
+    }
+    Ok(d)
+}
+
+pub fn prepared(family: Family, s: &Sample) -> Result<Prepared, Error> {
+    let l = looked(family, &s);
+    let all = singles(family, &s)?;
+    let wrong = fault(family, &l, &all.x, &all.w, s.from, s.to)?;
+    let middle = centre(family, &all.x)?;
+    let mut d = filled(family, &s, l.total, middle)?;
+    if is_count(family) && d.x.len() > 0 {
+        let m = merged(&d.x, &d.w)?;
+        d.x = copied(&m.x)?;
+        d.w = copied(&m.w)?;
+    }
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..all.x.len() {
+        if i < all.x.len() {
+            push(&mut z, single_form(family, all.x[i], middle))?;
+        }
+    }
+    let v = copied(&all.w)?;
+    Ok(Prepared { data: d, z: z, v: v, used: l.used, plain: l.plain, fault: wrong })
+}
+
+/// The form of a number for the start, which must be finite.
+fn single_form(family: Family, x: f64, middle: f64) -> f64 {
+    let z = inner_form(family, x, middle);
+    if z == -INFINITY { -3.0 } else { z }
+}

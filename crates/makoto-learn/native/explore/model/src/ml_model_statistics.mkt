@@ -1,0 +1,171 @@
+use ml_real::{EPSILON, INFINITY, LN_2, NAN, TAU, ldexp};
+use ml_sum::{Pair, accumulate, accumulate_product, sum_squares, total};
+use ml_vec::row_fits;
+use ml_vector::{distance_squared, largest_abs, norm};
+
+const NOTHING: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+/// The weighted mean of `x`.
+fn mean(x: &[f64], w: &[f64]) -> f64
+    requires x.len() == w.len()
+{
+    let mut s = NOTHING;
+    let mut t = NOTHING;
+    for i in 0..x.len() {
+        accumulate_product(&mut s, w[i], x[i]);
+        accumulate(&mut t, w[i]);
+    }
+    total(s) / total(t)
+}
+
+pub fn spread(x: &[f64], w: &[f64]) -> f64 {
+    let m = mean(&x, &w);
+    let mut first = NOTHING;
+    let mut second = NOTHING;
+    let mut weight = NOTHING;
+    for i in 0..x.len() {
+        let d = x[i] - m;
+        accumulate_product(&mut first, w[i], d);
+        accumulate_product(&mut second, w[i] * d, d);
+        accumulate(&mut weight, w[i]);
+    }
+    let rest = total(first);
+    let v = total(second) - rest * rest / total(weight);
+    if v < 0.0 { 0.0 } else { v }
+}
+
+pub fn condition(root: &[f64], k: usize, norms: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for j in 0..k {
+        proof {
+            row_fits(j as int, k as int, k as int);
+        }
+        let part = norms[j] * norm(&root[j * k..j * k + k]);
+        s = s + part * part;
+    }
+    if k == 0 { 1.0 } else { f64_sqrt(s / k as% f64) }
+}
+
+/// The sum of `w (b - e - m)^2`, where `e = r / root`.
+fn explained(b: &[f64], r: &[f64], roots: &[f64], w: &[f64], m: f64) -> f64
+    requires b.len() == w.len() && r.len() == w.len() && roots.len() == w.len()
+{
+    let mut s = NOTHING;
+    for i in 0..w.len() {
+        let d = (b[i] - m) - r[i] / roots[i];
+        accumulate_product(&mut s, w[i] * d, d);
+    }
+    total(s)
+}
+
+/// `|x - y|` for vectors of one length.
+fn distance(x: &[f64], y: &[f64]) -> f64 {
+    if x.len() != y.len() {
+        return INFINITY;
+    }
+    f64_sqrt(distance_squared(&x, &y))
+}
+
+/// The least tolerance for a constant, 2^-40. The projection itself is not exact.
+const CONSTANT: f64 = 9.094947017729282e-13;
+
+pub fn holds_constant(q: &Matrix, roots: &[f64], tolerance: f64) -> Result<bool, Error> {
+    let coordinates = ml_matrix_product::multiply_transposed(&q, &roots)?;
+    let projection = ml_matrix_product::multiply_vector(&q, &coordinates)?;
+    let share = if tolerance > CONSTANT { tolerance } else { CONSTANT };
+    Ok(distance(&roots, &projection) <= share * norm(&roots))
+}
+
+/// The sums of squares in the units of the frame.
+#[derive(Copy)]
+struct Squares {
+    residual: f64,
+    total: f64,
+    explained: f64,
+}
+
+/// `b` and `w` are the response and the weights, `r` the weighted residuals.
+fn squares(b: &[f64], w: &[f64], roots: &[f64], r: &[f64], a: Account) -> Squares
+    requires b.len() == w.len() && r.len() == w.len() && roots.len() == w.len()
+{
+    let residual = sum_squares(&r);
+    let mut whole = 0.0;
+    if a.centred {
+        whole = spread(&b, &w);
+    } else {
+        let mut s = NOTHING;
+        for i in 0..w.len() {
+            accumulate_product(&mut s, w[i] * b[i], b[i]);
+        }
+        whole = total(s);
+    }
+    if a.penalized {
+        return Squares { residual: residual, total: whole, explained: whole - residual };
+    }
+    if a.centred && a.parameters <= 1.0 {
+        return Squares { residual: residual, total: whole, explained: 0.0 };
+    }
+    let m = if a.centred { mean(&b, &w) } else { 0.0 };
+    Squares { residual: residual, total: whole, explained: explained(&b, &r, &roots, &w, m) }
+}
+
+/// The share of the squares that the fit explains, from the smaller of the two parts so that
+/// neither a share near 0 nor one near 1 loses digits.
+fn share(q: Squares) -> f64 {
+    if q.explained < q.residual { q.explained / q.total } else { 1.0 - q.residual / q.total }
+}
+
+/// The statistics from the sums of squares. The true sums are those in `q` times `4^e`.
+fn assembled(q: Squares, e: i32, a: Account, s: &Solution, condition: f64) -> Statistics
+    requires -4000 <= e && e <= 4000
+{
+    let c = if a.centred { 1.0 } else { 0.0 };
+    let (n, k) = (a.observations, a.parameters);
+    let df = n - k;
+    let spare = if df > 0.0 { q.residual / df } else { NAN };
+    let f_df = k - c;
+    let ratio = (q.explained / f_df) / spare;
+    let size = ml_log::ln(TAU) + (ml_log::ln(q.residual / n) + (2 * e) as f64 * LN_2) + 1.0;
+    let likelihood = 0.5 * a.log_weights - 0.5 * n * size;
+    let adjusted = 1.0 - spare / (q.total / (n - c));
+    let tested = !a.penalized && q.residual > 0.0 && f_df > 0.0;
+    Statistics {
+        observations: n,
+        rank: s.choice.kept.len(),
+        residual_df: df,
+        centred: a.centred,
+        residual_squares: ldexp(q.residual, 2 * e),
+        total_squares: ldexp(q.total, 2 * e),
+        explained_squares: ldexp(q.explained, 2 * e),
+        variance: ldexp(spare, 2 * e),
+        deviation: ldexp(f64_sqrt(spare), e),
+        r_squared: if q.total > 0.0 { share(q) } else { NAN },
+        adjusted_r_squared: if q.total > 0.0 { adjusted } else { NAN },
+        f: if tested { ratio } else { NAN },
+        f_df: f_df,
+        log_likelihood: likelihood,
+        aic: 2.0 * (k + 1.0) - 2.0 * likelihood,
+        bic: ml_log::ln(n) * (k + 1.0) - 2.0 * likelihood,
+        perfect: s.perfect,
+        condition: condition,
+        weakest: s.choice.weakest,
+        strongest: s.choice.strongest,
+        steps: s.steps,
+        settled: s.settled,
+    }
+}
+
+pub fn statistics(f: &Frame, s: &Solution, a: Account) -> Result<Statistics, Error> {
+    let mut q = squares(&f.b, &f.weights, &f.roots, &s.residuals, a);
+    if s.perfect {
+        // The spread of a constant response is rounding too.
+        let size = 8.0 * EPSILON * norm(&f.roots) * largest_abs(&f.b);
+        q.total = if q.total > size * size { q.total } else { 0.0 };
+        q.explained = q.total;
+    }
+    let (e, g) = (f.response_exponent, f.weight_exponent);
+    if e < -1000 || e > 1000 || g < -1000 || g > 1000 {
+        return Err(Error::Limit);
+    }
+    Ok(assembled(q, e + g, a, &s, condition(&s.root.data, s.choice.kept.len(), &s.norms)))
+}

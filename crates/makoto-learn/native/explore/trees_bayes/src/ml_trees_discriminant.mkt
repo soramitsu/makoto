@@ -1,0 +1,497 @@
+use ml_cholesky::{factor, log_determinant, solve};
+use ml_log::ln;
+use ml_matrix::{assemble, from_vec, is_valid, row, zeros};
+use ml_matrix_gram::weighted_gram;
+use ml_matrix_triangular::lower;
+use ml_real::{INFINITY, NAN, TAU};
+use ml_sum::{Pair, accumulate, dot, sum_squares, total};
+use ml_trees_classes::{all_known, check, column_at, log_shares, members, table, weights_at};
+use ml_trees_fixed::{even_mean, even_sum};
+use ml_vec::{extend, filled, product, push, row_fits};
+
+pub fn discriminant_default() -> DiscriminantConfig {
+    DiscriminantConfig { pool: 1.0, shrinkage: 0.0, unbiased: true, tolerance: 1e-10 }
+}
+
+fn share_like(v: f64) -> bool {
+    v >= 0.0 && v <= 1.0
+}
+
+/// The deviations of some rows from `mean`, as a matrix.
+fn deviations(x: &Matrix, rows: &[usize], mean: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut d = zeros(rows.len(), x.cols)?;
+    if x.data.len() as u128 != (x.rows as u128) * (x.cols as u128) {
+        return Err(Error::Shape);
+    }
+    put_deviations(&x.data, x.cols, &rows, &mean, &mut d.data);
+    Ok(d)
+}
+
+fn put_deviations(x: &[f64], cols: usize, rows: &[usize], mean: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if cols == 0 {
+        return;
+    }
+    for at in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let i = at / cols;
+        let j = at % cols;
+        if i < rows.len() && j < mean.len() {
+            let from = (rows[i] as u128) * (cols as u128) + (j as u128);
+            if from < x.len() as u128 {
+                out[at] = x[from as usize] - mean[j];
+            }
+        }
+    }
+}
+
+/// The means of the columns in some rows.
+fn means(x: &Matrix, rows: &[usize], w: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..x.cols {
+        let v = column_at(&x, j, &rows)?;
+        push(&mut out, if rows.len() > 0 { even_mean(&v, &w)? } else { NAN })?;
+    }
+    Ok(out)
+}
+
+/// `out` plus `f` times `v`.
+fn add_scaled(out: &mut [f64], v: &[f64], f: f64)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < v.len() {
+            out[i] = out[i] + f * v[i];
+        }
+    }
+}
+
+/// Class `k` alone: the means, the sums of products of deviations, and the weight.
+struct Group {
+    mean: Vec<f64>,
+    scatter: Matrix,
+    weight: f64,
+}
+
+fn group(x: &Matrix, labels: &[usize], weights: &[f64], k: usize) -> Result<Group, Error>
+    uses alloc
+{
+    let rows = members(&labels, &weights, k)?;
+    let w = weights_at(&weights, &rows)?;
+    let mean = means(&x, &rows, &w)?;
+    let d = deviations(&x, &rows, &mean)?;
+    let scatter = weighted_gram(&d, &w)?;
+    Ok(Group { mean: mean, scatter: scatter, weight: even_sum(&w) })
+}
+
+/// The mean of the diagonal.
+fn mean_diagonal(c: &[f64], p: usize) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for at in 0..c.len() {
+        if p > 0 && at / p == at % p {
+            accumulate(&mut s, c[at]);
+        }
+    }
+    total(s) / (p as% f64)
+}
+
+/// `(1 - g) c + g t I`.
+fn shrink(c: &mut [f64], p: usize, g: f64)
+    ensures c.len() == old(c).len()
+{
+    if g == 0.0 || p == 0 {
+        return;
+    }
+    let t = mean_diagonal(&c, p);
+    for at in 0..c.len()
+        invariant c.len() == old(c).len()
+    {
+        let v = (1.0 - g) * c[at];
+        c[at] = if at / p == at % p { v + g * t } else { v };
+    }
+}
+
+/// Whether every column keeps more than the share `tolerance` of its variance.
+fn distinct(c: &Matrix, l: &Matrix, tolerance: f64) -> bool {
+    for j in 0..c.cols {
+        let d = ml_matrix::get(&l, j, j);
+        let v = ml_matrix::get(&c, j, j);
+        let left = match d {
+            Some(a) => a * a,
+            None => NAN,
+        };
+        let all = match v {
+            Some(a) => a,
+            None => NAN,
+        };
+        if !(left > tolerance * all) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `v[j] = 1 / sqrt(v[j])`.
+fn invert_roots(v: &mut [f64])
+    ensures v.len() == old(v).len()
+{
+    for j in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        v[j] = 1.0 / f64_sqrt(v[j]);
+    }
+}
+
+/// Whether more than rounding errors is left of every column. That each column keeps a share of its
+/// variance does not show this: what is left of a small difference of large columns is the rounding
+/// errors of the large ones. `small` is their size when all variances are 1.
+fn is_clear(c: &Matrix, small: f64) -> Result<bool, Error>
+    uses alloc
+{
+    let mut roots = ml_matrix::diagonal_of(&c)?;
+    invert_roots(&mut roots);
+    let mut ones = ml_matrix::copied(&c)?;
+    ml_matrix_columns::scale_columns(&mut ones, &roots)?;
+    ml_matrix_columns::scale_rows(&mut ones, &roots)?;
+    let f = ml_cholesky_pivoted::factor(&ones, small)?;
+    Ok(f.rank == c.cols)
+}
+
+/// The factor of `c`, a matrix from `rows` rows, or nothing when `c` is singular.
+fn factored(c: &Matrix, rows: usize, tolerance: f64) -> Result<Option<Matrix>, Error>
+    uses alloc
+{
+    match factor(&c) {
+        Ok(l) => {
+            if !distinct(&c, &l, tolerance) {
+                return Ok(None);
+            }
+            let rounding = ml_linalg::rank_tolerance(rows, c.cols);
+            let clear = is_clear(&c, if tolerance < rounding { tolerance } else { rounding })?;
+            Ok(if clear { Some(l) } else { None })
+        }
+        Err(e) => match e {
+            Error::Domain => Ok(None),
+            _ => Err(e),
+        },
+    }
+}
+
+/// The parts of a model that grow class by class.
+struct Parts {
+    covariance: Vec<f64>,
+    factor: Vec<f64>,
+    log_determinant: Vec<f64>,
+    singular: Vec<bool>,
+}
+
+fn add_part(parts: &mut Parts, c: &Matrix, rows: usize, used: bool, tolerance: f64) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let found = if used { factored(&c, rows, tolerance)? } else { None };
+    extend(&mut parts.covariance, &c.data)?;
+    match found {
+        Some(l) => {
+            extend(&mut parts.factor, &l.data)?;
+            push(&mut parts.log_determinant, log_determinant(&l)?)?;
+            push(&mut parts.singular, false)
+        }
+        None => {
+            let none = filled(c.data.len(), 0.0)?;
+            extend(&mut parts.factor, &none)?;
+            push(&mut parts.log_determinant, if used { -INFINITY } else { 0.0 })?;
+            push(&mut parts.singular, used)
+        }
+    }
+}
+
+/// `(1 - pool) S_k + pool S`, then shrunk. `s` and `all` hold sums of products.
+fn mixed(s: &Group, all: &[f64], all_divisor: f64, p: usize, config: &DiscriminantConfig) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+{
+    let mut c = zeros(p, p)?;
+    if config.pool < 1.0 {
+        let own = if config.unbiased { s.weight - 1.0 } else { s.weight };
+        let f = if own > 0.0 { (1.0 - config.pool) / own } else { NAN };
+        add_scaled(&mut c.data, &s.scatter.data, f);
+    }
+    if config.pool > 0.0 {
+        let f = if all_divisor > 0.0 { config.pool / all_divisor } else { NAN };
+        add_scaled(&mut c.data, &all, f);
+    }
+    shrink(&mut c.data, p, config.shrinkage);
+    Ok(c)
+}
+
+fn add_parts(
+    parts: &mut Parts,
+    groups: &[Group],
+    all: &[f64],
+    divisor: f64,
+    rows: usize,
+    p: usize,
+    config: &DiscriminantConfig,
+) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..groups.len() {
+        let c = mixed(&groups[k], &all, divisor, p, &config)?;
+        add_part(&mut parts, &c, rows, groups[k].weight > 0.0, config.tolerance)?;
+    }
+    Ok(())
+}
+
+pub fn fit_discriminant(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    config: &DiscriminantConfig,
+) -> Result<Discriminant, Error> {
+    check(&x, &labels, classes, &weights)?;
+    if !share_like(config.pool) || !share_like(config.shrinkage) || !share_like(config.tolerance) {
+        return Err(Error::Domain);
+    }
+    let p = x.cols;
+    let mut groups: Vec<Group> = vec_new();
+    let mut mean: Vec<f64> = vec_new();
+    let mut all = zeros(p, p)?;
+    let mut sizes: Vec<f64> = vec_new();
+    let mut present: usize = 0;
+    for k in 0..classes {
+        let g = group(&x, &labels, &weights, k)?;
+        extend(&mut mean, &g.mean)?;
+        if g.weight > 0.0 {
+            add_scaled(&mut all.data, &g.scatter.data, 1.0);
+            present = present +% 1;
+        }
+        push(&mut sizes, g.weight)?;
+        push(&mut groups, g)?;
+    }
+    let taken = if config.unbiased { present as% f64 } else { 0.0 };
+    let divisor = even_sum(&sizes) - taken;
+    let mut parts = Parts {
+        covariance: vec_new(),
+        factor: vec_new(),
+        log_determinant: vec_new(),
+        singular: vec_new(),
+    };
+    add_parts(&mut parts, &groups, &all.data, divisor, x.rows, p, &config)?;
+    finished(parts, mean, log_shares(&labels, classes, &weights)?, p, config.pool == 1.0)
+}
+
+fn finished(parts: Parts, mean: Vec<f64>, shares: Vec<f64>, p: usize, linear: bool) -> Result<
+    Discriminant,
+    Error,
+>
+    uses alloc
+{
+    let mut from = parts;
+    let classes = shares.len();
+    let Some(rows) = product(classes, p) else {
+        return Err(Error::Limit);
+    };
+    let covariance = mem_replace(&mut from.covariance, vec_new());
+    let factors = mem_replace(&mut from.factor, vec_new());
+    let logs = mem_replace(&mut from.log_determinant, vec_new());
+    let singular = mem_replace(&mut from.singular, vec_new());
+    let c = from_vec(covariance, rows, p)?;
+    let l = from_vec(factors, rows, p)?;
+    let m = from_vec(mean, classes, p)?;
+    Ok(
+        Discriminant {
+            log_share: shares,
+            mean: m,
+            covariance: c,
+            factor: l,
+            log_determinant: logs,
+            singular: singular,
+            linear: linear,
+        },
+    )
+}
+
+fn any(v: &[bool]) -> bool {
+    for i in 0..v.len() {
+        if v[i] {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rows `k p` to `k p + p` of a stack of square matrices.
+fn block(stack: &Matrix, k: usize, p: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let Some(size) = product(p, p) else {
+        return Err(Error::Limit);
+    };
+    let Some(from) = product(k, size) else {
+        return Err(Error::Limit);
+    };
+    if size > stack.data.len() || from > stack.data.len() - size {
+        return Err(Error::Shape);
+    }
+    extend(&mut out, &stack.data[from..from + size])?;
+    from_vec(out, p, p)
+}
+
+fn put_difference(x: &[f64], m: &[f64], z: &mut [f64])
+    ensures z.len() == old(z).len()
+{
+    for j in 0..z.len()
+        invariant z.len() == old(z).len()
+    {
+        if j < x.len() && j < m.len() {
+            z[j] = x[j] - m[j];
+        }
+    }
+}
+
+/// Column `k` of `out`: `base` less half the squared distance of each row from `mean`.
+fn put_class(
+    x: &[f64],
+    rows: usize,
+    p: usize,
+    mean: &[f64],
+    l: &[f64],
+    base: f64,
+    z: &mut [f64],
+    k: usize,
+    classes: usize,
+    out: &mut [f64],
+)
+    requires x.len() == rows * p && l.len() == p * p && z.len() == p
+    ensures out.len() == old(out).len()
+    ensures z.len() == old(z).len()
+{
+    for i in 0..rows
+        invariant out.len() == old(out).len()
+        invariant z.len() == p && z.len() == old(z).len()
+        invariant x.len() == rows * p && l.len() == p * p
+    {
+        proof {
+            row_fits(i as int, rows as int, p as int);
+        }
+        put_difference(&x[i * p..i * p + p], &mean, &mut z);
+        lower(&l, p, p, false, &mut z);
+        let at = (i as u128) * (classes as u128) + (k as u128);
+        if at < out.len() as u128 {
+            out[at as usize] = base - sum_squares(&z) / 2.0;
+        }
+    }
+}
+
+fn put_constant(out: &mut [f64], k: usize, classes: usize, v: f64)
+    ensures out.len() == old(out).len()
+{
+    for at in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if classes > 0 && at % classes == k {
+            out[at] = v;
+        }
+    }
+}
+
+pub fn discriminant_scores(m: &Discriminant, x: &Matrix) -> Result<Matrix, Error> {
+    let classes = m.log_share.len();
+    let p = x.cols;
+    if !is_valid(&x)
+        || m.mean.rows != classes
+        || m.mean.cols != p
+        || m.log_determinant.len() != classes {
+        return Err(Error::Shape);
+    }
+    if any(&m.singular) || !all_known(&x) {
+        return Err(Error::Domain);
+    }
+    let mut out = table(x.rows, classes)?;
+    put_scores(&m, &x, &mut out)?;
+    Ok(assemble(out, x.rows, classes))
+}
+
+fn put_scores(m: &Discriminant, x: &Matrix, out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    let p = x.cols;
+    let classes = m.log_share.len();
+    let constant = (p as% f64) * ln(TAU);
+    let mut z = filled(p, 0.0)?;
+    for k in 0..classes
+        invariant out.len() == old(out).len()
+        invariant classes == m.log_share.len()
+    {
+        if m.log_share[k] == -INFINITY || k >= m.log_determinant.len() {
+            put_constant(&mut out, k, classes, -INFINITY);
+        } else {
+            let l = block(&m.factor, k, p)?;
+            let mean = row(&m.mean, k)?;
+            let base = m.log_share[k] - (constant + m.log_determinant[k]) / 2.0;
+            score_class(&x, &mean, &l, base, &mut z, k, classes, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+fn score_class(
+    x: &Matrix,
+    mean: &[f64],
+    l: &Matrix,
+    base: f64,
+    z: &mut [f64],
+    k: usize,
+    classes: usize,
+    out: &mut [f64],
+) -> Result<(), Error>
+    ensures out.len() == old(out).len()
+    ensures z.len() == old(z).len()
+{
+    if !is_valid(&x) || !is_valid(&l) || l.rows != x.cols || l.cols != x.cols || z.len() != x.cols {
+        return Err(Error::Shape);
+    }
+    put_class(&x.data, x.rows, x.cols, &mean, &l.data, base, &mut z, k, classes, &mut out);
+    Ok(())
+}
+
+pub fn coefficients(m: &Discriminant) -> Result<Matrix, Error> {
+    if !m.linear || any(&m.singular) {
+        return Err(Error::Domain);
+    }
+    let p = m.mean.cols;
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..m.log_share.len() {
+        if m.log_share[k] == -INFINITY {
+            push(&mut out, -INFINITY)?;
+            let none = filled(p, 0.0)?;
+            extend(&mut out, &none)?;
+        } else {
+            let l = block(&m.factor, k, p)?;
+            let mean = row(&m.mean, k)?;
+            let a = solve(&l, &mean)?;
+            push(&mut out, m.log_share[k] - dot(&a, &mean) / 2.0)?;
+            extend(&mut out, &a)?;
+        }
+    }
+    if p == 0xffff_ffff_ffff_ffff {
+        return Err(Error::Limit);
+    }
+    from_vec(out, m.log_share.len(), p + 1)
+}

@@ -1,0 +1,401 @@
+// A transcription of the chrono 0.4.45 code behind the four entries:
+// format/scan.rs (number, nanosecond, char, colon_or_space, timezone_offset),
+// format/parse.rs (parse, parse_internal, parse_rfc3339,
+// parse_rfc3339_relaxed, FromStr for DateTime<FixedOffset>) and
+// format/parsed.rs (the setters, set_if_consistent, to_naive_date,
+// to_naive_time, to_naive_datetime_with_offset, to_datetime). The texts are
+// valid UTF-8, as in a &str.
+use std::hex::decode;
+use calendar::NS;
+use calendar::SECS_MIN;
+use calendar::SECS_MAX;
+use calendar::YEAR_MIN;
+use calendar::YEAR_MAX;
+use calendar::valid_date;
+use calendar::days_from_civil;
+use output::add;
+
+const OUT_OF_RANGE: usize = 1;
+const IMPOSSIBLE: usize = 2;
+const NOT_ENOUGH: usize = 3;
+const INVALID: usize = 4;
+const TOO_SHORT: usize = 5;
+const TOO_LONG: usize = 6;
+
+const YEAR: usize = 0;
+const MONTH: usize = 1;
+const DAY: usize = 2;
+const HALF: usize = 3;
+const HOUR: usize = 4;
+const MINUTE: usize = 5;
+const SECOND: usize = 6;
+const NANO: usize = 7;
+const OFFSET: usize = 8;
+
+// The byte after the end of a text.
+const END: usize = 256;
+// No position: the text was refused.
+const STOP: usize = usize::MAX;
+
+pub fn kind_texts() -> Vec<u8> {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b"~input is out of range~no possible date and time matching input~");
+    add(&mut out, b"input is not enough for unique date and time~input contains invalid characters~");
+    add(&mut out, b"premature end of input~trailing input~bad or unsupported format string~");
+    return out;
+}
+
+// Record the first error.
+fn refuse(z: &mut Parsed, kind: usize) -> usize {
+    if z.kind == 0 { z.kind = kind; }
+    STOP
+}
+
+fn at(s: &[u8], i: usize) -> usize {
+    if i < s.len() { s[i] as usize } else { END }
+}
+
+fn digit(c: usize) -> bool { c >= 48 && c <= 57 }
+
+// ---- format/scan.rs ----
+
+// The size of the char::is_whitespace character at a position, or 0.
+fn white(s: &[u8], i: usize) -> usize {
+    let a = at(&s, i);
+    if (a >= 9 && a <= 13) || a == 32 { return 1; }
+    if a < 0xc0 || a >= 0xf0 { return 0; }
+    let b = at(&s, i + 1) % 64;
+    if a < 0xe0 {
+        let two = (a - 0xc0) * 64 + b;
+        return if two == 0x85 || two == 0xa0 { 2 } else { 0 };
+    }
+    let c = (a - 0xe0) * 4096 + b * 64 + at(&s, i + 2) % 64;
+    if c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 {
+        return 3;
+    }
+    0
+}
+
+// trim_start, or colon_or_space.
+fn trim(s: &[u8], from: usize, colons: bool) -> usize {
+    let mut i = from;
+    let mut size: usize = 1;
+    while size > 0
+        decreases s.len() + size - i
+    {
+        size = white(&s, i);
+        if colons && at(&s, i) == 58 { size = 1; }
+        i += size;
+    }
+    i
+}
+
+// number. The value goes to z.number.
+fn number(z: &mut Parsed, s: &[u8], from: usize, least: usize, most: usize) -> usize {
+    let size = s.len() - from;
+    if size < least { return refuse(&mut z, TOO_SHORT); }
+    let end = if size < most { s.len() } else { from + most };
+    let mut n: i64 = 0;
+    for i in from..end {
+        let c = s[i];
+        if !digit(c as usize) {
+            if i - from < least { return refuse(&mut z, INVALID); }
+            z.number = n;
+            return i;
+        }
+        let d = (c - 48) as i64;
+        if n > (i64::MAX - d) / 10 { return refuse(&mut z, OUT_OF_RANGE); }
+        n = n * 10 + d;
+    }
+    z.number = n;
+    end
+}
+
+fn nanosecond(z: &mut Parsed, s: &[u8], from: usize) -> usize {
+    let mut i = number(&mut z, &s, from, 1, 9);
+    if i == STOP { return STOP; }
+    for k in i - from..9 { z.number = z.number * 10; }
+    while digit(at(&s, i))
+        decreases s.len() + 1 - i
+    {
+        i += 1;
+    }
+    i
+}
+
+// timezone_offset. Every caller allows U+2212 as the sign. The offset in
+// seconds goes to z.number.
+fn zone(z: &mut Parsed, s: &[u8], from: usize, one_colon: bool, zulu: bool, no_minutes: bool) -> usize {
+    let sign = at(&s, from);
+    if zulu && (sign == 90 || sign == 122) {
+        z.number = 0;
+        return from + 1;
+    }
+    if sign == END { return refuse(&mut z, TOO_SHORT); }
+    let mut i = from + 1;
+    if sign == 0xe2 && at(&s, from + 1) == 0x88 && at(&s, from + 2) == 0x92 { i = from + 3; }
+    else if sign != 43 && sign != 45 { return refuse(&mut z, INVALID); }
+    if s.len() - i < 2 { return refuse(&mut z, TOO_SHORT); }
+    let h1 = at(&s, i);
+    let h2 = at(&s, i + 1);
+    if !digit(h1) || !digit(h2) { return refuse(&mut z, INVALID); }
+    let hours = (h1 - 48) * 10 + h2 - 48;
+    i += 2;
+    if one_colon {
+        if i == s.len() { return refuse(&mut z, TOO_SHORT); }
+        if s[i] != 58 { return refuse(&mut z, INVALID); }
+        i += 1;
+    } else {
+        i = trim(&s, i, true);
+    }
+    let mut minutes: usize = 0;
+    if s.len() - i >= 2 {
+        let m1 = at(&s, i);
+        let m2 = at(&s, i + 1);
+        if !digit(m1) || !digit(m2) { return refuse(&mut z, INVALID); }
+        if m1 >= 54 { return refuse(&mut z, OUT_OF_RANGE); }
+        minutes = (m1 - 48) * 10 + m2 - 48;
+        i += 2;
+    } else if i < s.len() || !no_minutes {
+        return refuse(&mut z, TOO_SHORT);
+    }
+    let seconds = (hours * 3600 + minutes * 60) as i64;
+    z.number = if sign == 43 { seconds } else { 0 - seconds };
+    i
+}
+
+// ---- format/parsed.rs ----
+
+// A setter with set_if_consistent.
+fn set(z: &mut Parsed, field: usize, value: i64, low: i64, high: i64) {
+    if value < low || value > high {
+        let _ = refuse(&mut z, OUT_OF_RANGE);
+        return;
+    }
+    if z.known[field] && z.fields[field] != value {
+        let _ = refuse(&mut z, IMPOSSIBLE);
+        return;
+    }
+    z.known[field] = true;
+    z.fields[field] = value;
+}
+
+fn set_hour(z: &mut Parsed, value: i64) {
+    if value < 0 || value > 23 {
+        let _ = refuse(&mut z, OUT_OF_RANGE);
+        return;
+    }
+    set(&mut z, HALF, value / 12, 0, 1);
+    set(&mut z, HOUR, value % 12, 0, 11);
+}
+
+// NaiveDate::from_ymd_opt.
+fn check_date(z: &mut Parsed, year: i64, month: i64, day: i64) {
+    if year < YEAR_MIN || year > YEAR_MAX || !valid_date(year, month, day) { let _ = refuse(&mut z, OUT_OF_RANGE); }
+}
+
+// NaiveTime::from_hms_nano_opt.
+fn check_time(z: &mut Parsed, hour: i64, minute: i64, second: i64, nanos: i64) {
+    if hour >= 24 || minute >= 60 || second >= 60 || (nanos >= NS && second != 59) || nanos >= 2 * NS {
+        let _ = refuse(&mut z, OUT_OF_RANGE);
+    }
+}
+
+fn check_known(z: &mut Parsed, from: usize, end: usize) {
+    for field in from..end { if !z.known[field] { let _ = refuse(&mut z, NOT_ENOUGH); } }
+}
+
+fn refused(z: &Parsed) -> Reading { Reading { kind: z.kind, a: 0, b: 0, c: 0 } }
+
+fn to_date(z: &mut Parsed) -> Reading {
+    check_known(&mut z, YEAR, HALF);
+    if z.kind != 0 { return refused(&z); }
+    let year = z.fields[YEAR];
+    let month = z.fields[MONTH];
+    let day = z.fields[DAY];
+    check_date(&mut z, year, month, day);
+    if z.kind != 0 { return refused(&z); }
+    Reading { kind: 0, a: year, b: month, c: day }
+}
+
+// The errors come in the order of the date, the time and the offset.
+fn to_datetime(z: &mut Parsed) -> Reading {
+    check_known(&mut z, OFFSET, OFFSET + 1);
+    let date = to_date(&mut z);
+    check_known(&mut z, HALF, NANO);
+    if z.kind != 0 { return refused(&z); }
+    let hour = z.fields[HALF] * 12 + z.fields[HOUR];
+    let minute = z.fields[MINUTE];
+    let mut second = z.fields[SECOND];
+    let mut nanos = z.fields[NANO];
+    if second == 60 {
+        second = 59;
+        nanos += NS;
+    }
+    check_time(&mut z, hour, minute, second, nanos);
+    let offset = z.fields[OFFSET];
+    // FixedOffset::east_opt.
+    if offset <= -86400 || offset >= 86400 { let _ = refuse(&mut z, OUT_OF_RANGE); }
+    if z.kind != 0 { return refused(&z); }
+    let secs = days_from_civil(date.a, date.b, date.c) * 86400 + hour * 3600 + minute * 60 + second - offset;
+    // from_local_datetime.
+    if secs < SECS_MIN || secs > SECS_MAX {
+        let _ = refuse(&mut z, IMPOSSIBLE);
+        return refused(&z);
+    }
+    Reading { kind: 0, a: secs, b: nanos, c: offset / 60 }
+}
+
+// ---- format/parse.rs ----
+
+fn literal(z: &mut Parsed, s: &[u8], i: usize, wanted: &[u8]) -> usize {
+    if s.len() - i < wanted.len() { return refuse(&mut z, TOO_SHORT); }
+    for j in 0usize..wanted.len() { if s[i + j] != wanted[j] { return refuse(&mut z, INVALID); } }
+    i + wanted.len()
+}
+
+fn numeric(z: &mut Parsed, s: &[u8], from: usize, item: u8) -> usize {
+    let mut i = trim(&s, from, false);
+    let sign = at(&s, i);
+    if item == 89 && (sign == 43 || sign == 45) {
+        i = number(&mut z, &s, i + 1, 1, usize::MAX);
+        if sign == 45 { z.number = 0 - z.number; }
+    } else {
+        let width: usize = if item == 89 { 4 } else if item == 110 { 9 } else { 2 };
+        i = number(&mut z, &s, i, 1, width);
+    }
+    if i == STOP { return STOP; }
+    let value = z.number;
+    if item == 89 { set(&mut z, YEAR, value, -2147483648, 2147483647); }
+    else if item == 77 { set(&mut z, MONTH, value, 1, 12); }
+    else if item == 68 { set(&mut z, DAY, value, 1, 31); }
+    else if item == 104 { set_hour(&mut z, value); }
+    else if item == 109 { set(&mut z, MINUTE, value, 0, 59); }
+    else if item == 115 { set(&mut z, SECOND, value, 0, 60); }
+    else { set(&mut z, NANO, value, 0, 999999999); }
+    i
+}
+
+fn utc(s: &[u8], i: usize) -> bool {
+    (at(&s, i) == 85 || at(&s, i) == 117) && (at(&s, i + 1) == 84 || at(&s, i + 1) == 116) && (at(&s, i + 2) == 67 || at(&s, i + 2) == 99)
+}
+
+fn step(z: &mut Parsed, s: &[u8], from: usize, item: &[u8]) -> usize uses alloc {
+    let c = item[0];
+    if c == 76 {
+        let wanted = match decode(&item[1..item.len()]) {
+            Some(bytes) => bytes,
+            None => { return refuse(&mut z, 7); },
+        };
+        return literal(&mut z, &s, from, &wanted);
+    }
+    if c == 78 {
+        if at(&s, from) != 46 { return from; }
+        let end = nanosecond(&mut z, &s, from + 1);
+        if end == STOP { return STOP; }
+        let nanos = z.number;
+        set(&mut z, NANO, nanos, 0, 999999999);
+        return end;
+    }
+    if c == 84 {
+        let mark = at(&s, from);
+        if mark == END { return refuse(&mut z, TOO_SHORT); }
+        if mark != 84 && mark != 116 && mark != 32 { return refuse(&mut z, INVALID); }
+        return from + 1;
+    }
+    if c == 83 { return trim(&s, from, false); }
+    if c == 85 || c == 111 || c == 112 || c == 122 {
+        let start = trim(&s, from, false);
+        let mut end = start + 3;
+        if c == 85 && utc(&s, start) { z.number = 0; } else { end = zone(&mut z, &s, start, false, c != 111, c == 112); }
+        if end == STOP { return STOP; }
+        let offset = z.number;
+        set(&mut z, OFFSET, offset, -2147483648, 2147483647);
+        return end;
+    }
+    numeric(&mut z, &s, from, c)
+}
+
+pub fn parse(text: &[u8], items: &[u8]) -> Parsed {
+    let mut z = Parsed { kind: 0, known: [false; 9], fields: [0i64; 9], number: 0 };
+    let mut i: usize = 0;
+    let mut from: usize = 0;
+    for p in 0usize..items.len() + 1 {
+        if p == items.len() || items[p] == 32 {
+            if p > from { i = step(&mut z, &text, i, &items[from..p]); }
+            if z.kind != 0 { return z; }
+            from = p + 1;
+        }
+    }
+    if i < text.len() { let _ = refuse(&mut z, TOO_LONG); }
+    return z;
+}
+
+fn two(z: &mut Parsed, s: &[u8], i: usize) -> i64 {
+    let a = at(&s, i);
+    let b = at(&s, i + 1);
+    if !digit(a) || !digit(b) {
+        let _ = refuse(&mut z, INVALID);
+        return 0;
+    }
+    ((a - 48) * 10 + b - 48) as i64
+}
+
+fn expect(z: &mut Parsed, s: &[u8], i: usize, byte: usize) {
+    if at(&s, i) != byte { let _ = refuse(&mut z, INVALID); }
+}
+
+// parse_rfc3339, up to the last checks. The first error counts.
+fn strict(s: &[u8]) -> Reading {
+    let mut z = Parsed { kind: 0, known: [false; 9], fields: [0i64; 9], number: 0 };
+    if s.len() < 19 { return Reading { kind: TOO_SHORT, a: 0, b: 0, c: 0 }; }
+    let century = two(&mut z, &s, 0);
+    let year = century * 100 + two(&mut z, &s, 2);
+    expect(&mut z, &s, 4, 45);
+    let month = two(&mut z, &s, 5);
+    expect(&mut z, &s, 7, 45);
+    let day = two(&mut z, &s, 8);
+    check_date(&mut z, year, month, day);
+    if s[10] != 84 && s[10] != 116 && s[10] != 32 { let _ = refuse(&mut z, INVALID); }
+    let hour = two(&mut z, &s, 11);
+    expect(&mut z, &s, 13, 58);
+    let minute = two(&mut z, &s, 14);
+    expect(&mut z, &s, 16, 58);
+    let mut second = two(&mut z, &s, 17);
+    if z.kind != 0 { return refused(&z); }
+    let mut nanos: i64 = 0;
+    let mut i: usize = 19;
+    if at(&s, 19) == 46 {
+        i = nanosecond(&mut z, &s, 20);
+        nanos = z.number;
+    }
+    if second == 60 {
+        second = 59;
+        nanos += NS;
+    }
+    check_time(&mut z, hour, minute, second, nanos);
+    if z.kind != 0 { return refused(&z); }
+    i = zone(&mut z, &s, i, true, true, false);
+    let offset = z.number;
+    if i < s.len() { let _ = refuse(&mut z, TOO_LONG); }
+    if offset <= -86400 || offset >= 86400 { let _ = refuse(&mut z, OUT_OF_RANGE); }
+    if z.kind != 0 { return refused(&z); }
+    let secs = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset;
+    Reading { kind: 0, a: secs, b: nanos, c: offset / 60 }
+}
+
+pub fn read(text: &[u8], entry: usize) -> Reading {
+    if entry == STRICT { return strict(&text); }
+    if entry == RELAXED {
+        let mut z = parse(&text, b"Y S L2d M S L2d D T h S L3a m S L3a s N S U S");
+        // A time without a fraction has none to set.
+        z.known[NANO] = true;
+        return to_datetime(&mut z);
+    }
+    if entry == DATE {
+        let mut plain = parse(&text, b"Y L2d M L2d D");
+        return to_date(&mut plain);
+    }
+    let mut spaced = parse(&text, b"Y S L2d M S L2d D S");
+    to_date(&mut spaced)
+}

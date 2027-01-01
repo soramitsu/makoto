@@ -1,0 +1,117 @@
+use ml_arrange::{
+    columns_of,
+    falling,
+    opposite,
+    ordered_rows,
+    ordered_values,
+    raise,
+    settle,
+    triangle_exponent,
+};
+use ml_matrix::{copied, is_valid, zeros};
+use ml_tridiagonal::{diagonalize, reduce};
+use ml_unfold::turned_below;
+use ml_vec::filled;
+
+/// The rows of `z` in the order `order`, with the sign rule applied, as columns.
+fn settled(z: &[f64], n: usize, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+    requires z.len() == n * n && order.len() == n
+    ensures match result {
+        Ok(v) => shaped(v, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let mut rows = ordered_rows(&z, n, n, &order)?;
+    settle(&mut rows.data, n, n);
+    columns_of(&rows.data, n, n)
+}
+
+pub fn arranged(d: &[f64], z: &[f64], exponent: i32, progress: Progress) -> Result<Eigen, Error> {
+    let order = falling(&d)?;
+    let values = ordered_values(&d, &order, exponent)?;
+    let vectors = settled(&z, d.len(), &order)?;
+    Ok(
+        Eigen {
+            values: values,
+            vectors: vectors,
+            iterations: progress.sweeps,
+            converged: progress.converged,
+            off_diagonal: progress.off_diagonal,
+        },
+    )
+}
+
+/// Decompose the scaled matrix `a`. `d` receives the eigenvalues, and `z`, which has `n` rows,
+/// the eigenvectors in its rows when it has columns.
+fn solve(a: &mut [f64], n: usize, d: &mut [f64], z: &mut [f64], cols: usize) -> Result<
+    Progress,
+    Error,
+>
+    uses alloc
+    requires a.len() == n * n && n > 0 && d.len() == n && z.len() == n * cols
+    requires cols == 0 || cols == n
+    ensures d.len() == old(d).len()
+    ensures z.len() == old(z).len()
+{
+    let mut e = filled(n - 1, 0.0)?;
+    let mut taus = filled(n - 1, 0.0)?;
+    reduce(&mut a, n, &mut d, &mut e, &mut taus)?;
+    if cols == n {
+        turned_below(&a, n, &taus, &mut z)?;
+    }
+    diagonalize(&mut d, &mut e, &mut z, cols)
+}
+
+pub fn decompose(a: &Matrix) -> Result<Eigen, Error> {
+    if !is_valid(&a) || a.rows != a.cols {
+        return Err(Error::Shape);
+    }
+    let n = a.rows;
+    let mut z = zeros(n, n)?;
+    let mut d = filled(n, 0.0)?;
+    if n == 0 {
+        return arranged(&d, &z.data, 0, Progress { sweeps: 0, converged: true, off_diagonal: 0.0 });
+    }
+    let exponent = triangle_exponent(&a.data, n)?;
+    let mut work = copied(&a)?;
+    raise(&mut work.data, opposite(exponent));
+    let progress = solve(&mut work.data, n, &mut d, &mut z.data, n)?;
+    arranged(&d, &z.data, exponent, progress)
+}
+
+pub fn values(a: &Matrix) -> Result<Values, Error> {
+    if !is_valid(&a) || a.rows != a.cols {
+        return Err(Error::Shape);
+    }
+    let n = a.rows;
+    let mut d = filled(n, 0.0)?;
+    if n == 0 {
+        return arranged_values(&d, 0, Progress { sweeps: 0, converged: true, off_diagonal: 0.0 });
+    }
+    let exponent = triangle_exponent(&a.data, n)?;
+    let mut work = copied(&a)?;
+    raise(&mut work.data, opposite(exponent));
+    let mut none = filled(0, 0.0)?;
+    let progress = solve(&mut work.data, n, &mut d, &mut none, 0)?;
+    arranged_values(&d, exponent, progress)
+}
+
+fn arranged_values(d: &[f64], exponent: i32, progress: Progress) -> Result<Values, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.values.len() == d.len(),
+        Err(_) => true,
+    }
+{
+    let order = falling(&d)?;
+    let sorted = ordered_values(&d, &order, exponent)?;
+    Ok(
+        Values {
+            values: sorted,
+            iterations: progress.sweeps,
+            converged: progress.converged,
+            off_diagonal: progress.off_diagonal,
+        },
+    )
+}

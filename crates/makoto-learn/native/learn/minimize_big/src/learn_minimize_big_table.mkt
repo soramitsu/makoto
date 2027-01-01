@@ -1,0 +1,100 @@
+use learn_minimize_big_int::{digest, equal};
+use learn_minimize_big_shared::{add, lost, many};
+
+pub fn table() -> Table {
+    Table { keys: vec_new(), slots: vec_new() }
+}
+
+/// The first slot to look at, from the high bits of a product.
+fn bucket(key: u64, mask: usize) -> usize {
+    ((key *% 0x9e3779b97f4a7c15) >> 20) as usize & mask
+}
+
+pub fn lookup(t: &Table, rows: &[Observation], x: &[BigInt]) -> Option<usize> {
+    let n: usize = t.slots.len();
+    if n == 0 {
+        return None;
+    }
+    let key: u64 = digest(&x);
+    let mut s: usize = bucket(key, n - 1);
+    for _ in 0..n {
+        if s >= n {
+            s = 0;
+        }
+        let row: usize = t.slots[s];
+        if row == 0 {
+            return None;
+        }
+        let i: usize = row - 1;
+        if i < rows.len() && i < t.keys.len() && t.keys[i] == key && equal(&rows[i].input, &x) {
+            return Some(i);
+        }
+        s = s +% 1;
+    }
+    None
+}
+
+/// Put row number `row` into the first empty slot for its key.
+fn settle(slots: &mut [usize], key: u64, row: usize) -> bool {
+    let n: usize = slots.len();
+    if n == 0 {
+        return false;
+    }
+    let mut s: usize = bucket(key, n - 1);
+    for _ in 0..n
+        invariant slots.len() == n
+    {
+        if s >= n {
+            s = 0;
+        }
+        if slots[s] == 0 {
+            slots[s] = row;
+            return true;
+        }
+        s = s +% 1;
+    }
+    false
+}
+
+fn settle_all(slots: &mut [usize], keys: &[u64]) -> bool {
+    for i in 0..keys.len() {
+        let ok: bool = settle(&mut slots, keys[i], i +% 1);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn enter(t: &mut Table, x: &[BigInt]) -> Result<(), Halt> {
+    let key: u64 = digest(&x);
+    add(&mut t.keys, key)?;
+    let count: usize = t.keys.len();
+    if count > t.slots.len() / 2 {
+        if count > 0x1000000000000000 {
+            return Err(lost());
+        }
+        let size: usize = if t.slots.len() < 2 { 2 } else { count * 4 };
+        let mut wider = many(power(size), 0usize)?;
+        let all: bool = settle_all(&mut wider, &t.keys);
+        if !all {
+            return Err(lost());
+        }
+        t.slots = wider;
+        return Ok(());
+    }
+    let placed: bool = settle(&mut t.slots, key, count);
+    if placed { Ok(()) } else { Err(lost()) }
+}
+
+/// The least power of two that is at least `n`, for `n` up to 2^62.
+fn power(n: usize) -> usize {
+    let mut p: usize = 1;
+    for _ in 0..62u32 {
+        if p >= n {
+            break;
+        }
+        p = p *% 2;
+    }
+    p
+}

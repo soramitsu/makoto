@@ -1,0 +1,109 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_infer::{Options, Test};
+
+/// Requests and answers of the test programs of the inference packages.
+///
+/// A script writes requests to the standard input: a byte for the function and its arguments,
+/// every count, code and number in eight bytes, the highest first, and every list with its
+/// length before it. The program answers each request with a line of text.
+
+/// The bytes of all requests and the place of the next one.
+pub struct Input {
+    pub data: Vec<u8>,
+    pub at: usize,
+}
+
+/// Read the standard input to its end.
+pub fn read_input() -> Result<Input, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(i) => i.at == 0,
+        Err(_) => true,
+    };
+
+example read_input() == Ok(Input { data: [], at: 0 });
+example read_input() != Ok(Input { data: [65], at: 1 });
+
+/// Whether every byte was taken.
+pub fn at_end(i: &Input) -> bool
+    ensures result == (i.at >= i.data.len());
+
+example at_end(Input { data: [65], at: 1 }) == true;
+example at_end(Input { data: [65], at: 1 }) != false;
+
+/// The next byte, or 0 at the end.
+pub fn take_byte(i: &mut Input) -> usize
+    ensures result <= 255
+    ensures i.data.len() == old(i).data.len();
+
+example take_byte(Input { data: [65], at: 0 } => Input { data: [65], at: 1 }) == 65;
+example take_byte(Input { data: [65], at: 0 } => Input { data: [65], at: 1 }) != 256;
+
+/// The next eight bytes as a whole number.
+pub fn take_count(i: &mut Input) -> usize
+    ensures i.data.len() == old(i).data.len();
+
+example take_count(
+    Input { data: [0, 0, 0, 0, 0, 0, 0, 5], at: 0 } => Input {
+        data: [0, 0, 0, 0, 0, 0, 0, 5],
+        at: 8,
+    },
+) == 5;
+example take_count(Input { data: [5], at: 0 } => Input { data: [], at: 1 }) != 5;
+
+pub fn take_counts(i: &mut Input) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures i.data.len() == old(i).data.len();
+
+example take_counts(
+    Input { data: [0, 0, 0, 0, 0, 0, 0, 0], at: 0 } => Input {
+        data: [0, 0, 0, 0, 0, 0, 0, 0],
+        at: 8,
+    },
+) == Ok([]);
+example take_counts(Input { data: [5], at: 0 } => Input { data: [], at: 1 }) != Ok([]);
+
+/// The next eight bytes as the bits of a number.
+pub fn take_number(i: &mut Input) -> f64;
+
+pub fn take_numbers(i: &mut Input) -> Result<Vec<f64>, Error>
+    uses alloc;
+
+/// A byte each for the alternative (0 two-sided, 1 less, 2 greater), the method (0 automatic,
+/// 1 exact, 2 asymptotic) and the continuity correction, and the level and the null value.
+pub fn take_options(i: &mut Input) -> Options;
+
+/// Write a result as its fields in their order with a bar between them. A number is written as
+/// its bits, and a choice by its name. An error is one word.
+pub fn show_test(b: &mut Buffer, r: &Result<Test, Error>)
+    uses alloc;
+
+/// The name of an error.
+pub fn show_error(b: &mut Buffer, e: Error)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example show_error(
+    Buffer { data: [], full: false } => Buffer { data: [115, 104, 97, 112, 101], full: false },
+    Error::Shape,
+);
+example show_error(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Error::Shape,
+) forbids ();
+
+pub fn show_number(b: &mut Buffer, x: f64)
+    uses alloc;
+
+/// The bits of each number with a comma after it, or the error.
+pub fn show_numbers(b: &mut Buffer, r: &Result<Vec<f64>, Error>)
+    uses alloc;
+
+/// Print the text with a line break.
+pub fn print_line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+    ensures b.full ==> is_err(result);
+
+example print_line(Buffer { data: [65], full: false }) == Ok(());
+example print_line(Buffer { data: [65], full: true }) != Ok(());

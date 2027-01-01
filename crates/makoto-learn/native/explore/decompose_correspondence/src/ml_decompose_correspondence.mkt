@@ -1,0 +1,388 @@
+use ml_arrange::{opposite, raise, table_exponent};
+use ml_decompose_svd::{automatic, head};
+use ml_linalg::least;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_columns::{scale_columns, scale_rows};
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_real::power_of_two;
+use ml_sum::{Pair, accumulate, sum, sum_squares, total, two_product, two_sum};
+use ml_vec::{filled, row_fits};
+
+/// What counts as rounding for `ml_decompose_svd`, `2^-44`.
+const TOLERANCE: f64 = 5.684341886080802e-14;
+
+/// What rounding of the sums can change a difference by, relative to its terms, `2^-50`.
+const LEVEL: f64 = 8.881784197001252e-16;
+
+/// Whether every number is finite and not negative.
+fn countable(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if !(x[i] >= 0.0 && x[i] < ml_real::INFINITY) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The sum of each row, or `Error::Domain` when one is not positive.
+fn row_sums(m: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut sums = filled(m.rows, 0.0)?;
+    let positive = fill_sums(&m.data, m.rows, m.cols, &mut sums, false);
+    if !positive {
+        return Err(Error::Domain);
+    }
+    Ok(sums)
+}
+
+/// The sum of the squares of each row.
+fn row_squares(m: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut sums = filled(m.rows, 0.0)?;
+    fill_sums(&m.data, m.rows, m.cols, &mut sums, true);
+    Ok(sums)
+}
+
+/// Fill `out` with the sum of each row, of its squares if `squares`. False if one is not above 0.
+fn fill_sums(x: &[f64], rows: usize, cols: usize, out: &mut [f64], squares: bool) -> bool
+    requires x.len() == rows * cols
+    ensures out.len() == old(out).len()
+{
+    let mut positive = true;
+    if out.len() != rows {
+        return false;
+    }
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        out[i] = if squares {
+            sum_squares(&x[i * cols..i * cols + cols])
+        } else {
+            sum(&x[i * cols..i * cols + cols])
+        };
+        if !(out[i] > 0.0) {
+            positive = false;
+        }
+    }
+    positive
+}
+
+fn square_roots(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() {
+            out[i] = f64_sqrt(x[i]);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the numbers are whole and their sum `t` is so small that every partial sum is exact.
+fn exact_sums(x: &[f64], t: f64) -> bool {
+    if !(t < 9007199254740992.0) {
+        return false;
+    }
+    for i in 0..x.len() {
+        if x[i] != f64_floor(x[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `(t n_j - r c_j) / (t sqrt(r) sqrt(c_j))` for one row. A difference of at most `level` times
+/// `t n_j` counts as 0.
+fn residual_row(
+    counts: &[f64],
+    r: f64,
+    t: f64,
+    c: &[f64],
+    roots: &[f64],
+    level: f64,
+    out: &mut [f64],
+)
+    ensures out.len() == old(out).len()
+{
+    let n = counts.len();
+    if c.len() != n || roots.len() != n || out.len() != n {
+        return;
+    }
+    let scale = t * f64_sqrt(r);
+    for j in 0..n {
+        let p = two_product(t, counts[j]);
+        let q = two_product(r, c[j]);
+        let d = two_sum(p.hi, -q.hi);
+        let top = d.hi + (d.lo + (p.lo - q.lo));
+        let seen = f64_abs(top) > level * p.hi;
+        out[j] = if seen { top / (scale * roots[j]) } else { 0.0 };
+    }
+}
+
+fn residuals(
+    x: &[f64],
+    rows: usize,
+    cols: usize,
+    r: &[f64],
+    c: &[f64],
+    roots: &[f64],
+    t: f64,
+    level: f64,
+    out: &mut [f64],
+)
+    requires x.len() == rows * cols && out.len() == rows * cols && r.len() == rows
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        residual_row(
+            &x[i * cols..i * cols + cols],
+            r[i],
+            t,
+            &c,
+            &roots,
+            level,
+            &mut out[i * cols..i * cols + cols],
+        );
+    }
+}
+
+/// The table of standardized residuals.
+fn standardized(x: &Matrix, r: &[f64], c: &[f64], t: f64, level: f64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let roots = square_roots(&c)?;
+    let mut s = zeros(x.rows, x.cols)?;
+    if !is_valid(&x) || !is_valid(&s) || s.rows != x.rows || s.cols != x.cols {
+        return Err(Error::Shape);
+    }
+    if r.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    residuals(&x.data, x.rows, x.cols, &r, &c, &roots, t, level, &mut s.data);
+    Ok(s)
+}
+
+/// `out[i] = sums[i] / t`.
+fn shares(sums: &[f64], t: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(sums.len(), 0.0)?;
+    for i in 0..sums.len() {
+        if i < out.len() {
+            out[i] = sums[i] / t;
+        }
+    }
+    Ok(out)
+}
+
+/// One over the square root of each mass.
+fn stretches(masses: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(masses.len(), 0.0)?;
+    for i in 0..masses.len() {
+        if i < out.len() {
+            out[i] = 1.0 / f64_sqrt(masses[i]);
+        }
+    }
+    Ok(out)
+}
+
+fn square_all(x: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = x[i] * x[i];
+    }
+}
+
+/// One over each number, and 0 for 0.
+fn inverses(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() && x[i] > 0.0 {
+            out[i] = 1.0 / x[i];
+        }
+    }
+    Ok(out)
+}
+
+fn side(z: &Matrix, values: &[f64], masses: Vec<f64>, inertias: Vec<f64>) -> Result<Side, Error>
+    uses alloc
+{
+    let stretch = stretches(&masses)?;
+    let mut standard = copied(&z)?;
+    scale_rows(&mut standard, &stretch)?;
+    let mut principal = copied(&standard)?;
+    scale_columns(&mut principal, &values)?;
+    let mut contributions = copied(&z)?;
+    square_all(&mut contributions.data);
+    let mut cosines = copied(&z)?;
+    scale_columns(&mut cosines, &values)?;
+    square_all(&mut cosines.data);
+    let inverse = inverses(&inertias)?;
+    scale_rows(&mut cosines, &inverse)?;
+    Ok(
+        Side {
+            masses: masses,
+            inertias: inertias,
+            standard: standard,
+            principal: principal,
+            contributions: contributions,
+            cosines: cosines,
+        },
+    )
+}
+
+/// The squares of the values, their shares of `all` and the running sums of the shares.
+fn describe(values: &[f64], all: f64, squares: &mut [f64], ratios: &mut [f64], running: &mut [f64])
+    ensures squares.len() == old(squares).len()
+    ensures ratios.len() == old(ratios).len()
+    ensures running.len() == old(running).len()
+{
+    let n = values.len();
+    if squares.len() != n || ratios.len() != n || running.len() != n {
+        return;
+    }
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for k in 0..n {
+        squares[k] = values[k] * values[k];
+        ratios[k] = squares[k] / all;
+        accumulate(&mut s, squares[k]);
+        let share = total(s) / all;
+        running[k] = if share > 1.0 { 1.0 } else { share };
+    }
+}
+
+/// The largest number of axes: one less than the smaller side.
+fn most_axes(rows: usize, cols: usize) -> usize {
+    let small = least(rows, cols);
+    if small > 0 { small - 1 } else { 0 }
+}
+
+fn analysed(table: &Matrix, axes: usize) -> Result<Correspondence, Error>
+    uses alloc
+{
+    // The sums of a table whose largest element is about 1 cannot overflow in the products.
+    let exponent = table_exponent(&table.data)?;
+    let mut x = copied(&table)?;
+    raise(&mut x.data, opposite(exponent));
+    let r = row_sums(&x)?;
+    let turned = transposed(&x)?;
+    let c = row_sums(&turned)?;
+    let t = sum(&r);
+    let whole = t * power_of_two(exponent);
+    let level = if exact_sums(&table.data, whole) { 0.0 } else { LEVEL };
+    let s = standardized(&x, &r, &c, t, level)?;
+    let other = transposed(&s)?;
+    let row_parts = row_squares(&s)?;
+    let column_parts = row_squares(&other)?;
+    let all = sum(&row_parts);
+    let f = automatic(&s, TOLERANCE)?;
+    let rank = least(f.values.len(), most_axes(x.rows, x.cols));
+    let count = if axes == 0 { rank } else { least(axes, rank) };
+    if count > f.values.len() {
+        return Err(Error::Shape);
+    }
+    let values = head(&f.values, count)?;
+    let u = block(&f.u, 0, 0, x.rows, count)?;
+    let v = block(&f.v, 0, 0, x.cols, count)?;
+    let row_masses = shares(&r, t)?;
+    let column_masses = shares(&c, t)?;
+    let rows = side(&u, &values, row_masses, row_parts)?;
+    let columns = side(&v, &values, column_masses, column_parts)?;
+    let mut inertias = filled(count, 0.0)?;
+    let mut ratios = filled(count, 0.0)?;
+    let mut running = filled(count, 0.0)?;
+    describe(&values, all, &mut inertias, &mut ratios, &mut running);
+    Ok(
+        Correspondence {
+            total: whole,
+            values: values,
+            inertias: inertias,
+            ratios: ratios,
+            running: running,
+            total_inertia: all,
+            chi_squared: whole * all,
+            rows: rows,
+            columns: columns,
+            rank: rank,
+            iterations: f.iterations,
+            converged: f.converged,
+        },
+    )
+}
+
+fn fits(m: &Matrix, n: usize, k: usize) -> bool
+    ensures result ==> shaped(m, n as int, k as int)
+{
+    is_valid(&m) && m.rows == n && m.cols == k
+}
+
+fn side_fits(s: &Side, n: usize, k: usize) -> bool
+    ensures result ==> side_of(s, n as int, k as int)
+{
+    s.masses.len() == n
+        && s.inertias.len() == n
+        && fits(&s.standard, n, k)
+        && fits(&s.principal, n, k)
+        && fits(&s.contributions, n, k)
+        && fits(&s.cosines, n, k)
+}
+
+pub fn fit(table: &Matrix, axes: usize) -> Result<Correspondence, Error> {
+    if !is_valid(&table) {
+        return Err(Error::Shape);
+    }
+    if table.rows == 0 || table.cols == 0 || !countable(&table.data) {
+        return Err(Error::Domain);
+    }
+    let c = analysed(&table, axes)?;
+    let k = c.values.len();
+    if !side_fits(&c.rows, table.rows, k) || !side_fits(&c.columns, table.cols, k) {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+/// The profile of each row of `more` times the standard coordinates of the other side.
+fn projected(more: &Matrix, standard: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    if !countable(&more.data) {
+        return Err(Error::Domain);
+    }
+    let sums = row_sums(&more)?;
+    let mut y = multiply(&more, &standard)?;
+    let inverse = inverses(&sums)?;
+    scale_rows(&mut y, &inverse)?;
+    Ok(y)
+}
+
+pub fn project_rows(c: &Correspondence, more: &Matrix) -> Result<Matrix, Error> {
+    projected(&more, &c.columns.standard)
+}
+
+pub fn project_columns(c: &Correspondence, more: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&more) {
+        return Err(Error::Shape);
+    }
+    let turned = transposed(&more)?;
+    projected(&turned, &c.rows.standard)
+}

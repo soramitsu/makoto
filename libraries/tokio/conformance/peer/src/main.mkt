@@ -1,0 +1,181 @@
+// The clients and the cases for tokio's conformance programs. It uses only
+// the standard library and connects only to 127.0.0.1.
+//
+//   tokio_peer port
+//       print a free loopback port
+//   tokio_peer echo PORT WAVES
+//       run waves of 64 clients at once against the echo server on PORT, or
+//       only count their bytes when PORT is 0
+//   tokio_peer names WEBPKI CERTIFICATES SEED CASES RECORDS ANSWERS
+//       write the records for the names harness to the new file RECORDS and
+//       one line for each to the new file ANSWERS. WEBPKI is the table
+//       webpki.txt. The directory CERTIFICATES holds NAME.der and NAME.dns,
+//       which has the line SAN and the DNS names when there is an extension.
+//   tokio_peer reqwest DIRECTORY
+//       write the name cases of reqwest's conformance run to new files there
+//
+// The random cases are drawn as Python's random.Random draws them.
+mod clients;
+mod corpus;
+mod der;
+mod names;
+mod random;
+mod reqwest;
+use corpus::Corpus;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+/// A decimal argument up to `most`.
+fn count(i: usize, most: u64) -> Option<u64> uses env, alloc {
+    let text = path_argument(i)?;
+    let n = canonical_u64(&text)?;
+    if n > most { return None; }
+    Some(n)
+}
+
+/// The file DIRECTORY/NAME.SUFFIX.
+fn file(directory: &[u8], name: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    der::append(&mut path, &directory);
+    der::append(&mut path, b"/");
+    der::append(&mut path, &name);
+    der::append(&mut path, &suffix);
+    match std::fs::read(&path, 65536) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+/// Write the cases and return their number, or nothing when an argument or
+/// a file is bad.
+fn names() -> Option<u64> uses env, fs, alloc {
+    let rows = read_argument(2, 65536)?;
+    let certificates = path_argument(3)?;
+    let key = count(4, 4294967295)?;
+    let cases = count(5, 1000000)? as usize;
+    let records = path_argument(6)?;
+    let answers = path_argument(7)?;
+    let mut c = Corpus { records: vec_new(), answers: vec_new(), count: 0 };
+    let known = corpus::table(&mut c, &rows)?;
+    let mut r = random::random(key as u32);
+    corpus::without_certificates(&mut c, &mut r, cases);
+    let labels = b"cn-only dns-localhost ip-only wild partial upper email-and-dns critical uri-and-dns underscore wild-short trailing-dot many match-then-more more-then-match ";
+    let mut at = 0usize;
+    while at < labels.len()
+        decreases labels.len() - at
+    {
+        let end = std::bytes::find(&labels, b" ", at);
+        let der = file(&certificates, &labels[at..end], b".der")?;
+        let dns = file(&certificates, &labels[at..end], b".dns")?;
+        let listed = std::bytes::starts_with(&dns, b"SAN\n");
+        let from = if listed { 4usize } else { 0usize };
+        corpus::certificate(&mut c, &mut r, cases, &labels[at..end], &der, listed, &dns[from..dns.len()]);
+        at = end + 1;
+    }
+    let localhost = file(&certificates, b"dns-localhost", b".der")?;
+    corpus::final_dot(&mut c, &localhost);
+    let after = file(&certificates, b"match-then-more", b".der")?;
+    corpus::malformed_entry(&mut c, &after, true);
+    let before = file(&certificates, b"more-then-match", b".der")?;
+    corpus::malformed_entry(&mut c, &before, false);
+    corpus::final_dot_host(&mut c);
+    let first = std::fs::write_new(&records, &c.records);
+    let second = std::fs::write_new(&answers, &c.answers);
+    if first != Ok(()) || second != Ok(()) { return None; }
+    Some(c.count)
+}
+
+fn save(directory: &[u8], name: &[u8], data: &[u8]) -> bool uses fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    der::append(&mut path, &directory);
+    der::append(&mut path, b"/");
+    der::append(&mut path, &name);
+    let done = std::fs::write_new(&path, &data);
+    done == Ok(())
+}
+
+/// Write the files `pairs`, `long`, their answers, `labelled`, `synthetic`
+/// and the certificates that `synthetic` names.
+fn reqwest_names() -> Option<bool> uses io, env, fs, alloc {
+    let directory = path_argument(2)?;
+    let short = reqwest::short(20000);
+    let a = save(&directory, b"pairs", &short.names);
+    let b = save(&directory, b"pairs.want", &short.answers);
+    let long = reqwest::long(60000);
+    let c = save(&directory, b"long", &long.names);
+    let d = save(&directory, b"long.want", &long.answers);
+    let mut labelled = reqwest::cases();
+    reqwest::labelled(&mut labelled);
+    let e = save(&directory, b"labelled", &labelled.rows);
+    let mut synthetic = reqwest::cases();
+    reqwest::synthetic(&mut synthetic);
+    let f = save(&directory, b"synthetic", &synthetic.rows);
+    if !(a && b && c && d && e && f) { return None; }
+    let mut from = 0usize;
+    for i in 0usize..synthetic.ends.len() {
+        let end = synthetic.ends[i] as usize;
+        let mut name: Vec<u8> = vec_new();
+        der::append(&mut name, b"s");
+        let numbered = std::bytes::append_decimal(&mut name, i as u64);
+        assert numbered;
+        der::append(&mut name, b".der");
+        let saved = save(&directory, &name, &synthetic.blobs[from..end]);
+        if !saved { return None; }
+        from = end;
+    }
+    let wrong = labelled.wrong + synthetic.wrong;
+    if wrong > 0 {
+        print_uint(wrong);
+        print_str(" labels differ from the reference\n");
+    }
+    Some(wrong == 0)
+}
+
+fn echo() -> Option<bool> uses io, env, alloc, net, time {
+    let port = count(2, 65535)?;
+    let number = count(3, 1000)?;
+    let good = clients::waves(port as u16, number as usize);
+    Some(good)
+}
+
+fn free_port() -> Option<bool> uses io, net {
+    let h = os_listen(b"127.0.0.1", 9, 0, 1);
+    if h < 0 { return None; }
+    let port = os_local_port(h);
+    let closed = os_net_close(h);
+    if port <= 0 { return None; }
+    print_int(port);
+    println();
+    Some(true)
+}
+
+fn run() -> Option<bool> uses io, env, fs, alloc, net, time {
+    let command = path_argument(1)?;
+    let asking = std::bytes::equal(&command, b"port");
+    if asking { return free_port(); }
+    let echoing = std::bytes::equal(&command, b"echo");
+    if echoing { return echo(); }
+    let pairing = std::bytes::equal(&command, b"reqwest");
+    if pairing { return reqwest_names(); }
+    let naming = std::bytes::equal(&command, b"names");
+    if !naming { return None; }
+    let cases = names()?;
+    print_uint(cases);
+    print_str(" name cases\n");
+    Some(true)
+}
+
+fn main() -> u8 uses io, env, fs, alloc, net, time {
+    let done = run();
+    match done {
+        Some(good) => { return if good { 0 } else { 1 }; }
+        None => {}
+    }
+    print_str("usage: tokio_peer port\n");
+    print_str("       tokio_peer echo PORT WAVES\n");
+    print_str("       tokio_peer names WEBPKI CERTIFICATES SEED CASES RECORDS ANSWERS\n");
+    print_str("       tokio_peer reqwest DIRECTORY\n");
+    print_str("Every input file must exist, and the files to write must not.\n");
+    2
+}

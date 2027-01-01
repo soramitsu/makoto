@@ -1,0 +1,130 @@
+use ml_stats_sums::ZERO;
+use ml_sum::{pair_add, pair_mul};
+use ml_vec::filled;
+
+fn at(x: &[Pair], i: usize) -> Pair {
+    if i < x.len() { x[i] } else { ZERO }
+}
+
+fn raise(x: &mut [Pair], i: usize, p: Pair)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = pair_add(x[i], p);
+    }
+}
+
+/// The least power of 2 that is at least `n`, or 0 when there is none.
+fn width_for(n: usize) -> usize {
+    let mut width: usize = 1;
+    for _k in 0..62 {
+        if width >= n {
+            return width;
+        }
+        width = width *% 2;
+    }
+    0
+}
+
+fn add_up(amounts: &[Pair], width: usize, out: &mut [Pair])
+    requires width >= 1
+    ensures out.len() == old(out).len()
+{
+    for k in 0..amounts.len()
+        invariant out.len() == old(out).len()
+    {
+        raise(&mut out, width +% k, amounts[k]);
+    }
+    for back in 1..width
+        invariant out.len() == old(out).len()
+    {
+        let node = width - back;
+        let both = pair_add(at(&out, node *% 2), at(&out, node *% 2 +% 1));
+        raise(&mut out, node, both);
+    }
+}
+
+pub fn ranges(amounts: &[Pair]) -> Result<Ranges, Error> {
+    let width = width_for(amounts.len());
+    if width == 0 || width > usize::MAX / 2 {
+        return Err(Error::Limit);
+    }
+    let mut sums = filled(2 * width, ZERO)?;
+    add_up(&amounts, width, &mut sums);
+    Ok(
+        Ranges {
+            width: width,
+            amounts: sums,
+            squares: filled(2 * width, ZERO)?,
+            firsts: filled(2 * width, ZERO)?,
+            seconds: filled(2 * width, ZERO)?,
+        },
+    )
+}
+
+/// A node with `size` leaves.
+#[derive(Copy)]
+struct Node {
+    node: usize,
+    size: usize,
+}
+
+/// The largest node that begins where `x` does and has at most `room` leaves.
+fn fitted(x: Node, room: usize) -> Node {
+    let mut n = x;
+    for _k in 0..64 {
+        if n.node % 2 != 0 || n.node < 2 || n.size > room / 2 {
+            break;
+        }
+        n = Node { node: n.node / 2, size: n.size *% 2 };
+    }
+    for _k in 0..64 {
+        if n.size <= room {
+            break;
+        }
+        n = Node { node: n.node *% 2, size: n.size / 2 };
+    }
+    n
+}
+
+pub fn put_row(r: &mut Ranges, from: usize, end: usize, square: Pair) -> Pair {
+    let mut rise = ZERO;
+    let mut x = Node { node: r.width +% from, size: 1 };
+    let mut place = from;
+    // A range has at most two nodes at each height.
+    for _k in 0..128 {
+        if place >= end {
+            break;
+        }
+        x = fitted(x, end - place);
+        let first = pair_mul(square, rise);
+        raise(&mut r.squares, x.node, square);
+        raise(&mut r.firsts, x.node, first);
+        raise(&mut r.seconds, x.node, pair_mul(first, rise));
+        rise = pair_add(rise, at(&r.amounts, x.node));
+        place = place +% x.size;
+        x = Node { node: x.node +% 1, size: x.size };
+    }
+    rise
+}
+
+pub fn sum_after(r: &Ranges, k: usize) -> Pair {
+    let mut node = r.width +% k;
+    // The rise from the first step of the node to `k`.
+    let mut rise = at(&r.amounts, node);
+    let mut sum = ZERO;
+    for _k in 0..64 {
+        // v (a + rise)^2 = v a^2 + rise (2 v a + rise v)
+        let first = at(&r.firsts, node);
+        let inner = pair_add(pair_add(first, first), pair_mul(rise, at(&r.squares, node)));
+        sum = pair_add(sum, pair_add(at(&r.seconds, node), pair_mul(rise, inner)));
+        if node < 2 {
+            break;
+        }
+        if node % 2 == 1 {
+            rise = pair_add(at(&r.amounts, node - 1), rise);
+        }
+        node = node / 2;
+    }
+    sum
+}

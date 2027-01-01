@@ -1,0 +1,155 @@
+use ml_buffer::Buffer;
+use ml_explore_profile::Facts;
+use ml_explore_summary::Summary;
+use ml_explore_values::levels;
+use ml_table::Column;
+use ml_texts::span;
+
+pub fn put_role(b: &mut Buffer, r: Role) {
+    match r {
+        Role::Empty => b.text("empty"),
+        Role::Constant => b.text("constant"),
+        Role::Number => b.text("number"),
+        Role::Date => b.text("date"),
+        Role::Category => b.text("category"),
+        Role::Identifier => b.text("identifier"),
+        Role::Text => b.text("text"),
+    }
+}
+
+pub fn put_cells(b: &mut Buffer, k: Kind) {
+    match k {
+        Kind::Real => b.text("real"),
+        Kind::Integer => b.text("integer"),
+        Kind::Boolean => b.text("boolean"),
+        Kind::Category => b.text("category"),
+        Kind::Text => b.text("text"),
+    }
+}
+
+pub fn columns(j: &mut Json, t: &Table, s: &Survey, notes: &[Notes]) -> Result<(), Error> {
+    j.name("columns");
+    j.array();
+    for c in 0..t.columns.len() {
+        if c < s.profile.facts.len() && c < s.summaries.len() {
+            let f = s.profile.facts[c];
+            j.object();
+            j.text_of("name", &t.columns[c].name);
+            let mut kind = Buffer::new();
+            put_cells(&mut kind, f.kind);
+            j.text_of("cells", &kind.data);
+            let mut role = Buffer::new();
+            put_role(&mut role, f.role);
+            j.text_of("role", &role.data);
+            j.whole_of("present", f.present);
+            j.whole_of("missing", f.missing);
+            j.whole_of("different", f.distinct);
+            j.whole_of("most_common", f.heaviest);
+            marks(&mut j, &f);
+            if c < notes.len() {
+                noted(&mut j, notes[c]);
+            }
+            if s.summaries[c].used > 0 {
+                summary(&mut j, &s.summaries[c]);
+            }
+            if f.role == Role::Category {
+                named_levels(&mut j, &t.columns[c], &s)?;
+            }
+            j.close();
+        }
+    }
+    j.close();
+    Ok(())
+}
+
+/// What a column looks like.
+fn marks(j: &mut Json, f: &Facts)
+    uses alloc
+{
+    if f.given {
+        j.flag_of("role_given", true);
+    }
+    if f.infinite > 0 {
+        j.whole_of("infinite", f.infinite);
+    }
+    if f.coded {
+        j.flag_of("may_be_codes", true);
+    }
+    if f.counter {
+        j.flag_of("counts_the_rows", true);
+    }
+    if f.days {
+        j.flag_of("may_be_days", true);
+    }
+    if f.years {
+        j.flag_of("may_be_years", true);
+    }
+}
+
+/// What the reader saw in the cells, when they were not all of one kind.
+fn noted(j: &mut Json, n: Notes)
+    uses alloc
+{
+    if n.words == 0 && n.codes == 0 && n.invalid == 0 && !n.renamed {
+        return;
+    }
+    j.name("read");
+    j.object();
+    j.whole_of("numbers", n.numbers);
+    j.whole_of("codes", n.codes);
+    j.whole_of("words", n.words);
+    j.whole_of("not_utf8", n.invalid);
+    j.flag_of("name_changed", n.renamed);
+    j.close();
+}
+
+fn summary(j: &mut Json, v: &Summary)
+    uses alloc
+{
+    j.name("summary");
+    j.object();
+    j.whole_of("values", v.used);
+    j.real_of("mean", v.mean);
+    j.real_of("deviation", v.deviation);
+    j.real_of("skewness", v.skewness);
+    j.real_of("kurtosis", v.kurtosis);
+    j.real_of("least", v.least);
+    j.real_of("quantile_05", v.twentieth);
+    j.real_of("quantile_25", v.lower);
+    j.real_of("median", v.median);
+    j.real_of("quantile_75", v.upper);
+    j.real_of("quantile_95", v.last_twentieth);
+    j.real_of("greatest", v.greatest);
+    j.real_of("robust_deviation", v.robust);
+    j.real_of("trimmed_mean", v.trimmed);
+    j.whole_of("zeros", v.zeros);
+    j.whole_of("negative", v.negative);
+    j.whole_of("outside", v.outside);
+    j.whole_of("far", v.far);
+    if v.far_value == v.far_value {
+        j.real_of("far_value", v.far_value);
+    }
+    j.close();
+}
+
+/// The levels of a category in the whole table, at most 50 of them.
+fn named_levels(j: &mut Json, c: &Column, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    let all = ml_explore_values::sampled(c.valid.len(), c.valid.len(), 0)?;
+    let l = levels(&c, &all, 50, 1)?;
+    j.whole_of("gathered", l.gathered);
+    j.name("levels");
+    j.array();
+    for k in 0..l.counts.len() {
+        let x = span(&l.names, k);
+        if x.start <= x.end && x.end <= l.names.bytes.len() {
+            j.object();
+            j.text_of("name", &l.names.bytes[x.start..x.end]);
+            j.whole_of("rows", l.counts[k]);
+            j.close();
+        }
+    }
+    j.close();
+    Ok(())
+}

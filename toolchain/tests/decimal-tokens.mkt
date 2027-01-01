@@ -1,0 +1,45 @@
+mod lex;
+mod number;
+use lex::end;
+use lex::numeric_end;
+use number::decimal_body_end;
+use number::number_type;
+use number::big_literal;
+
+fn span(s: &[u8], p: usize, dot: bool, stop: usize, body: usize) -> bool {
+    return numeric_end(&s, p, dot) == stop && decimal_body_end(&s, p, dot) == body;
+}
+
+fn bad(s: &[u8]) -> bool {
+    return span(&s, 0, false, 0, 0);
+}
+
+fn main() -> u8 {
+    if !span(b"1.5", 0, false, 3, 3) || !span(b"0.1f64", 0, false, 6, 3) { return 1; }
+    if !span(b"007.50", 0, false, 6, 6) || !span(b"-2f64", 1, false, 5, 2) { return 2; }
+    if !span(b"1_000.000_1", 0, false, 11, 11) || !span(b"1e1_0", 0, false, 5, 5) { return 3; }
+    if !span(b"2.5E+3-1", 0, false, 6, 6) || !span(b"1.5e-3f64", 0, false, 9, 6) { return 4; }
+    if !span(b"5e-324", 0, false, 6, 6) || !span(b"1e400", 0, false, 5, 5) { return 5; }
+    if !span(b"1..2", 0, false, 1, 0) || !span(b"1..=2", 0, false, 1, 0) { return 6; }
+    if !span(b"1.5..2.5", 0, false, 3, 3) || !span(b"1.5..2.5", 5, false, 8, 8) { return 7; }
+    if !span(b"1.", 0, false, 1, 0) || !span(b"1.e5", 0, false, 1, 0) || !bad(b".5") { return 8; }
+    if !span(b"1._5", 0, false, 1, 0) || !span(b"1.len()", 0, false, 1, 0) { return 9; }
+    if !span(b"1.5.len", 0, false, 3, 3) || !span(b"t.0.1", 2, true, 3, 0) { return 10; }
+    if !span(b"t.0e3", 2, true, 0, 0) || !span(b"t.0f64", 2, true, 0, 0) { return 11; }
+    if !span(b"1.5-3", 0, false, 3, 3) || !span(b"1e5-3", 0, false, 3, 3) { return 12; }
+    if !span(b"0x1e-3", 0, false, 4, 0) || !span(b"0x1f64", 0, false, 6, 0) { return 13; }
+    if !span(b"7usize-3", 0, false, 6, 0) || !span(b"0xFBBigInt", 0, false, 10, 0) { return 14; }
+    if !bad(b"1e") || !bad(b"1e-x") || !bad(b"1.5E+") || !bad(b"1.5e") { return 15; }
+    if !bad(b"1.5_") || !bad(b"1_.5") || !bad(b"1.5__0") || !bad(b"1_e5") { return 16; }
+    if !bad(b"1e_5") || !bad(b"1e5_") || !bad(b"1e+_5") || !bad(b"1e1__1") { return 17; }
+    if !bad(b"1e5u8") || !bad(b"1.5u8") || !bad(b"1.5x") || !bad(b"1else") { return 18; }
+    if !bad(b"1_f64") || !bad(b"1.5_f64") || !bad(b"1f64a") || !bad(b"1f32") { return 19; }
+    if !bad(b"0b1f64") || !bad(b"0o7f64") || !bad(b"1.0xA") || !bad(b"1e0xF") { return 20; }
+    if !bad(b"") || !bad(b"-1.5") || !span(b"1", 9, false, 0, 0) { return 21; }
+    if !span(b" -1.5f64;", 2, false, 8, 5) || !span(b" 1e+", 1, false, 0, 0) { return 22; }
+    // Token traversal admits exponents, never as integers or tuple fields.
+    if end(b"1.5", 0) != 1 || end(b"1e5", 0) != 3 || number_type(b"1f64", 0) != 0 { return 23; }
+    if numeric_end(b"1e5", 0, true) != 0 || number_type(b"1e5", 0) != 0 { return 25; }
+    if number_type(b"1u8", 0) != 3 || big_literal(b"42BigUint", 0) != 81 { return 24; }
+    return 0;
+}

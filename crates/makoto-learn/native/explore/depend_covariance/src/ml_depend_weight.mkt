@@ -1,0 +1,414 @@
+use ml_matrix_cells::cell_fits;
+use ml_matrix_gram::fill_cross;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, row_fits};
+
+/// `2^-52`.
+const ROUNDING: f64 = 2.220446049250313e-16;
+
+const NOTHING: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+/// What the weights are made of, for the scaled table.
+#[derive(Copy)]
+struct Sums {
+    /// The sum of the variances, and the sum of their squares.
+    trace: f64,
+    squares: f64,
+    /// The sum of the squares of the covariances, each pair of columns twice.
+    beside: f64,
+    /// With `q_i` for the sum of the squares of row `i`: the sum of `q_i^2`, and the sum of the
+    /// fourth powers of all elements.
+    rows: f64,
+    fourth: f64,
+}
+
+/// Add `q^2` for one row to `all`, and the fourth powers to `fourth`.
+fn add_row(z: &[f64], f: &[f64], all: &mut Pair, fourth: &mut Pair)
+    requires z.len() == f.len()
+{
+    let mut q = 0.0;
+    let mut r = 0.0;
+    for j in 0..z.len() {
+        let y = z[j] * f[j];
+        let s = y * y;
+        q = q + s;
+        r = r + s * s;
+    }
+    accumulate(&mut all, q * q);
+    accumulate(&mut fourth, r);
+}
+
+/// The two sums of fourth powers.
+fn fourths(z: &[f64], rows: usize, cols: usize, f: &[f64]) -> Pair
+    requires z.len() == rows * cols && f.len() == cols
+{
+    let mut all = NOTHING;
+    let mut fourth = NOTHING;
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        add_row(&z[i * cols..i * cols + cols], &f, &mut all, &mut fourth);
+    }
+    Pair { hi: total(all), lo: total(fourth) }
+}
+
+/// Write the covariance of the scaled columns, both triangles.
+fn covariance(gram: &[f64], cols: usize, f: &[f64], divisor: f64, s: &mut [f64])
+    requires gram.len() == cols * cols && s.len() == cols * cols && f.len() == cols
+    ensures s.len() == old(s).len()
+{
+    for i in 0..cols
+        invariant s.len() == cols * cols
+    {
+        for j in i..cols
+            invariant s.len() == cols * cols
+        {
+            proof {
+                cell_fits(i as int, j as int, cols as int, cols as int);
+                cell_fits(j as int, i as int, cols as int, cols as int);
+            }
+            let v = gram[i * cols + j] / divisor * f[i] * f[j];
+            s[i * cols + j] = v;
+            s[j * cols + i] = v;
+        }
+    }
+}
+
+fn sums(s: &[f64], cols: usize, fourth: Pair) -> Sums
+    requires s.len() == cols * cols
+{
+    let mut trace = NOTHING;
+    let mut squares = NOTHING;
+    let mut beside = NOTHING;
+    for i in 0..cols {
+        for j in 0..cols {
+            proof {
+                cell_fits(i as int, j as int, cols as int, cols as int);
+            }
+            let v = s[i * cols + j];
+            if i == j {
+                accumulate(&mut trace, v);
+                accumulate(&mut squares, v * v);
+            } else {
+                accumulate(&mut beside, v * v);
+            }
+        }
+    }
+    Sums {
+        trace: total(trace),
+        squares: total(squares),
+        beside: total(beside),
+        rows: fourth.hi,
+        fourth: fourth.lo,
+    }
+}
+
+/// The sum of the squared differences of the variances from `level`.
+fn spread(s: &[f64], cols: usize, level: f64) -> f64
+    requires s.len() == cols * cols
+{
+    let mut out = NOTHING;
+    for i in 0..cols {
+        proof {
+            cell_fits(i as int, i as int, cols as int, cols as int);
+        }
+        let d = s[i * cols + i] - level;
+        accumulate(&mut out, d * d);
+    }
+    total(out)
+}
+
+fn ratio(above: f64, below: f64) -> f64 {
+    if below > 0.0 { above / below } else { 0.0 }
+}
+
+/// The squared distance of the sample from the target, or 0 when it is no more than rounding leaves.
+fn clear(apart: f64, rows: usize, t: Sums) -> f64 {
+    let small = rows as% f64 * ROUNDING;
+    if apart > small * small * (t.beside + t.squares) { apart } else { 0.0 }
+}
+
+/// `n / (n - 1)^3`, the factor between a sum of squared differences of products and the variance
+/// of a covariance.
+fn share(rows: usize) -> f64 {
+    let n = rows as% f64;
+    n / ((n - 1.0) * (n - 1.0) * (n - 1.0))
+}
+
+fn identity_weight(s: &[f64], rows: usize, cols: usize, t: Sums, rule: Rule) -> Weight
+    requires s.len() == cols * cols
+{
+    let p = cols as% f64;
+    let free = rows as% f64 - 1.0;
+    let level = ratio(t.trace, p);
+    let apart = clear(t.beside + spread(&s, cols, level), rows, t);
+    if cols < 2 {
+        return Weight { wanted: 0.0, level: level };
+    }
+    let wanted = match rule {
+        Rule::Oracle => {
+            let e = 1.0 - 2.0 / p;
+            let all = t.beside + t.squares;
+            ratio(e * all + t.trace * t.trace, (free + e) * apart)
+        }
+        _ => ratio(share(rows) * (1.0 - 1.0 / p) * t.rows - apart / free, apart),
+    };
+    Weight { wanted: wanted, level: level }
+}
+
+fn diagonal_weight(rows: usize, t: Sums, rule: Rule) -> Weight {
+    let free = rows as% f64 - 1.0;
+    let apart = clear(t.beside, rows, t);
+    let wanted = match rule {
+        Rule::Oracle => {
+            let products = t.trace * t.trace - t.squares;
+            ratio(t.beside + products, (free + 1.0) * apart)
+        }
+        _ => ratio(share(rows) * (t.rows - t.fourth) - t.beside / free, apart),
+    };
+    Weight { wanted: wanted, level: 0.0 }
+}
+
+/// `x / (a b)` for square roots `a` and `b` of variances, and 0 when one of them is 0.
+fn coefficient(x: f64, a: f64, b: f64) -> f64 {
+    if a > 0.0 && b > 0.0 { x / a / b } else { 0.0 }
+}
+
+/// The square roots of the variances.
+fn deviations(s: &[f64], cols: usize, out: &mut [f64])
+    requires s.len() == cols * cols && out.len() == cols
+    ensures out.len() == old(out).len()
+{
+    for i in 0..cols
+        invariant out.len() == cols
+    {
+        proof {
+            cell_fits(i as int, i as int, cols as int, cols as int);
+        }
+        out[i] = f64_sqrt(s[i * cols + i]);
+    }
+}
+
+/// The mean correlation of the pairs of columns that vary.
+fn mean_correlation(s: &[f64], cols: usize, d: &[f64]) -> f64
+    requires s.len() == cols * cols && d.len() == cols
+{
+    let mut out = NOTHING;
+    let mut pairs = 0.0;
+    for i in 0..cols {
+        for j in 0..i {
+            proof {
+                cell_fits(i as int, j as int, cols as int, cols as int);
+            }
+            if d[i] > 0.0 && d[j] > 0.0 {
+                accumulate(&mut out, coefficient(s[i * cols + j], d[i], d[j]));
+                pairs = pairs + 1.0;
+            }
+        }
+    }
+    ratio(total(out), pairs)
+}
+
+/// The sum of the squared differences of the covariances from those of the target.
+fn apart_from(s: &[f64], cols: usize, d: &[f64], level: f64) -> f64
+    requires s.len() == cols * cols && d.len() == cols
+{
+    let mut out = NOTHING;
+    for i in 0..cols {
+        for j in 0..cols {
+            proof {
+                cell_fits(i as int, j as int, cols as int, cols as int);
+            }
+            if i != j {
+                let v = s[i * cols + j] - level * (d[i] * d[j]);
+                accumulate(&mut out, v * v);
+            }
+        }
+    }
+    total(out)
+}
+
+/// `y[k] = z[k]^3`.
+fn cubes(z: &[f64], y: &mut [f64])
+    requires y.len() == z.len()
+    ensures y.len() == old(y).len()
+{
+    for k in 0..z.len()
+        invariant y.len() == z.len()
+    {
+        y[k] = z[k] * z[k] * z[k];
+    }
+}
+
+/// The sum over all pairs of columns of `sqrt(s_jj / s_ii) cov(s_ii, s_ij)`. `c` holds the sums of
+/// `z_i^3 z_j`.
+fn together(s: &[f64], c: &[f64], rows: usize, cols: usize, f: &[f64], d: &[f64]) -> f64
+    requires s.len() == cols * cols && c.len() == cols * cols
+    requires f.len() == cols && d.len() == cols
+{
+    let by_rows = share(rows);
+    let free = rows as% f64 - 1.0;
+    let mut out = NOTHING;
+    for i in 0..cols {
+        for j in 0..cols {
+            proof {
+                cell_fits(i as int, i as int, cols as int, cols as int);
+                cell_fits(i as int, j as int, cols as int, cols as int);
+            }
+            if i != j && d[i] > 0.0 {
+                let own = s[i * cols + i] * s[i * cols + j] / free;
+                let all = by_rows * (c[i * cols + j] * (f[i] * f[i] * f[i] * f[j]));
+                accumulate(&mut out, d[j] / d[i] * (all - own));
+            }
+        }
+    }
+    total(out)
+}
+
+/// One more than the sum of the correlations of each column with the others.
+fn row_sums(s: &[f64], cols: usize, d: &[f64], out: &mut [f64])
+    requires s.len() == cols * cols && d.len() == cols && out.len() == cols
+    ensures out.len() == old(out).len()
+{
+    for i in 0..cols
+        invariant out.len() == cols
+    {
+        let mut all = Pair { hi: 1.0, lo: 0.0 };
+        for j in 0..cols {
+            proof {
+                cell_fits(i as int, j as int, cols as int, cols as int);
+            }
+            if i != j {
+                accumulate(&mut all, coefficient(s[i * cols + j], d[i], d[j]));
+            }
+        }
+        out[i] = total(all);
+    }
+}
+
+/// For one row, the product of its shares in `sum_(i != j) sqrt(s_ii s_jj) s_ij` and in the sum of the
+/// correlations of all ordered pairs, the second to the first order.
+fn with_mean_row(z: &[f64], f: &[f64], d: &[f64], sums: &[f64]) -> f64
+    requires f.len() == z.len() && d.len() == z.len() && sums.len() == z.len()
+{
+    let (mut a, mut own) = (0.0, 0.0);
+    let (mut b, mut part) = (0.0, 0.0);
+    for j in 0..z.len() {
+        if d[j] > 0.0 {
+            let y = z[j] * f[j];
+            let long = y * d[j];
+            let short = y / d[j];
+            a = a + long;
+            own = own + long * long;
+            b = b + short;
+            part = part + short * short * sums[j];
+        }
+    }
+    (a * a - own) * (b * b - part)
+}
+
+/// The sum over all pairs of columns of `sqrt(s_ii s_jj) cov(m, s_ij)` for the mean correlation `m`.
+fn with_mean(z: &[f64], rows: usize, cols: usize, f: &[f64], d: &[f64], sums: &[f64]) -> f64
+    requires z.len() == rows * cols && f.len() == cols && d.len() == cols && sums.len() == cols
+{
+    let mut out = NOTHING;
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        accumulate(&mut out, with_mean_row(&z[i * cols..i * cols + cols], &f, &d, &sums));
+    }
+    let mut varying = 0.0;
+    for j in 0..cols {
+        if d[j] > 0.0 {
+            varying = varying + 1.0;
+        }
+    }
+    share(rows) * ratio(total(out), varying * (varying - 1.0))
+}
+
+fn correlation_weight(
+    z: &[f64],
+    rows: usize,
+    cols: usize,
+    f: &[f64],
+    s: &[f64],
+    t: Sums,
+    fixed: bool,
+) -> Result<Weight, Error>
+    uses alloc
+    requires z.len() == rows * cols && s.len() == cols * cols && f.len() == cols
+{
+    let mut d = filled(cols, 0.0)?;
+    deviations(&s, cols, &mut d);
+    let level = mean_correlation(&s, cols, &d);
+    if fixed {
+        return Ok(Weight { wanted: 0.0, level: level });
+    }
+    let mut y = filled(z.len(), 0.0)?;
+    cubes(&z, &mut y);
+    let mut c = filled(s.len(), 0.0)?;
+    fill_cross(&y, cols, &z, cols, rows, &mut c);
+    let free = rows as% f64 - 1.0;
+    let varying = share(rows) * (t.rows - t.fourth) - t.beside / free;
+    let mut beside = filled(cols, 0.0)?;
+    row_sums(&s, cols, &d, &mut beside);
+    let mean = with_mean(&z, rows, cols, &f, &d, &beside);
+    let shared = level * together(&s, &c, rows, cols, &f, &d) + mean;
+    let apart = clear(apart_from(&s, cols, &d, level), rows, t);
+    Ok(Weight { wanted: ratio(varying - shared, apart), level: level })
+}
+
+/// The level of the target, and the weight unless it is `fixed`.
+fn estimated(
+    z: &[f64],
+    rows: usize,
+    cols: usize,
+    gram: &[f64],
+    f: &[f64],
+    target: Target,
+    rule: Rule,
+    fixed: bool,
+) -> Result<Weight, Error>
+    uses alloc
+    requires z.len() == rows * cols && gram.len() == cols * cols && f.len() == cols
+{
+    let mut s = filled(gram.len(), 0.0)?;
+    covariance(&gram, cols, &f, rows as% f64 - 1.0, &mut s);
+    let by_rows = if fixed { NOTHING } else { fourths(&z, rows, cols, &f) };
+    let t = sums(&s, cols, by_rows);
+    match target {
+        Target::Identity => Ok(identity_weight(&s, rows, cols, t, rule)),
+        Target::Diagonal => Ok(diagonal_weight(rows, t, rule)),
+        Target::Correlation => correlation_weight(&z, rows, cols, &f, &s, t, fixed),
+    }
+}
+
+pub fn weight(
+    z: &[f64],
+    rows: usize,
+    cols: usize,
+    gram: &[f64],
+    f: &[f64],
+    target: Target,
+    rule: Rule,
+) -> Result<Weight, Error> {
+    if rows < 2 {
+        return Err(Error::Domain);
+    }
+    match rule {
+        Rule::Fixed(w) => {
+            if !(w >= 0.0 && w <= 1.0) {
+                return Err(Error::Domain);
+            }
+            let found = estimated(&z, rows, cols, &gram, &f, target, rule, true)?;
+            Ok(Weight { wanted: w, level: found.level })
+        }
+        Rule::LedoitWolf => estimated(&z, rows, cols, &gram, &f, target, rule, false),
+        Rule::Oracle => match target {
+            Target::Correlation => Err(Error::Domain),
+            _ => estimated(&z, rows, cols, &gram, &f, target, rule, false),
+        },
+    }
+}

@@ -1,6 +1,6 @@
 # SVE integer operations that write a Z register
 
-The [body qualification](effect_vector.py) covers 281 targets beyond
+The [body qualification](effect_vector.sh) covers 281 targets beyond
 the [pattern-count proof](inner-effects.md). The scope includes integer
 multiply and accumulate, widening and narrowing transfers, immediate
 shifts, arithmetic, saturation and predicated logical operations.
@@ -93,7 +93,7 @@ unrelated execution targets and general exception entry still need
 their own proofs.
 
 The direct single-loop filter first finds 302 candidates. The explicit
-`OUTSIDE` set in the reader leaves 21 for later work, including
+`deferred` list in the [plan](effect_vectors/plan.json) leaves 21 for later work, including
 division through real arithmetic, some assertions, different loop
 bounds and forms of copying and moving between register classes.
 This filter covers a subset of the execution inventory.
@@ -150,10 +150,10 @@ arm="$q/qualification-dispatch-20261221/arm64"
 root="$q/qualification-retry-20261221"
 operands="$q/qualification-operands-20261221"
 inner="$q/qualification-inner-20261221"
-python3.12 -OBS "$d/effect_vector.py" --packet "$packet" --arm "$arm" \
+sh "$d/effect_vector.sh" --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" \
   --lean-bin "$leanbin" --jobs 2 --out "$proofdir"
-python3.12 -OBS "$d/effect_vector.py" --run-trials --packet "$packet" --arm "$arm" \
+sh "$d/effect_vector.sh" --run-trials --packet "$packet" --arm "$arm" \
   --vector "$proofdir" --object "$object" --gmp "$gmp" --out "$trialsdir"
 ```
 

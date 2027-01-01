@@ -5,7 +5,7 @@ Run `sh formal/native/reconciliation/path_formulas/test.sh` with
 `path_formulas` executable as the first argument to test that exact binary.
 No solver or retained machine image is needed for the fixtures.
 
-The [symbolic CPU](../adaptive_proof.py) exports unsimplified Z3 syntax
+The [symbolic CPU](../batch_paths/README.md) exports unsimplified Z3 syntax
 in postorder. A node records an operator, width and references to earlier
 nodes. Width zero means Boolean. Literals list their bits from least to
 most significant. Extract appends its high and low positions, and zero
@@ -31,7 +31,7 @@ that exact input. The CPU lift, serialization, translation and connection
 to the Lean path hypotheses remain trusted.
 
 The four fixtures pin DIMACS digests computed by the independent
-[Python circuit implementation](../adaptive_circuit.py). The first two
+Python circuit implementation that `symbolic_circuit` replaced. The first two
 exercise all supported operators at four bits and an unsplit path at
 129 bits. The other two contain the fast-row expressions obtained from
 the compiled adaptive and residual Core. The script also checks eight

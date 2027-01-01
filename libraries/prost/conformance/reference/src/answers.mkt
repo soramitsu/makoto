@@ -1,0 +1,85 @@
+// What the driver in ../../src/main.mkt must answer to one record.
+use inputs::put_big;
+use wire::OK;
+
+fn big(data: &[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0usize..data.len() { value = (value <<% 8) | (data[i] as u64); }
+    value
+}
+
+/// The status for operation `op` on `data`, with the output in `out`.
+pub fn answer(op: u8, canonical: bool, data: &[u8], out: &mut Vec<u8>) -> u8 uses alloc {
+    if op == 1 { return varint(&data, canonical, &mut out); }
+    if op == 2 { return fields(&data, canonical, &mut out); }
+    if op == 3 { wire::put_varint(&mut out, big(&data)); }
+    if op == 5 { wire::put_byte(&mut out, if wire::utf8(&data) { 1 } else { 0 }); }
+    if op == 6 { return packed(&data, canonical, &mut out); }
+    if op == 7 {
+        put_big(&mut out, wire::zigzag(big(&data)), 8);
+        put_big(&mut out, wire::unzigzag(big(&data)), 8);
+    }
+    if op == 8 { return field_count(&data, canonical, &mut out); }
+    OK
+}
+
+fn varint(data: &[u8], canonical: bool, out: &mut Vec<u8>) -> u8 uses alloc {
+    let read = wire::varint(&data, 0, canonical);
+    if read.status == OK {
+        put_big(&mut out, read.value, 8);
+        put_big(&mut out, read.next as u64, 4);
+    }
+    read.status
+}
+
+// Every field up to the end or the first error, then the place of the error.
+fn fields(data: &[u8], canonical: bool, out: &mut Vec<u8>) -> u8 uses alloc {
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let f = wire::field(&data, at, canonical);
+        if f.status != OK {
+            put_big(&mut out, at as u64, 4);
+            return f.status;
+        }
+        put_big(&mut out, f.number, 4);
+        put_big(&mut out, f.wire_type, 1);
+        put_big(&mut out, f.value, 8);
+        put_big(&mut out, f.start as u64, 4);
+        put_big(&mut out, f.end as u64, 4);
+        at = f.end;
+    }
+    OK
+}
+
+fn field_count(data: &[u8], canonical: bool, out: &mut Vec<u8>) -> u8 uses alloc {
+    let mut at: usize = 0;
+    let mut count: u64 = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        if count == 64 { return wire::LIMIT; }
+        let f = wire::field(&data, at, canonical);
+        if f.status != OK { return f.status; }
+        at = f.end;
+        count += 1;
+    }
+    put_big(&mut out, count, 4);
+    OK
+}
+
+fn packed(data: &[u8], canonical: bool, out: &mut Vec<u8>) -> u8 uses alloc {
+    let mut at: usize = 0;
+    let mut count: u64 = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let read = wire::varint(&data, at, canonical);
+        if read.status != OK { return read.status; }
+        at = read.next;
+        count += 1;
+    }
+    put_big(&mut out, count, 4);
+    OK
+}

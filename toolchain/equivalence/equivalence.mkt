@@ -1,0 +1,566 @@
+// Whether two functions of one Core program are equal on every input.
+//
+// THE CALLER has validated the program and discharged all of its proof
+// obligations. A certificate means nothing for a program with an open one:
+// the methods rely on capacities, bounds and termination that were proved.
+//
+// A certificate says that the two functions are equal, in the scope that it
+// names. A refusal says nothing: the functions can differ, an operation can
+// be unsupported, or a budget can be used up. A selected method never falls
+// back to one that observes something else.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_report::Report;
+use eq_report::Answer;
+use eq_report::refused;
+use eq_regions::Statistics;
+use cm_work::Work;
+use cm_loops::Loops;
+use cm_fusion::Fusion;
+use core_types::append_byte;
+use core_types::put;
+use core_types::put_number;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::QNAME_MODULE;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TY_ENUM;
+use core_ids::TY_VEC;
+
+// The modes, as in the reference. AUTO tries the methods in a fixed order
+// and always compares the final values of mutable parameters. SUCCESSFUL is
+// the conditional claim for runs in which every reservation succeeds.
+pub const AUTO: u64 = 0;
+pub const SYNTACTIC: u64 = 1;
+pub const STRUCTURAL: u64 = 2;
+pub const SCALAR: u64 = 3;
+pub const CONTROL_FLOW: u64 = 4;
+pub const LOOP: u64 = 5;
+pub const RETURN_VALUE: u64 = 6;
+pub const FULL_STATE: u64 = 7;
+pub const OBSERVATIONAL: u64 = 8;
+pub const SUCCESSFUL: u64 = 9;
+
+// ---- Signatures ------------------------------------------------------------
+
+fn local_type(p: &Image, func: u64, param: u64) -> u64 {
+    get(&p,item(&p,get(&p,func,FUNC_LOCALS),get(&p,param,PARAM_LOCAL) as usize),LOCALDECL_TY)
+}
+
+// Two functions can be compared when they have the same parameters and
+// result and no precondition. Types are the same by name: two structs with
+// the same fields are different. Nothing after this looks at the names, so
+// a pair that has to be refused for them is refused here or never.
+pub fn matching_signature(p: &Image, a: u64, b: u64) -> Answer uses alloc {
+    let f = eq_predicate::function(&p,a);
+    let g = eq_predicate::function(&p,b);
+    if f == 0 || g == 0 { return refused(b"unknown Core function"); }
+    if len(&p,get(&p,f,FUNC_REQUIRES)) != 0 || len(&p,get(&p,g,FUNC_REQUIRES)) != 0 {
+        return refused(b"general learning needs functions without preconditions");
+    }
+    let params = get(&p,f,FUNC_PARAMS);
+    let others = get(&p,g,FUNC_PARAMS);
+    if !core_types::same_type(&p,get(&p,f,FUNC_RET),get(&p,g,FUNC_RET)) || len(&p,params) != len(&p,others) {
+        return refused(b"learning needs matching parameter and result types");
+    }
+    if len(&p,params) == 0 { return refused(b"learning needs at least one input"); }
+    for i in 0usize..len(&p,params) {
+        let u = item(&p,params,i);
+        let v = item(&p,others,i);
+        if get(&p,u,PARAM_MODE) != get(&p,v,PARAM_MODE) || !core_types::same_type(&p,local_type(&p,f,u),local_type(&p,g,v)) {
+            return refused(b"learning needs matching parameter types and modes");
+        }
+        if get(&p,v,PARAM_MODE) == PARAMMODE_GHOST { return refused(b"learning requires executable parameters"); }
+    }
+    let nothing: Vec<u8> = vec_new();
+    Answer { ok: true, text: nothing }
+}
+
+// The numbers of the mutable parameters as a JSON array.
+pub fn mutable_parameters(p: &Image, func: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,91);
+    let params = get(&p,func,FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        if out.len() > 1 { append_byte(&mut out,44); }
+        put_number(i as u64,&mut out);
+    }
+    append_byte(&mut out,93);
+    out
+}
+
+// ---- Reports ---------------------------------------------------------------
+
+fn report(method: &[u8], domain: &[u8], scope: &[u8]) -> Report uses alloc {
+    let mut r = eq_report::open();
+    eq_report::string(&mut r,b"method",&method);
+    eq_report::string(&mut r,b"domain",&domain);
+    eq_report::string(&mut r,b"scope",&scope);
+    r
+}
+
+fn full_scope(r: &mut Report) uses alloc {
+    eq_report::string(&mut r,b"scope",b"equal return values and complete final values of all mutable arguments on every well-typed input");
+}
+
+fn put_regions(r: &mut Report, s: Statistics) uses alloc {
+    eq_report::number(&mut r,b"functions",s.functions);
+    eq_report::number(&mut r,b"regions",s.regions);
+    eq_report::number(&mut r,b"symbolic_regions",s.symbolic);
+    eq_report::number(&mut r,b"decision_nodes",s.nodes);
+    eq_report::number(&mut r,b"skeleton_bytes",s.skeleton);
+}
+
+fn put_branches(r: &mut Report, s: Statistics) uses alloc {
+    put_regions(&mut r,s);
+    eq_report::number(&mut r,b"teacher_branches",s.left_branches);
+    eq_report::number(&mut r,b"candidate_branches",s.right_branches);
+    eq_report::number(&mut r,b"return_guards",s.guards);
+}
+
+// ---- Methods ---------------------------------------------------------------
+//
+// Each one gives a report only after it has decided that the functions are
+// equal, and None in every other case.
+
+// A Vec, or a Result of the prelude with a Vec in Ok.
+fn returns_vector(p: &Image, ty: u64) -> bool {
+    if tag(&p,ty) == TY_VEC { return true; }
+    if tag(&p,ty) != TY_ENUM { return false; }
+    let def = core_types::type_def(&p,payload(&p,ty));
+    if tag(&p,def) != TYPEDEF_ENUM { return false; }
+    let body = payload(&p,def);
+    let variants = get(&p,body,ENUMDEF_VARIANTS);
+    if !image::is_text(&p,get(&p,get(&p,body,ENUMDEF_NAME),QNAME_MODULE),b"prelude") || len(&p,variants) != 2 { return false; }
+    if !image::is_text(&p,item(&p,variants,0),b"Ok") || !image::is_text(&p,item(&p,variants,1),b"Err") { return false; }
+    let fields = core_types::payload_list(&p,body,0);
+    len(&p,fields) == 1 && tag(&p,item(&p,fields,0)) == TY_VEC
+}
+
+fn pure(p: &Image, id: u64) -> Option<()> uses alloc {
+    let marks = eq_closure::functions(&p,id)?;
+    if marks.len() == 0 { return None; }
+    Some(())
+}
+
+fn is_pure(p: &Image, id: u64) -> bool uses alloc {
+    match pure(&p,id) { Some(_) => true, None => false, }
+}
+
+// The canonical text of the whole closure of one function.
+fn text_of(w: &mut Work, p: &Image, id: u64, vector: bool) -> Option<Vec<u8>> uses alloc {
+    if vector { return cm_model::vector(&mut w,&p,id); }
+    cm_model::contract(&mut w,&p,id)
+}
+
+fn identity(w: &mut Work, p: &Image, a: u64, b: u64, mutable: bool) -> Option<Report> uses alloc {
+    // The vector form also covers a function that allocates nothing and
+    // returns its vector input. Only the pure form covers mutable state.
+    let mut vector = false;
+    if !mutable {
+        vector = returns_vector(&p,get(&p,eq_predicate::function(&p,a),FUNC_RET));
+        if !vector { vector = !is_pure(&p,a) || !is_pure(&p,b); }
+    }
+    let left = text_of(&mut w,&p,a,vector)?;
+    let right = text_of(&mut w,&p,b,vector)?;
+    if left.len() != right.len() || std::byte_index::compare(&left,&right) != 0 { return None; }
+    let mut r = report(b"core-identity-v1",b"all",b"identical executable Core on all well-typed inputs with the same allocation outcomes");
+    eq_report::number(&mut r,b"canonical_bytes",left.len());
+    Some(r)
+}
+
+fn structure(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<Report> uses alloc {
+    let left = cm_state::model(&mut w,&p,a)?;
+    let right = cm_state::model(&mut w,&p,b)?;
+    if left.bytes.len() != right.bytes.len() || std::byte_index::compare(&left.bytes,&right.bytes) != 0 { return None; }
+    let mut r = report(b"core-state-v1",b"all",b"");
+    full_scope(&mut r);
+    let mutable = mutable_parameters(&p,eq_predicate::function(&p,a));
+    eq_report::member(&mut r,b"mutable_parameters",&mutable);
+    eq_report::number(&mut r,b"teacher_inverted_guards",left.inverted_guards as usize);
+    eq_report::number(&mut r,b"candidate_inverted_guards",right.inverted_guards as usize);
+    eq_report::number(&mut r,b"functions",left.functions as usize);
+    eq_report::number(&mut r,b"canonical_bytes",left.bytes.len());
+    Some(r)
+}
+
+fn scalars(w: &mut Work, p: &Image, a: u64, b: u64) -> Option<Report> uses alloc {
+    let left = cm_scalar::model(&mut w,&p,a)?;
+    let right = cm_scalar::model(&mut w,&p,b)?;
+    let stats = eq_regions::scalar(&w,&left,&right)?;
+    let mut r = report(b"core-scalar-v1",b"all",b"equal scalar computations and overflow conditions in matching executable control flow on all well-typed inputs with the same allocation outcomes");
+    put_regions(&mut r,stats);
+    Some(r)
+}
+
+// `changed` asks for at least one branch. Without one the method would only
+// repeat what `scalars` says.
+fn branches(w: &mut Work, p: &Image, a: u64, b: u64, changed: bool) -> Option<Report> uses alloc {
+    let left = cm_control::model(&mut w,&p,a)?;
+    let right = cm_control::model(&mut w,&p,b)?;
+    let stats = eq_regions::control(&w,&left,&right)?;
+    if changed && stats.guards+stats.left_branches+stats.right_branches == 0 { return None; }
+    let mut r = report(b"core-control-v1",b"all",b"equal branch transitions, returns and overflow conditions on all well-typed inputs with matching effects and allocation outcomes");
+    put_branches(&mut r,stats);
+    Some(r)
+}
+
+fn put_member(out: &mut Vec<u8>, name: &[u8], n: u64) uses alloc {
+    if out[out.len()-1] != 123 { append_byte(&mut out,44); }
+    append_byte(&mut out,34);
+    put(&mut out,&name);
+    put(&mut out,b"\":");
+    put_number(n,&mut out);
+}
+
+fn loop_rewrites(x: &Loops) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,91);
+    for i in 0usize..x.rewrites.len() {
+        if i > 0 { append_byte(&mut out,44); }
+        append_byte(&mut out,123);
+        put_member(&mut out,b"body_statements",x.rewrites[i].body_statements);
+        put_member(&mut out,b"function",x.rewrites[i].function);
+        put_member(&mut out,b"head_statements",x.rewrites[i].head_statements);
+        put_member(&mut out,b"loop_index",x.rewrites[i].loop_index);
+        put_member(&mut out,b"peels",x.rewrites[i].peels);
+        put_member(&mut out,b"unrolls",x.rewrites[i].unrolls);
+        append_byte(&mut out,125);
+    }
+    append_byte(&mut out,93);
+    out
+}
+
+// `rewritten` asks for at least one loop that was changed.
+fn loops(w: &mut Work, p: &Image, a: u64, b: u64, rewritten: bool) -> Option<Report> uses alloc {
+    let left = cm_loops::model(&mut w,&p,a)?;
+    let right = cm_loops::model(&mut w,&p,b)?;
+    if left.loop_count == 0 || right.loop_count == 0 { return None; }
+    if rewritten && left.rewrites.len() == 0 && right.rewrites.len() == 0 { return None; }
+    let stats = eq_regions::control(&w,&left.control,&right.control)?;
+    let mut r = report(b"core-loop-v1",b"all",b"equal guarded loop steps for all iteration counts and all well-typed inputs with matching effects and allocation outcomes");
+    put_branches(&mut r,stats);
+    let mut unrolls = 0u64;
+    let mut peels = 0u64;
+    for i in 0usize..left.rewrites.len() {
+        unrolls += left.rewrites[i].unrolls;
+        peels += left.rewrites[i].peels;
+    }
+    eq_report::number(&mut r,b"teacher_unrolls",unrolls as usize);
+    eq_report::number(&mut r,b"teacher_peels",peels as usize);
+    unrolls = 0;
+    peels = 0;
+    for i in 0usize..right.rewrites.len() {
+        unrolls += right.rewrites[i].unrolls;
+        peels += right.rewrites[i].peels;
+    }
+    eq_report::number(&mut r,b"candidate_unrolls",unrolls as usize);
+    eq_report::number(&mut r,b"candidate_peels",peels as usize);
+    let changed = loop_rewrites(&left);
+    eq_report::member(&mut r,b"teacher_loops",&changed);
+    let others = loop_rewrites(&right);
+    eq_report::member(&mut r,b"candidate_loops",&others);
+    Some(r)
+}
+
+// What the loops and reservations of a closure may lose before the comparison.
+// EXACT keeps every outcome and joins loops or removes reservations in the
+// same way as FUSION, which asks for at least one joined loop. SUCCESS keeps
+// only the runs in which every reservation of both sides succeeds. FAILURES
+// removes only reservations that never allocate, and keeps all outcomes.
+const EXACT: u64 = 0;
+const FUSION: u64 = 1;
+const SUCCESS: u64 = 2;
+const FAILURES: u64 = 3;
+
+fn fused(w: &mut Work, p: &Image, id: u64, policy: u64) -> Option<Fusion> uses alloc {
+    if policy == FAILURES { return cm_fusion::with_failures(&mut w,&p,id); }
+    cm_fusion::model(&mut w,&p,id,policy == SUCCESS)
+}
+
+fn fusion_rewrites(x: &Fusion) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,91);
+    for i in 0usize..x.rewrites.len() {
+        if i > 0 { append_byte(&mut out,44); }
+        append_byte(&mut out,123);
+        put_member(&mut out,b"accumulators",x.rewrites[i].accumulators);
+        let limit = x.rewrites[i].array_limit;
+        if limit == 0 { put(&mut out,b",\"array_limit\":null"); } else { put_member(&mut out,b"array_limit",limit-1); }
+        put_member(&mut out,b"bounds_checks",x.rewrites[i].bounds_checks);
+        if x.rewrites[i].dependencies != 0 { put_member(&mut out,b"dependencies",x.rewrites[i].dependencies); }
+        if x.rewrites[i].depth != 1 { put_member(&mut out,b"depth",x.rewrites[i].depth); }
+        put_member(&mut out,b"first_loop",x.rewrites[i].first_loop);
+        put_member(&mut out,b"function",x.rewrites[i].function);
+        if x.rewrites[i].levels != 1 { put_member(&mut out,b"levels",x.rewrites[i].levels); }
+        put_member(&mut out,b"loops",x.rewrites[i].loops);
+        append_byte(&mut out,125);
+    }
+    append_byte(&mut out,93);
+    out
+}
+
+fn is_dependent(x: &Fusion) -> bool {
+    for i in 0usize..x.rewrites.len() { if x.rewrites[i].dependencies != 0 { return true; } }
+    false
+}
+
+fn is_nested(x: &Fusion) -> bool {
+    for i in 0usize..x.rewrites.len() { if x.rewrites[i].depth > 1 { return true; } }
+    false
+}
+
+// Equal models are an answer of this method only when it changed something
+// on at least one side.
+fn reordered(w: &mut Work, p: &Image, a: u64, b: u64, policy: u64) -> Option<Report> uses alloc {
+    let left = fused(&mut w,&p,a,policy)?;
+    let right = fused(&mut w,&p,b,policy)?;
+    let joined = left.rewrites.len() > 0 || right.rewrites.len() > 0;
+    if policy == FUSION && !joined { return None; }
+    if (policy == FAILURES || !joined) && left.reservations == 0 && right.reservations == 0 { return None; }
+    let stats = eq_regions::control(&w,&left.control,&right.control)?;
+    let dependent = is_dependent(&left) || is_dependent(&right);
+    let mut r = eq_report::open();
+    if dependent { eq_report::string(&mut r,b"method",b"core-dependent-fusion-v1"); }
+    else if is_nested(&left) || is_nested(&right) { eq_report::string(&mut r,b"method",b"core-nested-fusion-v1"); }
+    else if policy == FAILURES { eq_report::string(&mut r,b"method",b"core-allocation-v1"); }
+    else if joined { eq_report::string(&mut r,b"method",b"core-fusion-v1"); }
+    else { eq_report::string(&mut r,b"method",b"core-reserve-v1"); }
+    put_branches(&mut r,stats);
+    let changed = fusion_rewrites(&left);
+    eq_report::member(&mut r,b"teacher_fusions",&changed);
+    let others = fusion_rewrites(&right);
+    eq_report::member(&mut r,b"candidate_fusions",&others);
+    eq_report::number(&mut r,b"teacher_reservations",left.reservations as usize);
+    eq_report::number(&mut r,b"candidate_reservations",right.reservations as usize);
+    if policy == SUCCESS { successful(&mut r); return Some(r); }
+    eq_report::string(&mut r,b"domain",b"all");
+    if policy == FAILURES {
+        eq_report::number(&mut r,b"teacher_elided_reservations",left.reservations as usize);
+        eq_report::number(&mut r,b"candidate_elided_reservations",right.reservations as usize);
+        eq_report::string(&mut r,b"allocation",b"all");
+        eq_report::string(&mut r,b"scope",b"equal behavior for all well-typed inputs and allocation outcomes, including failures, after removing proven nonallocating reservations");
+    } else if dependent {
+        eq_report::string(&mut r,b"scope",b"equal behavior on all well-typed inputs with matching effects and allocation outcomes after same-index producer and consumer fusion");
+    } else {
+        eq_report::string(&mut r,b"scope",b"equal independent loop reductions on all well-typed inputs with matching effects and allocation outcomes");
+    }
+    Some(r)
+}
+
+// The claim for runs in which every reservation of both sides succeeds.
+fn successful(r: &mut Report) uses alloc {
+    eq_report::string(&mut r,b"domain",b"all-success");
+    eq_report::string(&mut r,b"allocation",b"successful");
+    eq_report::string(&mut r,b"observations",b"return-values");
+    eq_report::string(&mut r,b"scope",b"equal returned values whenever all reservations on both executions succeed");
+}
+
+// ---- Execution -------------------------------------------------------------
+
+// The names of functions as a sorted JSON array.
+pub fn names(p: &Image, ids: &[u64], count: usize) -> Vec<u8> uses alloc {
+    let mut r = eq_report::open();
+    for i in 0usize..count {
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_name(&p,get(&p,eq_predicate::function(&p,ids[i]),FUNC_NAME),&mut name);
+        eq_report::member(&mut r,&name,b"");
+    }
+    eq_report::keys(&r)
+}
+
+// What an execution of both functions reports about itself.
+pub fn put_execution(r: &mut Report, cx: &eq_value::Checker, p: &Image) uses alloc {
+    eq_report::number(&mut r,b"input_coordinates",cx.coordinates as usize);
+    let helpers = names(&p,&cx.helpers,cx.helper_count);
+    eq_report::member(&mut r,b"opaque_helpers",&helpers);
+    eq_report::number(&mut r,b"matched_calls",cx.calls);
+    eq_report::number(&mut r,b"return_paths",cx.paths);
+    eq_report::number(&mut r,b"decision_nodes",eq_bdd::nodes(&cx.bdd));
+    if cx.loops != 0 { eq_report::number(&mut r,b"inductive_loops",cx.loops); }
+    if cx.counted_loops != 0 { eq_report::number(&mut r,b"fully_executed_loops",cx.counted_loops); }
+    if cx.loop_depth > 1 { eq_report::number(&mut r,b"max_loop_depth",cx.loop_depth); }
+}
+
+// The paths, each followed by a line feed in `paths`, as a JSON array.
+fn path_list(paths: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,91);
+    let mut start = 0usize;
+    for i in 0usize..paths.len() {
+        if paths[i] != 10 { continue; }
+        if start > 0 { append_byte(&mut out,44); }
+        let one = eq_report::quoted(&paths[start..i]);
+        put(&mut out,&one);
+        start = i+1;
+    }
+    append_byte(&mut out,93);
+    out
+}
+
+fn observed_scope(paths: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"equal return values and final values at ");
+    for i in 0usize..paths.len() {
+        if paths[i] != 10 { append_byte(&mut out,paths[i]); continue; }
+        if i+1 < paths.len() { put(&mut out,b", "); }
+    }
+    put(&mut out,b" on every well-typed input, excluding other state");
+    out
+}
+
+// Execute both functions side by side. `scope` is one of `eq_semantic`.
+pub fn symbolic(p: &Image, a: u64, b: u64, scope: u64, paths: &[u8]) -> Option<Report> uses alloc {
+    let mut cx = eq_value::open()?;
+    let mut relation = eq_relation::exact();
+    eq_semantic::execute(&mut cx,&mut relation,&p,a,b,scope,&paths)?;
+    let mutable = mutable_parameters(&p,eq_predicate::function(&p,a));
+    let mut r = eq_report::open();
+    eq_report::string(&mut r,b"domain",b"all");
+    if scope == eq_semantic::FULL {
+        eq_report::string(&mut r,b"method",b"core-state-semantic-v1");
+        full_scope(&mut r);
+        eq_report::member(&mut r,b"mutable_parameters",&mutable);
+    } else if scope == eq_semantic::RETURN_VALUE {
+        eq_report::string(&mut r,b"method",b"core-return-value-v1");
+        eq_report::string(&mut r,b"scope",b"equal return values on every well-typed input, excluding final mutable state");
+        eq_report::member(&mut r,b"ignored_mutable_parameters",&mutable);
+    } else {
+        let claim = observed_scope(&paths);
+        let list = path_list(&paths);
+        eq_report::string(&mut r,b"method",b"core-observational-v1");
+        eq_report::string(&mut r,b"scope",&claim);
+        eq_report::member(&mut r,b"observations",&list);
+    }
+    put_execution(&mut r,&cx,&p);
+    Some(r)
+}
+
+// The same with all final values, but only when a loop was summarized. This
+// keeps the other methods and their evidence where they apply.
+fn inductive(p: &Image, a: u64, b: u64) -> Option<Report> uses alloc {
+    let nothing: Vec<u8> = vec_new();
+    let mut r = symbolic(&p,a,b,eq_semantic::FULL,&nothing)?;
+    if !eq_report::has(&r,b"inductive_loops") { return None; }
+    eq_report::string(&mut r,b"method",b"core-inductive-loop-v1");
+    Some(r)
+}
+
+// ---- Modes -----------------------------------------------------------------
+
+fn automatic(w: &mut Work, p: &Image, a: u64, b: u64, stateful: bool) -> Option<Report> uses alloc {
+    let nothing: Vec<u8> = vec_new();
+    if stateful {
+        let same = structure(&mut w,&p,a,b);
+        match same { Some(r) => { return Some(r); }, None => {}, }
+        return symbolic(&p,a,b,eq_semantic::FULL,&nothing);
+    }
+    let first = identity(&mut w,&p,a,b,false);
+    match first { Some(r) => { return Some(r); }, None => {}, }
+    let second = scalars(&mut w,&p,a,b);
+    match second { Some(r) => { return Some(r); }, None => {}, }
+    let third = branches(&mut w,&p,a,b,true);
+    match third { Some(r) => { return Some(r); }, None => {}, }
+    let fourth = loops(&mut w,&p,a,b,true);
+    match fourth { Some(r) => { return Some(r); }, None => {}, }
+    let fifth = reordered(&mut w,&p,a,b,EXACT);
+    match fifth { Some(r) => { return Some(r); }, None => {}, }
+    let sixth = reordered(&mut w,&p,a,b,FAILURES);
+    match sixth { Some(r) => { return Some(r); }, None => {}, }
+    inductive(&p,a,b)
+}
+
+fn syntactic(w: &mut Work, p: &Image, a: u64, b: u64, stateful: bool) -> Option<Report> uses alloc {
+    let mut r = identity(&mut w,&p,a,b,stateful)?;
+    if stateful {
+        let mutable = mutable_parameters(&p,eq_predicate::function(&p,a));
+        eq_report::member(&mut r,b"mutable_parameters",&mutable);
+        full_scope(&mut r);
+    }
+    Some(r)
+}
+
+fn looping(w: &mut Work, p: &Image, a: u64, b: u64, stateful: bool) -> Option<Report> uses alloc {
+    if !stateful {
+        let same = loops(&mut w,&p,a,b,false);
+        match same { Some(r) => { return Some(r); }, None => {}, }
+        let joined = reordered(&mut w,&p,a,b,FUSION);
+        match joined { Some(r) => { return Some(r); }, None => {}, }
+    }
+    inductive(&p,a,b)
+}
+
+// The one method of a mode, or for AUTO the first one that decides.
+fn method(p: &Image, a: u64, b: u64, mode: u64, paths: &[u8], stateful: bool) -> Option<Report> uses alloc {
+    if mode == RETURN_VALUE { return symbolic(&p,a,b,eq_semantic::RETURN_VALUE,&paths); }
+    if mode == FULL_STATE { return symbolic(&p,a,b,eq_semantic::FULL,&paths); }
+    if mode == OBSERVATIONAL { return symbolic(&p,a,b,eq_semantic::OBSERVED,&paths); }
+    let mut w = cm_work::open()?;
+    if mode == AUTO { return automatic(&mut w,&p,a,b,stateful); }
+    if mode == SYNTACTIC { return syntactic(&mut w,&p,a,b,stateful); }
+    if mode == STRUCTURAL { return structure(&mut w,&p,a,b); }
+    if mode == SCALAR { return scalars(&mut w,&p,a,b); }
+    if mode == CONTROL_FLOW { return branches(&mut w,&p,a,b,false); }
+    if mode == LOOP { return looping(&mut w,&p,a,b,stateful); }
+    None
+}
+
+// Everything that holds in all runs holds in those runs too.
+fn conditional(p: &Image, a: u64, b: u64) -> Option<Report> uses alloc {
+    let mut w = cm_work::open()?;
+    let first = reordered(&mut w,&p,a,b,SUCCESS);
+    match first { Some(r) => { return Some(r); }, None => {}, }
+    let mut r = automatic(&mut w,&p,a,b,false)?;
+    successful(&mut r);
+    Some(r)
+}
+
+fn decide(p: &Image, a: u64, b: u64, mode: u64, paths: &[u8], stateful: bool) -> Option<Report> uses alloc {
+    if mode == SUCCESSFUL { return conditional(&p,a,b); }
+    method(&p,a,b,mode,&paths,stateful)
+}
+
+// Compare the functions with the identities `a` and `b` in one mode.
+// `paths` is for OBSERVATIONAL: each path followed by a line feed, such as
+// `0` or `1.data.3`. A caller refuses a path that has a line feed itself.
+// The answer is a certificate or the text of a refusal.
+pub fn prove(p: &Image, a: u64, b: u64, mode: u64, paths: &[u8]) -> Answer uses alloc {
+    if a == b { return refused(b"equivalence needs two distinct functions"); }
+    let signature = matching_signature(&p,a,b);
+    if !signature.ok { return signature; }
+    let mutable = mutable_parameters(&p,eq_predicate::function(&p,a));
+    let stateful = mutable.len() > 2;
+    if stateful && (mode == SCALAR || mode == CONTROL_FLOW) { return refused(b"scalar and control-flow modes require value or shared inputs"); }
+    if stateful && mode == SUCCESSFUL { return refused(b"allocation-conditional comparison does not support mutable parameters"); }
+    if !stateful && mode == FULL_STATE { return refused(b"semantic state comparison requires at least one mutable parameter"); }
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"all-input equivalence unproved: ");
+    if mode == AUTO || mode == SUCCESSFUL || mode == FULL_STATE {
+        if stateful { put(&mut text,b"normalized executable transitions differ or the semantic proof is unsupported"); }
+        else { put(&mut text,b"executable Core differs and scalar, control or loop equivalence could not be established"); }
+    } else if mode == OBSERVATIONAL {
+        put(&mut text,b"invalid observation path, mismatched observations or unsupported symbolic execution");
+    } else {
+        put(&mut text,b"functions differ or the selected method cannot establish equality");
+    }
+    // The only certificates of this module, each from a report that its
+    // method gave because it had decided the pair.
+    let decided = decide(&p,a,b,mode,&paths,stateful);
+    match decided { Some(r) => { return eq_report::proved(&r); }, None => {}, }
+    refused(&text)
+}

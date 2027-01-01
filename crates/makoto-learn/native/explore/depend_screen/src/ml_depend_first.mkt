@@ -1,0 +1,370 @@
+use ml_gamma::ln_gamma;
+use ml_real::{NAN, clamp, max, min};
+use ml_vec::{filled, push};
+
+pub fn ln_factorials(n: usize) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..n {
+        push(&mut out, ln_gamma(k as% f64 + 1.0))?;
+    }
+    push(&mut out, ln_gamma(n as% f64 + 1.0))?;
+    Ok(out)
+}
+
+fn fact(facts: &[f64], k: usize) -> f64 {
+    if k < facts.len() { facts[k] } else { NAN }
+}
+
+fn nothing(rows: usize) -> Answer {
+    Answer { statistic: NAN, freedom: NAN, p_value: NAN, strength: NAN, direction: 0.0, rows: rows }
+}
+
+/// Sums over the rows that two columns share. The scores are whole numbers, and so are these sums.
+#[derive(Copy)]
+struct Shared {
+    rows: usize,
+    a: f64,
+    b: f64,
+    aa: f64,
+    bb: f64,
+    ab: f64,
+}
+
+fn shared(a: &Ready, b: &Ready) -> Shared {
+    let mut s = Shared { rows: 0, a: 0.0, b: 0.0, aa: 0.0, bb: 0.0, ab: 0.0 };
+    let n = a.codes.len();
+    if b.codes.len() != n || a.scores.len() != n || b.scores.len() != n {
+        return s;
+    }
+    let (none_a, none_b) = (a.levels as% u32, b.levels as% u32);
+    for i in 0..n {
+        if a.codes[i] != none_a && b.codes[i] != none_b {
+            let (x, y) = (a.scores[i], b.scores[i]);
+            s.rows = s.rows +% 1;
+            s.a = s.a + x;
+            s.b = s.b + y;
+            s.aa = s.aa + x * x;
+            s.bb = s.bb + y * y;
+            s.ab = s.ab + x * y;
+        }
+    }
+    s
+}
+
+pub fn ranked(a: &Ready, b: &Ready, complete: bool, product: f64) -> Answer {
+    let s = if complete {
+        Shared { rows: a.codes.len(), a: 0.0, b: 0.0, aa: a.square, bb: b.square, ab: product }
+    } else {
+        shared(&a, &b)
+    };
+    let n = s.rows as% f64;
+    let xx = s.aa - s.a * s.a / n;
+    let yy = s.bb - s.b * s.b / n;
+    if s.rows < 3 || !(xx > 0.0 && yy > 0.0) {
+        return nothing(s.rows);
+    }
+    let r = clamp((s.ab - s.a * s.b / n) / f64_sqrt(xx) / f64_sqrt(yy), -1.0, 1.0);
+    let free = n - 2.0;
+    let rest = (1.0 - r) * (1.0 + r);
+    let t = f64_abs(r) * f64_sqrt(free / rest);
+    let p = if rest > 0.0 { 2.0 * ml_student::sf(t, free) } else { 0.0 };
+    Answer {
+        statistic: if r < 0.0 { -t } else { t },
+        freedom: free,
+        p_value: min(p, 1.0),
+        strength: f64_abs(r),
+        direction: r,
+        rows: s.rows,
+    }
+}
+
+pub fn work(levels: usize) -> Result<Work, Error> {
+    let wide = levels +% 1;
+    Ok(
+        Work {
+            counts: filled(wide *% wide, 0usize)?,
+            firsts: filled(wide, 0usize)?,
+            seconds: filled(wide, 0usize)?,
+            sums: filled(wide, 0.0)?,
+        },
+    )
+}
+
+fn clear(v: &mut [usize]) {
+    for i in 0..v.len() {
+        v[i] = 0;
+    }
+}
+
+fn clear_sums(v: &mut [f64]) {
+    for i in 0..v.len() {
+        v[i] = 0.0;
+    }
+}
+
+/// Add the scores and the rows of each level.
+fn add_scores(
+    x: &[f64],
+    a: &[u32],
+    none: u32,
+    b: &[u32],
+    sums: &mut [f64],
+    counts: &mut [usize],
+) -> f64
+    requires x.len() == a.len() && b.len() == a.len() && sums.len() == counts.len()
+    ensures sums.len() == old(sums).len() && counts.len() == old(counts).len()
+{
+    let mut square = 0.0;
+    for i in 0..a.len()
+        invariant sums.len() == counts.len()
+        invariant sums.len() == old(sums).len()
+    {
+        let k = b[i] as usize;
+        if a[i] != none && k < sums.len() {
+            sums[k] = sums[k] + x[i];
+            counts[k] = counts[k] +% 1;
+            square = square + x[i] * x[i];
+        }
+    }
+    square
+}
+
+/// The sums over the levels for the statistic of Kruskal and Wallis.
+#[derive(Copy)]
+struct Levels {
+    rows: f64,
+    count: f64,
+    sum: f64,
+    between: f64,
+}
+
+fn gathered(sums: &[f64], counts: &[usize], levels: usize) -> Levels {
+    let mut l = Levels { rows: 0.0, count: 0.0, sum: 0.0, between: 0.0 };
+    for k in 0..levels {
+        if k < sums.len() && k < counts.len() && counts[k] > 0 {
+            let m = counts[k] as% f64;
+            l.rows = l.rows + m;
+            l.count = l.count + 1.0;
+            l.sum = l.sum + sums[k];
+            l.between = l.between + sums[k] * sums[k] / m;
+        }
+    }
+    l
+}
+
+pub fn grouped(a: &Ready, b: &Ready, work: &mut Work) -> Answer {
+    let n = a.codes.len();
+    if a.scores.len() != n || b.codes.len() != n || work.sums.len() != work.seconds.len() {
+        return nothing(0);
+    }
+    clear_sums(&mut work.sums);
+    clear(&mut work.seconds);
+    if work.sums.len() != work.seconds.len() {
+        return nothing(0);
+    }
+    let square = add_scores(
+        &a.scores,
+        &a.codes,
+        a.levels as% u32,
+        &b.codes,
+        &mut work.sums,
+        &mut work.seconds,
+    );
+    let l = gathered(&work.sums, &work.seconds, b.levels);
+    // Rows without a level are in the sum of squares for the code that stands for them.
+    let total = square - left_out(&a, &b);
+    let all = total - l.sum * l.sum / l.rows;
+    if !(l.count > 1.0 && l.rows > l.count && all > 0.0) {
+        return nothing(l.rows as% usize);
+    }
+    let h = (l.rows - 1.0) * max(0.0, l.between - l.sum * l.sum / l.rows) / all;
+    let free = l.count - 1.0;
+    Answer {
+        statistic: h,
+        freedom: free,
+        p_value: ml_chi_squared::sf(h, free),
+        strength: f64_sqrt(clamp((h - free) / (l.rows - l.count), 0.0, 1.0)),
+        direction: 0.0,
+        rows: l.rows as% usize,
+    }
+}
+
+/// The squares of the scores in rows whose level is missing.
+fn left_out(a: &Ready, b: &Ready) -> f64 {
+    let n = a.scores.len();
+    let mut s = 0.0;
+    if b.codes.len() != n || b.present == n {
+        return s;
+    }
+    let none = b.levels as% u32;
+    for i in 0..n {
+        if b.codes[i] == none {
+            s = s + a.scores[i] * a.scores[i];
+        }
+    }
+    s
+}
+
+/// Count the rows of each pair of codes.
+fn count(a: &[u32], b: &[u32], wide: usize, t: &mut [usize])
+    requires a.len() == b.len()
+    ensures t.len() == old(t).len()
+{
+    for i in 0..a.len() {
+        let k = a[i] as usize *% wide +% b[i] as usize;
+        if k < t.len() {
+            t[k] = t[k] +% 1;
+        }
+    }
+}
+
+fn cell(t: &[usize], k: usize) -> usize {
+    if k < t.len() { t[k] } else { 0 }
+}
+
+fn add_to(t: &mut [usize], k: usize, n: usize) {
+    if k < t.len() {
+        t[k] = t[k] +% n;
+    }
+}
+
+/// The rows, and the levels that occur in each column.
+#[derive(Copy)]
+struct Totals {
+    rows: usize,
+    firsts: usize,
+    seconds: usize,
+    /// The logarithm of the probability of the table.
+    ln_chance: f64,
+}
+
+fn totals(w: &mut Work, first: usize, second: usize, facts: &[f64]) -> Totals {
+    clear(&mut w.firsts);
+    clear(&mut w.seconds);
+    let mut t = Totals { rows: 0, firsts: 0, seconds: 0, ln_chance: 0.0 };
+    for i in 0..first {
+        for j in 0..second {
+            let o = cell(&w.counts, i *% (second +% 1) +% j);
+            add_to(&mut w.firsts, i, o);
+            add_to(&mut w.seconds, j, o);
+            t.rows = t.rows +% o;
+            t.ln_chance = t.ln_chance - fact(&facts, o);
+        }
+    }
+    for i in 0..first {
+        let m = cell(&w.firsts, i);
+        t.firsts = if m > 0 { t.firsts +% 1 } else { t.firsts };
+        t.ln_chance = t.ln_chance + fact(&facts, m);
+    }
+    for j in 0..second {
+        let m = cell(&w.seconds, j);
+        t.seconds = if m > 0 { t.seconds +% 1 } else { t.seconds };
+        t.ln_chance = t.ln_chance + fact(&facts, m);
+    }
+    t.ln_chance = t.ln_chance - fact(&facts, t.rows);
+    t
+}
+
+/// Chi-squared, `sum (o - e)^2 / e` with `e = r c / n`. The differences come from `n o - r c`, which is exact below `2^53`, so that
+/// no digits are lost when the table is nearly even.
+fn unevenness(w: &Work, first: usize, second: usize, rows: f64) -> f64 {
+    let mut s = 0.0;
+    for i in 0..first {
+        let r = cell(&w.firsts, i) as% f64;
+        for j in 0..second {
+            let both = r * (cell(&w.seconds, j) as% f64);
+            if both > 0.0 {
+                let o = cell(&w.counts, i *% (second +% 1) +% j) as% f64;
+                let d = rows * o - both;
+                s = s + d / both * (d / rows);
+            }
+        }
+    }
+    s
+}
+
+/// Cramér's V with the correction of Bergsma (2013), as `ml_stats_category::cramers_v_corrected`.
+fn corrected(x: f64, n: f64, r: f64, c: f64) -> f64 {
+    let q = x / n - (r - 1.0) * (c - 1.0) / (n - 1.0);
+    let a = r - (r - 1.0) * (r - 1.0) / (n - 1.0);
+    let b = c - (c - 1.0) * (c - 1.0) / (n - 1.0);
+    let most = min(a - 1.0, b - 1.0);
+    if q > 0.0 && most > 0.0 { min(1.0, f64_sqrt(q / most)) } else { 0.0 }
+}
+
+pub fn tabled(a: &Ready, b: &Ready, facts: &[f64], work: &mut Work) -> Answer {
+    if a.codes.len() != b.codes.len() {
+        return nothing(0);
+    }
+    clear(&mut work.counts);
+    count(&a.codes, &b.codes, b.levels +% 1, &mut work.counts);
+    let t = totals(&mut work, a.levels, b.levels, &facts);
+    if t.firsts < 2 || t.seconds < 2 {
+        return nothing(t.rows);
+    }
+    let n = t.rows as% f64;
+    let x = unevenness(&work, a.levels, b.levels, n);
+    let (r, c) = (t.firsts as% f64, t.seconds as% f64);
+    let free = (r - 1.0) * (c - 1.0);
+    Answer {
+        statistic: x,
+        freedom: free,
+        p_value: min(1.0, max(ml_chi_squared::sf(x, free), ml_exp::exp(t.ln_chance))),
+        strength: corrected(x, n, r, c),
+        direction: 0.0,
+        rows: t.rows,
+    }
+}
+
+/// The largest place in a column.
+fn widest(places: &[u32]) -> u64 {
+    let mut most: u64 = 0;
+    for i in 0..places.len() {
+        if places[i] as u64 > most {
+            most = places[i] as u64;
+        }
+    }
+    most
+}
+
+/// The sum of `ln k!` over the sizes `k` of the groups of equal keys.
+fn of_runs(keys: &mut Vec<u64>, facts: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    ml_sort::sort(&mut keys)?;
+    let mut s = 0.0;
+    let mut size: usize = 0;
+    for i in 0..keys.len() {
+        size = size +% 1;
+        if i + 1 == keys.len() || keys[i] != keys[i + 1] {
+            s = s + fact(&facts, size);
+            size = 0;
+        }
+    }
+    Ok(s)
+}
+
+pub fn of_values(a: &Ready, b: &Ready, facts: &[f64]) -> Result<f64, Error> {
+    let n = a.codes.len();
+    if b.codes.len() != n || a.places.len() != n || b.places.len() != n {
+        return Err(Error::Shape);
+    }
+    let wide = widest(&b.places) +% 1;
+    let (none_a, none_b) = (a.levels as% u32, b.levels as% u32);
+    let mut first: Vec<u64> = vec_new();
+    let mut second: Vec<u64> = vec_new();
+    let mut both: Vec<u64> = vec_new();
+    for i in 0..n {
+        if a.codes[i] != none_a && b.codes[i] != none_b {
+            let (x, y) = (a.places[i] as u64, b.places[i] as u64);
+            push(&mut first, x)?;
+            push(&mut second, y)?;
+            push(&mut both, x *% wide +% y)?;
+        }
+    }
+    let rows = both.len();
+    let own = of_runs(&mut first, &facts)?;
+    let other = of_runs(&mut second, &facts)?;
+    let joint = of_runs(&mut both, &facts)?;
+    Ok(min(1.0, ml_exp::exp(own + other - joint - fact(&facts, rows))))
+}

@@ -1,0 +1,112 @@
+use ml_error::Error;
+use ml_impute_data::Data;
+use ml_matrix::{Matrix, shaped};
+use ml_table::{Table, sound};
+
+/// One filled table, with a record of every cell that was filled.
+///
+/// The filled values are guesses. A statistic of the filled table counts each as an observation, so
+/// its errors come out too small and its intervals too narrow, whichever way the table was filled.
+/// `ml_impute_chain` fills several tables and combines what they give, which corrects this. The
+/// README of that package compares both.
+
+/// Where a filled value comes from. The rows are those that the filler was made from.
+#[derive(Copy)]
+pub enum Source {
+    /// The mean of the column, or its most frequent class.
+    Column,
+    /// The mean of the values in the rows of `donors`, or the most frequent class among them.
+    Neighbours,
+    /// What the other numbers of the row lead to expect.
+    Expected,
+    /// The same with a random error.
+    Drawn,
+    /// The value of one row, drawn at random from all that have one.
+    Random,
+    /// The value of one row, drawn at random from those of the same group.
+    Group,
+    /// A rule for series, from the values at the steps of `donors`.
+    Rule,
+}
+
+/// A cell that was filled.
+#[derive(Copy)]
+pub struct Cell {
+    pub row: usize,
+    pub column: usize,
+    pub how: Source,
+    /// The rows that the value comes from are the `count` entries of `donors` from `first` on.
+    pub first: usize,
+    pub count: usize,
+}
+
+pub struct Filled {
+    /// The table with its holes filled. A cell that could not be filled still has a NaN.
+    pub values: Matrix,
+    /// The filled cells, row by row, and those of `ml_impute_series` column by column.
+    pub cells: Vec<Cell>,
+    pub donors: Vec<usize>,
+    /// The number of cells that are still missing.
+    pub left: usize,
+}
+
+/// The mean of the numbers of each column, or its most frequent class, and of several equally
+/// frequent ones the first. NaN for a column without values. The errors are those of
+/// `ml_impute_data::check`.
+pub fn centres(d: &Data) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == d.x.cols,
+        Err(_) => true,
+    };
+
+/// Fill every hole with the centre of its column, which makes columns less spread out and less
+/// correlated than they are. For a quick look, and as the measure that other fillers must beat.
+/// `centres` come from the data themselves or from others. `Error::Shape` when they are not one for
+/// each column.
+pub fn fill_with(d: &Data, centres: &[f64]) -> Result<Filled, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => shaped(f.values, d.x.rows as int, d.x.cols as int),
+        Err(_) => true,
+    };
+
+/// `t` with the filled columns in the places `columns`, which are those that `from_table` took. A
+/// column of integers stays one when all its filled values are whole, and becomes one of numbers
+/// otherwise. `Error::Shape` when `f` has another number of rows or columns, and `Error::Domain`
+/// for a class that its column does not have.
+pub fn completed(t: &Table, columns: &[usize], f: &Filled) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => sound(r),
+        Err(_) => true,
+    };
+
+/// A record without filled cells yet, for the other modules of the package.
+pub fn begin(x: &Matrix) -> Result<Filled, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => shaped(f.values, x.rows as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// Fill one cell and note how. A NaN fills nothing and counts as left. `Error::Shape` for a cell
+/// outside the table.
+pub fn put(
+    f: &mut Filled,
+    row: usize,
+    column: usize,
+    value: f64,
+    how: Source,
+    from: &[usize],
+) -> Result<(), Error>
+    uses alloc
+    ensures f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+    ensures f.values.data.len() == old(f).values.data.len();
+
+/// The record itself, or `Error::Shape` when its table has not this shape. For the other modules of the package.
+pub fn finished(f: Filled, rows: usize, cols: usize) -> Result<Filled, Error>
+    ensures match result {
+        Ok(r) => shaped(r.values, rows as int, cols as int),
+        Err(_) => true,
+    };

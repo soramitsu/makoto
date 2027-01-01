@@ -1,0 +1,185 @@
+use ml_geometry::point;
+use ml_graph::{FAR, chance, degree, hops, next_seed};
+use ml_order_links::{nth, real, set, set_real};
+use ml_real::{max, min};
+use ml_vec::{filled, push};
+
+pub fn surveyed(g: &Graph, pivots: usize) -> Result<Vec<Point>, Error> {
+    let n = g.count;
+    let mut out: Vec<Point> = vec_new();
+    if n == 0 {
+        return Ok(out);
+    }
+    let wide: usize = if pivots < n { pivots } else { n };
+    let mut table = filled(n *% wide, 0.0)?;
+    let mut nearest = filled(n, FAR)?;
+    let mut next = busiest(&g);
+    for p in 0..wide {
+        let far = hops(&g, next)?;
+        for i in 0..far.len() {
+            if nth(&far, i) == FAR {
+                return Err(Error::Domain);
+            }
+        }
+        note(&mut table, &mut nearest, &far, wide, p);
+        next = farthest(&nearest);
+    }
+    centre(&mut table, n, wide)?;
+    // The product of the table with itself, a square of `wide` numbers.
+    let mut square = filled(wide *% wide, 0.0)?;
+    multiply(&mut square, &table, n, wide);
+    let none: [f64; 0] = [];
+    // In a graph with symmetries two directions can stretch equally. From the same start the second search would then have nothing left in
+    // them, so it has a start of its own.
+    let first = leading(&square, wide, &none, 41)?;
+    let second = leading(&square, wide, &first, 97)?;
+    for i in 0..n {
+        let mut x: f64 = 0.0;
+        let mut y: f64 = 0.0;
+        for p in 0..wide {
+            let c = real(&table, i *% wide +% p);
+            x += c * real(&first, p);
+            y += c * real(&second, p);
+        }
+        push(&mut out, point(x, y))?;
+    }
+    Ok(out)
+}
+
+/// The thing with the most links.
+fn busiest(g: &Graph) -> usize {
+    let mut best: usize = 0;
+    let mut most: usize = 0;
+    for i in 0..g.count {
+        let d = degree(&g, i);
+        if d > most {
+            most = d;
+            best = i;
+        }
+    }
+    best
+}
+
+fn note(table: &mut [f64], nearest: &mut [usize], far: &[usize], wide: usize, p: usize) {
+    for i in 0..far.len() {
+        let d = far[i] as% f64;
+        set_real(&mut table, i *% wide +% p, d * d);
+        if far[i] < nth(&nearest, i) {
+            set(&mut nearest, i, far[i]);
+        }
+    }
+}
+
+fn farthest(nearest: &[usize]) -> usize {
+    let mut best: usize = 0;
+    let mut most: usize = 0;
+    for i in 0..nearest.len() {
+        if nearest[i] > most {
+            most = nearest[i];
+            best = i;
+        }
+    }
+    best
+}
+
+/// Take the means of rows and columns off, and half of what is left with the opposite sign.
+fn centre(table: &mut [f64], n: usize, wide: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut rows = filled(n, 0.0)?;
+    let mut cols = filled(wide, 0.0)?;
+    let mut all: f64 = 0.0;
+    for i in 0..n {
+        for p in 0..wide {
+            let x = real(&table, i *% wide +% p);
+            let r = real(&rows, i) + x / (wide as% f64);
+            let c = real(&cols, p) + x / (n as% f64);
+            set_real(&mut rows, i, r);
+            set_real(&mut cols, p, c);
+            all += x / (wide as% f64) / (n as% f64);
+        }
+    }
+    for i in 0..n {
+        for p in 0..wide {
+            let x = real(&table, i *% wide +% p) - real(&rows, i) - real(&cols, p) + all;
+            set_real(&mut table, i *% wide +% p, 0.0 - 0.5 * x);
+        }
+    }
+    Ok(())
+}
+
+fn multiply(square: &mut [f64], table: &[f64], n: usize, wide: usize) {
+    for p in 0..wide {
+        for q in 0..p +% 1 {
+            let mut sum: f64 = 0.0;
+            for i in 0..n {
+                sum += real(&table, i *% wide +% p) * real(&table, i *% wide +% q);
+            }
+            set_real(&mut square, p *% wide +% q, sum);
+            set_real(&mut square, q *% wide +% p, sum);
+        }
+    }
+}
+
+/// The direction in which a positive square matrix stretches the most, at right angles to `other`, as a vector of length 1. By repeated
+/// multiplication of a vector drawn from `start`, until it changes by less than a part in 10^9, or 300 times. A matrix of zeros gives zeros.
+fn leading(square: &[f64], wide: usize, other: &[f64], start: u64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = filled(wide, 0.0)?;
+    let mut seed: u64 = start;
+    for p in 0..wide {
+        seed = next_seed(seed);
+        set_real(&mut v, p, chance(seed) - 0.5);
+    }
+    straighten(&mut v, &other);
+    for step in 0..300u32 {
+        let mut w = filled(wide, 0.0)?;
+        for p in 0..wide {
+            let mut sum: f64 = 0.0;
+            for q in 0..wide {
+                sum += real(&square, p *% wide +% q) * real(&v, q);
+            }
+            set_real(&mut w, p, sum);
+        }
+        let straight = straighten(&mut w, &other);
+        if !straight {
+            return filled(wide, 0.0);
+        }
+        let mut change: f64 = 0.0;
+        for p in 0..wide {
+            change = max(change, f64_abs(real(&w, p) - real(&v, p)));
+        }
+        v = w;
+        if change < 1e-9 {
+            break;
+        }
+    }
+    Ok(v)
+}
+
+/// Take the part of `v` along `other` away and give the rest the length 1. False if nothing is left.
+fn straighten(v: &mut [f64], other: &[f64]) -> bool {
+    let mut along: f64 = 0.0;
+    for p in 0..other.len() {
+        along += real(&v, p) * other[p];
+    }
+    let mut most: f64 = 0.0;
+    for p in 0..v.len() {
+        v[p] = v[p] - along * real(&other, p);
+        most = max(most, f64_abs(v[p]));
+    }
+    if !(most > 1e-200) {
+        return false;
+    }
+    let mut sum: f64 = 0.0;
+    for p in 0..v.len() {
+        v[p] = v[p] / most;
+        sum += v[p] * v[p];
+    }
+    let long = f64_sqrt(sum);
+    for p in 0..v.len() {
+        v[p] = v[p] / long;
+    }
+    true
+}

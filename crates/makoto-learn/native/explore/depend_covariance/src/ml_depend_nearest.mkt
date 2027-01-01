@@ -1,0 +1,355 @@
+use ml_depend_newton::{Found, add_diagonal, found_for, search};
+use ml_eigen::decompose;
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_real::max;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::filled;
+use ml_vector::{add_scaled, largest_abs};
+
+/// `2^-52`.
+const ROUNDING: f64 = 2.220446049250313e-16;
+
+pub fn search_default() -> Search {
+    Search { floor: 0.0, tolerance: 1e-12, limit: 100 }
+}
+
+fn mirrored(a: &mut [f64], n: usize)
+    requires a.len() == n * n
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * n
+    {
+        for j in 0..i
+            invariant a.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                cell_fits(j as int, i as int, n as int, n as int);
+            }
+            a[j * n + i] = a[i * n + j];
+        }
+    }
+}
+
+/// Add `by v v^T` for column `k` of `v` to the elements on and below the diagonal.
+fn add_square(v: &[f64], n: usize, k: usize, times: f64, a: &mut [f64], w: &mut [f64])
+    requires v.len() == n * n && a.len() == n * n && w.len() == n && k < n
+    ensures a.len() == old(a).len()
+    ensures w.len() == old(w).len()
+{
+    ml_matrix_cells::read_column(&v, n, n, k, &mut w);
+    for i in 0..n
+        invariant a.len() == n * n
+        invariant w.len() == n
+    {
+        proof {
+            ml_matrix_cells::strip_fits(i as int, n as int, n as int, 0, i as int + 1);
+        }
+        add_scaled(times * w[i], &w[0..i + 1], &mut a[i * n..i * n + (i + 1)]);
+    }
+}
+
+/// Raise the eigenvalues below `floor` to it: add `(floor - d_k) v_k v_k^T` for each of them. Returns
+/// the sum of the squares of what was added.
+fn raise(a: &mut [f64], n: usize, d: &[f64], v: &[f64], floor: f64) -> Result<f64, Error>
+    uses alloc
+    requires a.len() == n * n && v.len() == n * n && d.len() == n
+    ensures a.len() == old(a).len()
+{
+    let mut w = filled(n, 0.0)?;
+    let mut s = 0.0;
+    for k in 0..n
+        invariant a.len() == n * n
+        invariant w.len() == n
+    {
+        if d[k] < floor {
+            let more = floor - d[k];
+            add_square(&v, n, k, more, &mut a, &mut w);
+            s = s + more * more;
+        }
+    }
+    mirrored(&mut a, n);
+    Ok(s)
+}
+
+/// The fields of a result beside the matrix.
+#[derive(Copy)]
+struct Report {
+    distance: f64,
+    least: f64,
+    changed: bool,
+    iterations: usize,
+    residual: f64,
+    converged: bool,
+}
+
+fn joined(values: Matrix, r: Report, n: usize) -> Nearest
+    requires shaped(values, n as int, n as int)
+    ensures square(result, n as int)
+{
+    Nearest {
+        values: values,
+        distance: r.distance,
+        least: r.least,
+        changed: r.changed,
+        iterations: r.iterations,
+        residual: r.residual,
+        converged: r.converged,
+    }
+}
+
+fn last(d: &[f64]) -> f64 {
+    if d.len() == 0 { 0.0 } else { d[d.len() - 1] }
+}
+
+/// What rounding can take from an eigenvalue: `n 2^-52` of the largest magnitude.
+fn slack(d: &[f64]) -> f64 {
+    d.len() as% f64 * ROUNDING * largest_abs(&d)
+}
+
+pub fn semidefinite(a: &Matrix, floor: f64) -> Result<Nearest, Error> {
+    if !is_valid(&a) || a.rows != a.cols {
+        return Err(Error::Shape);
+    }
+    if !(f64_abs(floor) < ml_real::INFINITY) {
+        return Err(Error::Domain);
+    }
+    let n = a.rows;
+    let mut out = copied(&a)?;
+    mirrored(&mut out.data, n);
+    let e = decompose(&out)?;
+    let mut s = 0.0;
+    let changed = last(&e.values) < floor - slack(&e.values);
+    if changed {
+        s = raise(&mut out.data, n, &e.values, &e.vectors.data, floor)?;
+    }
+    let r = Report {
+        distance: f64_sqrt(s),
+        least: last(&e.values),
+        changed: changed,
+        iterations: 0,
+        residual: 0.0,
+        converged: e.converged,
+    };
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    Ok(joined(out, r, n))
+}
+
+// ---- The same diagonal ----
+
+/// The square roots of the diagonal, and 1 for a row of zeros. False when that is not possible.
+fn roots(a: &[f64], n: usize, s: &mut [f64]) -> bool
+    requires a.len() == n * n && s.len() == n
+    ensures s.len() == old(s).len()
+{
+    let mut good = true;
+    for i in 0..n
+        invariant s.len() == n
+    {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        let v = a[i * n + i];
+        s[i] = if v > 0.0 { f64_sqrt(v) } else { 1.0 };
+        if !(v > 0.0) && !(v == 0.0 && empty(&a, n, i)) {
+            good = false;
+        }
+    }
+    good
+}
+
+/// Whether row and column `i` hold only zeros, on and below the diagonal.
+fn empty(a: &[f64], n: usize, i: usize) -> bool
+    requires a.len() == n * n && i < n
+{
+    for j in 0..n {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+            cell_fits(j as int, i as int, n as int, n as int);
+        }
+        let v = if j < i { a[i * n + j] } else { a[j * n + i] };
+        if v != 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The quotients `a[i][j] / (s_i s_j)` with `diagonal` on the diagonal, both triangles.
+fn quotients(a: &[f64], n: usize, s: &[f64], diagonal: f64, r: &mut [f64])
+    requires a.len() == n * n && s.len() == n && r.len() == n * n
+    ensures r.len() == old(r).len()
+{
+    for i in 0..n
+        invariant r.len() == n * n
+    {
+        for j in 0..i + 1
+            invariant r.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                cell_fits(j as int, i as int, n as int, n as int);
+            }
+            let v = if i == j { diagonal } else { a[i * n + j] / s[i] / s[j] };
+            r[i * n + j] = v;
+            r[j * n + i] = v;
+        }
+    }
+}
+
+fn read_roots(a: &[f64], n: usize, s: &mut [f64])
+    requires a.len() == n * n && s.len() == n
+    ensures s.len() == old(s).len()
+{
+    for i in 0..n
+        invariant s.len() == n
+    {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        s[i] = f64_sqrt(max(a[i * n + i], 0.0));
+    }
+}
+
+/// `goal a[i][j] / (s_i s_j)`, and 1 on the diagonal.
+fn level(a: &mut [f64], n: usize, s: &[f64], goal: f64)
+    requires a.len() == n * n && s.len() == n
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * n
+    {
+        for j in 0..n
+            invariant a.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            a[i * n + j] = if i == j { 1.0 } else { goal * (a[i * n + j] / (s[i] * s[j])) };
+        }
+    }
+    mirrored(&mut a, n);
+}
+
+/// The distance of the rows of `x` from `r` with 1 on the diagonal of both.
+fn distance(x: &[f64], r: &[f64], n: usize) -> f64
+    requires x.len() == n * n && r.len() == n * n
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..n {
+        for j in 0..n {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            if i != j {
+                let d = x[i * n + j] - r[i * n + j];
+                accumulate(&mut s, d * d);
+            }
+        }
+    }
+    f64_sqrt(total(s))
+}
+
+/// `out[i][j] = s_i s_j x[i][j]` beside the diagonal, which stays that of `a`.
+fn return_units(x: &[f64], n: usize, s: &[f64], out: &mut [f64])
+    requires x.len() == n * n && s.len() == n && out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n * n
+    {
+        for j in 0..n
+            invariant out.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            if j < i {
+                out[i * n + j] = x[i * n + j] * s[i] * s[j];
+            }
+        }
+    }
+    mirrored(&mut out, n);
+}
+
+/// The semidefinite part of `R + Diag(y)`, scaled to the diagonal 1 with `floor` added to it.
+fn part_at(r: &[f64], f: &Found, goal: f64, n: usize, out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    requires found_for(f, n as int) && r.len() == n * n && out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    ml_matrix_cells::copy(&r, &mut out);
+    add_diagonal(&mut out, n, &f.y);
+    let more = raise(&mut out, n, &f.e.values, &f.e.vectors.data, 0.0)?;
+    let mut s = filled(n, 0.0)?;
+    read_roots(&out, n, &mut s);
+    level(&mut out, n, &s, goal);
+    Ok(())
+}
+
+fn unchanged(least: f64, converged: bool) -> Report {
+    Report {
+        distance: 0.0,
+        least: least,
+        changed: false,
+        iterations: 0,
+        residual: 0.0,
+        converged: converged,
+    }
+}
+
+/// Change `out`, a copy of the matrix `a`.
+fn repaired(a: &[f64], o: Search, n: usize, out: &mut [f64]) -> Result<Report, Error>
+    uses alloc
+    requires a.len() == n * n && out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    let mut s = filled(n, 0.0)?;
+    let good = roots(&a, n, &mut s);
+    if !good {
+        return Err(Error::Domain);
+    }
+    let goal = 1.0 - o.floor;
+    let mut r = zeros(n, n)?;
+    quotients(&a, n, &s, goal, &mut r.data);
+    let f = search(&r, goal, o.tolerance, o.limit)?;
+    if f.least >= -slack(&f.e.values) {
+        return Ok(unchanged(f.least + o.floor, f.e.converged));
+    }
+    let mut x = zeros(n, n)?;
+    part_at(&r.data, &f, goal, n, &mut x.data)?;
+    let residual = largest_abs(&f.slopes);
+    let far = distance(&x.data, &r.data, n);
+    return_units(&x.data, n, &s, &mut out);
+    Ok(
+        Report {
+            distance: far,
+            least: f.least + o.floor,
+            changed: true,
+            iterations: f.iterations,
+            residual: residual,
+            converged: residual <= o.tolerance,
+        },
+    )
+}
+
+pub fn same_diagonal(a: &Matrix, o: Search) -> Result<Nearest, Error> {
+    if !is_valid(&a) || a.rows != a.cols {
+        return Err(Error::Shape);
+    }
+    if !(o.floor >= 0.0 && o.floor < 1.0) || !(o.tolerance > 0.0) {
+        return Err(Error::Domain);
+    }
+    let n = a.rows;
+    let mut out = copied(&a)?;
+    mirrored(&mut out.data, n);
+    let r = repaired(&a.data, o, n, &mut out.data)?;
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    Ok(joined(out, r, n))
+}

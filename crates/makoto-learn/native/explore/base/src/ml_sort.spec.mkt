@@ -1,0 +1,102 @@
+use ml_error::Error;
+use ml_vec::within;
+
+/// A total order for sorting. `le(a, b)` says that `a` may come before `b`.
+///
+/// `ml_set` accepts any implementation. The sorts below are proved for the integer types in
+/// this file only: their lemmas do not go through for records. Sort records by calling
+/// `argsort` on a vector of integer keys and visiting them in that order.
+pub trait Key {
+    spec fn le(a: Self, b: Self) -> bool;
+    fn at_most(&self, other: &Self) -> bool
+        ensures result == Self::le(self, other);
+    lemma le_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+    lemma le_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b) && Self::le(b, c)
+        ensures Self::le(a, c);
+}
+
+example u64::at_most(3, 3) == true;
+example u64::at_most(3, 3) != false;
+example i64::at_most(-3, 3) == true;
+example i64::at_most(-3, 3) != false;
+example usize::at_most(3, 3) == true;
+example usize::at_most(3, 3) != false;
+example u128::at_most(3, 3) == true;
+example u128::at_most(3, 3) != false;
+example i128::at_most(-3, 3) == true;
+example i128::at_most(-3, 3) != false;
+
+/// `a[lo..hi]` is in nondecreasing order.
+pub spec fn run<T: Key>(a: Seq<T>, lo: int, hi: int) -> bool
+    requires 0 <= lo && hi <= a.len()
+{
+    forall |i in lo..hi - 1| T::le(a[i], a[i + 1])
+}
+
+/// The keys that `s[lo..hi]` selects are in nondecreasing order.
+pub spec fn run_by<T: Key>(s: Seq<usize>, keys: Seq<T>, lo: int, hi: int) -> bool
+    requires 0 <= lo && hi <= s.len() && within(s, keys.len())
+{
+    forall |i in lo..hi - 1| T::le(keys[s[i] as int], keys[s[i + 1] as int])
+}
+
+/// Sort `a` in nondecreasing order. Equal elements keep their order. The merge storage holds
+/// `a.len()` elements. A refused reservation leaves `a` unchanged.
+pub fn sort<T: Copy + Key>(a: &mut [T]) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> run(a@, 0, a.len())
+    ensures is_err(result) ==> a@ == old(a)@;
+
+example sort([3u64, 1, 2] => [1, 2, 3]) == Ok(());
+example sort([3u64, 1, 2] => [3, 1, 2]) != Ok(());
+
+/// `sort` with caller storage and no allocation. The final contents of `spare` are unspecified.
+pub fn sort_with<T: Copy + Key>(a: &mut [T], spare: &mut [T])
+    requires spare.len() == a.len()
+    ensures run(a@, 0, a.len());
+
+example sort_with([3u64, 1, 2] => [1, 2, 3], [0u64, 0, 0] => [1, 2, 3]);
+example sort_with([3u64, 1, 2] => [3, 1, 2], [0u64, 0, 0] => [1, 2, 3]) forbids ();
+
+/// The indices that visit `keys` in nondecreasing order. Equal keys keep their order.
+pub fn argsort<T: Copy + Key>(keys: &[T]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == keys.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, keys.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, keys.len()) && run_by(v@, keys@, 0, v.len()),
+        Err(_) => true,
+    };
+
+example argsort([30u64, 10, 20]) == Ok([1, 2, 0]);
+example argsort([30u64, 10, 20]) != Ok([0, 1, 2]);
+
+/// The number of leading elements of a sorted slice that lie strictly below `x`, which is the
+/// first position where `x` can be inserted.
+pub fn lower_bound<T: Key>(a: &[T], x: &T) -> usize
+    requires run(a@, 0, a.len())
+    ensures result <= a.len()
+    ensures forall |i in 0..result| !T::le(x, a[i])
+    ensures forall |i in result..a.len()| T::le(x, a[i]);
+
+example lower_bound([10u64, 20, 20, 30], 20) == 1;
+example lower_bound([10u64, 20, 20, 30], 20) != 2;
+
+/// The number of leading elements of a sorted slice that are at most `x`, which is the last
+/// position where `x` can be inserted.
+pub fn upper_bound<T: Key>(a: &[T], x: &T) -> usize
+    requires run(a@, 0, a.len())
+    ensures result <= a.len()
+    ensures forall |i in 0..result| T::le(a[i], x)
+    ensures forall |i in result..a.len()| !T::le(a[i], x);
+
+example upper_bound([10u64, 20, 20, 30], 20) == 3;
+example upper_bound([10u64, 20, 20, 30], 20) != 2;

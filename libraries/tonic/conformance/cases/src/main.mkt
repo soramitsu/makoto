@@ -1,0 +1,121 @@
+// The gRPC cases for the tonic client driver.
+//
+//   tonic_cases commands LIST PORT [CALLS]
+//       print the driver's commands for a list of cases
+//   tonic_cases check LIST PORT ANSWERS [CALLS]
+//       check the driver's answers in the file ANSWERS. Every case prints a
+//       line with PASS or FAIL. The exit status is 1 when a case failed
+//   tonic_cases port
+//       print a free port of 127.0.0.1
+//
+// PORT is the main port of server.js. LIST is `calls`, `full`, `queued`,
+// `many`, `long` (with CALLS) or the name of a case with its own target. A
+// line `S N` among the commands is for the script: it reads the server's
+// counters once the server has seen N streams.
+mod calls;
+mod pools;
+mod run;
+use run::Run;
+use run::says;
+use std::decimal::argument;
+use std::file_args::path_argument;
+
+fn is(word: &[u8], want: &[u8]) -> bool {
+    let same = std::bytes::equal(&word, &want);
+    same
+}
+
+/// Go through one list. Return nothing for an unknown name.
+fn play(r: &mut Run, list: &[u8], extra: usize) -> Option<bool> uses io, env, alloc {
+    // These drivers refuse their target and print nothing else.
+    let trust = is(&list, b"empty-trust");
+    let lone = is(&list, b"lone-certificate");
+    if trust || lone {
+        let first = says(&mut r, b"START FAILED");
+        if trust {
+            run::check(&mut r, b"empty trust list refused at start", true, &first);
+        } else {
+            run::check(&mut r, b"certificate without key refused", true, &first);
+        }
+        return Some(true);
+    }
+    let calls = is(&list, b"calls");
+    let long = is(&list, b"long");
+    let first = says(&mut r, b"READY");
+    if calls {
+        run::check(&mut r, b"driver starts", true, &first);
+        calls::cases(&mut r);
+    } else if long {
+        let count = argument(extra, 100000000)?;
+        if count < 100 { return None; }
+        run::check(&mut r, b"leak driver starts", true, &first);
+        pools::long(&mut r, count);
+    } else {
+        let full = is(&list, b"full");
+        let queued = is(&list, b"queued");
+        let many = is(&list, b"many");
+        if full {
+            pools::full(&mut r);
+        } else if queued {
+            pools::queued(&mut r);
+        } else if many {
+            pools::many(&mut r);
+        } else {
+            let known = calls::single(&mut r, &list);
+            if !known { return None; }
+        }
+    }
+    run::quit(&mut r);
+    Some(true)
+}
+
+fn free_port() -> Option<bool> uses io, net {
+    let h = os_listen(b"127.0.0.1", 9, 0, 1);
+    if h < 0 { return None; }
+    let port = os_local_port(h);
+    let closed = os_net_close(h);
+    if port <= 0 { return None; }
+    print_int(port);
+    println();
+    Some(true)
+}
+
+fn answers(path: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    match std::fs::read(&path, 16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn command() -> Option<bool> uses io, env, fs, alloc, net {
+    let name = path_argument(1)?;
+    let asking = is(&name, b"port");
+    if asking { return free_port(); }
+    let list = path_argument(2)?;
+    let port = argument(3, 65535)?;
+    if port == 0 { return None; }
+    let printing = is(&name, b"commands");
+    if printing {
+        let mut r = run::printing(port);
+        return play(&mut r, &list, 4);
+    }
+    let checking = is(&name, b"check");
+    if !checking { return None; }
+    let path = path_argument(4)?;
+    let text = answers(&path)?;
+    let mut r = run::checking(port, text);
+    let played = play(&mut r, &list, 5)?;
+    Some(r.failed == 0)
+}
+
+fn main() -> u8 uses io, env, fs, alloc, net {
+    let done = command();
+    match done {
+        Some(good) => { return if good { 0 } else { 1 }; }
+        None => {}
+    }
+    print_str("usage: tonic_cases commands LIST PORT [CALLS]\n");
+    print_str("       tonic_cases check LIST PORT ANSWERS [CALLS]\n");
+    print_str("       tonic_cases port\n");
+    2
+}

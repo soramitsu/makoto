@@ -1,0 +1,806 @@
+// Records for the language_tags harness and the lines it must print. The
+// parsers transcribe actix-http 3.18.12, actix-web 4.15 and language-tags
+// 0.3.2. Q-values use exact f32 arithmetic, while the library uses integers
+// and a table of boundaries. No code is shared with the library. The random
+// records repeat CPython's generator with seed 20261218.
+//
+//   language_tags_reference records    records for the harness
+//   language_tags_reference check      compare the harness output, print the counts
+use std::bytes::equal;
+use std::mt19937::seed;
+use std::mt19937::below;
+use std::mt19937::fraction53;
+
+// The first fraction53 values whose quotients by 2^53 are not below 0.05 to 0.95.
+const P05: u64 = 450359962737050;
+const P10: u64 = 900719925474100;
+const P20: u64 = 1801439850948199;
+const P25: u64 = 2251799813685248;
+const P50: u64 = 4503599627370496;
+const P60: u64 = 5404319552844595;
+const P70: u64 = 6305039478318694;
+const P95: u64 = 8556839292003942;
+// A refused tag or q-value.
+const REFUSED: usize = 1000000;
+
+struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+// Texts that each end with a bar.
+struct Lists {
+    browser: Vec<u8>,
+    tags: Vec<u8>,
+    grandfathered: Vec<u8>,
+}
+
+struct Run {
+    check: bool,
+    failed: bool,
+    records: u64,
+    kept: u64,
+}
+
+#[derive(Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+fn draw(r: &mut Random, upper: usize) -> usize {
+    below(&mut r.state, &mut r.cursor, upper)
+}
+
+fn chance(r: &mut Random, limit: u64) -> bool {
+    let value = fraction53(&mut r.state, &mut r.cursor);
+    value < limit
+}
+
+// ---- Texts ----
+
+fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+fn add_byte(out: &mut Vec<u8>, byte: u8) uses alloc {
+    let ready = vec_try_reserve(&mut out, 1);
+    assert ready;
+    vec_push(&mut out, byte);
+}
+
+fn add_number(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut digits = [0u8; 20];
+    let mut at: usize = 20;
+    let mut rest = value;
+    while rest > 0 || at == 20
+        decreases at
+    {
+        at -= 1;
+        digits[at] = 48 + (rest % 10) as u8;
+        rest = rest / 10;
+    }
+    add(&mut out, &digits[at..20]);
+}
+
+fn fields(list: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0usize..list.len() { if list[i] == 124 { n += 1; } }
+    n
+}
+
+fn field(list: &[u8], i: usize) -> Span {
+    let mut start: usize = 0;
+    let mut left = i;
+    for j in 0usize..list.len() {
+        if list[j] == 124 {
+            if left == 0 { return Span { start: start, end: j }; }
+            left -= 1;
+            start = j + 1;
+        }
+    }
+    assert false;
+    Span { start: 0, end: 0 }
+}
+
+fn add_field(out: &mut Vec<u8>, list: &[u8], i: usize) uses alloc {
+    let span = field(&list, i);
+    add(&mut out, &list[span.start..span.end]);
+}
+
+// random.choice over the fields of a list.
+fn add_choice(out: &mut Vec<u8>, r: &mut Random, list: &[u8]) uses alloc {
+    let count = fields(&list);
+    let which = draw(&mut r, count);
+    add_field(&mut out, &list, which);
+}
+
+fn upper(c: u8) -> bool { c >= 65 && c <= 90 }
+
+fn letter(c: u8) -> bool { upper(c) || (c >= 97 && c <= 122) }
+
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn lower(c: u8) -> u8 {
+    if upper(c) { c + 32 } else { c }
+}
+
+fn same_folded(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if lower(a[i]) != lower(b[i]) { return false; } }
+    true
+}
+
+// ---- f32 ----
+
+// value / 2^shift, with a value of 24 bits.
+#[derive(Copy)]
+struct Float {
+    value: u128,
+    shift: u32,
+}
+
+// The f32 nearest to num / den, ties to even. 0 < num, and the quotient is
+// between 2^-90 and 2^23.
+fn nearest(num: u128, den: u128) -> Float {
+    let mut shift: u32 = 0;
+    while (num << shift) / den < 8388608 && shift < 100
+        decreases 100 - shift
+    {
+        shift += 1;
+    }
+    let scaled = num << shift;
+    let mut value = scaled / den;
+    let rest = scaled % den * 2;
+    if rest > den || (rest == den && value % 2 == 1) { value += 1; }
+    Float { value: value, shift: shift }
+}
+
+// Quality::try_from of a text of at most five bytes, in thousandths. The
+// grammar is [+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?. Infinity and
+// NaN are out of range, so they need no case of their own.
+fn quality(text: &[u8]) -> usize {
+    let n = text.len();
+    let mut at: usize = 0;
+    let negative = n > 0 && text[0] == 45;
+    if n > 0 && (text[0] == 43 || text[0] == 45) { at = 1; }
+    let mut number: u128 = 0;
+    let mut digits: usize = 0;
+    let mut scale: usize = 0;
+    let mut dotted = false;
+    while at < n && (digit(text[at]) || (text[at] == 46 && !dotted))
+        decreases n - at
+    {
+        if text[at] == 46 { dotted = true; }
+        else {
+            number = number * 10 + (text[at] - 48) as u128;
+            digits += 1;
+            if dotted { scale += 1; }
+        }
+        at += 1;
+    }
+    if digits == 0 { return REFUSED; }
+    let mut exponent: usize = 0;
+    let mut raises = true;
+    if at < n {
+        if text[at] != 69 && text[at] != 101 { return REFUSED; }
+        at += 1;
+        if at < n && (text[at] == 43 || text[at] == 45) {
+            raises = text[at] == 43;
+            at += 1;
+        }
+        if at == n { return REFUSED; }
+        for i in at..n {
+            if !digit(text[i]) { return REFUSED; }
+            exponent = exponent * 10 + (text[i] - 48) as usize;
+        }
+    }
+    if number == 0 { return 0; }
+    // The number is number * 10^(exponent - scale) and has at most five digits.
+    if raises && exponent > scale { return REFUSED; }
+    let power = if raises { scale - exponent } else { scale + exponent };
+    // No thousandth is left. Five bytes have no room for a sign here.
+    if power > 20 { return 0; }
+    let mut den: u128 = 1;
+    for i in 0usize..power { den = den * 10; }
+    let a = nearest(number, den);
+    if negative || a.value > (1u128 << a.shift) { return REFUSED; }
+    let b = nearest(a.value * 1000, 1u128 << a.shift);
+    (b.value >> b.shift) as usize
+}
+
+// ---- language-tags ----
+
+fn letters(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if !letter(text[i]) { return false; } }
+    true
+}
+
+fn alphanumeric(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if !letter(text[i]) && !digit(text[i]) { return false; } }
+    true
+}
+
+fn numeric(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if !digit(text[i]) { return false; } }
+    true
+}
+
+fn grandfathered(text: &[u8], names: &[u8]) -> bool {
+    let mut start: usize = 0;
+    for i in 0usize..names.len() {
+        if names[i] == 124 {
+            if same_folded(&text, &names[start..i]) { return true; }
+            start = i + 1;
+        }
+    }
+    false
+}
+
+// The positions in a tag, in the order that the parser allows.
+const START: u32 = 0;
+const LANGUAGE: u32 = 1;
+const EXTLANG: u32 = 2;
+const SCRIPT: u32 = 3;
+const REGION: u32 = 4;
+const EXTENSION: u32 = 5;
+const PRIVATE: u32 = 6;
+
+// LanguageTag::parse and primary_language: the length of the primary
+// language, or REFUSED.
+fn parse_tag(text: &[u8], names: &[u8]) -> usize {
+    if grandfathered(&text, &names) { return text.len(); }
+    if text.len() >= 2 && lower(text[0]) == 120 && text[1] == 45 {
+        for i in 0usize..text.len() {
+            if !letter(text[i]) && !digit(text[i]) && text[i] != 45 { return REFUSED; }
+        }
+        if text.len() == 2 { return REFUSED; }
+        return text.len();
+    }
+    let mut state = START;
+    let mut expected = false;
+    let mut language: usize = 0;
+    let mut extlangs: usize = 0;
+    let mut start: usize = 0;
+    for i in 0usize..text.len() + 1 {
+        if i == text.len() || text[i] == 45 {
+            let n = i - start;
+            if n == 0 || n > 8 || !alphanumeric(&text[start..i]) { return REFUSED; }
+            let alpha = letters(&text[start..i]);
+            let single = n == 1;
+            if state == START {
+                if n < 2 || !alpha { return REFUSED; }
+                language = i;
+                state = if n < 4 { LANGUAGE } else { EXTLANG };
+            } else if state == PRIVATE {
+                expected = false;
+            } else if single {
+                if state == EXTENSION && expected { return REFUSED; }
+                state = if lower(text[start]) == 120 { PRIVATE } else { EXTENSION };
+                expected = true;
+            } else if state == EXTENSION {
+                expected = false;
+            } else if state == LANGUAGE && n == 3 && alpha {
+                extlangs += 1;
+                if extlangs > 3 { return REFUSED; }
+            } else if state <= EXTLANG && n == 4 && alpha {
+                state = SCRIPT;
+            } else if state <= SCRIPT && ((n == 2 && alpha) || (n == 3 && numeric(&text[start..i]))) {
+                state = REGION;
+            } else if n >= 5 || (n == 4 && digit(text[start])) {
+                state = REGION;
+            } else {
+                return REFUSED;
+            }
+            start = i + 1;
+        }
+    }
+    if expected { return REFUSED; }
+    language
+}
+
+// ---- actix Accept-Language ----
+
+fn trimmed(text: &[u8], start: usize, end: usize) -> Span {
+    let mut s = start;
+    let mut e = end;
+    while s < e && blank(text[s])
+        decreases e - s
+    {
+        s += 1;
+    }
+    while e > s && blank(text[e - 1])
+        decreases e - s
+    {
+        e -= 1;
+    }
+    Span { start: s, end: e }
+}
+
+fn blank(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn add_item(out: &mut Vec<u8>, any: usize, span: Span, primary: usize, q: usize, next: usize) uses alloc {
+    add_byte(&mut out, 32);
+    add_number(&mut out, any);
+    add_byte(&mut out, 44);
+    add_number(&mut out, span.start);
+    add_byte(&mut out, 44);
+    add_number(&mut out, span.end);
+    add_byte(&mut out, 44);
+    add_number(&mut out, primary);
+    add_byte(&mut out, 44);
+    add_number(&mut out, q);
+    add_byte(&mut out, 44);
+    add_number(&mut out, next);
+}
+
+// One part of a header between commas. A refused part is left out.
+fn quality_item(out: &mut Vec<u8>, v: &[u8], part: Span, next: usize, names: &[u8]) -> bool uses alloc {
+    let mut raw = trimmed(&v, part.start, part.end);
+    if raw.start == raw.end { return false; }
+    let mut q: usize = 1000;
+    let mut semicolon = raw.end;
+    while semicolon > raw.start && v[semicolon - 1] != 59
+        decreases semicolon
+    {
+        semicolon -= 1;
+    }
+    if semicolon > raw.start {
+        let value = trimmed(&v, semicolon, raw.end);
+        if value.end - value.start < 2 { return false; }
+        if lower(v[value.start]) == 113 && v[value.start + 1] == 61 {
+            if value.end - value.start > 7 { return false; }
+            q = quality(&v[value.start + 2..value.end]);
+            if q == REFUSED { return false; }
+            raw = trimmed(&v, raw.start, semicolon - 1);
+        }
+    }
+    if raw.end == raw.start + 1 && v[raw.start] == 42 {
+        add_item(&mut out, 1, raw, raw.end, q, next);
+        return true;
+    }
+    let primary = parse_tag(&v[raw.start..raw.end], &names);
+    if primary == REFUSED { return false; }
+    add_item(&mut out, 0, raw, raw.start + primary, q, next);
+    true
+}
+
+// AcceptLanguage::parse over one header value. Returns the number of items.
+fn header_line(out: &mut Vec<u8>, v: &[u8], names: &[u8]) -> u64 uses alloc {
+    let n = v.len();
+    let mut visible: usize = 0;
+    while visible < n && (v[visible] == 9 || (v[visible] >= 32 && v[visible] <= 126))
+        decreases n - visible
+    {
+        visible += 1;
+    }
+    add(&mut out, b"V ");
+    add_number(&mut out, visible);
+    let mut kept: u64 = 0;
+    let mut start: usize = 0;
+    for i in 0usize..n + 1 {
+        if i == n || v[i] == 44 {
+            let next = if i == n { n } else { i + 1 };
+            let part = Span { start: start, end: i };
+            let found = quality_item(&mut out, &v, part, next, &names);
+            if found { kept += 1; }
+            start = next;
+        }
+    }
+    kept
+}
+
+fn tag_line(out: &mut Vec<u8>, text: &[u8], span: Span, names: &[u8]) uses alloc {
+    let mut primary = REFUSED;
+    if span.end > span.start { primary = parse_tag(&text[span.start..span.end], &names); }
+    if primary == REFUSED {
+        add(&mut out, b"T 0 0 0 0");
+        return;
+    }
+    add(&mut out, b"T 1 ");
+    add_number(&mut out, span.start);
+    add_byte(&mut out, 32);
+    add_number(&mut out, span.end);
+    add_byte(&mut out, 32);
+    add_number(&mut out, span.start + primary);
+}
+
+// The size of a White_Space character that is the whole text, or 0.
+fn white_space(text: &[u8]) -> usize {
+    let n = text.len();
+    if n == 1 && blank(text[0]) { return 1; }
+    if n == 2 && text[0] == 0xc2 && (text[1] == 0x85 || text[1] == 0xa0) { return 2; }
+    if n != 3 { return 0; }
+    let low = text[2];
+    let found = (text[0] == 0xe1 && text[1] == 0x9a && low == 0x80)
+        || (text[0] == 0xe2 && text[1] == 0x80 && (low <= 0x8a || low == 0xa8 || low == 0xa9 || low == 0xaf))
+        || (text[0] == 0xe2 && text[1] == 0x81 && low == 0x9f)
+        || (text[0] == 0xe3 && text[1] == 0x80 && low == 0x80);
+    if found { 3 } else { 0 }
+}
+
+// str::trim of a UTF-8 text.
+fn trimmed_utf8(text: &[u8]) -> Span {
+    let mut s: usize = 0;
+    let mut e = text.len();
+    for i in 0usize..text.len() {
+        for size in 1usize..4 {
+            if size <= e - s && white_space(&text[s..s + size]) != 0 { s += size; }
+        }
+    }
+    for i in 0usize..text.len() {
+        for size in 1usize..4 {
+            if size <= e - s && white_space(&text[e - size..e]) != 0 { e -= size; }
+        }
+    }
+    Span { start: s, end: e }
+}
+
+// eq_ignore_ascii_case with a lowercase text: start, end, its length, the
+// text, and the bytes that the span belongs to.
+fn equal_line(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let start = data[0] as usize;
+    let end = data[1] as usize;
+    let size = data[2] as usize;
+    let n = data.len() - 3 - size;
+    let mut matched = start <= end && end <= n && end - start == size;
+    for i in 0usize..size {
+        if matched && lower(data[3 + size + start + i]) != data[3 + i] { matched = false; }
+    }
+    if matched { add(&mut out, b"Q 1"); } else { add(&mut out, b"Q 0"); }
+}
+
+// ---- Records ----
+
+// Read one line of standard input.
+fn line() -> Vec<u8> uses io, alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..65536 {
+        match read_byte() {
+            Some(b) => {
+                if b == 10 { return out; }
+                add_byte(&mut out, b);
+            }
+            None => { return out; }
+        }
+    }
+    return out;
+}
+
+fn record(run: &mut Run, lists: &Lists, mode: u8, data: &[u8]) uses io, alloc {
+    if run.failed { return; }
+    run.records += 1;
+    if !run.check {
+        let head = [mode, (data.len() / 256) as u8, (data.len() % 256) as u8];
+        print_bytes(&head);
+        print_bytes(&data);
+        return;
+    }
+    let mut want: Vec<u8> = vec_new();
+    if mode == 1 {
+        let kept = header_line(&mut want, &data, &lists.grandfathered);
+        run.kept += kept;
+    } else if mode == 2 {
+        let whole = Span { start: 0, end: data.len() };
+        tag_line(&mut want, &data, whole, &lists.grandfathered);
+    } else if mode == 3 {
+        let span = trimmed_utf8(&data);
+        tag_line(&mut want, &data, span, &lists.grandfathered);
+    } else {
+        equal_line(&mut want, &data);
+    }
+    let got = line();
+    if equal(&got, &want) { return; }
+    run.failed = true;
+    let digits = b"01234";
+    let kind = mode as usize;
+    eprint_bytes(b"The results differ in mode ");
+    eprint_bytes(&digits[kind..kind + 1]);
+    eprint_bytes(b" for \"");
+    eprint_bytes(&data);
+    eprint_bytes(b"\"\ngot  ");
+    eprint_bytes(&got);
+    eprint_bytes(b"\nwant ");
+    eprint_bytes(&want);
+    eprint_bytes(b"\n");
+}
+
+// ---- Corpus ----
+
+fn subtag(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let sizes = b"\x00\x01\x01\x02\x02\x02\x03\x03\x04\x04\x05\x06\x08\x09";
+    let which = draw(&mut r, 14);
+    let n = sizes[which] as usize;
+    let kind = fraction53(&mut r.state, &mut r.cursor);
+    let mut text: Vec<u8> = vec_new();
+    if kind < P50 {
+        random_text(&mut text, &mut r, b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", n);
+    } else if kind < P70 {
+        random_text(&mut text, &mut r, b"0123456789", n);
+    } else if kind < P95 {
+        random_text(&mut text, &mut r, b"abcxyzXA0129", n);
+    } else {
+        random_text(&mut text, &mut r, b"ab_ .;*", n);
+    }
+    if chance(&mut r, P05) {
+        random_text(&mut out, &mut r, b"xXau1", 1);
+    } else {
+        add(&mut out, &text);
+    }
+}
+
+fn random_text(out: &mut Vec<u8>, r: &mut Random, alphabet: &[u8], n: usize) uses alloc {
+    for i in 0usize..n {
+        let which = draw(&mut r, alphabet.len());
+        add_byte(&mut out, alphabet[which]);
+    }
+}
+
+fn tag(out: &mut Vec<u8>, r: &mut Random) uses alloc {
+    let counts = b"\x01\x01\x02\x02\x03\x03\x04\x05\x06";
+    let which = draw(&mut r, 9);
+    for i in 0usize..counts[which] as usize {
+        if i > 0 { add_byte(&mut out, 45); }
+        subtag(&mut out, &mut r);
+    }
+}
+
+fn header_item(out: &mut Vec<u8>, r: &mut Random, lists: &Lists) uses alloc {
+    let mut base: Vec<u8> = vec_new();
+    let kind = fraction53(&mut r.state, &mut r.cursor);
+    if kind < P10 { add_byte(&mut base, 42); }
+    else if kind < P20 { add_choice(&mut base, &mut r, &lists.tags); }
+    else if kind < P25 { add_choice(&mut base, &mut r, &lists.grandfathered); }
+    else { tag(&mut base, &mut r); }
+    if chance(&mut r, P60) {
+        let mut q: Vec<u8> = vec_new();
+        random_text(&mut q, &mut r, b"qQ", 1);
+        add_byte(&mut q, 61);
+        if chance(&mut r, P50) {
+            let n = draw(&mut r, 7);
+            random_text(&mut q, &mut r, b"0123456789.eE+-", n);
+        } else {
+            add_choice(&mut q, &mut r, b"0|1|0.5|0.9|0.251|1.0|0.000|.5|1.|0.001|0.0001|");
+        }
+        add_choice(&mut base, &mut r, b";| ;|; |\t;|;;|;|");
+        add(&mut base, &q);
+    }
+    if chance(&mut r, P05) {
+        add_byte(&mut base, 59);
+        add_choice(&mut base, &mut r, b"|a|ab|level=1|");
+    }
+    add_choice(&mut out, &mut r, b"|| |\t|  |");
+    add(&mut out, &base);
+    add_choice(&mut out, &mut r, b"|| |\t|");
+}
+
+fn parsed_all_ways(run: &mut Run, lists: &Lists, text: &[u8]) uses io, alloc {
+    record(&mut run, &lists, 2, &text);
+    record(&mut run, &lists, 1, &text);
+    record(&mut run, &lists, 3, &text);
+}
+
+fn published(run: &mut Run, lists: &Lists) uses io, alloc {
+    for i in 0usize..fields(&lists.browser) {
+        let span = field(&lists.browser, i);
+        record(&mut run, &lists, 1, &lists.browser[span.start..span.end]);
+    }
+    for i in 0usize..fields(&lists.tags) {
+        let span = field(&lists.tags, i);
+        parsed_all_ways(&mut run, &lists, &lists.tags[span.start..span.end]);
+    }
+    // The registered names as written, in uppercase, and with swapped case.
+    for style in 0usize..3 {
+        for i in 0usize..fields(&lists.grandfathered) {
+            let mut name: Vec<u8> = vec_new();
+            add_field(&mut name, &lists.grandfathered, i);
+            for j in 0usize..name.len() {
+                let c = name[j];
+                if style > 0 && letter(c) {
+                    if !upper(c) { name[j] = c - 32; }
+                    else if style == 2 { name[j] = c + 32; }
+                }
+            }
+            parsed_all_ways(&mut run, &lists, &name);
+        }
+    }
+}
+
+// Every q-value of up to five characters, and the thousandths.
+fn q_values(run: &mut Run, lists: &Lists) uses io, alloc {
+    let alphabet = b"0123456789.eE+-";
+    let mut total: usize = 1;
+    for n in 0usize..6 {
+        for i in 0usize..total {
+            let mut text: Vec<u8> = vec_new();
+            add(&mut text, b"en;q=");
+            let mut unit = total;
+            for j in 0usize..n {
+                unit = unit / 15;
+                add_byte(&mut text, alphabet[i / unit % 15]);
+            }
+            record(&mut run, &lists, 1, &text);
+        }
+        total = total * 15;
+    }
+    let others = b"inf|INF|+inf|-inf|nan|NaN|-nan|infin|Inf| 0.5|0.5 |0,5|0.5;|1e-0|1e+0|";
+    for i in 0usize..15 {
+        let mut text: Vec<u8> = vec_new();
+        add(&mut text, b"en;q=");
+        add_field(&mut text, &others, i);
+        record(&mut run, &lists, 1, &text);
+    }
+    for n in 0usize..1001 {
+        let mut fixed: Vec<u8> = vec_new();
+        add(&mut fixed, b"en;q=");
+        add_number(&mut fixed, n / 1000);
+        add_byte(&mut fixed, 46);
+        add_number(&mut fixed, n / 100 % 10);
+        add_number(&mut fixed, n / 10 % 10);
+        add_number(&mut fixed, n % 10);
+        record(&mut run, &lists, 1, &fixed);
+        let mut scientific: Vec<u8> = vec_new();
+        add(&mut scientific, b"en;q=");
+        add_number(&mut scientific, n);
+        add(&mut scientific, b"e-3");
+        record(&mut run, &lists, 1, &scientific);
+    }
+}
+
+// Every byte of a browser header replaced, and every insertion.
+fn changes(run: &mut Run, lists: &Lists) uses io, alloc {
+    let bytes = b",; \t*-=\x00\x7f\xc3\nq";
+    for h in 0usize..fields(&lists.browser) {
+        let mut text: Vec<u8> = vec_new();
+        add_field(&mut text, &lists.browser, h);
+        let n = text.len();
+        for i in 0usize..n + 1 {
+            for j in 0usize..12 {
+                let mut other: Vec<u8> = vec_new();
+                add(&mut other, &text[0..i]);
+                add_byte(&mut other, bytes[j]);
+                if i < n { add(&mut other, &text[i + 1..n]); }
+                record(&mut run, &lists, 1, &other);
+                let mut longer: Vec<u8> = vec_new();
+                add(&mut longer, &text[0..i]);
+                add_byte(&mut longer, bytes[j]);
+                add(&mut longer, &text[i..n]);
+                record(&mut run, &lists, 1, &longer);
+            }
+        }
+    }
+}
+
+// White space of every kind around tags. U+200B, U+FEFF, U+001C and U+180E
+// are not white space in Rust.
+fn spaces(run: &mut Run, lists: &Lists, r: &mut Random) uses io, alloc {
+    let space = b"| |\t|\n|\x0b|\x0c|\r|\xc2\x85|\xc2\xa0|\xe1\x9a\x80|\xe2\x80\x80|\xe2\x80\x8a|\xe2\x80\x8b|\xe2\x80\xa8|\xe2\x80\xa9|\xe2\x80\xaf|\xe2\x81\x9f|\xe3\x80\x80|\xef\xbb\xbf|\x1c|\xe1\xa0\x8e|  \xe3\x80\x80 |";
+    let tags = b"en|ja|niu|JA-jp|x-a|i-ami||e|en-|";
+    for i in 0usize..9 {
+        for before in 0usize..22 {
+            for after in 0usize..22 {
+                let mut text: Vec<u8> = vec_new();
+                add_field(&mut text, &space, before);
+                add_field(&mut text, &tags, i);
+                add_field(&mut text, &space, after);
+                record(&mut run, &lists, 3, &text);
+            }
+        }
+    }
+    for i in 0usize..20000 {
+        let mut inner: Vec<u8> = vec_new();
+        tag(&mut inner, &mut r);
+        let mut text: Vec<u8> = vec_new();
+        add_choice(&mut text, &mut r, &space);
+        add(&mut text, &inner);
+        add_choice(&mut text, &mut r, &space);
+        record(&mut run, &lists, 3, &text);
+    }
+}
+
+fn equalities(run: &mut Run, lists: &Lists) uses io, alloc {
+    let words = b"en|EN|eN|niu|NIU|ja|jA|e||en-US|\xc3\xa9|@|[|`|{|";
+    for i in 0usize..15 {
+        let a = field(&words, i);
+        for j in 0usize..15 {
+            let b = field(&words, j);
+            for start in 0usize..3 {
+                for end in 0usize..a.end - a.start + 2 {
+                    let mut data: Vec<u8> = vec_new();
+                    add_byte(&mut data, start as u8);
+                    add_byte(&mut data, end as u8);
+                    add_byte(&mut data, (b.end - b.start) as u8);
+                    add_field(&mut data, &words, j);
+                    add_field(&mut data, &words, i);
+                    record(&mut run, &lists, 4, &data);
+                }
+            }
+        }
+    }
+}
+
+fn corpus(run: &mut Run, lists: &Lists) uses io, alloc {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    seed(&mut r.state, 20261218);
+    published(&mut run, &lists);
+    q_values(&mut run, &lists);
+    for i in 0usize..60000 {
+        let mut text: Vec<u8> = vec_new();
+        tag(&mut text, &mut r);
+        record(&mut run, &lists, 2, &text);
+    }
+    for i in 0usize..60000 {
+        let count = draw(&mut r, 7);
+        let mut separator: Vec<u8> = vec_new();
+        add_choice(&mut separator, &mut r, b",|, | ,|,,|");
+        let mut text: Vec<u8> = vec_new();
+        for j in 0usize..count {
+            if j > 0 { add(&mut text, &separator); }
+            header_item(&mut text, &mut r, &lists);
+        }
+        record(&mut run, &lists, 1, &text);
+    }
+    changes(&mut run, &lists);
+    spaces(&mut run, &lists, &mut r);
+    equalities(&mut run, &lists);
+}
+
+fn fill(lists: &mut Lists) uses alloc {
+    add(&mut lists.browser, b"en-US,en;q=0.9|ja,en-US;q=0.9,en;q=0.8|ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7|");
+    add(&mut lists.browser, b"niu|niu-NU,niu;q=0.9,en;q=0.8|fr-CH, fr;q=0.9, en;q=0.8, de;q=0.7, *;q=0.5|");
+    add(&mut lists.browser, b"*|*;q=0|en;q=0|en;q=0.001,ja;q=0.002|de-DE,de;q=0.9|zh-CN,zh;q=0.9,en;q=0.8|");
+    add(&mut lists.browser, b"en-GB,en-US;q=0.9,en;q=0.8|es-419,es;q=0.9|pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7|");
+    add(&mut lists.browser, b"en-US,en;q=0.9,ja;q=0.8,niu;q=0.7|EN|Ja-jp|NIU;Q=1|en;q=1.0|en;q=1.000|");
+    add(&mut lists.browser, b"en;q=1.001|en;q=0.251|en;q=0.253|en;q=0.502|en;q=0.506|en;q=0.511|");
+    add(&mut lists.browser, b"i-klingon;q=0.5|x-pirate|sgn-BE-FR|en-GB-oed|| |,|,,| , en , |en;|");
+    add(&mut lists.browser, b"en;q|en;q=|en; q=0.5|en ;q=0.5|en;q=0.5;q=0.4|en;level=1;q=0.5|");
+    add(&mut lists.browser, b"en;q =0.5|en;q= 0.5|en;q=0.5 |;q=0.5|*;q=0.5| * |en-|-en|en--US|");
+    add(&mut lists.browser, b"e|toolongsub|en;q=.5|en;q=5e-1|en;q=1e0|en;q=1E-0|en;q=+0.5|en;q=-0|");
+    add(&mut lists.browser, b"en;q=-0.0|en;q=-0.1|en;q=inf|en;q=nan|en;q=NaN|en;q=1e999|en;q=0e999|");
+    add(&mut lists.browser, b"en;q=1e-99|en;q=0x1|en\t;\tq=0.5|en;Q=0.5|en-US;q=0.8,en;q=0.8|a,b,c|");
+    add(&mut lists.browser, b"zh-min-nan;q=0.3|zh-Hant-TW|sr-Latn-RS;q=0.4|de-CH-1901|");
+    add(&mut lists.tags, b"de|zh-Hant|zh-cmn-Hans-CN|zh-yue-HK|sr-Latn-RS|sl-rozaj-biske|de-CH-1901|");
+    add(&mut lists.tags, b"hy-Latn-IT-arevela|en-US-u-islamcal|en-a-myext-b-another|x-whatever|");
+    add(&mut lists.tags, b"qaa-Qaaa-QM-x-southern|de-Qaaa|sl-nedis|de-419-DE|a-DE|ar-a-aaa-b-bbb-a-ccc|");
+    add(&mut lists.tags, b"en--US|-en|en-|toolongsubtag|en-x|en-a|en-a-x-y|abcd-efg|en-abc-def-ghi-jkl|");
+    add(&mut lists.tags, b"en-abc-def-ghi|abcde|abcdefgh|abcdefghi|en-1234|en-12345|en-a1234|");
+    add(&mut lists.tags, b"en-abcde|en-US-x-twain|en-x-a-b-c|x-|X-|x|X-ABC|x-a-|x-a--b|i-ami|");
+    add(&mut lists.tags, b"I-AMI|Art-Lojban|art-lojban-x|i-default|i|en-GB-OED|zh-min-nan|");
+    add(&mut lists.tags, b"zh-min-nan-x|en-us|EN-us|en-Latn|en-Latn-US-valencia|en-0a|en-a0|");
+    add(&mut lists.tags, b"fr-FR-1606nict|en-u|en-u-x|en-u-a-b|aaa-bbb-ccc-ddd-eee|en_US|en US|");
+    add(&mut lists.tags, b"en.US|*|123|e1|ja-JP-u-ca-japanese|");
+    add(&mut lists.grandfathered, b"art-lojban|cel-gaulish|en-GB-oed|i-ami|i-bnn|i-default|i-enochian|");
+    add(&mut lists.grandfathered, b"i-hak|i-klingon|i-lux|i-mingo|i-navajo|i-pwn|i-tao|i-tay|i-tsu|");
+    add(&mut lists.grandfathered, b"no-bok|no-nyn|sgn-BE-FR|sgn-BE-NL|sgn-CH-DE|zh-guoyu|zh-hakka|zh-min|");
+    add(&mut lists.grandfathered, b"zh-min-nan|zh-xiang|");
+}
+
+fn main() -> u8 uses io, env, alloc {
+    let mut mode = [0u8; 8];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut mode);
+    let more = os_arg(2, &mut extra);
+    let checking = n == 5 && equal(&mode[0..5], b"check");
+    if more != -2 || !(checking || (n == 7 && equal(&mode[0..7], b"records"))) {
+        eprint_bytes(b"usage: language_tags_reference records | check\n");
+        return 2;
+    }
+    let mut lists = Lists { browser: vec_new(), tags: vec_new(), grandfathered: vec_new() };
+    fill(&mut lists);
+    let mut run = Run { check: checking, failed: false, records: 0, kept: 0 };
+    corpus(&mut run, &lists);
+    if run.failed { return 1; }
+    if !checking { return 0; }
+    if read_byte() != None {
+        eprint_bytes(b"The harness printed more than one line per record.\n");
+        return 1;
+    }
+    print_str("records ");
+    print_uint(run.records);
+    print_str("\nitems ");
+    print_uint(run.kept);
+    println();
+    0
+}

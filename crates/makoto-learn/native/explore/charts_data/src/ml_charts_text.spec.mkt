@@ -1,0 +1,101 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// The texts of charts, in the markup of `ml_markup`: counts, numbers with few digits, shares, and names
+/// that come from data.
+
+/// Append `n` with a comma before every third digit from the end, as in `1,204,000`.
+pub fn count(b: &mut Buffer, n: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example count(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 49, 44, 50, 48, 52], full: false },
+    1204,
+);
+example count(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    1204,
+) forbids ();
+
+/// Append a count and a noun, which gets an `s` unless the count is 1: `1 row`, `1,204 rows`.
+pub fn counted(b: &mut Buffer, n: usize, noun: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example counted(
+    Buffer { data: [], full: false } => Buffer { data: [50, 32, 65, 115], full: false },
+    2,
+    "A",
+);
+example counted(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    2,
+    "A",
+) forbids ();
+
+/// Append `x` rounded to `digits` significant digits, without trailing zeros. Zeros take the place of
+/// digits that are cut off before the point, as in `12,300`. Numbers from a million on and below a ten
+/// thousandth have a power of ten.
+pub fn number(b: &mut Buffer, x: f64, digits: usize)
+    uses alloc;
+
+/// Append `x` with `places` decimals, trailing zeros included, as numbers that are compared with each
+/// other should have them.
+pub fn decimals(b: &mut Buffer, x: f64, places: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+/// Append `part` of `whole` in percent: whole percents for less than 1,000 in all and one decimal
+/// otherwise. A share that is not zero never reads `0%` but `<1%` or `<0.1%`, and one that is not
+/// all never reads `100%`. Nothing at all reads `0%`.
+pub fn percent(b: &mut Buffer, part: usize, whole: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example percent(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 53, 48, 37], full: false },
+    2,
+    4,
+);
+example percent(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    2,
+    4,
+) forbids ();
+
+/// The same in whole percents, or with one decimal if `fine`, for shares of different wholes in one chart.
+pub fn percent_by(b: &mut Buffer, part: usize, whole: usize, fine: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example percent_by(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 53, 48, 37], full: false },
+    2,
+    4,
+    false,
+);
+example percent_by(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    2,
+    4,
+    false,
+) forbids ();
+
+/// How many characters of a name charts show, in all and without a space between them.
+pub const LONGEST: usize = 72;
+pub const RUN: usize = 26;
+
+/// A name from data as markup for an axis or a legend. Signs of the markup are escaped, control
+/// characters become spaces, and bytes that are not UTF-8 become `?`. The middle of a name of more than
+/// `longest` characters, and of a part of more than `run` characters without a space, gives way to `…`,
+/// since the plotting library breaks lines only at spaces. An empty name is `(empty)`.
+pub fn shown(name: &[u8], longest: usize, run: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() > 0,
+        Err(_) => true,
+    };
+
+example shown("a_b", 9, 9) == Ok([97, 92, 95, 98]);
+example shown("a_b", 9, 9) != Ok([]);

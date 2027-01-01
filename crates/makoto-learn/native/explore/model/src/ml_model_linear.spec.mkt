@@ -1,0 +1,197 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_model_frame::{Frame, framed};
+use ml_model_solve::{Solution, solves};
+use ml_model_statistics::{Statistics, Weighting};
+
+/// Ordinary and weighted least squares with everything that is reported about a fit.
+///
+/// The design holds a row for each observation and a column for each coefficient. Nothing is
+/// added to it: a model with an intercept has a column of ones (`ml_matrix_parts::with_ones` or
+/// `ml_model_design`). `statistics.centred` says whether the design can give a constant.
+///
+/// The coefficients and residuals come from a QR factorization whose solution is refined, see
+/// `ml_model_solve`. A design with dependent columns is fitted with the columns that do not
+/// depend on earlier ones. The others are named in `aliased`, have the coefficient NaN, and
+/// their dependence is given in `aliases`.
+
+#[derive(Copy)]
+pub struct Options {
+    /// The part of a column, relative to its norm, that must be independent of the columns
+    /// before it. `None` stands for `ml_linalg::rank_tolerance` of the design, which is the
+    /// larger of its sides times `2^-52`. A part that is no more than the rounding errors of the
+    /// design does not count either, see `ml_model_columns::choose_among`.
+    pub tolerance: Option<f64>,
+    /// What the weights mean. Without weights it does not matter.
+    pub weighting: Weighting,
+}
+
+/// The usual tolerance, and weights of the kind `Precision`.
+pub fn defaults() -> Options
+    ensures match result.tolerance {
+        Some(_) => false,
+        None => true,
+    };
+
+/// A fit with `n` observations, `p` columns and `k` kept columns.
+pub struct Linear {
+    /// `p` numbers, NaN for an aliased column.
+    pub coefficients: Vec<f64>,
+    /// The standard errors: `s` times the square root of the diagonal of `(X^T W X)^-1`.
+    pub errors: Vec<f64>,
+    /// `coefficients[j] / errors[j]`, to be compared with Student's t distribution with
+    /// `statistics.residual_df` degrees of freedom. NaN for a perfect fit.
+    pub t: Vec<f64>,
+    /// The variance inflation factors `1 / (1 - R_j^2)`, where `R_j^2` is that of the
+    /// regression of column `j` on the other kept columns. Computed as the `j`-th diagonal
+    /// element of `(X^T W X)^-1` times the weighted sum of squares of the column, about its mean
+    /// when `statistics.centred` holds. NaN for a constant column in that case.
+    pub inflation: Vec<f64>,
+    /// The positions of the `k` kept columns.
+    pub kept: Vec<usize>,
+    /// The positions of the other columns.
+    pub aliased: Vec<usize>,
+    /// Column `aliased[i]` is the sum over `l` of element `(i, l)` times column `kept[l]`, up to
+    /// the tolerance.
+    pub aliases: Matrix,
+    /// The covariance of the coefficients of the kept columns, `s^2 (X^T W X)^-1` with `k` rows
+    /// and columns. Symmetric to the bit.
+    pub covariance: Matrix,
+    /// `G` with `k` rows and columns and `G G^T = (X^T W X)^-1`, for predictions.
+    pub root: Matrix,
+    /// `n` fitted values.
+    pub fitted: Vec<f64>,
+    /// `y - fitted`, `n` numbers.
+    pub residuals: Vec<f64>,
+    /// The diagonal of the matrix that takes the response to the fitted values, `n` numbers
+    /// from 0 to 1 whose sum is `k`. It is exactly 1 for an observation that the fit must pass
+    /// through, and 0 for one of weight 0. It is also 1 where its distance from 1 is lost in the
+    /// rounding: below the square of `(k + 8) 2^-52 statistics.condition`. For weights of the
+    /// kind `Frequency` it is that of one copy.
+    pub leverage: Vec<f64>,
+    /// `1 - leverage`, with the last digits right to within the condition number also where the
+    /// leverage is close to 1.
+    pub margin: Vec<f64>,
+    /// The `n` weights, ones when none were given.
+    pub weights: Vec<f64>,
+    pub weighting: Weighting,
+    pub statistics: Statistics,
+}
+
+/// The lengths of `f` belong to `n` observations, `p` columns and `k` kept ones.
+pub spec fn sized(f: Linear, n: int, p: int, k: int) -> bool {
+    f.coefficients.len() == p
+        && f.errors.len() == p
+        && f.t.len() == p
+        && f.inflation.len() == p
+        && f.kept.len() == k
+        && shaped(f.aliases, f.aliased.len(), k)
+        && shaped(f.covariance, k, k)
+        && shaped(f.root, k, k)
+        && f.fitted.len() == n
+        && f.residuals.len() == n
+        && f.leverage.len() == n
+        && f.margin.len() == n
+        && f.weights.len() == n
+}
+
+/// Fit `y` with the columns of `x`, every observation with the weight 1.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN, without
+/// observations, and when a coefficient overflows.
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Linear, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => sized(f, x.rows as int, x.cols as int, f.kept.len()),
+        Err(_) => true,
+    };
+
+/// `fit` with weights that are not negative. An observation of weight 0 has a fitted value
+/// and a residual and takes no part in anything else. `Error::Domain` also for a negative
+/// weight, for weights that are all 0, and for a weight of the kind `Frequency` that is not a
+/// whole number.
+pub fn fit_weighted(x: &Matrix, y: &[f64], weights: &[f64], options: &Options) -> Result<
+    Linear,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => sized(f, x.rows as int, x.cols as int, f.kept.len()),
+        Err(_) => true,
+    };
+
+/// Whether the lengths in `f` agree with each other.
+pub fn is_sized(f: &Linear) -> bool
+    ensures result == sized(f, f.weights.len(), f.coefficients.len(), f.kept.len());
+
+/// Predictions, with a number for each row of the new design.
+pub struct Prediction {
+    /// The estimated mean of the response.
+    pub mean: Vec<f64>,
+    /// The standard error of that mean.
+    pub mean_error: Vec<f64>,
+    /// The standard deviation of the difference between a new observation of weight 1 and
+    /// `mean`: the square root of `mean_error^2 + s^2`.
+    pub new_error: Vec<f64>,
+    /// The number of rows without a prediction, whose numbers are NaN. The data do not
+    /// determine the mean of a row in which an aliased column differs from the combination
+    /// that it was in the data.
+    pub undetermined: usize,
+}
+
+/// Predict the response for the rows of `x`, which has the columns of the design.
+///
+/// An aliased column agrees with its combination when the difference is at most 2^-30 times the
+/// sum of the magnitudes in it. `Error::Shape` for another number of columns and
+/// `Error::Domain` for an infinity or a NaN.
+pub fn predict(f: &Linear, x: &Matrix) -> Result<Prediction, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.mean.len() == x.rows && p.mean_error.len() == x.rows,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => p.new_error.len() == x.rows && p.undetermined <= x.rows,
+        Err(_) => true,
+    };
+
+// For the penalized fits of `ml_model_ridge`
+
+/// The frame of a problem, after a test of the weights. The errors are those of
+/// `fit_weighted`.
+pub fn prepared(x: &Matrix, y: &[f64], weights: &[f64], weighting: Weighting) -> Result<
+    Frame,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => framed(f, f.a.rows as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// How a solution was found, as `ml_model_statistics::Account` describes it.
+#[derive(Copy)]
+pub struct Assembly {
+    pub weighting: Weighting,
+    pub tolerance: f64,
+    pub centred: bool,
+    pub parameters: f64,
+    pub penalized: bool,
+}
+
+/// The record of a fit from the solution `r` of the frame `f` of `x`, `y` and `weights`.
+pub fn assembled(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    f: &Frame,
+    r: &Solution,
+    kind: Assembly,
+) -> Result<Linear, Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+    requires solves(r, f.a.rows as int, r.choice.kept.len())
+    ensures match result {
+        Ok(g) => sized(g, x.rows as int, x.cols as int, g.kept.len()),
+        Err(_) => true,
+    };

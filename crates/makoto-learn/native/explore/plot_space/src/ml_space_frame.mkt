@@ -1,0 +1,314 @@
+use ml_geometry::{level, point};
+use ml_label::font_for;
+use ml_markup::markup_in;
+use ml_plot_axes::{apart_from_name, near};
+use ml_plot_plan::{Role, duplicate, quad, write};
+use ml_plot_scale::place;
+use ml_plot_theme::{Theme, face};
+use ml_real::{max, min};
+use ml_space_camera::{faces, moved, seen, solid, view};
+use ml_space_marks::{is_named, marking, name_of};
+use ml_space_room::{axis_map, half_of, room};
+use ml_space_text::{
+    around_texts,
+    centred,
+    is_free,
+    reach_along,
+    readable,
+    support,
+    unit_of,
+    wider,
+    write_past,
+};
+use ml_vec::push;
+
+/// A vector along an axis.
+fn along_axis(axis: usize, x: f64) -> Solid {
+    if axis == 0 {
+        solid(x, 0.0, 0.0)
+    } else {
+        if axis == 1 { solid(0.0, x, 0.0) } else { solid(0.0, 0.0, x) }
+    }
+}
+
+fn plus(a: Solid, b: Solid) -> Solid {
+    solid(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+pub fn corner(r: &Room, x: f64, y: f64, z: f64) -> Solid {
+    solid(x * r.half.x, y * r.half.y, z * r.half.z)
+}
+
+pub fn along(r: &Room, e: &Edge, axis: usize, value: f64) -> Solid {
+    let m = axis_map(&r, axis);
+    let t = place(&m, value);
+    solid(
+        e.from.x + t * (e.to.x - e.from.x),
+        e.from.y + t * (e.to.y - e.from.y),
+        e.from.z + t * (e.to.z - e.from.z),
+    )
+}
+
+/// Whether the face of the box at the side `sign` of an axis is seen from outside.
+fn open(v: &View, r: &Room, axis: usize, sign: f64) -> bool {
+    faces(&v, along_axis(axis, sign * half_of(&r, axis)), along_axis(axis, sign))
+}
+
+fn hidden_edge() -> Edge {
+    let o = solid(0.0, 0.0, 0.0);
+    Edge { from: o, to: o, out: point(0.0, -1.0), tick: point(0.0, -1.0), shown: false }
+}
+
+/// The number of the axis `k` places after another one.
+fn after(axis: usize, k: usize) -> usize {
+    (axis % 3 +% k % 3) % 3
+}
+
+/// The directions of an edge between two points of space whose neighbours are the axes `i` and `j`.
+fn directed(v: &View, axis: usize, from: Solid, to: Solid, away: Solid) -> Edge {
+    let p = seen(&v, from);
+    let q = seen(&v, to);
+    let d = unit_of(q.x - p.x, q.y - p.y);
+    let middle = seen(&v, solid(0.0, 0.0, 0.0));
+    let mut out = point(0.0 - d.y, d.x);
+    if (p.x - middle.x) * out.x + (p.y - middle.y) * out.y < 0.0 {
+        out = point(d.y, 0.0 - d.x);
+    }
+    // Ticks of `x` and `y` lie in the plane of the floor, unless that makes them run along the axis.
+    let mut tick = out;
+    if axis < 2 {
+        let a = seen(&v, plus(from, away));
+        let t = unit_of(a.x - p.x, a.y - p.y);
+        if t.x * out.x + t.y * out.y >= 0.5 {
+            tick = t;
+        }
+    }
+    Edge { from: from, to: to, out: out, tick: tick, shown: true }
+}
+
+/// Whether the edge from `a` to `b` on the page suits an axis better than one with the middle `x`, `y`.
+fn better(axis: usize, x: f64, y: f64, old_x: f64, old_y: f64) -> bool {
+    if axis == 2 {
+        x < old_x - 1e-9 || x <= old_x + 1e-9 && y < old_y
+    } else {
+        y < old_y - 1e-9 || y <= old_y + 1e-9 && x < old_x
+    }
+}
+
+/// The edge for an axis.
+fn edge(v: &View, r: &Room, axis: usize) -> Edge {
+    let i = after(axis, 1);
+    let j = after(axis, 2);
+    let mut best = hidden_edge();
+    let mut best_x: f64 = 1e300;
+    let mut best_y: f64 = 1e300;
+    for n in 0..4usize {
+        let a = if n % 2 == 0 { -1.0 } else { 1.0 };
+        let b = if n < 2 { -1.0 } else { 1.0 };
+        if open(&v, &r, i, a) != open(&v, &r, j, b) {
+            let side = plus(along_axis(i, a * half_of(&r, i)), along_axis(j, b * half_of(&r, j)));
+            let from = plus(side, along_axis(axis, 0.0 - half_of(&r, axis)));
+            let to = plus(side, along_axis(axis, half_of(&r, axis)));
+            let p = seen(&v, from);
+            let q = seen(&v, to);
+            let x = (p.x + q.x) / 2.0;
+            let y = (p.y + q.y) / 2.0;
+            let long = f64_abs(q.x - p.x) + f64_abs(q.y - p.y);
+            if long > 1e-6 * v.scale && better(axis, x, y, best_x, best_y) {
+                // The horizontal direction away from the box, for `x` and `y`.
+                let away = if axis == 0 { along_axis(1, a) } else { along_axis(0, b) };
+                best = directed(&v, axis, from, to, away);
+                best_x = x;
+                best_y = y;
+            }
+        }
+    }
+    best
+}
+
+fn number_role(axis: usize) -> Role {
+    if axis == 2 { Role::Beside } else { Role::Below }
+}
+
+/// Write the labels of an axis beside its ticks. Return how many were left out.
+fn write_labels(
+    texts: &mut Vec<Written>,
+    t: &Theme,
+    v: &View,
+    r: &Room,
+    e: &Edge,
+    axis: usize,
+    k: &Ticks,
+    long: f64,
+) -> Result<usize, Error>
+    uses alloc
+{
+    let mut omitted: usize = 0;
+    for i in 0..k.ticks.len() {
+        let n = k.ticks[i].first;
+        if n < k.labels.len() && k.ticks[i].lines > 0 {
+            let p = seen(&v, along(&r, &e, axis, k.ticks[i].value));
+            let slope = e.tick.x * e.out.x + e.tick.y * e.out.y;
+            let flat = centred(&k.labels[n], point(0.0, 0.0), level());
+            let far = support(quad(&k.labels[n], flat), e.out) + near(&t) + long * slope;
+            let at = point(p.x + e.tick.x * far / slope, p.y + e.tick.y * far / slope);
+            let spot = centred(&k.labels[n], at, level());
+            if is_free(&texts, quad(&k.labels[n], spot), 0.15 * t.small) {
+                write(&mut texts, number_role(axis), duplicate(&k.labels[n])?, spot)?;
+            } else {
+                omitted = omitted +% 1;
+            }
+        }
+    }
+    Ok(omitted)
+}
+
+/// Write the name of an axis along it, outside of its labels, which are `texts[from..to]`.
+fn write_name(
+    fonts: &[Loaded],
+    texts: &mut Vec<Written>,
+    t: &Theme,
+    v: &View,
+    e: &Edge,
+    axis: usize,
+    name: &[u8],
+    from: usize,
+    to: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    if name.len() == 0 {
+        return Ok(());
+    }
+    let label = markup_in(&fonts, font_for(&fonts, face(&t)), t.size, &name)?;
+    let p = seen(&v, e.from);
+    let q = seen(&v, e.to);
+    let turn = readable(unit_of(q.x - p.x, q.y - p.y));
+    let middle = point((p.x + q.x) / 2.0, (p.y + q.y) / 2.0);
+    let least = t.tick + near(&t);
+    let far = reach_along(&texts, from, to, middle, e.out, least) + apart_from_name(&t);
+    let role = if axis == 2 { Role::NameBeside } else { Role::NameBelow };
+    write_past(&mut texts, role, label, middle, e.out, turn, far, 0.2 * t.size)
+}
+
+/// The box with its labels at a size and a place.
+fn arranged(fonts: &[Loaded], s: &Space, r: &Room, v: &View) -> Result<Frame, Error>
+    uses alloc
+{
+    let t = s.flat.theme;
+    let edges = [edge(&v, &r, 0), edge(&v, &r, 1), edge(&v, &r, 2)];
+    let mut f = Frame {
+        view: moved(&v, v.scale, v.at),
+        room: Room { x: r.x, y: r.y, z: r.z, ranges: r.ranges, half: r.half },
+        edges: edges,
+        ticks: vec_new(),
+        texts: vec_new(),
+        omitted: 0,
+    };
+    let mut powers = [0i32; 3];
+    for axis in 0..3usize {
+        let e = edges[axis];
+        let p = seen(&v, e.from);
+        let q = seen(&v, e.to);
+        let wide = if e.shown { f64_abs(q.x - p.x) } else { 0.0 };
+        let high = if e.shown { f64_abs(q.y - p.y) } else { 0.0 };
+        let m = marking(&fonts, &s, &r, axis, wide, high)?;
+        powers[axis] = m.power;
+        push(&mut f.ticks, m)?;
+    }
+    // The labels of `z` first, and then the names. An axis finds its labels again behind the start.
+    let mut starts = [0usize; 4];
+    for k in 0..3usize {
+        let axis: usize = 2 - k;
+        starts[axis] = f.texts.len();
+        if edges[axis].shown {
+            let n = write_axis(&mut f, &s, axis)?;
+            f.omitted = f.omitted +% n;
+        }
+    }
+    let end = f.texts.len();
+    for axis in 0..3usize {
+        if edges[axis].shown {
+            let name = name_of(&s, axis, powers[axis])?;
+            let to: usize = if axis == 0 { end } else { starts[axis - 1] };
+            write_name(&fonts, &mut f.texts, &t, &v, &edges[axis], axis, &name, starts[axis], to)?;
+        }
+    }
+    Ok(f)
+}
+
+/// Write the labels of an axis of a frame. Return how many were left out.
+fn write_axis(f: &mut Frame, s: &Space, axis: usize) -> Result<usize, Error>
+    uses alloc
+{
+    if axis >= 3 || axis >= f.ticks.len() {
+        return Ok(0);
+    }
+    let t = s.flat.theme;
+    let long = if is_named(&s, axis) { 0.0 } else { t.tick };
+    let v = f.view;
+    let r = f.room;
+    let e = f.edges[axis];
+    write_labels(&mut f.texts, &t, &v, &r, &e, axis, &f.ticks[axis], long)
+}
+
+/// The rectangle around the box alone.
+fn hull(v: &View, r: &Room) -> Rect {
+    let mut out = Rect { left: 1e300, bottom: 1e300, right: -1e300, top: -1e300 };
+    for i in 0..8usize {
+        let x = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let y = if i / 2 % 2 == 0 { -1.0 } else { 1.0 };
+        let z = if i < 4 { -1.0 } else { 1.0 };
+        let p = seen(&v, corner(&r, x, y, z));
+        out = wider(out, Rect { left: p.x, bottom: p.y, right: p.x, top: p.y });
+    }
+    out
+}
+
+pub fn bounds(f: &Frame) -> Rect {
+    around_texts(&f.texts, hull(&f.view, &f.room))
+}
+
+pub fn frame(fonts: &[Loaded], s: &Space, area: Rect) -> Result<Frame, Error> {
+    let r = room(&fonts, &s)?;
+    let base = view(s.camera)?;
+    let t = s.flat.theme;
+    let wide = area.right - area.left;
+    let high = area.top - area.bottom;
+    // The size of the box at one point for a unit.
+    let one = hull(&base, &r);
+    let w = one.right - one.left;
+    let h = one.top - one.bottom;
+    let mut scale = min(wide / w, high / h);
+    let mut at = point((area.left + area.right) / 2.0, (area.bottom + area.top) / 2.0);
+    for i in 0..40u32 {
+        if !(scale > 3.0 * t.small) {
+            return Err(Error::Limit);
+        }
+        let v = moved(&base, scale, at);
+        let f = arranged(&fonts, &s, &r, &v)?;
+        let b = bounds(&f);
+        let over = max(b.right - b.left - wide, b.top - b.bottom - high);
+        let fits = b.left >= area.left - 1e-6
+            && b.right <= area.right + 1e-6
+            && b.bottom >= area.bottom - 1e-6
+            && b.top <= area.top + 1e-6;
+        // The picture is as large as it can be when it fills the area in one direction.
+        if fits && (over > -0.02 * min(wide, high) || i >= 12) {
+            return Ok(f);
+        }
+        let middle = point((b.left + b.right) / 2.0, (b.bottom + b.top) / 2.0);
+        at = point(
+            at.x + (area.left + area.right) / 2.0 - middle.x,
+            at.y + (area.bottom + area.top) / 2.0 - middle.y,
+        );
+        // What the labels take beside the box hardly depends on its size.
+        let left = wide - (b.right - b.left - scale * w);
+        let below = high - (b.top - b.bottom - scale * h);
+        let best = min(left / w, below / h);
+        if !fits || i < 12 {
+            scale = if i < 8 { best } else { min(scale, best) * 0.98 };
+        }
+    }
+    Err(Error::Limit)
+}

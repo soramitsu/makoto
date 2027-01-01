@@ -1,0 +1,69 @@
+use ml_real::LARGEST;
+use ml_sort::argsort;
+use ml_stats_order::order;
+use ml_survival_sample::{entry, weight};
+use ml_vec::{filled, push};
+
+fn key(strata: &[usize], i: usize) -> usize {
+    if i < strata.len() { strata[i] } else { 0 }
+}
+
+pub fn arranged(s: &Sample, strata: &[usize], places: &[usize]) -> Result<Vec<usize>, Error> {
+    let mut kept: Vec<usize> = vec_new();
+    let mut keys: Vec<usize> = vec_new();
+    for k in 0..places.len() {
+        if weight(&s, places[k]) > 0.0 {
+            push(&mut kept, places[k])?;
+            push(&mut keys, key(&strata, places[k]))?;
+        }
+    }
+    if strata.len() == 0 {
+        return Ok(kept);
+    }
+    let turns = argsort(&keys)?;
+    gathered(&kept, &turns)
+}
+
+fn gathered(v: &[usize], turns: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..turns.len() {
+        if turns[k] < v.len() {
+            push(&mut out, v[turns[k]])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn stratum_end(strata: &[usize], rows: &[usize], from: usize) -> usize {
+    if strata.len() == 0 {
+        return rows.len();
+    }
+    let g = key(&strata, rows[from]);
+    let mut end = from + 1;
+    while end < rows.len() && key(&strata, rows[end]) == g
+        invariant from < end && end <= rows.len()
+        decreases rows.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// The entries as numbers that can be sorted.
+fn entries(s: &Sample, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        let e = entry(&s, i);
+        out[i] = if e < -LARGEST { -LARGEST } else { e };
+    }
+}
+
+pub fn arrivals(s: &Sample, strata: &[usize]) -> Result<Vec<usize>, Error> {
+    let mut e = filled(s.entries.len(), 0.0)?;
+    entries(&s, &mut e);
+    let places = order(&e)?;
+    arranged(&s, &strata, &places)
+}

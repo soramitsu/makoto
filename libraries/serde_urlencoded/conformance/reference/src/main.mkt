@@ -1,0 +1,67 @@
+// Reference for the serde_urlencoded library, from the rules of the Rust
+// crates. It shares no code with the library.
+//   reference forms|text records|answers SEED SCALE UNICODE
+//   reference forms|text known 0 1 UNICODE
+// `records` writes the driver's input, `answers` the lines that the driver
+// should print, and `known` checks the reference against the answers of the
+// Rust tests. SCALE is 10 for all cases or 1 for about a tenth.
+mod characters;
+mod draws;
+mod form_cases;
+mod forms;
+mod language;
+mod lists;
+mod run;
+mod text;
+mod text_cases;
+mod unicode;
+use lists::same;
+use run::Run;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+/// The argument, or an empty text.
+fn word(index: usize) -> Vec<u8> uses env, alloc {
+    let given = path_argument(index);
+    let bytes: Vec<u8> = match given { Some(v) => v, None => { return vec_new(); } };
+    return bytes;
+}
+
+fn number(index: usize, most: u64) -> u64 uses env {
+    let given = argument(index, most);
+    match given { Some(n) => n, None => 0 }
+}
+
+fn usage() -> u8 uses io {
+    print_str("usage: reference forms|text records|answers|known SEED SCALE UNICODE\n");
+    2
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let part = word(1);
+    let action = word(2);
+    let seed = number(3, 4294967295);
+    let scale = number(4, 10);
+    let forms = same(&part, b"forms");
+    if !forms && !same(&part, b"text") { return usage(); }
+    let mut run = Run { action: run::RECORDS, checked: 0, wrong: 0 };
+    if same(&action, b"answers") { run.action = run::ANSWERS; }
+    else if same(&action, b"known") { run.action = run::KNOWN; }
+    else if !same(&action, b"records") { return usage(); }
+    if scale == 0 { return usage(); }
+    if forms {
+        form_cases::all(&mut run, seed as u32, scale as usize);
+    } else {
+        let read = read_argument(5, 1000000);
+        let rows = match read { Some(data) => data, None => { return usage(); } };
+        let u = unicode::unicode(&rows);
+        text_cases::all(&mut run, &u, seed as u32, scale as usize);
+    }
+    if run.action != run::KNOWN { return 0; }
+    print_uint(run.checked);
+    print_str(" known answers, ");
+    print_uint(run.wrong);
+    print_str(" wrong\n");
+    if run.wrong == 0 { 0 } else { 1 }
+}

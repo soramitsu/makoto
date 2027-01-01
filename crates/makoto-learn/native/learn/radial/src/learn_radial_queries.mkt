@@ -1,0 +1,684 @@
+use learn_failure::{hushed, made, plain, put, refuse};
+use learn_geometry::{Always, validate};
+use learn_radial::domain;
+use learn_radial_audit::{Audit, Finding};
+use learn_radial_axis::{Data, Frame, Reading, classify};
+use learn_radial_cover::{LEFT, PLACES};
+use learn_radial_frontier::{Frontier, LIMIT};
+
+impl Stop {
+    pub fn name(&self, out: &mut Buffer) {
+        match self {
+            Stop::Budget => out.text("budget"),
+            Stop::MinimalAgreement => out.text("minimal-agreement"),
+        }
+    }
+}
+
+fn squared(p: [i64; 2], q: [i64; 2]) -> i64 {
+    let dx: i64 = p[0] -% q[0];
+    let dy: i64 = p[1] -% q[1];
+    dx *% dx +% dy *% dy
+}
+
+/// The first point of the pool at `p`.
+fn place(pool: &[[i64; 2]], p: [i64; 2]) -> Option<usize> {
+    for i in 0..pool.len() {
+        if pool[i][0] == p[0] && pool[i][1] == p[1] {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// Probe opposite points on the same chord. A ring can otherwise look
+// exactly like a small disk around the first point in its band.
+struct Chord {
+    coarse: Vec<usize>,
+    fine: Vec<usize>,
+}
+
+/// Append the point of the pool that lies `d` from the middle along the longer side.
+fn along(list: &mut Vec<usize>, pool: &[[i64; 2]], middle: [i64; 2], wide: bool, d: i64) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let p: [i64; 2] = if wide { [middle[0] +% d, middle[1]] } else { [middle[0], middle[1] +% d] };
+    match place(&pool, p) {
+        Some(i) => put(&mut list, i),
+        None => Ok(()),
+    }
+}
+
+fn chord(pool: &[[i64; 2]], frame: Frame) -> Result<Chord, Failure>
+    uses alloc
+{
+    let middle = frame.middle;
+    let wide = frame.height <= frame.width;
+    let size: i64 = (if wide { frame.width } else { frame.height }) as i64;
+    let mut coarse: Vec<usize> = vec_new();
+    let mut fine: Vec<usize> = vec_new();
+    along(&mut coarse, &pool, middle, wide, size / 2)?;
+    along(&mut coarse, &pool, middle, wide, 0i64 -% (size -% 1) / 2)?;
+    // Quarters, then the odd eighths, then the odd sixteenths of the side.
+    for k in 0..7i64 {
+        let odd: i64 = if k == 0 { 4 } else if k < 3 { 4 * k - 2 } else { 2 * k - 5 };
+        let delta: i64 = size * odd / 16;
+        if k < 3 {
+            along(&mut coarse, &pool, middle, wide, delta)?;
+            along(&mut coarse, &pool, middle, wide, 0i64 -% delta)?;
+        } else {
+            along(&mut fine, &pool, middle, wide, delta)?;
+            along(&mut fine, &pool, middle, wide, 0i64 -% delta)?;
+        }
+    }
+    Ok(Chord { coarse: coarse, fine: fine })
+}
+
+/// The first position of the list without a reading.
+fn missing(list: &[usize], seen: &[bool]) -> Option<usize> {
+    for k in 0..list.len() {
+        let i: usize = list[k];
+        if i < seen.len() {
+            if !seen[i] {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the last reading is the first one of its class, and that class not the first.
+fn news(points: &[Reading]) -> bool {
+    if points.len() == 0 {
+        return false;
+    }
+    let last = points[points.len() - 1].class;
+    if last == points[0].class {
+        return false;
+    }
+    for i in 0..points.len() - 1 {
+        if points[i].class == last {
+            return false;
+        }
+    }
+    true
+}
+
+impl Chord {
+    fn next(
+        &self,
+        pool: &[[i64; 2]],
+        seen: &[bool],
+        points: &[Reading],
+        classes: usize,
+        middle: [i64; 2],
+    ) -> Option<usize> {
+        match missing(&self.coarse, &seen) {
+            Some(i) => {
+                return Some(i);
+            }
+            None => {}
+        }
+        if classes == 1 {
+            return missing(&self.fine, &seen);
+        }
+        // When the first different response arrives on a finer chord,
+        // complete its reflected pair before moving to arbitrary rows.
+        if points.len() == 0 || !news(&points) {
+            return None;
+        }
+        let p = points[points.len() - 1].at;
+        let opposite: [i64; 2] = [2i64 *% middle[0] -% p[0], 2i64 *% middle[1] -% p[1]];
+        for i in 0..pool.len() {
+            if i < seen.len() {
+                if !seen[i] && pool[i][0] == opposite[0] && pool[i][1] == opposite[1] {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+}
+
+// The midpoint and the first four opposite pairs are shared with the
+// training procedure. Until the first distinct answer the entire branch
+// can be learned offline, regardless of the numerical value of that label.
+const PREFIX: usize = 9;
+
+/// Write the position of each cell `x + 256 * y` of the box into `cells`, which holds
+/// `usize::MAX` everywhere. False when two points share a cell.
+fn mapped(pool: &[[i64; 2]], low: [i64; 2], cells: &mut [usize]) -> bool
+    requires cells.len() == 65536
+{
+    for i in 0..pool.len() {
+        let x: i64 = pool[i][0] -% low[0];
+        let y: i64 = pool[i][1] -% low[1];
+        if x < 0 || x > 255 || y < 0 || y > 255 {
+            return false;
+        }
+        let k: usize = (x + 256 * y) as usize;
+        if cells[k] != usize::MAX {
+            return false;
+        }
+        cells[k] = i;
+    }
+    true
+}
+
+// Translate the learned offsets into actual pool indices. Arbitrary row
+// order and translations are fine. A sparse or duplicate pool changes the
+// experiment, so keep the general coverage rule in those cases.
+fn cover_plan(pool: &[[i64; 2]], frame: Frame) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut plan: Vec<usize> = vec_new();
+    if pool.len() != 65536 || frame.width != 256 || frame.height != 256 {
+        return Ok(plan);
+    }
+    let mut cells = made(65536, usize::MAX)?;
+    let whole = mapped(&pool, frame.low, &mut cells);
+    if !whole {
+        return Ok(plan);
+    }
+    for k in 0..247usize {
+        let cell: usize = PLACES[k] as usize;
+        if cell < cells.len() {
+            put(&mut plan, cells[cell])?;
+        }
+    }
+    Ok(plan)
+}
+
+/// How far `p` is from the readings: the squared distance to the nearest one, plus twice the
+/// least difference in squared distance from the middle.
+fn novelty(p: [i64; 2], points: &[Reading], middle: [i64; 2]) -> i64 {
+    let d: i64 = squared(p, middle);
+    let mut nearest: i64 = i64::MAX;
+    let mut radius: i64 = i64::MAX;
+    for k in 0..points.len() {
+        let q = points[k].at;
+        let away: i64 = squared(p, q);
+        if away < nearest {
+            nearest = away;
+        }
+        let e: i64 = d -% squared(q, middle);
+        let off: i64 = if e < 0 { 0i64 -% e } else { e };
+        if off < radius {
+            radius = off;
+        }
+    }
+    nearest +% 2i64 *% radius
+}
+
+/// The point without a reading that is farthest from all readings, the first one among equals.
+fn coverage(
+    pool: &[[i64; 2]],
+    seen: &[bool],
+    points: &[Reading],
+    middle: [i64; 2],
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut most: i64 = 0;
+    for i in 0..pool.len() {
+        if i < seen.len() {
+            if !seen[i] {
+                let own: i64 = novelty(pool[i], &points, middle);
+                let wins = match best {
+                    Some(_) => own > most,
+                    None => true,
+                };
+                if wins {
+                    best = Some(i);
+                    most = own;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn outside() -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, "radial pool must lie within the declared ranges")
+}
+
+/// The rows as points, or a refusal when one lies outside the declared box.
+fn placed(rows: &[Vec<i64>], inputs: &[Bounds]) -> Result<Vec<[i64; 2]>, Failure>
+    uses alloc
+{
+    let mut pool: Vec<[i64; 2]> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i].len() != 2 || inputs.len() != 2 {
+            return Err(outside());
+        }
+        let x: i64 = rows[i][0];
+        let y: i64 = rows[i][1];
+        if !inputs[0].contains(x) || !inputs[1].contains(y) {
+            return Err(outside());
+        }
+        put(&mut pool, [x, y])?;
+    }
+    Ok(pool)
+}
+
+/// The first point closest to the middle.
+fn central(pool: &[[i64; 2]], middle: [i64; 2]) -> usize {
+    let mut best: usize = 0;
+    let mut least: i64 = i64::MAX;
+    for i in 0..pool.len() {
+        let d: i64 = squared(pool[i], middle);
+        if d < least {
+            best = i;
+            least = d;
+        }
+    }
+    best
+}
+
+/// The state of a search between two queries.
+struct Run {
+    seen: Vec<bool>,
+    data: Data,
+    front: Frontier,
+    plan: Vec<usize>,
+    indices: Vec<usize>,
+    labels: Vec<Vec<i64>>,
+    cuts: Vec<usize>,
+    remaining: Vec<usize>,
+    checks: Vec<Check>,
+}
+
+/// What follows a reading.
+enum Turn {
+    Ask(usize),
+    End(Stop),
+}
+
+impl Run {
+    fn record(&mut self, pool: &[[i64; 2]], index: usize, label: Vec<i64>) -> Result<(), Failure>
+        uses alloc
+    {
+        if label.len() != 1 {
+            return Err(refuse(Error::Shape, "radial requires a single output"));
+        }
+        if index >= pool.len() || index >= self.seen.len() {
+            return Err(plain(Error::Shape));
+        }
+        self.seen[index] = true;
+        let class = classify(&mut self.data.values, label[0])?;
+        match class {
+            Some(k) => {
+                put(&mut self.data.points, Reading { at: pool[index], class: k })?;
+            }
+            None => {
+                return Err(refuse(Error::Domain, "too many distinct responses for radial"));
+            }
+        }
+        put(&mut self.indices, index)?;
+        put(&mut self.labels, label)?;
+        Ok(())
+    }
+
+    /// The next step of the learned cover, while all responses are equal.
+    fn cover(&self, measured: usize) -> Option<Check> {
+        if measured < PREFIX || self.data.values.len() == 0 {
+            return None;
+        }
+        let k: usize = measured - PREFIX;
+        if k >= self.plan.len() || k >= 247 {
+            return None;
+        }
+        let step = Check {
+            query: measured +% 1,
+            index: self.plan[k],
+            kind: Kind::Cover,
+            predicted: self.data.values[0],
+            alternatives: LEFT[k] as usize,
+        };
+        Some(step)
+    }
+
+    /// Record a check and ask for its point next.
+    fn ask(&mut self, c: Check) -> Result<Turn, Failure>
+        uses alloc
+    {
+        put(&mut self.checks, c)?;
+        Ok(Turn::Ask(c.index))
+    }
+
+    /// Follow a finding of the audit, unless the budget is spent.
+    fn follow(&mut self, f: Finding, measured: usize, budget: usize) -> Result<Turn, Failure>
+        uses alloc
+    {
+        if measured >= budget {
+            return Ok(Turn::End(Stop::Budget));
+        }
+        if f.class >= self.data.values.len() {
+            return Err(plain(Error::Shape));
+        }
+        let c = Check {
+            query: measured +% 1,
+            index: f.index,
+            kind: f.kind,
+            predicted: self.data.values[f.class],
+            alternatives: f.alternatives,
+        };
+        let next = self.ask(c);
+        next
+    }
+
+    /// The point that the chord or the frontier wants.
+    fn split(&self, pool: &[[i64; 2]], line: &Chord, middle: [i64; 2]) -> Result<
+        Option<usize>,
+        Failure,
+    >
+        uses alloc
+    {
+        match line.next(&pool, &self.seen, &self.data.points, self.data.values.len(), middle) {
+            Some(i) => {
+                return Ok(Some(i));
+            }
+            None => {}
+        }
+        self.front.choose(&pool, &self.seen, &self.data.points, middle)
+    }
+
+    /// The next point of the chord, or else the one that covers the pool best.
+    fn spread(&self, pool: &[[i64; 2]], line: &Chord, middle: [i64; 2]) -> Result<Turn, Failure> {
+        let classes: usize = self.data.values.len();
+        match line.next(&pool, &self.seen, &self.data.points, classes, middle) {
+            Some(i) => {
+                return Ok(Turn::Ask(i));
+            }
+            None => {}
+        }
+        match coverage(&pool, &self.seen, &self.data.points, middle) {
+            Some(i) => Ok(Turn::Ask(i)),
+            None => Err(plain(Error::Limit)),
+        }
+    }
+}
+
+/// Ask the audit about the first hypothesis.
+fn audit(run: &Run, pool: &[[i64; 2]], frame: Frame, audits: &mut Audit, early: bool) -> Result<
+    Option<Finding>,
+    Failure,
+>
+    uses alloc
+{
+    if run.front.axes.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let found = audits.choose(
+        frame,
+        &pool,
+        &run.seen,
+        &run.data.points,
+        run.front.axes[0],
+        run.front.cuts,
+        early,
+    )?;
+    Ok(found)
+}
+
+/// The step after a reading once there are two responses. `None` asks for coverage.
+fn refine(
+    run: &mut Run,
+    pool: &[[i64; 2]],
+    frame: Frame,
+    line: &Chord,
+    audits: &mut Audit,
+    measured: usize,
+    budget: usize,
+) -> Result<Option<Turn>, Failure>
+    uses alloc
+{
+    run.front.update(frame, &run.data.points)?;
+    let left: usize = run.front.axes.len();
+    put(&mut run.cuts, run.front.cuts)?;
+    put(&mut run.remaining, left)?;
+    if measured == budget && left > LIMIT {
+        return Ok(Some(Turn::End(Stop::Budget)));
+    }
+    if left == 1 {
+        let found = audit(&run, &pool, frame, &mut audits, true)?;
+        match found {
+            Some(f) => {
+                let turn = run.follow(f, measured, budget)?;
+                return Ok(Some(turn));
+            }
+            None => {}
+        }
+    }
+    match run.split(&pool, &line, frame.middle)? {
+        Some(i) => {
+            return Ok(Some(Turn::Ask(i)));
+        }
+        None => {}
+    }
+    if left > LIMIT {
+        return Ok(None);
+    }
+    let last = audit(&run, &pool, frame, &mut audits, false)?;
+    match last {
+        Some(f) => {
+            let turn = run.follow(f, measured, budget)?;
+            Ok(Some(turn))
+        }
+        None => Ok(Some(Turn::End(Stop::MinimalAgreement))),
+    }
+}
+
+/// The step after a reading while all responses are equal.
+fn steady(
+    run: &mut Run,
+    pool: &[[i64; 2]],
+    frame: Frame,
+    line: &Chord,
+    measured: usize,
+    budget: usize,
+) -> Result<Turn, Failure>
+    uses alloc
+{
+    put(&mut run.cuts, 0)?;
+    put(&mut run.remaining, frame.axes())?;
+    if measured >= budget {
+        return Ok(Turn::End(Stop::Budget));
+    }
+    if measured == PREFIX {
+        run.plan = cover_plan(&pool, frame)?;
+    }
+    match run.cover(measured) {
+        Some(c) => {
+            let next = run.ask(c);
+            return next;
+        }
+        None => {}
+    }
+    run.spread(&pool, &line, frame.middle)
+}
+
+/// The step after reading number `measured`.
+fn turn(
+    run: &mut Run,
+    pool: &[[i64; 2]],
+    frame: Frame,
+    line: &Chord,
+    audits: &mut Audit,
+    measured: usize,
+    budget: usize,
+) -> Result<Turn, Failure>
+    uses alloc
+{
+    if run.data.values.len() == 1 {
+        let next = steady(&mut run, &pool, frame, &line, measured, budget);
+        return next;
+    }
+    let step = refine(&mut run, &pool, frame, &line, &mut audits, measured, budget)?;
+    match step {
+        Some(t) => Ok(t),
+        None => {
+            if measured >= budget {
+                return Ok(Turn::End(Stop::Budget));
+            }
+            run.spread(&pool, &line, frame.middle)
+        }
+    }
+}
+
+fn probed<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    teacher: &mut T,
+) -> Result<Trace, Failure>
+    uses io, alloc
+{
+    domain(&inputs)?;
+    validate(&rows, budget)?;
+    let pool = placed(&rows, &inputs)?;
+    let frame = Frame::new(&inputs);
+    let line = chord(&pool, frame)?;
+    let mut run = Run {
+        seen: made(pool.len(), false)?,
+        data: Data { points: vec_new(), values: vec_new() },
+        front: Frontier { axes: vec_new(), cuts: 0 },
+        plan: vec_new(),
+        indices: vec_new(),
+        labels: vec_new(),
+        cuts: vec_new(),
+        remaining: vec_new(),
+        checks: vec_new(),
+    };
+    let mut index = central(&pool, frame.middle);
+    let mut stop = Stop::Budget;
+    let mut audits = Audit::new();
+    for step in 0..budget {
+        let label = teacher.measure(index)?;
+        run.record(&pool, index, label)?;
+        let turn = turn(&mut run, &pool, frame, &line, &mut audits, step + 1, budget)?;
+        match turn {
+            Turn::Ask(i) => {
+                index = i;
+            }
+            Turn::End(why) => {
+                stop = why;
+                break;
+            }
+        }
+    }
+    Ok(finished(run, stop))
+}
+
+fn finished(run: Run, stop: Stop) -> Trace {
+    let mut last = run;
+    let indices = mem_replace(&mut last.indices, vec_new());
+    let labels = mem_replace(&mut last.labels, vec_new());
+    let cuts = mem_replace(&mut last.cuts, vec_new());
+    let remaining = mem_replace(&mut last.remaining, vec_new());
+    let checks = mem_replace(&mut last.checks, vec_new());
+    let samples = learn_geometry::Trace { indices: indices, labels: labels };
+    Trace { samples: samples, cuts: cuts, remaining: remaining, checks: checks, stop: stop }
+}
+
+fn quiet(r: Result<Trace, Failure>) -> Result<Trace, Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match r {
+        Ok(t) => Ok(t),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+pub fn probe<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    teacher: &mut T,
+) -> Result<Trace, Failure> {
+    let done = probed(&rows, &inputs, budget, &mut teacher);
+    quiet(done)
+}
+
+example probe([], [], 2, Always { answer: 5 } => Always { answer: 5 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            114,
+            97,
+            100,
+            105,
+            97,
+            108,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            115,
+            32,
+            116,
+            119,
+            111,
+            32,
+            105,
+            110,
+            116,
+            101,
+            103,
+            101,
+            114,
+            32,
+            102,
+            101,
+            97,
+            116,
+            117,
+            114,
+            101,
+            115,
+            32,
+            119,
+            105,
+            116,
+            104,
+            32,
+            97,
+            116,
+            32,
+            109,
+            111,
+            115,
+            116,
+            32,
+            50,
+            53,
+            54,
+            32,
+            118,
+            97,
+            108,
+            117,
+            101,
+            115,
+            32,
+            101,
+            97,
+            99,
+            104,
+        ],
+    },
+);
+example probe([], [], 2, Always { answer: 5 } => Always { answer: 5 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);

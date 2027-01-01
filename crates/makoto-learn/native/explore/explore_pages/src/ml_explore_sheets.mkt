@@ -1,0 +1,641 @@
+use ml_explore_onto::place;
+use ml_font_face::Face;
+use ml_geometry::{level, point};
+use ml_label::{Anchor, Baseline, Label, font_for};
+use ml_markup::markup_in;
+use ml_paint::{Rgba, grey, hex, stroke};
+use ml_path::Path;
+use ml_plot_names::broken_in;
+use ml_text::equal;
+use ml_vec::{copied, push};
+
+pub fn a4() -> Paper {
+    Paper { width: 595.276, height: 841.89, side: 45.638, top: 50.0, bottom: 52.0 }
+}
+
+pub fn letter() -> Paper {
+    Paper { width: 612.0, height: 792.0, side: 54.0, top: 48.0, bottom: 50.0 }
+}
+
+/// Type and leading of a look.
+#[derive(Copy)]
+struct Type {
+    face: Face,
+    size: f64,
+    lead: f64,
+    color: Rgba,
+    /// White above and below.
+    above: f64,
+    below: f64,
+}
+
+fn type_of(look: Look) -> Type {
+    match look {
+        Look::Body => Type {
+            face: Face::Helvetica,
+            size: 9.5,
+            lead: 13.0,
+            color: grey(0.1),
+            above: 0.0,
+            below: 5.0,
+        },
+        Look::Small => Type {
+            face: Face::Helvetica,
+            size: 8.0,
+            lead: 10.6,
+            color: grey(0.32),
+            above: 0.0,
+            below: 5.0,
+        },
+        Look::Chapter => Type {
+            face: Face::HelveticaBold,
+            size: 17.0,
+            lead: 21.0,
+            color: grey(0.0),
+            above: 0.0,
+            below: 8.0,
+        },
+        Look::Section => Type {
+            face: Face::HelveticaBold,
+            size: 12.0,
+            lead: 15.0,
+            color: grey(0.0),
+            above: 9.0,
+            below: 4.0,
+        },
+        Look::Lead => Type {
+            face: Face::HelveticaBold,
+            size: 9.5,
+            lead: 12.6,
+            color: grey(0.0),
+            above: 0.0,
+            below: 1.0,
+        },
+    }
+}
+
+/// Type of tables, their lines and the white between columns.
+const CELL: f64 = 8.0;
+const ROW: f64 = 11.6;
+const GAP: f64 = 12.0;
+
+/// More lines than any paragraph has.
+const LINES: usize = 400;
+
+impl Sheets {
+    pub fn new(paper: Paper, first: usize, foot: &[u8]) -> Sheets {
+        let mut s = Sheets {
+            paper: paper,
+            first: first,
+            foot: vec_new(),
+            pages: vec_new(),
+            anchors: vec_new(),
+            entries: vec_new(),
+            fault: None,
+            fonts: vec_new(),
+            sheet: Scene::new(paper.width, paper.height),
+            begun: false,
+            at: paper.height - paper.top,
+        };
+        let own = copied(&foot);
+        match own {
+            Ok(v) => {
+                s.foot = v;
+            }
+            Err(e) => s.failed(e),
+        }
+        s
+    }
+
+    pub fn failed(&mut self, e: Error) {
+        if self.fault == None {
+            self.fault = Some(e);
+        }
+    }
+
+    fn noted(&mut self, done: Result<(), Error>) {
+        if let Err(e) = done {
+            self.failed(e);
+        }
+    }
+
+    /// The width of the text.
+    fn room(&self) -> f64 {
+        self.paper.width - 2.0 * self.paper.side
+    }
+
+    pub fn space(&mut self, height: f64) {
+        if self.begun {
+            self.at = self.at - height;
+        }
+    }
+
+    pub fn need(&mut self, height: f64) {
+        if self.begun && self.at - height < self.paper.bottom {
+            self.turn();
+        }
+    }
+
+    pub fn close(&mut self) {
+        if self.begun {
+            self.turn();
+        }
+    }
+
+    /// Put the present page away and begin another one.
+    fn turn(&mut self)
+        uses alloc
+    {
+        let y = self.paper.bottom - 24.0;
+        let left = self.paper.side;
+        let right = self.paper.width - left;
+        let mut b = ml_buffer::Buffer { data: vec_new(), full: false };
+        b.uint((self.first +% self.pages.len()) as u64);
+        let own = b.finish();
+        match own {
+            Ok(v) => self.line(&v, Face::Helvetica, 8.0, right, y, Anchor::Right, grey(0.35)),
+            Err(e) => self.failed(e),
+        }
+        let foot = mem_replace(&mut self.foot, vec_new());
+        self.line(&foot, Face::Helvetica, 8.0, left, y, Anchor::Left, grey(0.35));
+        self.foot = foot;
+        let next = Scene::new(self.paper.width, self.paper.height);
+        let full = mem_replace(&mut self.sheet, next);
+        if let Some(e) = full.fault() {
+            self.failed(e);
+        }
+        let done = push(&mut self.pages, full);
+        self.noted(done);
+        self.begun = false;
+        self.at = self.paper.height - self.paper.top;
+    }
+
+    /// Write one line of markup.
+    fn line(
+        &mut self,
+        text: &[u8],
+        face: Face,
+        size: f64,
+        x: f64,
+        y: f64,
+        side: Anchor,
+        color: Rgba,
+    )
+        uses alloc
+    {
+        let made = one(&self.fonts, face, size, &text);
+        match made {
+            Ok(l) => self.write(&l, x, y, side, color),
+            Err(e) => self.failed(e),
+        }
+    }
+
+    fn write(&mut self, l: &Label, x: f64, y: f64, side: Anchor, color: Rgba)
+        uses alloc
+    {
+        if l.text.len() > 0 {
+            self.sheet.label(&l, point(x, y), side, Baseline::Base, level(), color);
+            self.begun = true;
+        }
+    }
+
+    /// A thin line across the text.
+    fn rule(&mut self, x: f64, y: f64, width: f64, weight: f64, color: Rgba)
+        uses alloc
+    {
+        let mut p = Path::new();
+        p.move_to(x, y);
+        p.line_to(x + width, y);
+        self.sheet.draw(&p, stroke(color, weight));
+        self.begun = true;
+    }
+
+    pub fn anchor(&mut self, name: &[u8]) {
+        let own = copied(&name);
+        match own {
+            Ok(v) => {
+                let page = self.first +% self.pages.len();
+                let done = push(&mut self.anchors, Landmark { name: v, page: page });
+                self.noted(done);
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn page_of(&self, name: &[u8]) -> Option<usize> {
+        for i in 0..self.anchors.len() {
+            if equal(&self.anchors[i].name, &name) {
+                return Some(self.anchors[i].page);
+            }
+        }
+        None
+    }
+
+    fn enter(&mut self, title: &[u8], depth: usize)
+        uses alloc
+    {
+        let made = one(&self.fonts, Face::Helvetica, 9.0, &title);
+        match made {
+            Ok(l) => {
+                let own = copied(&l.text);
+                match own {
+                    Ok(v) => {
+                        let e = Entry {
+                            title: v,
+                            depth: depth,
+                            page: self.pages.len(),
+                            height: self.at,
+                        };
+                        let done = push(&mut self.entries, e);
+                        self.noted(done);
+                    }
+                    Err(e) => self.failed(e),
+                }
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn chapter(&mut self, title: &[u8]) {
+        self.need(CHAPTER);
+        if self.begun {
+            self.space(22.0);
+        }
+        self.enter(&title, 0);
+        self.text(&title, Look::Chapter);
+        let y = self.at + 5.0;
+        let left = self.paper.side;
+        let wide = self.room();
+        self.rule(left, y, wide, 0.8, grey(0.0));
+        self.space(5.0);
+    }
+
+    pub fn section(&mut self, title: &[u8]) {
+        self.need(76.0);
+        self.enter(&title, 1);
+        self.text(&title, Look::Section);
+    }
+
+    pub fn text(&mut self, text: &[u8], look: Look) {
+        let left = self.paper.side;
+        let wide = self.room();
+        self.set(&text, type_of(look), left, wide);
+    }
+
+    /// Set a paragraph in a column that begins at `x`.
+    fn set(&mut self, text: &[u8], t: Type, x: f64, wide: f64)
+        uses alloc
+    {
+        self.space(t.above);
+        let made = broken_in(&self.fonts, &text, t.face, t.size, wide, LINES);
+        match made {
+            Ok(lines) => self.lines(&lines, t, x),
+            Err(e) => self.failed(e),
+        }
+        self.space(t.below);
+    }
+
+    fn lines(&mut self, lines: &[Label], t: Type, x: f64)
+        uses alloc
+    {
+        for i in 0..lines.len() {
+            // The last two lines of a paragraph stay together, and so do the first two.
+            if i == 0 && lines.len() > 1 || i +% 2 == lines.len() {
+                self.need(t.lead * 2.0);
+            } else {
+                self.need(t.lead);
+            }
+            self.at = self.at - t.lead;
+            // A quarter of the line is left below the letters.
+            let y = self.at + 0.26 * t.lead;
+            self.write(&lines[i], x, y, Anchor::Left, t.color);
+        }
+    }
+
+    pub fn item(&mut self, text: &[u8]) {
+        let mut t = type_of(Look::Body);
+        t.below = 2.5;
+        self.need(t.lead * 2.0);
+        let y = self.at - 0.74 * t.lead;
+        let left = self.paper.side;
+        self.line("•", t.face, t.size, left + 3.0, y, Anchor::Left, t.color);
+        let wide = self.room();
+        self.set(&text, t, left + 13.0, wide - 13.0);
+    }
+
+    pub fn finding(&mut self, number: usize, lead: &[u8], more: &[u8], place: &[u8]) {
+        let t = type_of(Look::Lead);
+        self.need(t.lead * 4.0);
+        let y = self.at - 0.74 * t.lead;
+        let mut b = ml_buffer::Buffer { data: vec_new(), full: false };
+        b.uint(number as u64);
+        let own = b.finish();
+        let left = self.paper.side;
+        match own {
+            Ok(v) => self.line(&v, t.face, t.size, left + 12.0, y, Anchor::Right, hex(0x1f5f99)),
+            Err(e) => self.failed(e),
+        }
+        let right = self.paper.width - self.paper.side;
+        self.line(&place, Face::Helvetica, 8.0, right, y, Anchor::Right, hex(0x1f5f99));
+        let wide = self.room() - 20.0 - 58.0;
+        self.set(&lead, t, left + 20.0, wide);
+        let mut small = type_of(Look::Small);
+        small.below = 7.0;
+        self.set(&more, small, left + 20.0, wide);
+    }
+
+    pub fn drawing(&mut self, figure: &Scene, caption: &[u8]) {
+        let p = figure.page();
+        let t = type_of(Look::Small);
+        let wide = self.room();
+        if p.width <= 0.56 * wide && p.height <= 0.8 * self.paper.height {
+            self.beside(&figure, &caption);
+            return;
+        }
+        let high = self.paper.height - self.paper.top - self.paper.bottom - 4.0 * t.lead;
+        let mut size: f64 = 1.0;
+        if p.width > wide {
+            size = wide / p.width;
+        }
+        if p.height * size > high {
+            size = high / p.height;
+        }
+        let tall = p.height * size;
+        self.need(tall + 3.0 * t.lead);
+        self.at = self.at - tall;
+        self.put(&figure, size);
+        self.space(3.0);
+        self.text(&caption, Look::Small);
+        self.space(4.0);
+    }
+
+    /// Place a drawing with its lower edge at the present height.
+    fn put(&mut self, figure: &Scene, size: f64)
+        uses alloc
+    {
+        let mut sheet = mem_replace(&mut self.sheet, Scene::new(1.0, 1.0));
+        let done = place(&mut sheet, &figure, self.paper.side, self.at, size);
+        self.sheet = sheet;
+        self.begun = true;
+        self.noted(done);
+    }
+
+    /// A drawing with its caption at its right.
+    fn beside(&mut self, figure: &Scene, caption: &[u8])
+        uses alloc
+    {
+        let p = figure.page();
+        let t = type_of(Look::Small);
+        let across = self.room() - p.width - 14.0;
+        let made = broken_in(&self.fonts, &caption, t.face, t.size, across, LINES);
+        match made {
+            Ok(lines) => {
+                let deep = lines.len() as% f64 * t.lead + 6.0;
+                self.need(if deep > p.height { deep } else { p.height });
+                let top = self.at;
+                let left = self.paper.side + p.width + 14.0;
+                self.at = top - p.height;
+                self.put(&figure, 1.0);
+                self.at = top - 6.0;
+                self.lines(&lines, t, left);
+                if top - p.height < self.at {
+                    self.at = top - p.height;
+                }
+                self.space(10.0);
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn table(&mut self, g: &Grid) {
+        if let Some(e) = g.fault {
+            self.failed(e);
+            return;
+        }
+        let room = self.room();
+        let made = columns(&self.fonts, &g, room);
+        match made {
+            Ok(widths) => self.rows(&g, &widths),
+            Err(e) => self.failed(e),
+        }
+        self.space(7.0);
+    }
+
+    fn rows(&mut self, g: &Grid, widths: &[f64])
+        uses alloc
+    {
+        let n = g.heads.len();
+        if n == 0 {
+            return;
+        }
+        self.need(ROW * 4.0);
+        self.heads(&g, &widths);
+        for r in 0..g.cells.len() / n {
+            let made = row_of(&self.fonts, &g.cells, r *% n, &widths, Face::Helvetica);
+            match made {
+                Ok(row) => {
+                    let high = ROW + (row.most -% 1) as% f64 * (ROW - 2.0);
+                    let before = self.pages.len();
+                    self.need(high);
+                    if self.pages.len() != before {
+                        self.heads(&g, &widths);
+                    }
+                    self.cells(&row, &g.right, &widths, high, grey(0.1));
+                }
+                Err(e) => self.failed(e),
+            }
+        }
+    }
+
+    fn heads(&mut self, g: &Grid, widths: &[f64])
+        uses alloc
+    {
+        let made = row_of(&self.fonts, &g.heads, 0, &widths, Face::HelveticaBold);
+        match made {
+            Ok(row) => {
+                let high = ROW + (row.most -% 1) as% f64 * (ROW - 2.0);
+                self.cells(&row, &g.right, &widths, high, grey(0.0));
+            }
+            Err(e) => self.failed(e),
+        }
+        let wide = total(&widths);
+        let left = self.paper.side;
+        let y = self.at + 0.8;
+        self.rule(left, y, wide, 0.5, grey(0.45));
+        self.at = self.at - 1.5;
+    }
+
+    fn cells(&mut self, row: &Row, right: &[bool], widths: &[f64], high: f64, color: Rgba)
+        uses alloc
+    {
+        for i in 0..row.lines.len() {
+            let c = if i < row.column.len() { row.column[i] } else { 0 };
+            let k = if i < row.place.len() { row.place[i] } else { 0 };
+            let y = self.at - 0.74 * ROW - k as% f64 * (ROW - 2.0);
+            let left = self.paper.side + before(&widths, c);
+            if c < right.len() && c < widths.len() && right[c] {
+                self.write(&row.lines[i], left + widths[c], y, Anchor::Right, color);
+            } else {
+                self.write(&row.lines[i], left, y, Anchor::Left, color);
+            }
+        }
+        self.at = self.at - high;
+    }
+}
+
+/// A line of markup in the font that takes the place of `face`.
+fn one(fonts: &[Loaded], face: Face, size: f64, text: &[u8]) -> Result<Label, Error>
+    uses alloc
+{
+    markup_in(&fonts, font_for(&fonts, face), size, &text)
+}
+
+/// Where column `c` begins.
+fn before(widths: &[f64], c: usize) -> f64 {
+    let mut x: f64 = 0.0;
+    for i in 0..widths.len() {
+        if i < c {
+            x += widths[i] + GAP;
+        }
+    }
+    x
+}
+
+fn total(widths: &[f64]) -> f64 {
+    before(&widths, widths.len()) - GAP
+}
+
+/// The lines of the cells of a row, each with its column and its place in the cell.
+struct Row {
+    lines: Vec<Label>,
+    column: Vec<usize>,
+    place: Vec<usize>,
+    /// The most lines in a cell, at least 1.
+    most: usize,
+}
+
+/// Lay out the cells from `from` on, one for each width.
+fn row_of(fonts: &[Loaded], cells: &[Vec<u8>], from: usize, widths: &[f64], face: Face) -> Result<
+    Row,
+    Error,
+>
+    uses alloc
+{
+    let mut row = Row { lines: vec_new(), column: vec_new(), place: vec_new(), most: 1 };
+    for c in 0..widths.len() {
+        let i = from +% c;
+        if i < cells.len() {
+            let mut lines = cell_of(&fonts, &cells[i], widths[c], face)?;
+            if lines.len() > row.most {
+                row.most = lines.len();
+            }
+            add_lines(&mut row, &mut lines, c)?;
+        }
+    }
+    Ok(row)
+}
+
+fn add_lines(row: &mut Row, lines: &mut Vec<Label>, c: usize) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..lines.len() {
+        let l = taken(&mut lines, k);
+        push(&mut row.lines, l)?;
+        push(&mut row.column, c)?;
+        push(&mut row.place, k)?;
+    }
+    Ok(())
+}
+
+/// Take a label out of a list and leave an empty one.
+fn taken(lines: &mut [Label], k: usize) -> Label {
+    if k < lines.len() {
+        return mem_replace(&mut lines[k], ml_label::blank(Face::Helvetica, CELL));
+    }
+    ml_label::blank(Face::Helvetica, CELL)
+}
+
+fn widest(lines: &[Label]) -> f64 {
+    let mut w: f64 = 0.0;
+    for i in 0..lines.len() {
+        if lines[i].width > w {
+            w = lines[i].width;
+        }
+    }
+    w
+}
+
+/// The lines of a cell. A word that is wider than its column is set in smaller type.
+fn cell_of(fonts: &[Loaded], text: &[u8], wide: f64, face: Face) -> Result<Vec<Label>, Error>
+    uses alloc
+{
+    let lines = broken_in(&fonts, &text, face, CELL, wide + 0.01, 12)?;
+    let w = widest(&lines);
+    if w <= wide + 0.02 {
+        return Ok(lines);
+    }
+    let mut size = CELL * wide / w;
+    if size < 4.0 {
+        size = 4.0;
+    }
+    broken_in(&fonts, &text, face, size, wide + 0.01, 12)
+}
+
+/// The widths of the columns. Where they do not fit into `room` together, the widest ones are cut
+/// to one common width.
+fn columns(fonts: &[Loaded], g: &Grid, room: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = g.heads.len();
+    let mut widths: Vec<f64> = vec_new();
+    for c in 0..n {
+        let head = one(&fonts, Face::HelveticaBold, CELL, &g.heads[c])?;
+        let w = column(&fonts, &g.cells, c, n, head.width)?;
+        push(&mut widths, w)?;
+    }
+    if total(&widths) > room {
+        shrink(&mut widths, room);
+    }
+    Ok(widths)
+}
+
+/// The width of the widest cell of column `c`, and at least `least`.
+fn column(fonts: &[Loaded], cells: &[Vec<u8>], c: usize, n: usize, least: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let mut w = least;
+    if n == 0 {
+        return Ok(w);
+    }
+    for i in 0..cells.len() {
+        if i % n == c {
+            let l = one(&fonts, Face::Helvetica, CELL, &cells[i])?;
+            if l.width > w {
+                w = l.width;
+            }
+        }
+    }
+    Ok(w)
+}
+
+fn shrink(widths: &mut [f64], room: f64) {
+    let mut low: f64 = 8.0;
+    let mut high: f64 = room;
+    for turn in 0..40usize {
+        let middle = (low + high) / 2.0;
+        let mut sum: f64 = -GAP;
+        for i in 0..widths.len() {
+            sum += GAP + (if widths[i] < middle { widths[i] } else { middle });
+        }
+        if sum > room {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    for i in 0..widths.len() {
+        if widths[i] > low {
+            widths[i] = low;
+        }
+    }
+}

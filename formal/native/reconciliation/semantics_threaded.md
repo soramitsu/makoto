@@ -92,7 +92,7 @@ the dispatch code that calls each decoder is still open.
 ```sh
 e=target/services-02
 d=formal/native/reconciliation
-python3.12 -OBS "$d/semantics_threaded.py" \
+sh "$d/semantics_threaded.sh" \
   --semantics "$e/qualification-semantics-20261222" \
   --integrated "$e/qualification-integrated-20261222" \
   --packet "$e/qualification-sail-20261221" \

@@ -1,0 +1,350 @@
+// Bernoulli regressions with a fixed design. The interpreter repeats all two-group cases.
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_matrix;
+mod ml_model_additive_state;
+mod ml_model_choice;
+mod ml_model_firth;
+mod ml_model_terms;
+mod ml_random;
+mod ml_real;
+mod ml_sum;
+mod ml_vec;
+use ml_check::Report;
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_exp::exp;
+use ml_matrix::{Matrix, from_vec};
+use ml_model_additive_state::cell;
+use ml_model_firth::{curve, fit, segments};
+use ml_model_terms::{Grid, Part};
+use ml_random::seeded;
+use ml_vec::{copied, filled, push};
+
+fn emit(x: f64)
+    uses io
+{
+    print_str(" ");
+    print_uint(f64_to_bits(x));
+}
+
+fn vector(xs: &[f64])
+    uses io
+{
+    for i in 0..xs.len() {
+        emit(xs[i]);
+    }
+}
+
+fn controls(r: &mut Report) -> Result<(), Error>
+    uses alloc, io
+{
+    let grid = Grid { segments: 4, sides: 2, degree: 3, order: 2 };
+    let parts = [Part::Line(0)];
+    let xs = [-1.0, -1.0, 1.0, 1.0];
+    let x = from_vec(copied(&xs)?, 4, 1)?;
+    let y = [0.0, 0.0, 1.0, 1.0];
+    let invalid = [0.0, 0.0, 0.5, 1.0];
+    let high = [0.0, 0.0, 1.0, 2.0];
+    let nan = [0.0, 0.0, 1.0, ml_real::NAN];
+    let short = [0.0, 0.0, 1.0];
+    let dupe = [Part::Line(0), Part::Line(0)];
+    r.expect(
+        "fractional response",
+        match fit(&parts, &x, &invalid, &grid) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    r.expect(
+        "out of range response",
+        match fit(&parts, &x, &high, &grid) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    r.expect(
+        "undefined response",
+        match fit(&parts, &x, &nan, &grid) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    r.expect(
+        "short response",
+        match fit(&parts, &x, &short, &grid) {
+            Err(Error::Shape) => true,
+            _ => false,
+        },
+    );
+    r.expect(
+        "duplicate variable",
+        match fit(&dupe, &x, &y, &grid) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    r.expect("fourth power", segments(256) == 4 && segments(257) == 5);
+    r.expect(
+        "sample size limits",
+        segments(0) == 0 && segments(100000000) == 100 && segments(100000001) == 0,
+    );
+    let f = fit(&parts, &x, &y, &grid)?;
+    r.expect("separation left", f64_abs(cell(&f.probabilities, 0) - 1.0 / 6.0) < 1e-12);
+    r.expect("separation right", f64_abs(cell(&f.probabilities, 3) - 5.0 / 6.0) < 1e-12);
+    r.expect(
+        "missing term",
+        match curve(&f, 1, &xs, 0.95, false) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    r.expect(
+        "level zero",
+        match curve(&f, 0, &xs, 0.0, false) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    r.expect(
+        "level one",
+        match curve(&f, 0, &xs, 1.0, false) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    r.expect(
+        "undefined level",
+        match curve(&f, 0, &xs, ml_real::NAN, false) {
+            Err(Error::Domain) => true,
+            _ => false,
+        },
+    );
+    let all = curve(&f, 0, &xs, 0.95, true)?;
+    let half = curve(&f, 0, &xs, 0.95, false)?;
+    r.expect("left log odds", f64_abs(cell(&all.values, 0) + 1.6094379124341003) < 1e-11);
+    r.expect("right log odds", f64_abs(cell(&all.values, 3) - 1.6094379124341003) < 1e-11);
+    r.expect(
+        "intercept uncertainty",
+        cell(&all.low, 1) < cell(&half.low, 1) && cell(&all.high, 1) > cell(&half.high, 1),
+    );
+    let tail = curve(&f, 0, &xs, 0.9999999999999999, true)?;
+    r.expect("highest representable level", ml_real::is_finite(tail.factor) && tail.factor > 8.0);
+    Ok(())
+}
+
+fn pairs() -> Result<(), Error>
+    uses alloc, io
+{
+    let grid = Grid { segments: 4, sides: 2, degree: 3, order: 2 };
+    let parts = [Part::Line(0)];
+    for a in 0..8usize {
+        for b in 0..10usize {
+            let mut data: Vec<f64> = vec_new();
+            let mut y: Vec<f64> = vec_new();
+            for i in 0..7usize {
+                push(&mut data, -1.0)?;
+                push(&mut y, if i < a { 1.0 } else { 0.0 })?;
+            }
+            for j in 0..9usize {
+                push(&mut data, 1.0)?;
+                push(&mut y, if j < b { 1.0 } else { 0.0 })?;
+            }
+            let x = from_vec(data, 16, 1)?;
+            let f = fit(&parts, &x, &y, &grid)?;
+            let band = curve(&f, 0, &x.data, 0.95, true)?;
+            print_str("pair");
+            emit(a as% f64);
+            emit(b as% f64);
+            emit(f.iterations as% f64);
+            emit(f.decrement);
+            vector(&f.linear);
+            vector(&f.leverages);
+            vector(&f.probabilities);
+            vector(&band.values);
+            vector(&band.low);
+            vector(&band.high);
+            println();
+        }
+    }
+    Ok(())
+}
+
+fn rise(x: f64) -> f64 {
+    2.0 / (1.0 + exp(-(x - 0.5) * 16.0)) - 1.0
+}
+
+fn trial(x: &Matrix, y: Vec<f64>, full: bool) -> Result<(), Error>
+    uses alloc, io
+{
+    let n = x.rows;
+
+    let grid = Grid { segments: segments(n), sides: 2, degree: 3, order: 2 };
+    let parts = [Part::Line(0), Part::Curve(1), Part::Curve(2), Part::Curve(3)];
+    let f = fit(&parts, &x, &y, &grid)?;
+    let mut xs = filled(n, 0.0)?;
+    let mut mean = 0.0;
+    for i in 0..n {
+        let v = cell(&x.data, i *% 4 +% 2);
+        if i < xs.len() {
+            xs[i] = v;
+        }
+        mean = mean + rise(v) / (n as% f64);
+    }
+    let b = curve(&f, 2, &xs, 0.95, false)?;
+    let mut covered = 0.0;
+    let mut width = 0.0;
+    for i in 0..n {
+        let z = rise(cell(&xs, i)) - mean;
+        let low = cell(&b.low, i);
+        let high = cell(&b.high, i);
+        if !(ml_real::is_finite(low) && ml_real::is_finite(high) && low <= high) {
+            return Err(Error::Domain);
+        }
+        if low <= z && z <= high {
+            covered = covered + 1.0;
+        }
+        width = width + (high - low);
+    }
+    if full {
+        let out = [-1.0, 2.0];
+        let extra = curve(&f, 2, &out, 0.95, false)?;
+        if !ml_real::is_nan(cell(&extra.values, 0)) || !ml_real::is_nan(cell(&extra.high, 1)) {
+            return Err(Error::Domain);
+        }
+    }
+    print_str(" fit");
+    emit(covered);
+    emit(width / (n as% f64));
+    emit(f.iterations as% f64);
+    emit(f.decrement);
+    emit(b.factor);
+    emit(ml_sum::sum(&f.leverages));
+    if full {
+        vector(&x.data);
+        vector(&y);
+        vector(&f.linear);
+        vector(&f.leverages);
+        vector(&b.values);
+        vector(&b.low);
+        vector(&b.high);
+        vector(&f.probabilities);
+        vector(&f.coefficients);
+        vector(&f.covariance.data);
+    }
+    println();
+    Ok(())
+}
+
+fn cases(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    controls(&mut r)?;
+    pairs()?;
+    if full {
+        study(200, 1, 5, 14, true)?;
+        study(200, 1, 20261230, 91, true)?;
+        study(200, 1, 20270106, 0, true)?;
+        study(200, 1, 20270106, 1, true)?;
+        shifted(200, 1, 20270124, 88, true, 2.5)?;
+    }
+    Ok(())
+}
+
+fn study(n: usize, runs: usize, seed: u64, skip: usize, full: bool) -> Result<(), Error>
+    uses alloc, io
+{
+    shifted(n, runs, seed, skip, full, 0.5)
+}
+
+fn shifted(n: usize, runs: usize, seed: u64, skip: usize, full: bool, offset: f64) -> Result<
+    (),
+    Error,
+>
+    uses alloc, io
+{
+    if n < 32 || n > 100000 || runs == 0 || runs > 1000000 || skip > 1000000 {
+        return Err(Error::Domain);
+    }
+    let mut g = seeded(seed);
+    for _j in 0..skip {
+        for _i in 0..n {
+            for _v in 0..5usize {
+                let _a = uniform(&mut g);
+            }
+        }
+    }
+    for k in 0..runs {
+        let mut data: Vec<f64> = vec_new();
+        let mut y: Vec<f64> = vec_new();
+        for _j in 0..n {
+            let a = uniform(&mut g);
+            let b = uniform(&mut g);
+            let c = uniform(&mut g);
+            let d = uniform(&mut g);
+            let s = uniform(&mut g);
+            let u = a + 6.0 * (b - 0.5) * (b - 0.5) + rise(c) - offset;
+            push(&mut data, a)?;
+            push(&mut data, b)?;
+            push(&mut data, c)?;
+            push(&mut data, d)?;
+            push(&mut y, if s < 1.0 / (1.0 + exp(-u)) { 1.0 } else { 0.0 })?;
+        }
+        let x = from_vec(data, n, 4)?;
+        print_uint(seed);
+        print_str(" ");
+        print_uint((skip +% k) as% u64);
+        print_str(" ");
+        print_uint(n as% u64);
+        match trial(&x, y, full) {
+            Ok(_) => {}
+            Err(e) => {
+                print_str(" refused ");
+                print_uint(ml_error::status(e) as% u64);
+                println();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn natural(text: &[u8]) -> usize {
+    let mut value: usize = 0;
+    for i in 0..text.len() {
+        if text[i] < 48 || text[i] > 57 {
+            return value;
+        }
+        value = value *% 10 +% (text[i] - 48) as% usize;
+    }
+    value
+}
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    // The harness passes an absolute output directory as its first argument.
+    let mut a = [0u8; 4096];
+    let mut b = [0u8; 32];
+    let mut c = [0u8; 32];
+    let mut d = [0u8; 32];
+    let mut e = [0u8; 32];
+    let n = os_arg(1, &mut a);
+    let nb = os_arg(2, &mut b);
+    let nc = os_arg(3, &mut c);
+    let _nd = os_arg(4, &mut d);
+    let ne = os_arg(5, &mut e);
+    let mut r = Report::new();
+    let out = if nb <= 0 && nc <= 0 {
+        cases(&mut r, n > 0)
+    } else if nb > 0 && nc > 0 {
+        study(natural(&a), natural(&b), natural(&c) as% u64, natural(&d), ne > 0)
+    } else {
+        Err(Error::Domain)
+    };
+    match out {
+        Ok(_) => if nb <= 0 && nc <= 0 { r.finish() } else { 0 },
+        Err(fault) => ml_error::status(fault),
+    }
+}

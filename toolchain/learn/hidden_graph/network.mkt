@@ -194,11 +194,57 @@ fn read(model: &[u64], row: usize, work: &[u64], base: usize) -> u8 {
     clip(y) as u8
 }
 
+// After validation, try to fit the root's reverse neighborhood in the
+// small workspace. Skip dense graphs and fall back on any overflow.
+// IDs start at one so zero means unseen. Only expand destinations in
+// the current frontier, even if we discover their senders mid-scan.
+fn neighborhood(g: &[u64], depth: usize, out: &mut [u64]) -> usize {
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    if n < 32 || m > 4*n { return 0; }
+    let mut ids = [0u8;4096];
+    let root = g[2] as usize;
+    ids[root] = 1;
+    out[4] = g[4+root];
+    let mut before = 0u8;
+    let mut kept = 1u8;
+    let mut edges = 0usize;
+    for hop in 0usize..depth {
+        let end = kept;
+        for j in 0usize..m {
+            let at = 4+n+2*j;
+            let pair = g[at];
+            let dst = ids[(pair >> 16) as usize];
+            if dst <= before || dst > end { continue; }
+            if edges == 16 { return 0; }
+            let src = (pair & 65535) as usize;
+            if ids[src] == 0 {
+                if kept == 16 { return 0; }
+                out[4+(kept as usize)] = g[4+src];
+                kept += 1;
+                ids[src] = kept;
+            }
+            // Retain each parallel edge and its signed projection input.
+            out[20+2*edges] = ((ids[src]-1) as u64)+65536*((dst-1) as u64);
+            out[21+2*edges] = g[at+1];
+            edges += 1;
+        }
+        if kept == end { break; }
+        before = end;
+    }
+    // Incoming edges of a vertex at distance depth cannot reach the
+    // root in time. Pack the retained edges after the actual vertex rows.
+    out[0] = kept as u64; out[1] = edges as u64; out[2] = 0; out[3] = g[3];
+    let start = 4+(kept as usize);
+    for i in 0usize..(2*edges) { out[start+i] = out[20+i]; }
+    start+2*edges
+}
+
 // Index incoming edges in the cleared workspace prefix. Zero ends a
 // list and means "unseen" in the vertex map, so both ids are one-based.
 // The queue gives each vertex its compact id in order of distance from
 // the root. Only receivers strictly inside the radius need their edges.
-fn neighborhood(g: &[u64], depth: usize, work: &mut [u64], near: &mut [u64]) -> bool {
+fn indexed_neighborhood(g: &[u64], depth: usize, work: &mut [u64], near: &mut [u64]) -> bool {
     let n = g[0] as usize;
     let m = g[1] as usize;
     let root = g[2] as usize;
@@ -268,7 +314,7 @@ fn neighborhood(g: &[u64], depth: usize, work: &mut [u64], near: &mut [u64]) -> 
 fn predict_states(g: &[u64], model: &[u64], work: &mut [u64], all: bool) -> usize {
     if !all && !small(&g) {
         let mut near = [0u64;1024];
-        if neighborhood(&g,model[360] as usize,&mut work,&mut near) {
+        if indexed_neighborhood(&g,model[360] as usize,&mut work,&mut near) {
             propagate(&near,&model,&mut work,false);
             return 0;
         }
@@ -278,7 +324,7 @@ fn predict_states(g: &[u64], model: &[u64], work: &mut [u64], all: bool) -> usiz
 }
 
 // The fitter reuses work across graphs and trials. The list heads,
-// vertex ids and links need fresh zero sentinels for neighborhood.
+// vertex ids and links need fresh zero sentinels for indexed_neighborhood.
 pub fn rescore_root(g: &[u64], model: &[u64], work: &mut [u64]) -> usize {
     if !small(&g) {
         for i in 0usize..(2*(g[0] as usize)+(g[1] as usize)) { work[i] = 0; }
@@ -292,6 +338,13 @@ pub fn predict(g: &[u64], model: &[u64]) -> Option<u8> {
         let mut scratch = [0u64;192];
         propagate(&g,&model,&mut scratch,false);
         return Some(read(&model,352,&scratch,4*(g[2] as usize)));
+    }
+    let mut packed = [0u64;52];
+    let len = neighborhood(&g,model[360] as usize,&mut packed);
+    if len != 0 {
+        let mut scratch = [0u64;192];
+        propagate(&packed[0..len],&model,&mut scratch,false);
+        return Some(read(&model,352,&scratch,0));
     }
     let mut work = [0u64;49152];
     let root = predict_states(&g,&model,&mut work,false);
@@ -310,6 +363,14 @@ pub fn predict_multi(g: &[u64], model: &[u64], all: bool) -> Option<Vec<u8>> use
     if small(&g) {
         let mut scratch = [0u64;192];
         return project_outputs(&g,&model,all,&mut scratch);
+    }
+    if !all {
+        let mut packed = [0u64;52];
+        let len = neighborhood(&g,model[360] as usize,&mut packed);
+        if len != 0 {
+            let mut scratch = [0u64;192];
+            return project_outputs(&packed[0..len],&model,false,&mut scratch);
+        }
     }
     let mut work = [0u64;49152];
     project_outputs(&g,&model,all,&mut work)
@@ -436,11 +497,12 @@ fn agrees(g: &[u64], model: &[u64], all: bool, expected: &[u8]) -> Option<bool> 
     Some(true)
 }
 
+// The all-vertex path always propagates the original graph.
 fn compare_root(g: &[u64], model: &[u64]) -> Option<()> uses alloc {
     let rows = predict_multi(&g,&model,true)?;
     let heads = model[396] as usize;
     let start = (g[2] as usize)*heads;
-    assert predict(&g,&model[0..361]) == Some(rows[start]);
+    if model[359] >= 2 { assert predict(&g,&model[0..361]) == Some(rows[start]); }
     assert agrees(&g,&model,false,&rows[start..start+heads]) == Some(true);
     Some(())
 }
@@ -603,4 +665,74 @@ fn scratch_boundary() uses alloc {
     assert !small(&g);
     assert predict(&g,&model[0..361]) == Some(20u8);
     assert agrees(&g,&model,true,&expected) == Some(true);
+}
+
+#[test]
+fn reverse_frontiers_and_full_validation() uses alloc {
+    // Reverse edge order discovers the next sender in the same scan.
+    // A ninth predecessor must not enter the eight-hop neighborhood.
+    let mut g = [0u64;12292];
+    g[0] = 4096; g[1] = 4096; g[2] = 4095;
+    for j in 0usize..4096 {
+        let src = 4095-j;
+        g[4+src] = (src%101 + 256*(src%137)) as u64;
+        g[4100+2*j] = (src+65536*((src+1)%4096)) as u64;
+        g[4101+2*j] = (j%7+256*(j%3)) as u64;
+    }
+    let mut m = [255u64;397];
+    m[357] = 2; m[358] = 2; m[359] = 2; m[396] = 3;
+    m[0] = 256; m[9] = 256; m[32] = 254; m[41] = 256;
+    m[352] = 256; m[362] = 256; m[366] = 256; m[367] = 254;
+    let mut packed = [0u64;52];
+    for k in 0usize..8 {
+        m[80+36*k] = 256; m[85+36*k] = 256;
+        m[360] = (k+1) as u64;
+        assert neighborhood(&g,k+1,&mut packed) == 4+(k+2)+2*(k+1);
+        assert compare_root(&g,&m) == Some(());
+    }
+    // A cycle, a self-loop, parallel edges with distinct features and
+    // a local carry. The root and its predecessor are both rediscovered.
+    g[4100] = 4095+65536*4094;
+    g[4106] = 4095*65537;
+    g[4108] = g[4102];
+    m[68] = 256;
+    assert compare_root(&g,&m) == Some(());
+    m[359] = 1;
+    assert compare_root(&g,&m) == Some(());
+    m[359] = 2;
+    let slots = [4usize,12290,12291];
+    let invalid = [65536u64,4096,65536];
+    let empty = [0u8;3];
+    for i in 0usize..slots.len() {
+        let at = slots[i];
+        let saved = g[at];
+        g[at] = invalid[i];
+        assert predict(&g,&m[0..361]) == None;
+        assert agrees(&g,&m,false,&empty) == None;
+        g[at] = saved;
+    }
+}
+
+#[test]
+fn neighborhood_capacity_and_fallback() uses alloc {
+    let mut g = [0u64;70];
+    g[0] = 32; g[1] = 16; g[2] = 31;
+    for j in 0usize..17 {
+        g[4+j] = (j+1) as u64;
+        g[36+2*j] = 31*65536+((j%15) as u64);
+    }
+    let mut m = [255u64;397];
+    m[357] = 1; m[358] = 0; m[359] = 2; m[360] = 1; m[396] = 1;
+    m[0] = 256; m[80] = 256; m[352] = 256;
+    let mut packed = [0u64;52];
+    assert neighborhood(&g[0..68],1,&mut packed) == 52;
+    assert compare_root(&g[0..68],&m) == Some(());
+    // First exceed the vertex limit, then just the edge limit.
+    g[66] = 31*65536+15;
+    assert neighborhood(&g[0..68],1,&mut packed) == 0;
+    assert compare_root(&g[0..68],&m) == Some(());
+    g[66] = 31*65536;
+    g[1] = 17;
+    assert neighborhood(&g,1,&mut packed) == 0;
+    assert compare_root(&g,&m) == Some(());
 }

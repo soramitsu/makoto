@@ -344,32 +344,38 @@ pub fn write_header(out: &mut [u8], fin: bool, opcode: u8, len: u64, masked: boo
 }
 
 pub fn mask_copy(src: &[u8], from: usize, len: usize, out: &mut [u8], at: usize, k0: u8, k1: u8, k2: u8, k3: u8) {
-    let n: usize = out.len();
-    let mut i: usize = 0;
-    let mut r0: u8 = k0;
-    let mut r1: u8 = k1;
-    let mut r2: u8 = k2;
-    let mut r3: u8 = k3;
-    while i < len
-        invariant i <= len && n == out.len()
-        invariant r0 == key_byte(k0, k1, k2, k3, i as int) && r1 == key_byte(k0, k1, k2, k3, (i + 1) as int)
-        invariant r2 == key_byte(k0, k1, k2, k3, (i + 2) as int) && r3 == key_byte(k0, k1, k2, k3, (i + 3) as int)
-        invariant forall |j in 0..i| out[at + j] == (src[from + j] ^ key_byte(k0, k1, k2, k3, j))
-        invariant forall |j in 0..at| out[j] == old(out)[j]
-        invariant forall |j in at + len..n| out[j] == old(out)[j]
-        decreases len - i
-    {
-        proof {
-            key_byte_step(k0, k1, k2, k3, (i + 4) as int);
-        }
-        out[at + i] = src[from + i] ^ r0;
-        let t: u8 = r0;
-        r0 = r1;
-        r1 = r2;
-        r2 = r3;
-        r3 = t;
-        i += 1;
+    if len == 0 {
+        return;
     }
+    mask_into(&src, from, len, &mut out, at, k0, k1, k2, k3);
+}
+
+fn mask_into(src: &[u8], from: usize, len: usize, out: &mut [u8], at: usize, k0: u8, k1: u8, k2: u8, k3: u8) {
+    mask_span(&src, from, &mut out[at..at + len], 0, len, k0, k1, k2, k3);
+}
+
+fn key_at(k0: u8, k1: u8, k2: u8, k3: u8, n: usize) -> u8 {
+    let r: usize = n % 4;
+    if r == 0 {
+        k0
+    } else if r == 1 {
+        k1
+    } else if r == 2 {
+        k2
+    } else {
+        k3
+    }
+}
+
+fn mask_span(src: &[u8], from: usize, out: &mut [u8], lo: usize, hi: usize, k0: u8, k1: u8, k2: u8, k3: u8) {
+    if hi - lo == 1 {
+        let k: u8 = key_at(k0, k1, k2, k3, lo);
+        out[lo] = src[from + lo] ^ k;
+        return;
+    }
+    let mid: usize = lo + (hi - lo) / 2;
+    mask_span(&src, from, &mut out, lo, mid, k0, k1, k2, k3);
+    mask_span(&src, from, &mut out, mid, hi, k0, k1, k2, k3);
 }
 
 pub fn mask_round_trip(src: &[u8], tmp: &mut [u8], out: &mut [u8], k0: u8, k1: u8, k2: u8, k3: u8) {

@@ -1,0 +1,436 @@
+use ml_cholesky::{factor, inverse, log_determinant};
+use ml_impute_normal_step::{Sums, sums};
+use ml_impute_patterns::{holes, is_arranged, patterns};
+use ml_log::ln;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_real::is_infinite;
+use ml_stats::Estimate;
+use ml_stats_moments::{mean_of, moments_present, standard_deviation_of};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::dot;
+
+/// The natural logarithm of `2 pi`.
+const LOG_TWO_PI: f64 = 1.8378770664093453;
+
+/// A change below this, `2^-50`, is rounding.
+const ROUNDING: f64 = 8.881784197001252e-16;
+
+/// The least share of a column's variance that the columns before it may leave unexplained, `2^-40`.
+const LEAST: f64 = 9.094947017729282e-13;
+
+/// The steps before the rate is believed.
+const FIRST: usize = 3;
+
+pub fn normal_options() -> NormalOptions {
+    NormalOptions { tolerance: 1e-10, limit: 10000 }
+}
+
+// The units
+
+struct Units {
+    centre: Vec<f64>,
+    scale: Vec<f64>,
+}
+
+/// The mean and the standard deviation of the numbers of each column.
+fn units(x: &Matrix) -> Result<Units, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let mut u = Units { centre: vec_new(), scale: vec_new() };
+    let mut column = filled(x.rows, 0.0)?;
+    for j in 0..x.cols
+        invariant column.len() == x.rows
+    {
+        read_column(&x.data, x.rows, x.cols, j, &mut column);
+        let m = moments_present(&column)?;
+        let s = standard_deviation_of(m, Estimate::Population)?;
+        if !(s > 0.0) || is_infinite(s) {
+            return Err(Error::Domain);
+        }
+        push(&mut u.centre, mean_of(m)?)?;
+        push(&mut u.scale, s)?;
+    }
+    Ok(u)
+}
+
+/// `out = (row - centre) / scale`.
+fn standardize(row: &[f64], centre: &[f64], scale: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < row.len() && j < centre.len() && j < scale.len() {
+            out[j] = (row[j] - centre[j]) / scale[j];
+        }
+    }
+}
+
+fn arrange_rows(
+    x: &[f64],
+    rows: usize,
+    cols: usize,
+    order: &[usize],
+    centre: &[f64],
+    scale: &[f64],
+    out: &mut [f64],
+)
+    requires x.len() == rows * cols && out.len() == rows * cols && order.len() == rows
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        let r = order[i];
+        if r < rows {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(r as int, rows as int, cols as int);
+            }
+            standardize(
+                &x[r * cols..r * cols + cols],
+                &centre,
+                &scale,
+                &mut out[i * cols..i * cols + cols],
+            );
+        }
+    }
+}
+
+pub fn arranged_rows(x: &Matrix, p: &Patterns, centre: &[f64], scale: &[f64]) -> Result<
+    Matrix,
+    Error,
+> {
+    if !is_valid(&x) || p.order.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let mut t = zeros(x.rows, x.cols)?;
+    arrange_rows(&x.data, x.rows, x.cols, &p.order, &centre, &scale, &mut t.data);
+    proof {
+        assert shaped(t, x.rows as int, x.cols as int);
+    }
+    Ok(t)
+}
+
+// The steps
+
+/// The parameters in units, with the inverse of the covariance and the logarithm of its
+/// determinant.
+struct State {
+    mean: Vec<f64>,
+    covariance: Matrix,
+    inverse: Matrix,
+    log_det: f64,
+}
+
+/// Whether every column keeps a share of its variance above `LEAST` when the columns before it are
+/// known. Rounding leaves such a share of about `2^-52` where there is none.
+fn is_firm(l: &[f64], covariance: &[f64], p: usize) -> bool
+    requires l.len() == p * p && covariance.len() == p * p
+{
+    let mut firm = true;
+    for j in 0..p {
+        proof {
+            cell_fits(j as int, j as int, p as int, p as int);
+        }
+        let pivot = l[j * p + j];
+        firm = firm && pivot * pivot > LEAST * covariance[j * p + j];
+    }
+    firm
+}
+
+fn state(mean: Vec<f64>, covariance: Matrix) -> Result<State, Error>
+    uses alloc
+{
+    let l = factor(&covariance)?;
+    let p = covariance.rows;
+    if !is_square_of(&l, p) || !is_square_of(&covariance, p) {
+        return Err(Error::Shape);
+    }
+    if !is_firm(&l.data, &covariance.data, p) {
+        return Err(Error::Domain);
+    }
+    let k = inverse(&l)?;
+    let d = log_determinant(&l)?;
+    Ok(State { mean: mean, covariance: covariance, inverse: k, log_det: d })
+}
+
+/// `out = mean + sum / n`. The largest change.
+fn move_mean(mean: &[f64], sum: &[f64], n: f64, out: &mut [f64]) -> f64
+    ensures out.len() == old(out).len()
+{
+    let mut most = 0.0;
+    for j in 0..out.len() {
+        if j < mean.len() && j < sum.len() {
+            let d = sum[j] / n;
+            out[j] = mean[j] + d;
+            if f64_abs(d) > most {
+                most = f64_abs(d);
+            }
+        }
+    }
+    most
+}
+
+/// Write an element of a symmetric matrix in both of its places.
+fn put_both(out: &mut [f64], p: usize, i: usize, j: usize, v: f64)
+    requires out.len() == p * p && i < p && j < p
+    ensures out.len() == old(out).len()
+{
+    proof {
+        cell_fits(i as int, j as int, p as int, p as int);
+        cell_fits(j as int, i as int, p as int, p as int);
+    }
+    out[i * p + j] = v;
+    out[j * p + i] = v;
+}
+
+/// `out = (products + spread) / n - d d^T` for `d = sum / n`. The largest change against `before`.
+fn move_covariance(s: &Sums, before: &[f64], n: f64, out: &mut [f64], p: usize) -> f64
+    requires s.products.data.len() == p * p && s.spread.data.len() == p * p
+    requires s.distances.len() == p && before.len() == p * p && out.len() == p * p
+    ensures out.len() == old(out).len()
+{
+    let mut most = 0.0;
+    for i in 0..p {
+        for j in 0..i + 1 {
+            proof {
+                cell_fits(i as int, j as int, p as int, p as int);
+            }
+            let whole = s.products.data[i * p + j] + s.spread.data[i * p + j];
+            let v = whole / n - (s.distances[i] / n) * (s.distances[j] / n);
+            let d = f64_abs(v - before[i * p + j]);
+            if d > most {
+                most = d;
+            }
+            put_both(&mut out, p, i, j, v);
+        }
+    }
+    most
+}
+
+/// Whether the parts fit `p` columns, which the loops over them need.
+fn is_square_of(m: &Matrix, p: usize) -> bool
+    ensures result ==> m.data.len() == p * p && m.rows == p && m.cols == p
+{
+    is_valid(&m) && m.rows == p && m.cols == p
+}
+
+struct Moved {
+    mean: Vec<f64>,
+    covariance: Matrix,
+    change: f64,
+}
+
+/// The parameters after a step.
+fn moved(s: &Sums, now: &State, p: usize) -> Result<Moved, Error>
+    uses alloc
+{
+    let mut mean = filled(p, 0.0)?;
+    let mut covariance = zeros(p, p)?;
+    if !is_square_of(&s.products, p) || !is_square_of(&s.spread, p) || s.distances.len() != p {
+        return Err(Error::Shape);
+    }
+    if !is_square_of(&now.covariance, p) {
+        return Err(Error::Shape);
+    }
+    let a = move_mean(&now.mean, &s.distances, s.rows, &mut mean);
+    let b = move_covariance(&s, &now.covariance.data, s.rows, &mut covariance.data, p);
+    Ok(Moved { mean: mean, covariance: covariance, change: if a > b { a } else { b } })
+}
+
+/// The log likelihood of the numbers in units, at the parameters for which `s` was computed.
+fn likelihood(s: &Sums, now: &State) -> Result<f64, Error> {
+    let k = now.inverse.data.len();
+    if s.products.data.len() != k {
+        return Err(Error::Shape);
+    }
+    // The trace of the product of two symmetric matrices.
+    let squares = dot(&s.products.data, &now.inverse.data);
+    let logs = s.numbers * LOG_TWO_PI + s.rows * now.log_det + s.log_dets;
+    Ok(-0.5 * (logs + squares))
+}
+
+struct Climb {
+    state: State,
+    log_likelihood: f64,
+    rows: f64,
+    numbers: f64,
+    iterations: usize,
+    converged: bool,
+    remaining: f64,
+    rate: f64,
+}
+
+/// The factor between two changes, kept below 1.
+fn factor_of(change: f64, before: f64) -> f64 {
+    if !(before > 0.0) {
+        return 0.0;
+    }
+    let r = change / before;
+    if r < 0.9999999 { r } else { 0.9999999 }
+}
+
+/// The steps from the start on. `last` is an extra pass for the likelihood of the result.
+fn climb(t: &Matrix, p: &Patterns, o: NormalOptions) -> Result<Climb, Error>
+    uses alloc
+{
+    let cols = t.cols;
+    let start = ml_matrix::identity(cols)?;
+    let mut now = state(filled(cols, 0.0)?, start)?;
+    let mut before = 0.0;
+    let mut remaining = 0.0;
+    let mut rate = 0.0;
+    let mut converged = false;
+    let mut iterations = 0usize;
+    for k in 0..o.limit {
+        if !converged {
+            let s = sums(&t, &p, &now.mean, &now.inverse)?;
+            let m = moved(&s, &now, cols)?;
+            let change = m.change;
+            now = next(m)?;
+            iterations = k +% 1;
+            let r = factor_of(change, before);
+            remaining = change * r / (1.0 - r);
+            before = change;
+            if change > ROUNDING {
+                rate = r;
+            }
+            converged = change <= ROUNDING || (k >= FIRST && remaining < o.tolerance);
+        }
+    }
+    let s = sums(&t, &p, &now.mean, &now.inverse)?;
+    let l = likelihood(&s, &now)?;
+    Ok(
+        Climb {
+            state: now,
+            log_likelihood: l,
+            rows: s.rows,
+            numbers: s.numbers,
+            iterations: iterations,
+            converged: converged,
+            remaining: remaining,
+            rate: rate,
+        },
+    )
+}
+
+fn next(m: Moved) -> Result<State, Error>
+    uses alloc
+{
+    let mut m = m;
+    let nothing = zeros(0, 0)?;
+    let mean = mem_replace(&mut m.mean, vec_new());
+    let covariance = mem_replace(&mut m.covariance, nothing);
+    state(mean, covariance)
+}
+
+// The result
+
+fn put_means(mean: &[f64], u: &Units, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < mean.len() && j < u.centre.len() && j < u.scale.len() {
+            out[j] = u.centre[j] + u.scale[j] * mean[j];
+        }
+    }
+}
+
+fn put_covariances(v: &[f64], scale: &[f64], out: &mut [f64], p: usize)
+    requires v.len() == p * p && scale.len() == p && out.len() == p * p
+    ensures out.len() == old(out).len()
+{
+    for i in 0..p {
+        for j in 0..p {
+            proof {
+                cell_fits(i as int, j as int, p as int, p as int);
+            }
+            out[i * p + j] = (scale[i] * scale[j]) * v[i * p + j];
+        }
+    }
+}
+
+/// The sum over the columns of `ln scale` times the number of numbers in the column.
+fn log_units(scale: &[f64], p: &Patterns) -> f64 {
+    let mut s = 0.0;
+    for j in 0..scale.len() {
+        if j < p.by_column.len() {
+            s = s + ln(scale[j]) * ((p.rows -% p.by_column[j]) as% f64);
+        }
+    }
+    s
+}
+
+fn is_sized(f: &Normal, p: usize) -> bool
+    ensures result ==> normal_of(f, p as int)
+{
+    if !is_square_of(&f.covariance, p) || !is_square_of(&f.unit_inverse, p) {
+        return false;
+    }
+    f.mean.len() == p && f.centre.len() == p && f.scale.len() == p && f.unit_mean.len() == p
+}
+
+fn reported(c: Climb, u: Units, p: &Patterns) -> Result<Normal, Error>
+    uses alloc
+{
+    let mut c = c;
+    let mut u = u;
+    let cols = p.cols;
+    let mut mean = filled(cols, 0.0)?;
+    let mut covariance = zeros(cols, cols)?;
+    put_means(&c.state.mean, &u, &mut mean);
+    if !is_square_of(&c.state.covariance, cols) || u.scale.len() != cols {
+        return Err(Error::Shape);
+    }
+    put_covariances(&c.state.covariance.data, &u.scale, &mut covariance.data, cols);
+    let likelihood = c.log_likelihood - log_units(&u.scale, &p);
+    let centre = mem_replace(&mut u.centre, vec_new());
+    let scale = mem_replace(&mut u.scale, vec_new());
+    let unit_mean = mem_replace(&mut c.state.mean, vec_new());
+    let nothing = zeros(0, 0)?;
+    let unit_inverse = mem_replace(&mut c.state.inverse, nothing);
+    Ok(
+        Normal {
+            mean: mean,
+            covariance: covariance,
+            log_likelihood: likelihood,
+            rows: c.rows as% usize,
+            numbers: c.numbers as% usize,
+            iterations: c.iterations,
+            converged: c.converged,
+            remaining: c.remaining,
+            rate: c.rate,
+            centre: centre,
+            scale: scale,
+            unit_mean: unit_mean,
+            unit_inverse: unit_inverse,
+        },
+    )
+}
+
+pub fn fit_patterns(x: &Matrix, p: &Patterns, o: NormalOptions) -> Result<Normal, Error> {
+    if !is_arranged(&p) || p.rows != x.rows || p.cols != x.cols {
+        return Err(Error::Shape);
+    }
+    let f = fitted(&x, &p, o)?;
+    if !is_sized(&f, x.cols) {
+        return Err(Error::Shape);
+    }
+    Ok(f)
+}
+
+fn fitted(x: &Matrix, p: &Patterns, o: NormalOptions) -> Result<Normal, Error>
+    uses alloc
+{
+    let u = units(&x)?;
+    let t = arranged_rows(&x, &p, &u.centre, &u.scale)?;
+    let c = climb(&t, &p, o)?;
+    reported(c, u, &p)
+}
+
+pub fn fit(x: &Matrix, o: NormalOptions) -> Result<Normal, Error> {
+    let h = holes(&x)?;
+    let p = patterns(&h)?;
+    fit_patterns(&x, &p, o)
+}

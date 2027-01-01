@@ -1,0 +1,56 @@
+use ml_log::log10;
+use ml_pow::pow;
+use ml_real::min;
+use ml_stats_quantile::{Method, quantiles};
+use ml_vec::push;
+
+fn lowest(xs: &[f64]) -> f64 {
+    let mut low: f64 = 1.0 / 0.0;
+    for i in 0..xs.len() {
+        low = min(low, xs[i]);
+    }
+    low
+}
+
+pub fn is_log(xs: &[f64], how: Spread) -> Result<bool, Error> {
+    if xs.len() == 0 {
+        return Ok(false);
+    }
+    let positive = lowest(&xs) > 0.0;
+    match how {
+        Spread::Linear => Ok(false),
+        Spread::Log => if positive { Ok(true) } else { Err(Error::Domain) },
+        Spread::Automatic => if positive { wide(&xs) } else { Ok(false) },
+    }
+}
+
+fn wide(xs: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    let ps = [0.05, 0.95];
+    let q = quantiles(&xs, &ps, Method::Linear)?;
+    if q.len() < 2 {
+        return Ok(false);
+    }
+    Ok(q[1] / q[0] > 100.0)
+}
+
+pub fn folded(xs: &[f64], log: bool) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, if log { log10(xs[i]) } else { xs[i] })?;
+    }
+    Ok(out)
+}
+
+pub fn unfold(x: f64, log: bool) -> f64 {
+    if log { pow(10.0, x) } else { x }
+}
+
+pub fn unfolded(xs: &[f64], log: bool) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, unfold(xs[i], log))?;
+    }
+    Ok(out)
+}

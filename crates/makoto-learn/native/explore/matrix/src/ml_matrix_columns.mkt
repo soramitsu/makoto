@@ -1,0 +1,485 @@
+use ml_matrix::{column, is_valid};
+use ml_sum::{Pair, sum, total, two_product, two_sum};
+use ml_vec::{filled, row_fits};
+use ml_vector::{largest_abs, norm, sum_abs};
+
+/// Add a row to running sums, one for each column. `hi` and `lo` are the parts of an
+/// `ml_sum::Pair`, kept apart so that the loop works on several columns at a time.
+fn accumulate_row(hi: &mut [f64], lo: &mut [f64], x: &[f64])
+    requires hi.len() == x.len() && lo.len() == x.len()
+{
+    let n = x.len();
+    if hi.len() != n || lo.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let t = two_sum(hi[j], x[j]);
+        hi[j] = t.hi;
+        lo[j] = lo[j] + t.lo;
+    }
+}
+
+/// `hi[j]` becomes the value of the running sum.
+fn settle(hi: &mut [f64], lo: &[f64])
+    requires hi.len() == lo.len()
+{
+    for j in 0..hi.len() {
+        hi[j] = total(Pair { hi: hi[j], lo: lo[j] });
+    }
+}
+
+fn sum_columns(a: &[f64], rows: usize, cols: usize, out: &mut [f64], spare: &mut [f64])
+    requires a.len() == rows * cols && out.len() == cols && spare.len() == cols
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        accumulate_row(&mut out, &mut spare, &a[i * cols..i * cols + cols]);
+    }
+    settle(&mut out, &spare);
+}
+
+pub fn column_sums(m: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(m.cols, 0.0)?;
+    let mut spare = filled(m.cols, 0.0)?;
+    sum_columns(&m.data, m.rows, m.cols, &mut out, &mut spare);
+    Ok(out)
+}
+
+fn divide_all(x: &mut [f64], divisor: f64) {
+    for i in 0..x.len() {
+        x[i] = x[i] / divisor;
+    }
+}
+
+/// `2^-64`, and `2^64`.
+const DOWN: f64 = 5.421010862427522e-20;
+const UP: f64 = 18446744073709551616.0;
+
+fn is_finite(x: f64) -> bool {
+    x - x == 0.0
+}
+
+/// The mean of numbers whose sum is beyond the largest number, or `was` when they are not all
+/// finite. In units of 2^64 no sum overflows. Rounding does not take the mean beyond the numbers.
+fn mean_in_units(x: &[f64], was: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let most = largest_abs(&x);
+    if !is_finite(most) || x.len() == 0 {
+        return Ok(was);
+    }
+    let mut small = ml_vec::copied(&x)?;
+    ml_vector::scale(DOWN, &mut small);
+    let mean = sum(&small) / x.len() as% f64;
+    let top = most * DOWN;
+    Ok(UP * (if mean > top { top } else { if mean < 0.0 - top { 0.0 - top } else { mean } }))
+}
+
+pub fn column_means(m: &Matrix) -> Result<Vec<f64>, Error> {
+    if m.rows == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out = column_sums(&m)?;
+    divide_all(&mut out, m.rows as% f64);
+    for j in 0..m.cols
+        invariant out.len() == m.cols
+    {
+        if !is_finite(out[j]) {
+            let x = column(&m, j)?;
+            let mean = mean_in_units(&x, out[j])?;
+            store(&mut out, j, mean);
+        }
+    }
+    Ok(out)
+}
+
+fn sum_rows(a: &[f64], rows: usize, cols: usize, out: &mut [f64])
+    requires a.len() == rows * cols && out.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        out[i] = sum(&a[i * cols..i * cols + cols]);
+    }
+}
+
+pub fn row_sums(m: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(m.rows, 0.0)?;
+    sum_rows(&m.data, m.rows, m.cols, &mut out);
+    Ok(out)
+}
+
+pub fn row_means(m: &Matrix) -> Result<Vec<f64>, Error> {
+    if m.cols == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out = row_sums(&m)?;
+    divide_all(&mut out, m.cols as% f64);
+    for i in 0..m.rows
+        invariant out.len() == m.rows
+    {
+        if !is_finite(out[i]) {
+            let x = ml_matrix::row(&m, i)?;
+            let mean = mean_in_units(&x, out[i])?;
+            store(&mut out, i, mean);
+        }
+    }
+    Ok(out)
+}
+
+/// Add the differences of a row from `about` to one set of running sums and their squares to
+/// another.
+fn accumulate_squares(
+    first_hi: &mut [f64],
+    first_lo: &mut [f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+    x: &[f64],
+    about: &[f64],
+)
+    requires first_hi.len() == x.len() && first_lo.len() == x.len()
+    requires hi.len() == x.len() && lo.len() == x.len() && about.len() == x.len()
+{
+    let n = x.len();
+    if first_hi.len() != n || first_lo.len() != n || hi.len() != n || lo.len() != n {
+        return;
+    }
+    if about.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let d = x[j] - about[j];
+        let s = two_sum(first_hi[j], d);
+        first_hi[j] = s.hi;
+        first_lo[j] = first_lo[j] + s.lo;
+        let p = two_product(d, d);
+        let t = two_sum(hi[j], p.hi);
+        hi[j] = t.hi;
+        lo[j] = lo[j] + (t.lo + p.lo);
+    }
+}
+
+/// `hi[j] - first[j]^2 / rows`, and not below zero. NaN when a sum is not finite.
+fn correct(hi: &mut [f64], lo: &[f64], first_hi: &[f64], first_lo: &[f64], rows: usize)
+    requires lo.len() == hi.len() && first_hi.len() == hi.len() && first_lo.len() == hi.len()
+{
+    for j in 0..hi.len() {
+        let rest = total(Pair { hi: first_hi[j], lo: first_lo[j] });
+        let v = total(Pair { hi: hi[j], lo: lo[j] }) - rest * rest / (rows as% f64);
+        hi[j] = if is_finite(v) { if v < 0.0 { 0.0 } else { v } } else { v - v };
+    }
+}
+
+pub fn column_squares(m: &Matrix, about: &[f64]) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) || about.len() != m.cols {
+        return Err(Error::Shape);
+    }
+    if m.rows == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out = squares_of(&m.data, m.rows, m.cols, &about)?;
+    for j in 0..m.cols
+        invariant out.len() == m.cols
+    {
+        if !is_finite(out[j]) && j < about.len() {
+            let x = column(&m, j)?;
+            let v = squares_in_units(&x, about[j])?;
+            store(&mut out, j, v);
+        }
+    }
+    Ok(out)
+}
+
+/// `2^-600`, and `2^600`.
+const FAR_DOWN: f64 = 2.409919865102884e-181;
+const FAR_UP: f64 = 4.149515568880993e180;
+
+/// The sum of squares about the mean for one column whose sums overflow. In units of 2^600 none
+/// does. NaN when a number is not finite.
+fn squares_in_units(x: &[f64], about: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let mut small = ml_vec::copied(&x)?;
+    ml_vector::scale(FAR_DOWN, &mut small);
+    let near = [about * FAR_DOWN];
+    let s = squares_of(&small, small.len(), 1, &near)?;
+    Ok(s[0] * FAR_UP * FAR_UP)
+}
+
+fn squares_of(a: &[f64], rows: usize, cols: usize, about: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires a.len() == rows * cols && about.len() == cols
+    ensures match result {
+        Ok(v) => v.len() == cols,
+        Err(_) => true,
+    }
+{
+    let mut hi = filled(cols, 0.0)?;
+    let mut lo = filled(cols, 0.0)?;
+    let mut first_hi = filled(cols, 0.0)?;
+    let mut first_lo = filled(cols, 0.0)?;
+    square_columns(&a, rows, cols, &about, &mut hi, &mut lo, &mut first_hi, &mut first_lo);
+    Ok(hi)
+}
+
+fn square_columns(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    about: &[f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+    first_hi: &mut [f64],
+    first_lo: &mut [f64],
+)
+    requires a.len() == rows * cols && about.len() == cols && hi.len() == cols && lo.len() == cols
+    requires first_hi.len() == cols && first_lo.len() == cols
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        accumulate_squares(
+            &mut first_hi,
+            &mut first_lo,
+            &mut hi,
+            &mut lo,
+            &a[i * cols..i * cols + cols],
+            &about,
+        );
+    }
+    correct(&mut hi, &lo, &first_hi, &first_lo, rows);
+}
+
+fn subtract(x: &mut [f64], y: &[f64])
+    requires x.len() == y.len()
+{
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for j in 0..n {
+        x[j] = x[j] - y[j];
+    }
+}
+
+fn divide(x: &mut [f64], y: &[f64])
+    requires x.len() == y.len()
+{
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for j in 0..n {
+        x[j] = x[j] / y[j];
+    }
+}
+
+fn times(x: &mut [f64], y: &[f64])
+    requires x.len() == y.len()
+{
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for j in 0..n {
+        x[j] = x[j] * y[j];
+    }
+}
+
+/// What to do to each row.
+#[derive(Copy)]
+enum Change {
+    Subtract,
+    Divide,
+    Times,
+}
+
+fn change_rows(a: &mut [f64], rows: usize, cols: usize, y: &[f64], change: Change)
+    requires a.len() == rows * cols && y.len() == cols
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        match change {
+            Change::Subtract => subtract(&mut a[i * cols..i * cols + cols], &y),
+            Change::Divide => divide(&mut a[i * cols..i * cols + cols], &y),
+            Change::Times => times(&mut a[i * cols..i * cols + cols], &y),
+        }
+    }
+}
+
+pub fn centre(m: &mut Matrix, centres: &[f64]) -> Result<(), Error> {
+    if !is_valid(&m) || centres.len() != m.cols {
+        return Err(Error::Shape);
+    }
+    change_rows(&mut m.data, m.rows, m.cols, &centres, Change::Subtract);
+    Ok(())
+}
+
+pub fn divide_columns(m: &mut Matrix, scales: &[f64]) -> Result<(), Error> {
+    if !is_valid(&m) || scales.len() != m.cols {
+        return Err(Error::Shape);
+    }
+    change_rows(&mut m.data, m.rows, m.cols, &scales, Change::Divide);
+    Ok(())
+}
+
+pub fn scale_columns(m: &mut Matrix, factors: &[f64]) -> Result<(), Error> {
+    if !is_valid(&m) || factors.len() != m.cols {
+        return Err(Error::Shape);
+    }
+    change_rows(&mut m.data, m.rows, m.cols, &factors, Change::Times);
+    Ok(())
+}
+
+fn scale_each(a: &mut [f64], rows: usize, cols: usize, factors: &[f64])
+    requires a.len() == rows * cols && factors.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        ml_vector::scale(factors[i], &mut a[i * cols..i * cols + cols]);
+    }
+}
+
+pub fn scale_rows(m: &mut Matrix, factors: &[f64]) -> Result<(), Error> {
+    if !is_valid(&m) || factors.len() != m.rows {
+        return Err(Error::Shape);
+    }
+    scale_each(&mut m.data, m.rows, m.cols, &factors);
+    Ok(())
+}
+
+/// Add the squares of a row to plain sums.
+fn add_squares(s: &mut [f64], x: &[f64])
+    requires s.len() == x.len()
+{
+    let n = s.len();
+    if x.len() != n {
+        return;
+    }
+    for j in 0..n {
+        s[j] = s[j] + x[j] * x[j];
+    }
+}
+
+fn add_magnitudes(s: &mut [f64], x: &[f64])
+    requires s.len() == x.len()
+{
+    let n = s.len();
+    if x.len() != n {
+        return;
+    }
+    for j in 0..n {
+        s[j] = s[j] + f64_abs(x[j]);
+    }
+}
+
+/// Plain sums over each column of the squares, or of the magnitudes.
+fn add_rows(a: &[f64], rows: usize, cols: usize, squares: bool, out: &mut [f64])
+    requires a.len() == rows * cols && out.len() == cols
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        if squares {
+            add_squares(&mut out, &a[i * cols..i * cols + cols]);
+        } else {
+            add_magnitudes(&mut out, &a[i * cols..i * cols + cols]);
+        }
+    }
+}
+
+/// Square roots of the sums that kept their digits. Returns whether there were others.
+fn root(s: &mut [f64], done: &mut [bool]) -> bool
+    requires s.len() == done.len()
+{
+    let mut left = false;
+    for j in 0..s.len() {
+        // The limits are those of `ml_vector::norm`.
+        if s[j] >= 1e-270 && s[j] <= 1.7976931348623157e308 {
+            s[j] = f64_sqrt(s[j]);
+            done[j] = true;
+        } else {
+            left = true;
+        }
+    }
+    left
+}
+
+fn store(s: &mut [f64], j: usize, x: f64)
+    requires j < s.len()
+{
+    s[j] = x;
+}
+
+pub fn column_norms(m: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(m.cols, 0.0)?;
+    let mut done = filled(m.cols, false)?;
+    add_rows(&m.data, m.rows, m.cols, true, &mut out);
+    let left = root(&mut out, &mut done);
+    if left {
+        for j in 0..m.cols
+            invariant out.len() == m.cols
+            invariant done.len() == m.cols
+        {
+            if !done[j] {
+                let x = column(&m, j)?;
+                store(&mut out, j, norm(&x));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn norm_one(m: &Matrix) -> Result<f64, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let mut sums = filled(m.cols, 0.0)?;
+    add_rows(&m.data, m.rows, m.cols, false, &mut sums);
+    Ok(largest_abs(&sums))
+}
+
+fn largest_row(a: &[f64], rows: usize, cols: usize) -> f64
+    requires a.len() == rows * cols
+{
+    let mut best = 0.0;
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let s = sum_abs(&a[i * cols..i * cols + cols]);
+        if s > best || s != s {
+            best = s;
+        }
+    }
+    best
+}
+
+pub fn norm_infinity(m: &Matrix) -> Result<f64, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    Ok(largest_row(&m.data, m.rows, m.cols))
+}
+
+pub fn norm_frobenius(m: &Matrix) -> f64 {
+    norm(&m.data)
+}

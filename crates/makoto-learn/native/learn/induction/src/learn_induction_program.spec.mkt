@@ -1,0 +1,213 @@
+use learn_failure::Failure;
+use learn_induction_operators::{BinOp, IntTy, UnOp};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// What one instruction does. Their meanings are those of the operators in
+/// `learn_induction_operators`.
+#[derive(Copy)]
+pub enum Op {
+    /// The field with this number, or no value when it exceeds the width of the instruction.
+    Field(usize),
+    Literal(u64),
+    Unary(UnOp),
+    Binary(BinOp, IntTy),
+    Cast { wrapping: bool },
+    If,
+}
+
+/// One typed whole-value instruction. A width of 1 is a `bool`, and every other width an
+/// unsigned integer.
+pub struct Step {
+    pub op: Op,
+    pub width: u32,
+    /// The earlier instructions whose values it uses.
+    pub args: Vec<usize>,
+}
+
+/// The work of one search: how many examples it had to match, how many instructions it tried,
+/// how many of them behaved differently, and how many the answer uses.
+#[derive(Copy)]
+pub struct Round {
+    pub witnesses: usize,
+    pub candidates: usize,
+    pub classes: usize,
+    pub instructions: usize,
+}
+
+/// Search order for the typed scalar grammar.
+#[derive(Copy)]
+pub enum Ranking {
+    Size,
+    Learned,
+    Adaptive,
+}
+
+/// Extra panels requested for the input domain. Counterexamples are
+/// incorporated before the independent validation panels are generated.
+#[derive(Copy)]
+pub enum Checks {
+    Off,
+    Auto,
+    Opaque,
+    Bit,
+    Feedback,
+    Guided,
+    Exhaustive,
+    Boundary,
+}
+
+#[derive(Copy)]
+pub struct Coverage {
+    pub mode: Checks,
+    pub checked: usize,
+    pub queries: usize,
+    pub found: usize,
+    pub exhaustive: bool,
+    pub grid_side: usize,
+    pub corrections: usize,
+    pub refits: usize,
+    pub feedback_queries: usize,
+    pub feedback_found: usize,
+    pub opaque_queries: usize,
+    pub opaque_found: usize,
+    pub range_guards: usize,
+    pub shift_guards: usize,
+    pub query_limit: usize,
+    pub guidance_values: usize,
+    pub guided_queries: usize,
+    pub guided_found: usize,
+    pub value_queries: usize,
+    pub value_found: usize,
+}
+
+/// Totals include failed searches and any restarted attempts. Only the
+/// selected track contributes refinement rounds to the returned program.
+#[derive(Copy)]
+pub struct Stats {
+    pub ranking: Ranking,
+    pub work: usize,
+    pub size_work: usize,
+    pub candidates: usize,
+    pub peak_classes: usize,
+    pub rounds: usize,
+    pub fallbacks: usize,
+    pub selected_size: bool,
+}
+
+/// The program selected by ranked induction and the work of every track.
+pub struct Ranked {
+    pub program: Program,
+    pub stats: Stats,
+    pub coverage: Option<Coverage>,
+    pub probe_digest: Vec<u8>,
+    pub probe_count: usize,
+}
+
+/// A program for one unsigned answer.
+pub struct Program {
+    /// The instructions in the order of evaluation. The last one gives the answer. This is what
+    /// `Program::steps` returns in the Rust crate. A Makoto function cannot return a reference.
+    pub code: Vec<Step>,
+    /// The number of questions that the teacher answered.
+    pub queries: usize,
+    /// One entry for each search. All but the last found a program that a later example refuted.
+    pub rounds: Vec<Round>,
+}
+
+impl Op {
+    /// Append the name of the operation: the operator as the language writes it, or `field`,
+    /// `literal`, `as`, `as%` or `if`.
+    pub fn name(&self, out: &mut Buffer)
+        uses alloc
+        ensures out.data.len() >= old(out).data.len();
+}
+
+example Op::name(
+    Op::If,
+    Buffer { data: [], full: false } => Buffer { data: [105, 102], full: false },
+);
+example Op::name(
+    Op::If,
+    Buffer { data: [1], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The value of an instruction other than `Field`, given the values of its arguments. `None` is
+/// a fault, or an argument that the instruction does not have. A fault is different from every
+/// scalar, and propagates only through evaluated arguments. In particular, an untaken arm may
+/// be undefined.
+pub fn apply(op: Op, width: u32, x: Option<u64>, y: Option<u64>, z: Option<u64>) -> Option<u64>
+    ensures match op {
+        Op::Literal(n) => result == Some(n),
+        _ => true,
+    };
+
+example apply(Op::If, 8, Some(1), Some(7), None) == Some(7);
+example apply(Op::Literal(5), 8, None, None, None) != Some(7);
+
+/// Run the instructions on one row. `values` receives the value of each, and has one place for
+/// each.
+pub fn evaluate(code: &[Step], row: &[u64], values: &mut [Option<u64>]) -> Option<u64>
+    ensures values.len() == old(values).len()
+    ensures match result {
+        Some(_) => code.len() > 0,
+        None => true,
+    };
+
+example evaluate([], [4, 9], [] => []) == None;
+example evaluate([], [4, 9], [] => []) != Some(9);
+
+impl Program {
+    /// The answer for one row, or `None` when the program faults on it, a field is missing or a
+    /// field exceeds its declared width.
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(y) => match y {
+                Some(_) => self.code.len() > 0,
+                None => true,
+            },
+            Err(_) => true,
+        };
+
+    /// The program as one Makoto expression over the fields named `names`. The text is at most
+    /// 2^18 bytes over all instructions together.
+    pub fn expression(&self, names: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(_) => self.code.len() > 0,
+            Err(_) => true,
+        };
+}
+
+example Program::predict(Program { code: [], queries: 0, rounds: [] }, [4]) == Ok(None);
+example Program::predict(Program { code: [], queries: 0, rounds: [] }, [4]) != Ok(Some(4));
+example Program::expression(Program { code: [], queries: 0, rounds: [] }, []) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            101,
+            109,
+            112,
+            116,
+            121,
+            32,
+            105,
+            110,
+            100,
+            117,
+            99,
+            101,
+            100,
+            32,
+            112,
+            114,
+            111,
+            103,
+            114,
+            97,
+            109,
+        ],
+    },
+);
+example Program::expression(Program { code: [], queries: 0, rounds: [] }, []) != Ok([]);

@@ -1,0 +1,88 @@
+use ml_exp::exp;
+use ml_log::ln;
+
+const COUNT: usize = 300;
+
+/// The curve to be fitted.
+fn wanted(x: f64, closest: f64, spread: f64) -> f64 {
+    if x <= closest { 1.0 } else { exp(-(x - closest) / spread) }
+}
+
+/// Sums over the distances: the squares of the differences and the normal equations.
+#[derive(Copy)]
+struct Normal {
+    squares: f64,
+    aa: f64,
+    ab: f64,
+    bb: f64,
+    ga: f64,
+    gb: f64,
+}
+
+/// `la` is `ln a`.
+fn normal(la: f64, b: f64, closest: f64, spread: f64) -> Normal {
+    let mut s = Normal { squares: 0.0, aa: 0.0, ab: 0.0, bb: 0.0, ga: 0.0, gb: 0.0 };
+    // At the distance 0 both curves are 1.
+    for i in 1..COUNT {
+        let x = 3.0 * spread * (i as% f64) / 299.0;
+        let lx = ln(x);
+        let u = exp(la + 2.0 * b * lx);
+        let f = 1.0 / (1.0 + u);
+        let e = f - wanted(x, closest, spread);
+        // The derivative by ln a, and that by b.
+        let da = -(u * f * f);
+        let db = 2.0 * lx * da;
+        s.squares = s.squares + e * e;
+        s.aa = s.aa + da * da;
+        s.ab = s.ab + da * db;
+        s.bb = s.bb + db * db;
+        s.ga = s.ga + da * e;
+        s.gb = s.gb + db * e;
+    }
+    s
+}
+
+pub fn curve(closest: f64, spread: f64) -> Result<Curve, Error> {
+    if !(closest >= 0.0 && spread > 0.0 && spread < 1e100 && closest < 3.0 * spread) {
+        return Err(Error::Domain);
+    }
+    let mut la = 0.0;
+    let mut b = 1.0;
+    let mut damping = 1e-3;
+    let mut now = normal(la, b, closest, spread);
+    let mut converged = false;
+    let mut trials: usize = 0;
+    for _t in 0..200usize {
+        trials = trials +% 1;
+        let aa = now.aa * (1.0 + damping);
+        let bb = now.bb * (1.0 + damping);
+        let under = aa * bb - now.ab * now.ab;
+        let step_a = -(bb * now.ga - now.ab * now.gb) / under;
+        let step_b = -(aa * now.gb - now.ab * now.ga) / under;
+        let next = normal(la + step_a, b + step_b, closest, spread);
+        let small = f64_abs(step_a) <= 1e-12 * (1.0 + f64_abs(la))
+            && f64_abs(step_b) <= 1e-12 * (1.0 + f64_abs(b));
+        // Near the end the sum changes by less than its rounding, and the steps still improve.
+        if next.squares <= now.squares * (1.0 + 1e-13) {
+            la = la + step_a;
+            b = b + step_b;
+            now = next;
+            damping = damping / 10.0;
+        } else {
+            damping = damping * 10.0;
+        }
+        if small {
+            converged = true;
+            break;
+        }
+    }
+    Ok(
+        Curve {
+            a: exp(la),
+            b: b,
+            misfit: f64_sqrt(now.squares / (COUNT as% f64)),
+            iterations: trials,
+            converged: converged,
+        },
+    )
+}

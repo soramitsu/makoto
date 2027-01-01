@@ -1,0 +1,896 @@
+// Checks of `ml_survival`. With an argument the program runs its own checks: what the functions
+// refuse, and how often intervals and tests are right in simulated samples. Without one it answers
+// the requests of `verify.py` from the standard input.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_infer;
+mod ml_infer_requests;
+mod ml_random;
+mod ml_real;
+mod ml_survival_band;
+mod ml_survival_compare;
+mod ml_survival_curve;
+mod ml_survival_requests;
+mod ml_survival_sample;
+mod ml_survival_summary;
+mod ml_survival_tally;
+mod ml_survival_weighting;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::exponential;
+use ml_error::Error;
+use ml_infer::options;
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+    take_options,
+};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN, is_nan};
+use ml_survival_band::Scale;
+use ml_survival_compare::{Comparison, compare, trend};
+use ml_survival_curve::{Curve, CurveOptions, curve, curve_options, curves, survival_at};
+use ml_survival_requests::{
+    exponential_sample,
+    field,
+    field_count,
+    fields,
+    fields_of_test,
+    take_sample,
+};
+use ml_survival_sample::{Sample, at_risk, chosen, present, sample};
+use ml_survival_summary::{Mean, Quantile, last_time, median, quantile, restricted_mean};
+use ml_survival_tally::tally;
+use ml_survival_weighting::Weighting;
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            of_curves(op, &mut i, &mut b)?;
+        } else {
+            if op < 20 {
+                of_groups(op, &mut i, &mut b)?;
+            } else {
+                repeated(op, &mut i, &mut b)?;
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn take_curve_options(i: &mut Input) -> CurveOptions {
+    let level = take_number(&mut i);
+    let scale = take_byte(&mut i);
+    let robust = take_byte(&mut i);
+    CurveOptions {
+        level: level,
+        scale: if scale == 0 {
+            Scale::Plain
+        } else {
+            if scale == 1 { Scale::Log } else { Scale::LogLog }
+        },
+        robust: robust == 1,
+    }
+}
+
+fn show_list(b: &mut Buffer, r: Result<Vec<f64>, Error>)
+    uses alloc
+{
+    match r {
+        Ok(v) => {
+            b.text("list");
+            fields(&mut b, &v);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn show_curve(b: &mut Buffer, c: &Curve)
+    uses alloc
+{
+    b.text("curve");
+    field_count(&mut b, c.times.len());
+    fields(&mut b, &c.times);
+    fields(&mut b, &c.at_risk);
+    fields(&mut b, &c.events);
+    fields(&mut b, &c.cut);
+    fields(&mut b, &c.survival);
+    fields(&mut b, &c.error);
+    fields(&mut b, &c.low);
+    fields(&mut b, &c.high);
+    fields(&mut b, &c.hazard);
+    fields(&mut b, &c.hazard_error);
+    fields(&mut b, &c.hazard_low);
+    fields(&mut b, &c.hazard_high);
+    field(&mut b, c.level);
+    field_count(&mut b, c.observations);
+    field_count(&mut b, if c.emptied { 1 } else { 0 });
+}
+
+fn show_quantile(b: &mut Buffer, r: Result<Quantile, Error>)
+    uses alloc
+{
+    match r {
+        Ok(q) => {
+            b.text("quantile");
+            field(&mut b, q.estimate);
+            field(&mut b, q.low);
+            field(&mut b, q.high);
+            field(&mut b, q.level);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn show_mean(b: &mut Buffer, r: Result<Mean, Error>)
+    uses alloc
+{
+    match r {
+        Ok(m) => {
+            b.text("mean");
+            field(&mut b, m.horizon);
+            field(&mut b, m.estimate);
+            field(&mut b, m.error);
+            field(&mut b, m.low);
+            field(&mut b, m.high);
+            field(&mut b, m.level);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn of_curves(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let s = take_sample(&mut i)?;
+    let o = take_curve_options(&mut i);
+    let xs = take_numbers(&mut i)?;
+    if op == 1 {
+        show_list(&mut b, at_risk(&s, &xs));
+        return Ok(());
+    }
+    let c = match curve(&s, o) {
+        Ok(c) => c,
+        Err(e) => {
+            show_error(&mut b, e);
+            return Ok(());
+        }
+    };
+    let x = if xs.len() > 0 { xs[0] } else { 0.5 };
+    match op {
+        0 => show_curve(&mut b, &c),
+        2 => show_list(&mut b, survival_at(&c, &xs)),
+        3 => show_quantile(&mut b, quantile(&c, x)),
+        _ => show_mean(&mut b, restricted_mean(&c, x)),
+    }
+    Ok(())
+}
+
+fn take_weighting(i: &mut Input) -> Weighting {
+    let k = take_byte(&mut i);
+    let a = take_number(&mut i);
+    let c = take_number(&mut i);
+    match k {
+        0 => Weighting::LogRank,
+        1 => Weighting::Gehan,
+        2 => Weighting::TaroneWare,
+        3 => Weighting::PetoPeto,
+        _ => Weighting::FlemingHarrington(a, c),
+    }
+}
+
+fn show_comparison(b: &mut Buffer, r: Result<Comparison, Error>)
+    uses alloc
+{
+    match r {
+        Ok(c) => {
+            fields_of_test(&mut b, &c.test);
+            field_count(&mut b, c.sizes.len());
+            fields(&mut b, &c.sizes);
+            fields(&mut b, &c.observed);
+            fields(&mut b, &c.expected);
+            fields(&mut b, &c.score);
+            fields(&mut b, &c.covariance.data);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn of_groups(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let s = take_sample(&mut i)?;
+    let codes = take_counts(&mut i)?;
+    let levels = take_count(&mut i);
+    let strata = take_counts(&mut i)?;
+    let w = take_weighting(&mut i);
+    let o = take_options(&mut i);
+    let scores = take_numbers(&mut i)?;
+    match op {
+        10 => show_comparison(&mut b, compare(&s, &codes, levels, &strata, w, o.level)),
+        11 => show_comparison(&mut b, trend(&s, &codes, &scores, &strata, w, o)),
+        _ => {
+            // The curve of the group with the number in `scores`, to compare with its own.
+            let g = if scores.len() > 0 { scores[0] as% usize } else { 0 };
+            match curves(&s, &codes, levels, curve_options()) {
+                Ok(all) => {
+                    if g < all.len() {
+                        show_curve(&mut b, &all[g]);
+                    }
+                }
+                Err(e) => show_error(&mut b, e),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cycle(v: &mut [usize], n: usize)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = if n > 0 { i % n } else { 0 };
+    }
+}
+
+/// Round up to multiples of 1/64, which makes ties.
+fn coarse(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len() {
+        xs[i] = f64_ceil(64.0 * xs[i]) / 64.0;
+    }
+}
+
+/// Repeated work, for its processor time.
+fn repeated(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let n = take_count(&mut i);
+    let groups = take_count(&mut i);
+    let times = take_count(&mut i);
+    let mut g = seeded(3);
+    let rates = filled(n, 1.0)?;
+    let mut s = exponential_sample(&rates, 0.5, &mut g)?;
+    let mut codes = filled(n, 0usize)?;
+    cycle(&mut codes, groups);
+    if op == 22 {
+        coarse(&mut s.times);
+    }
+    let none: [usize; 0] = [];
+    let mut sum = 0.0;
+    for _k in 0..times {
+        if op == 20 {
+            let c = curve(&s, curve_options())?;
+            sum = sum + median(&c)?.estimate;
+        } else {
+            sum = sum + compare(&s, &codes, groups, &none, Weighting::LogRank, 0.95)?.test.p_value;
+        }
+    }
+    b.text("sum");
+    field(&mut b, sum);
+    Ok(())
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    rows_of_samples(&mut r)?;
+    comparisons_refused(&mut r)?;
+    weight_cutoffs(&mut r)?;
+    survival_rescale(&mut r)?;
+    redundant_covariance(&mut r)?;
+    repeated_covariance(&mut r)?;
+    peak_cutoff(&mut r)?;
+    coverage_of_curves(&mut r)?;
+    sizes_of_tests(&mut r)
+}
+
+/// Two delayed comparisons after survival 1/4 and 1/32.
+/// For a = 100 + 1/8 the peak is 2^-200.25. The second edge
+/// is 2^-300.375 of that, far above the relative omission limit.
+fn survival_rescale(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let times = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0];
+    let entries = [0.0, 0.0, 1.5, 0.0, 0.0, 1.5];
+    let marks = [true, true, false, true, true, false];
+    let weights = [3.0, 1.0, 1.0, 31.0, 1.0, 1.0];
+    let codes = [0usize, 0, 1, 1, 1, 2];
+    let strata = [0usize, 0, 0, 1, 1, 1];
+    let s = Sample {
+        times: ml_vec::copied(&times)?,
+        seen: flags(&marks)?,
+        entries: ml_vec::copied(&entries)?,
+        weights: ml_vec::copied(&weights)?,
+    };
+    let w = Weighting::FlemingHarrington(100.125, 0.0);
+    // Restrict to levels 0 and 2. Each has score of magnitude w/2
+    // and variance w^2/4 for the respective stratum. They never
+    // overlap. Each contributes exactly one degree of freedom.
+    let c = compare(&s, &codes, 3, &strata, w, 0.95)?;
+    r.expect("two independent contrasts", c.test.df == 2.0 && c.test.statistic == 2.0);
+    let scores = [0.0, 0.0, 1.0];
+    let t = trend(&s, &codes, &scores, &strata, w, options())?;
+    r.expect("the delayed group has no event", t.test.statistic == -1.0);
+    Ok(())
+}
+
+/// Both cells between the first and last of three levels.
+fn outer_cells(data: &[f64], want: f64) -> bool {
+    data.len() == 9 && data[2] == want && data[6] == want
+}
+
+/// A redundant link can supply the entire off-diagonal cell.
+fn redundant_covariance(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let times = [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0];
+    let entries = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.5];
+    let marks = [true, false, true, false, true, true, false];
+    let codes = [0usize, 1, 1, 2, 0, 0, 2];
+    let strata = [0usize, 0, 1, 1, 2, 2, 2];
+    let xs = [0.0, 1.0, 2.0];
+    let s = Sample {
+        times: ml_vec::copied(&times)?,
+        seen: flags(&marks)?,
+        entries: ml_vec::copied(&entries)?,
+        weights: vec_new(),
+    };
+    let powers = [399.5, 400.5, 401.5, 535.5, 537.5, 601.5];
+    let orders = [-801i32, -803, -805, -1073, -1077, -1205];
+    for i in 0..6usize {
+        let w = Weighting::FlemingHarrington(powers[i], 0.0);
+        let answer = -ml_real::power_of_two(orders[i]);
+        let t = tally(&s, &codes, 3, &strata, w)?;
+        let expected = if i == 0 { answer } else { 0.0 };
+        let omitted = t.covariance.len() == 9 && t.covariance[2].hi == expected;
+        r.expect("cutoff for the graph tally", omitted);
+        let c = compare(&s, &codes, 3, &strata, w, 0.95)?;
+        r.expect("the same graph dimension", c.test.df == 2.0);
+        r.expect("a redundant covariance", outer_cells(&c.covariance.data, answer));
+        let z = trend(&s, &codes, &xs, &strata, w, options())?;
+        r.expect("a redundant covariance in a trend", outer_cells(&z.covariance.data, answer));
+    }
+    // Removing the 1–2 connection makes the weak edge indispensable.
+    // Reject the graph before computing any extra moments.
+    let split = [0usize, 1, 1, 1, 0, 0, 2];
+    let weak = Weighting::FlemingHarrington(400.5, 0.0);
+    let bad = compare(&s, &split, 3, &strata, weak, 0.95);
+    r.expect("comparison needs a firm path", is_domain(bad));
+    let other_bad = trend(&s, &split, &xs, &strata, weak, options());
+    r.expect("trend needs a firm path", is_domain(other_bad));
+    Ok(())
+}
+
+/// Five late comparisons contribute to the same cell. At 537.5,
+/// each magnitude is 1/8 of a subnormal unit. Only the sum is visible.
+fn repeated_covariance(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let times = [
+        1.0,
+        2.0,
+        1.0,
+        2.0,
+        1.0,
+        2.0,
+        3.0,
+        1.0,
+        2.0,
+        3.0,
+        1.0,
+        2.0,
+        3.0,
+        1.0,
+        2.0,
+        3.0,
+        1.0,
+        2.0,
+        3.0,
+    ];
+    let entries = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.5,
+        0.0,
+        0.0,
+        1.5,
+        0.0,
+        0.0,
+        1.5,
+        0.0,
+        0.0,
+        1.5,
+        0.0,
+        0.0,
+        1.5,
+    ];
+    let marks = [
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        true,
+        false,
+    ];
+    let codes = [0usize, 1, 1, 2, 0, 0, 2, 0, 0, 2, 0, 0, 2, 0, 0, 2, 0, 0, 2];
+    let strata = [0usize, 0, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6];
+    let xs = [0.0, 1.0, 2.0];
+    let s = Sample {
+        times: ml_vec::copied(&times)?,
+        seen: flags(&marks)?,
+        entries: ml_vec::copied(&entries)?,
+        weights: vec_new(),
+    };
+    let powers = [535.5, 537.5, 538.5];
+    let bit = ml_real::power_of_two(-1074);
+    let cells = [-10.0 * bit, -bit, 0.0];
+    for i in 0..3usize {
+        let w = Weighting::FlemingHarrington(powers[i], 0.0);
+        let t = tally(&s, &codes, 3, &strata, w)?;
+        let omitted = t.covariance.len() == 9 && t.covariance[2].hi == 0.0;
+        r.expect("omit the five weak links in the graph tally", omitted);
+        let c = compare(&s, &codes, 3, &strata, w, 0.95)?;
+        r.expect("two independent scores with repeated links", c.test.df == 2.0);
+        let once = outer_cells(&c.covariance.data, cells[i]);
+        r.expect("round the full comparison cell once", once);
+        let z = trend(&s, &codes, &xs, &strata, w, options())?;
+        let both = outer_cells(&z.covariance.data, cells[i]);
+        r.expect("round the full trend cell once", both);
+    }
+    Ok(())
+}
+
+fn is_domain<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+/// Four observations with the given third time, last entry and last weight.
+fn four(x: f64, e: f64, w: f64) -> Result<Sample, Error>
+    uses alloc
+{
+    let times = [2.0, 3.0, x, 5.0];
+    let seen = [true, false, true, true];
+    let entries = [-INFINITY, 0.0, 1.0, e];
+    let weights = [1.0, 0.0, 2.0, w];
+    let mut marks = filled(4, true)?;
+    copy_marks(&seen, &mut marks);
+    Ok(
+        Sample {
+            times: ml_vec::copied(&times)?,
+            seen: marks,
+            entries: ml_vec::copied(&entries)?,
+            weights: ml_vec::copied(&weights)?,
+        },
+    )
+}
+
+fn flags(from: &[bool]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut marks = filled(from.len(), true)?;
+    copy_marks(&from, &mut marks);
+    Ok(marks)
+}
+
+fn copy_marks(from: &[bool], to: &mut [bool])
+    ensures to.len() == old(to).len()
+{
+    for k in 0..to.len() {
+        if k < from.len() {
+            to[k] = from[k];
+        }
+    }
+}
+
+fn four_refused(x: f64, e: f64, w: f64) -> Result<bool, Error>
+    uses alloc
+{
+    let s = four(x, e, w)?;
+    Ok(is_domain(curve(&s, curve_options())))
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = curve_options();
+    let good = four(4.0, 4.5, 1.0)?;
+    r.expect("a sample with entries and weights", !is_domain(curve(&good, o)));
+    r.expect("a negative time", four_refused(-4.0, 4.5, 1.0)?);
+    r.expect("a missing time", four_refused(NAN, 4.5, 1.0)?);
+    r.expect("an endless time", four_refused(INFINITY, 4.5, 1.0)?);
+    r.expect("an entry at the time", four_refused(4.0, 5.0, 1.0)?);
+    r.expect("a missing entry", four_refused(4.0, NAN, 1.0)?);
+    r.expect("a negative weight", four_refused(4.0, 4.5, -1.0)?);
+    r.expect("a missing weight", four_refused(4.0, 4.5, NAN)?);
+    r.expect("a weight that is too small", four_refused(4.0, 4.5, 1e-31)?);
+    let nothing = sample(filled(0, 0.0)?, filled(0, false)?);
+    r.expect("no observations", is_domain(curve(&nothing, o)));
+    let light = Sample {
+        times: filled(3, 1.0)?,
+        seen: filled(3, true)?,
+        entries: vec_new(),
+        weights: filled(3, 0.0)?,
+    };
+    r.expect("weights of 0 only", is_domain(curve(&light, o)));
+    let uneven = sample(filled(3, 1.0)?, filled(2, true)?);
+    r.expect("unequal lengths", is_shape(curve(&uneven, o)));
+    let mut wrong = curve_options();
+    wrong.level = 1.0;
+    r.expect("a level of 1", is_domain(curve(&good, wrong)));
+    let c = curve(&good, o)?;
+    r.expect("the share 0", is_domain(quantile(&c, 0.0)));
+    r.expect("the share 1", is_domain(quantile(&c, 1.0)));
+    r.expect("the last time", last_time(&c) == 5.0);
+    r.expect("a horizon of 0", is_domain(restricted_mean(&c, 0.0)));
+    r.expect("a horizon beyond a curve at 0", !is_domain(restricted_mean(&c, 100.0)));
+    let short = sample(filled(3, 1.0)?, filled(3, false)?);
+    let flat = curve(&short, o)?;
+    r.expect("a horizon beyond a curve above 0", is_domain(restricted_mean(&flat, 1.5)));
+    r.expect("no median without events", median(&flat)?.estimate == INFINITY);
+    r.expect("the first entry leaves the curve empty", c.emptied);
+    Ok(())
+}
+
+fn rows_of_samples(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let holes = four(NAN, 4.5, NAN)?;
+    let rows = present(&holes)?;
+    r.expect("two rows are present", rows.len() == 2 && rows[0] == 0 && rows[1] == 1);
+    let part = chosen(&holes, &rows)?;
+    r.expect("the rest is a sample", !is_domain(curve(&part, curve_options())));
+    let beyond = [0usize, 4];
+    r.expect("a row that does not exist", is_domain(chosen(&holes, &beyond)));
+    let at = [NAN];
+    let n = at_risk(&part, &at)?;
+    r.expect("a missing time has no number at risk", n.len() == 1 && is_nan(n[0]));
+    Ok(())
+}
+
+/// In the second stratum only level 1 is at risk at time 1. The third
+/// level enters before time 2, when pooled survival is one half.
+fn weight_cutoffs(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let times = [1.0, 2.0, 1.0, 2.0, 3.0];
+    let entries = [0.0, 0.0, 0.0, 0.0, 1.5];
+    let marks = [true, false, true, true, false];
+    let codes = [0usize, 1, 1, 1, 2];
+    let strata = [0usize, 0, 1, 1, 1];
+    let s = Sample {
+        times: ml_vec::copied(&times)?,
+        seen: flags(&marks)?,
+        entries: ml_vec::copied(&entries)?,
+        weights: vec_new(),
+    };
+    let faint = Weighting::FlemingHarrington(400.5, 0.0);
+    let kept = Weighting::FlemingHarrington(399.5, 0.0);
+    r.expect("only a faint link", is_domain(tally(&s, &codes, 3, &strata, faint)));
+    let included = tally(&s, &codes, 3, &strata, kept)?;
+    r.expect("just above the cutoff", included.part.len() == 3 && included.part[2] == 0);
+    let redundant = [0usize, 1, 0, 0, 1];
+    let joined = tally(&s, &redundant, 2, &strata, faint)?;
+    r.expect("redundant faint link", joined.part.len() == 2 && joined.part[1] == 0);
+
+    let late = Sample {
+        times: ml_vec::copied::<f64>(&times[2..5])?,
+        seen: flags(&marks[2..5])?,
+        entries: ml_vec::copied::<f64>(&entries[2..5])?,
+        weights: vec_new(),
+    };
+    let none: [usize; 0] = [];
+    let groups = [0usize, 0, 1];
+    let normal = Weighting::FlemingHarrington(199.5, 0.0);
+    let small = Weighting::FlemingHarrington(200.5, 0.0);
+    let a = tally(&late, &groups, 2, &none, normal)?;
+    let b = tally(&late, &groups, 2, &none, small)?;
+    r.expect("ordinary score unit", a.unit == 0);
+    r.expect("rescaled score unit", b.unit == -201);
+
+    // The third stratum repeats the same link with survival one quarter.
+    let more_times = [1.0, 2.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0];
+    let more_entries = [0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 1.5];
+    let more_marks = [true, false, true, true, false, true, true, false];
+    let weights = [1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 1.0, 1.0];
+    let levels = [0usize, 1, 1, 1, 2, 1, 1, 2];
+    let parts = [0usize, 0, 1, 1, 1, 2, 2, 2];
+    let more = Sample {
+        times: ml_vec::copied(&more_times)?,
+        seen: flags(&more_marks)?,
+        entries: ml_vec::copied(&more_entries)?,
+        weights: ml_vec::copied(&weights)?,
+    };
+    let firm = Weighting::FlemingHarrington(299.5, 0.0);
+    let weak = Weighting::FlemingHarrington(300.5, 0.0);
+    let c = tally(&more, &levels, 3, &parts, firm)?;
+    r.expect("a firm alternative", c.part.len() == 3 && c.part[2] == 0);
+    r.expect("no firm alternative", is_domain(tally(&more, &levels, 3, &parts, weak)));
+    Ok(())
+}
+
+/// At each of the first thousand times one of two members of level
+/// zero has an event. The first comparison has survival 2^-1000.
+fn peak_cutoff(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut times = filled(1002, 1002.0)?;
+    let mut entries = filled(1002, 0.0)?;
+    let mut marks = filled(1002, true)?;
+    let mut codes = filled(1002, 0usize)?;
+    for i in 0..1000usize {
+        if i < times.len() && i < entries.len() {
+            times[i] = (i as% f64) + 1.0;
+            entries[i] = (i as% f64) + 0.5;
+        }
+    }
+    if times.len() != 1002 || entries.len() != 1002 || marks.len() != 1002 || codes.len() != 1002 {
+        return Err(Error::Shape);
+    }
+    times[1000] = 1001.0;
+    entries[1001] = 1000.5;
+    marks[1001] = false;
+    codes[1001] = 1;
+    let s = Sample { times: times, seen: marks, entries: entries, weights: vec_new() };
+    let none: [usize; 0] = [];
+    // Both powers are in the same binary bin as exp(-693147).
+    let small = Weighting::FlemingHarrington(999.9998779296875, 0.0);
+    let large = Weighting::FlemingHarrington(999.99951171875, 0.0);
+    r.expect("peak below the log limit", is_domain(tally(&s, &codes, 2, &none, small)));
+    let t = tally(&s, &codes, 2, &none, large)?;
+    r.expect("peak above the log limit", t.unit == -1000000);
+    Ok(())
+}
+
+fn comparisons_refused(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let s = four(4.0, 1.0, 1.0)?;
+    let w = Weighting::LogRank;
+    let none: [usize; 0] = [];
+    let codes = [0usize, 1, 1, 0];
+    let apart = [0usize, 0, 1, 1];
+    let short = [0usize, 1];
+    let one = [0usize, 0, 0, 0];
+    r.expect("two groups", !is_domain(compare(&s, &codes, 2, &none, w, 0.95)));
+    r.expect("a code beyond the levels", is_domain(compare(&s, &codes, 1, &none, w, 0.95)));
+    r.expect("too few codes", is_shape(compare(&s, &short, 2, &none, w, 0.95)));
+    r.expect("too few strata", is_shape(compare(&s, &codes, 2, &short, w, 0.95)));
+    r.expect("one group", is_domain(compare(&s, &one, 2, &none, w, 0.95)));
+    r.expect("each group in a stratum", is_domain(compare(&s, &apart, 2, &apart, w, 0.95)));
+    r.expect("a level of 0", is_domain(compare(&s, &codes, 2, &none, w, 0.0)));
+    let bad = Weighting::FlemingHarrington(-1.0, 0.0);
+    r.expect("a negative exponent", is_domain(compare(&s, &codes, 2, &none, bad, 0.95)));
+    let half = four(4.0, 1.0, 0.5)?;
+    r.expect("half an observation", is_domain(compare(&half, &codes, 2, &none, w, 0.95)));
+    let same = [3.0, 3.0];
+    r.expect("equal scores", is_domain(trend(&s, &codes, &same, &none, w, options())));
+    let wild = [3.0, NAN];
+    r.expect("a missing score", is_domain(trend(&s, &codes, &wild, &none, w, options())));
+    Ok(())
+}
+
+/// Print a share and check that it is within `slack` of `level`, beyond four standard errors.
+fn near(r: &mut Report, name: &[u8], hits: usize, rounds: usize, level: f64, slack: f64)
+    uses io, alloc
+{
+    let n = rounds as% f64;
+    let share = hits as% f64 / n;
+    let error = f64_sqrt(level * (1.0 - level) / n);
+    r.expect(&name, f64_abs(share - level) <= 4.0 * error + slack);
+    let mut b = Buffer::new();
+    b.text("share ");
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    match print_line(b) {
+        Ok(_) => {}
+        Err(_) => r.expect("no memory", false),
+    }
+}
+
+struct Hits {
+    curve: usize,
+    median: usize,
+    mean: usize,
+    // Samples whose last time comes before the horizon of the mean, which are not counted.
+    short: usize,
+}
+
+const LN_2: f64 = 0.6931471805599453;
+
+/// How often the intervals at the time ln 2, where the survival is 1/2, for the median ln 2 and for
+/// the mean up to 1 contain the true value, with a cut-off rate `cut`.
+fn simulate(n: usize, cut: f64, scale: Scale, rounds: usize, g: &mut Rng) -> Result<Hits, Error>
+    uses alloc
+{
+    let rates = filled(n, 1.0)?;
+    let mut o = curve_options();
+    o.scale = scale;
+    let mut h = Hits { curve: 0, median: 0, mean: 0, short: 0 };
+    let truth = 1.0 - ml_exp::exp(-1.0);
+    for _k in 0..rounds {
+        let s = exponential_sample(&rates, cut, &mut g)?;
+        let c = curve(&s, o)?;
+        h.curve = h.curve +% at_middle(&c);
+        let m = median(&c)?;
+        if m.low <= LN_2 && LN_2 <= m.high {
+            h.median = h.median +% 1;
+        }
+        match restricted_mean(&c, 1.0) {
+            Ok(x) => {
+                if x.low <= truth && truth <= x.high {
+                    h.mean = h.mean +% 1;
+                }
+            }
+            Err(e) => {
+                if e != Error::Domain {
+                    return Err(e);
+                }
+                h.short = h.short +% 1;
+            }
+        }
+    }
+    Ok(h)
+}
+
+/// Whether the interval at the last step up to ln 2 contains 1/2.
+fn at_middle(c: &Curve) -> usize {
+    let mut k = c.times.len();
+    for i in 0..c.times.len() {
+        if c.times[i] <= LN_2 {
+            k = i;
+        }
+    }
+    if k < c.low.len() && k < c.high.len() && c.low[k] <= 0.5 && 0.5 <= c.high[k] { 1 } else { 0 }
+}
+
+/// Say how many samples a share leaves out.
+fn left_out(r: &mut Report, name: &[u8], count: usize, limit: usize)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("left out of ");
+    b.text(&name);
+    b.text(", because they end before the horizon: ");
+    b.uint(count as% u64);
+    match print_line(b) {
+        Ok(_) => {}
+        Err(_) => r.expect("no memory", false),
+    }
+    r.expect("few samples end before the horizon", count <= limit);
+}
+
+fn coverage_of_curves(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 10000;
+    let mut g = seeded(41);
+    let a = simulate(100, 0.5, Scale::LogLog, rounds, &mut g)?;
+    near(&mut r, "survival, 100, log-log", a.curve, rounds, 0.95, 0.01);
+    near(&mut r, "median, 100, log-log", a.median, rounds, 0.95, 0.015);
+    near(&mut r, "restricted mean, 100", a.mean, rounds -% a.short, 0.95, 0.01);
+    left_out(&mut r, "restricted mean, 100", a.short, 10);
+    let b = simulate(100, 0.5, Scale::Log, rounds, &mut g)?;
+    near(&mut r, "survival, 100, log", b.curve, rounds, 0.95, 0.015);
+    let c = simulate(100, 0.5, Scale::Plain, rounds, &mut g)?;
+    near(&mut r, "survival, 100, plain", c.curve, rounds, 0.95, 0.015);
+    let d = simulate(25, 0.5, Scale::LogLog, rounds, &mut g)?;
+    near(&mut r, "survival, 25, log-log", d.curve, rounds, 0.95, 0.02);
+    near(&mut r, "restricted mean, 25", d.mean, rounds -% d.short, 0.95, 0.03);
+    left_out(&mut r, "restricted mean, 25", d.short, 500);
+    Ok(())
+}
+
+/// How often a test of samples with one hazard has a probability below 0.05.
+fn size_of(w: Weighting, groups: usize, n: usize, rounds: usize, g: &mut Rng) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+{
+    let rates = filled(n, 1.0)?;
+    let mut codes = filled(n, 0usize)?;
+    cycle(&mut codes, groups);
+    let none: [usize; 0] = [];
+    let mut hits: usize = 0;
+    for _k in 0..rounds {
+        let s = exponential_sample(&rates, 0.5, &mut g)?;
+        if compare(&s, &codes, groups, &none, w, 0.95)?.test.p_value < 0.05 {
+            hits = hits +% 1;
+        }
+    }
+    Ok(hits)
+}
+
+fn sizes_of_tests(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 10000;
+    let mut g = seeded(43);
+    let a = size_of(Weighting::LogRank, 2, 100, rounds, &mut g)?;
+    near(&mut r, "log-rank below 0.05, two groups", a, rounds, 0.05, 0.005);
+    let b = size_of(Weighting::LogRank, 4, 100, rounds, &mut g)?;
+    near(&mut r, "log-rank below 0.05, four groups", b, rounds, 0.05, 0.01);
+    let c = size_of(Weighting::PetoPeto, 2, 100, rounds, &mut g)?;
+    near(&mut r, "Peto-Peto below 0.05, two groups", c, rounds, 0.05, 0.005);
+    let d = size_of(Weighting::FlemingHarrington(0.0, 1.0), 2, 100, rounds, &mut g)?;
+    near(&mut r, "late weights below 0.05, two groups", d, rounds, 0.05, 0.01);
+    Ok(())
+}

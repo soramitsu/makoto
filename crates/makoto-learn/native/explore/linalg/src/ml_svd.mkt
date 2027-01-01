@@ -1,0 +1,441 @@
+use ml_arrange::{
+    columns_of,
+    falling,
+    opposite,
+    ordered_rows,
+    ordered_values,
+    raise,
+    settle_columns,
+    table_exponent,
+};
+use ml_bidiagonal::{diagonalize, reduce};
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_cells::{cell_fits, copy, rows_fit};
+use ml_matrix_columns::scale_columns;
+use ml_matrix_product::multiply;
+use ml_tridiagonal::Progress;
+use ml_unfold::{turned, turned_below};
+use ml_vec::filled;
+use ml_vector::all_finite;
+
+/// Copy the triangle on and above the diagonal of the first `n` rows of `a` into `r`.
+fn copy_upper(a: &[f64], m: usize, n: usize, r: &mut [f64])
+    requires a.len() == m * n && n <= m && r.len() == n * n
+    ensures r.len() == old(r).len()
+{
+    for i in 0..n {
+        for j in i..n {
+            proof {
+                cell_fits(i as int, j as int, m as int, n as int);
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            r[i * n + j] = a[i * n + j];
+        }
+    }
+}
+
+/// The decomposition of a square matrix by rows: row `i` of `u` and of `v` belongs to `d[i]`.
+struct Rows {
+    d: Vec<f64>,
+    u: Matrix,
+    v: Matrix,
+    progress: Progress,
+}
+
+spec fn rows_of(r: Rows, n: int, cols: int) -> bool {
+    r.d.len() == n && shaped(r.u, n, cols) && shaped(r.v, n, cols)
+}
+
+/// Reduce the square table `r`, and unfold the reflections into `u` and `v` when they have
+/// columns.
+fn prepare(
+    r: &mut [f64],
+    n: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    u: &mut [f64],
+    v: &mut [f64],
+    cols: usize,
+) -> Result<(), Error>
+    uses alloc
+    requires r.len() == n * n && n > 0 && d.len() == n && e.len() + 1 == n
+    requires u.len() == n * cols && v.len() == n * cols && (cols == 0 || cols == n)
+    ensures d.len() == old(d).len()
+    ensures e.len() == old(e).len()
+    ensures u.len() == old(u).len()
+    ensures v.len() == old(v).len()
+{
+    let mut lefts = filled(n, 0.0)?;
+    let mut rights = filled(n - 1, 0.0)?;
+    let mut other = zeros(n, n)?;
+    reduce(&mut r, n, &mut d, &mut e, &mut lefts, &mut rights, &mut other.data)?;
+    if cols == n {
+        turned(&r, n, &lefts, &mut u)?;
+        turned_below(&other.data, n, &rights, &mut v)?;
+    }
+    Ok(())
+}
+
+fn solve_square(r: &mut [f64], n: usize, cols: usize) -> Result<Rows, Error>
+    uses alloc
+    requires r.len() == n * n && n > 0 && (cols == 0 || cols == n)
+    ensures match result {
+        Ok(s) => rows_of(s, n as int, cols as int),
+        Err(_) => true,
+    }
+{
+    let mut s = empty_rows(n, cols)?;
+    fill_rows(&mut r, n, cols, &mut s)?;
+    Ok(s)
+}
+
+fn empty_rows(n: usize, cols: usize) -> Result<Rows, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => rows_of(s, n as int, cols as int),
+        Err(_) => true,
+    }
+{
+    let d = filled(n, 0.0)?;
+    let u = zeros(n, cols)?;
+    let v = zeros(n, cols)?;
+    Ok(rows_from(d, u, v, n as int, cols as int))
+}
+
+fn rows_from(d: Vec<f64>, u: Matrix, v: Matrix, ghost n: int, ghost cols: int) -> Rows
+    requires d.len() == n && shaped(u, n, cols) && shaped(v, n, cols)
+    ensures rows_of(result, n, cols)
+{
+    Rows { d: d, u: u, v: v, progress: Progress { sweeps: 0, converged: false, off_diagonal: 0.0 } }
+}
+
+fn fill_rows(r: &mut [f64], n: usize, cols: usize, s: &mut Rows) -> Result<(), Error>
+    uses alloc
+    requires r.len() == n * n && n > 0 && (cols == 0 || cols == n)
+    requires rows_of(s, n as int, cols as int)
+    ensures rows_of(s, n as int, cols as int)
+{
+    let progress = solve_parts(&mut r, n, &mut s.d, &mut s.u.data, &mut s.v.data, cols)?;
+    s.progress = progress;
+    Ok(())
+}
+
+fn solve_parts(
+    r: &mut [f64],
+    n: usize,
+    d: &mut [f64],
+    u: &mut [f64],
+    v: &mut [f64],
+    cols: usize,
+) -> Result<Progress, Error>
+    uses alloc
+    requires r.len() == n * n && n > 0 && d.len() == n
+    requires u.len() == n * cols && v.len() == n * cols && (cols == 0 || cols == n)
+    ensures d.len() == old(d).len()
+    ensures u.len() == old(u).len()
+    ensures v.len() == old(v).len()
+{
+    let mut e = filled(n - 1, 0.0)?;
+    prepare(&mut r, n, &mut d, &mut e, &mut u, &mut v, cols)?;
+    diagonalize(&mut d, &mut e, &mut u, cols, &mut v, cols)
+}
+
+/// Factor the scaled matrix `a`, which has no fewer rows than columns, and decompose its
+/// triangle.
+fn solve_tall(a: &mut [f64], m: usize, n: usize, cols: usize, blocks: &mut [f64]) -> Result<
+    Rows,
+    Error,
+>
+    uses alloc
+    requires a.len() == m * n && n <= m && n > 0 && blocks.len() == n * 32
+    requires cols == 0 || cols == n
+    ensures match result {
+        Ok(s) => rows_of(s, n as int, cols as int),
+        Err(_) => true,
+    }
+    ensures a.len() == old(a).len()
+    ensures blocks.len() == old(blocks).len()
+{
+    ml_reflect::reduce(&mut a, m, n, n, &mut blocks)?;
+    let mut r = zeros(n, n)?;
+    copy_upper(&a, m, n, &mut r.data);
+    solve_square(&mut r.data, n, cols)
+}
+
+/// `Q U` for the columns `U` in the rows of `rows`, taken in the order `order`.
+fn unfold(a: &[f64], m: usize, n: usize, blocks: &[f64], rows: &[f64], order: &[usize]) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    requires a.len() == m * n && n <= m && blocks.len() == n * 32
+    requires rows.len() == n * n && order.len() == n
+    ensures match result {
+        Ok(u) => shaped(u, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    let sorted = ordered_rows(&rows, n, n, &order)?;
+    let small = columns_of(&sorted.data, n, n)?;
+    let mut u = zeros(m, n)?;
+    spread(&small.data, n, &mut u.data, m);
+    ml_reflect::multiply(&a, m, n, n, &blocks, false, &mut u.data, n)?;
+    proof {
+        assert shaped(u, m as int, n as int);
+    }
+    Ok(u)
+}
+
+/// Copy the `n` by `n` table `small` over the first rows of `u`.
+fn spread(small: &[f64], n: usize, u: &mut [f64], m: usize)
+    requires small.len() == n * n && u.len() == m * n && n <= m
+    ensures u.len() == old(u).len()
+{
+    proof {
+        rows_fit(0, n as int, m as int, n as int);
+    }
+    copy(&small, &mut u[0..n * n]);
+}
+
+/// The columns of the other side.
+fn gathered(rows: &[f64], n: usize, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+    requires rows.len() == n * n && order.len() == n
+    ensures match result {
+        Ok(v) => shaped(v, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let sorted = ordered_rows(&rows, n, n, &order)?;
+    columns_of(&sorted.data, n, n)
+}
+
+fn thin_from(
+    u: Matrix,
+    values: Vec<f64>,
+    v: Matrix,
+    progress: Progress,
+    ghost m: int,
+    ghost n: int,
+) -> Svd
+    requires shaped(u, m, values.len()) && shaped(v, n, values.len())
+    requires least_of(values.len(), m, n)
+    ensures thin(result, m, n)
+{
+    Svd {
+        u: u,
+        values: values,
+        v: v,
+        iterations: progress.sweeps,
+        converged: progress.converged,
+        off_diagonal: progress.off_diagonal,
+    }
+}
+
+/// The decomposition of a matrix with `m` rows and `n` columns, `0 < n <= m`, that is scaled by
+/// `2^-exponent`, before the signs are settled. With `flip` it is that of the transpose, whose
+/// sides change places.
+fn decompose_tall(work: Matrix, m: usize, n: usize, exponent: i32, flip: bool) -> Result<Svd, Error>
+    uses alloc
+    requires shaped(work, m as int, n as int) && n <= m && n > 0
+    ensures match result {
+        Ok(r) => if flip { thin(r, n as int, m as int) } else { thin(r, m as int, n as int) },
+        Err(_) => true,
+    }
+{
+    let mut a = work;
+    let mut blocks = zeros(n, 32)?;
+    let s = solve_tall(&mut a.data, m, n, n, &mut blocks.data)?;
+    let order = falling(&s.d)?;
+    let values = ordered_values(&s.d, &order, exponent)?;
+    let u = unfold(&a.data, m, n, &blocks.data, &s.u.data, &order)?;
+    let v = gathered(&s.v.data, n, &order)?;
+    Ok(oriented(u, values, v, s.progress, m, n, flip))
+}
+
+/// The three parts, with the sides exchanged when `flip` is true.
+fn oriented(
+    u: Matrix,
+    values: Vec<f64>,
+    v: Matrix,
+    progress: Progress,
+    m: usize,
+    n: usize,
+    flip: bool,
+) -> Svd
+    requires shaped(u, m as int, n as int) && shaped(v, n as int, n as int) && values.len() == n
+    requires n <= m
+    ensures flip ==> thin(result, n as int, m as int)
+    ensures !flip ==> thin(result, m as int, n as int)
+{
+    if flip {
+        thin_from(v, values, u, progress, n as int, m as int)
+    } else {
+        thin_from(u, values, v, progress, m as int, n as int)
+    }
+}
+
+/// Decompose a scaled matrix of any shape with elements.
+fn decompose_any(work: Matrix, m: usize, n: usize, exponent: i32) -> Result<Svd, Error>
+    uses alloc
+    requires shaped(work, m as int, n as int) && m > 0 && n > 0
+    ensures match result {
+        Ok(r) => thin(r, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    if n <= m {
+        return decompose_tall(work, m, n, exponent, false);
+    }
+    let t = transposed(&work)?;
+    decompose_tall(t, n, m, exponent, true)
+}
+
+/// The decomposition of a matrix without elements.
+fn decompose_none(m: usize, n: usize) -> Result<Svd, Error>
+    uses alloc
+    requires m == 0 || n == 0
+    ensures match result {
+        Ok(r) => thin(r, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    let u = zeros(m, 0)?;
+    let v = zeros(n, 0)?;
+    let values = filled(0, 0.0)?;
+    let progress = Progress { sweeps: 0, converged: true, off_diagonal: 0.0 };
+    Ok(thin_from(u, values, v, progress, m as int, n as int))
+}
+
+/// Apply the sign rule.
+fn settled(s: Svd, m: usize, n: usize) -> Result<Svd, Error>
+    uses alloc
+    requires thin(s, m as int, n as int)
+    ensures match result {
+        Ok(r) => thin(r, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    let mut out = s;
+    settle_columns(&mut out.v, &mut out.u)?;
+    if !is_valid(&out.u) || !is_valid(&out.v) {
+        return Err(Error::Shape);
+    }
+    proof {
+        assert thin(out, m as int, n as int);
+    }
+    Ok(out)
+}
+
+pub fn decompose(a: &Matrix) -> Result<Svd, Error> {
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    if a.rows == 0 || a.cols == 0 {
+        return decompose_none(a.rows, a.cols);
+    }
+    let exponent = table_exponent(&a.data)?;
+    let mut work = copied(&a)?;
+    raise(&mut work.data, opposite(exponent));
+    proof {
+        assert shaped(work, a.rows as int, a.cols as int);
+    }
+    let s = decompose_any(work, a.rows, a.cols, exponent)?;
+    settled(s, a.rows, a.cols)
+}
+
+/// The values of a scaled matrix with `0 < n <= m`.
+fn values_tall(work: Matrix, m: usize, n: usize, exponent: i32) -> Result<Values, Error>
+    uses alloc
+    requires shaped(work, m as int, n as int) && n <= m && n > 0
+{
+    let mut a = work;
+    let mut blocks = zeros(n, 32)?;
+    let s = solve_tall(&mut a.data, m, n, 0, &mut blocks.data)?;
+    let order = falling(&s.d)?;
+    let found = ordered_values(&s.d, &order, exponent)?;
+    Ok(
+        Values {
+            values: found,
+            iterations: s.progress.sweeps,
+            converged: s.progress.converged,
+            off_diagonal: s.progress.off_diagonal,
+        },
+    )
+}
+
+pub fn values(a: &Matrix) -> Result<Values, Error> {
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    if a.rows == 0 || a.cols == 0 {
+        let none = filled(0, 0.0)?;
+        return Ok(Values { values: none, iterations: 0, converged: true, off_diagonal: 0.0 });
+    }
+    let exponent = table_exponent(&a.data)?;
+    let mut work = if a.cols <= a.rows { copied(&a)? } else { transposed(&a)? };
+    raise(&mut work.data, opposite(exponent));
+    let (m, n) = (work.rows, work.cols);
+    if n > m || n == 0 || !is_valid(&work) {
+        return Err(Error::Shape);
+    }
+    values_tall(work, m, n, exponent)
+}
+
+pub fn rank(values: &[f64], tolerance: f64) -> usize {
+    for i in 0..values.len() {
+        if !(values[i] > tolerance * values[0]) || values[i] == 0.0 {
+            return i;
+        }
+    }
+    values.len()
+}
+
+/// The factors that turn the columns of `v` into those of `v D^+`.
+fn invert(values: &[f64], kept: usize, out: &mut [f64])
+    requires kept <= values.len() && out.len() == values.len()
+{
+    for i in 0..kept {
+        out[i] = 1.0 / values[i];
+    }
+}
+
+/// `V D^+ U^T`.
+fn inverse_of(s: &Svd, tolerance: f64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut factors = filled(s.values.len(), 0.0)?;
+    invert(&s.values, rank(&s.values, tolerance), &mut factors);
+    let mut v = copied(&s.v)?;
+    scale_columns(&mut v, &factors)?;
+    let t = transposed(&s.u)?;
+    multiply(&v, &t)
+}
+
+/// `x`, if it has the shape `m` by `n` and no element overflowed.
+fn finite(x: Matrix, m: usize, n: usize) -> Result<Matrix, Error>
+    ensures match result {
+        Ok(y) => shaped(y, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    if !is_valid(&x) || x.rows != m || x.cols != n {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    Ok(x)
+}
+
+pub fn pseudo_inverse(a: &Matrix, tolerance: f64) -> Result<Matrix, Error> {
+    if !(tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let s = decompose(&a)?;
+    if !s.converged {
+        return Err(Error::Domain);
+    }
+    let x = inverse_of(&s, tolerance)?;
+    finite(x, a.cols, a.rows)
+}

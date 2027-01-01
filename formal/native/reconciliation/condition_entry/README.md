@@ -27,6 +27,6 @@ and a checkout build of Kamotsu and makotoc. It checks body hashes,
 template binding, an entire generated domain, write projection, driver
 bytes, the independent observation stream and 27 rejected changes.
 The [packet command](../execution-sites.md#reproduction) uses
-`operand_proofs.py --run-condition` with the original reports and
+`operand_proofs.sh --run-condition` with the original reports and
 repaired Arm object. The [entry theorem](../EntryCondition.lean)
 takes the stored condition as an input.

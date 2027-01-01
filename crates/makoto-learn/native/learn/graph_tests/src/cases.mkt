@@ -1,0 +1,258 @@
+use learn_case_draw::{below, bias};
+use learn_case_part::mine;
+use learn_case_show::{failure, ints, number, title, wide};
+use learn_failure::put;
+use learn_graph::{Graph, Network};
+use learn_graph_fit::fit;
+use learn_graph_layer::Layer;
+use learn_sample::{Bounds, Linear};
+
+const BYTE: Bounds = Bounds { min: 0, max: 255 };
+const SIGNED: Bounds = Bounds { min: -1000, max: 1000 };
+
+/// A graph of `learn_case_draw` with one feature at every vertex.
+fn graph(state: &mut u64, most: u64, broken: bool) -> Result<Graph, Failure>
+    uses alloc
+{
+    let g = learn_case_draw::graph(&mut state, most, 1, 0, broken)?;
+    let nodes = first_features(&g.nodes)?;
+    let mut edges: Vec<[usize; 2]> = vec_new();
+    for i in 0..g.edges.len() {
+        if i < g.edges.len() {
+            put(&mut edges, g.edges[i])?;
+        }
+    }
+    Ok(Graph { nodes: nodes, edges: edges, root: g.root })
+}
+
+fn first_features(rows: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..rows.len() {
+        put(&mut out, if rows[i].len() > 0 { rows[i][0] } else { 0 })?;
+    }
+    Ok(out)
+}
+
+fn network(state: &mut u64) -> Result<Network, Failure>
+    uses alloc
+{
+    let depth = below(&mut state, 3);
+    let mut layers: Vec<Layer> = vec_new();
+    for k in 0..depth + 1 {
+        let own = below(&mut state, 5);
+        let w = below(&mut state, 4);
+        let b = bias(&mut state);
+        let incoming: i32 = match w {
+            0 => -2,
+            1 => -1,
+            2 => 1,
+            _ => 2,
+        };
+        put(&mut layers, Layer { own: (own as% i32) -% 2, incoming: incoming, bias: b })?;
+    }
+    let mut weights: Vec<i64> = vec_new();
+    for k in 0..depth + 2 {
+        let w = below(&mut state, 9);
+        put(&mut weights, (w as% i64) -% 4)?;
+    }
+    let b = bias(&mut state);
+    let d = below(&mut state, 4);
+    Ok(
+        Network {
+            layers: layers,
+            readout: Linear { bias: b as i64, weights: weights },
+            divisor: (d as% i64) +% 1,
+        },
+    )
+}
+
+fn spoil(net: &mut Network, kind: u64) -> Result<(), Failure>
+    uses alloc
+{
+    match kind {
+        0 => {
+            net.divisor = 0;
+        }
+        1 => {
+            net.divisor = -3;
+        }
+        2 => {
+            put(&mut net.readout.weights, 1i64)?;
+        }
+        3 => {
+            net.layers = vec_new();
+        }
+        4 => {
+            net.readout.bias = 9223372036854775807;
+        }
+        5 => {
+            if net.layers.len() > 0 {
+                net.layers[0].incoming = 0;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn show_value(y: Option<i64>)
+    uses io
+{
+    match y {
+        Some(v) => number(v),
+        None => print_str(" none"),
+    }
+}
+
+/// The values 5, 36, 67, ... for `depth` layers and the input.
+fn readings(depth: usize) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<i64> = vec_new();
+    put(&mut row, 5i64)?;
+    for k in 0..depth {
+        put(&mut row, ((k % 97) as% i64) *% 31 +% 36)?;
+    }
+    Ok(row)
+}
+
+fn prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let g = graph(&mut state, 24, true)?;
+    let mut net = network(&mut state)?;
+    let kind = below(&mut state, 24);
+    spoil(&mut net, kind)?;
+    if !on {
+        return Ok(());
+    }
+    title("predict", i);
+    show_value(net.predict(&g, BYTE)?);
+    show_value(net.predict(&g, SIGNED)?);
+    let row = readings(net.layers.len())?;
+    match net.readout_model()? {
+        Some(m) => show_value(m.predict(&row, SIGNED)?),
+        None => print_str(" none"),
+    }
+    println();
+    Ok(())
+}
+
+struct Task {
+    graphs: Vec<Graph>,
+    labels: Vec<i64>,
+}
+
+fn task(state: &mut u64, count: u64, most: u64, output: Bounds) -> Result<Task, Failure>
+    uses alloc
+{
+    let teacher = network(&mut state)?;
+    let kind = below(&mut state, 3);
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..count {
+        let g = graph(&mut state, most, false)?;
+        let noise = below(&mut state, 256);
+        let mut y: i64 = noise as% i64;
+        if kind < 2 {
+            match teacher.predict(&g, output)? {
+                Some(v) => {
+                    y = v;
+                }
+                None => {}
+            }
+        }
+        put(&mut graphs, g)?;
+        put(&mut labels, y)?;
+    }
+    Ok(Task { graphs: graphs, labels: labels })
+}
+
+fn show(nets: &[Network])
+    uses io
+{
+    for i in 0..nets.len() {
+        print_str(" net");
+        for k in 0..nets[i].layers.len() {
+            let l = nets[i].layers[k];
+            let row: [i32; 3] = [l.own, l.incoming, l.bias];
+            ints(&row);
+        }
+        wide(&nets[i].readout.weights);
+        number(nets[i].readout.bias);
+        number(nets[i].divisor);
+    }
+}
+
+fn fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let h = below(&mut state, 3);
+    let mut hops: usize = (h as% usize) +% 1;
+    let s = below(&mut state, 2);
+    let output = if s == 0 { BYTE } else { SIGNED };
+    let count = below(&mut state, 24);
+    let mut t = task(&mut state, count + 1, 8, output)?;
+    let kind = below(&mut state, 16);
+    match kind {
+        0 => {
+            if t.labels.len() > 0 {
+                t.labels[0] = 1001;
+            }
+        }
+        1 => {
+            put(&mut t.labels, 0i64)?;
+        }
+        2 => {
+            hops = 0;
+        }
+        3 => {
+            if t.graphs.len() > 0 {
+                t.graphs[0].root = 8;
+            }
+        }
+        _ => {}
+    }
+    if !on {
+        return Ok(());
+    }
+    title("fit", i);
+    match fit(&t.graphs, &t.labels, output, hops) {
+        Ok(nets) => show(&nets),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 7;
+    for i in 0..40u64 {
+        let t = task(&mut state, 128, 40, BYTE)?;
+        let nets = fit(&t.graphs, &t.labels, BYTE, 3)?;
+        show(&nets);
+        println();
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20260917;
+    for i in 0..800u64 {
+        prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..200u64 {
+        fitted(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

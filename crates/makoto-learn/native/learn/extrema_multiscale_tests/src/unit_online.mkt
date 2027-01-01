@@ -1,0 +1,481 @@
+use learn_extrema_key::{Key, number};
+use learn_extrema_lines::same_claim;
+use learn_extrema_multiscale::RowModel;
+use learn_extrema_online::{
+    Decision,
+    Gap,
+    Mode,
+    OnlineRun,
+    Outcome,
+    begin,
+    gaps,
+    local_length,
+    next,
+    online,
+    search,
+    split,
+    tell,
+};
+use learn_extrema_points::{Point, Signals};
+use learn_extrema_series::{Found, finish};
+use learn_extrema_types::{Claim, Direction, StopReason};
+use learn_extrema_uniform::{draw, times};
+use learn_failure::{hushed, put, refuse};
+use ml_text::equal;
+use ml_trig::sin;
+use unit_probe::{Shape, agree, alike, item, key_of, probe, proper};
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+/// The recordings of these tests. The value may depend on the number of the read.
+#[derive(Copy)]
+enum Kind {
+    /// The row.
+    Row,
+    /// `early` for the pilot of 16, `coarse` for the next eight, then `late`.
+    Staged,
+    /// 5, with a projection that is not a number.
+    Blind,
+}
+
+struct Recording {
+    kind: Kind,
+    early: f64,
+    coarse: f64,
+    late: f64,
+    /// The read that fails, counted from 1.
+    failing: usize,
+    row: usize,
+    reads: usize,
+}
+
+fn recording(kind: Kind, early: f64, coarse: f64, late: f64) -> Recording {
+    Recording { kind: kind, early: early, coarse: coarse, late: late, failing: 0, row: 0, reads: 0 }
+}
+
+impl Signals for Recording {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        self.reads = self.reads +% 1;
+        self.row = index;
+        if self.reads == self.failing {
+            return Err(hushed(refuse(Error::Domain, "read failed")));
+        }
+        Ok(number(shown(&self)))
+    }
+    fn project(&mut self) -> f64 {
+        match self.kind {
+            Kind::Blind => 0.0 / 0.0,
+            _ => shown(&self),
+        }
+    }
+}
+
+fn shown(t: &Recording) -> f64 {
+    match t.kind {
+        Kind::Row => t.row as% f64,
+        Kind::Blind => 5.0,
+        Kind::Staged => {
+            if t.reads <= 16 { t.early } else if t.reads <= 24 { t.coarse } else { t.late }
+        }
+    }
+}
+
+/// Finish a search of falling or rising whole numbers, with a flat projection or the row, and append
+/// its rows.
+fn traced(run: &mut OnlineRun, shape: Shape, times: &mut Vec<usize>) -> Result<Found, Failure>
+    uses alloc
+{
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                put(&mut times, r)?;
+                let key = key_of(shape, r, times.len());
+                let x: f64 = if shape == Shape::Rising { r as% f64 } else { 1.0 };
+                let better = tell(&mut run, Some(key), x)?;
+            }
+        }
+    }
+    finish(&run.run)
+}
+
+fn mode(i: usize) -> Mode {
+    if i == 0 {
+        return Mode::Local;
+    }
+    if i == 1 { Mode::Coverage } else { Mode::Even }
+}
+
+fn quarter(n: usize) -> usize {
+    n / 4 +% (if n % 4 == 0 { 0 } else { 1 })
+}
+
+fn step(steps: &[Decision], i: usize) -> Decision {
+    if i < steps.len() {
+        steps[i]
+    } else {
+        Decision { calls: 0, current: 0, nominal: 0, next: 0, length: None }
+    }
+}
+
+fn known(length: Option<f64>) -> bool {
+    match length {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn same_length(a: Option<f64>, b: Option<f64>) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => x == y,
+                None => false,
+            }
+        }
+        None => !known(b),
+    }
+}
+
+fn same_step(a: Decision, b: Decision) -> bool {
+    a.calls == b.calls
+        && a.current == b.current
+        && a.nominal == b.nominal
+        && a.next == b.next
+        && same_length(a.length, b.length)
+}
+
+/// The least row of those that were read.
+fn least(times: &[usize]) -> usize {
+    let mut best: usize = usize::MAX;
+    for i in 0..times.len() {
+        if times[i] < best {
+            best = times[i];
+        }
+    }
+    best
+}
+
+fn uniform(rows: &[usize], len: usize, seed: u64, n: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut t = times(len, seed);
+    for i in 0..n {
+        let row = draw(&mut t)?;
+        if row != Some(item(&rows, i)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn falling_strides(r: &mut Report, steps: &[Decision], pilot: usize, cap: usize)
+    uses io
+{
+    for i in 0..steps.len() {
+        let s = steps[i];
+        r.expect("calls after the pilot", pilot <= s.calls && s.calls < cap);
+        r.expect("a power of two", s.next > 0 && (s.next & (s.next -% 1)) == 0);
+        r.expect("smaller", s.next < s.current);
+        if i > 0 {
+            let before = step(&steps, i - 1);
+            r.expect("in order", before.calls <= s.calls && before.next == s.current);
+        }
+        if i +% 1 == steps.len() {
+            r.expect("one row at last", s.next == 1);
+        }
+    }
+}
+
+fn exact_budget(r: &mut Report, m: Mode, budget: usize, len: usize, stride: usize) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let s = online(Direction::Min, budget, stride, m)?;
+    let mut run = begin(s, len, Some(25))?;
+    let mut visits: Vec<usize> = vec_new();
+    let got = traced(&mut run, Shape::Rising, &mut visits)?;
+    let cap: usize = if budget < len { budget } else { len };
+    let pilot: usize = quarter(cap);
+    r.expect("the calls", got.calls == cap && got.uniform_calls == pilot);
+    r.expect("rows once", visits.len() == cap && proper(&visits, len));
+    let drawn = uniform(&visits, len, 25, pilot)?;
+    r.expect("a uniform pilot", drawn);
+    r.expect("the least row", got.index == least(&visits));
+    if budget >= len {
+        r.expect("exhausted", got.stop == StopReason::Exhausted && got.index == 0);
+    } else {
+        r.expect("empirical", same_claim(got.claim, Claim::Empirical));
+    }
+    falling_strides(&mut r, &run.decisions, pilot, cap);
+    Ok(())
+}
+
+fn exact_budgets_even_at_boundaries_and_exhaustion(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let budgets = [1usize, 2, 12, 19, 33, 64];
+    let lens = [1usize, 7, 5, 19, 37, 4097];
+    let strides = [1usize, 16, 1024, 9223372036854775808];
+    for m in 0..3usize {
+        for i in 0..6usize {
+            for j in 0..4usize {
+                exact_budget(&mut r, mode(m), budgets[i], lens[i], strides[j])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rows and the decisions of a search with values by the number of the read.
+fn staged(coarse: f64, late: f64, times: &mut Vec<usize>) -> Result<Outcome, Failure>
+    uses alloc
+{
+    let s = online(Direction::Max, 64, 1024, Mode::Local)?;
+    let mut run = begin(s, 8192, Some(1))?;
+    let mut t = recording(Kind::Staged, 0.0, coarse, late);
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(i) => {
+                put(&mut times, i)?;
+                t.reads = t.reads +% 1;
+                let x: f64 = shown(&t);
+                let better = tell(&mut run, number(x), x)?;
+            }
+        }
+    }
+    let found = finish(&run.run)?;
+    let decisions = mem_replace(&mut run.decisions, vec_new());
+    Ok(Outcome { decisions: decisions, found: found })
+}
+
+fn refinement_values_change_the_decision_and_later_values_cannot(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut flat: Vec<usize> = vec_new();
+    let mut changed: Vec<usize> = vec_new();
+    let mut altered: Vec<usize> = vec_new();
+    let first = staged(0.0, 0.0, &mut flat)?;
+    let second = staged(-1.0, 0.0, &mut changed)?;
+    let third = staged(-1.0, 100.0, &mut altered)?;
+    let baseline = step(&first.decisions, 0);
+    let actual = step(&second.decisions, 0);
+    let later = step(&third.decisions, 0);
+    r.expect("the same first 24", agree(&flat, &changed, 24));
+    r.expect("no length", !known(baseline.length) && baseline.next == 256);
+    r.expect("a length after 24", actual.calls == 24 && known(actual.length));
+    r.expect("another stride", actual.next != baseline.next);
+    r.expect("another row", item(&changed, 24) != item(&flat, 24));
+    r.expect("the same decision", same_step(actual, later));
+    r.expect("the same first 25", agree(&changed, &altered, 25));
+    Ok(())
+}
+
+fn flat_projection_replays_fixed_with_exact_native_order(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for d in 0..2usize {
+        let way = if d == 0 { Direction::Min } else { Direction::Max };
+        let s = online(way, 107, 256, Mode::Local)?;
+        let mut run = begin(s, 2000, Some(15))?;
+        let mut rows: Vec<usize> = vec_new();
+        // The large integers all have one projection in Rust too.
+        let got = traced(&mut run, Shape::Falling, &mut rows)?;
+        let mut fixed: Vec<usize> = vec_new();
+        let model = RowModel::fixed_stride(way, 107, 256)?;
+        let mut other = model.begin(2000, Some(15))?;
+        let control = probe(&mut other, Shape::Falling, &mut fixed)?;
+        for i in 0..run.decisions.len() {
+            let x = step(&run.decisions, i);
+            r.expect("the ordinary strides", !known(x.length) && x.next == x.nominal);
+        }
+        r.expect("the same report", alike(&got, &control));
+        r.expect("the same order", agree(&rows, &fixed, 107) && rows.len() == 107);
+    }
+    Ok(())
+}
+
+fn halved(heap: &mut Vec<Gap>, expected: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    let row = split(&mut heap)?;
+    match row {
+        Some(i) => Ok(i == expected),
+        None => Ok(false),
+    }
+}
+
+fn coverage_splits_widest_gaps_then_returns_to_the_winner(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let points = [Point { row: 7, value: 0.0 }, Point { row: 3, value: 1.0 }];
+    let mut heap = gaps(&points, 11)?;
+    let a = halved(&mut heap, 1)?;
+    let b = halved(&mut heap, 5)?;
+    let c = halved(&mut heap, 9)?;
+    r.expect("the widest first", a && b && c);
+
+    let s = online(Direction::Max, 64, 1024, Mode::Coverage)?;
+    let mut run = begin(s, 8192, Some(5))?;
+    let mut visited: Vec<usize> = vec_new();
+    // Equal values: the key is the same for every read.
+    flat(&mut run, &mut visited)?;
+    let e = online(Direction::Max, 64, 1024, Mode::Even)?;
+    let mut control = begin(e, 8192, Some(5))?;
+    let mut even: Vec<usize> = vec_new();
+    flat(&mut control, &mut even)?;
+    r.expect("the same rows", agree(&visited, &even, 64) && visited.len() == 64);
+    r.expect("no decision", control.decisions.len() == 0);
+    r.expect("five decisions", run.decisions.len() == 5);
+    for i in 0..run.decisions.len() {
+        let x = step(&run.decisions, i);
+        r.expect("every eight calls", x.calls == 24 +% 8 *% i);
+    }
+    // Strides 1024 and 256 split gaps. Stride 64 visits neighbors.
+    r.expect("a neighbor", item(&visited, 32) == item(&visited, 0) -% 64);
+    Ok(())
+}
+
+fn flat(run: &mut OnlineRun, times: &mut Vec<usize>) -> Result<(), Failure>
+    uses alloc
+{
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                return Ok(());
+            }
+            Some(i) => {
+                put(&mut times, i)?;
+                let better = tell(&mut run, number(1.0), 1.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn or_none(length: Option<f64>) -> f64 {
+    match length {
+        Some(x) => x,
+        None => -1.0,
+    }
+}
+
+/// Points of a sine, those from row 24 on replaced or not, and all moved apart and negated or not.
+fn sines(replaced: bool, apart: bool, count: usize) -> Result<Vec<Point>, Failure>
+    uses alloc
+{
+    let mut v: Vec<Point> = vec_new();
+    for i in 0..count {
+        let x: f64 = if replaced && i >= 24 {
+            1.7976931348623157e308
+        } else {
+            sin((i as% f64) / 3.0)
+        };
+        let row: usize = if apart { i *% 4 } else { i };
+        put(&mut v, Point { row: row, value: if apart { -x } else { x } })?;
+    }
+    Ok(v)
+}
+
+fn window_uses_the_nearest_observations_and_actual_row_distances(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let plain = sines(false, false, 60)?;
+    let first = local_length(&plain, 0)?;
+    let length: f64 = or_none(first);
+    r.expect("a length", length > 1.0);
+    let far = sines(true, false, 60)?;
+    let second = local_length(&far, 0)?;
+    r.expect("only the nearest", same_length(second, Some(length)));
+    let apart = sines(true, true, 60)?;
+    let third = local_length(&apart, 0)?;
+    r.expect("four times", same_length(third, Some(4.0 * length)));
+    let few = sines(true, true, 7)?;
+    let fourth = local_length(&few, 0)?;
+    r.expect("too few", !known(fourth));
+    Ok(())
+}
+
+fn invalid_searches_and_failed_observations_stop_immediately(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let free = online(Direction::Max, 0, 16, Mode::Coverage);
+    r.expect("no budget", failed(&free));
+    let odd = online(Direction::Max, 64, 3, Mode::Coverage);
+    r.expect("no power of two", failed(&odd));
+    let s = online(Direction::Max, 64, 1024, Mode::Local)?;
+    let mut t = recording(Kind::Staged, 0.0, 0.0, 0.0);
+    let nothing = search(s, 0, None, &mut t);
+    r.expect("nothing to read", failed(&nothing) && t.reads == 0);
+    t.failing = 27;
+    let failure = search(s, 8192, Some(30), &mut t);
+    r.expect("the message", says(&failure, "read failed"));
+    r.expect("27 reads", t.reads == 27);
+    let mut blind = recording(Kind::Blind, 0.0, 0.0, 0.0);
+    let nan = search(s, 8192, None, &mut blind);
+    r.expect("a projection that is no number", failed(&nan));
+    Ok(())
+}
+
+fn empty_stages_cannot_adapt_from_the_pilot_alone(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let s = online(Direction::Max, 32, 8192, Mode::Local)?;
+    let mut t = recording(Kind::Row, 0.0, 0.0, 0.0);
+    let got = search(s, 512, Some(15), &mut t)?;
+    r.expect("after the pilot", step(&got.decisions, 0).calls == 8);
+    let mut start: usize = 8;
+    for i in 0..got.decisions.len() {
+        let x = step(&got.decisions, i);
+        if x.calls == start {
+            r.expect("no adaptation", !known(x.length) && x.next == x.nominal);
+        }
+        start = x.calls;
+    }
+    Ok(())
+}
+
+pub fn online_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    exact_budgets_even_at_boundaries_and_exhaustion(&mut r)?;
+    refinement_values_change_the_decision_and_later_values_cannot(&mut r)?;
+    flat_projection_replays_fixed_with_exact_native_order(&mut r)?;
+    coverage_splits_widest_gaps_then_returns_to_the_winner(&mut r)?;
+    window_uses_the_nearest_observations_and_actual_row_distances(&mut r)?;
+    invalid_searches_and_failed_observations_stop_immediately(&mut r)?;
+    empty_stages_cannot_adapt_from_the_pilot_alone(&mut r)
+}

@@ -1,0 +1,85 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Linear and quadratic discriminant analysis: the rows of each class have a multivariate
+/// normal distribution.
+///
+/// Labels, weights and errors are those of `ml_trees_classes::check`, and there are no missing
+/// values. A weight counts as that many copies of a row. `ml_trees_classes::probabilities`
+/// turns scores into probabilities.
+
+/// How the covariance matrix of a class is estimated.
+///
+/// `S_k` is the matrix of class `k`: the weighted sum of the products of deviations from its
+/// means, divided by its weight `W_k` less 1. `S` is the pooled matrix: these sums over all
+/// classes, divided by the whole weight less the number of classes that have rows. The matrix
+/// in use is `(1 - g) C + g t I` with `C = (1 - pool) S_k + pool S`, `g` the `shrinkage` and
+/// `t` the mean of the diagonal of `C`.
+///
+/// Shrinkage towards a multiple of the identity depends on the units of the columns. Scale them
+/// first when they differ.
+#[derive(Copy)]
+pub struct DiscriminantConfig {
+    /// 1 for the linear discriminant, 0 for the quadratic one, or a number between them.
+    pub pool: f64,
+    /// From 0 to 1.
+    pub shrinkage: f64,
+    /// Whether 1, or the number of classes, is taken off the divisors. Without it they are the
+    /// weights, and the matrices are the estimates of largest likelihood.
+    pub unbiased: bool,
+    /// A matrix is singular when a column has at most this share of its variance left after
+    /// regression on the columns before it. It is singular as well when no more than rounding
+    /// errors is left of some column beside the others: with all variances brought to 1, at most
+    /// `max(rows, columns) 2^-52`, or `tolerance` when that is less. So a column that is a sum or a
+    /// difference of others is found in every order of the columns. With a tolerance of 0 only the
+    /// Cholesky factorization decides.
+    pub tolerance: f64,
+}
+
+/// The linear discriminant: `pool` 1, no shrinkage, `unbiased`, and a tolerance of 1e-10.
+pub fn discriminant_default() -> DiscriminantConfig
+    ensures result.unbiased;
+
+pub struct Discriminant {
+    pub log_share: Vec<f64>,
+    /// A row of means for each class. NaN for a class without rows.
+    pub mean: Matrix,
+    /// The covariance matrices in use, one below the other, `p` rows for each class. The same
+    /// matrix for every class when `pool` is 1.
+    pub covariance: Matrix,
+    /// Their lower Cholesky factors, in the same places. Zeros where `singular` is true.
+    pub factor: Matrix,
+    pub log_determinant: Vec<f64>,
+    /// The classes that have rows and whose matrix is singular, or cannot be estimated because
+    /// the divisor is not positive. More shrinkage or pooling helps.
+    pub singular: Vec<bool>,
+    /// Whether all classes share one matrix.
+    pub linear: bool,
+}
+
+/// A singular matrix is reported in the result and is no error.
+pub fn fit_discriminant(
+    x: &Matrix,
+    labels: &[usize],
+    classes: usize,
+    weights: &[f64],
+    config: &DiscriminantConfig,
+) -> Result<Discriminant, Error>
+    uses alloc;
+
+/// `ln s_k - (p ln(2 pi) + ln det C_k + d_k) / 2` for each row and class, where `d_k` is the
+/// squared Mahalanobis distance of the row from the means, the sum of squares of the solution
+/// `z` of `L_k z = x - m_k`. `Error::Domain` when a class is `singular`.
+pub fn discriminant_scores(m: &Discriminant, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => shaped(s, x.rows as int, m.log_share.len() as int),
+        Err(_) => true,
+    };
+
+/// The linear discriminant as straight lines: a row `b, a_1, .., a_p` for each class, such that
+/// `b + a . x` differs from the score of the class by a term that is the same for all classes.
+/// So `C a = m_k` and `b = ln s_k - (a . m_k) / 2`. `Error::Domain` for a model that is not
+/// `linear` or is singular. A class without rows has the row `-infinity, 0, .., 0`.
+pub fn coefficients(m: &Discriminant) -> Result<Matrix, Error>
+    uses alloc;

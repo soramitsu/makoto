@@ -1,0 +1,1339 @@
+use cmd_call::{Ending, answers};
+use cmd_host::alive;
+use cmd_kind::{put_value, range};
+use cmd_set::{insert, none, position};
+use learn_exact::search;
+use learn_exact_integer::{bits, larger, magnitude};
+use learn_exact_model::{Config, MAX_TABLE, Model, Search, score};
+use learn_exact_refine::{Teacher, refine};
+use learn_exact_sample::{Sampler, stencil};
+use learn_failure::{closed, cloned, described, hushed, made, plain, put, refuse};
+use ml_buffer::Buffer;
+use ml_sort::argsort;
+
+const ROUNDS: u64 = 16;
+/// Rounds that may add labels without finding a model in the budget.
+const STALLS: u64 = 3;
+const HOLDOUT: usize = 64;
+
+/// The function that labels rows, and what it has said.
+struct Oracle {
+    live: bool,
+    total: bool,
+    name: Vec<u8>,
+    inputs: Vec<Kind>,
+    outputs: Vec<Kind>,
+    /// The output that `answer` returns.
+    output: usize,
+    rows: Vec<Vec<BigInt>>,
+    /// Whether each asked row has a label, and the label or nothing.
+    known: Vec<bool>,
+    answers: Vec<Vec<BigInt>>,
+    seen: Set,
+}
+
+/// An oracle that labels nothing.
+fn mute() -> Oracle {
+    Oracle {
+        live: false,
+        total: true,
+        name: vec_new(),
+        inputs: vec_new(),
+        outputs: vec_new(),
+        output: 0,
+        rows: vec_new(),
+        known: vec_new(),
+        answers: vec_new(),
+        seen: none(),
+    }
+}
+
+fn no_data() -> Data {
+    Data { rows: vec_new(), labels: vec_new(), numbers: vec_new(), seen: none() }
+}
+
+/// Add a labeled row unless its input is known.
+fn add(d: &mut Data, x: &[BigInt], y: &[BigInt], number: u64) -> Result<bool, Failure>
+    uses alloc
+{
+    if position(&d.seen, &d.rows, &x) != None {
+        return Ok(false);
+    }
+    let row = cloned::<BigInt>(&x)?;
+    let label = cloned::<BigInt>(&y)?;
+    put(&mut d.rows, row)?;
+    put(&mut d.labels, label)?;
+    put(&mut d.numbers, number)?;
+    let last = d.rows.len();
+    if last > 0 {
+        insert(&mut d.seen, &d.rows, last - 1)?;
+    }
+    Ok(true)
+}
+
+fn copy(d: &Data) -> Result<Data, Failure>
+    uses alloc
+{
+    let mut out = no_data();
+    for i in 0..d.rows.len() {
+        if i < d.labels.len() && i < d.numbers.len() {
+            let added = add(&mut out, &d.rows[i], &d.labels[i], d.numbers[i])?;
+        }
+    }
+    Ok(out)
+}
+
+fn holds(d: &Data, x: &[BigInt]) -> bool {
+    position(&d.seen, &d.rows, &x) != None
+}
+
+/// The message about a row on which the function has no value.
+fn broken(o: &Oracle, x: &[BigInt], reason: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&o.name);
+    b.text(" failed at input [");
+    for j in 0..o.inputs.len() {
+        if j > 0 {
+            b.text(", ");
+        }
+        if j < x.len() {
+            put_value(o.inputs[j], x[j], &mut b);
+        }
+    }
+    b.text("]: ");
+    b.text(&reason);
+    described(Error::Domain, b)
+}
+
+/// Keep the labels of the next asked rows. A row outside the precondition has none.
+fn keep(o: &mut Oracle, inside: &[bool], labels: Vec<Vec<BigInt>>) -> Result<(), Failure>
+    uses alloc
+{
+    let mut labels = labels;
+    for i in 0..inside.len() {
+        let y = taken(&mut labels, i);
+        put(&mut o.answers, y)?;
+        put(&mut o.known, inside[i])?;
+    }
+    Ok(())
+}
+
+/// Label the rows from `from` on, which nobody has asked yet.
+fn ask(o: &mut Oracle, from: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    for round in from..(if from < o.rows.len() { o.rows.len() } else { from }) {
+        let start = o.answers.len();
+        if start >= o.rows.len() {
+            break;
+        }
+        let done = answers("exact", "teacher", &o.inputs, &o.outputs, &o.rows, start);
+        let mut found = match done {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(plain(e));
+            }
+        };
+        let labels = mem_replace(&mut found.rows, vec_new());
+        keep(&mut o, &found.inside, labels)?;
+        if found.end == Ending::Broken {
+            let e = refuse(Error::Domain, &found.reason);
+            return Err(e);
+        }
+        let at = o.answers.len();
+        if found.end == Ending::Failed && at < o.rows.len() {
+            let e = broken(&o, &o.rows[at], &found.reason);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Put a row on the list unless it is there. The result is its position.
+fn enlist(o: &mut Oracle, x: &[BigInt]) -> Result<usize, Failure>
+    uses alloc
+{
+    match position(&o.seen, &o.rows, &x) {
+        Some(k) => {
+            return Ok(k);
+        }
+        None => {}
+    }
+    let own = cloned::<BigInt>(&x)?;
+    let k = o.rows.len();
+    put(&mut o.rows, own)?;
+    insert(&mut o.seen, &o.rows, k)?;
+    Ok(k)
+}
+
+/// The position of a row whose label is known afterwards.
+fn labeled(o: &mut Oracle, x: &[BigInt]) -> Result<usize, Failure>
+    uses io, alloc
+{
+    if !o.live {
+        return Err(plain(Error::Domain));
+    }
+    let k = enlist(&mut o, &x)?;
+    if k >= o.answers.len() {
+        let from = o.answers.len();
+        ask(&mut o, from)?;
+    }
+    if k >= o.answers.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(k)
+}
+
+/// Label a row and add it to the data, unless it has no label or is there.
+fn take(o: &mut Oracle, d: &mut Data, x: &[BigInt]) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let k = labeled(&mut o, &x)?;
+    if k >= o.answers.len() || k >= o.known.len() {
+        return Err(plain(Error::Shape));
+    }
+    if !o.known[k] {
+        return Ok(false);
+    }
+    add(&mut d, &x, &o.answers[k], k as u64)
+}
+
+/// The label for the output that is being searched.
+fn value(o: &mut Oracle, x: &[BigInt]) -> Result<Option<BigInt>, Failure>
+    uses io, alloc
+{
+    let k = labeled(&mut o, &x)?;
+    if k >= o.answers.len() || k >= o.known.len() {
+        return Err(plain(Error::Shape));
+    }
+    if !o.known[k] {
+        return Ok(None);
+    }
+    let j = o.output;
+    if j >= o.answers[k].len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(Some(o.answers[k][j]))
+}
+
+/// The oracle as the teacher of a boundary search. It moves in for the search and out again.
+struct Link {
+    oracle: Option<Oracle>,
+}
+
+impl Teacher for Link {
+    fn answer(&mut self, x: &[BigInt]) -> Result<Option<BigInt>, Failure>
+        uses io, alloc
+    {
+        let held = mem_replace(&mut self.oracle, None);
+        match held {
+            Some(o) => {
+                let mut o = o;
+                let y = value(&mut o, &x);
+                let gone = mem_replace(&mut self.oracle, Some(o));
+                match y {
+                    Ok(v) => Ok(v),
+                    Err(f) => Err(hushed(f)),
+                }
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+example Link::answer(Link { oracle: None } => Link { oracle: None }, []) == Ok(None);
+example Link::answer(Link { oracle: None } => Link { oracle: None }, []) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Where validation inputs come from.
+#[derive(Copy)]
+enum Holdout {
+    /// Every input is in the training set, or too few exist to set any aside.
+    Nowhere,
+    /// New random draws in every round.
+    Fresh,
+    /// Observations set aside before the first fit.
+    Pool,
+}
+
+struct Plan {
+    train: Data,
+    holdout: Holdout,
+    pool: Data,
+    exhaustive: bool,
+    /// Adaptive queries allowed after the initial sample.
+    probes: usize,
+    axes: Vec<Axis>,
+    anchors: Vec<BigInt>,
+    /// The longest magnitude drawn on an open side.
+    bits: u64,
+}
+
+fn mix(i: usize) -> u64 {
+    let z: u64 = (i as u64 +% 1) *% 0x9e3779b97f4a7c15;
+    ((z ^ (z >> 29)) *% 0xbf58476d1ce4e5b9) >> 32
+}
+
+/// Which of `n` observations are set aside, a deterministic fifth.
+fn aside(n: usize) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0..n {
+        put(&mut keys, mix(i))?;
+    }
+    let sorted = argsort::<u64>(&keys);
+    let order = match sorted {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut held = made(n, false)?;
+    for i in 0..n / 5 {
+        if i < order.len() {
+            mark(&mut held, order[i]);
+        }
+    }
+    Ok(held)
+}
+
+fn mark(v: &mut [bool], i: usize)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = true;
+    }
+}
+
+/// Set aside a part of the observations, unless `all` stays together.
+fn observed(all: Data, keep: bool, probes: usize) -> Result<Plan, Failure>
+    uses alloc
+{
+    let n = all.rows.len();
+    let mut plan = Plan {
+        train: no_data(),
+        holdout: Holdout::Nowhere,
+        pool: no_data(),
+        exhaustive: false,
+        probes: probes,
+        axes: vec_new(),
+        anchors: vec_new(),
+        bits: 0,
+    };
+    if keep || n < 8 {
+        plan.train = all;
+        return Ok(plan);
+    }
+    let held = aside(n)?;
+    for i in 0..n {
+        if i < held.len() && i < all.rows.len() && i < all.labels.len() && i < all.numbers.len() {
+            if held[i] {
+                let done = add(&mut plan.pool, &all.rows[i], &all.labels[i], all.numbers[i])?;
+            } else {
+                let done = add(&mut plan.train, &all.rows[i], &all.labels[i], all.numbers[i])?;
+            }
+        }
+    }
+    plan.holdout = Holdout::Pool;
+    Ok(plan)
+}
+
+/// Label the rows that the user provided.
+fn provided(o: &mut Oracle, p: &Problem, keep: bool) -> Result<Plan, Failure>
+    uses io, alloc
+{
+    // Ask for all of them at once.
+    for i in 0..p.rows.len() {
+        let k = enlist(&mut o, &p.rows[i])?;
+    }
+    ask(&mut o, 0)?;
+    let mut all = no_data();
+    for i in 0..p.rows.len() {
+        let done = take(&mut o, &mut all, &p.rows[i])?;
+    }
+    if all.rows.len() == 0 {
+        let e = refuse(Error::Domain, "no --inputs row satisfies the function's precondition");
+        return Err(e);
+    }
+    let probes: usize = match p.probes {
+        Some(n) => n,
+        None => 0,
+    };
+    let mut plan = observed(all, keep, probes)?;
+    plan.axes = copied(&p.axes)?;
+    Ok(plan)
+}
+
+fn copied(axes: &[Axis]) -> Result<Vec<Axis>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Axis> = vec_new();
+    for i in 0..axes.len() {
+        put(&mut out, axes[i])?;
+    }
+    Ok(out)
+}
+
+/// The number of rows on the axes, unless it needs 32 bits or more.
+fn box_size(axes: &[Axis]) -> Option<BigInt> {
+    let mut n: BigInt = 1;
+    for i in 0..axes.len() {
+        match Axis::len(&axes[i]) {
+            Some(m) => {
+                n = n * m;
+            }
+            None => {
+                return None;
+            }
+        }
+        if bits(n) >= 32 {
+            return None;
+        }
+    }
+    Some(n)
+}
+
+fn low(a: &Axis) -> BigInt {
+    match a.min {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn put_at(x: &mut [BigInt], j: usize, n: BigInt)
+    ensures x.len() == old(x).len()
+{
+    if j < x.len() {
+        x[j] = n;
+    }
+}
+
+/// The row after `x`, whose first coordinate changes fastest. `false` is the end.
+fn advance(axes: &[Axis], x: &mut Vec<BigInt>) -> bool {
+    for j in 0..axes.len() {
+        if j < x.len() {
+            if axes[j].max != Some(x[j]) {
+                let next: BigInt = x[j] + 1;
+                put_at(&mut x, j, next);
+                return true;
+            }
+            put_at(&mut x, j, low(&axes[j]));
+        }
+    }
+    false
+}
+
+/// Label every row on the axes.
+fn enumerated(o: &mut Oracle, plan: &mut Plan, count: BigInt) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut x: Vec<BigInt> = vec_new();
+    for j in 0..plan.axes.len() {
+        put(&mut x, low(&plan.axes[j]))?;
+    }
+    let n: u64 = if count < 1 || count > 4294967296 { 1 } else { count as u64 };
+    for i in 0..n {
+        let k = enlist(&mut o, &x)?;
+        let fine = advance(&plan.axes, &mut x);
+        if !fine {
+            break;
+        }
+    }
+    ask(&mut o, 0)?;
+    for k in 0..o.rows.len() {
+        if k < o.rows.len() {
+            let row = cloned::<BigInt>(&o.rows[k])?;
+            let done = take(&mut o, &mut plan.train, &row)?;
+        }
+    }
+    Ok(())
+}
+
+/// Rows that wait for their turn. The last one comes first.
+struct Queue {
+    rows: Vec<Vec<BigInt>>,
+    left: usize,
+}
+
+fn next(q: &mut Queue) -> Option<Vec<BigInt>> {
+    if q.left == 0 || q.left > q.rows.len() {
+        return None;
+    }
+    q.left = q.left - 1;
+    let k = q.left;
+    let row = taken(&mut q.rows, k);
+    Some(row)
+}
+
+fn taken(rows: &mut [Vec<BigInt>], k: usize) -> Vec<BigInt> {
+    if k >= rows.len() {
+        return vec_new();
+    }
+    mem_replace(&mut rows[k], vec_new())
+}
+
+/// Draw inputs at every scale, half of them in groups that differ by one step on one axis.
+/// Without `label` the rows are only listed, as if each had a label.
+fn drawn(o: &mut Oracle, plan: &Plan, wanted: usize, label: bool, out: &mut Data) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut sampler = Sampler::new(&plan.axes, &plan.anchors, plan.bits, 0)?;
+    let corners = sampler.corners()?;
+    let n = corners.len();
+    let mut queue = Queue { rows: corners, left: n };
+    let nothing: [BigInt; 0] = [];
+    // Rare preconditions can reject most draws. Bound the attempts.
+    for i in 0..wanted *% 16 {
+        if out.rows.len() >= wanted {
+            break;
+        }
+        let waiting = next(&mut queue);
+        let x = match waiting {
+            Some(x) => x,
+            None => {
+                let x = sampler.row()?;
+                if out.rows.len() < wanted / 2 {
+                    let near = stencil(&plan.axes, &x)?;
+                    let n = near.len();
+                    queue = Queue { rows: near, left: n };
+                }
+                x
+            }
+        };
+        if label {
+            let done = take(&mut o, &mut out, &x)?;
+        } else {
+            let k = enlist(&mut o, &x)?;
+            let done = add(&mut out, &x, &nothing, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn generated(o: &mut Oracle, p: &Problem, samples: Option<usize>) -> Result<Plan, Failure>
+    uses io, alloc
+{
+    let mut scale: u64 = 0;
+    for i in 0..p.anchors.len() {
+        let n = bits(p.anchors[i]);
+        if n > scale {
+            scale = n;
+        }
+    }
+    let scale: u64 = scale +% 64;
+    let axes = copied(&p.axes)?;
+    let anchors = cloned::<BigInt>(&p.anchors)?;
+    let mut plan = Plan {
+        train: no_data(),
+        holdout: Holdout::Fresh,
+        pool: no_data(),
+        exhaustive: false,
+        probes: match p.probes {
+            Some(n) => n,
+            None => 4096,
+        },
+        axes: axes,
+        anchors: anchors,
+        bits: if scale > 1024 { scale } else { 1024 },
+    };
+    let most: usize = match samples {
+        Some(n) => n,
+        None => 1024,
+    };
+    let small = match box_size(&plan.axes) {
+        Some(n) => n <= (most as BigInt),
+        None => false,
+    };
+    if small {
+        plan.exhaustive = true;
+        plan.holdout = Holdout::Nowhere;
+        let count = match box_size(&plan.axes) {
+            Some(n) => n,
+            None => 0,
+        };
+        enumerated(&mut o, &mut plan, count)?;
+    } else {
+        let wanted: usize = match samples {
+            Some(n) => n,
+            None => 256,
+        };
+        if o.total {
+            // Every row has a label, so the draws do not depend on them. Ask for all at once.
+            let mut listed = no_data();
+            drawn(&mut o, &plan, wanted, false, &mut listed)?;
+            ask(&mut o, 0)?;
+        }
+        let mut train = no_data();
+        drawn(&mut o, &plan, wanted, true, &mut train)?;
+        plan.train = train;
+    }
+    if plan.train.rows.len() == 0 {
+        let e = refuse(
+            Error::Domain,
+            "no generated input satisfies the function's precondition. Supply eligible rows with --inputs",
+        );
+        return Err(e);
+    }
+    Ok(plan)
+}
+
+/// Draw inputs outside of the training set. Without `label` they are only listed.
+fn outside(
+    o: &mut Oracle,
+    plan: &Plan,
+    round: u64,
+    train: &Data,
+    label: bool,
+    held: &mut Data,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut sampler = Sampler::new(&plan.axes, &plan.anchors, plan.bits, round +% 1)?;
+    let nothing: [BigInt; 0] = [];
+    for i in 0..HOLDOUT * 16 {
+        if held.rows.len() == HOLDOUT {
+            break;
+        }
+        let x = sampler.row()?;
+        if !holds(&train, &x) && !holds(&held, &x) {
+            if label {
+                let done = take(&mut o, &mut held, &x)?;
+            } else {
+                let k = enlist(&mut o, &x)?;
+                let done = add(&mut held, &x, &nothing, 0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inputs outside the training set, with their labels.
+fn validation(o: &mut Oracle, plan: &Plan, round: u64, train: &Data) -> Result<Data, Failure>
+    uses io, alloc
+{
+    let mut held = no_data();
+    if plan.holdout == Holdout::Fresh && o.live {
+        if o.total {
+            let mut listed = no_data();
+            outside(&mut o, &plan, round, &train, false, &mut listed)?;
+            let from = o.answers.len();
+            ask(&mut o, from)?;
+        }
+        outside(&mut o, &plan, round, &train, true, &mut held)?;
+    }
+    Ok(held)
+}
+
+/// The labels of one output.
+fn column(d: &Data, k: usize) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..d.labels.len() {
+        if k < d.labels[i].len() {
+            put(&mut out, d.labels[i][k])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The budget of one output. A boolean is right or wrong.
+fn budget(kind: Kind, max_error: BigInt) -> BigInt {
+    if kind == Kind::Bool { 0 } else { max_error }
+}
+
+fn fits(
+    models: &[Candidate],
+    kinds: &[Kind],
+    max_error: BigInt,
+    x: &[BigInt],
+    y: &[BigInt],
+) -> bool {
+    for k in 0..models.len() {
+        if k < kinds.len() && k < y.len() {
+            let whole = range(kinds[k]);
+            let error = magnitude(whole.clamp(models[k].model.predict(&x)) - y[k]);
+            if error > budget(kinds[k], max_error) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The best model for one output.
+struct Fitted {
+    candidate: Candidate,
+    unexplained: Vec<usize>,
+}
+
+fn first(s: Search) -> Result<Fitted, Failure>
+    uses alloc
+{
+    let mut own = s;
+    let nothing = Candidate {
+        family: Family::Auto,
+        model: Model { branches: vec_new(), leaves: vec_new() },
+        score: Score { exact: 0, max_error: 0, total_error: 0 },
+        size: 0,
+    };
+    // A family can need more rows than there are.
+    if own.candidates.len() == 0 {
+        let e = refuse(
+            Error::Domain,
+            "no model of the chosen --architecture can be fitted to these observations",
+        );
+        return Err(e);
+    }
+    let candidate = mem_replace(&mut own.candidates[0], nothing);
+    let unexplained = mem_replace(&mut own.unexplained, vec_new());
+    Ok(Fitted { candidate: candidate, unexplained: unexplained })
+}
+
+fn fitted(rows: &[Vec<BigInt>], labels: &[BigInt], config: &Config) -> Result<Fitted, Failure>
+    uses io, alloc
+{
+    // A search can take longer than the host waits for a message.
+    let said = alive();
+    match said {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(plain(e));
+        }
+    }
+    let found = search(&rows, &labels, &config)?;
+    first(found)
+}
+
+/// Fit one output of the training set.
+fn best(p: &Problem, plan: &Plan, train: &Data, k: usize, max_error: BigInt) -> Result<
+    Fitted,
+    Failure,
+>
+    uses io, alloc
+{
+    let kind = if k < p.outputs.len() { p.outputs[k] } else { Kind::BigInt };
+    let labels = column(&train, k)?;
+    let mut config = Config {
+        max_error: budget(kind, max_error),
+        family: p.family,
+        accurate: p.accurate,
+        range: range(kind),
+    };
+    let found = fitted(&train.rows, &labels, &config)?;
+    let missed = found.candidate.score.max_error > config.max_error;
+    // On a complete domain a table is the function itself.
+    let small = p.family == Family::Auto && train.rows.len() <= MAX_TABLE;
+    if missed && plan.exhaustive && small {
+        config.family = Family::Table;
+        return fitted(&train.rows, &labels, &config);
+    }
+    Ok(found)
+}
+
+/// Mark the rows that a missed output does not explain.
+fn unexplained(p: &Problem, train: &Data, k: usize, f: &Fitted, marks: &mut Vec<bool>) {
+    if f.unexplained.len() > 0 {
+        for i in 0..f.unexplained.len() {
+            mark(&mut marks, f.unexplained[i]);
+        }
+        return;
+    }
+    if k >= p.outputs.len() {
+        return;
+    }
+    let whole = range(p.outputs[k]);
+    for i in 0..train.rows.len() {
+        if i < train.labels.len() && k < train.labels[i].len() {
+            let y = whole.clamp(f.candidate.model.predict(&train.rows[i]));
+            if y != train.labels[i][k] {
+                mark(&mut marks, i);
+            }
+        }
+    }
+}
+
+/// At most 16 of the rows, spread over the whole list.
+fn spread(all: &[usize]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let step: usize = all.len() / 16 + (if all.len() % 16 > 0 { 1 } else { 0 });
+    let mut out: Vec<usize> = vec_new();
+    let mut at: usize = 0;
+    for i in 0..all.len() {
+        if i == at {
+            put(&mut out, all[i])?;
+            at = at +% step;
+        }
+    }
+    Ok(out)
+}
+
+/// The rows to look around.
+fn picked(marks: &[bool]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut all: Vec<usize> = vec_new();
+    for i in 0..marks.len() {
+        if marks[i] {
+            put(&mut all, i)?;
+        }
+    }
+    spread(&all)
+}
+
+/// The state of a search with one budget.
+struct Work {
+    train: Data,
+    pool: Data,
+    probes: usize,
+    boundary_queries: u64,
+    counterexamples: u64,
+    exhausted: bool,
+}
+
+/// Label the rows that are not in the training set yet, as far as the budget goes.
+fn probe(o: &mut Oracle, w: &mut Work, near: &[Vec<BigInt>]) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let mut added = false;
+    for i in 0..near.len() {
+        if w.probes > 0 && !holds(&w.train, &near[i]) {
+            w.probes = w.probes - 1;
+            let done = take(&mut o, &mut w.train, &near[i])?;
+            added = added || done;
+        }
+    }
+    Ok(added)
+}
+
+/// Label the neighborhood of a row.
+fn around(o: &mut Oracle, plan: &Plan, w: &mut Work, x: &[BigInt]) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let near = stencil(&plan.axes, &x)?;
+    probe(&mut o, &mut w, &near)
+}
+
+/// Label the rows and add them to the data.
+fn take_all(o: &mut Oracle, d: &mut Data, rows: &[Vec<BigInt>]) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..rows.len() {
+        let done = take(&mut o, &mut d, &rows[i])?;
+    }
+    Ok(())
+}
+
+/// Pin down each boundary before spending labels on validation.
+fn settle_boundaries(
+    o: &mut Oracle,
+    p: &Problem,
+    w: &mut Work,
+    models: &[Candidate],
+    max_error: BigInt,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let before = w.train.rows.len();
+    for k in 0..models.len() {
+        if k < p.outputs.len() && before <= w.train.rows.len() {
+            o.output = k;
+            let whole = range(p.outputs[k]);
+            let most = budget(p.outputs[k], max_error);
+            let own = mem_replace(&mut o, mute());
+            let mut link = Link { oracle: Some(own) };
+            let r = refine(
+                &models[k].model,
+                &w.train.rows[0..before],
+                &whole,
+                most,
+                w.probes,
+                &mut link,
+            )?;
+            let held = mem_replace(&mut link.oracle, None);
+            match held {
+                Some(back) => {
+                    let gone = mem_replace(&mut o, back);
+                }
+                None => {
+                    return Err(plain(Error::Shape));
+                }
+            }
+            w.probes = if r.queries < w.probes { w.probes - r.queries } else { 0 };
+            w.boundary_queries = w.boundary_queries +% (r.queries as u64);
+            w.exhausted = w.exhausted || r.exhausted;
+            take_all(&mut o, &mut w.train, &r.rows)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the models hold on the rows from `from` on.
+fn hold(p: &Problem, models: &[Candidate], d: &Data, from: usize, max_error: BigInt) -> bool {
+    for i in from..(if from < d.rows.len() { d.rows.len() } else { from }) {
+        if i < d.rows.len() && i < d.labels.len() {
+            if !fits(&models, &p.outputs, max_error, &d.rows[i], &d.labels[i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Statistics over all outputs.
+fn measure(models: &[Candidate], kinds: &[Kind], d: &Data) -> Score {
+    let mut exact: usize = 0;
+    let mut most: BigInt = 0;
+    let mut total: BigInt = 0;
+    for i in 0..d.rows.len() {
+        let mut same = true;
+        for k in 0..models.len() {
+            if k < kinds.len() && i < d.labels.len() && k < d.labels[i].len() {
+                let whole = range(kinds[k]);
+                let y = whole.clamp(models[k].model.predict(&d.rows[i]));
+                let error = magnitude(y - d.labels[i][k]);
+                same = same && error == 0;
+                most = larger(most, error);
+                total = total + error;
+            }
+        }
+        if same {
+            exact = exact +% 1;
+        }
+    }
+    Score { exact: exact, max_error: most, total_error: total }
+}
+
+/// The models with their statistics over the training set.
+fn rescored(p: &Problem, models: &[Candidate], train: &Data) -> Result<Vec<Candidate>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Candidate> = vec_new();
+    for k in 0..models.len() {
+        if k < p.outputs.len() {
+            let labels = column(&train, k)?;
+            let whole = range(p.outputs[k]);
+            let s = score(&models[k].model, &whole, &train.rows, &labels);
+            let model = models[k].model.copied()?;
+            let c = Candidate {
+                family: models[k].family,
+                model: model,
+                score: s,
+                size: models[k].size,
+            };
+            put(&mut out, c)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The observations of `pool` that are not in the training set.
+fn rest(pool: &Data, train: &Data) -> Result<Data, Failure>
+    uses alloc
+{
+    let mut out = no_data();
+    for i in 0..pool.rows.len() {
+        if i < pool.labels.len() && i < pool.numbers.len() && !holds(&train, &pool.rows[i]) {
+            let done = add(&mut out, &pool.rows[i], &pool.labels[i], pool.numbers[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The smallest maximum error reached on the training rows, and its family.
+#[derive(Copy)]
+struct Least {
+    error: BigInt,
+    family: Family,
+    rows: usize,
+}
+
+/// What one round came to.
+enum Round {
+    /// A model for each output within the budget.
+    Models(Vec<Candidate>),
+    /// The largest error above the budget and the rows without a formula.
+    Missed(Least, Vec<bool>),
+}
+
+/// Fit every output.
+fn fit(p: &Problem, plan: &Plan, train: &Data, max_error: BigInt) -> Result<Round, Failure>
+    uses io, alloc
+{
+    let mut models: Vec<Candidate> = vec_new();
+    let mut marks = made(train.rows.len(), false)?;
+    let mut worst: BigInt = 0;
+    // The last of the outputs with the largest error.
+    let mut most: BigInt = 0;
+    let mut family = p.family;
+    for k in 0..p.outputs.len() {
+        let f = best(&p, &plan, &train, k, max_error)?;
+        let error = f.candidate.score.max_error;
+        if error >= most {
+            most = error;
+            family = f.candidate.family;
+        }
+        if k < p.outputs.len() && error > budget(p.outputs[k], max_error) {
+            worst = larger(worst, error);
+            unexplained(&p, &train, k, &f, &mut marks);
+        }
+        let mut f = f;
+        let nothing = Model { branches: vec_new(), leaves: vec_new() };
+        let m = mem_replace(&mut f.candidate.model, nothing);
+        let c = Candidate {
+            family: f.candidate.family,
+            model: m,
+            score: f.candidate.score,
+            size: f.candidate.size,
+        };
+        put(&mut models, c)?;
+    }
+    if worst != 0 {
+        let least = Least { error: worst, family: family, rows: train.rows.len() };
+        return Ok(Round::Missed(least, marks));
+    }
+    Ok(Round::Models(models))
+}
+
+/// Label the surroundings of some training rows.
+fn surround(o: &mut Oracle, plan: &Plan, w: &mut Work, rows: &[usize]) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let mut added = false;
+    for i in 0..rows.len() {
+        let k = rows[i];
+        if k < w.train.rows.len() {
+            let x = cloned::<BigInt>(&w.train.rows[k])?;
+            let done = around(&mut o, &plan, &mut w, &x)?;
+            added = added || done;
+        }
+    }
+    Ok(added)
+}
+
+/// Label the surroundings of rows without a formula.
+fn explain(o: &mut Oracle, plan: &Plan, w: &mut Work, marks: &[bool]) -> Result<bool, Failure>
+    uses io, alloc
+{
+    if !o.live {
+        return Ok(false);
+    }
+    let rows = picked(&marks)?;
+    surround(&mut o, &plan, &mut w, &rows)
+}
+
+/// The result for models that hold on the validation rows.
+fn concluded(p: &Problem, w: &mut Work, models: &[Candidate], held: Data, round: u64) -> Result<
+    Found,
+    Failure,
+>
+    uses alloc
+{
+    let training = measure(&models, &p.outputs, &w.train);
+    let errors = measure(&models, &p.outputs, &held);
+    let own = rescored(&p, &models, &w.train)?;
+    let train = mem_replace(&mut w.train, no_data());
+    Ok(
+        Found {
+            models: own,
+            train: train,
+            holdout: held,
+            training: training,
+            validation: errors,
+            rounds: round +% 1,
+            counterexamples: w.counterexamples,
+            boundary_queries: w.boundary_queries,
+            exhausted: w.exhausted,
+        },
+    )
+}
+
+/// Move the validation rows that refute the models to the training set, and label their
+/// surroundings.
+fn refuted(
+    o: &mut Oracle,
+    p: &Problem,
+    plan: &Plan,
+    w: &mut Work,
+    models: &[Candidate],
+    held: &Data,
+    max_error: BigInt,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..held.rows.len() {
+        if i < held.labels.len() && i < held.numbers.len() {
+            if !fits(&models, &p.outputs, max_error, &held.rows[i], &held.labels[i]) {
+                w.counterexamples = w.counterexamples +% 1;
+                let done = add(&mut w.train, &held.rows[i], &held.labels[i], held.numbers[i])?;
+                if o.live && plan.axes.len() > 0 {
+                    let done = around(&mut o, &plan, &mut w, &held.rows[i])?;
+                }
+            }
+        }
+    }
+    if plan.holdout == Holdout::Pool {
+        w.pool = rest(&w.pool, &w.train)?;
+    }
+    Ok(())
+}
+
+/// The validation rows for the models, or `None` if a boundary has refuted them already.
+fn held_out(
+    o: &mut Oracle,
+    p: &Problem,
+    plan: &Plan,
+    w: &mut Work,
+    models: &[Candidate],
+    round: u64,
+    max_error: BigInt,
+) -> Result<Option<Data>, Failure>
+    uses io, alloc
+{
+    let before = w.train.rows.len();
+    if o.live && w.probes != 0 {
+        settle_boundaries(&mut o, &p, &mut w, &models, max_error)?;
+    }
+    if !hold(&p, &models, &w.train, before, max_error) {
+        return Ok(None);
+    }
+    let held = if plan.holdout == Holdout::Pool {
+        copy(&w.pool)?
+    } else {
+        validation(&mut o, &plan, round, &w.train)?
+    };
+    Ok(Some(held))
+}
+
+/// The result of a search with one budget.
+enum Outcome {
+    Found(Found),
+    Missed(Least),
+}
+
+fn attempt(o: &mut Oracle, p: &Problem, plan: &Plan, max_error: BigInt) -> Result<Outcome, Failure>
+    uses io, alloc
+{
+    let mut w = Work {
+        train: copy(&plan.train)?,
+        pool: copy(&plan.pool)?,
+        probes: if o.live { plan.probes } else { 0 },
+        boundary_queries: 0,
+        counterexamples: 0,
+        exhausted: false,
+    };
+    let mut stalls: u64 = 0;
+    let mut least: Option<Least> = None;
+    for round in 0..ROUNDS {
+        let fitted = fit(&p, &plan, &w.train, max_error)?;
+        match fitted {
+            Round::Missed(l, marks) => {
+                least = Some(l);
+                stalls = stalls +% 1;
+                if stalls > STALLS || (w.pool.rows.len() == 0 && w.probes == 0) {
+                    break;
+                }
+                let added = explain(&mut o, &plan, &mut w, &marks)?;
+                if !added {
+                    break;
+                }
+            }
+            Round::Models(models) => {
+                least = None;
+                let done = held_out(&mut o, &p, &plan, &mut w, &models, round, max_error)?;
+                match done {
+                    Some(held) => {
+                        if hold(&p, &models, &held, 0, max_error) {
+                            let f = concluded(&p, &mut w, &models, held, round)?;
+                            return Ok(Outcome::Found(f));
+                        }
+                        refuted(&mut o, &p, &plan, &mut w, &models, &held, max_error)?;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let l = match least {
+        Some(l) => l,
+        None => latest(&p, &w.train)?,
+    };
+    let error = larger(l.error, max_error + 1);
+    Ok(Outcome::Missed(Least { error: error, family: l.family, rows: l.rows }))
+}
+
+/// The last model's error on everything collected so far, when counterexamples kept arriving.
+fn latest(p: &Problem, train: &Data) -> Result<Least, Failure>
+    uses io, alloc
+{
+    let mut out = Least { error: 0, family: p.family, rows: train.rows.len() };
+    for k in 0..p.outputs.len() {
+        let labels = column(&train, k)?;
+        let config = Config {
+            max_error: 0,
+            family: p.family,
+            accurate: true,
+            range: range(p.outputs[k]),
+        };
+        let f = fitted(&train.rows, &labels, &config)?;
+        if f.candidate.score.max_error >= out.error {
+            out = Least {
+                error: f.candidate.score.max_error,
+                family: f.candidate.family,
+                rows: out.rows,
+            };
+        }
+    }
+    Ok(out)
+}
+
+fn all_truths(kinds: &[Kind]) -> bool {
+    for k in 0..kinds.len() {
+        if kinds[k] != Kind::Bool {
+            return false;
+        }
+    }
+    true
+}
+
+fn no_score() -> Score {
+    Score { exact: 0, max_error: 0, total_error: 0 }
+}
+
+/// The result without a model.
+fn nothing(budget: BigInt, missed: Option<Miss>, exhaustive: bool, size: usize) -> Explored
+    ensures !result.hit
+{
+    let found = Found {
+        models: vec_new(),
+        train: no_data(),
+        holdout: no_data(),
+        training: no_score(),
+        validation: no_score(),
+        rounds: 0,
+        counterexamples: 0,
+        boundary_queries: 0,
+        exhausted: false,
+    };
+    Explored {
+        hit: false,
+        found: found,
+        budget: budget,
+        missed: missed,
+        exhaustive: exhaustive,
+        size: size,
+    }
+}
+
+/// Raise a budget that no model meets to the error actually reached. Running the same search
+/// again confirms that a suggested budget works.
+fn settled(o: &mut Oracle, p: &Problem, plan: &Plan) -> Result<Explored, Failure>
+    uses io, alloc
+{
+    let size = plan.train.rows.len() +% plan.pool.rows.len();
+    let mut budget = p.max_error;
+    let mut missed: Option<Miss> = None;
+    for i in 0..5u32 {
+        let done = attempt(&mut o, &p, &plan, budget)?;
+        match done {
+            Outcome::Found(f) => {
+                let e = Explored {
+                    hit: true,
+                    found: f,
+                    budget: budget,
+                    missed: missed,
+                    exhaustive: plan.exhaustive,
+                    size: size,
+                };
+                return Ok(e);
+            }
+            Outcome::Missed(l) => {
+                missed = Some(Miss { family: l.family, rows: l.rows });
+                // No integer budget excuses a wrong boolean.
+                if all_truths(&p.outputs) {
+                    break;
+                }
+                budget = l.error;
+            }
+        }
+    }
+    Ok(nothing(budget, missed, plan.exhaustive, size))
+}
+
+/// The observations of a table.
+fn table(p: &Problem) -> Result<Data, Failure>
+    uses alloc
+{
+    let mut all = no_data();
+    let n = p.inputs.len();
+    for i in 0..p.rows.len() {
+        let size = p.rows[i].len();
+        if n <= size {
+            let done = add(&mut all, &p.rows[i][0..n], &p.rows[i][n..size], i as u64)?;
+        }
+    }
+    Ok(all)
+}
+
+pub fn kinds(v: &[Kind]) -> Result<Vec<Kind>, Failure> {
+    let mut out: Vec<Kind> = vec_new();
+    for i in 0..v.len()
+        invariant out.len() == i
+    {
+        let done = put(&mut out, v[i]);
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                return Err(plain(Error::Memory));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn explore(p: Problem) -> Result<Explored, Failure> {
+    if p.outputs.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    searched(&p)
+}
+
+fn searched(p: &Problem) -> Result<Explored, Failure>
+    uses io, alloc
+{
+    let keep = p.family == Family::Table;
+    let mut o = Oracle {
+        live: p.live,
+        total: p.total,
+        name: cloned::<u8>(&p.name)?,
+        inputs: kinds(&p.inputs)?,
+        outputs: kinds(&p.outputs)?,
+        output: 0,
+        rows: vec_new(),
+        known: vec_new(),
+        answers: vec_new(),
+        seen: none(),
+    };
+    let plan = if !p.live {
+        let all = table(&p)?;
+        observed(all, keep, 0)?
+    } else if p.given {
+        provided(&mut o, &p, keep)?
+    } else {
+        // A table has one cell per training row.
+        let samples: Option<usize> = match p.samples {
+            Some(n) => Some(n),
+            None => if keep { Some(MAX_TABLE) } else { None },
+        };
+        generated(&mut o, &p, samples)?
+    };
+    settled(&mut o, &p, &plan)
+}

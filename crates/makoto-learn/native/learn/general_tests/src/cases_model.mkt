@@ -1,0 +1,360 @@
+use cases_draw::below;
+use cases_draw::model_text;
+use cases_draw::number;
+use cases_draw::signed;
+use cases_draw::size;
+use cases_draw::text;
+use learn_emit::emit;
+use learn_failure::closed;
+use learn_failure::hushed;
+use learn_failure::made;
+use learn_failure::put;
+use learn_model::Coordinate;
+use learn_model::Model;
+use learn_sample::Bounds;
+use learn_sample::Linear;
+use learn_tree::Tree;
+
+/// One number of a random size.
+fn drawn(state: &mut u64) -> i64 {
+    let s = size(&mut state);
+    let v = number(&mut state, s);
+    v
+}
+
+fn form(state: &mut u64, n: usize) -> Result<Linear, Failure>
+    uses alloc
+{
+    let bias = drawn(&mut state);
+    let mut weights: Vec<i64> = vec_new();
+    for i in 0..n {
+        let w = drawn(&mut state);
+        put(&mut weights, w)?;
+    }
+    Ok(Linear { bias: bias, weights: weights })
+}
+
+fn tree(state: &mut u64, depth: usize, features: usize) -> Result<Tree, Failure>
+    uses alloc
+    decreases depth
+{
+    let stop = below(&mut state, 4);
+    let value = drawn(&mut state);
+    if depth == 0 || stop == 0 || features == 0 {
+        return Tree::constant(value);
+    }
+    let outside = below(&mut state, 40);
+    let inside = below(&mut state, features as u64);
+    let left = tree(&mut state, depth - 1, features)?;
+    let right = tree(&mut state, depth - 1, features)?;
+    let feature: usize = if outside == 0 { features } else { inside as usize };
+    Tree::split(feature, value, &left, &right)
+}
+
+fn divisor(state: &mut u64) -> i64 {
+    let k = below(&mut state, 8);
+    match k {
+        0 => 1,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 7,
+        5 => 1024,
+        6 => 0,
+        _ => -1,
+    }
+}
+
+fn affine(state: &mut u64, n: usize) -> Result<Model, Failure>
+    uses alloc
+{
+    let linear = form(&mut state, n)?;
+    let d = divisor(&mut state);
+    Ok(Model::Affine { linear: linear, divisor: d })
+}
+
+fn relu(state: &mut u64, n: usize) -> Result<Model, Failure>
+    uses alloc
+{
+    let linear = form(&mut state, n)?;
+    let units = below(&mut state, 4);
+    let mut hidden: Vec<(Linear, i64)> = vec_new();
+    for i in 0..units {
+        let unit = form(&mut state, n)?;
+        let w = drawn(&mut state);
+        put(&mut hidden, (unit, w))?;
+    }
+    let d = divisor(&mut state);
+    Ok(Model::Relu { linear: linear, hidden: hidden, divisor: d })
+}
+
+/// Clear the weights of all units but the last one, give that a weight, and keep the other
+/// coefficients small, so that most chains have a safe lowering.
+fn chain(f: &mut Linear, inputs: usize) {
+    let n: usize = f.weights.len();
+    f.bias = f.bias % 100;
+    for i in 0..n {
+        if i < f.weights.len() {
+            let w: i64 = f.weights[i];
+            f.weights[i] = if i < inputs {
+                w % 10
+            } else if i + 1 < n {
+                0
+            } else if w % 2 == 0 {
+                2
+            } else {
+                -1
+            };
+        }
+    }
+}
+
+fn deep(state: &mut u64, n: usize, chained: bool) -> Result<Model, Failure>
+    uses alloc
+{
+    let more = below(&mut state, 4);
+    let mut layers: Vec<Vec<Linear>> = vec_new();
+    let mut known: usize = n;
+    for i in 0..more + 1 {
+        let mut width: u64 = 1;
+        if !chained {
+            let any = below(&mut state, 8);
+            width = if any < 3 { any } else { 3 };
+        }
+        let mut layer: Vec<Linear> = vec_new();
+        for k in 0..width {
+            let mut unit = form(&mut state, known)?;
+            if chained {
+                chain(&mut unit, n);
+            }
+            put(&mut layer, unit)?;
+        }
+        known = known +% layer.len();
+        put(&mut layers, layer)?;
+    }
+    let mut readout = form(&mut state, known)?;
+    if chained {
+        chain(&mut readout, n);
+    }
+    let d = divisor(&mut state);
+    Ok(Model::Deep { layers: layers, readout: readout, divisor: d })
+}
+
+fn conic(state: &mut u64) -> Model {
+    let a = drawn(&mut state);
+    let b = drawn(&mut state);
+    let c = drawn(&mut state);
+    let d = drawn(&mut state);
+    let e = drawn(&mut state);
+    let f = drawn(&mut state);
+    let g = drawn(&mut state);
+    let h = drawn(&mut state);
+    Model::Conic(
+        learn_conic_cut::Cut {
+            center: [a, b],
+            weights: [c, d, e],
+            threshold: f,
+            below: g,
+            above: h,
+        },
+    )
+}
+
+fn radial(state: &mut u64) -> Result<Model, Failure>
+    uses alloc
+{
+    let x = signed(&mut state, 50);
+    let y = signed(&mut state, 50);
+    let k = below(&mut state, 7);
+    let count = below(&mut state, 8);
+    let mut thresholds: Vec<i64> = vec_new();
+    let mut at: i64 = 0;
+    for i in 0..count {
+        let step = below(&mut state, 900);
+        at = at +% (step as i64);
+        put(&mut thresholds, at)?;
+    }
+    let missing = below(&mut state, 12);
+    let mut values: Vec<i64> = vec_new();
+    let total: u64 = if missing > 0 { count + 1 } else { count };
+    for i in 0..total {
+        let v = signed(&mut state, 300);
+        put(&mut values, v)?;
+    }
+    let degree: u32 = match k {
+        0 => 2,
+        1 => 4,
+        2 => 6,
+        3 => 2,
+        4 => 4,
+        5 => 6,
+        _ => 3,
+    };
+    Ok(
+        Model::Radial(
+            learn_radial_cut::Cut {
+                center: [x, y],
+                degree: degree,
+                thresholds: thresholds,
+                values: values,
+            },
+        ),
+    )
+}
+
+fn geometry(state: &mut u64, n: usize) -> Result<Model, Failure>
+    uses alloc
+{
+    let more = below(&mut state, 3);
+    let mut coordinates: Vec<Coordinate> = vec_new();
+    for i in 0..more + 1 {
+        let first = form(&mut state, n)?;
+        let folded = below(&mut state, 2);
+        let other = form(&mut state, n)?;
+        if folded == 1 {
+            put(&mut coordinates, Coordinate { first: first, second: Some(other) })?;
+        } else {
+            put(&mut coordinates, Coordinate { first: first, second: None })?;
+        }
+    }
+    let depth = below(&mut state, 4);
+    let shape = tree(&mut state, depth as usize, (more + 1) as usize)?;
+    Ok(Model::Geometry { coordinates: coordinates, tree: shape })
+}
+
+fn model(state: &mut u64, kind: u64, n: usize) -> Result<Model, Failure>
+    uses alloc
+{
+    if kind == 0 {
+        let c = drawn(&mut state);
+        return Ok(Model::Constant(c));
+    }
+    if kind == 5 {
+        let depth = below(&mut state, 5);
+        let shape = tree(&mut state, depth as usize, n)?;
+        return Ok(Model::Tree(shape));
+    }
+    if kind == 6 {
+        let cut = conic(&mut state);
+        return Ok(cut);
+    }
+    if kind == 1 {
+        return affine(&mut state, n);
+    }
+    if kind == 2 {
+        return relu(&mut state, n);
+    }
+    if kind == 7 {
+        return radial(&mut state);
+    }
+    if kind == 8 {
+        return geometry(&mut state, n);
+    }
+    deep(&mut state, n, kind == 4)
+}
+
+fn range(state: &mut u64, most: u64) -> Bounds
+    requires 0 < most && most <= 1000
+{
+    let low = signed(&mut state, 300);
+    let width = below(&mut state, most);
+    let backward = below(&mut state, 60);
+    if backward == 0 {
+        return Bounds { min: low, max: low - 1 };
+    }
+    Bounds { min: low, max: low + (width as i64) }
+}
+
+/// The predictions of a model on five rows of the right length and one of another.
+fn predictions(out: &mut Buffer, state: &mut u64, m: &Model, n: usize, output: Bounds) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    for j in 0..6u64 {
+        let cells: usize = if j == 5 { n +% 1 } else { n };
+        let mut row: Vec<i64> = vec_new();
+        for i in 0..cells {
+            let v = signed(&mut state, 500);
+            put(&mut row, v)?;
+        }
+        match m.predict(&row, output)? {
+            Some(y) => {
+                out.text(" ");
+                out.sint(y);
+            }
+            None => out.text(" -"),
+        }
+    }
+    Ok(())
+}
+
+fn features(n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0..n {
+        let mut b = Buffer::new();
+        if i == 0 {
+            b.text("a");
+        } else if i == 1 {
+            b.text("b");
+        } else {
+            b.text("(c as i64)");
+        }
+        put(&mut names, closed(b)?)?;
+    }
+    Ok(names)
+}
+
+/// The number of inputs. The centered families want two, and sometimes get one.
+fn width(state: &mut u64, kind: u64) -> usize {
+    let odd = below(&mut state, 16);
+    if kind == 6 || kind == 7 {
+        return if odd == 0 { 1 } else { 2 };
+    }
+    let more = below(&mut state, 3);
+    (more + 1) as usize
+}
+
+fn modelled(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..count {
+        let kind: u64 = i % 9;
+        let n = width(&mut state, kind);
+        let mut inputs: Vec<Bounds> = vec_new();
+        for k in 0..n {
+            let b = range(&mut state, 600);
+            put(&mut inputs, b)?;
+        }
+        let output = range(&mut state, 700);
+        let m = model(&mut state, kind, n)?;
+        out.text("model ");
+        out.uint(i);
+        model_text(&mut out, &m);
+        out.text(";");
+        predictions(&mut out, &mut state, &m, n, output)?;
+        let names = features(n)?;
+        match emit(&m, &names, &inputs, output, "q")? {
+            Some(e) => {
+                out.text("; ");
+                out.uint(e.cost as u64);
+                text(&mut out, &e.statements);
+                text(&mut out, &e.value);
+            }
+            None => out.text("; -"),
+        }
+        out.text("\n");
+    }
+    Ok(())
+}
+
+pub fn models(out: &mut Buffer, state: &mut u64, count: u64) -> Result<(), Failure> {
+    let done = modelled(&mut out, &mut state, count);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}

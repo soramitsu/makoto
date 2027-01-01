@@ -1,0 +1,146 @@
+use ml_infer::{Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_counts::wide;
+use ml_infer_tail::{normal, put};
+use ml_real::{NAN, frexp, ldexp, pair_ldexp};
+use ml_stats_sums::{ZERO, collect, difference, number, plain, settled};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_product, two_sum};
+
+const LIMIT: usize = 0x100000000;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+fn read(v: &[usize], i: usize) -> usize {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+/// The totals, and the exponent of the largest score.
+struct Totals {
+    successes: usize,
+    trials: usize,
+    groups: usize,
+    unit: i32,
+}
+
+fn totals(successes: &[usize], trials: &[usize], scores: &[f64]) -> Result<Totals, Error> {
+    if successes.len() != trials.len() || trials.len() != scores.len() {
+        return Err(Error::Shape);
+    }
+    let mut t = Totals { successes: 0, trials: 0, groups: 0, unit: 0 };
+    let mut largest = 0.0;
+    for i in 0..scores.len() {
+        let n = read(&trials, i);
+        let x = read(&successes, i);
+        let s = scores[i];
+        if x > n || s - s != 0.0 {
+            return Err(Error::Domain);
+        }
+        if n >= LIMIT || t.trials >= LIMIT {
+            return Err(Error::Limit);
+        }
+        if n > 0 {
+            t.successes = t.successes +% x;
+            t.trials = t.trials +% n;
+            t.groups = t.groups +% 1;
+            if f64_abs(s) > largest {
+                largest = f64_abs(s);
+            }
+        }
+    }
+    if t.trials >= LIMIT {
+        return Err(Error::Limit);
+    }
+    if t.successes == 0 || t.successes == t.trials || !(largest > 0.0) {
+        return Err(Error::Domain);
+    }
+    t.unit = frexp(largest).exponent;
+    Ok(t)
+}
+
+/// The successes of a group less those that its trials would have with the share of all, times the
+/// number of trials in all. These whole numbers add up to 0 over the groups.
+fn surplus(x: usize, n: usize, t: &Totals) -> Pair {
+    let seen = (x as% u128) *% (t.trials as% u128);
+    let shared = (n as% u128) *% (t.successes as% u128);
+    if seen >= shared { wide(seen -% shared) } else { opposite(wide(shared -% seen)) }
+}
+
+fn opposite(p: Pair) -> Pair {
+    Pair { hi: -p.hi, lo: -p.lo }
+}
+
+/// `n` times a number.
+fn weighted(n: usize, x: f64) -> Pair {
+    two_product(x, number(n).hi)
+}
+
+/// The expected numbers of successes and failures, by Cochran's rule.
+fn few(trials: &[usize], t: &Totals) -> bool {
+    let share = t.successes as% f64 / (t.trials as% f64);
+    let mut small: usize = 0;
+    for i in 0..trials.len() {
+        if trials[i] > 0 {
+            for kind in 0..2usize {
+                let p = if kind == 0 { share } else { 1.0 - share };
+                let e = p * (trials[i] as% f64);
+                if e < 1.0 {
+                    return true;
+                }
+                if e < 5.0 {
+                    small = small +% 1;
+                }
+            }
+        }
+    }
+    5 *% small > 2 *% t.groups
+}
+
+pub fn cochran_armitage(
+    successes: &[usize],
+    trials: &[usize],
+    scores: &[f64],
+    o: Options,
+) -> Result<Test, Error> {
+    let t = totals(&successes, &trials, &scores)?;
+    // In units of 2^unit, about the mean over the trials.
+    let mut sum = ZERO;
+    for i in 0..scores.len() {
+        collect(&mut sum, weighted(read(&trials, i), ldexp(scores[i], 0 -% t.unit)));
+    }
+    let mean = pair_div(settled(sum), number(t.trials));
+    let mut above = ZERO;
+    let mut squares = ZERO;
+    for i in 0..scores.len() {
+        let d = difference(plain(ldexp(scores[i], 0 -% t.unit)), mean);
+        // Any place will do for the zero of the scores. From this one the differences are exact, so equal
+        // shares give 0.
+        let s = two_sum(ldexp(scores[i], 0 -% t.unit), -mean.hi);
+        above = pair_add(above, pair_mul(s, surplus(read(&successes, i), read(&trials, i), &t)));
+        squares = pair_add(squares, pair_mul(pair_mul(d, d), number(read(&trials, i))));
+    }
+    above = pair_div(above, number(t.trials));
+    if !(squares.hi > 1e-28) {
+        return Err(Error::Domain);
+    }
+    let x = t.successes as% u128;
+    let n = t.trials as% u128;
+    let share = pair_div(wide(x *% (n -% x)), wide(n *% n));
+    let z = pair_div(above, pair_sqrt(pair_mul(share, squares)));
+    let mut kept = options();
+    kept.alternative = o.alternative;
+    let mut r = blank(Kind::CochranArmitage, kept);
+    r.level = NAN;
+    r.reference = Reference::Normal;
+    r.statistic = sum_of(z) + 0.0;
+    put(&mut r, normal(z, o.alternative));
+    r.effect = pair_ldexp(pair_div(above, squares), 0 -% t.unit) + 0.0;
+    r.effect_kind = Effect::ProportionSlope;
+    r.estimate = r.effect;
+    r.first = t.trials;
+    r.groups = t.groups;
+    if few(&trials, &t) {
+        r.caution = Caution::SmallExpected;
+    }
+    Ok(r)
+}

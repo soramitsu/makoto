@@ -32,8 +32,8 @@ definitions to fail at the corresponding theorem.
 * [`c`](src/generated.mkt) checks the emitted signatures, initialization,
   all discriminator edges, scratch assignments, origin tests, catch-all
   calls, common joins and the copy of the resulting class into the tuple.
-  It reads 22 AArch32 rules and 39 AArch64 rules. The [host](../top_variant.py)
-  uses the existing C syntax reader and [typed arithmetic evaluator](../top_variant_reader.py)
+  It reads 22 AArch32 rules and 39 AArch64 rules. The [host](../top_variant.sh)
+  uses the [C statement reader and typed arithmetic evaluator](../step_control/README.md)
   to project the statements and evaluate the adjustment blocks.
 * [`lean` and `edits`](src/observations.mkt) preserve separate Sail and C
   definitions, render the declarations consumed by [TopVariant](../TopVariant.lean),

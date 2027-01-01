@@ -1,0 +1,136 @@
+use ml_charts_record::record_numbers;
+use ml_draw::uniform;
+use ml_exp::exp;
+use ml_matrix::from_vec;
+use ml_model_additive::{bias_corrected_logit_curve, curve, defaults, fit};
+use ml_model_choice::Band;
+use ml_model_family::Family;
+use ml_model_terms::Part;
+use ml_plot::{Place, Share};
+use ml_plot_theme::{Grid, Pattern, hue, page};
+use ml_random::seeded;
+use ml_vec::push;
+
+fn rise(x: f64) -> f64 {
+    2.0 / (1.0 + exp(-(x - 0.5) * 16.0)) - 1.0
+}
+
+fn panel(f: &mut Figure, row: usize, col: usize, grid: &[f64], truth: &[f64], b: &Band)
+    uses alloc
+{
+    let t = f.theme;
+    f.panel(row, col);
+    if row == 0 {
+        if col == 0 {
+            f.title("Selected smooth");
+        } else if col == 1 {
+            f.title("Fixed spline");
+        } else {
+            f.title("Bias-corrected spline");
+        }
+    }
+    f.x_label("Predictor");
+    if row == 0 {
+        f.y_label("Log odds, 200 rows");
+    } else {
+        f.y_label("Log odds, 1,000 rows");
+    }
+    f.x_range(0.0, 1.0);
+    f.series("Fit and 95% band");
+    f.band(&grid, &b.low, &b.high);
+    f.color(hue(&t, 0));
+    f.fade(0.19);
+    f.line(&grid, &b.values);
+    f.color(hue(&t, 0));
+    f.width(1.25);
+    f.series("Truth");
+    f.line(&grid, &truth);
+    f.color(hue(&t, 1));
+    f.dash(Pattern::Dashed);
+    f.width(1.05);
+    f.legend(if row == 0 && col == 0 { Place::Above } else { Place::Hidden });
+}
+
+/// First draw of the original binomial study. Share the sample and the evaluation
+/// grid across fits. Centre the true rise over the observed predictors.
+fn study(
+    f: &mut Figure,
+    row: usize,
+    n: usize,
+    segments: usize,
+    seed: u64,
+    given: &mut Buffer,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut mean = 0.0;
+    let mut lo = 1.0;
+    let mut hi = 0.0;
+    for _i in 0..n {
+        let a = uniform(&mut g);
+        let b = uniform(&mut g);
+        let c = uniform(&mut g);
+        let d = uniform(&mut g);
+        let u = a + 6.0 * (b - 0.5) * (b - 0.5) + rise(c) - 0.5;
+        let p = 1.0 / (1.0 + exp(-u));
+        push(&mut x, a)?;
+        push(&mut x, b)?;
+        push(&mut x, c)?;
+        push(&mut x, d)?;
+        let draw = uniform(&mut g);
+        push(&mut y, if draw < p { 1.0 } else { 0.0 })?;
+        mean = mean + rise(c) / (n as% f64);
+        if c < lo {
+            lo = c;
+        }
+        if c > hi {
+            hi = c;
+        }
+    }
+    record_numbers(&mut given, "x", &x);
+    record_numbers(&mut given, "y", &y);
+    let mut grid: Vec<f64> = vec_new();
+    let mut truth: Vec<f64> = vec_new();
+    for i in 0..201usize {
+        let at = lo + (hi - lo) * (i as% f64) / 200.0;
+        push(&mut grid, at)?;
+        push(&mut truth, rise(at) - mean)?;
+    }
+    let parts = [Part::Line(0), Part::Curve(1), Part::Curve(2), Part::Curve(3)];
+    let mut o = defaults(Family::Binomial);
+    let none: [f64; 0] = [];
+    let data = from_vec(x, n, 4)?;
+    let m = fit(&parts, &data, &y, &none, &none, &none, &o)?;
+    record_numbers(&mut given, "penalties", &m.penalties);
+    let b = curve(&m, 2, &grid, 0.95, false)?;
+    panel(&mut f, row, 0, &grid, &truth, &b);
+    o.grid.segments = segments;
+    let fixed = [0.0, 0.0, 0.0];
+    let m2 = fit(&parts, &data, &y, &none, &none, &fixed, &o)?;
+    let b2 = curve(&m2, 2, &grid, 0.95, false)?;
+    panel(&mut f, row, 1, &grid, &truth, &b2);
+    let b3 = bias_corrected_logit_curve(&m2, &data, 2, &grid, 0.95, false)?;
+    panel(&mut f, row, 2, &grid, &truth, &b3);
+    Ok(())
+}
+
+pub fn figure(n: usize, given: &mut Buffer) -> Result<Figure, Error> {
+    let mut t = page();
+    t.flat = true;
+    t.grid = Grid::Level;
+    let mut f = Figure::new(t);
+    f.panels(2, 3);
+    f.share_x(Share::All);
+    f.share_y(Share::Grid);
+    f.heading("Pointwise intervals for a steep rise in log odds");
+    f.describe(
+        "Pointwise intervals for a steep rise in log odds",
+        "Blue fits and 95% pointwise bands against the dashed true curve. Each row uses a single sample. The last two columns use the same fixed basis.",
+    );
+    study(&mut f, 0, 200, 4, 5, &mut given)?;
+    study(&mut f, 1, 1000, 6, 6, &mut given)?;
+    Ok(f)
+}

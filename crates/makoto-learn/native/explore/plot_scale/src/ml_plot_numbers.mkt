@@ -1,0 +1,55 @@
+use ml_float_parse::from_decimal;
+use ml_log::log10;
+use ml_markup::signed;
+use ml_real::max;
+use ml_ticks::{Notation, Scale, label, places, scale};
+
+pub fn decimal(n: i64, exponent: i32) -> f64 {
+    let digits: u64 = if n < 0 { (0 - (n as i128)) as% u64 } else { n as% u64 };
+    let x = f64_from_bits(from_decimal(digits, exponent as i64));
+    if n < 0 { 0.0 - x } else { x }
+}
+
+pub fn form(first: i64, step: i64, exponent: i32, count: usize) -> Form {
+    let most: i64 = if count == 0 { 0 } else { (count - 1) as% i64 };
+    let low = decimal(first, exponent);
+    let high = decimal(first +% most *% step, exponent);
+    let stride = decimal(step, exponent);
+    let bits = f64_to_bits(stride);
+    let from = f64_to_bits(low);
+    let plain = scale(bits, from, f64_to_bits(high), Notation::Plain);
+    let largest = max(f64_abs(low), f64_abs(high));
+    if !(largest > 0.0) {
+        return Form { power: 0, places: few(plain.places) };
+    }
+    let power: i32 = f64_floor(log10(largest)) as% i32;
+    let whole: i64 = if power > 0 { power as i64 + 1 } else { 1 };
+    let short: usize = places(bits, from, power);
+    let long: i64 = whole +% decimals(plain.places);
+    if long > 5 && 1 +% decimals(short) +% 2 <= long {
+        return Form { power: power, places: short };
+    }
+    Form { power: 0, places: few(plain.places) }
+}
+
+fn few(n: usize) -> usize
+    ensures result <= 400
+{
+    if n > 400 { 400 } else { n }
+}
+
+/// The characters of a point and `n` decimals.
+fn decimals(n: usize) -> i64 {
+    if n == 0 { 0 } else { (n as% i64) +% 1 }
+}
+
+pub fn write(b: &mut Buffer, x: f64, form: Form) {
+    let mut digits = Buffer::new();
+    let at = Scale { exponent: form.power, places: form.places };
+    label(&mut digits, f64_to_bits(x), &at);
+    if digits.full {
+        b.full = true;
+        return;
+    }
+    signed(&mut b, &digits.data);
+}

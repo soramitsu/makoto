@@ -1,0 +1,198 @@
+/// The position after the spaces at `at`.
+fn past_spaces(s: &[u8], at: usize) -> usize
+    requires at <= s.len()
+    ensures at <= result && result <= s.len()
+{
+    for i in at..s.len() {
+        if s[i] != 32 {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// The position after the line end at `i`.
+fn past_line(s: &[u8], i: usize) -> usize
+    requires i < s.len()
+    ensures i < result && result <= s.len()
+{
+    if s[i] == 13 && i + 1 < s.len() && s[i + 1] == 10 { i + 2 } else { i + 1 }
+}
+
+/// A plain cell that ends before position `i`.
+fn plain(s: &[u8], start: usize, i: usize, line: bool) -> Field
+    requires start <= i && i < s.len()
+    ensures result.start == start && result.end == i && i < result.next && result.next <= s.len()
+{
+    Field {
+        start: start,
+        end: i,
+        next: if line { past_line(&s, i) } else { i + 1 },
+        quoted: false,
+        doubled: false,
+        stop: if line { Stop::Line } else { Stop::Delimiter },
+    }
+}
+
+pub fn field(s: &[u8], at: usize, d: &Dialect) -> Field {
+    let start: usize = if d.skip_spaces { past_spaces(&s, at) } else { at };
+    if d.quote != 0 && start < s.len() && s[start] == d.quote {
+        return quoted_field(&s, start, &d);
+    }
+    let delimiter: u8 = d.delimiter;
+    for i in start..s.len() {
+        let b: u8 = s[i];
+        if b == delimiter {
+            return plain(&s, start, i, false);
+        }
+        if b == 10 || b == 13 {
+            return plain(&s, start, i, true);
+        }
+    }
+    Field {
+        start: start,
+        end: s.len(),
+        next: s.len(),
+        quoted: false,
+        doubled: false,
+        stop: Stop::End,
+    }
+}
+
+/// The closing quote of a cell, and whether doubled quotes came before it.
+#[derive(Copy)]
+struct Close {
+    at: usize,
+    doubled: bool,
+}
+
+/// Find the quote that closes the cell whose contents start at `from`, or `s.len()`.
+fn close(s: &[u8], from: usize, quote: u8) -> Close
+    requires from <= s.len()
+    ensures from <= result.at && result.at <= s.len()
+{
+    let mut i: usize = from;
+    let mut doubled = false;
+    while i < s.len()
+        invariant from <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] == quote {
+            if i + 1 < s.len() && s[i + 1] == quote {
+                doubled = true;
+                i = i + 2;
+            } else {
+                return Close { at: i, doubled: doubled };
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    Close { at: s.len(), doubled: doubled }
+}
+
+fn quoted_field(s: &[u8], quote: usize, d: &Dialect) -> Field
+    requires quote < s.len()
+    ensures quote <= result.start && result.start <= result.end
+    ensures result.end <= s.len() && result.next <= s.len()
+    ensures result.start <= result.next || result.stop == Stop::Open
+{
+    let c = close(&s, quote + 1, d.quote);
+    if c.at >= s.len() {
+        return Field {
+            start: quote + 1,
+            end: s.len(),
+            next: quote,
+            quoted: true,
+            doubled: c.doubled,
+            stop: Stop::Open,
+        };
+    }
+    let after: usize = c.at + 1;
+    let mut next: usize = after;
+    let mut stop = Stop::End;
+    if after < s.len() {
+        if s[after] == d.delimiter {
+            next = after + 1;
+            stop = Stop::Delimiter;
+        } else if s[after] == 10 || s[after] == 13 {
+            next = past_line(&s, after);
+            stop = Stop::Line;
+        } else {
+            stop = Stop::Trailing;
+        }
+    }
+    Field { start: quote + 1, end: c.at, next: next, quoted: true, doubled: c.doubled, stop: stop }
+}
+
+pub fn unquoted(out: &mut Buffer, s: &[u8], quote: u8) {
+    let mut skip = false;
+    for i in 0..s.len()
+        invariant out.data.len() >= old(out).data.len()
+    {
+        if s[i] == quote && !skip {
+            skip = true;
+        } else {
+            skip = false;
+            out.byte(s[i]);
+        }
+    }
+}
+
+/// The number of bytes that follow the lead byte `b` in UTF-8, or 9 for a byte that leads
+/// nothing.
+fn followers(b: u8) -> usize {
+    if b < 0x80 {
+        return 0;
+    }
+    if b < 0xc2 || b > 0xf4 {
+        return 9;
+    }
+    if b < 0xe0 { 1 } else if b < 0xf0 { 2 } else { 3 }
+}
+
+/// Whether `second` may follow `lead`. This excludes long forms, surrogates and code points
+/// above U+10FFFF.
+fn pairs(lead: u8, second: u8) -> bool {
+    if second < 0x80 || second > 0xbf {
+        return false;
+    }
+    if lead == 0xe0 {
+        return second >= 0xa0;
+    }
+    if lead == 0xed {
+        return second < 0xa0;
+    }
+    if lead == 0xf0 {
+        return second >= 0x90;
+    }
+    if lead == 0xf4 {
+        return second < 0x90;
+    }
+    true
+}
+
+pub fn utf8(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant i <= s.len()
+        decreases s.len() - i
+    {
+        let n: usize = followers(s[i]);
+        if n == 0 {
+            i = i + 1;
+        } else {
+            if n > 3 || n >= s.len() - i || !pairs(s[i], s[i + 1]) {
+                return false;
+            }
+            if n >= 2 && (s[i + 2] < 0x80 || s[i + 2] > 0xbf) {
+                return false;
+            }
+            if n == 3 && (s[i + 3] < 0x80 || s[i + 3] > 0xbf) {
+                return false;
+            }
+            i = i + n + 1;
+        }
+    }
+    true
+}

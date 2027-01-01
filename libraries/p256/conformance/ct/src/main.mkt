@@ -1,0 +1,170 @@
+mod text;
+mod value;
+mod listing;
+mod decode;
+mod report;
+mod flow;
+mod source;
+mod program;
+mod shape;
+mod half;
+mod findings;
+mod check;
+mod faults;
+mod mutate;
+mod judge;
+mod variant;
+mod linked;
+
+fn word(index: usize) -> Vec<u8> uses env, alloc {
+    let got = std::file_args::path_argument(index);
+    let bytes: Vec<u8> = match got { Some(v) => v, None => { return vec_new(); } };
+    return bytes;
+}
+
+/// Whether an argument is this word.
+fn is_argument(index: usize, wanted: &[u8]) -> bool uses env, alloc {
+    let bytes = word(index);
+    bytes.len() > 0 && text::is(&bytes, text::part(0, bytes.len()), &wanted)
+}
+
+fn given(index: usize) -> bool uses env, alloc {
+    let bytes = word(index);
+    bytes.len() > 0
+}
+
+fn incomplete() -> u8 uses io {
+    eprint_bytes(b"The files hold no program.\n");
+    1
+}
+
+fn status(good: bool) -> u8 { if good { 0 } else { 1 } }
+
+/// Check one program and print the report.
+fn whole(library: bool) -> u8 uses io, alloc, env, fs {
+    let p = program::read(2);
+    if !program::complete(&p) { return incomplete(); }
+    let w = findings::analyze(&p, true, true);
+    let h = findings::hidden(&p, &w);
+    let r = check::run(&p, &w, &h, library, true);
+    print_bytes(&r.text);
+    status(report::passed(&r))
+}
+
+fn compare() -> u8 uses io, alloc, env, fs {
+    let object = program::file(2);
+    let binary = program::file(3);
+    let name = word(4);
+    if object.len() == 0 || binary.len() == 0 { return incomplete(); }
+    let mut out: Vec<u8> = vec_new();
+    let good = linked::run(&mut out, &object, &binary, &name);
+    print_bytes(&out);
+    status(good)
+}
+
+/// Print the numbers of the faults whose label or function has one of the
+/// texts, or all without a text.
+fn choose() -> u8 uses io, alloc, env {
+    for n in 0usize..faults::COUNT {
+        let mut about: Vec<u8> = vec_new();
+        faults::put_label(&mut about, n);
+        text::put(&mut about, b"\n");
+        faults::put_target(&mut about, n);
+        let mut wanted = !given(2);
+        for i in 2usize..32 {
+            let some = word(i);
+            if some.len() > 0 && text::has(&about, text::part(0, about.len()), &some) { wanted = true; }
+        }
+        if wanted {
+            print_uint(n as u64);
+            print_bytes(b"\n");
+        }
+    }
+    0
+}
+
+/// Write the C with a fault to a new file. Status 3 when the program does not
+/// use the function on a secret path.
+fn change(n: usize) -> u8 uses io, alloc, env, fs {
+    let p = program::without_listing(3);
+    let applies = mutate::applies(&p, n);
+    if !applies {
+        let mut out: Vec<u8> = vec_new();
+        let mut label: Vec<u8> = vec_new();
+        faults::put_label(&mut label, n);
+        text::put(&mut out, b"  skip    ");
+        text::padded(&mut out, &label, 58);
+        text::put(&mut out, b" ");
+        faults::put_target(&mut out, n);
+        text::put(&mut out, b" is not on a secret path of this program\n");
+        print_bytes(&out);
+        return 3;
+    }
+    let changed = mutate::write(&p, n);
+    save(&changed)
+}
+
+/// Write the changed C to the file that the last argument names.
+fn save(changed: &[u8]) -> u8 uses io, env, fs, alloc {
+    if changed.len() == 0 {
+        eprint_bytes(b"The C has no code for this change.\n");
+        return 1;
+    }
+    let path = word(5);
+    let written = std::fs::write_new(&path, &changed);
+    match written { Ok(_) => 0, Err(_) => 1 }
+}
+
+/// Write a copy of the C for the check of the stack.
+fn copy() -> u8 uses io, alloc, env, fs {
+    let mut kind = variant::CLEAR_REGISTERS;
+    if is_argument(2, b"no-scrub") { kind = variant::NO_SCRUB; }
+    else if is_argument(2, b"no-scrub-no-wipe") { kind = variant::NO_WIPE; }
+    else if !is_argument(2, b"zero-call-used-regs") { return usage(); }
+    let p = program::without_listing(3);
+    let changed = variant::write(&p, kind);
+    save(&changed)
+}
+
+fn judged(n: usize, library: bool) -> u8 uses io, alloc, env, fs {
+    let p = program::read(3);
+    if !program::complete(&p) { return incomplete(); }
+    let mut out: Vec<u8> = vec_new();
+    let good = judge::run(&mut out, &p, n, library);
+    print_bytes(&out);
+    status(good)
+}
+
+/// The number of a fault, or COUNT.
+fn fault(index: usize) -> usize uses env, alloc {
+    let got = std::decimal::argument(index, 1000);
+    let n = match got { Some(v) => v as usize, None => faults::COUNT };
+    if n < faults::COUNT { n } else { faults::COUNT }
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: p256_ct report CORE C LISTING [library]\n");
+    eprint_bytes(b"       p256_ct linked LISTING PROGRAM_LISTING NAME\n");
+    eprint_bytes(b"       p256_ct faults [TEXT...]\n");
+    eprint_bytes(b"       p256_ct change FAULT CORE C NEW_C\n");
+    eprint_bytes(b"       p256_ct judge FAULT CORE C LISTING [library]\n");
+    eprint_bytes(b"       p256_ct variant no-scrub|no-scrub-no-wipe|zero-call-used-regs CORE C NEW_C\n");
+    2
+}
+
+fn main() -> u8 uses io, alloc, env, fs {
+    if is_argument(1, b"faults") { return choose(); }
+    if is_argument(1, b"linked") && given(4) && !given(5) { return compare(); }
+    if is_argument(1, b"report") && given(4) {
+        let library = is_argument(5, b"library");
+        if library || !given(5) { return whole(library); }
+    }
+    if is_argument(1, b"variant") && given(5) && !given(6) { return copy(); }
+    let n = fault(2);
+    if n < faults::COUNT && given(5) {
+        let library = is_argument(6, b"library");
+        if is_argument(1, b"change") && !given(6) { return change(n); }
+        if is_argument(1, b"judge") && (library || !given(6)) { return judged(n, library); }
+    }
+    usage()
+}

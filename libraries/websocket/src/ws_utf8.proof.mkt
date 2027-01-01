@@ -1,35 +1,57 @@
 // Facts about the UTF-8 automaton run.
 
-/// One unfolding of `run` for a non-empty in-bounds range.
-pub lemma run_step(d: Seq<u8>, lo: int, hi: int, s: int)
-    requires 0 <= lo && lo < hi && hi <= d.len()
-    ensures run(d, lo, hi, s) == transition(run(d, lo, hi - 1, s), d[hi - 1] as int)
-{}
-
 /// An empty range leaves the state unchanged.
 pub lemma run_empty(d: Seq<u8>, lo: int, s: int)
     ensures run(d, lo, lo, s) == s
 {}
+
+/// The definition of `run` on a range of two bytes or more, split at `c`.
+lemma run_halves(d: Seq<u8>, lo: int, c: int, hi: int, s: int)
+    requires 0 <= lo && lo < c && c < hi && hi <= d.len()
+    requires c == hi - last_half(hi - lo) && c == lo + first_half(hi - lo)
+    ensures run(d, lo, hi, s) == run(d, c, hi, run(d, lo, c, s))
+{
+    assert last_half(hi - lo) >= 1;
+    assert first_half(hi - lo) >= 1;
+    assert run(d, lo, hi, s)
+        == run(d, lo + first_half(hi - lo), hi, run(d, lo, hi - last_half(hi - lo), s));
+}
 
 /// Validating `d[lo..mid)` and then `d[mid..hi)` with the state carried over is the
 /// same as validating `d[lo..hi)`: the cross-fragment property.
 pub lemma run_split(d: Seq<u8>, lo: int, mid: int, hi: int, s: int)
     requires 0 <= lo && lo <= mid && mid <= hi && hi <= d.len()
     ensures run(d, lo, hi, s) == run(d, mid, hi, run(d, lo, mid, s))
-    decreases hi
+    decreases hi - lo
 {
-    if hi > mid {
-        run_split(d, lo, mid, hi - 1, s);
-        run_step(d, lo, hi, s);
-        run_step(d, mid, hi, run(d, lo, mid, s));
+    let c: int = hi - last_half(hi - lo);
+    if lo < mid && mid < hi {
+        assert lo < c && c < hi;
+        run_halves(d, lo, c, hi, s);
+        if mid < c {
+            run_split(d, lo, mid, c, s);
+            run_split(d, mid, c, hi, run(d, lo, mid, s));
+        } else if c < mid {
+            run_split(d, c, mid, hi, run(d, lo, c, s));
+            run_split(d, lo, c, mid, s);
+        }
     }
+}
+
+/// The last byte of a non-empty in-bounds range is read last.
+pub lemma run_step(d: Seq<u8>, lo: int, hi: int, s: int)
+    requires 0 <= lo && lo < hi && hi <= d.len()
+    ensures run(d, lo, hi, s) == transition(run(d, lo, hi - 1, s), d[hi - 1] as int)
+{
+    run_split(d, lo, hi - 1, hi, s);
+    assert run(d, hi - 1, hi, run(d, lo, hi - 1, s)) == transition(run(d, lo, hi - 1, s), d[hi - 1] as int);
 }
 
 /// REJECT is absorbing.
 pub lemma run_reject(d: Seq<u8>, lo: int, hi: int)
     requires 0 <= lo && lo <= hi && hi <= d.len()
     ensures run(d, lo, hi, 8) == 8
-    decreases hi
+    decreases hi - lo
 {
     if hi > lo {
         run_reject(d, lo, hi - 1);

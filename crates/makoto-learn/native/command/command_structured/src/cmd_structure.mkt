@@ -1,0 +1,1180 @@
+use cmd_choices::{Choice, Entrant, choices};
+use cmd_dynamic::Source;
+use cmd_encoding::Kind;
+use cmd_entries::{Entries, add, add_text, add_uint, none, put_entries};
+use cmd_graph_nets::train_graphs;
+use cmd_host::{alive, broken, format};
+use cmd_interface::seal;
+use cmd_net_record::{add_bool, add_null};
+use cmd_network::{Stop, stopper, surveyed};
+use cmd_outcome::{Layout, owned, places};
+use cmd_pool::spread;
+use cmd_source::{source, text};
+use cmd_steps::{Body, fail, formatted, stop};
+use cmd_structured::{Fit, Trial, Training, observed, ordered, unfit};
+use cmd_table::{Type, greatest, least};
+use cmd_tree_nets::train_trees;
+use cmd_trials::{Cases, Compared, Fitted, Measured, Proposal, put_score, settle};
+use cmd_type::{after_head, put_contents};
+use cmd_value::{after, count, field, put_key, put_list, put_map, put_null, put_text, put_uint, tag};
+use learn_failure::{Failure, closed, cloned, plain, put, refuse};
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+/// The rounds of a network for graphs without a wish of the caller.
+const HOPS: usize = 3;
+/// The most rows for a measurement of time, and the most bytes of their results.
+const ROWS: usize = 64;
+const RESULTS: usize = 65536;
+
+/// Whether the command learns the length of a result one row at a time.
+fn ending(length: Length) -> bool {
+    match length {
+        Length::Aligned => false,
+        Length::Learned => false,
+        _ => true,
+    }
+}
+
+fn some_rows(v: &Value) -> bool {
+    match owned(&v) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether the function reads a graph.
+fn graph(v: &Value) -> Result<bool, Failure>
+    uses alloc
+{
+    let own = cmd_graph_rows::form(&v)?;
+    match own {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// What a function of a tree gives.
+enum Leaf {
+    None_,
+    Integer,
+    Bytes,
+}
+
+fn leaf(v: &Value) -> Result<Leaf, Failure>
+    uses alloc
+{
+    let own = cmd_tree_rows::form(&v)?;
+    match own {
+        Some(f) => match f.answer {
+            Some(_) => Ok(Leaf::Integer),
+            None => Ok(Leaf::Bytes),
+        },
+        None => Ok(Leaf::None_),
+    }
+}
+
+/// Whether the teacher or a function that it calls has a termination measure.
+fn recursive() -> Result<bool, Error>
+    uses io, alloc
+{
+    let v = surveyed()?;
+    match field(&v, 0, "recursive") {
+        Some(k) => Ok(tag(&v, k) == 2),
+        None => Err(Error::Io(-5)),
+    }
+}
+
+/// Why the options do not fit the function, or nothing.
+fn misplaced(o: &Options, v: &Value, graph: bool, tree: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let adaptive = match o.hidden {
+        Hidden::Adaptive => true,
+        _ => false,
+    };
+    let any = graph || tree;
+    let mut b = Buffer::new();
+    if any && cmd_graph_rows::stepped(&v) && !ending(o.length) {
+        b.text("a trailing usize step count requires --output-length stream, sequence, stop, ");
+        b.text("predicate, function or generalize");
+    } else if o.length != Length::Aligned && (!any || !some_rows(&v)) {
+        b.text("--output-length requires a graph or tree with an owned vector result");
+    } else if !graph && (o.structure == Structure::Gnn || o.hops != None || !adaptive && !tree) {
+        b.text("gnn, --hops and graph widths require 1..=8 node byte slices, ");
+        b.text("two u32 endpoint slices, 0..=8 edge byte slices and either a u32 root ");
+        b.text("with a byte or byte-vector result, or per-node byte arrays or vectors");
+    } else if o.structure == Structure::Fold && !tree {
+        match cmd_dynamic::form(&v) {
+            Ok(Some(f)) => {
+                if f.kind == Kind::Slice || f.kind == Kind::Vector {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        b.text("fold requires one shared recursive record or scalar slice or vector");
+    } else {
+        return None;
+    }
+    let own = mem_replace(&mut b.data, vec_new());
+    Some(own)
+}
+
+/// A failure of the fit as an error of the command.
+fn raised(f: Failure) -> Error {
+    if f.kind == Error::Memory { Error::Memory } else { Error::Io(-5) }
+}
+
+fn chosen(o: &Options, v: &Value) -> Result<Learner, Error>
+    uses io, alloc
+{
+    if v.nodes.len() == 0 {
+        return Ok(Learner::Other);
+    }
+    let read = graph(&v);
+    let graph = match read {
+        Ok(x) => x,
+        Err(f) => {
+            return Err(raised(f));
+        }
+    };
+    let read = leaf(&v);
+    let leaf = match read {
+        Ok(x) => x,
+        Err(f) => {
+            return Err(raised(f));
+        }
+    };
+    let integer = match leaf {
+        Leaf::Integer => true,
+        _ => false,
+    };
+    let bytes = match leaf {
+        Leaf::Bytes => true,
+        _ => false,
+    };
+    match misplaced(&o, &v, graph, integer || bytes) {
+        Some(why) => {
+            return Ok(Learner::Refused(why));
+        }
+        None => {}
+    }
+    if graph {
+        return Ok(Learner::Graph);
+    }
+    let adaptive = match o.hidden {
+        Hidden::Adaptive => true,
+        _ => false,
+    };
+    if bytes || integer && (o.structure == Structure::Fold || !adaptive) {
+        return Ok(Learner::Tree);
+    }
+    if integer {
+        let deep = recursive()?;
+        if deep {
+            return Ok(Learner::Tree);
+        }
+    }
+    Ok(Learner::Other)
+}
+
+pub fn learner(o: &Options, v: &Value) -> Result<Learner, Error> {
+    let done = chosen(&o, &v);
+    match done {
+        Ok(x) => Ok(x),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+/// The names of the parameters.
+fn names(v: &Value) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let f = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            return Ok(out);
+        }
+    };
+    let list = match field(&v, f, "params") {
+        Some(k) => k,
+        None => {
+            return Ok(out);
+        }
+    };
+    let mut at = after_head(list);
+    for _ in 0..count(&v, list) {
+        match field(&v, at, "name") {
+            Some(k) => {
+                let mut b = Buffer::new();
+                put_contents(&v, k, &mut b);
+                let own = closed(b)?;
+                put(&mut out, own)?;
+            }
+            None => {}
+        }
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+/// Whether a text begins with another one.
+fn begins(s: &[u8], start: &[u8]) -> bool {
+    start.len() <= s.len() && equal(&s[..start.len()], &start)
+}
+
+fn clashes(args: &[Vec<u8>], start: &[u8]) -> bool {
+    for i in 0..args.len() {
+        if begins(&args[i], &start) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The start of every new name, which no name of the package and no parameter has.
+fn prefix(args: &[Vec<u8>]) -> Result<Vec<u8>, Error>
+    uses io, alloc
+{
+    let v = surveyed()?;
+    let k = match field(&v, 0, "prefix") {
+        Some(k) => k,
+        None => {
+            return Err(Error::Io(-5));
+        }
+    };
+    let mut b = Buffer::new();
+    put_contents(&v, k, &mut b);
+    let mut fuel: usize = 0;
+    for i in 0..args.len() {
+        if args[i].len() > fuel {
+            fuel = args[i].len();
+        }
+    }
+    while fuel > 0 && clashes(&args, &b.data)
+        decreases fuel
+    {
+        b.byte(95);
+        fuel = fuel - 1;
+    }
+    b.finish()
+}
+
+/// The range of the function's result.
+fn range(v: &Value, tree: bool) -> Result<Bounds, Failure>
+    uses alloc
+{
+    if tree {
+        let own = cmd_tree_rows::form(&v)?;
+        match own {
+            Some(f) => match f.answer {
+                Some(t) => {
+                    return Ok(Bounds { min: least(t), max: greatest(t) });
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+    Ok(Bounds { min: 0, max: 255 })
+}
+
+/// The bytes of a row of the result, or 0 for a result without rows.
+fn channels(v: &Value) -> usize {
+    match owned(&v) {
+        Some(r) => r.width,
+        None => 0,
+    }
+}
+
+/// Whether the proof of equal results is for all arguments.
+fn total(args: &[Vec<u8>], o: &Options) -> bool {
+    o.equivalence != 0
+        && o.equivalence < args.len()
+        && (equal(&args[o.equivalence], "all") || equal(&args[o.equivalence], "all-success"))
+}
+
+/// What all fits share, or nothing when the command is over.
+fn training(args: &[Vec<u8>], o: &Options, j: &Job, task: &Task, tree: bool) -> Result<
+    Option<Training>,
+    Error,
+>
+    uses io, alloc
+{
+    let read = names(&j.described);
+    let own = match read {
+        Ok(x) => x,
+        Err(f) => {
+            return Err(raised(f));
+        }
+    };
+    let start = prefix(&own)?;
+    if j.signature.len() > 0 {
+        fail(&j.signature)?;
+        return Ok(None);
+    }
+    let read = range(&j.described, tree);
+    let output = match read {
+        Ok(x) => x,
+        Err(f) => {
+            return Err(raised(f));
+        }
+    };
+    let mut hidden = o.hidden;
+    let mut end: Vec<u8> = vec_new();
+    if o.stop != 0 {
+        let width = channels(&j.described);
+        if width == 0 {
+            fail("a stop predicate requires vector output")?;
+            return Ok(None);
+        }
+        let seen = stopper(width as u64)?;
+        match seen {
+            Stop::Width(n) => {
+                hidden = Hidden::Fixed(n);
+            }
+            Stop::Refused(why) => {
+                fail(&why)?;
+                return Ok(None);
+            }
+        }
+        if o.stop < args.len() {
+            ml_vec::extend(&mut end, &args[o.stop])?;
+        }
+    }
+    let mut length = o.length;
+    if cmd_graph_rows::stepped(&j.described) && !until(length) {
+        length = Length::Stream;
+    }
+    let mut teacher: Vec<u8> = vec_new();
+    ml_vec::extend(&mut teacher, &task.teacher)?;
+    let made = Training {
+        teacher: teacher,
+        args: own,
+        prefix: start,
+        max_error: o.max_error,
+        objective: o.objective,
+        structure: o.structure,
+        hidden: hidden,
+        length: length,
+        stop: end,
+        total: total(&args, &o),
+        output: output,
+    };
+    Ok(Some(made))
+}
+
+/// Whether the command learns when a sequence ends.
+fn until(length: Length) -> bool {
+    match length {
+        Length::Stop => true,
+        Length::Predicate => true,
+        Length::Function => true,
+        Length::Generalize => true,
+        _ => false,
+    }
+}
+
+/// End the command for a failure of the fit, unless the connection is lost.
+fn over(f: Failure) -> Result<(), Error>
+    uses io, alloc
+{
+    if f.kind == Error::Io(-5) {
+        return Err(Error::Io(-5));
+    }
+    stop(f)
+}
+
+/// The networks for a graph.
+fn from_graph(args: &[Vec<u8>], o: &Options, v: &Value, t: &Option<Training>) -> Result<
+    Option<Fit>,
+    Error,
+>
+    uses io, alloc
+{
+    let place = source(&args, &o)?;
+    let from = match place {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let hops: usize = match o.hops {
+        Some(n) => if n <= 64 { n as usize } else { HOPS },
+        None => HOPS,
+    };
+    let done = trained_graph(&v, from, hops, &t);
+    match done {
+        Ok(x) => Ok(x),
+        Err(f) => {
+            over(f)?;
+            Ok(None)
+        }
+    }
+}
+
+fn trained_graph(v: &Value, from: Source, hops: usize, t: &Option<Training>) -> Result<
+    Option<Fit>,
+    Failure,
+>
+    uses io, alloc
+{
+    let form = cmd_graph_rows::form(&v)?;
+    let simple = cmd_dynamic::form(&v)?;
+    train_graphs(&t, form, simple, from, hops)
+}
+
+/// The networks for a tree.
+fn from_tree(args: &[Vec<u8>], o: &Options, v: &Value, t: &Option<Training>) -> Result<
+    Option<Fit>,
+    Error,
+>
+    uses io, alloc
+{
+    if o.inputs == 0 {
+        fail("tree folds need --inputs FILE")?;
+        return Ok(None);
+    }
+    let file = text(&args, o.inputs)?;
+    let own = match file {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let done = trained_tree(&v, &own, &t);
+    match done {
+        Ok(x) => Ok(x),
+        Err(f) => {
+            over(f)?;
+            Ok(None)
+        }
+    }
+}
+
+fn trained_tree(v: &Value, text: &[u8], t: &Option<Training>) -> Result<Option<Fit>, Failure>
+    uses io, alloc
+{
+    let form = cmd_tree_rows::form(&v)?;
+    train_trees(&t, form, &text)
+}
+
+/// The networks in their order, and the bodies to try.
+struct Networks {
+    fit: Fit,
+    /// The models, the best one first.
+    order: Vec<usize>,
+    choices: Vec<Choice>,
+    /// Whether the command asks for a proof of equal results.
+    proved: bool,
+    /// The function to write, for a message.
+    name: Vec<u8>,
+}
+
+fn entrants(f: &Fit, order: &[usize]) -> Result<Vec<Entrant>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Entrant> = vec_new();
+    for i in 0..order.len() {
+        let k = order[i];
+        if k < f.models.len() {
+            let t = f.models[k].trial;
+            let width = if t < f.trials.len() { f.trials[t].width } else { None };
+            let more = match f.models[k].variant {
+                Some(_) => true,
+                None => false,
+            };
+            let one = Entrant { width: width, worst: f.models[k].worst, variant: more };
+            put(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Put the networks in their order. `None` for a command that is over.
+fn arranged(f: Option<Fit>, graph: bool, task: &Task) -> Result<Option<Networks>, Failure>
+    uses alloc
+{
+    let mut f = f;
+    let order = ordered(&mut f)?;
+    if order.len() == 0 {
+        let e = unfit(&f, graph);
+        return Err(e);
+    }
+    match f {
+        Some(own) => {
+            let all = entrants(&own, &order)?;
+            let picked = choices(&all, task.native)?;
+            let name = cloned::<u8>(&task.target)?;
+            let n = Networks {
+                fit: own,
+                order: order,
+                choices: picked,
+                proved: task.proved,
+                name: name,
+            };
+            Ok(Some(n))
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn learned(args: &[Vec<u8>], o: &Options, j: &Job, task: Task, tree: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let made = training(&args, &o, &j, &task, tree)?;
+    let t = match made {
+        Some(x) => Some(x),
+        None => {
+            return Ok(());
+        }
+    };
+    // The search can take a while.
+    alive()?;
+    let f = if tree {
+        from_tree(&args, &o, &j.described, &t)?
+    } else {
+        from_graph(&args, &o, &j.described, &t)?
+    };
+    let fitted = match f {
+        Some(x) => x,
+        None => {
+            return Ok(());
+        }
+    };
+    let done = arranged(Some(fitted), !tree, &task);
+    let n = match done {
+        Ok(x) => x,
+        Err(f) => {
+            return over(f);
+        }
+    };
+    let sealed = seal(&j.package, task)?;
+    match sealed {
+        Some(own) => {
+            let tried = Tried { fit: n };
+            settle(&own, &j.path, &tried)
+        }
+        None => Ok(()),
+    }
+}
+
+pub fn networks(args: &[Vec<u8>], o: &Options, job: Option<Job>, task: Task, tree: bool) -> Result<
+    (),
+    Error,
+> {
+    let done = match job {
+        Some(j) => learned(&args, &o, &j, task, tree),
+        None => Err(Error::Io(-5)),
+    };
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+/// The network of body `i`.
+fn picked(n: &Networks, i: usize) -> Option<usize> {
+    if i < n.choices.len() && n.choices[i].rank < n.order.len() {
+        let k = n.order[n.choices[i].rank];
+        if k < n.fit.models.len() {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn written(n: &Networks, i: usize) -> Result<Proposal, Error>
+    uses io, alloc
+{
+    let k = match picked(&n, i) {
+        Some(k) => k,
+        None => {
+            return Err(Error::Io(-5));
+        }
+    };
+    let mut b = Buffer::new();
+    b.text("fn candidate() {\n");
+    let mut other = false;
+    if i >= n.choices.len() || k >= n.fit.models.len() {
+        return Err(Error::Io(-5));
+    }
+    if n.choices[i].variant {
+        match n.fit.models[k].variant {
+            Some(v) => {
+                other = true;
+                b.text(&v.body);
+            }
+            None => {}
+        }
+    }
+    if !other {
+        b.text(&n.fit.models[k].code);
+    }
+    b.text("\n}");
+    let code = b.finish()?;
+    let made = formatted(&code, "could not format structured model")?;
+    let body = match made {
+        Body::Text(s) => s,
+        Body::Bad(f) => {
+            return Ok(Proposal::Bad(f));
+        }
+    };
+    if n.fit.models[k].helper.len() == 0 {
+        return Ok(Proposal::Text { body: body, helper: vec_new() });
+    }
+    let usual = format(&n.fit.models[k].helper)?;
+    match usual {
+        Some(s) => {
+            let end = trimmed(&s);
+            let mut own: Vec<u8> = vec_new();
+            ml_vec::extend(&mut own, &s[..end])?;
+            Ok(Proposal::Text { body: body, helper: own })
+        }
+        None => {
+            let f = refuse(Error::Domain, "could not format fold helper");
+            Ok(Proposal::Bad(f))
+        }
+    }
+}
+
+/// The length without white space at the end.
+fn trimmed(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    let mut n = s.len();
+    while n > 0
+        invariant n <= s.len()
+        decreases n
+    {
+        if s[n - 1] != 10 && s[n - 1] != 32 {
+            return n;
+        }
+        n = n - 1;
+    }
+    n
+}
+
+/// Whether two lists of lengths are the same.
+fn alike(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len()
+        invariant a.len() == b.len()
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn same(a: &[i64], b: &[i64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len()
+        invariant a.len() == b.len()
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The entries of the score of a trial.
+fn scored(f: &Fit, t: &Trial) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = none();
+    add_uint(&mut e, "exact", t.exact)?;
+    add_uint(&mut e, "max_error", t.worst)?;
+    add_uint(&mut e, "total_error", t.total)?;
+    let several = match f.layout {
+        Some(_) => true,
+        None => false,
+    };
+    if several {
+        add_uint(&mut e, "exact_coordinates", t.values)?;
+        add_uint(&mut e, "coordinates", f.labels.len() as u64)?;
+    }
+    Ok(e)
+}
+
+/// The bytes of a row of the results.
+fn breadth(l: &Option<Layout>) -> usize {
+    match l {
+        Some(x) => x.width,
+        None => 1,
+    }
+}
+
+/// Add the counts of rows of results whose lengths are learned.
+fn add_lengths(e: &mut Entries, lengths: &[usize], width: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut rows: u64 = 0;
+    let mut empty: u64 = 0;
+    for i in 0..lengths.len() {
+        rows = rows +% lengths[i] as u64;
+        if lengths[i] == 0 {
+            empty = empty +% 1;
+        }
+    }
+    add_uint(&mut e, "exact_lengths", lengths.len() as u64)?;
+    if width > 0 {
+        add_uint(&mut e, "output_rows", rows / width as u64)?;
+    }
+    add_uint(&mut e, "empty_outputs", empty)
+}
+
+fn validation(n: &Networks, k: usize, steps: u64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if k >= n.fit.models.len() || n.fit.models[k].trial >= n.fit.trials.len() {
+        return Err(Error::Io(-5));
+    }
+    let mut e = scored(&n.fit, &n.fit.trials[n.fit.models[k].trial])?;
+    match n.fit.lengths {
+        Some(v) => {
+            add_lengths(&mut e, &v, breadth(&n.fit.layout))?;
+        }
+        None => {}
+    }
+    add_uint(&mut e, "inputs", n.fit.inputs.arguments.len() as u64)?;
+    add_uint(&mut e, "teacher_steps", n.fit.steps)?;
+    add_uint(&mut e, "candidate_steps", steps)?;
+    if n.fit.inputs.generated {
+        add_text(&mut e, "sampling", "generated")?;
+    } else {
+        add_text(&mut e, "sampling", "provided")?;
+    }
+    add_bool(&mut e, "exhaustive", false)?;
+    add_text(&mut e, "inputs_digest", &n.fit.inputs.digest)?;
+    let mut b = Buffer::new();
+    put_entries(&e, &mut b);
+    b.finish()
+}
+
+/// Run the candidate on all rows.
+fn compared(n: &Networks, i: usize, number: u64) -> Result<Compared, Error>
+    uses io, alloc
+{
+    let k = match picked(&n, i) {
+        Some(k) => k,
+        None => {
+            return Err(Error::Io(-5));
+        }
+    };
+    let done = observed(
+        &n.fit.inputs.arguments,
+        &n.fit.inputs.nodes,
+        &n.name,
+        Some(number),
+        &n.fit.layout,
+        n.fit.reading,
+    );
+    let seen = match done {
+        Ok(x) => x,
+        Err(f) => {
+            if f.kind == Error::Io(-5) {
+                return Err(Error::Io(-5));
+            }
+            return Ok(Compared::Bad(f));
+        }
+    };
+    let fine = match n.fit.lengths {
+        Some(v) => alike(&v, &seen.lengths),
+        None => true,
+    };
+    if !fine {
+        let f = refuse(Error::Domain, "generated output lengths disagree with the teacher");
+        return Ok(Compared::Bad(f));
+    }
+    if k >= n.fit.models.len() {
+        return Err(Error::Io(-5));
+    }
+    if !same(&seen.labels, &n.fit.models[k].expected) {
+        let f = refuse(Error::Domain, "emitted code disagrees with structured predictions");
+        return Ok(Compared::Bad(f));
+    }
+    let report = validation(&n, k, seen.steps)?;
+    let mut b = Buffer::new();
+    let t = n.fit.models[k].trial;
+    if t < n.fit.trials.len() {
+        put_score(
+            &mut b,
+            n.fit.trials[t].exact,
+            n.fit.inputs.arguments.len() as u64,
+            n.fit.trials[t].worst,
+            false,
+            n.proved,
+        );
+    }
+    let text = b.finish()?;
+    Ok(
+        Compared::Fine(
+            Measured {
+                validation: report,
+                text: text,
+                teacher_steps: n.fit.steps,
+                steps: seen.steps,
+            },
+        ),
+    )
+}
+
+/// The most rows for a measurement of time. The results stay small enough for their buffer.
+fn batch(f: &Fit) -> usize {
+    let mut most: usize = ROWS;
+    match f.lengths {
+        Some(v) => {
+            if !ending(f.length) {
+                most = fitting(&f.layout);
+            }
+            let mut largest: usize = 1;
+            for i in 0..v.len()
+                invariant largest >= 1
+            {
+                if v[i] > largest {
+                    largest = v[i];
+                }
+            }
+            let fits = RESULTS / largest;
+            if fits < most {
+                most = if fits > 1 { fits } else { 1 };
+            }
+        }
+        None => {
+            most = fitting(&f.layout);
+        }
+    }
+    most
+}
+
+/// The rows of results of one size that fit.
+fn fitting(l: &Option<Layout>) -> usize {
+    match l {
+        Some(own) => {
+            let nodes: usize = match places(&own) {
+                Some(n) => n,
+                None => 1,
+            };
+            let size = nodes *% own.width;
+            if size == 0 {
+                return ROWS;
+            }
+            let fits = RESULTS / size;
+            if fits < ROWS { fits } else { ROWS }
+        }
+        None => ROWS,
+    }
+}
+
+fn timed(n: &Networks) -> Result<Option<Cases>, Error>
+    uses alloc
+{
+    let chosen = spread(n.fit.inputs.arguments.len(), batch(&n.fit));
+    let rows = match chosen {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    let mut sent: Vec<u8> = vec_new();
+    for i in 0..rows.len() {
+        if i < rows.len() && rows[i] < n.fit.inputs.arguments.len() {
+            ml_vec::extend(&mut sent, &n.fit.inputs.arguments[rows[i]])?;
+        }
+    }
+    Ok(Some(Cases { count: rows.len() as u64, rows: sent }))
+}
+
+/// The entry of a trial in a report.
+fn trial(f: &Fit, t: &Trial) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = none();
+    add_text(&mut e, "family", &t.family)?;
+    add_uint(&mut e, "capacity", t.capacity as u64)?;
+    match t.rank {
+        Some(n) => {
+            add_uint(&mut e, "rank", n as u64)?;
+        }
+        None => {
+            add_null(&mut e, "rank")?;
+        }
+    }
+    let score = scored(&f, &t)?;
+    let mut b = Buffer::new();
+    put_entries(&score, &mut b);
+    add(&mut e, "score", b)?;
+    add_uint(&mut e, "size", t.size as u64)?;
+    if t.accepted {
+        add_null(&mut e, "rejection")?;
+    } else {
+        add_text(&mut e, "rejection", "error budget")?;
+    }
+    add_maybe(&mut e, "subtree_max_error", t.subtree)?;
+    add_maybe(&mut e, "hidden_width", t.width)?;
+    add_maybe(&mut e, "hops", t.hops)?;
+    Ok(e)
+}
+
+/// Add an entry that only some models have.
+fn add_maybe(e: &mut Entries, key: &[u8], x: Option<u64>) -> Result<(), Error>
+    uses alloc
+{
+    match x {
+        Some(n) => add_uint(&mut e, &key, n),
+        None => Ok(()),
+    }
+}
+
+/// Add all trials.
+fn add_trials(e: &mut Entries, f: &Fit) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_list(&mut b, f.trials.len());
+    for i in 0..f.trials.len() {
+        let own = trial(&f, &f.trials[i])?;
+        put_entries(&own, &mut b);
+    }
+    add(&mut e, "trials", b)
+}
+
+/// The entries that a report has for a network beside its parameters.
+fn report(n: &Networks, k: usize) -> Result<Entries, Error>
+    uses alloc
+{
+    let mut e = none();
+    if k >= n.fit.models.len() {
+        return Err(Error::Io(-5));
+    }
+    let own = n.fit.models[k].params.keys.len();
+    for i in 0..own
+        invariant k < n.fit.models.len()
+    {
+        if i < n.fit.models[k].params.keys.len() && i < n.fit.models[k].params.values.len() {
+            let mut b = Buffer::new();
+            b.text(&n.fit.models[k].params.values[i]);
+            add(&mut e, &n.fit.models[k].params.keys[i], b)?;
+        }
+    }
+    add_trials(&mut e, &n.fit)?;
+    add_uint(&mut e, "selected_trial", n.fit.models[k].trial as u64)?;
+    add_uint(&mut e, "observations", n.fit.inputs.arguments.len() as u64)?;
+    add_uint(&mut e, "max_error", n.fit.budget as u64)?;
+    Ok(e)
+}
+
+/// What the trials ask. There is always a fit.
+struct Tried {
+    fit: Option<Networks>,
+}
+
+/// Append the name of the second body, if this is one.
+fn put_optimization(n: &Networks, i: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_key(&mut b, "optimization");
+    if i < n.choices.len() && n.choices[i].variant {
+        match picked(&n, i) {
+            Some(k) => if k < n.fit.models.len() {
+                match n.fit.models[k].variant {
+                    Some(v) => {
+                        put_text(&mut b, &v.name);
+                        return;
+                    }
+                    None => {}
+                }
+            },
+            None => {}
+        }
+    }
+    put_null(&mut b);
+}
+
+fn put_report(n: &Networks, i: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let k = match picked(&n, i) {
+        Some(k) => k,
+        None => {
+            b.full = true;
+            return;
+        }
+    };
+    let made = report(&n, k);
+    match made {
+        Ok(e) => {
+            put_entries(&e, &mut b);
+        }
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+impl Fitted for Tried {
+    fn count(&self) -> usize {
+        match self.fit {
+            Some(n) => if n.choices.len() < 16 { n.choices.len() } else { 16 },
+            None => 0,
+        }
+    }
+
+    fn propose(&self, i: usize) -> Result<Proposal, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                let made = written(&n, i);
+                match made {
+                    Ok(x) => {
+                        return Ok(x);
+                    }
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Err(Error::Io(-5)),
+        }
+    }
+
+    fn measure(&self, i: usize, number: u64) -> Result<Compared, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                let made = compared(&n, i, number);
+                match made {
+                    Ok(x) => {
+                        return Ok(x);
+                    }
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Err(Error::Io(-5)),
+        }
+    }
+
+    fn cases(&self) -> Result<Option<Cases>, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                let made = timed(&n);
+                match made {
+                    Ok(x) => {
+                        return Ok(x);
+                    }
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn put_choice(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                put_optimization(&n, i, &mut b);
+                put_key(&mut b, "ranks");
+                put_list(&mut b, 1);
+                put_uint(&mut b, if i < n.choices.len() { n.choices[i].rank as u64 } else { 0 });
+            }
+            None => {},
+        }
+    }
+
+    fn put_model(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                put_report(&n, i, &mut b);
+            }
+            None => {},
+        }
+    }
+
+    fn put_family(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                match picked(&n, i) {
+                    Some(k) => if k < n.fit.models.len() {
+                        b.text(&n.fit.models[k].said);
+                    },
+                    None => {}
+                }
+            }
+            None => {},
+        }
+    }
+}
+
+example Tried::count(Tried { fit: None }) == 0;
+example Tried::count(Tried { fit: None }) != 17;
+example Tried::propose(Tried { fit: None }, 0) == Err(Error::Io(-5));
+example Tried::propose(Tried { fit: None }, 0) != Err(Error::Shape);
+example Tried::measure(Tried { fit: None }, 0, 0) == Err(Error::Io(-5));
+example Tried::measure(Tried { fit: None }, 0, 0) != Err(Error::Shape);
+example Tried::cases(Tried { fit: None }) == Ok(None);
+example Tried::cases(Tried { fit: None }) != Err(Error::Shape);
+example Tried::put_choice(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_choice(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Tried::put_model(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_model(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Tried::put_family(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_family(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();

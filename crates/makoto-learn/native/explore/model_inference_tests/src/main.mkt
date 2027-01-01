@@ -1,0 +1,276 @@
+// Checks of `ml_model_inference` and `ml_model_inference_glm`.
+//
+// The program prints ratios, probabilities and intervals. `verify.py` computes the
+// distributions with 60 digits and more, by series that are not those of the package.
+//
+// Without an argument only the first problems are printed, few enough for the interpreter.
+
+mod inference_show;
+mod ml_check;
+mod ml_error;
+
+use inference_show::{show_grid, show_linear, show_glm};
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_parts::take_columns;
+use ml_model_family::Family;
+use ml_random::{Rng, below, next, seeded};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 8];
+    let given = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // -2 stands for a missing argument.
+    let done = all(&mut r, given != -2);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    linear(1)?;
+    if full {
+        show_grid(1.0e3);
+        for seed in 2..12u64 {
+            linear(seed)?;
+        }
+        general()?;
+        refusals(&mut r)?;
+    }
+    Ok(())
+}
+
+// Data
+
+/// A number from 0 to 1 with 53 random bits.
+fn uniform(g: &mut Rng) -> f64 {
+    let v = next(&mut g);
+    (v >> 11) as% f64 * 1.1102230246251565e-16
+}
+
+/// A number from -3 to 3, more often near 0.
+fn noise(g: &mut Rng) -> f64 {
+    let a = uniform(&mut g);
+    let b = uniform(&mut g);
+    let c = uniform(&mut g);
+    2.0 * (a + b + c) - 3.0
+}
+
+/// Whole numbers from -9 to 9 beside a column of ones.
+fn fill_design(a: &mut [f64], n: usize, p: usize, g: &mut Rng)
+    requires a.len() == n * p
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * p
+    {
+        for j in 0..p
+            invariant a.len() == n * p
+        {
+            let d = below(&mut g, 19);
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            a[i * p + j] = if j == 0 { 1.0 } else { d as% f64 - 9.0 };
+        }
+    }
+}
+
+fn design(n: usize, p: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(n, p)?;
+    if is_valid(&x) {
+        fill_design(&mut x.data, n, p, &mut g);
+    }
+    Ok(x)
+}
+
+/// Factors 2, -1, 1/2, .. of the columns plus `spread` times noise, and `far` more in one
+/// observation of `every`.
+fn respond(
+    a: &[f64],
+    n: usize,
+    p: usize,
+    g: &mut Rng,
+    spread: f64,
+    every: usize,
+    far: f64,
+    y: &mut [f64],
+)
+    requires a.len() == n * p && y.len() == n
+    ensures y.len() == old(y).len()
+{
+    for i in 0..n
+        invariant y.len() == n
+    {
+        let mut u = 0.0;
+        let mut c = 2.0;
+        for j in 0..p
+            invariant y.len() == n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            u = u + c * a[i * p + j];
+            c = -0.5 * c;
+        }
+        let e = noise(&mut g);
+        let more = if every > 0 && i % every == 1 { far } else { 0.0 };
+        y[i] = u + spread * e + more;
+    }
+}
+
+fn response(x: &Matrix, g: &mut Rng, spread: f64, every: usize, far: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut y = filled(x.rows, 0.0)?;
+    if is_valid(&x) && y.len() == x.rows {
+        respond(&x.data, x.rows, x.cols, &mut g, spread, every, far, &mut y);
+    }
+    Ok(y)
+}
+
+/// Whole numbers, so that many residuals are equal.
+fn round_all(y: &mut [f64]) {
+    for i in 0..y.len() {
+        y[i] = f64_floor(y[i] + 0.5);
+    }
+}
+
+/// 1 where a number exceeds `cut` and 0 elsewhere.
+fn sides(y: &mut [f64], cut: f64) {
+    for i in 0..y.len() {
+        y[i] = if y[i] > cut { 1.0 } else { 0.0 };
+    }
+}
+
+/// Positive numbers.
+fn sizes(y: &mut [f64], whole: bool) {
+    for i in 0..y.len() {
+        let v = f64_abs(y[i]) * 0.25;
+        y[i] = if whole { f64_floor(v) } else { v + 0.125 };
+    }
+}
+
+/// Weights 1/4, 1/2, .., 5/4 in turn.
+fn weigh(w: &mut [f64]) {
+    for i in 0..w.len() {
+        w[i] = 0.25 * (1 + i % 5) as% f64;
+    }
+}
+
+// Fits
+
+fn linear(seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed +% 400);
+    let p = 3 + (seed % 3) as usize;
+    let x = design(4 * p + 3 * (seed % 4) as usize, p, &mut g)?;
+    let y = response(&x, &mut g, 6.0, 0, 0.0)?;
+    let mut w = filled(x.rows, 1.0)?;
+    if seed % 2 == 0 {
+        weigh(&mut w);
+    }
+    let first = [0usize, 1];
+    let small = take_columns(&x, &first)?;
+    show_linear(seed, &x, &small, &y, &w, if seed % 5 == 0 { 0.5 } else { 0.95 })
+}
+
+fn general() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(450);
+    let x = design(40, 4, &mut g)?;
+    let first = [0usize, 1];
+    let small = take_columns(&x, &first)?;
+    let y = response(&x, &mut g, 9.0, 0, 0.0)?;
+    show_glm(0, Family::Gaussian, &x, &small, &y)?;
+    let mut two = ml_vec::copied(&y)?;
+    sides(&mut two, 1.0);
+    show_glm(1, Family::Binomial, &x, &small, &two)?;
+    let mut counts = ml_vec::copied(&y)?;
+    sizes(&mut counts, true);
+    show_glm(2, Family::Poisson, &x, &small, &counts)?;
+    let mut amounts = ml_vec::copied(&y)?;
+    sizes(&mut amounts, false);
+    show_glm(3, Family::Gamma, &x, &small, &amounts)?;
+    // The third column tells the two sides apart.
+    let clear = ml_matrix::column(&x, 2)?;
+    let mut told = ml_vec::copied(&clear)?;
+    sides(&mut told, 0.5);
+    show_glm(4, Family::Binomial, &x, &small, &told)
+}
+
+// Refusals and special values
+
+fn refused<T>(f: Result<T, Error>, want: Error) -> bool {
+    match f {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let two = [1.0, 2.0];
+    let three = [1.0, 2.0, 4.0];
+    r.expect(
+        "lengths",
+        refused(ml_model_inference::intervals(&two, &three, 5.0, 0.9), Error::Shape),
+    );
+    r.expect(
+        "level 1",
+        refused(ml_model_inference::intervals(&two, &two, 5.0, 1.0), Error::Domain),
+    );
+    r.expect(
+        "level 0",
+        refused(ml_model_inference::intervals(&two, &two, 5.0, 0.0), Error::Domain),
+    );
+    let mut g = seeded(470);
+    let x = design(12, 3, &mut g)?;
+    let first = [0usize, 1];
+    let last = [0usize, 2];
+    let a = take_columns(&x, &first)?;
+    let b = take_columns(&x, &last)?;
+    let y = response(&x, &mut g, 4.0, 0, 0.0)?;
+    let o = ml_model_linear::defaults();
+    let whole = ml_model_linear::fit(&x, &y, &o)?;
+    let one = ml_model_linear::fit(&a, &y, &o)?;
+    let other = ml_model_linear::fit(&b, &y, &o)?;
+    r.expect("larger first", refused(ml_model_inference::nested(&whole, &one), Error::Domain));
+    r.expect("same size", refused(ml_model_inference::nested(&one, &other), Error::Domain));
+    let mut z = ml_vec::copied(&y)?;
+    if z.len() > 0 {
+        z[0] = z[0] + 5.0;
+    }
+    let moved = ml_model_linear::fit(&a, &z, &o)?;
+    r.expect("other response", refused(ml_model_inference::nested(&moved, &whole), Error::Domain));
+    // A perfect fit has nothing to compare with.
+    let on = response(&a, &mut g, 0.0, 0, 0.0)?;
+    let small = ml_model_linear::fit(&a, &on, &o)?;
+    let large = ml_model_linear::fit(&x, &on, &o)?;
+    let v = ml_model_inference::for_coefficients(&large, 0.95)?;
+    let t = ml_model_inference::nested(&small, &large)?;
+    let u = ml_model_inference::overall(&large);
+    r.expect("perfect, overall", u.p_value != u.p_value);
+    r.expect("perfect, nested", t.p_value != t.p_value);
+    if v.p_values.len() == 3 && v.lower.len() == 3 && v.upper.len() == 3 {
+        r.expect("perfect, p", v.p_values[1] != v.p_values[1]);
+        r.expect("perfect, interval", v.lower[1] == -1.0 && v.upper[1] == -1.0);
+    } else {
+        r.expect("perfect, lengths", false);
+    }
+    Ok(())
+}

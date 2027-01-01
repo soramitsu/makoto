@@ -1,0 +1,348 @@
+// All cases, drawn from one random stream.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use random::Random;
+use random::below;
+use random::bits;
+use inputs::put_big;
+use wire::OK;
+use wire::put_byte;
+use wire::put_varint;
+
+const SEED: u32 = 20261218;
+
+/// The operations of the driver, which are also the parts of the output.
+pub const VARINT: u8 = 1;
+pub const FIELDS: u8 = 2;
+pub const PUSH: u8 = 3;
+pub const ENCODE: u8 = 4;
+pub const UTF8: u8 = 5;
+pub const PACKED: u8 = 6;
+pub const ZIGZAG: u8 = 7;
+pub const COUNT: u8 = 8;
+/// Two more parts. ACCEPTED has a digit for each text that protoc must parse
+/// or refuse. SHOWN has the fields that protoc must show for each message.
+pub const ACCEPTED: u8 = 9;
+pub const SHOWN: u8 = 10;
+// Varints for the comparison of the two readers in wire.mkt.
+const READERS: u8 = 11;
+
+struct Job {
+    part: u8,
+    records: bool,
+    count: usize,
+    agreed: bool,
+}
+
+fn sized(data: &[u8]) uses io {
+    let n = data.len();
+    let size = [(n / 16777216 % 256) as u8, (n / 65536 % 256) as u8, (n / 256 % 256) as u8, (n % 256) as u8];
+    print_bytes(&size);
+    print_bytes(&data);
+}
+
+fn record(op: u8, flag: u8, data: &[u8]) uses io {
+    let head = [op, flag];
+    print_bytes(&head);
+    sized(&data);
+}
+
+fn answered(status: u8, out: &[u8]) uses io {
+    let head = [status];
+    print_bytes(&head);
+    sized(&out);
+}
+
+fn case(job: &mut Job, op: u8, flag: u8, data: &[u8]) uses io, alloc {
+    if job.part != op { return; }
+    job.count += 1;
+    if job.records {
+        record(op, flag, &data);
+        return;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let status = answers::answer(op, flag == 1, &data, &mut out);
+    answered(status, &out);
+}
+
+fn both(job: &mut Job, op: u8, data: &[u8]) uses io, alloc {
+    case(&mut job, op, 0, &data);
+    case(&mut job, op, 1, &data);
+}
+
+fn varint(job: &mut Job, op: u8, data: &[u8]) uses io, alloc {
+    if op != READERS {
+        both(&mut job, op, &data);
+        return;
+    }
+    let mine = wire::varint(&data, 0, false);
+    let slow = wire::slow_varint(&data);
+    if mine.status == OK && slow.status == OK {
+        if mine.value != slow.value || mine.next != slow.next { job.agreed = false; }
+    } else if mine.status == OK || slow.status == OK { job.agreed = false; }
+}
+
+// `count` bytes 0x80 or 0xff, then `last`.
+fn long_varint(job: &mut Job, op: u8, byte: u8, count: usize, last: &[u8]) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    for _i in 0usize..count { put_byte(&mut data, byte); }
+    add(&mut data, &last);
+    varint(&mut job, op, &data);
+}
+
+fn encoded(job: &mut Job, op: u8, value: u64) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    put_varint(&mut data, value);
+    varint(&mut job, op, &data);
+}
+
+const EDGES: [u64; 12] = [0, 1, 127, 128, 300, 16383, 16384, 4294967295, 4294967296, 9223372036854775807, 9223372036854775808, 18446744073709551615];
+
+fn varints(job: &mut Job, r: &mut Random, op: u8, count: usize) uses io, alloc {
+    for i in 0usize..12 { encoded(&mut job, op, EDGES[i]); }
+    for _i in 0usize..count {
+        let v = inputs::value(&mut r);
+        encoded(&mut job, op, v);
+    }
+    varint(&mut job, op, b"");
+    varint(&mut job, op, b"\x80");
+    long_varint(&mut job, op, 255, 9, b"");
+    long_varint(&mut job, op, 255, 10, b"");
+    long_varint(&mut job, op, 255, 11, b"");
+    long_varint(&mut job, op, 255, 9, b"\x01");
+    long_varint(&mut job, op, 255, 9, b"\x02");
+    long_varint(&mut job, op, 255, 9, b"\x7f");
+    long_varint(&mut job, op, 128, 9, b"\x01");
+    varint(&mut job, op, b"\x80\x00");
+    long_varint(&mut job, op, 128, 9, b"\x00");
+    varint(&mut job, op, b"\x81\x80\x00");
+    varint(&mut job, op, b"\x00");
+    varint(&mut job, op, b"\x01\xff");
+    for _i in 0usize..count {
+        let long = inputs::padded(&mut r);
+        varint(&mut job, op, &long);
+        let size = below(&mut r, 13);
+        let any = inputs::text(&mut r, size);
+        varint(&mut job, op, &any);
+    }
+}
+
+fn word(job: &mut Job, op: u8, value: u64) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    put_big(&mut data, value, 8);
+    case(&mut job, op, 0, &data);
+}
+
+fn pushes(job: &mut Job, r: &mut Random) uses io, alloc {
+    for _i in 0usize..2500 {
+        let v = inputs::value(&mut r);
+        word(&mut job, PUSH, v);
+    }
+    word(&mut job, PUSH, 0);
+    word(&mut job, PUSH, 127);
+    word(&mut job, PUSH, 128);
+    word(&mut job, PUSH, 18446744073709551615);
+}
+
+// A sequence of fields. protoc must parse what the reference reads, and refuse
+// it if it is cut short, too long for its field, or has field number zero.
+fn sequence(job: &mut Job, data: &[u8]) uses io, alloc {
+    both(&mut job, FIELDS, &data);
+    both(&mut job, COUNT, &data);
+    if job.part != ACCEPTED { return; }
+    let mut out: Vec<u8> = vec_new();
+    let status = answers::answer(FIELDS, false, &data, &mut out);
+    if status == OK { print_bytes(b"1\n"); }
+    else if status == wire::TRUNCATED || status == wire::LENGTH_OVERRUN || status == wire::FIELD_NUMBER { print_bytes(b"0\n"); }
+    else { return; }
+    job.count += 1;
+}
+
+fn shown(data: &[u8]) uses io, alloc {
+    let mut line = writer();
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let f = wire::field(&data, at, false);
+        if f.status != OK { return; }
+        if at > 0 { put(&mut line, b" "); }
+        number(&mut line, f.number);
+        if f.wire_type == 0 {
+            put(&mut line, b":");
+            number(&mut line, f.value);
+        }
+        at = f.end;
+    }
+    put(&mut line, b"\n");
+    let text = take(&mut line);
+    match text { Some(v) => { print_bytes(&v); } None => {} }
+}
+
+fn messages(job: &mut Job, r: &mut Random, kept: &mut Vec<Vec<u8>>) uses io, alloc {
+    for i in 0usize..300 {
+        let mut entry: Vec<u8> = vec_new();
+        let mut data: Vec<u8> = vec_new();
+        inputs::message(&mut r, &mut entry, &mut data);
+        if job.part == ENCODE {
+            if job.records { record(ENCODE, 0, &entry); } else { answered(OK, &data); }
+            job.count += 1;
+        }
+        if job.part == SHOWN && i < 200 {
+            shown(&data);
+            job.count += 1;
+        }
+        let fits = vec_try_reserve(&mut kept, 1);
+        if fits { vec_push(&mut kept, data); }
+    }
+}
+
+// Every shorter text, then 30 random edits.
+fn mutations(job: &mut Job, r: &mut Random, data: &[u8]) uses io, alloc {
+    for size in 0usize..data.len() { sequence(&mut job, &data[0..size]); }
+    if data.len() == 0 { return; }
+    for _i in 0usize..30 {
+        let changed = inputs::mutation(&mut r, &data);
+        sequence(&mut job, &changed);
+    }
+}
+
+fn key_edge(job: &mut Job, key: u64) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    put_varint(&mut data, key);
+    put_byte(&mut data, 0);
+    sequence(&mut job, &data);
+}
+
+fn sequences(job: &mut Job, r: &mut Random) uses io, alloc {
+    let mut kept: Vec<Vec<u8>> = vec_new();
+    messages(&mut job, &mut r, &mut kept);
+    for i in 0usize..kept.len() { sequence(&mut job, &kept[i]); }
+    for i in 0usize..100 { mutations(&mut job, &mut r, &kept[i]); }
+    for _i in 0usize..1500 {
+        let size = below(&mut r, 25);
+        let any = inputs::text(&mut r, size);
+        sequence(&mut job, &any);
+    }
+    // Field number zero, groups, wire types 6 and 7, and keys above 32 bits.
+    sequence(&mut job, b"\x00\x01");
+    sequence(&mut job, b"\x0b\x0c");
+    sequence(&mut job, b"\x0c");
+    sequence(&mut job, b"\x0e\x00");
+    sequence(&mut job, b"\x0f\x00");
+    key_edge(&mut job, 4294967296);
+    key_edge(&mut job, 4294967288);
+    key_edge(&mut job, wire::MAX_FIELD * 8 + 2);
+    sequence(&mut job, b"\x0a\x80\x00");
+    sequence(&mut job, b"\x08\x80\x00");
+}
+
+fn shortened(job: &mut Job, data: &[u8]) uses io, alloc {
+    if data.len() > 0 { both(&mut job, PACKED, &data[0..data.len() - 1]); }
+}
+
+fn packed(job: &mut Job, r: &mut Random) uses io, alloc {
+    let mut kept: Vec<Vec<u8>> = vec_new();
+    for _i in 0usize..1000 {
+        let count = below(&mut r, 10);
+        let mut data: Vec<u8> = vec_new();
+        for _k in 0usize..count {
+            let v = inputs::value(&mut r);
+            put_varint(&mut data, v);
+        }
+        both(&mut job, PACKED, &data);
+        let fits = vec_try_reserve(&mut kept, 1);
+        if fits { vec_push(&mut kept, data); }
+    }
+    for i in 0usize..kept.len() { shortened(&mut job, &kept[i]); }
+    both(&mut job, PACKED, b"\x80");
+    both(&mut job, PACKED, b"\x80\x00");
+    both(&mut job, PACKED, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01");
+}
+
+fn text(job: &mut Job, data: &[u8]) uses io, alloc {
+    case(&mut job, UTF8, 0, &data);
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    for i in 0usize..data.len() { put_byte(&mut out, data[i]); }
+}
+
+fn letter(r: &mut Random, out: &mut Vec<u8>) uses alloc {
+    let i = below(&mut r, 8);
+    if i == 0 { add(&mut out, b"a"); }
+    else if i == 1 { add(&mut out, b"\xc3\xa9"); }
+    else if i == 2 { add(&mut out, b"\xe2\x82\xac"); }
+    else if i == 3 { add(&mut out, b"\xf0\x9f\x98\x80"); }
+    else if i == 4 { add(&mut out, b"\x80"); }
+    else if i == 5 { add(&mut out, b"\xc3"); }
+    else if i == 6 { add(&mut out, b"\xed\xa0\x80"); }
+    else { add(&mut out, b"\xf4\x90"); }
+}
+
+fn texts(job: &mut Job, r: &mut Random) uses io, alloc {
+    text(&mut job, b"");
+    text(&mut job, b"a");
+    text(&mut job, b"\xc3\xa9");
+    text(&mut job, b"\xe2\x82\xac");
+    text(&mut job, b"\xf0\x9f\x98\x80");
+    text(&mut job, b"\xc3");
+    // Longer forms than needed, surrogates, and values above U+10FFFF.
+    text(&mut job, b"\xc0\x80");
+    text(&mut job, b"\xe0\x80\x80");
+    text(&mut job, b"\xed\xa0\x80");
+    text(&mut job, b"\xed\x9f\xbf");
+    text(&mut job, b"\xf4\x8f\xbf\xbf");
+    text(&mut job, b"\xf4\x90\x80\x80");
+    text(&mut job, b"\xf0\x8f\xbf\xbf");
+    text(&mut job, b"\xf5\x80\x80\x80");
+    text(&mut job, b"\xff");
+    text(&mut job, b"\x80");
+    text(&mut job, b"a\xe2\x82\xac\xf0\x9f\x98");
+    for _i in 0usize..2000 {
+        let count = below(&mut r, 9);
+        let mut data: Vec<u8> = vec_new();
+        for _k in 0usize..count { letter(&mut r, &mut data); }
+        text(&mut job, &data);
+        let size = below(&mut r, 7);
+        let any = inputs::text(&mut r, size);
+        text(&mut job, &any);
+    }
+}
+
+fn zigzags(job: &mut Job, r: &mut Random) uses io, alloc {
+    word(&mut job, ZIGZAG, 0);
+    word(&mut job, ZIGZAG, 1);
+    word(&mut job, ZIGZAG, 9223372036854775807);
+    word(&mut job, ZIGZAG, 9223372036854775808);
+    word(&mut job, ZIGZAG, 18446744073709551615);
+    for _i in 0usize..1500 {
+        let v = bits(&mut r, 64);
+        word(&mut job, ZIGZAG, v);
+    }
+}
+
+/// Write the records or the answers of one part, and the number of cases on
+/// standard error. False if the two varint readers differ.
+pub fn write(part: u8, records: bool) -> bool uses io, alloc {
+    let mut job = Job { part: part, records: records, count: 0, agreed: true };
+    let mut r = random::random(SEED);
+    varints(&mut job, &mut r, READERS, 1000);
+    if !job.agreed { return false; }
+    varints(&mut job, &mut r, VARINT, 2000);
+    pushes(&mut job, &mut r);
+    sequences(&mut job, &mut r);
+    packed(&mut job, &mut r);
+    texts(&mut job, &mut r);
+    zigzags(&mut job, &mut r);
+    if records { print_bytes(b"\x00"); }
+    let mut line = writer();
+    number(&mut line, job.count as u64);
+    put(&mut line, b"\n");
+    let text = take(&mut line);
+    match text { Some(v) => { eprint_bytes(&v); } None => {} }
+    true
+}

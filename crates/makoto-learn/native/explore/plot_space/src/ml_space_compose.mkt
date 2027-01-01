@@ -1,0 +1,150 @@
+use ml_space_facet::no_facets;
+use ml_space_frame::frame;
+use ml_space_mesh::{Valued, mesh, valued};
+use ml_space_order::ordered;
+use ml_space_paint::{paint, write_notes};
+use ml_space_seat::{blank_cell, furnish, page_area, seated, started, write_all};
+use ml_space_sight::screen;
+use ml_space_strand::{Dot, Strokes, layered};
+use ml_space_strokes::strokes;
+use ml_space_walls::{draw_axes, draw_shadows, draw_walls};
+use ml_vec::push;
+
+fn copies(dots: &[Dot]) -> Result<Vec<Dot>, Error>
+    uses alloc
+{
+    let mut out: Vec<Dot> = vec_new();
+    for i in 0..dots.len() {
+        push(&mut out, dots[i])?;
+    }
+    Ok(out)
+}
+
+/// Draw everything in the box. Return the report.
+fn fill_box(fonts: &[Loaded], s: &mut Scene, f: &Space, k: &Frame, v: Valued) -> Result<
+    Report,
+    Error,
+>
+    uses alloc
+{
+    draw_walls(&mut s, &f, &k)?;
+    let flat = draw_shadows(&mut s, &f, &k, v.range)?;
+    let mut m = mesh(&f, &k.room, &k.view, v.range)?;
+    let facets = mem_replace(&mut m.facets, no_facets());
+    let o = ordered(facets)?;
+    let mut see = screen(&o)?;
+    let mut p = strokes(&f, &k, &o, &mut see, v.range)?;
+    // `layered` takes the strokes, and the dots are looked up again for their places.
+    let dots = copies(&p.strokes.dots)?;
+    let none = Strokes { places: vec_new(), threads: vec_new(), dots: dots };
+    let whole = mem_replace(&mut p.strokes, none);
+    let l = layered(whole)?;
+    paint(&mut s, &f, &k, &o, &m, &l, &p, v.range)?;
+    draw_axes(&mut s, &f, &k);
+    write_notes(&fonts, &mut s, &f, &k)?;
+    write_all(&mut s, &k.texts, &f.flat.theme);
+    Ok(
+        Report {
+            cells: m.cells,
+            missing_cells: m.missing,
+            reduced: m.reduced,
+            departure: m.departure,
+            points: p.points,
+            missing: p.missing,
+            hidden: p.hidden,
+            covered: p.covered,
+            pieces: o.turns.len(),
+            crossings: o.crossings,
+            circles: o.circles,
+            line_cuts: l.cuts,
+            wrong: o.wrong,
+            omitted: k.omitted,
+            flat_levels: flat,
+        },
+    )
+}
+
+/// Draw a figure in a rectangle. With `corner`, the legend stands where nothing is painted, and the result is `None` if there is no
+/// such place. Otherwise it stands above the box. The scene of the result is empty.
+fn compose(fonts: &[Loaded], f: &Space, s: &mut Scene, area: Rect, corner: bool) -> Result<
+    Option<Drawn>,
+    Error,
+>
+    uses alloc
+{
+    if let Some(e) = f.flat.fault {
+        return Err(e);
+    }
+    if let Some(e) = f.high.fault {
+        return Err(e);
+    }
+    let v = valued(&f);
+    let before = s.count();
+    let mut p = seated(&fonts, &f.flat, area, v.range, v.mark, corner)?;
+    let k = frame(&fonts, &f, p.room)?;
+    let report = fill_box(&fonts, &mut s, &f, &k, v)?;
+    let whole = furnish(&fonts, &mut s, &f.flat, &mut p, before)?;
+    if !whole {
+        return Ok(None);
+    }
+    if let Some(e) = s.fault() {
+        return Err(e);
+    }
+    let unit = Rect { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 };
+    let spare = blank_cell(&f.flat.theme, unit)?;
+    let cell = mem_replace(&mut p.cell, spare);
+    Ok(Some(Drawn { scene: Scene::new(1.0, 1.0), frame: k, cell: cell, report: report }))
+}
+
+impl Space {
+    pub fn scene(&self) -> Result<Scene, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.scene_in(&none)
+    }
+
+    pub fn scene_in(&self, fonts: &[Loaded]) -> Result<Scene, Error> {
+        let mut d = self.drawn_in(&fonts)?;
+        if d.report.reduced > 0 || d.report.covered > 0 {
+            return Err(Error::Limit);
+        }
+        let s = mem_replace(&mut d.scene, Scene::new(1.0, 1.0));
+        Ok(s)
+    }
+
+    pub fn drawn(&self) -> Result<Drawn, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.drawn_in(&none)
+    }
+
+    pub fn drawn_in(&self, fonts: &[Loaded]) -> Result<Drawn, Error> {
+        let area = page_area(&self.flat.theme);
+        let mut s = started(&self.flat);
+        let first = compose(&fonts, &self, &mut s, area, true)?;
+        if let Some(mut d) = first {
+            d.scene = s;
+            return Ok(d);
+        }
+        let mut again = started(&self.flat);
+        let second = compose(&fonts, &self, &mut again, area, false)?;
+        match second {
+            Some(mut d) => {
+                d.scene = again;
+                Ok(d)
+            }
+            None => Err(Error::Limit),
+        }
+    }
+
+    pub fn draw_at(&self, s: &mut Scene, area: Rect) -> Result<Report, Error> {
+        let none: Vec<Loaded> = vec_new();
+        self.draw_at_in(&none, &mut s, area)
+    }
+
+    pub fn draw_at_in(&self, fonts: &[Loaded], s: &mut Scene, area: Rect) -> Result<Report, Error> {
+        let done = compose(&fonts, &self, &mut s, area, false)?;
+        match done {
+            Some(d) => Ok(d.report),
+            None => Err(Error::Limit),
+        }
+    }
+}

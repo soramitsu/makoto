@@ -1,0 +1,241 @@
+use ml_cholesky::{factor, solve};
+use ml_cox_recession::find;
+use ml_cox_stage::linear;
+use ml_cox_sums::{no_trace, sweep};
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_product::{multiply, multiply_transposed, multiply_vector};
+use ml_matrix_triangular::{Triangle, solve_many};
+use ml_real::NAN;
+use ml_sum::{Pair, total};
+use ml_vec::{copied, filled};
+use ml_vector::{dot, largest_abs};
+
+/// 2^-50.
+const ROUNDING: f64 = 8.881784197001252e-16;
+
+fn unpack(x: &[Pair], from: usize, k: usize, out: &mut [f64])
+    requires out.len() == k * k
+    ensures out.len() == old(out).len()
+{
+    let mut at = from;
+    for j in 0..k
+        invariant out.len() == k * k
+    {
+        for i in 0..j + 1
+            invariant out.len() == k * k
+        {
+            if at < x.len() && i < k {
+                proof {
+                    cell_fits(j as int, i as int, k as int, k as int);
+                    cell_fits(i as int, j as int, k as int, k as int);
+                }
+                out[j * k + i] = total(x[at]);
+                out[i * k + j] = total(x[at]);
+                at = at + 1;
+            }
+        }
+    }
+}
+
+pub fn unpacked(v: &Value, from: usize, k: usize) -> Result<Matrix, Error> {
+    let mut m = zeros(k, k)?;
+    unpack(&v.information, from, k, &mut m.data);
+    Ok(m)
+}
+
+fn fill_totals(x: &[Pair], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < x.len() {
+            out[j] = total(x[j]);
+        }
+    }
+}
+
+/// A step of Newton's method.
+struct Step {
+    d: Vec<f64>,
+    /// `u' I^-1 u`, the square of its length in standard errors.
+    square: f64,
+}
+
+/// `None` when the information is not positive definite to working precision.
+fn newton(g: &Stage, v: &Value) -> Result<Option<Step>, Error>
+    uses alloc
+{
+    let k = g.table.k;
+    let m = unpacked(&v, 0, k)?;
+    let l = match factor(&m) {
+        Ok(l) => l,
+        Err(e) => {
+            return if e == Error::Memory { Err(e) } else { Ok(None) };
+        }
+    };
+    let mut score = filled(k, 0.0)?;
+    fill_totals(&v.score, &mut score);
+    let u = multiply_transposed(&g.columns.root, &score)?;
+    let y = solve(&l, &u)?;
+    let d = multiply_vector(&g.columns.root, &y)?;
+    if y.len() != u.len() || !ml_vector::all_finite(&d) {
+        return Ok(None);
+    }
+    let square = dot(&u, &y);
+    Ok(Some(Step { d: d, square: square }))
+}
+
+fn move_along(b: &[f64], t: f64, d: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < b.len() && j < d.len() {
+            out[j] = b[j] + t * d[j];
+        }
+    }
+}
+
+/// Take the step, halved until the likelihood does not fall. Returns the number of halvings, 41
+/// when no part of the step helped.
+fn advance(g: &Stage, path: &mut Path, d: &[f64]) -> Result<usize, Error>
+    uses alloc
+{
+    let least = total(path.value.likelihood) - ROUNDING * path.value.size;
+    let mut t = 1.0;
+    let none: Vec<f64> = vec_new();
+    for h in 0..41usize {
+        let mut b = filled(path.b.len(), 0.0)?;
+        move_along(&path.b, t, &d, &mut b);
+        let u = linear(&g, &b)?;
+        let mut trace = no_trace();
+        let v = sweep(&g.table, &g.layout, &u, &none, &mut trace)?;
+        if total(v.likelihood) >= least {
+            path.b = b;
+            path.linear = u;
+            path.value = v;
+            return Ok(h);
+        }
+        t = 0.5 * t;
+    }
+    Ok(41)
+}
+
+fn plus(a: usize, b: usize) -> usize {
+    if a <= usize::MAX - b { a + b } else { usize::MAX }
+}
+
+/// Look for a direction without a maximum near the step, by which the rows move by `moves`.
+fn is_endless(
+    s: &Study,
+    d: &Scaled,
+    levels: &[usize],
+    g: &Stage,
+    a: &Matrix,
+    step: &[f64],
+    moves: &[f64],
+    path: &mut Path,
+) -> Result<bool, Error>
+    uses alloc
+{
+    match find(&s.sample, &s.strata, &levels, &d.by_time, &g.layout, &a, &step, &moves)? {
+        Some(f) => {
+            path.direction = copied(&f.direction)?;
+            path.levels = copied(&f.levels)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// One iteration. Returns whether the path goes on.
+fn iterate(
+    s: &Study,
+    d: &Scaled,
+    levels: &[usize],
+    g: &Stage,
+    a: &Matrix,
+    tolerance: f64,
+    path: &mut Path,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let step = match newton(&g, &path.value)? {
+        Some(x) => x,
+        None => {
+            return Ok(false);
+        }
+    };
+    if path.iterations == 0 {
+        path.first = step.square;
+    }
+    let moves = multiply_vector(&a, &step.d)?;
+    let endless = is_endless(&s, &d, &levels, &g, &a, &step.d, &moves, &mut path)?;
+    if endless {
+        return Ok(false);
+    }
+    let short = step.square <= tolerance * tolerance && largest_abs(&moves) <= 0.015625;
+    let h = advance(&g, &mut path, &step.d)?;
+    path.iterations = plus(path.iterations, 1);
+    if h > 40 {
+        // Nothing raises the likelihood. That is as it should be at the best point.
+        path.converged = short;
+        return Ok(false);
+    }
+    path.halvings = plus(path.halvings, h);
+    path.converged = short && h == 0;
+    Ok(!path.converged)
+}
+
+pub fn follow(
+    s: &Study,
+    d: &Scaled,
+    levels: &[usize],
+    g: &Stage,
+    tolerance: f64,
+    limit: usize,
+) -> Result<Path, Error> {
+    let k = g.table.k;
+    let b = filled(k, 0.0)?;
+    let u = linear(&g, &b)?;
+    let none: Vec<f64> = vec_new();
+    let mut trace = no_trace();
+    let v = sweep(&g.table, &g.layout, &u, &none, &mut trace)?;
+    let start = total(v.likelihood);
+    let mut path = Path {
+        b: b,
+        linear: u,
+        value: v,
+        start: start,
+        first: 0.0,
+        iterations: 0,
+        halvings: 0,
+        converged: k == 0,
+        direction: vec_new(),
+        levels: vec_new(),
+    };
+    if k == 0 {
+        return Ok(path);
+    }
+    let a = ml_matrix_parts::block(&g.table.wide, 0, 0, g.table.wide.rows, k)?;
+    for _step in 0..limit {
+        let more = iterate(&s, &d, &levels, &g, &a, tolerance, &mut path)?;
+        if !more {
+            break;
+        }
+    }
+    Ok(path)
+}
+
+pub fn inverse_root(g: &Stage, v: &Value) -> Result<Matrix, Error> {
+    let k = g.table.k;
+    let m = unpacked(&v, 0, k)?;
+    match factor(&m) {
+        Ok(l) => {
+            let ones = ml_matrix::identity(k)?;
+            let back = Triangle { lower: true, transposed: true, unit: false };
+            let t = solve_many(&l, back, &ones)?;
+            multiply(&g.columns.root, &t)
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { ml_matrix::constant(k, k, NAN) },
+    }
+}

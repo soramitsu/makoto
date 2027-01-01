@@ -1,0 +1,33 @@
+// Give update_fbits of the Sail 0.19 runtime a mask of one bit. The rest of
+// the source is preserved.
+//
+//   bit_repair repair SAIL.C    print the changed source
+//   bit_repair patch SAIL.C     print the change as a unified diff
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::line_diff::unified;
+use std::source_text::replace_unique;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let source = read_argument(2,2097152)?;
+    let header = b"fbits update_fbits(const fbits op, const uint64_t n, const fbits bit)\n{\n";
+    let old_body = concat(&header,b"     if ((bit & 1) == 1) {\n          return op | (bit << n);\n     } else {\n          return op & ~(bit << n);\n     }\n}")?;
+    let new_body = concat(&header,b"     const fbits mask = UINT64_C(1) << n;\n     return (bit & 1) == 1 ? op | mask : op & ~mask;\n}")?;
+    let candidate = match replace_unique(&source,&old_body,&new_body) {
+        Some(text) => text,
+        None => { eprint_bytes(b"single bit primitive changed\n"); return None; },
+    };
+    if equal(&mode,b"repair") { return Some(candidate); }
+    if equal(&mode,b"patch") { return unified(&source,&candidate,b"a/lib/sail.c",b"b/lib/sail.c",3); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => 1,
+    }
+}

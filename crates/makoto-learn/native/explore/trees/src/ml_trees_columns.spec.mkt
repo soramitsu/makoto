@@ -1,0 +1,63 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+// The columns of a matrix, each with its rows in increasing order. A row of a column is one
+// number, `rank * 2^32 + row`, where the rank counts the smaller distinct values. A missing
+// value has the rank `MISSING` and comes last. Trees are grown on the ranks alone, so they
+// depend on the order of the values and not on the values.
+
+/// The rank of a missing value.
+pub const MISSING: u64 = 0xffffffff;
+
+pub struct Columns {
+    pub rows: usize,
+    pub cols: usize,
+    /// The rows of column `j` are at `j * rows` to `j * rows + rows`.
+    pub order: Vec<u64>,
+    /// The distinct values of column `j` are at `starts[j]` to `starts[j + 1]` of `values`, in
+    /// increasing order. The value of rank `k` is `values[starts[j] + k]`.
+    pub starts: Vec<usize>,
+    pub values: Vec<f64>,
+}
+
+/// The lengths agree.
+pub spec fn ordered(c: Columns) -> bool {
+    c.order.len() == c.cols * c.rows && c.starts.len() == c.cols + 1
+}
+
+/// Sort every column. NaN means missing, and -0 is 0. `Error::Domain` for an infinity,
+/// `Error::Shape` for an invalid matrix, and `Error::Limit` for 2^32 - 1 rows or more.
+pub fn sort_columns(x: &Matrix) -> Result<Columns, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => ordered(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.rows == x.rows && c.cols == x.cols,
+        Err(_) => true,
+    };
+
+/// The value of rank `k` in column `j`, and NaN when there is none.
+pub fn value_of(c: &Columns, j: usize, k: u64) -> f64;
+
+/// The number of positive entries.
+pub fn positive(units: &[u64]) -> usize
+    ensures result <= units.len();
+
+example positive([3, 0, 1]) == 2;
+example positive([3, 0, 1]) != 4;
+
+/// The rows with a positive weight, column by column in the order of `c.order`. `kept` is
+/// `positive(units)`.
+pub fn select(c: &Columns, units: &[u64], kept: usize) -> Result<Vec<u64>, Error>
+    uses alloc
+    requires ordered(c)
+    ensures match result {
+        Ok(v) => v.len() == c.cols * kept,
+        Err(_) => true,
+    };
+
+/// The middle of two neighbouring values of a column, rounded, or the lower one when the
+/// middle is not below the upper one. This is the threshold between them.
+pub fn middle(a: f64, b: f64) -> f64;

@@ -1,0 +1,201 @@
+mod real;
+mod factors;
+mod select;
+mod scan;
+mod monitor;
+
+// One command line followed by numeric rows. Only offsets accept fractions.
+// 0,strength,0              then trials,hits,offset,categories...
+// 1,budget,min_hits,percent then trials,hits per descending score group
+// 2,required_hits,0         then trials,hits per distinct feature group
+// 3,history,w1,w2,w3       then count1,count2,count3,total
+// 4,issue,step,freshness,0 then sample_end,available,value per observation
+// 5,series_count,0         then issue,step,freshness,count and count triples per series
+fn line(row: &mut [u64], floating: bool) -> Option<usize> uses io {
+    let mut field = [0u8; 128];
+    let mut n = 0usize;
+    let mut j = 0usize;
+    while true {
+        let c = match read_byte() {
+            Some(b) => b,
+            None => { if n != 0 || j != 0 { return None; } return Some(0); },
+        };
+        if c == 44 || c == 10 {
+            if j == row.len() { return None; }
+            if j == 2 && floating { let parsed = std::float_parse::parse(&field[0..n])?; row[j] = parsed; }
+            else { let parsed = std::decimal::parse_u64(&field[0..n])?; row[j] = parsed; }
+            j += 1;
+            n = 0;
+            if c == 10 { return Some(j); }
+        } else {
+            if n == field.len() { return None; }
+            field[n] = c;
+            n += 1;
+        }
+    }
+    None
+}
+
+fn concentration(cmd: &[u64]) -> Option<()> uses alloc, io {
+    let mut p = [0u64; 7];
+    scan::prepare(cmd[1], &cmd[2..5], &mut p)?;
+    let mut levels: Vec<u8> = vec_new();
+    let mut counts = [0u64; 4];
+    while true {
+        let n = line(&mut counts, false)?;
+        if n == 0 { break; }
+        if n != 4 || levels.len() >= 1000000 || !vec_try_reserve(&mut levels, 1) { return None; }
+        let value = scan::level(&counts, &p)?;
+        vec_push(&mut levels, value as u8);
+    }
+    if levels.len() == 0 { return None; }
+    for i in 0usize..levels.len() {
+        print_uint(levels[i] as u64);
+        print_str("\n");
+    }
+    Some(())
+}
+
+fn print_instrument(output: &[u64]) uses io {
+    for i in 0usize..6 {
+        if i != 0 { print_str(","); }
+        print_uint(output[i]);
+    }
+    print_str("\n");
+}
+
+fn instrument(cmd: &[u64]) -> Option<()> uses io {
+    if cmd[4] != 0 { return None; }
+    let mut row = [0u64; 3];
+    let mut samples = [0u64; 576];
+    let mut n = 0usize;
+    while true {
+        let width = line(&mut row, false)?;
+        if width == 0 { break; }
+        if width != 3 || n == samples.len() { return None; }
+        for i in 0usize..3 { samples[n+i] = row[i]; }
+        n += 3;
+    }
+    let mut output = [0u64; 6];
+    monitor::describe(cmd[1], cmd[2], cmd[3], &samples[0..n], &mut output)?;
+    print_instrument(&output);
+    Some(())
+}
+
+fn append_instrument(header: &[u64], rows: &[u64], results: &mut Vec<u64>) -> Option<()> uses alloc {
+    if header.len() != 4 || header[3] != (rows.len()/3) as u64 { return None; }
+    let mut output = [0u64; 6];
+    monitor::describe(header[0], header[1], header[2], &rows, &mut output)?;
+    if !vec_try_reserve(&mut results, 6) { return None; }
+    for i in 0usize..6 { vec_push(&mut results, output[i]); }
+    Some(())
+}
+
+// Reuse one channel's sample storage. Keep only the six-word summaries
+// until the last series and EOF are validated, so refusals print no prefix.
+fn instruments(cmd: &[u64]) -> Option<()> uses alloc, io {
+    if cmd[1] == 0 || cmd[1] > 65536 || cmd[2] != 0 { return None; }
+    let count = cmd[1] as usize;
+    let mut results: Vec<u64> = vec_new();
+    let mut header = [0u64; 4];
+    let mut samples = [0u64; 576];
+    let mut left = 1000000u64;
+    for i in 0usize..count {
+        if line(&mut header, false)? != 4 || header[3] > 192 || header[3] > left { return None; }
+        left -= header[3];
+        let n = header[3] as usize;
+        for j in 0usize..n {
+            if line(&mut samples[3*j..3*j+3], false)? != 3 { return None; }
+        }
+        append_instrument(&header, &samples[0..3*n], &mut results)?;
+    }
+    if line(&mut header, false)? != 0 { return None; }
+    for i in 0usize..count {
+        print_instrument(&results[6*i..6*i+6]);
+    }
+    Some(())
+}
+
+#[test]
+fn independent_instruments() uses alloc {
+    let mut results: Vec<u64> = vec_new();
+    let mut rows = [0u64; 576];
+    for i in 0usize..192 {
+        rows[3*i] = (i as u64)*10;
+        rows[3*i+1] = rows[3*i]+5;
+        rows[3*i+2] = if i >= 189 { 150u64 } else { 99 + ((i/3) % 3) as u64 };
+    }
+    let full = [1920u64,10,10,192];
+    let empty = [100u64,1,5,0];
+    let stale = [100u64,1,5,1];
+    match append_instrument(&full, &rows, &mut results) { Some(_) => {}, None => { assert false; }, }
+    match append_instrument(&empty, &rows[0..0], &mut results) { Some(_) => {}, None => { assert false; }, }
+    match append_instrument(&stale, &rows[0..3], &mut results) { Some(_) => {}, None => { assert false; }, }
+    let expected = [6u64,63,1,150,100,1, 0,0,0,0,0,0, 1,0,0,0,0,0];
+    assert results.len() == expected.len();
+    for i in 0usize..expected.len() { assert results[i] == expected[i]; }
+    match append_instrument(&full, &rows[0..3], &mut results) { None => {}, Some(_) => { assert false; }, }
+    rows[1] = 100;
+    match append_instrument(&stale, &rows[0..3], &mut results) { None => {}, Some(_) => { assert false; }, }
+    assert results.len() == expected.len();
+}
+
+fn run() -> Option<()> uses alloc, io {
+    let mut cmd = [0u64; 5];
+    let header = line(&mut cmd, false)?;
+    if cmd[0] == 5 && header == 3 { return instruments(&cmd); }
+    if cmd[0] == 4 && header == 5 { return instrument(&cmd); }
+    if cmd[0] == 3 && header == 5 { return concentration(&cmd); }
+    let fit = cmd[0] == 0;
+    if fit {
+        if header != 3 || cmd[2] != 0 { return None; }
+    } else if cmd[0] == 2 {
+        if header != 3 || cmd[2] != 0 || cmd[1] > 4096 { return None; }
+    } else if cmd[0] != 1 || header != 4 { return None; }
+    let mut row = [0u64; 11];
+    let mut trial: Vec<u64> = vec_new();
+    let mut hit: Vec<u64> = vec_new();
+    let mut offset: Vec<u64> = vec_new();
+    let mut level: Vec<u64> = vec_new();
+    let mut width = 0usize;
+    while true {
+        let n = line(&mut row, fit)?;
+        if n == 0 { break; }
+        if width == 0 { width = n; }
+        if n != width || (fit && n < 4) || (!fit && n != 2) || trial.len() >= 1000000 { return None; }
+        if !vec_try_reserve(&mut trial, 1) || !vec_try_reserve(&mut hit, 1) { return None; }
+        vec_push(&mut trial, row[0]);
+        vec_push(&mut hit, row[1]);
+        if fit {
+            if !vec_try_reserve(&mut offset, 1) || !vec_try_reserve(&mut level, n - 3) { return None; }
+            vec_push(&mut offset, row[2]);
+            for i in 3usize..n { vec_push(&mut level, row[i]); }
+        }
+    }
+    if width == 0 { return None; }
+    if fit {
+        let mut w = [0u64; 257];
+        let size = 1 + factors::LEVELS * (width - 3);
+        let passes = factors::fit(&trial, &hit, &offset, &level, cmd[1], &mut w[0..size])?;
+        for i in 0usize..size {
+            let text = std::float_shortest::shortest(w[i])?;
+            if i != 0 { print_str(","); }
+            print_bytes(&text);
+        }
+    } else if cmd[0] == 2 {
+        let least = select::least_false(&trial, &hit, cmd[1] as usize)?;
+        print_uint(least);
+    } else {
+        let count = select::cutoff(&trial, &hit, cmd[1], cmd[2], cmd[3])?;
+        print_uint(count as u64);
+    }
+    print_str("\n");
+    Some(())
+}
+
+fn main() -> u8 uses alloc, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"grouped: invalid table or no converged fit\n"); 1 },
+    }
+}

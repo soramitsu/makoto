@@ -1,0 +1,85 @@
+// The C text is collected in one vector and written only after every check
+// has passed. Its first byte is never zero. When the host refuses
+// memory that byte becomes zero, and nothing is appended any
+// more. A lost piece is therefore never followed by a later one, and a single
+// test at the end finds every failure.
+
+pub fn start(out: &mut Vec<u8>, first: &[u8]) -> bool {
+    if out.len() != 0 || first.len() == 0 || first.len() > 4096 { return false; }
+    let ready: bool = vec_try_reserve(&mut out, 65536);
+    if !ready { return false; }
+    vec_extend_from_slice(&mut out, &first);
+    return true;
+}
+
+fn spoil(out: &mut [u8])
+    ensures out.len() == old(out).len()
+{
+    if out.len() != 0 { out[0] = 0; }
+}
+
+pub fn text(out: &mut Vec<u8>, bytes: &[u8]) {
+    if !complete(&out) { return; }
+    let ready: bool = vec_try_reserve(&mut out, bytes.len());
+    if ready {
+        vec_extend_from_slice(&mut out, &bytes);
+    } else {
+        spoil(&mut out);
+    }
+}
+
+// The bytes from `from` up to `to`, when the text has them.
+pub fn part(out: &mut Vec<u8>, bytes: &[u8], from: usize, to: usize) {
+    if from <= to && to <= bytes.len() { text(&mut out, &bytes[from..to]); }
+}
+
+// Whether one pair of parentheses encloses all bytes from `from` up to `to`.
+// A text with quotes may hide parentheses, so it counts as not enclosed.
+fn enclosed(bytes: &[u8], from: usize, to: usize) -> bool {
+    if to > bytes.len() || from >= to { return false; }
+    if bytes[from] != 40 { return false; }
+    let mut depth: usize = 0;
+    let mut i: usize = from;
+    while i < to
+        invariant i <= to && to <= bytes.len()
+        decreases to - i
+    {
+        let c: u8 = bytes[i];
+        i = i + 1;
+        if c == 34 || c == 39 { return false; }
+        if c == 40 { depth = depth +% 1; }
+        if c == 41 {
+            if depth < 2 { return i == to; }
+            depth = depth - 1;
+        }
+    }
+    return false;
+}
+
+// The same bytes without parentheses around the whole.
+pub fn bare(out: &mut Vec<u8>, bytes: &[u8], from: usize, to: usize) {
+    if to > from && enclosed(&bytes, from, to) { part(&mut out, &bytes, from +% 1, to - 1); }
+    else { part(&mut out, &bytes, from, to); }
+}
+
+pub fn number(out: &mut Vec<u8>, value: usize) {
+    let mut digits: [u8; 20] = [48; 20];
+    let mut rest: usize = value;
+    let mut at: usize = 20;
+    while at > 0
+        invariant at <= 20
+        decreases at
+    {
+        at = at - 1;
+        digits[at] = 48 + ((rest % 10) as u8);
+        rest = rest / 10;
+        if rest == 0 {
+            text(&mut out, &digits[at..20]);
+            return;
+        }
+    }
+}
+
+pub fn complete(out: &[u8]) -> bool {
+    return out.len() != 0 && out[0] != 0;
+}
