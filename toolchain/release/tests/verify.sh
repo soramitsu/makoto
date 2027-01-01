@@ -33,12 +33,11 @@ printf '# \351\n' >> latin.toml
 run() {
     name=$1
     shift
-    built=
-    [ "$name" = rates ] || built="$here/$name/native.json $work/$name.built"
-    # Two words or none.
-    # shellcheck disable=SC2086
+    if [ "$name" != rates ]; then
+        set -- "$here/$name/native.json" "$work/$name.built" "$@"
+    fi
     "$program" --json verify "$name.ofuda" "$name" "$here/$name/package.json" "$here/$name/core.json" "$here/$name/goals.json" \
-        "$here/$name/toolchain.json" --outcomes "$here/$name/outcomes.json" $built "$@"
+        "$here/$name/toolchain.json" --outcomes "$here/$name/outcomes.json" "$@"
 }
 
 # A case is a directory with a copy of the release.

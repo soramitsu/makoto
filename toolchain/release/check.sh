@@ -126,7 +126,8 @@ driver() {
     sh "$here/tests/review.sh" "$tmp/recorded" "$tmp/reviews"
     sh "$here/tests/assemble.sh" "$tmp/recorded" "$tmp/assembled"
     sh "$here/tests/release.sh" "$tmp/recorded" "$tmp/released"
-    sh "$here/tests/verify.sh" "$tmp/recorded" "$tmp/verified"
+    # Check that the verifier receives the complete path to the rebuilt program.
+    sh "$here/tests/verify.sh" "$tmp/recorded" "$tmp/verified cases"
 }
 
 for part do
