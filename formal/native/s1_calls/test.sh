@@ -136,6 +136,16 @@ printf '%s\n' '4480 registry shuffles ended at ID 5 with no workers.' \
 test "$(cat result)" = ok
 sed 's/4480/4479/' joined >bad
 reject probe task-levels WindowsWorkerOrdersProbe bad
+printf '%s\n' 'Two orders at five Codec inputs matched ten seeded runs, exact logs and caller results.' \
+    'Rejected short fuel, missing parent and worker returns, a changed yield and an extra caller step.' \
+    'Rejected one deadlocking order despite a successful sibling. Both orders passed with a deadline.' \
+    'Five contracts held for both orders and launch failure. Rejected 15 bad fallbacks or short budgets.' >scheduled
+"$bin" probe task-levels WindowsScheduleProbe scheduled >result
+test "$(cat result)" = ok
+sed '3d' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
+sed 's/15 bad/14 bad/' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
 printf '%s\n' 'Ten interleaved joins returned the checked Codec value. Rejected 40 changed histories.' \
     'Both launch outcomes met two shared postconditions at five inputs. Rejected five success-only claims and two fuel cuts.' \
     'Windows checked five joined invocations and refused zero scan depth and a missing spawn target.' \

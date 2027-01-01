@@ -456,7 +456,19 @@ the [history checker](../formal/lean/audit/S1/WindowsWorkerConcurrent.lean)
 checks the copy against the worker return from the decoded program.
 It rejects changing both publication and copy to a different value.
 This permits arbitrary ordering of independent list operations.
-General Core schedules, native memory and OS wakeups remain open.
+
+[Schedule exploration](../formal/lean/audit/S1/WindowsScheduleUniversal.lean)
+checks every cooperative seed for fixed per-task inputs. Each switch
+considers every ready thread. If none can run, the scheduler uses
+the earliest deadline or reports deadlock. Any deadlock, fault,
+missing input or unfinished path rejects the entire check.
+
+For [one caller that yields before joining](../formal/lean/audit/S1/WindowsScheduleCombined.lean),
+typed execution supplies both input streams. The caller can run
+again immediately or the worker can finish first. The caller's
+original postconditions must hold in either order and on launch
+failure. This covers one invocation within the checked bounds.
+General concurrent programs, native memory and OS wakeups remain open.
 
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every

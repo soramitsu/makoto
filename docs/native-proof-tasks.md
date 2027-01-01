@@ -45973,7 +45973,37 @@ refusals include changing publication and copy together to the same
 incorrect value. Omitting any of three new audit conclusions failed.
 These are interleavings of registry operations. The cooperative
 execution still uses a single typed fork and a blocking join.
-General Core schedules, callbacks and OS behavior remain open.
+
+[The schedule check](../formal/lean/audit/S1/WindowsScheduleUniversal.lean)
+starts from the decoded entry and a list of answers for each task.
+A successful finite exploration covers every scheduler seed. The
+machine and source cursors take the same steps through first return.
+The tree includes every ready choice at each switch and can include
+orders that no single seed produces. Every path must fit the bound.
+An unfinished path, missing answer, fault or deadlock rejects the tree.
+
+[The typed case](../formal/lean/audit/S1/WindowsScheduleCombined.lean)
+checks a caller that yields once between accepting a new handle
+and joining. Typed execution supplies both streams. Every prefix
+extends to an execution with the checked result. The fourth task
+selection fixes the order of completion and reservation in the
+required Windows list projection. Both orders and the refusal
+arm must satisfy the caller's original nonempty postconditions.
+
+[The probe](../formal/lean/audit/S1/WindowsScheduleProbe.lean) checks
+the generated goal packet and a 45-step execution on the original
+Codec bytes. Adding a caller with a yield leaves that caller outside
+the projected task rule. Its nonempty clauses are checked on
+five Codec inputs, including the last nonwrapping and first wrapping
+addition of 17 to a U16. Ten seeded executions agreed with the
+two orders. Fifteen changes to the fallback or bounds failed.
+A detached worker signals twice. With seed 0 the permits coalesce
+and the caller deadlocks. With seed 2 the first signal wakes the
+caller and the second leaves a permit. Exploration refused the
+program and accepted both orders after a deadline was added to
+the second wait. Removing any of four selected conclusions failed
+the audit. General concurrent bodies, arbitrary allocation
+oracles, callbacks and native OS behavior remain open.
 
 Reproduce the proof using the task allowances command above. For the
 plan and rejection controls, run the following from the repository root
@@ -45989,18 +46019,18 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 6,968 bytes. The old 4,096-byte argument
+The full list of roots was 7,012 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,401 files across 814 layers,
+schedules and file contents for all 4,420 files across 814 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The kernel replay checked 48,316 theorem declarations in 3,091 modules.
-The audit lists 8,855 targets and 8,852 distinct names. The earlier
+The kernel replay checked 48,506 theorem declarations in 3,110 modules.
+The audit lists 8,886 targets and 8,883 distinct names. The earlier
 list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768

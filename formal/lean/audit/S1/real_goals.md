@@ -6368,6 +6368,45 @@ derives the expected result and the cooperative handle from the
 checked invocation. It permits other Windows list changes around
 the join. It still requires the cooperative blocking path.
 
+[Exhaustive exploration](WindowsScheduleTree.lean) handles a choice
+of runnable tasks. Each task has its own answers, with no prescribed
+interleaving. The [one-step inclusion](WindowsScheduleTick.lean)
+forgets only the scheduler seed. It preserves the actual stacks,
+queues, clocks, locks, cells and result history. Induction on fuel
+puts every concrete run in a successful tree. Different decisions
+in the tree may require incompatible seeds. A refusal can therefore
+be conservative. [Single-step realizability](WindowsScheduleChoices.lean)
+for at most two ready tasks makes no claim about whole paths.
+
+[Universal coverage](WindowsScheduleUniversal.lean) uses the same
+task order and answers on the machine and source cursors, including
+the registry invariant at each live cut. For a fixed seed and
+per-task streams, [prefix determinism](WindowsScheduleDeterministic.lean)
+identifies the unconsumed inputs and remaining execution at every
+cut. No suffix changes the terminal state.
+
+[The yielding caller](WindowsScheduleTyped.lean) spawns at entry,
+switches on the optional handle and yields once before joining.
+[The grant check](WindowsScheduleJoin.lean) constructs both streams
+from the typed executions and checks every leaf against their
+results. The fourth task selection distinguishes a worker finishing
+first from a caller reserving first. [The copy proof](WindowsSchedulePrefix.lean)
+uses that order and the actual worker result, conditional on the
+Windows list history having the corresponding projection.
+[The combined check](WindowsScheduleCombined.lean) requires the
+same caller clauses on launch refusal. [The packet theorem](WindowsSchedulePacket.lean)
+identifies program and entry when the Windows goal check and the
+raw scheduler accept the same bytes. The original Codec entry
+passes both checks with a 45-tick execution. The typed entry with
+a yield is a separate example. Its nonempty postconditions are
+outside the current projected task rule, which requires an empty
+list. The model check accepts those clauses and the task scan
+identifies entry 13 as the one outstanding body.
+
+The general task theorem still needs a derivation of the inputs for
+arbitrary concurrent bodies, including allocation choices and effects.
+The cooperative model does not establish native OS scheduling.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition
