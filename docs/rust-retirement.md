@@ -258,6 +258,89 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 28 now.
 | `reqwest` | `matrix.py` | [run.sh](../libraries/reqwest/conformance/run.sh) with a [Makoto server](../libraries/reqwest/conformance/peer) and the name reference of `tokio`. Two TLS cases can fail because of the library, see its [notes](../libraries/reqwest/NOTES.md) | `node_server.js` and `python_server.py`, because they are HTTP servers that share no code with Makoto |
 | `actix_web` | `soak.py`, `memory.py` | [drive.sh](../libraries/actix_web/conformance/drive.sh), [soak.sh](../libraries/actix_web/conformance/soak.sh) and [memory.sh](../libraries/actix_web/conformance/memory.sh) with a [Makoto client](../libraries/actix_web/conformance/peer) | `drive.py`, because `scripts/check-services-frameworks.py` runs it |
 
+### Test tools in the separate library repositories
+
+64 libraries have their own repositories. 56 of them have a prepared
+revision on the local branch `feature/makoto-conformance`, and 46 of these
+have no Python, Rust, C or JavaScript file left. Together they had 211
+such files and have 71 now. None of the branches has been pushed, so
+[the source list](../libraries/sources.toml) still names the pinned
+revisions. `BIN=TOOLS sh conformance/test.sh` in a clone runs its tests in
+both builds. The digest covers the files that the source list covers.
+
+| Library | Pinned | Prepared | Source digest | Files before | Files now |
+| --- | --- | --- | --- | --- | --- |
+| `aead` | `7457ead623ea` | `95da40775c960cb0cc29ee23d8aed94616d97e98` | `e5e1026a55a16f5280555b60b13294e7339042017d44753e71b4cea7cf1e719e` | 2 | 0 |
+| `aes` | `6490b90d040a` | `4ef0e20978e28ea25d140295c9e9ddc65f3c8fe9` | `6115c72ac3abaf82c11c5d0e78c9d113874348c8d6c6daeef224fbbb57450640` | 3 | 0 |
+| `argon2` | `aae8e0433e61` | `7a8d167b50e1ace2be5af1cf7204e464266f9d10` | `a09fcdc55e049cc6e156289581f1b8a6a62ff5ac20f3ef28428ab5f456af1c95` | 2 | 0 |
+| `arrayvec` | `c0cf41c47af8` | `931b0cde121ef9782f42452007fee9008abc796e` | `00ba55f6aae688dd4bb4b4edc869ae8bcb94d0a028bddf255d2e6fd599d84ca5` | 2 | 0 |
+| `bech32` | `c5c98a8bd3be` | `f95d01d25728df29cd248241db50e6a0c67dbb28` | `0b50d2edd69e421b816a74ad26075a93de085922a5aa98763a28a93ae6460bcc` | 2 | 0 |
+| `blake2` | `91dae1ceb9eb` | `5a17a5f6df7189d50c161a332b6fa557e338e681` | `cb68f81c2965dc281a9cb72c9566f6b74e29a341b84481261125d841536a6054` | 3 | 0 |
+| `blake3` | `9dc253074ee9` | `31d9de2852ad007fc9cf619a76b6f31acf63cc8e` | `98c42fca407f574b02c4e44c2b535759213ce294bf6a575296f665760e92ef11` | 1 | 0 |
+| `blst` | `de7eccb78935` | `b06b831c2615c1d4d287ecbdc17a4ea0d1416905` | `139774b7554aa98cb69890e0b036151ad1a2941624b9ef69b8784114ffb3ead6` | 6 | 0 |
+| `byteorder` | `52915e391c47` | `133efe40c983bac436ae9935f0d505358ca63e4c` | `42168f2f141135eb6b7039689b95b63189959a9f2d98202c08f38f73590a5e45` | 2 | 0 |
+| `bytes` | `038756b7f9a8` | `cc0137fae4d1cede15317296ce8be3fb8b702649` | `b1dd04f6b964127563907aa51ec13254c8475f9e9aa42f0aa84495e301099112` | 2 | 0 |
+| `chacha20poly1305` | `99f1495aa771` | `2b18af984b1f2f9aa8a5009d4a5cd7659b4ce4dd` | `ec686721d563e7b27c553ae539d1fbc178df5067fb316662904203c3e440e0d7` | 2 | 0 |
+| `crc32fast` | `cc1b6f6d453a` | `a5dbd7287e8077ffcc4ca1c79eb8504f4f8e8060` | `bfea0a36969cd2273ef218cdd1af9f5e7219eeef83bc46a9b2ca7118176f44ba` | 1 | 0 |
+| `ctr` | `db770c24ce4b` | `8651ccc1282d97bb6aa95d2867373bb03adecad6` | `588b8ef5ea72cfea9b6532558131f4b7b775d0297cc23492ed3038efc51db008` | 2 | 0 |
+| `curve25519_dalek` | `b7944432f5f2` | `cf537b8472eab1ce971fd5513ccb1ea4d1ddf0f3` | `039eedd11da41762ddc827afa83f6ec9f8d525985bcba0aed2c10b41e63f72ae` | 2 | 0 |
+| `ed25519_dalek` | `d5cae5b3e84e` | `861707ff0c32599efe190fba4be663d9a2803f1d` | `65c07f647503c3a2df80aeffa2ef568936a0707fdce07da43e73e40c911c11bd` | 3 | 0 |
+| `getrandom` | `6cb3e6c941fb` | `387f10caca6b9082051754672703464989871e1f` | `d3745fb4447a4ae8db3e57b3cf49dc9683762a593269da2a9e287f0f1ac0aeac` | 2 | 0 |
+| `ghash` | `5b90d65ba819` | `7d3f13c558003867ef6ea1ca16bab7f61a8e31bd` | `b9a6db97e160c195733d94e731baef2edb12826a6ce3b4ce8ca52e2058078203` | 2 | 0 |
+| `hkdf` | `972ba59ee693` | `2a56ebe8bc796035d134792dd0e22ac895b1d2ba` | `fb3486fc68266ff8fe58293ab590171c87a02115e95611a44cacf758642d87c6` | 3 | 1 |
+| `http` | `59d2e8db5264` | `87fd35fa441b94f28b48eb822ba046921de06adf` | `44cd1b88c458390efbebec9416566704abb2fec6de4fe756d186dfcd04e5f032` | 2 | 0 |
+| `httparse` | `89dcbbd1408c` | `d1408e9e09d46a064e14408c6cc1e45b24846ff2` | `76ab8e6114898c9feac5f8d8010fe3675b3b9a5ddff169d53db9ed605ff9594d` | 2 | 0 |
+| `iroha` | `62c1fccb4b31` | `9522ce7747e68c6a1b22c7095d9eb1a2042afa68` | `f6886920236b38045f4e7778dad80a880af98dfcb3b8a6710d05d6a2363f30dd` | 11 | 7 |
+| `iroha_core` | `49a74f25f541` | `7779dc63a707bf5bac3d72659c7ca58b6518b583` | `86ec94d77c8afe3819c8a8632dbca0579d71f0e791b9dbd9cf5b3fa373b40cb7` | 13 | 12 |
+| `iroha_core_zk` | `b139abef8621` | `cb5fabfad1f73174d7ff1355b393a57e7c89ac86` | `aa1179db472351967e6580d92fecdcaa0678f6e04b937a41dc053baebeb124c2` | 8 | 4 |
+| `iroha_crypto` | `eef050f550bc` | `747e83b946b320f40166e080ea1b23d25175f0e2` | `812f6557c350303c4673f2068489333e625393ccbb8bf7fde2912f7c7285ebe9` | 1 | 0 |
+| `iroha_data_model` | `69569bce2507` | `df5fafe4a0e7e6891ff1f1828c97a7648fdbc6eb` | `a3ed0dbf93eff9cc78bfc3d86142c667af86a4af44ba6f2d001009013ba7dfdf` | 22 | 14 |
+| `iroha_model_base` | `4db828e0e35d` | `d2b2f46449eedad5753ed0dad83f5b4c9c29bbea` | `81ac919fe71a62d424a7118c74bd0dc6ae3d537db2b50e0cf80729ae594e2b6f` | 1 | 0 |
+| `iroha_observer_store` | `8b35c2796527` | `67652e5dc8776310cebca6746cc76eade3d9635d` | `797bc78fd1f553ae73d1afe4e0c1a75c6b42b7ab13034e2311bf52d85713c461` | 1 | 0 |
+| `iroha_p2p` | `9ff0affd9383` | `06aebc3eabe2570f17af4cfaf66d6976bbbe3c7c` | `2b475b36f9f79234f37c105036119534b72c045ba58d0e7b4c33eac4a5e930d6` | 9 | 8 |
+| `iroha_pasta` | `069c193bf60f` | `19a8ce149143d8be600319c8f44ddeb805b63fb5` | `75ccbfd772d96292fd74fe012d212510b23d1437d59be51baef37fb2ff8c748c` | 10 | 1 |
+| `iroha_plonk` | `d8d66544ff85` | `ae1695165964ebfd2f7fcca391e1f40074177740` | `0e09f9ae396902b813a33a8cb0000e00c2a3418efcc0a33ba85128467d4d5b68` | 24 | 18 |
+| `iroha_primitives` | `52962806e3c5` | `f7a914cc890b6ff72c32bb9cf8073fce52313c77` | `e18a76221cfdce66c99b83675cdb9d94d323a261f4412afb391a0f88b4bf2f2a` | 6 | 0 |
+| `iroha_sccp` | `95ebfee08f4f` | `a2580ab5df01790834db73d470e2b02808476aa1` | `15dfd254c9cd46019cfe326bfdf870331962813252cd25538d6ef21695d3c2af` | 2 | 0 |
+| `iroha_sumeragi` | `dcf26a7b9d23` | `923b70cb61ec91fed1eafea18b888daff7ce3300` | `9d2f240bf3fd201e899bc3cf1f7171a7fee48a538282fbfda6bf57e69f61c8ca` | 6 | 4 |
+| `iroha_version` | `5a44f0fe3649` | `bb7f4bb61b991c225acccb676b4c780a23a9d2be` | `17aec757378088042c9043db93cf166ff2ea057730f63dfbb39695e771586f64` | 2 | 0 |
+| `itoa` | `f78e1c94e61d` | `d4e0a1fe05fe920c375cdaaca813f31bec26de43` | `5fbfeb397b3f0169d0df8cb9f50f939ffb515031931301c8d3d9d9ccae7d2d27` | 3 | 0 |
+| `k256` | `602db58eb082` | `32dea6706beb5da2bd5758507e53dbbbdcb468ba` | `f3af949819e93f30176f33cba1d5f20135aff656c4ce1fb87b3b78f97fc51fcf` | 2 | 0 |
+| `kaigi_zk` | `c2aca7665137` | `15bf0470362c307c780db6d87775f0c7eeab7c7d` | `d6fb327ea74c5c1cde113d39ee62bdfd1c95ecff609678bf3ea6f76f3ce1c9d1` | 2 | 0 |
+| `memchr` | `edab2a23b079` | `83897229747bd5c8f056a380a2566c94b31488a1` | `12b236075114db05f4bb5755c316f7fc040911c3a077296b9f103737c8ec081e` | 2 | 0 |
+| `ml_dsa` | `fc91fa909b72` | `96da2506403471640b7b264da392125ac4f06a23` | `d17b0ff8f95419e6744cf841c218dc88637524db6b12cf5bd345f0e8e47c6564` | 5 | 0 |
+| `ml_kem` | `86fe2ef7c1cd` | `e363814599363600a26ae3002d65d6fdba8cff5e` | `edf624321c12e249cb30d954423ae7f5dce43e07f2ff2299b89109d55573b2de` | 2 | 0 |
+| `module_lattice` | `f1cbe1b8a09a` | `08ea6fd564f0b9c958b4e4e52959c0a409a9a70c` | `42ae4050e56687f4b051eb62500f0b1b4081b10e6ac435db56d53d12853ed53c` | 2 | 0 |
+| `num_bigint` | `bf3a43b3e4be` | `2c431a84eb302c49b0936dfe5e09094d9338e2ee` | `d67bfd568281752b1da0a7c491d2c2ce977b09018b1021516acd979dad1096d7` | 2 | 0 |
+| `percent_encoding` | `3627e0279353` | `b1017057dd747aa2adf1516fc3eb8a8285826903` | `b438e9f6aa9e7944c5d2d9f2b0e537715df82aae0648f0d7780fd8c8b8d65988` | 3 | 0 |
+| `polyval` | `ee54ce711e57` | `4d2439fa9fd4fc281855e093c79bf23c88212af5` | `76f9e7212147c8b1dbaf8bcb7e7bd1ca373a9bff9d83756e9dd550f9484bcc45` | 2 | 0 |
+| `sha1` | `77b747198fd6` | `1a31f6f53f37d85261fcd6e9c4678d451caca2ea` | `b0be5dfd832418c78483fea46edaf3be4b7135b064d9d545092e95380a304fe4` | 3 | 0 |
+| `sm2` | `57a6a416e6f2` | `56ef99013bdf156c1bf3400a9c2fbd853732b0ba` | `eeea5e7053028d7cbed3ddf1396f05823d3bf8c9ce84f3c0531cce8b568d1c37` | 2 | 0 |
+| `sm3` | `ec0bc2ccfcf5` | `81a1845376ee8752d3fd097c1f7d4e1ca73c7ae5` | `cdac68dd9081eee165d2e3230b8dc96ac1d7cbae2c999102fddab9846e9cdc76` | 2 | 0 |
+| `sm4` | `361f6a25b63c` | `e6d6a8b04f1474f2bf44f70ca3ee12666214e672` | `6dcd23148867fd32faafaa68a8f01989b6b531c3f660d27305641e715cb2b5aa` | 2 | 0 |
+| `soranet_pq` | `622db0c3afac` | `40f60775232f227212b7564556e1a79dafaa290b` | `908450406e89620ef8f71216418958eec9d95f477e0d921d5b20c3b051825b5b` | 2 | 0 |
+| `subtle` | `74d5591c9c66` | `a84d391ebc7da69d6b6c68747e34f7489c3b617e` | `25f446c079dbfc5719ee4e35b95a289cf8e0967a2f54b15915c9c06b2b344fe6` | 2 | 0 |
+| `tempfile` | `eaeb9e0a9c17` | `adb976c166cbd0ce7b8f403157e3ec5f1ef1404e` | `15e73c031366608a79b695512a26dc83da17c08fa3e35d971d41f52afe433082` | 2 | 0 |
+| `toml` | `7748600f490b` | `f6a93b96501f04a0ab241b505c583fba3cb39288` | `c16b5cb7d9ae3d3ef63c2e0570e8437c811ceb39a98ac56968c5c23b0de84fec` | 2 | 2 |
+| `tungstenite` | `2f8378e83fbe` | `3285f86329e6cc1d4cdab89892a5b5b0fc6d616c` | `5f125c9a65329a271209b1ebe28f8e13de7c691680c1545b49bc23b404c33778` | 1 | 0 |
+| `unicode_ident` | `16958b9a71ae` | `e76db60355682d6cf32da143963ef4c313e91b12` | `23748b50d403905198bac077433d542818bf9ab544df5911b5d003e5a1f1d097` | 2 | 0 |
+| `x25519_dalek` | `ce320e098e18` | `864e35bc1c7ac1255c5610890dfb5cc5fd311d33` | `666fbb406c1a91b1f2833aa256ae12c96ff2554aef27908aaf6f00f2437e3f22` | 2 | 0 |
+| `zeroize` | `b6d35250ff01` | `ce3f1819473852d592e2366d4e107a1caaa53ca0` | `eb2b70c5a4ff4e351f3b45f2931337cb7f77176c40013cd355384d7b1837ca34` | 2 | 0 |
+
+The remaining files have these reasons:
+
+- `toml`, `iroha`, `iroha_core`, `iroha_core_zk`, `iroha_data_model`,
+  `iroha_p2p`, `iroha_plonk` and `iroha_sumeragi` compare some cases with
+  Iroha's or a crate's Rust code. Their expected results have to be recorded
+  in one run of that code before the tools can go.
+- `iroha_config`, `iroha_config_base`, `iroha_executor_data_model`,
+  `iroha_genesis`, `iroha_torii_shared`, `ivm`, `ivm_abi` and
+  `ivm_artifact_admission` have no prepared revision for the same reason.
+- `hkdf` keeps `lengths.py` for HKDF-SHA3-512, because that module exists only
+  in the [port patch](../libraries/patches/hkdf-972ba59e-port.patch).
+- `iroha_pasta` keeps `tools/vesta.c`, the source of the WebAssembly generator
+  that its manifest pins. No Makoto tool writes WebAssembly.
+
 ## Python tools in formal verification
 
 No Python file remains under `formal/`. The Core, ARM64, Arm model, S1 and
