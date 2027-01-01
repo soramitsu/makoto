@@ -146,6 +146,15 @@ sed '3d' scheduled >bad
 reject probe task-levels WindowsScheduleProbe bad
 sed 's/15 bad/14 bad/' scheduled >bad
 reject probe task-levels WindowsScheduleProbe bad
+printf '%s\n' 'Four grant pairs, nine orders and 64 seeded replays matched logs, IDs and results.' \
+    'Rejected short fuel, a skipped retry ID, an incomplete refusal and two wrong script tags.' \
+    'Matched 64 shifted oracle windows on the source cursor. Rejected two incomplete sets of seeds.' >draws
+"$bin" probe task-levels WindowsOracleProbe draws >result
+test "$(cat result)" = ok
+sed '3d' draws >bad
+reject probe task-levels WindowsOracleProbe bad
+sed 's/nine orders/eight orders/' draws >bad
+reject probe task-levels WindowsOracleProbe bad
 printf '%s\n' 'Ten interleaved joins returned the checked Codec value. Rejected 40 changed histories.' \
     'Both launch outcomes met two shared postconditions at five inputs. Rejected five success-only claims and two fuel cuts.' \
     'Windows checked five joined invocations and refused zero scan depth and a missing spawn target.' \

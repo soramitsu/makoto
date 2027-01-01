@@ -468,7 +468,17 @@ typed execution supplies both input streams. The caller can run
 again immediately or the worker can finish first. The caller's
 original postconditions must hold in either order and on launch
 failure. This covers one invocation within the checked bounds.
-General concurrent programs, native memory and OS wakeups remain open.
+
+[Repeated launches](../formal/lean/audit/S1/WindowsOracleUniversal.lean)
+can take a different allocation decision at every spawn. The checker
+tries both decisions, including a positive decision at the live task
+limit. The caller follows the handle it receives. A retry after a
+refusal can still receive ID 2. For supplied operands, a successful
+check covers every starting allocation index and cooperative seed.
+[Exact observations](../formal/lean/audit/S1/WindowsOracleExact.lean)
+also require a concrete seed reproducing each reported observation.
+The remaining work includes deriving the operands for arbitrary
+bodies, other allocation operations, native memory and OS wakeups.
 
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every

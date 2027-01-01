@@ -6407,6 +6407,33 @@ The general task theorem still needs a derivation of the inputs for
 arbitrary concurrent bodies, including allocation choices and effects.
 The cooperative model does not establish native OS scheduling.
 
+[Branching scripts](WindowsOracleScript.lean) specify an answer at
+an ordinary instruction and two continuations at a spawn. A missing
+frame, missing input or wrong instruction kind gives no choice and
+[rejects the tree](WindowsOracleChecked.lean). A grant advances the
+task counter. A denial, including a positive draw at the live task
+limit, selects the [refusal continuation](WindowsOracleCapacity.lean).
+Only the running task advances its script.
+
+[Concrete replay](WindowsOraclePlay.lean) shares one allocation
+cursor across tasks. The number of bits read equals the number
+of spawn instructions reached. Moving the consumed bits to another
+offset and changing all other bits leaves the terminal state, task
+order and remaining scripts unchanged. [Every concrete prefix](WindowsOraclePrefix.lean)
+of a successful tree extends to a return under every future oracle,
+within the remaining step bound. [The source cursor](WindowsOracleReplay.lean)
+replays those decisions and records the same bits. Both interpreters
+have checked frames at every live cut.
+
+[Exact membership](WindowsOracleExact.lean) checks the reverse
+inclusion for a chosen observation of the seed-free leaf. For each
+reported value a supplied seed must reproduce it with the allocation
+bits read from that leaf. Only witnesses need come from this finite
+set. Coverage quantifies over all seeds. A Boolean condition holds
+on all the reported values exactly when it holds on every concrete
+return. This concerns the supplied operands. It leaves their
+derivation from arbitrary typed bodies open.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition

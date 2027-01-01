@@ -46005,6 +46005,28 @@ the second wait. Removing any of four selected conclusions failed
 the audit. General concurrent bodies, arbitrary allocation
 oracles, callbacks and native OS behavior remain open.
 
+[Spawn allocation](../formal/lean/audit/S1/WindowsOracleUniversal.lean)
+now admits any number of launches within the checked budget. A
+single oracle supplies the decisions across all tasks, starting
+at an arbitrary index. Each reached spawn reads one bit. At the
+live task limit, even a positive draw follows the refusal path.
+[The exact check](../formal/lean/audit/S1/WindowsOracleExact.lean)
+requires a seed that reproduces every reported observation.
+This removes spurious results from an accepted set even when
+choices across several switches are correlated.
+
+[Two consecutive launches](../formal/lean/audit/S1/WindowsOracleProbe.lean)
+give four allocation pairs and nine task orders. All 64 concrete
+machine runs matched the source replay after moving the two bits
+from index 7 to 13 and changing the other bits. Both incomplete
+seed sets failed. The probe also rejects a skipped task ID,
+a missing refusal path, two instruction mismatches and a short
+budget. The local capacity check grants a positive draw with 4,094
+other live tasks and refuses it with 4,095. A negative draw fails
+in both cases. The scripts supply the worker values and arithmetic
+result. General operand correctness, allocation outside task creation
+and native execution remain open.
+
 Reproduce the proof using the task allowances command above. For the
 plan and rejection controls, run the following from the repository root
 with the self-hosted package driver.
@@ -46019,18 +46041,18 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 7,012 bytes. The old 4,096-byte argument
+The full list of roots was 7,031 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,420 files across 814 layers,
+schedules and file contents for all 4,430 files across 814 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The kernel replay checked 48,506 theorem declarations in 3,110 modules.
-The audit lists 8,886 targets and 8,883 distinct names. The earlier
+The kernel replay checked 48,608 theorem declarations in 3,120 modules.
+The audit lists 8,907 targets and 8,904 distinct names. The earlier
 list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
