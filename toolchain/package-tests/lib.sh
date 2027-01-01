@@ -13,7 +13,10 @@
 # The time that Lean gets for one goal. A host with much other work needs more
 # than the 120 seconds, and a stop by the clock says nothing about the goal.
 export SANIWA_PRODUCER_SECONDS="${SANIWA_PRODUCER_SECONDS:-1800}"
-makotoc=${tool%kamotsu}makotoc
+case "$tool" in
+    *.exe) makotoc=${tool%/*}/makotoc.exe ;;
+    *) makotoc=${tool%/*}/makotoc ;;
+esac
 fixtures=$here/fixtures
 
 # A note is one line of the index, whatever it quotes.
@@ -46,7 +49,13 @@ make_kept() { # NAME COMMAND ...
     done
     echo $$ > "$keep/$want.lock/owner"
     status=0
-    [ -e "$keep/$want" ] || (cd "$root" && OPTIMIZE=${OPTIMIZE:--O1} "$@") > "$log/make" 2>&1 || status=$?
+    [ -e "$keep/$want" ] || (
+        cd "$root" || exit 1
+        case $(uname -s) in
+            MINGW*|MSYS*|CYGWIN*) export CC="${CC:-$root/toolchain/host/windows/cc}" ;;
+        esac
+        OPTIMIZE=${OPTIMIZE:--O1} "$@"
+    ) > "$log/make" 2>&1 || status=$?
     rm -rf "$keep/$want.lock"
     [ "$status" = 0 ] || { cat "$log/make" >&2; echo "$0: cannot build $want" >&2; exit 1; }
 }
