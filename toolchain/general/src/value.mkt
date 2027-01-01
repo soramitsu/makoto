@@ -1,0 +1,215 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+use agree::type_of;
+use agree::give;
+
+// The types of names, literals and constructors.
+
+// A variable in a value position. A ghost has no value at run time, and
+// inside `old` only parameters and logical variables have a meaning.
+fn variable(m: &mut [usize], n: usize, found: usize) {
+    let here: usize = mode::of(&m, n);
+    if !tree::has(here, mode::SPEC) && local::has(&m, found, local::GHOST) { blame(&mut m, faults::GHOST, n); }
+    if tree::has(here, mode::INSIDE_OLD) && !local::has(&m, found, local::PARAMETER | local::LOGICAL) { blame(&mut m, faults::CONTEXT, n); }
+    let part1: usize = get(&m, found, local::TYPE);
+    put(&mut m, n, tree::TYPE, part1);
+}
+
+fn constant(m: &mut [usize], n: usize, item: usize) {
+    let t: usize = get(&m, item, names::TYPE);
+    let part1: usize = types::base(&m, t);
+    put(&mut m, n, tree::TYPE, part1);
+}
+
+pub fn name(m: &mut Vec<usize>, n: usize) {
+    let part1: usize = tree::first(&m, n);
+    let given: usize = resolve::of(&mut m, part1, true, 4096);
+    let sort: usize = meaning::of(&mut m, n);
+    let target: usize = global(&m, arena::TARGET);
+    let through: usize = global(&m, arena::TARGET_TYPE);
+    put(&mut m, n, tree::SORT, sort);
+    put(&mut m, n, tree::D, target);
+    if given != 0 && sort != meaning::VARIANT { blame(&mut m, faults::COUNT, n); }
+    if sort == meaning::LOCAL { variable(&mut m, n, target); return; }
+    if sort == meaning::CONSTANT { constant(&mut m, n, target); return; }
+    if sort == meaning::SIZE { give(&mut m, n, types::USIZE); return; }
+    if sort == meaning::LIMIT { put(&mut m, n, tree::TYPE, through); return; }
+    if sort == meaning::VARIANT {
+        if tree::first(&m, target) != 0 || get(&m, target, tree::A) != 0 { blame(&mut m, faults::COUNT, n); }
+        let part2: usize = call::owner(&m, target);
+        let t: usize = call::whole(&mut m, part2, through, given, n);
+        expect::guide(&mut m, n, t);
+        put(&mut m, n, tree::TYPE, t);
+        return;
+    }
+    if sort != 0 { blame(&mut m, if sort == meaning::FUNCTION { faults::UNSUPPORTED } else { faults::KIND }, n); }
+}
+
+// A function that a proof hint names. It is no value.
+pub fn hint(m: &mut Vec<usize>, n: usize) {
+    let sort: usize = meaning::of(&mut m, n);
+    let target: usize = global(&m, arena::TARGET);
+    if sort != meaning::FUNCTION || get(&m, target, names::KIND) == tree::FN { blame(&mut m, faults::KIND, n); }
+    put(&mut m, n, tree::SORT, sort);
+    put(&mut m, n, tree::D, target);
+    give(&mut m, n, types::UNIT);
+}
+
+pub fn literal(m: &mut Vec<usize>, n: usize, kind: usize) {
+    let token: usize = get(&m, n, tree::A);
+    let record: usize = get(&m, token, scanner::NAME);
+    if kind == tree::BOOL { give(&mut m, n, types::BOOL); return; }
+    if kind == tree::UNIT { give(&mut m, n, types::UNIT); return; }
+    if kind == tree::FLOAT {
+        if mode::logic(&m, n) { blame(&mut m, faults::CONTEXT, n); }
+        give(&mut m, n, types::F64);
+        return;
+    }
+    if kind == tree::STRING { give(&mut m, n, types::STR); return; }
+    if kind == tree::BYTES {
+        let byte: usize = types::scalar(&mut m, types::U8);
+        let size: usize = types::make(&mut m, types::SIZE, record, 0);
+        let t: usize = types::make(&mut m, types::ARRAY, byte, size);
+        put(&mut m, n, tree::TYPE, t);
+        return;
+    }
+    let suffix: usize = get(&m, record, literal::SUFFIX);
+    if suffix != 0 { give(&mut m, n, suffix); return; }
+    let open: usize = agree::number(&mut m, n);
+    put(&mut m, n, tree::TYPE, open);
+}
+
+// The record that braces build: a structure, or a variant with named fields.
+// The node keeps its type, and in D the first declared member.
+pub fn constructor(m: &mut Vec<usize>, n: usize, up: usize) {
+    let part1: usize = tree::first(&m, n);
+    let given: usize = resolve::of(&mut m, part1, true, 4096);
+    let sort: usize = meaning::of(&mut m, n);
+    let target: usize = global(&m, arena::TARGET);
+    let through: usize = global(&m, arena::TARGET_TYPE);
+    if sort != meaning::RECORD && sort != meaning::VARIANT { blame(&mut m, faults::KIND, n); return; }
+    let mut item: usize = target;
+    let mut first: usize = tree::second(&m, get(&m, target, names::NODE));
+    if sort == meaning::VARIANT {
+        item = call::owner(&m, target);
+        first = tree::first(&m, target);
+        if get(&m, target, tree::A) != 2 { blame(&mut m, faults::KIND, n); }
+    }
+    let t: usize = call::whole(&mut m, item, through, given, n);
+    put(&mut m, n, tree::SORT, sort);
+    put(&mut m, n, tree::D, target);
+    expect::guide(&mut m, up, t);
+    put(&mut m, up, tree::TYPE, t);
+    put(&mut m, up, tree::D, first);
+}
+
+// The fields of a record, once all of their values have types.
+pub fn record(m: &mut Vec<usize>, n: usize) {
+    let t: usize = type_of(&m, n);
+    let item: usize = types::first(&m, t);
+    let structure: bool = get(&m, item, names::KIND) == tree::STRUCT;
+    let part1: usize = types::second(&m, t);
+    let pairs: usize = scope::bindings(&mut m, item, part1);
+    let mut field: usize = tree::second(&m, n);
+    let mut declared: usize = get(&m, n, tree::D);
+    let mut fuel: usize = 65536;
+    while field != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let found: usize = place::member(&m, get(&m, n, tree::D), get(&m, field, tree::A));
+        if found == 0 { blame(&mut m, faults::NEEDS_FIELDS, field); return; }
+        if structure && !place::visible(&m, item, found) { blame(&mut m, faults::PRIVATE, field); }
+        // Each member remembers the last record that has set it.
+        if get(&m, found, tree::INFO) == n { blame(&mut m, faults::MEMBERS, field); }
+        put(&mut m, found, tree::INFO, n);
+        put(&mut m, field, tree::INFO, found);
+        let part2: usize = facts::member_type(&m, found);
+        let wanted: usize = types::substitute(&mut m, part2, pairs, 4096);
+        let part3: usize = tree::first(&m, field);
+        agree::want(&mut m, part3, wanted);
+        field = tree::next(&m, field);
+    }
+    fuel = 65536;
+    while declared != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, declared, tree::INFO) != n { blame(&mut m, faults::MEMBERS, n); }
+        declared = tree::next(&m, declared);
+    }
+}
+
+pub fn tuple(m: &mut Vec<usize>, n: usize) {
+    let mut child: usize = tree::first(&m, n);
+    let wanted: usize = types::base(&m, get(&m, n, tree::WANT));
+    let mut parts: usize = 0;
+    if get(&m, wanted, types::TAG) == types::TUPLE { parts = get(&m, wanted, types::A); }
+    let mut turned: usize = 0;
+    let mut fuel: usize = 65536;
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut t: usize = get(&m, parts, types::A);
+        if t == 0 { t = type_of(&m, child); }
+        else { agree::want(&mut m, child, t); }
+        turned = types::make(&mut m, types::CONS, t, turned);
+        parts = get(&m, parts, types::B);
+        child = tree::next(&m, child);
+    }
+    let list: usize = types::reverse(&mut m, turned);
+    let t: usize = types::make(&mut m, types::TUPLE, list, 0);
+    put(&mut m, n, tree::TYPE, t);
+}
+
+pub fn array(m: &mut Vec<usize>, n: usize, kind: usize) {
+    let mut child: usize = tree::first(&m, n);
+    let mut part: usize = place::elements(&m, get(&m, n, tree::WANT));
+    if part == 0 { part = agree::unknown(&mut m, n); }
+    let mut size: usize = 0;
+    if kind == tree::REPEAT {
+        agree::want(&mut m, child, part);
+        let part1: usize = tree::next(&m, child);
+        size = constant::size(&mut m, part1);
+    } else {
+        let count: usize = tree::child_count(&m, n);
+        let mut fuel: usize = m.len();
+        if count > 65535 { blame(&mut m, faults::RANGE, n); }
+        while child != 0 && fuel > 0
+            decreases fuel
+        {
+            fuel = fuel - 1;
+            agree::want(&mut m, child, part);
+            child = tree::next(&m, child);
+        }
+        size = types::make(&mut m, types::SIZE, count, 0);
+    }
+    let t: usize = types::make(&mut m, types::ARRAY, part, size);
+    put(&mut m, n, tree::TYPE, t);
+}
+
+// `e?` in a function with a result of the same shape. Errors have one type.
+pub fn attempt(m: &mut Vec<usize>, n: usize) {
+    let given: usize = types::base(&m, type_of(&m, tree::first(&m, n)));
+    let function: usize = global(&m, arena::FUNCTION);
+    let outcome: usize = types::base(&m, get(&m, function, names::RETURNS));
+    let core: usize = scanner::word_name(&m, words::CORE);
+    let option: usize = names::find(&m, core, scanner::word_name(&m, words::OPTION));
+    let either: usize = names::find(&m, core, scanner::word_name(&m, words::RESULT_TYPE));
+    let item: usize = get(&m, given, types::A);
+    let args: usize = get(&m, given, types::B);
+    if mode::of(&m, n) != 0 { blame(&mut m, faults::CONTEXT, n); return; }
+    if get(&m, given, types::TAG) != types::DATA || get(&m, outcome, types::TAG) != types::DATA { blame(&mut m, faults::MISMATCH, n); return; }
+    if item != get(&m, outcome, types::A) || (item != option && item != either) { blame(&mut m, faults::MISMATCH, n); return; }
+    if item == either {
+        let mine: usize = place::nth(&m, args, 1);
+        let theirs: usize = place::nth(&m, get(&m, outcome, types::B), 1);
+        let fine: bool = types::unify(&mut m, mine, theirs, 4096);
+        if !fine { blame(&mut m, faults::MISMATCH, n); }
+    }
+    let part1: usize = get(&m, args, types::A);
+    put(&mut m, n, tree::TYPE, part1);
+}

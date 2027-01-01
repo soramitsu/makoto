@@ -1,0 +1,151 @@
+use arena::get;
+use arena::put;
+
+// What the compiler has to know about a type: whether it is Copy, whether a
+// value owns storage, and which special types occur in it. The answers about
+// values follow the fields of records and are kept in the type's record.
+
+// The parts of a type as it is written, without the fields of records.
+pub fn written(m: &[usize], t: usize, fuel: usize) -> usize {
+    if fuel == 0 || t == 0 { return 0; }
+    let at: usize = types::resolve(&m, t);
+    let tag: usize = get(&m, at, types::TAG);
+    if tag == types::PARAM || tag == types::VAR { return types::OPEN; }
+    if tag == types::INT || tag == types::NAT { return types::GHOST; }
+    if tag == types::STR { return types::UNSIZED; }
+    if tag < types::CONS || tag == types::SIZE { return 0; }
+    let mut found: usize = 0;
+    if tag == types::SEQ { found = types::GHOST; }
+    if tag == types::REF || tag == types::SLICE { found = types::UNSIZED; }
+    if tag != types::DATA && tag != types::REFINED {
+        let left: usize = written(&m, get(&m, at, types::A), fuel - 1);
+        found = found | left;
+    }
+    if tag != types::REF {
+        let right: usize = written(&m, get(&m, at, types::B), fuel - 1);
+        found = found | right;
+    }
+    return found;
+}
+
+// Whether a type parameter has the bound Copy.
+fn copy_bound(m: &[usize], param: usize) -> bool {
+    let item: usize = get(&m, param, types::A);
+    let name: usize = get(&m, param, types::B);
+    let mut node: usize = scope::declared(&m, item, name);
+    if get(&m, node, tree::A) == 1 { return false; }
+    node = tree::first(&m, node);
+    let mut fuel: usize = 256;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, node, tree::A) == scanner::word_name(&m, words::COPY) { return true; }
+        node = tree::next(&m, node);
+    }
+    return false;
+}
+
+fn plain(m: &[usize], at: usize, tag: usize) -> usize {
+    if tag == types::VEC || tag == types::BOX { return types::OWNS; }
+    if tag == types::BIGINT || tag == types::BIGUINT { return types::COPY | types::OWNS | types::COUNTED; }
+    if tag == types::PARAM {
+        let copy: bool = copy_bound(&m, at);
+        if copy { return types::COPY; }
+        return types::OWNS;
+    }
+    return types::COPY;
+}
+
+// Both parts together: Copy when both are, owning when one is.
+fn join(a: usize, b: usize) -> usize {
+    return ((a | b) & (types::OWNS | types::COUNTED)) | (a & b & types::COPY);
+}
+
+// The next type below a node of members: a member's own type node, or the
+// node itself in a variant without field names.
+pub fn member_type(m: &[usize], node: usize) -> usize {
+    if tree::kind(&m, node) == tree::MEMBER { return get(&m, tree::first(&m, node), tree::TYPE); }
+    return get(&m, node, tree::TYPE);
+}
+
+// An enumeration whose variants carry nothing is Copy without being told so.
+fn fieldless(m: &[usize], item: usize) -> bool {
+    if get(&m, item, names::KIND) != tree::ENUM { return false; }
+    let mut node: usize = tree::next(&m, tree::first(&m, get(&m, item, names::NODE)));
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if tree::first(&m, node) != 0 { return false; }
+        node = tree::next(&m, node);
+    }
+    return true;
+}
+
+// COPY, OWNS and COUNTED for the values of a type. `node` walks the members
+// of a record or the variants of an enumeration when it is not zero, and then
+// `t` is the list of pairs that replaces the parameters.
+pub fn of(m: &mut Vec<usize>, t: usize, node: usize, fuel: usize) -> usize {
+    if fuel == 0 { return types::OWNS; }
+    if node != 0 {
+        let next: usize = tree::next(&m, node);
+        let mut here: usize = types::COPY;
+        if tree::kind(&m, node) == tree::VARIANT {
+            let inner: usize = tree::first(&m, node);
+            if inner != 0 { here = of(&mut m, t, inner, fuel - 1); }
+        } else {
+            let declared: usize = member_type(&m, node);
+            let given: usize = types::substitute(&mut m, declared, t, 4096);
+            here = of(&mut m, given, 0, fuel - 1);
+        }
+        if next == 0 { return here; }
+        let rest: usize = of(&mut m, t, next, fuel - 1);
+        return join(here, rest);
+    }
+    let at: usize = types::resolve(&m, t);
+    let tag: usize = get(&m, at, types::TAG);
+    let known: usize = get(&m, at, types::FACTS);
+    if known == types::BUSY { arena::fail(&mut m, faults::INFINITE, 0); return types::OWNS; }
+    if known != 0 { return known; }
+    let mut found: usize = 0;
+    put(&mut m, at, types::FACTS, types::BUSY);
+    if tag == types::CONS {
+        let head: usize = get(&m, at, types::A);
+        let tail: usize = get(&m, at, types::B);
+        found = of(&mut m, head, 0, fuel - 1);
+        if tail != 0 {
+            let rest: usize = of(&mut m, tail, 0, fuel - 1);
+            found = join(found, rest);
+        }
+    } else if tag == types::TUPLE || tag == types::ARRAY {
+        let inner: usize = get(&m, at, types::A);
+        found = of(&mut m, inner, 0, fuel - 1);
+    } else if tag == types::REFINED {
+        let inner: usize = get(&m, at, types::B);
+        found = of(&mut m, inner, 0, fuel - 1);
+    } else if tag == types::DATA {
+        let item: usize = get(&m, at, types::A);
+        let args: usize = get(&m, at, types::B);
+        let pairs: usize = scope::bindings(&mut m, item, args);
+        let members: usize = tree::next(&m, tree::first(&m, get(&m, item, names::NODE)));
+        found = types::COPY;
+        if members != 0 { found = of(&mut m, pairs, members, fuel - 1); }
+        if !tree::has(get(&m, item, names::FLAGS), tree::COPY) && !fieldless(&m, item) { found = found & (types::OWNS | types::COUNTED); }
+    } else {
+        found = plain(&m, at, tag);
+    }
+    put(&mut m, at, types::FACTS, found | types::KNOWN);
+    return found;
+}
+
+pub fn copy(m: &mut Vec<usize>, t: usize) -> bool {
+    let known: usize = of(&mut m, t, 0, 4096);
+    return tree::has(known, types::COPY);
+}
+
+pub fn owns(m: &mut Vec<usize>, t: usize) -> bool {
+    let known: usize = of(&mut m, t, 0, 4096);
+    return tree::has(known, types::OWNS);
+}

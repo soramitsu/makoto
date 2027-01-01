@@ -47,6 +47,57 @@ fn a_change_does_not_reach_an_earlier_snapshot() uses alloc {
     assert h.live == 0;
 }
 
+#[test]
+fn nested_subranges_keep_only_the_original_block() uses alloc {
+    let mut h = int_heap::heap();
+    let mut v = int_heap::plain(int_heap::VECTOR);
+    for i in 0u64..5 {
+        let x = int_heap::wrap_one(&mut h,int_heap::SOME,int_heap::number(core_ids::INTTY_U8,i));
+        v = int_heap::push(&mut h,v,x);
+    }
+    h.cells[(v.d as usize)+int_heap::EXTRA] = 8;
+    let tail = int_heap::subrange(&mut h,v,1,5);
+    let middle = int_heap::subrange(&mut h,tail,1,3);
+    let empty = int_heap::subrange(&mut h,middle,2,2);
+    assert empty.d == 0;
+    int_heap::release(&mut h,tail);
+    int_heap::release(&mut h,v);
+    // Five options, their vector and a single view.
+    assert h.live == 7;
+    let mut text: Vec<u8> = vec_new();
+    assert int_cases::put_wide(&mut h,middle,&mut text);
+    assert std::byte_index::compare(&text,b"[Some(2),Some(3)]") == 0;
+    let saved = int_heap::wrap_one(&mut h,int_heap::SOME,middle);
+    int_heap::retain(&mut h,middle);
+    let owned = int_heap::own(&mut h,middle);
+    assert int_heap::same(&mut h,owned,middle);
+    int_heap::replace(&mut h,owned.d,0,int_heap::plain(int_heap::NONE));
+    assert int_heap::compare(&mut h,owned,middle) < 0;
+    int_heap::release(&mut h,saved);
+    let last = int_heap::at(&h,owned.d,1);
+    assert int_heap::at(&h,last.d,0).d == 3;
+    int_heap::release(&mut h,owned);
+    assert h.live == 0;
+}
+
+#[test]
+fn live_prefixes_take_linear_space() uses alloc {
+    let mut h = int_heap::heap();
+    let mut v = int_heap::plain(int_heap::ARRAY);
+    for i in 0u64..1500 { v = int_heap::push(&mut h,v,int_heap::number(core_ids::INTTY_U64,i)); }
+    let mut kept = int_heap::plain(int_heap::ARRAY);
+    let mut n = 1500usize;
+    while n > 0 {
+        kept = int_heap::push(&mut h,kept,v);
+        n -= 1;
+        v = int_heap::subrange(&mut h,v,0,n);
+    }
+    assert v.d == 0;
+    assert h.cells.len() < 65536;
+    int_heap::release(&mut h,kept);
+    assert h.live == 0;
+}
+
 // A program with an enum Color of two variants, a struct Pair of a Color and
 // a Boolean, and a function whose locals have the types that the tests need.
 fn put_local(out: &mut Vec<u8>, ty: &[u8], first: bool) uses alloc {
@@ -137,6 +188,13 @@ fn shape_cases() -> Option<bool> uses alloc {
     check(&p,&mut x,two,TWO,true);
     let many = bytes(&mut x.h);
     check(&p,&mut x,many,MANY,true);
+    let source = bytes(&mut x.h);
+    let tail = int_heap::subrange(&mut x.h,source,1,2);
+    int_heap::release(&mut x.h,source);
+    let converted = int_state::to_exec(&mut x.h,&p,tail,type_of(&p,ONE),8);
+    int_heap::release(&mut x.h,tail);
+    assert int_heap::at(&x.h,converted.d,0).d == 255;
+    check(&p,&mut x,converted,ONE,true);
 
     let odd = int_heap::wrap_one(&mut x.h,int_heap::SOME,unit);
     check(&p,&mut x,odd,MAYBE,false);

@@ -4,6 +4,7 @@
 # COMPILER is makoto-seed or makoto-checked. The programs are:
 #   makoto-wasm        run a generator, or `generate` for a package
 #   makoto-wasm-cases  run the cases of a case file (for check.sh)
+#   makoto-wasm-bench  repeat the copy.wasm fixture in one process
 # makoto-wasm-test runs the tests inside makoto-wasm, in a new directory.
 # makoto-wasm reads Kamotsu.toml with the modules of toolchain/certify.
 set -eu
@@ -29,6 +30,8 @@ for program do
                 --std "$common $files unicode" -- $interpreter "$here/wasm_generator" "$here/wasm_files" $manifest ;;
         makoto-wasm-cases)
             sh "$tool" "$compiler" "$here/cases.mkt" "$out/$program" --std "$common $files" -- $interpreter "$here/wasm_case" ;;
+        makoto-wasm-bench)
+            sh "$tool" "$compiler" "$here/bench.mkt" "$out/$program" --std "$common $files" -- $interpreter ;;
         *) echo "build.sh: unknown program $program" >&2; exit 2 ;;
     esac
 done

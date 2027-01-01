@@ -1,0 +1,131 @@
+// Division of magnitudes. Every divisor here has its top bit set.
+
+pub fn text(out: &mut Vec<u8>) {
+    words(&mut out);
+    school(&mut out);
+    recursive(&mut out);
+}
+
+// Moller and Granlund, Improved division by invariant integers (2011),
+// algorithm 4: a quotient digit from two products and an inverse of d.
+fn words(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+/* floor((2^128 - 1) / d) - 2^64 for d >= 2^63. */
+M_FN m_u64 r_mag_inverse(m_u64 d) { return (m_u64)(((m_u128)~d << 64 | UINT64_MAX) / d); }
+/* floor((hi 2^64 + lo) / d) for hi < d. */
+M_FN m_u64 r_mag_digit(m_u64 *rest, m_u64 hi, m_u64 lo, m_u64 d, m_u64 inverse) {
+    m_u128 t = (m_u128)inverse * hi + ((m_u128)hi << 64 | lo);
+    m_u64 q = (m_u64)(t >> 64) + 1, r = lo - q * d;
+    if (r > (m_u64)t) {
+        --q;
+        r += d;
+    }
+    if (r >= d) {
+        ++q;
+        r -= d;
+    }
+    *rest = r;
+    return q;
+}
+/* a[0..n) = a / d. Returns the remainder. */
+M_FN m_u64 r_mag_div_word(m_u64 *a, m_u64 n, m_u64 d, m_u64 inverse) {
+    m_u64 rest = 0;
+    while (n--) a[n] = r_mag_digit(&rest, rest, a[n], d, inverse);
+    return rest;
+}
+");
+}
+
+fn school(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+/* Knuth, algorithm D. The quotient has m limbs. u has n + m limbs with the top n below b,
+ * for n >= 2. The remainder replaces u[0..n) and the limbs above it become zero. */
+M_FN void r_mag_div_base(m_u64 *q, m_u64 m, m_u64 *u, const m_u64 *b, m_u64 n) {
+    m_u64 d1 = b[n - 1], d0 = b[n - 2], inverse = r_mag_inverse(d1);
+    for (m_u64 j = m; j--;) {
+        m_u64 top = u[j + n], next = u[j + n - 1], digit, rest, carry = 0;
+        m_bool done = 0;
+        if (top >= d1) {
+            digit = UINT64_MAX;
+            rest = next + d1;
+            done = rest < d1;
+        } else digit = r_mag_digit(&rest, top, next, d1, inverse);
+        while (!done && (m_u128)digit * d0 > ((m_u128)rest << 64 | u[j + n - 2])) {
+            --digit;
+            rest += d1;
+            done = rest < d1;
+        }
+        for (m_u64 i = 0; i < n; ++i) {
+            m_u128 t = (m_u128)digit * b[i] + carry;
+            m_u64 low = (m_u64)t, x = u[i + j];
+            u[i + j] = x - low;
+            carry = (m_u64)(t >> 64) + (x < low);
+        }
+        u[j + n] = top - carry;
+        if (top < carry) {
+            --digit;
+            u[j + n] += r_mag_add(u + j, u + j, n, b, n);
+        }
+        q[j] = digit;
+    }
+}
+");
+}
+
+// Burnikel and Ziegler, Fast recursive division (1998), for quotients of 32
+// limbs and more. A part of h quotient limbs is estimated from the top h limbs
+// of the divisor. The product of the estimate and the rest of the divisor is
+// then subtracted, which corrects the estimate downwards.
+fn recursive(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+#define M_RECURSIVE 32
+M_FN void r_mag_div_part(m_u64 *q, m_u64 h, m_u64 *u, const m_u64 *b, m_u64 n, m_u64 *t);
+/* As r_mag_div_base, for m <= n. t has n limbs. */
+M_FN void r_mag_div_halves(m_u64 *q, m_u64 m, m_u64 *u, const m_u64 *b, m_u64 n, m_u64 *t) {
+    m_u64 low = m / 2;
+    if (m < M_RECURSIVE) {
+        r_mag_div_base(q, m, u, b, n);
+        return;
+    }
+    r_mag_div_part(q + low, m - low, u + low, b, n, t);
+    r_mag_div_part(q, low, u, b, n, t);
+}
+/* As above for h < n. */
+M_FN void r_mag_div_part(m_u64 *q, m_u64 h, m_u64 *u, const m_u64 *b, m_u64 n, m_u64 *t) {
+    const m_u64 one = 1;
+    m_u64 low = n - h, borrow;
+    if (r_mag_cmp(u + n, h, b + low, h) < 0) {
+        r_mag_div_halves(q, h, u + low, b + low, h, t);
+    } else {
+        /* The tops are equal: the estimate is B^h - 1 and leaves u[low..n) + top of b. */
+        for (m_u64 i = 0; i < h; ++i) {
+            q[i] = UINT64_MAX;
+            u[n + i] = 0;
+        }
+        u[n] = r_mag_add(u + low, u + low, h, b + low, h);
+    }
+    if (h < low) r_mag_mul(t, b, low, q, h);
+    else r_mag_mul(t, q, h, b, low);
+    borrow = r_mag_sub(u, u, n + 1, t, n);
+    while (borrow) {
+        (void)r_mag_sub(q, q, h, &one, 1);
+        borrow -= r_mag_add(u, u, n + 1, b, n);
+    }
+}
+/* As r_mag_div_base for any m >= 1, in parts of at most n quotient limbs. */
+M_FN void r_mag_divide(m_u64 *q, m_u64 m, m_u64 *u, const m_u64 *b, m_u64 n) {
+    m_u64 *t;
+    if (n < M_RECURSIVE || m < M_RECURSIVE) {
+        r_mag_div_base(q, m, u, b, n);
+        return;
+    }
+    t = r_big_room(n);
+    while (m) {
+        m_u64 part = m % n ? m % n : n;
+        m -= part;
+        r_mag_div_halves(q + m, part, u + m, b, n, t);
+    }
+    free(t);
+}
+");
+}

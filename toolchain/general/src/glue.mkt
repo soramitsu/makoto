@@ -1,0 +1,255 @@
+use arena::get;
+use arena::put;
+use arena::global;
+
+// Functions that the back end writes for a type: `dN` releases what a value
+// owns, `cN` counts the copies of the big integers inside a value, and `qN`
+// compares two values. They take the address of the value, or two values.
+
+const DROP_DONE: usize = 32;
+const KEEP_DONE: usize = 64;
+const SAME_DONE: usize = 128;
+
+fn mark(o: &mut Vec<u8>, letter: &[u8], m: &[usize], t: usize) uses alloc {
+    output::text(&mut o, &letter);
+    output::number(&mut o, get(&m, t, types::NUMBER));
+}
+
+// The name of a function for a type, which is written later.
+pub fn drop(m: &mut [usize], o: &mut Vec<u8>, t: usize) {
+    layout::ask(&mut m, t, layout::DROP);
+    mark(&mut o, b"d", &m, t);
+}
+
+pub fn keep(m: &mut [usize], o: &mut Vec<u8>, t: usize) {
+    layout::ask(&mut m, t, layout::KEEP);
+    mark(&mut o, b"c", &m, t);
+}
+
+pub fn same(m: &mut [usize], o: &mut Vec<u8>, t: usize) {
+    layout::ask(&mut m, t, layout::SAME);
+    mark(&mut o, b"q", &m, t);
+}
+
+// Drop glue as an argument of the runtime, or `NULL`.
+pub fn drop_or_null(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize) {
+    let owning: bool = facts::owns(&mut m, t);
+    if owning { drop(&mut m, &mut o, t); } else { output::text(&mut o, b"NULL"); }
+}
+
+pub fn keep_or_null(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize) {
+    let known: usize = facts::of(&mut m, t, 0, 4096);
+    if tree::has(known, types::COUNTED) { keep(&mut m, &mut o, t); } else { output::text(&mut o, b"NULL"); }
+}
+
+// One statement for a part of the value behind `v`.
+fn part(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, what: usize, variant: usize, position: usize) uses alloc {
+    let known: usize = facts::of(&mut m, t, 0, 4096);
+    if what == layout::DROP {
+        if !tree::has(known, types::OWNS) { return; }
+        drop(&mut m, &mut o, t);
+    }
+    if what == layout::KEEP {
+        if !tree::has(known, types::COUNTED) { return; }
+        keep(&mut m, &mut o, t);
+    }
+    if what == layout::SAME {
+        output::text(&mut o, b" && ");
+        compared(&mut m, &mut o, t, b"a.", b"b.", variant, position);
+        return;
+    }
+    output::text(&mut o, b"(&v->");
+    selected(&mut o, variant, position);
+    output::text(&mut o, b"); ");
+}
+
+// `f3`, or `u.v2.f3` when `variant` is the number of the variant plus one.
+fn selected(o: &mut Vec<u8>, variant: usize, position: usize) uses alloc {
+    if variant > 0 {
+        output::text(&mut o, b"u.v");
+        output::number(&mut o, variant - 1);
+        output::text(&mut o, b".");
+    }
+    output::text(&mut o, b"f");
+    output::number(&mut o, position);
+}
+
+// How two values of a type are compared. `end` opens and closes the call.
+pub fn compare(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize) -> usize {
+    let tag: usize = get(&m, t, types::TAG);
+    if tag == types::F64 { layout::need(&mut m, runtime::FLOATS); output::text(&mut o, b"m_f64_eq("); return 1; }
+    if tag == types::BIGINT || tag == types::BIGUINT { layout::need(&mut m, runtime::BIG); output::text(&mut o, b"!r_big_cmp("); return 1; }
+    if tag >= types::CONS { same(&mut m, &mut o, t); output::text(&mut o, b"("); return 1; }
+    output::text(&mut o, b"(");
+    return 0;
+}
+
+fn compared(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, a: &[u8], b: &[u8], variant: usize, position: usize) uses alloc {
+    let form: usize = compare(&mut m, &mut o, t);
+    output::text(&mut o, &a);
+    selected(&mut o, variant, position);
+    if form == 1 { output::text(&mut o, b", "); } else { output::text(&mut o, b" == "); }
+    output::text(&mut o, &b);
+    selected(&mut o, variant, position);
+    output::text(&mut o, b")");
+}
+
+fn parts(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, what: usize, variant: usize, ordinal: usize) uses alloc {
+    let mut list: usize = layout::parts(&mut m, t, variant);
+    let mut count: usize = 0;
+    let mut fuel: usize = 65536;
+    while list != 0 && fuel > 0
+        invariant count + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let inner: usize = get(&m, list, types::A);
+        part(&mut m, &mut o, inner, what, ordinal, count);
+        count = count + 1;
+        list = get(&m, list, types::B);
+    }
+}
+
+fn choices(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, what: usize) uses alloc {
+    let mut variant: usize = layout::variants(&m, t);
+    let mut count: usize = 0;
+    let mut fuel: usize = 65536;
+    while variant != 0 && fuel > 0
+        invariant count + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if tree::first(&m, variant) != 0 {
+            if what == layout::SAME { output::text(&mut o, b" && (a.tag != "); } else { output::text(&mut o, b"if (v->tag == "); }
+            output::number(&mut o, count);
+            if what == layout::SAME { output::text(&mut o, b" || (1"); } else { output::text(&mut o, b") { "); }
+            parts(&mut m, &mut o, t, what, variant, count + 1);
+            if what == layout::SAME { output::text(&mut o, b"))"); } else { output::text(&mut o, b"} "); }
+        }
+        count = count + 1;
+        variant = tree::next(&m, variant);
+    }
+}
+
+fn array(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, what: usize) uses alloc {
+    let size: usize = get(&m, get(&m, t, types::B), types::A);
+    let inner: usize = get(&m, t, types::A);
+    if size == 0 { return; }
+    output::text(&mut o, b"for (m_usize i = 0; i < ");
+    output::number(&mut o, size);
+    output::text(&mut o, b"; ++i) ");
+    if what == layout::SAME {
+        output::text(&mut o, b"if (!");
+        let form: usize = compare(&mut m, &mut o, inner);
+        if form == 1 { output::text(&mut o, b"a.at[i], b.at[i])) return 0; "); }
+        else { output::text(&mut o, b"a.at[i] == b.at[i])) return 0; "); }
+        return;
+    }
+    if what == layout::DROP { drop(&mut m, &mut o, inner); } else { keep(&mut m, &mut o, inner); }
+    output::text(&mut o, b"(&v->at[i]); ");
+}
+
+// `static void dN(void *p)` and its like for the other two kinds.
+fn header(m: &mut [usize], o: &mut Vec<u8>, t: usize, what: usize) uses alloc {
+    if what == layout::SAME {
+        output::text(&mut o, b"static m_bool ");
+        mark(&mut o, b"q", &m, t);
+        output::text(&mut o, b"(");
+        layout::name(&mut m, &mut o, t);
+        output::text(&mut o, b" a, ");
+        layout::name(&mut m, &mut o, t);
+        output::text(&mut o, b" b)");
+        return;
+    }
+    output::text(&mut o, b"static void ");
+    if what == layout::DROP { mark(&mut o, b"d", &m, t); } else { mark(&mut o, b"c", &m, t); }
+    output::text(&mut o, b"(void *p)");
+}
+
+// Types whose storage the runtime manages.
+fn managed(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, tag: usize, what: usize) uses alloc {
+    if tag == types::BIGINT || tag == types::BIGUINT {
+        layout::need(&mut m, runtime::BIG);
+        if what == layout::DROP { output::text(&mut o, b"r_big_drop(p); "); }
+        else { output::text(&mut o, b"r_big_keep(*(m_big *)p); "); }
+        return;
+    }
+    let inner: usize = get(&m, t, types::A);
+    if tag == types::BOX {
+        output::text(&mut o, b"r_box_free(p, ");
+    } else {
+        output::text(&mut o, b"r_vec_free(p, sizeof(");
+        layout::name(&mut m, &mut o, inner);
+        output::text(&mut o, b"), ");
+    }
+    drop_or_null(&mut m, &mut o, inner);
+    output::text(&mut o, b"); ");
+}
+
+fn inside(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, tag: usize, what: usize) uses alloc {
+    if tag == types::ARRAY { array(&mut m, &mut o, t, what); return; }
+    if layout::variants(&m, t) != 0 { choices(&mut m, &mut o, t, what); return; }
+    parts(&mut m, &mut o, t, what, 0, 0);
+}
+
+fn write(m: &mut Vec<usize>, o: &mut Vec<u8>, t: usize, what: usize) uses alloc {
+    let tag: usize = get(&m, t, types::TAG);
+    header(&mut m, &mut o, t, what);
+    output::text(&mut o, b" { ");
+    if what == layout::SAME {
+        if tag != types::ARRAY {
+            output::text(&mut o, b"return ");
+            if layout::variants(&m, t) != 0 { output::text(&mut o, b"a.tag == b.tag"); } else { output::text(&mut o, b"1"); }
+        }
+        inside(&mut m, &mut o, t, tag, what);
+        if tag == types::ARRAY { output::text(&mut o, b"return 1"); }
+        output::text(&mut o, b"; }\n");
+        return;
+    }
+    if tag < types::CONS || tag == types::VEC || tag == types::BOX { managed(&mut m, &mut o, t, tag, what); }
+    else {
+        layout::name(&mut m, &mut o, t);
+        output::text(&mut o, b" *v = p; ");
+        inside(&mut m, &mut o, t, tag, what);
+        if what == layout::DROP {
+            output::text(&mut o, b"*v = (");
+            layout::name(&mut m, &mut o, t);
+            output::text(&mut o, b"){0}; ");
+        }
+    }
+    output::text(&mut o, b"}\n");
+}
+
+fn once(m: &mut Vec<usize>, o: &mut Vec<u8>, h: &mut Vec<u8>, t: usize, what: usize, done: usize) -> bool uses alloc {
+    let state: usize = get(&m, t, types::STATE);
+    if !tree::has(state, what) || tree::has(state, done) { return false; }
+    put(&mut m, t, types::STATE, state | done);
+    header(&mut m, &mut h, t, what);
+    output::text(&mut h, b";\n");
+    write(&mut m, &mut o, t, what);
+    return true;
+}
+
+// Write all functions that have been asked for, which may ask for more. `h`
+// takes the declarations.
+pub fn all(m: &mut Vec<usize>, o: &mut Vec<u8>, h: &mut Vec<u8>) {
+    let mut more: bool = true;
+    let mut fuel: usize = m.len();
+    while more && fuel > 0
+        decreases fuel
+    {
+        more = false;
+        let mut t: usize = global(&m, arena::LAYOUTS);
+        while t != 0 && fuel > 0
+            decreases fuel
+        {
+            fuel = fuel - 1;
+            let a: bool = once(&mut m, &mut o, &mut h, t, layout::DROP, DROP_DONE);
+            let b: bool = once(&mut m, &mut o, &mut h, t, layout::KEEP, KEEP_DONE);
+            let c: bool = once(&mut m, &mut o, &mut h, t, layout::SAME, SAME_DONE);
+            more = more || a || b || c;
+            t = get(&m, t, types::AFTER);
+        }
+        if fuel > 0 { fuel = fuel - 1; }
+    }
+}

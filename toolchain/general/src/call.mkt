@@ -1,0 +1,154 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use tree::blame;
+
+// The signature of one call. Its type parameters are replaced by inference
+// variables, or by the arguments that the program writes. TYPES and PARAMS
+// move along with the arguments that have been checked.
+
+pub const SORT: usize = 0;
+pub const TARGET: usize = 1;
+pub const ARGS: usize = 2;
+pub const SELF: usize = 3;
+pub const TYPES: usize = 4;
+pub const PARAMS: usize = 5;
+pub const RETURNS: usize = 6;
+pub const UNIQUE: usize = 7;
+// Loans that have to be kept apart at run time.
+pub const APART: usize = 8;
+pub const CALL_SIZE: usize = 9;
+
+// One inference variable for each parameter of an item. `given` is the list
+// of arguments that the program writes, which is complete or empty.
+pub fn variables(m: &mut Vec<usize>, item: usize, given: usize, node: usize) -> usize {
+    let mut param: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::GENERICS));
+    let token: usize = get(&m, node, tree::AT);
+    let mut at: usize = given;
+    let mut turned: usize = 0;
+    let mut fuel: usize = 4096;
+    while param != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut value: usize = get(&m, at, types::A);
+        if given == 0 { value = types::variable(&mut m, types::ANY, token); }
+        if value == 0 { blame(&mut m, faults::COUNT, node); }
+        turned = types::make(&mut m, types::CONS, value, turned);
+        at = get(&m, at, types::B);
+        param = tree::next(&m, param);
+    }
+    if at != 0 { blame(&mut m, faults::COUNT, node); }
+    return types::reverse(&mut m, turned);
+}
+
+// The types of the members below a node, with parameters replaced.
+pub fn member_types(m: &mut Vec<usize>, node: usize, pairs: usize) -> usize {
+    let mut member: usize = tree::first(&m, node);
+    let mut turned: usize = 0;
+    let mut fuel: usize = 65536;
+    while member != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let declared: usize = facts::member_type(&m, member);
+        let t: usize = types::substitute(&mut m, declared, pairs, 4096);
+        turned = types::make(&mut m, types::CONS, t, turned);
+        member = tree::next(&m, member);
+    }
+    return types::reverse(&mut m, turned);
+}
+
+fn record(m: &mut Vec<usize>, sort: usize, target: usize, args: usize, through: usize) -> usize uses alloc {
+    let made: usize = take(&mut m, CALL_SIZE);
+    put(&mut m, made, SORT, sort);
+    put(&mut m, made, TARGET, target);
+    put(&mut m, made, ARGS, args);
+    put(&mut m, made, SELF, through);
+    return made;
+}
+
+// The pairs for the parameters of a function and for `Self` of its trait.
+pub fn pairs(m: &mut Vec<usize>, item: usize, args: usize, through: usize) -> usize {
+    let list: usize = scope::bindings(&mut m, item, args);
+    let owner: usize = get(&m, item, names::OWNER);
+    if get(&m, owner, names::KIND) != tree::TRAIT { return list; }
+    let mine: usize = get(&m, owner, names::TYPE);
+    return types::assign(&mut m, list, mine, through);
+}
+
+pub fn function(m: &mut Vec<usize>, item: usize, through: usize, given: usize, node: usize) -> usize {
+    let args: usize = variables(&mut m, item, given, node);
+    let list: usize = pairs(&mut m, item, args, through);
+    let made: usize = record(&mut m, meaning::FUNCTION, item, args, through);
+    let declared: usize = get(&m, item, names::PARAMS);
+    let promised: usize = get(&m, item, names::RETURNS);
+    let mut taken: usize = 0;
+    if declared != 0 { taken = types::substitute(&mut m, declared, list, 4096); }
+    let outcome: usize = types::substitute(&mut m, promised, list, 4096);
+    let params: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::PARAMS));
+    put(&mut m, made, TYPES, taken);
+    put(&mut m, made, PARAMS, params);
+    put(&mut m, made, RETURNS, outcome);
+    return made;
+}
+
+// The enumeration of a variant, or the item of a record, as a whole type.
+// `through` is that type when the path has named it.
+pub fn whole(m: &mut Vec<usize>, item: usize, through: usize, given: usize, node: usize) -> usize {
+    if through != 0 { return through; }
+    let args: usize = variables(&mut m, item, given, node);
+    return types::make(&mut m, types::DATA, item, args);
+}
+
+pub fn owner(m: &[usize], variant: usize) -> usize {
+    return get(&m, tree::up(&m, variant), tree::C);
+}
+
+pub fn variant(m: &mut Vec<usize>, chosen: usize, through: usize, given: usize, node: usize) -> usize {
+    let item: usize = owner(&m, chosen);
+    let t: usize = whole(&mut m, item, through, given, node);
+    let part1: usize = types::second(&m, t);
+    let list: usize = scope::bindings(&mut m, item, part1);
+    let part2: usize = types::second(&m, t);
+    let made: usize = record(&mut m, meaning::VARIANT, chosen, part2, t);
+    let taken: usize = member_types(&mut m, chosen, list);
+    put(&mut m, made, TYPES, taken);
+    put(&mut m, made, RETURNS, t);
+    return made;
+}
+
+// A built-in method with up to two parameters.
+pub fn built_in(m: &mut Vec<usize>, word: usize, a: usize, b: usize, outcome: usize) -> usize {
+    let made: usize = record(&mut m, meaning::BUILT_IN, word, 0, 0);
+    let mut list: usize = 0;
+    if b != 0 { list = types::make(&mut m, types::CONS, b, 0); }
+    if a != 0 { list = types::make(&mut m, types::CONS, a, list); }
+    put(&mut m, made, TYPES, list);
+    put(&mut m, made, RETURNS, outcome);
+    return made;
+}
+
+pub fn kind(m: &[usize], call: usize) -> usize {
+    if get(&m, call, SORT) != meaning::FUNCTION { return 0; }
+    return get(&m, get(&m, call, TARGET), names::KIND);
+}
+
+// Move on to the next parameter and return the type of this one.
+pub fn advance(m: &mut [usize], call: usize) -> usize {
+    let list: usize = get(&m, call, TYPES);
+    let param: usize = get(&m, call, PARAMS);
+    let rest: usize = get(&m, list, types::B);
+    let following: usize = tree::next(&m, param);
+    put(&mut m, call, TYPES, rest);
+    put(&mut m, call, PARAMS, following);
+    return get(&m, list, types::A);
+}
+
+// Whether the next argument is a specification.
+pub fn ghost_next(m: &[usize], call: usize) -> bool {
+    let k: usize = kind(&m, call);
+    if k == tree::SPEC_FN || k == tree::LEMMA || k == tree::AXIOM { return true; }
+    return get(&m, get(&m, call, PARAMS), tree::A) == 1;
+}

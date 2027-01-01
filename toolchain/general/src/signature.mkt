@@ -1,0 +1,407 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+
+// The types of all declarations. Aliases come first, because every other
+// type may use them, then implementations, whose members become items, and
+// then records, functions and constants.
+
+pub fn enter(m: &mut [usize], item: usize, section: usize) {
+    let owner: usize = get(&m, item, names::OWNER);
+    let mine: usize = get(&m, owner, names::TYPE);
+    scope::enter(&mut m, item, section);
+    set_global(&mut m, arena::OWN, mine);
+}
+
+fn alias(m: &mut Vec<usize>, item: usize) -> bool uses alloc {
+    let node: usize = get(&m, item, names::NODE);
+    let section: usize = get(&m, item, names::SECTION);
+    let target: usize = tree::second(&m, node);
+    let predicate: usize = tree::third(&m, node);
+    enter(&mut m, item, section);
+    set_global(&mut m, arena::PENDING, 0);
+    let mut found: usize = resolve::of(&mut m, target, false, 4096);
+    if global(&m, arena::PENDING) != 0 { return false; }
+    if predicate != 0 {
+        let parts: usize = facts::written(&m, found, 4096);
+        if (parts & types::GHOST) != 0 { blame(&mut m, faults::POSITION, target); }
+        found = types::make(&mut m, types::REFINED, item, found);
+    }
+    put(&mut m, item, names::TYPE, found);
+    return true;
+}
+
+// One round over the aliases that have no type yet. The result is their
+// number after the round.
+fn alias_round(m: &mut Vec<usize>) -> usize uses alloc {
+    let mut item: usize = global(&m, arena::ITEMS);
+    let mut left: usize = 0;
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, item, names::KIND) == tree::ALIAS && get(&m, item, names::TYPE) == 0 {
+            let done: bool = alias(&mut m, item);
+            if !done { left = left + 1; }
+        }
+        item = get(&m, item, names::NEXT);
+    }
+    return left;
+}
+
+fn aliases(m: &mut Vec<usize>) uses alloc {
+    let mut left: usize = alias_round(&mut m);
+    let mut fuel: usize = 4096;
+    while left != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let now: usize = alias_round(&mut m);
+        if now >= left {
+            let node: usize = global(&m, arena::PENDING);
+            blame(&mut m, faults::CYCLE, node);
+        }
+        left = now;
+    }
+}
+
+// The members of a trait or an implementation become items of their own.
+fn members(m: &mut Vec<usize>, item: usize, scope: usize, first: usize) uses alloc {
+    let module: usize = get(&m, item, names::MODULE);
+    let section: usize = get(&m, item, names::SECTION);
+    let mut node: usize = first;
+    let mut fuel: usize = 65536;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let made: usize = names::member(&mut m, scope, module, section, node);
+        put(&mut m, made, names::OWNER, item);
+        node = tree::next(&m, node);
+    }
+}
+
+fn implementation(m: &mut Vec<usize>, item: usize) uses alloc {
+    let node: usize = get(&m, item, names::NODE);
+    let section: usize = get(&m, item, names::SECTION);
+    let mut target: usize = tree::second(&m, node);
+    let mut scope: usize = 0;
+    enter(&mut m, item, section);
+    if tree::first(&m, tree::first(&m, node)) != 0 { blame(&mut m, faults::UNSUPPORTED, node); return; }
+    if tree::has(get(&m, node, tree::A), item::IMPLEMENTS) {
+        let found: usize = scope::path(&mut m, target);
+        if get(&m, found, names::KIND) != tree::TRAIT { blame(&mut m, faults::BOUND, target); return; }
+        put(&mut m, item, names::TRAIT, found);
+        target = tree::next(&m, target);
+        scope = item;
+    }
+    let mine: usize = resolve::of(&mut m, target, false, 4096);
+    put(&mut m, item, names::TYPE, mine);
+    if scope == 0 {
+        if types::tag(&m, mine) != types::DATA { blame(&mut m, faults::METHOD, target); return; }
+        scope = types::first(&m, mine);
+    } else {
+        let implemented: usize = get(&m, item, names::TRAIT);
+        if names::find(&m, implemented, mine) != 0 { blame(&mut m, faults::DUPLICATE, node); }
+        names::place(&mut m, item, implemented, mine);
+    }
+    let first: usize = tree::next(&m, target);
+    members(&mut m, item, scope, first);
+}
+
+fn trait_members(m: &mut Vec<usize>, item: usize) uses alloc {
+    let own: usize = scanner::word_name(&m, words::SELF_TYPE);
+    let mine: usize = types::make(&mut m, types::PARAM, item, own);
+    let node: usize = get(&m, item, names::NODE);
+    put(&mut m, item, names::TYPE, mine);
+    if tree::first(&m, tree::first(&m, node)) != 0 { blame(&mut m, faults::UNSUPPORTED, node); return; }
+    let first: usize = tree::third(&m, node);
+    arena::chain(&mut m, 32, arena::TRAITS, arena::TRAIT_LAST, names::USES, item);
+    members(&mut m, item, item, first);
+}
+
+// Resolve the traits that bound the parameters of an item. The trait's item
+// is kept in the TYPE word of the bound. `Copy` is no item.
+fn bounds(m: &mut Vec<usize>, first: usize) uses alloc {
+    let mut parameter: usize = first;
+    let mut fuel: usize = 4096;
+    while parameter != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        bounded(&mut m, parameter);
+        parameter = tree::next(&m, parameter);
+    }
+}
+
+// The bounds of one parameter, or the traits that a trait extends.
+fn bounded(m: &mut Vec<usize>, parameter: usize) uses alloc {
+    let copy: usize = scanner::word_name(&m, words::COPY);
+    let mut bound: usize = tree::first(&m, parameter);
+    let mut fuel: usize = 4096;
+    while bound != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, bound, tree::A) != copy {
+            let found: usize = scope::path(&mut m, bound);
+            if get(&m, found, names::KIND) != tree::TRAIT { blame(&mut m, faults::BOUND, bound); }
+            put(&mut m, bound, tree::TYPE, found);
+        }
+        bound = tree::next(&m, bound);
+    }
+}
+
+// The types of the members of a record or of the variants of an enumeration.
+// Names of one list, from the node `first` on, are given once. The payload
+// of a variant may also be a list of types without names.
+fn distinct(m: &mut [usize], first: usize) {
+    let kind: usize = tree::kind(&m, first);
+    if kind != tree::MEMBER && kind != tree::VARIANT && kind != tree::PARAMETER { return; }
+    let mut node: usize = first;
+    let mut fuel: usize = m.len();
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut other: usize = first;
+        let mut left: usize = m.len();
+        while other != node && left > 0
+            decreases left
+        {
+            left = left - 1;
+            if get(&m, other, tree::B) == get(&m, node, tree::B) { blame(&mut m, faults::DUPLICATE, node); return; }
+            other = tree::next(&m, other);
+        }
+        node = tree::next(&m, node);
+    }
+}
+
+fn data(m: &mut Vec<usize>, item: usize) uses alloc {
+    let section: usize = get(&m, item, names::SECTION);
+    let node: usize = get(&m, item, names::NODE);
+    enter(&mut m, item, section);
+    let mut member: usize = tree::second(&m, node);
+    let mut variant: usize = 0;
+    distinct(&mut m, member);
+    let mut fuel: usize = 65536;
+    while (member != 0 || variant != 0) && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if member == 0 {
+            member = tree::next(&m, variant);
+            variant = 0;
+        } else if tree::kind(&m, member) == tree::VARIANT {
+            variant = member;
+            member = tree::first(&m, variant);
+            distinct(&mut m, member);
+        } else {
+            let mut place: usize = member;
+            if tree::kind(&m, member) == tree::MEMBER { place = tree::first(&m, member); }
+            let found: usize = resolve::of(&mut m, place, false, 4096);
+            let parts: usize = facts::written(&m, found, 4096);
+            if (parts & (types::GHOST | types::UNSIZED)) != 0 { blame(&mut m, faults::POSITION, place); }
+            member = tree::next(&m, member);
+        }
+    }
+}
+
+// Whether a type may stand at a parameter: an exec function takes one level
+// of reference and no mathematical type, unless the parameter is a ghost.
+fn parameter_fits(m: &[usize], t: usize, exec: bool) -> bool {
+    let mut at: usize = t;
+    let referred: bool = types::tag(&m, t) == types::REF;
+    if referred { at = types::first(&m, t); }
+    let tag: usize = types::tag(&m, at);
+    if referred && (tag == types::SLICE || tag == types::STR) {
+        at = types::first(&m, at);
+    }
+    let parts: usize = facts::written(&m, at, 4096);
+    if tag == types::STR && referred { return true; }
+    if (parts & types::UNSIZED) != 0 { return false; }
+    return !exec || (parts & types::GHOST) == 0;
+}
+
+// The list of parameter types of one declaration.
+fn parameters(m: &mut Vec<usize>, params: usize, exec: bool) -> usize uses alloc {
+    let mut node: usize = tree::first(&m, params);
+    let mut reversed: usize = 0;
+    let mut fuel: usize = 4096;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let place: usize = tree::first(&m, node);
+        let found: usize = resolve::of(&mut m, place, false, 4096);
+        let hidden: bool = get(&m, node, tree::A) == 1;
+        let fits: bool = parameter_fits(&m, found, exec && !hidden);
+        if !fits || (hidden && !exec) { blame(&mut m, faults::POSITION, place); }
+        put(&mut m, node, tree::TYPE, found);
+        reversed = types::make(&mut m, types::CONS, found, reversed);
+        node = tree::next(&m, node);
+    }
+    return types::reverse(&mut m, reversed);
+}
+
+fn result_type(m: &mut Vec<usize>, returns: usize, exec: bool) -> usize uses alloc {
+    let node: usize = tree::first(&m, returns);
+    if node == 0 { return types::scalar(&mut m, types::UNIT); }
+    let found: usize = resolve::of(&mut m, node, false, 4096);
+    let parts: usize = facts::written(&m, found, 4096);
+    // The one built-in function that returns a slice is a loan of its own.
+    let core: bool = global(&m, arena::HOME) == scanner::word_name(&m, words::CORE);
+    if ((parts & types::UNSIZED) != 0 && !core) || (exec && (parts & types::GHOST) != 0) { blame(&mut m, faults::POSITION, node); }
+    return found;
+}
+
+// Whether two declarations of one function name the same parameters in the
+// same modes, with the same visibility.
+fn agree(m: &[usize], a: usize, b: usize) -> bool {
+    if tree::has(get(&m, a, tree::A), tree::PUBLIC) != tree::has(get(&m, b, tree::A), tree::PUBLIC) { return false; }
+    let mut left: usize = tree::first(&m, tree::part(&m, a, tree::PARAMS));
+    let mut right: usize = tree::first(&m, tree::part(&m, b, tree::PARAMS));
+    let mut rest: usize = tree::first(&m, tree::part(&m, a, tree::GENERICS));
+    let mut other: usize = tree::first(&m, tree::part(&m, b, tree::GENERICS));
+    let mut fuel: usize = 8192;
+    while fuel > 0 && (left != 0 || right != 0 || rest != 0 || other != 0)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if left == 0 && right == 0 { left = rest; right = other; rest = 0; other = 0; }
+        if get(&m, left, tree::B) != get(&m, right, tree::B) || get(&m, left, tree::A) != get(&m, right, tree::A) { return false; }
+        if left == 0 || right == 0 { return false; }
+        left = tree::next(&m, left);
+        right = tree::next(&m, right);
+    }
+    return true;
+}
+
+fn function(m: &mut Vec<usize>, item: usize) uses alloc {
+    let node: usize = get(&m, item, names::NODE);
+    let contract: usize = get(&m, item, names::CONTRACT);
+    let exec: bool = get(&m, item, names::KIND) == tree::FN;
+    let mut section: usize = get(&m, item, names::SECTION);
+    enter(&mut m, item, section);
+    if contract != 0 {
+        let params: usize = tree::part(&m, contract, tree::PARAMS);
+        let returns: usize = tree::part(&m, contract, tree::RETURNS);
+        let declared: usize = parameters(&mut m, params, exec);
+        let outcome: usize = result_type(&mut m, returns, exec);
+        put(&mut m, item, names::PARAMS, declared);
+        put(&mut m, item, names::RETURNS, outcome);
+        let first: usize = tree::first(&m, tree::part(&m, contract, tree::GENERICS));
+        bounds(&mut m, first);
+        section = 1;
+        enter(&mut m, item, section);
+    }
+    let params: usize = tree::part(&m, node, tree::PARAMS);
+    let returns: usize = tree::part(&m, node, tree::RETURNS);
+    let first: usize = tree::first(&m, tree::part(&m, node, tree::GENERICS));
+    bounds(&mut m, first);
+    let taken: usize = parameters(&mut m, params, exec);
+    let given: usize = result_type(&mut m, returns, exec);
+    if contract != 0 {
+        let alike: bool = agree(&m, contract, node);
+        if !alike || taken != get(&m, item, names::PARAMS) || given != get(&m, item, names::RETURNS) { blame(&mut m, faults::DIFFERENT, node); }
+    }
+    put(&mut m, item, names::PARAMS, taken);
+    put(&mut m, item, names::RETURNS, given);
+    let clauses: usize = tree::part(&m, if contract != 0 { contract } else { node }, tree::CLAUSES);
+    let effects: usize = get(&m, tree::part(&m, clauses, tree::USES), tree::A);
+    put(&mut m, item, names::EFFECTS, effects);
+}
+
+fn constant_type(m: &mut Vec<usize>, item: usize) uses alloc {
+    let section: usize = get(&m, item, names::SECTION);
+    let node: usize = get(&m, item, names::NODE);
+    enter(&mut m, item, section);
+    let place: usize = tree::first(&m, node);
+    let found: usize = resolve::of(&mut m, place, false, 4096);
+    let parts: usize = facts::written(&m, found, 4096);
+    if (parts & (types::GHOST | types::UNSIZED)) != 0 { blame(&mut m, faults::POSITION, place); }
+    put(&mut m, item, names::TYPE, found);
+}
+
+fn step(m: &mut Vec<usize>, item: usize, round: usize) uses alloc {
+    let kind: usize = get(&m, item, names::KIND);
+    if round == 1 {
+        if kind == tree::TRAIT { trait_members(&mut m, item); }
+        if kind == tree::IMPL { implementation(&mut m, item); }
+        return;
+    }
+    if kind == tree::STRUCT || kind == tree::ENUM { data(&mut m, item); }
+    if kind == tree::FN || kind == tree::SPEC_FN || kind == tree::LEMMA { function(&mut m, item); }
+    if kind == tree::CONST { constant_type(&mut m, item); }
+    if kind == tree::TRAIT {
+        let first: usize = tree::second(&m, get(&m, item, names::NODE));
+        let section: usize = get(&m, item, names::SECTION);
+        enter(&mut m, item, section);
+        bounded(&mut m, first);
+    }
+}
+
+// A function without a body belongs to a trait or to the built-in module.
+fn complete(m: &mut Vec<usize>, item: usize) uses alloc {
+    let kind: usize = get(&m, item, names::KIND);
+    let node: usize = get(&m, item, names::NODE);
+    let parameters: usize = tree::first(&m, tree::part(&m, node, tree::GENERICS));
+    distinct(&mut m, parameters);
+    let owner: usize = get(&m, item, names::OWNER);
+    let core: bool = get(&m, item, names::MODULE) == scanner::word_name(&m, words::CORE);
+    let function: bool = kind == tree::FN || kind == tree::SPEC_FN || kind == tree::LEMMA;
+    if function && tree::has(get(&m, node, tree::A), tree::CONTRACT_ONLY) && !core && get(&m, owner, names::KIND) != tree::TRAIT {
+        blame(&mut m, faults::NO_BODY, node);
+    }
+    if kind == tree::STRUCT || kind == tree::ENUM {
+        let args: usize = open_arguments(&mut m, item);
+        let whole: usize = types::make(&mut m, types::DATA, item, args);
+        let copy: bool = facts::copy(&mut m, whole);
+        let wanted: bool = tree::has(get(&m, item, names::FLAGS), tree::COPY);
+        if arena::failed(&m) && global(&m, arena::FAULT_AT) == 0 {
+            let token: usize = get(&m, node, tree::AT);
+            set_global(&mut m, arena::FAULT_AT, token);
+        }
+        if wanted && !copy && args == 0 { blame(&mut m, faults::COPY, node); }
+    }
+}
+
+// The parameters of an item as its own arguments.
+pub fn open_arguments(m: &mut Vec<usize>, item: usize) -> usize {
+    let mut node: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::GENERICS));
+    let mut reversed: usize = 0;
+    let mut fuel: usize = 4096;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let name: usize = get(&m, node, tree::B);
+        let param: usize = types::make(&mut m, types::PARAM, item, name);
+        reversed = types::make(&mut m, types::CONS, param, reversed);
+        node = tree::next(&m, node);
+    }
+    return types::reverse(&mut m, reversed);
+}
+
+fn pass(m: &mut Vec<usize>, round: usize) uses alloc {
+    let mut item: usize = global(&m, arena::ITEMS);
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if round == 3 { complete(&mut m, item); }
+        else { step(&mut m, item, round); }
+        item = get(&m, item, names::NEXT);
+    }
+}
+
+pub fn all(m: &mut Vec<usize>) {
+    aliases(&mut m);
+    pass(&mut m, 1);
+    pass(&mut m, 2);
+    pass(&mut m, 3);
+}

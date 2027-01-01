@@ -1,0 +1,72 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::failed;
+
+// The parser's main loop. It runs the step function of the innermost frame
+// until the outermost rule is done.
+
+fn inner(m: &mut Vec<usize>, f: usize, rule: usize) -> usize uses alloc {
+    if rule == frame::IF { return statement::if_step(&mut m, f); }
+    if rule == frame::IF_LET { return statement::if_let_step(&mut m, f); }
+    if rule == frame::MATCH { return statement::match_step(&mut m, f); }
+    if rule == frame::ARM { return statement::arm_step(&mut m, f); }
+    if rule == frame::STATEMENT { return statement::step(&mut m, f); }
+    if rule == frame::CLAUSES { return statement::clauses_step(&mut m, f); }
+    if rule == frame::CLAUSE { return statement::clause_step(&mut m, f); }
+    if rule == frame::FIELD_PATTERN { return pattern::field_step(&mut m, f); }
+    if rule == frame::ARGUMENT { return expression::argument_step(&mut m, f); }
+    if rule == frame::FIELD_VALUE { return expression::value_step(&mut m, f); }
+    if rule == frame::LINK { return expression::link_step(&mut m, f); }
+    return expression::binder_step(&mut m, f);
+}
+
+fn outer(s: &[u8], m: &mut Vec<usize>, f: usize, rule: usize) -> usize uses alloc {
+    if rule == frame::ITEM { return item::step(&mut m, f); }
+    if rule == frame::GENERICS { return item::generics_step(&mut m, f); }
+    if rule == frame::PARAMETER { return item::parameter_step(&mut m, f); }
+    if rule == frame::PARAMS { return item::params_step(&mut m, f); }
+    if rule == frame::PARAM { return item::param_step(&mut m, f); }
+    if rule == frame::RETURNS { return item::returns_step(&mut m, f); }
+    if rule == frame::MEMBER { return item::member_step(&mut m, f); }
+    if rule == frame::VARIANT { return item::variant_step(&mut m, f); }
+    if rule == frame::EXAMPLE_ARGUMENT { return item::sample_step(&mut m, f); }
+    if rule == frame::SECTION { return item::section_step(&s, &mut m, f); }
+    return item::file_step(&mut m, f);
+}
+
+fn step(s: &[u8], m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let rule: usize = get(&m, f, frame::RULE);
+    if rule == frame::EXPR { return expression::step(&mut m, f); }
+    if rule == frame::TYPE { return pattern::type_step(&mut m, f); }
+    if rule == frame::PATTERN { return pattern::pattern_step(&mut m, f); }
+    if rule == frame::BLOCK { return statement::block_step(&mut m, f); }
+    if rule <= frame::CLAUSE { return inner(&mut m, f, rule); }
+    return outer(&s, &mut m, f, rule);
+}
+
+// The PROGRAM node, or zero after a fault.
+pub fn parse(s: &[u8], m: &mut Vec<usize>) -> usize {
+    let base: usize = take(&mut m, frame::FRAME_SIZE);
+    let mut f: usize = frame::push(&mut m, base, frame::FILE, 0);
+    // Each token is passed by a bounded number of steps.
+    let mut fuel: usize = (arena::global(&m, arena::TOKEN_COUNT) +% 64) *% 64;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if failed(&m) { return 0; }
+        let next: usize = step(&s, &mut m, f);
+        if next == frame::DONE {
+            let node: usize = get(&m, f, frame::NODE);
+            f = get(&m, f, frame::UP);
+            if f == base { return node; }
+            frame::receive(&mut m, f, node);
+        } else if next != frame::AGAIN {
+            let want: usize = get(&m, f, frame::WANT);
+            f = frame::push(&mut m, f, next, want);
+        }
+    }
+    frame::wrong(&mut m, faults::NEVER_ENDS);
+    return 0;
+}

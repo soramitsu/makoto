@@ -123,21 +123,46 @@ fn origins_ok(d: &Doc, name: &[u8], group: &[usize], problem: &mut Vec<u8>) -> b
     false
 }
 
-// Entry nodes of one package, newest release first.
+// Entry nodes of one package, newest release first. For short histories
+// at most six comparisons cost less than building a separate sort key pool.
 fn sorted(d: &Doc, keys: &[Key], lo: usize, hi: usize) -> Vec<usize> uses alloc {
     let mut out: Vec<usize> = vec_new();
-    let mut i = lo;
-    while i < hi decreases hi-i {
-        let e = keys[i].value;
-        cert_text::cell(&mut out,e);
-        let v = version_of(&d,e);
-        let mut j = i-lo;
-        while j > 0 && order(version_of(&d,out[j-1]),v) == 0 decreases j {
-            out[j] = out[j-1];
-            j -= 1;
+    if hi-lo == 1 { cert_text::cell(&mut out,keys[lo].value); return out; }
+    if hi-lo <= 4 {
+        for i in lo..hi {
+            let e = keys[i].value;
+            cert_text::cell(&mut out,e);
+            let v = version_of(&d,e);
+            let mut j = i-lo;
+            while j > 0 && order(version_of(&d,out[j-1]),v) == 0 decreases j {
+                out[j] = out[j-1];
+                j -= 1;
+            }
+            out[j] = e;
         }
-        out[j] = e;
-        i += 1;
+        return out;
+    }
+    // Fixed-width components give numeric order without reparsing versions
+    // at each comparison or shifting an unbounded number of entries.
+    let mut pool: Vec<u8> = vec_new();
+    let mut versions: Vec<Key> = vec_new();
+    let room = vec_try_reserve(&mut versions,hi-lo);
+    assert room;
+    for i in lo..hi {
+        let e = keys[i].value;
+        let v = version_of(&d,e);
+        let start = pool.len();
+        cert_text::fixed(&mut pool,v.major as usize);
+        cert_text::fixed(&mut pool,v.minor as usize);
+        cert_text::fixed(&mut pool,v.patch as usize);
+        vec_push(&mut versions,Key { start: start, end: pool.len(), value: e });
+    }
+    let ordered = std::byte_index::sort(&pool,&mut versions);
+    assert ordered;
+    let mut i = versions.len();
+    while i > 0 decreases i {
+        i -= 1;
+        cert_text::cell(&mut out,versions[i].value);
     }
     out
 }
@@ -251,8 +276,7 @@ pub fn record(d: &Doc, index: usize, name: &[u8], version: &[u8]) -> usize {
 
 pub fn yanked(d: &Doc, release: usize) -> bool { cert_value::is_true(&d,find(&d,release,b"yanked")) }
 
-fn origin(d: &Doc, index: usize, name: &[u8]) -> usize {
-    let list = releases(&d,index,&name);
+fn origin(d: &Doc, list: usize) -> usize {
     if list == NONE { return NONE; }
     find(&d,find(&d,first(&d,list),b"pin"),b"url")
 }
@@ -309,7 +333,7 @@ pub fn check_lock(d: &Doc, index: usize, l: &Doc, lock: usize, problem: &mut Vec
             put(&mut all,&head);
             put_pin(&mut all,&l,before);
             put(&mut all,b", new ");
-            let url = origin(&d,index,&name);
+            let url = origin(&d,releases(&d,index,&name));
             if r != NONE { put_pin(&mut all,&d,find(&d,r,b"pin")); }
             else if url != NONE && cert_value::compare_text(&d,url,&l,find(&l,before,b"url")) != 0 {
                 let place = text(&d,url);
@@ -338,11 +362,9 @@ fn change(out: &mut Doc, changes: usize, a: &Doc, before: usize, b: &Doc, now: u
         if from != NONE && cert_value::compare_text(&a,from,&b,find(&b,find(&b,now,b"pin"),b"url")) != 0 { kind = MOVED; }
     } else if now == NONE { kind = REMOVED; }
     else if !same_pin(&a,find(&a,before,b"pin"),&b,find(&b,now,b"pin")) { kind = REWRITTEN; }
-    else {
-        let x = cert_value::canonical(&a,before);
-        let y = cert_value::canonical(&b,now);
-        if compare(&x,&y) == 0 { return; }
-    }
+    // The version and pin match. These are the only remaining fields of release().
+    else if yanked(&a,before) == yanked(&b,now)
+        && cert_value::same(&a,find(&a,before,b"advisory"),&b,find(&b,now,b"advisory")) { return; }
     let label = cert_text::word(&KINDS,kind);
     let n = cert_value::table(&mut out);
     cert_value::push(&mut out,changes,n);
@@ -372,19 +394,44 @@ fn change(out: &mut Doc, changes: usize, a: &Doc, before: usize, b: &Doc, now: u
     }
 }
 
-// Put the names below a table, or the versions of a list, in one sorted set.
-fn collect(set: &mut Doc, list: usize, d: &Doc, from: usize, versions: bool) uses alloc {
-    if from == NONE { return; }
-    let mut n = first(&d,from);
-    while n != NONE {
-        if versions {
-            let version = text(&d,find(&d,n,b"version"));
-            cert_value::push_text(&mut set,list,&version);
-        } else {
-            let name = key(&d,n);
-            cert_value::push_text(&mut set,list,&name);
-        }
-        n = next(&d,n);
+// The model stores releases newest first. Diff needs byte order, with each
+// version still pointing at its release in the original document.
+fn by_version(d: &Doc, list: usize, keys: &mut Vec<Key>) uses alloc {
+    if list == NONE { return; }
+    let room = vec_try_reserve(&mut keys,cert_value::size(&d,list));
+    assert room;
+    let mut r = first(&d,list);
+    while r != NONE {
+        let v = find(&d,r,b"version");
+        vec_push(&mut keys,Key { start: cert_value::get(&d,v,cert_value::TEXT), end: cert_value::get(&d,v,cert_value::TEXT_END), value: r });
+        r = next(&d,r);
+    }
+    let unique = std::byte_index::sort_unique(&d.pool,&mut keys);
+    assert unique;
+}
+
+fn package_name(a: &Doc, left: usize, b: &Doc, right: usize) -> Vec<u8> uses alloc {
+    if left == NONE { return key(&b,right); }
+    key(&a,left)
+}
+
+fn diff_package(a: &Doc, left: usize, b: &Doc, right: usize, out: &mut Doc, changes: usize) uses alloc {
+    let name = package_name(&a,left,&b,right);
+    let from = origin(&a,left);
+    let mut x: Vec<Key> = vec_new();
+    let mut y: Vec<Key> = vec_new();
+    by_version(&a,left,&mut x);
+    by_version(&b,right,&mut y);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < x.len() || j < y.len() decreases x.len()-i+(y.len()-j) {
+        let direction = if i == x.len() { 1i32 } else if j == y.len() { -1i32 }
+            else { compare(&a.pool[x[i].start..x[i].end],&b.pool[y[j].start..y[j].end]) };
+        let mut before = NONE;
+        let mut now = NONE;
+        if direction <= 0 { before = x[i].value; i += 1; }
+        if direction >= 0 { now = y[j].value; j += 1; }
+        change(&mut out,changes,&a,before,&b,now,&name,from);
     }
 }
 
@@ -400,33 +447,20 @@ pub fn diff(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, problem:
         return NONE;
     }
     let changes = cert_value::array(&mut out);
-    let mut set = cert_value::new();
-    let names = cert_value::array(&mut set);
-    collect(&mut set,names,&a,find(&a,before,b"packages"),false);
-    collect(&mut set,names,&b,find(&b,now,b"packages"),false);
-    cert_value::sort_texts(&mut set,names);
-    let mut n = first(&set,names);
-    while n != NONE {
-        let after = next(&set,n);
-        let repeated = after != NONE && cert_value::compare_text(&set,n,&set,after) == 0;
-        if !repeated {
-            let name = text(&set,n);
-            let versions = cert_value::array(&mut set);
-            collect(&mut set,versions,&a,releases(&a,before,&name),true);
-            collect(&mut set,versions,&b,releases(&b,now,&name),true);
-            cert_value::sort_texts(&mut set,versions);
-            let mut v = first(&set,versions);
-            while v != NONE {
-                let later = next(&set,v);
-                let again = later != NONE && cert_value::compare_text(&set,v,&set,later) == 0;
-                if !again {
-                    let version = text(&set,v);
-                    change(&mut out,changes,&a,record(&a,before,&name,&version),&b,record(&b,now,&name,&version),&name,origin(&a,before,&name));
-                }
-                v = later;
-            }
-        }
-        n = after;
+    // parse already emits the packages in byte order. members checks that
+    // order in one pass and sorts only if the table was rearranged.
+    let x = cert_value::members(&a,find(&a,before,b"packages"));
+    let y = cert_value::members(&b,find(&b,now,b"packages"));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < x.len() || j < y.len() decreases x.len()-i+(y.len()-j) {
+        let direction = if i == x.len() { 1i32 } else if j == y.len() { -1i32 }
+            else { cert_value::compare_keys(&a,x[i],&b,y[j]) };
+        let mut left = NONE;
+        let mut right = NONE;
+        if direction <= 0 { left = x[i]; i += 1; }
+        if direction >= 0 { right = y[j]; j += 1; }
+        diff_package(&a,left,&b,right,&mut out,changes);
     }
     changes
 }

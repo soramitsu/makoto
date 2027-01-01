@@ -4,6 +4,10 @@
 | --- | --- |
 | Try it for the first time | [Guided walkthrough](https://makoto-lang.org/makoto-learn/) |
 | Fit a table of examples | [Learn from input and output examples](#learn-from-input-and-output-examples) |
+| Fit counts over many empty bins | [Poisson mixtures with exposure totals](learn-poisson.md) |
+| Learn rare events and limit false positives | [Grouped rates, cutoffs and abstention](learn-poisson.md#rare-events-in-groups) |
+| Measure short bursts against local activity | [Conditional count features](learn-poisson.md#measure-concentration-in-nested-windows) |
+| Compare a sensor with its recent history | [Timed series and missing records](learn-poisson.md#compare-a-timed-series-with-its-history) |
 | Replace a function you already have | [Learn from a function](#learn-from-a-function-without-writing-a-wrapper) |
 | Work with `BigInt` or integers beyond 32 bits | [Learn with integers of any size](#learn-with-integers-of-any-size) |
 | Compare a learned function with the original | [Evaluate and compare](#evaluate-and-compare-saved-functions) |

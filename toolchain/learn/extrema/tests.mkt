@@ -26,12 +26,76 @@ mod prefix;
 mod ledger;
 mod ridge;
 mod feedback;
+use cohort::Cohort;
 
 fn zeros(n: usize) -> Vec<usize> uses alloc {
     let mut out: Vec<usize> = vec_new();
     assert vec_try_reserve(&mut out, n);
     for i in 0usize..n { vec_push(&mut out, 0usize); }
     out
+}
+
+// Use a full sort and the pilot's binary searches as an independent
+// reference for both whole-recording codes and the one-percent cutoff.
+fn check_recording_ranks(c: &Cohort) uses alloc {
+    for side in 0usize..2 {
+        let minimum = side == 0;
+        let codes = learned::codes(&c, minimum);
+        assert codes.len() == c.ranks.len();
+        for r in 0usize..c.count {
+            let base = c.starts[r];
+            let end = c.starts[r + 1];
+            let len = end - base;
+            let mut sorted: Vec<u64> = vec_new();
+            assert vec_try_reserve(&mut sorted, len);
+            for i in base..end { vec_push(&mut sorted, c.ranks[i]); }
+            heap::sort(&mut sorted);
+            let mut low = 0u64;
+            let mut high = 0u64;
+            for i in base..end {
+                assert codes[i] == lag::code(minimum, &sorted, c.ranks[i]);
+                if c.ranks[i] == sorted[0] { low = c.values[i]; }
+                if c.ranks[i] == sorted[len - 1] { high = c.values[i]; }
+            }
+            let t = score::truth(&c, r, minimum);
+            let tail = (len + 99) / 100;
+            assert t.minimum == minimum && t.span == real::sub(high, low);
+            assert t.best == (if minimum { sorted[0] } else { sorted[len - 1] });
+            assert t.cutoff == (if minimum { sorted[tail - 1] } else { sorted[len - tail] });
+            assert t.optimum == (if minimum { low } else { high });
+        }
+    }
+}
+
+#[test]
+fn whole_recording_ranks_match_sorted_samples() uses alloc {
+    // All tied, all distinct, then ties across the two-sample cutoff.
+    let mut starts = zeros(4);
+    starts[1] = 3;
+    starts[2] = 103;
+    starts[3] = 204;
+    let mut values: Vec<u64> = vec_new();
+    let mut ranks: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut values, 204) && vec_try_reserve(&mut ranks, 204);
+    for r in 0usize..3 {
+        for i in 0usize..starts[r + 1] - starts[r] {
+            let value = if r == 0 { if i == 2 { real::neg(0) } else { 0u64 } }
+                else if r == 1 { real::f((37 * i) % 100) } else { real::f(i % 17) };
+            vec_push(&mut values, value);
+        }
+        let row = recorded::ranks(&values[starts[r]..starts[r + 1]]);
+        for i in 0usize..row.len() { vec_push(&mut ranks, row[i]); }
+    }
+    let names: Vec<u8> = vec_new();
+    let ends: Vec<usize> = vec_new();
+    let mut c = Cohort { count: 3, names: names, ends: ends, starts: starts, values: values, ranks: ranks };
+    check_recording_ranks(&c);
+    // Holes within the table and two ways to leave its range.
+    for i in 103usize..204 { c.ranks[i] = 5 * c.ranks[i]; }
+    check_recording_ranks(&c);
+    c.ranks[76] = 0;
+    c.ranks[203] = 18446744073709551615;
+    check_recording_ranks(&c);
 }
 
 fn has(trace: &[usize], count: usize, time: usize) -> bool {

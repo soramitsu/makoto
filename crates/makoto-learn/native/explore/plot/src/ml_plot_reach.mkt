@@ -2,7 +2,7 @@ use ml_plot::{Axis, Panel, Share, axis};
 use ml_plot_extent::{extent_of, values_of};
 use ml_plot_lanes::arrangement;
 use ml_plot_model::{Kind, has_values};
-use ml_plot_scale::{is_nothing, joined, nothing, placed, usable, widened};
+use ml_plot_scale::{bent, is_nothing, joined, nothing, placed, straight, usable, widened};
 use ml_real::{max, min};
 use ml_vec::push;
 
@@ -121,6 +121,7 @@ fn own(f: &Figure, panel: usize) -> Result<Need, Error>
     let sx = setting(&f, panel, false);
     let sy = setting(&f, panel, true);
     let mut based = false;
+    let mut bars = nothing();
     for i in 0..f.marks.len() {
         if f.marks[i].panel == panel {
             let e = extent_of(&f.marks[i], sx.scale, sy.scale);
@@ -129,6 +130,9 @@ fn own(f: &Figure, panel: usize) -> Result<Need, Error>
             n.x_tight = n.x_tight || e.x_tight;
             n.y_tight = n.y_tight || e.y_tight;
             based = based || e.based;
+            if stands(f.marks[i].kind) {
+                bars = joined(bars, e.y);
+            }
             n.pad = max(n.pad, beyond(&f.marks[i], f.theme.marker));
             if f.marks[i].kind == Kind::Histogram {
                 n.histograms = n.histograms +% 1;
@@ -164,6 +168,11 @@ fn own(f: &Figure, panel: usize) -> Result<Need, Error>
         }
         n.y_held = Held { low: n.y.low == 0.0, high: n.y.high == 0.0 };
     }
+    if let Scale::Log = sy.scale {
+        if bars.low <= bars.high && n.y.low < n.y.high {
+            n.y = widened(n.y, sy.scale, footing(bars.low, n.y.high));
+        }
+    }
     if n.x_tight {
         n.x_held = Held { low: true, high: true };
     }
@@ -172,6 +181,29 @@ fn own(f: &Figure, panel: usize) -> Result<Need, Error>
     }
     n.y_tight = n.y_tight || based;
     Ok(n)
+}
+
+/// Whether a mark is a bar, which shows its value by its height alone.
+fn stands(k: Kind) -> bool {
+    match k {
+        Kind::Bars => true,
+        Kind::Histogram => true,
+        _ => false,
+    }
+}
+
+/// The natural logarithm of 2.
+const DOUBLE: f64 = 0.6931471805599453;
+
+/// Where a logarithmic axis for bars from `low` to `high` begins. It has no 0 to stand on, and a bar that ends at the lower
+/// end of its axis cannot be seen. The least bar gets a twentieth of the height, or a factor of 2 if that is more.
+fn footing(low: f64, high: f64) -> f64 {
+    let a = bent(Scale::Log, low);
+    let b = bent(Scale::Log, high);
+    if b - a <= 19.0 * DOUBLE {
+        return 0.5 * low;
+    }
+    straight(Scale::Log, a - (b - a) / 19.0)
 }
 
 const INFINITE: f64 = 1e300;

@@ -1,0 +1,446 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+
+// The operands that have been computed and not yet used, and the values that
+// the function has to release.
+//
+// An operand is C text for a value or a place. As long as nothing else is
+// written, it can stay text and become a part of a larger expression. Before
+// any statement is written, each pending operand that the statement could
+// change, or whose failure has to come first, is stored in a variable `eN`.
+
+pub const KIND: usize = 0;
+pub const FROM: usize = 1;
+pub const TO: usize = 2;
+pub const TYPE: usize = 3;
+pub const SHAPE: usize = 4;
+pub const OWNER: usize = 5;
+pub const HOLD_SIZE: usize = 6;
+const DEPTH: usize = 65536;
+
+// Kinds: a literal or a variable that never changes, a variable that may
+// change, an expression, a place that is found without computing anything,
+// and a place whose position is computed and checked.
+pub const ATOM: usize = 1;
+pub const CELL: usize = 2;
+pub const PURE: usize = 3;
+pub const PLACE: usize = 4;
+pub const SPOT: usize = 5;
+// An expression whose value nobody owns yet, such as the result of a call.
+pub const FRESH: usize = 6;
+
+// Shapes: the value itself, a pointer to it, or a pointer with a length.
+pub const VALUE: usize = 0;
+pub const POINTER: usize = 1;
+pub const VIEW: usize = 2;
+
+// Owners.
+pub const ALIVE: usize = 0;
+pub const SORT: usize = 1;
+pub const NUMBER: usize = 2;
+pub const OWNED: usize = 3;
+pub const OWNER_SIZE: usize = 4;
+pub const VARIABLE: usize = 1;
+pub const TEMPORARY: usize = 2;
+pub const SCRATCH: usize = 3;
+// At most this many operands of one expression are released after it.
+const LATE: usize = 4096;
+
+pub fn start(m: &mut Vec<usize>) {
+    let holds: usize = take(&mut m, 393216);
+    let owners: usize = take(&mut m, 262144);
+    set_global(&mut m, arena::HOLDS, holds);
+    set_global(&mut m, arena::OWNERS, owners);
+    let late: usize = take(&mut m, LATE);
+    set_global(&mut m, arena::LATER, late);
+}
+
+pub fn reset(m: &mut [usize]) {
+    set_global(&mut m, arena::HOLD_COUNT, 0);
+    set_global(&mut m, arena::HOLD_READY, 0);
+    set_global(&mut m, arena::TEXT_END, 0);
+    set_global(&mut m, arena::TEMPS, 0);
+    set_global(&mut m, arena::OWNER_COUNT, 0);
+}
+
+pub fn temporary(m: &mut [usize]) -> usize {
+    let number: usize = global(&m, arena::TEMPS) +% 1;
+    set_global(&mut m, arena::TEMPS, number);
+    return number;
+}
+
+// The text behind the operands. It is overwritten once no operand is left.
+// The contracts of the next two stand in the companion, because the bootstrap
+// compiler checks a clause that stands here on every call, with a copy of the
+// whole vector for `old`.
+
+pub fn room(m: &mut [usize], t: &mut Vec<u8>, wanted: usize) -> bool {
+    let mut fuel: usize = wanted;
+    if t.len() >= wanted { return true; }
+    let size: usize = t.len();
+    let missing: usize = wanted - size;
+    let mut ready: bool = true;
+    // The size at least doubles, so that a long text is not copied often.
+    if missing > vec_capacity(&t) -% size {
+        ready = vec_try_reserve(&mut t, if missing > size { missing } else { size });
+    }
+    if !ready { arena::fail(&mut m, faults::MEMORY, 0); return false; }
+    while t.len() < wanted && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        vec_push(&mut t, 0);
+    }
+    return t.len() >= wanted;
+}
+
+pub fn write(t: &mut [u8], at: usize, byte: u8) {
+    if at < t.len() { t[at] = byte; }
+}
+
+pub fn text(m: &mut [usize], t: &mut Vec<u8>, bytes: &[u8]) {
+    let at: usize = global(&m, arena::TEXT_END);
+    let ready: bool = room(&mut m, &mut t, at +% bytes.len());
+    if !ready { return; }
+    let mut i: usize = 0;
+    while i < bytes.len()
+        decreases bytes.len() - i
+    {
+        write(&mut t, at +% i, bytes[i]);
+        i = i + 1;
+    }
+    set_global(&mut m, arena::TEXT_END, at +% bytes.len());
+}
+
+// A text that was made with `output::start`, without its first byte.
+pub fn rest(m: &mut [usize], t: &mut Vec<u8>, made: &[u8]) {
+    let count: usize = made.len();
+    if !output::complete(&made) { arena::fail(&mut m, faults::MEMORY, 0); return; }
+    text(&mut m, &mut t, &made[1..count]);
+}
+
+pub fn digits(m: &mut [usize], t: &mut Vec<u8>, value: usize) {
+    let mut made: Vec<u8> = vec_new();
+    let begun: bool = output::start(&mut made, b" ");
+    output::number(&mut made, value);
+    if begun { rest(&mut m, &mut t, &made); }
+}
+
+// Operands are counted from the top of the stack, beginning with zero.
+pub fn record(m: &[usize], back: usize) -> usize {
+    let count: usize = global(&m, arena::HOLD_COUNT);
+    if back >= count || count > DEPTH { return 0; }
+    return global(&m, arena::HOLDS) +% (count - 1 - back) *% HOLD_SIZE;
+}
+
+// Append the text of an operand to the text.
+pub fn copy(m: &mut [usize], t: &mut Vec<u8>, operand: usize) {
+    let from: usize = get(&m, operand, FROM);
+    let to: usize = get(&m, operand, TO);
+    let at: usize = global(&m, arena::TEXT_END);
+    if to < from || to > at { return; }
+    let count: usize = to - from;
+    let ready: bool = room(&mut m, &mut t, at +% count);
+    if !ready { return; }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let byte: u8 = scanner::byte(&t, from +% i);
+        write(&mut t, at +% i, byte);
+        i = i + 1;
+    }
+    set_global(&mut m, arena::TEXT_END, at +% count);
+}
+
+// Append the text of an operand to the program.
+pub fn send(m: &[usize], o: &mut Vec<u8>, t: &[u8], operand: usize) {
+    let from: usize = get(&m, operand, FROM);
+    let to: usize = get(&m, operand, TO);
+    output::part(&mut o, &t, from, to);
+}
+
+pub fn mark(m: &[usize]) -> usize { return global(&m, arena::TEXT_END); }
+
+// The text since `from` becomes an operand.
+pub fn push(m: &mut [usize], from: usize, kind: usize, t: usize, shape: usize) {
+    let count: usize = global(&m, arena::HOLD_COUNT);
+    if count >= DEPTH { arena::fail(&mut m, faults::LONG, 0); return; }
+    let made: usize = global(&m, arena::HOLDS) +% count *% HOLD_SIZE;
+    let end: usize = global(&m, arena::TEXT_END);
+    put(&mut m, made, KIND, kind);
+    put(&mut m, made, FROM, from);
+    put(&mut m, made, TO, end);
+    put(&mut m, made, TYPE, t);
+    put(&mut m, made, SHAPE, shape);
+    put(&mut m, made, OWNER, 0);
+    set_global(&mut m, arena::HOLD_COUNT, count + 1);
+}
+
+pub fn remove(m: &mut [usize], number: usize) {
+    let count: usize = global(&m, arena::HOLD_COUNT);
+    let left: usize = if number > count { 0 } else { count - number };
+    set_global(&mut m, arena::HOLD_COUNT, left);
+    if global(&m, arena::HOLD_READY) > left { set_global(&mut m, arena::HOLD_READY, left); }
+}
+
+// Take operands away when no new text depends on them.
+pub fn discard(m: &mut [usize], number: usize) {
+    remove(&mut m, number);
+    if global(&m, arena::HOLD_COUNT) == 0 { set_global(&mut m, arena::TEXT_END, 0); }
+}
+
+// A new operand made of the text since `from` takes the place of others.
+pub fn replace(m: &mut [usize], number: usize, from: usize, kind: usize, t: usize, shape: usize) {
+    remove(&mut m, number);
+    push(&mut m, from, kind, t, shape);
+}
+
+// Owners.
+
+fn owner(m: &[usize], position: usize) -> usize {
+    if position == 0 || position > DEPTH { return 0; }
+    return global(&m, arena::OWNERS) +% (position - 1) *% OWNER_SIZE;
+}
+
+// A value that has to be released when its scope ends. The result is its
+// position, counted from one.
+pub fn own(m: &mut [usize], sort: usize, number: usize, t: usize) -> usize {
+    let count: usize = global(&m, arena::OWNER_COUNT);
+    if count >= DEPTH { arena::fail(&mut m, faults::LONG, 0); return 0; }
+    let made: usize = owner(&m, count + 1);
+    put(&mut m, made, ALIVE, 1);
+    put(&mut m, made, SORT, sort);
+    put(&mut m, made, NUMBER, number);
+    put(&mut m, made, OWNED, t);
+    set_global(&mut m, arena::OWNER_COUNT, count + 1);
+    return count + 1;
+}
+
+pub fn owners(m: &[usize]) -> usize { return global(&m, arena::OWNER_COUNT); }
+
+// The value has gone elsewhere.
+pub fn release(m: &mut [usize], position: usize) {
+    let part1: usize = owner(&m, position);
+    put(&mut m, part1, ALIVE, 0);
+    let mut count: usize = owners(&m);
+    while count > 0 && get(&m, owner(&m, count), ALIVE) == 0
+        decreases count
+    {
+        count = count - 1;
+    }
+    set_global(&mut m, arena::OWNER_COUNT, count);
+}
+
+fn letter(o: &mut Vec<u8>, sort: usize, number: usize) uses alloc {
+    if sort == VARIABLE { output::text(&mut o, b"v"); } else { output::text(&mut o, b"e"); }
+    output::number(&mut o, number);
+}
+
+// Write the statement that releases one owner.
+pub fn drop(m: &mut [usize], o: &mut Vec<u8>, position: usize) {
+    let at: usize = owner(&m, position);
+    if get(&m, at, ALIVE) == 0 { return; }
+    let sort: usize = get(&m, at, SORT);
+    if sort == SCRATCH {
+        output::text(&mut o, b"r_scratch_free(");
+    } else {
+        let part1: usize = get(&m, at, OWNED);
+        glue::drop(&mut m, &mut o, part1);
+        output::text(&mut o, b"(&");
+    }
+    letter(&mut o, sort, get(&m, at, NUMBER));
+    output::text(&mut o, b");\n");
+}
+
+// Write the statements that release all owners above `to`. They stay on the
+// stack, because an early exit leaves the rest of the function unchanged.
+pub fn unwind(m: &mut [usize], o: &mut Vec<u8>, to: usize) {
+    let mut count: usize = owners(&m);
+    while count > to
+        decreases count
+    {
+        drop(&mut m, &mut o, count);
+        count = count - 1;
+    }
+}
+
+pub fn cut(m: &mut [usize], to: usize) {
+    if owners(&m) > to { set_global(&mut m, arena::OWNER_COUNT, to); }
+}
+
+// `T eN = `, and for a pointer or a view the type that fits it.
+pub fn declare(m: &mut [usize], o: &mut Vec<u8>, t: usize, shape: usize, number: usize) {
+    if shape == VIEW { output::text(&mut o, b"m_slice"); } else { layout::name(&mut m, &mut o, t); }
+    if shape == POINTER { output::text(&mut o, b" *e"); } else { output::text(&mut o, b" e"); }
+    output::number(&mut o, number);
+}
+
+fn renamed(m: &mut [usize], t: &mut Vec<u8>, operand: usize, before: &[u8], number: usize, after: &[u8]) uses alloc {
+    let from: usize = mark(&m);
+    text(&mut m, &mut t, &before);
+    digits(&mut m, &mut t, number);
+    text(&mut m, &mut t, &after);
+    let to: usize = mark(&m);
+    put(&mut m, operand, FROM, from);
+    put(&mut m, operand, TO, to);
+}
+
+// Store an operand in a variable of its own.
+pub fn settle(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, operand: usize) {
+    let kind: usize = get(&m, operand, KIND);
+    let shape: usize = get(&m, operand, SHAPE);
+    let of: usize = get(&m, operand, TYPE);
+    if kind == ATOM || kind == PLACE || operand == 0 { return; }
+    let made: usize = temporary(&mut m);
+    if kind == SPOT {
+        declare(&mut m, &mut o, of, POINTER, made);
+        output::text(&mut o, b" = &");
+        send(&m, &mut o, &t, operand);
+        output::text(&mut o, b";\n");
+        renamed(&mut m, &mut t, operand, b"(*e", made, b")");
+        put(&mut m, operand, KIND, PLACE);
+        return;
+    }
+    declare(&mut m, &mut o, of, shape, made);
+    output::text(&mut o, b" = ");
+    send(&m, &mut o, &t, operand);
+    output::text(&mut o, b";\n");
+    renamed(&mut m, &mut t, operand, b"e", made, b"");
+    put(&mut m, operand, KIND, ATOM);
+    let known: usize = facts::of(&mut m, of, 0, 4096);
+    if shape != VALUE || !tree::has(known, types::OWNS) { return; }
+    if tree::has(known, types::COPY) && kind != FRESH {
+        glue::keep(&mut m, &mut o, of);
+        output::text(&mut o, b"(&e");
+        output::number(&mut o, made);
+        output::text(&mut o, b");\n");
+    }
+    let before: usize = get(&m, operand, OWNER);
+    if before != 0 { drop(&mut m, &mut o, before); release(&mut m, before); }
+    let position: usize = own(&mut m, TEMPORARY, made, of);
+    put(&mut m, operand, OWNER, position);
+}
+
+// Store the pending operands below the top `spared`, in order. A statement
+// may be written after this without a change to any of them.
+pub fn under(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, spared: usize) {
+    let count: usize = global(&m, arena::HOLD_COUNT);
+    let limit: usize = if spared > count { 0 } else { count - spared };
+    let mut at: usize = global(&m, arena::HOLD_READY);
+    while at < limit
+        decreases limit - at
+    {
+        let part1: usize = record(&m, count - 1 -% at);
+        settle(&mut m, &mut o, &mut t, part1);
+        at = at + 1;
+    }
+    if at > global(&m, arena::HOLD_READY) { set_global(&mut m, arena::HOLD_READY, at); }
+}
+
+pub fn flush(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>) { under(&mut m, &mut o, &mut t, 0); }
+
+// The expression that is being written uses up the top operands. A value
+// that it takes has a new owner. One that it only reads, and one that it
+// reaches through a pointer, is released after the statement, by `late`.
+pub fn spend(m: &mut [usize], number: usize, reads: bool) {
+    let mut back: usize = 0;
+    let mut count: usize = global(&m, arena::LATER_COUNT);
+    while back < number
+        decreases number - back
+    {
+        let operand: usize = record(&m, back);
+        let position: usize = get(&m, operand, OWNER);
+        if position != 0 {
+            if !reads && get(&m, operand, SHAPE) == VALUE { release(&mut m, position); }
+            else {
+                if count >= LATE { arena::fail(&mut m, faults::LONG, 0); return; }
+                let part1: usize = global(&m, arena::LATER);
+                put(&mut m, part1, count, position);
+                count = count + 1;
+            }
+        }
+        back = back + 1;
+    }
+    set_global(&mut m, arena::LATER_COUNT, count);
+}
+
+pub fn late(m: &mut [usize], o: &mut Vec<u8>) {
+    let mut count: usize = global(&m, arena::LATER_COUNT);
+    while count > 0
+        decreases count
+    {
+        count = count - 1;
+        let position: usize = get(&m, global(&m, arena::LATER), count);
+        drop(&mut m, &mut o, position);
+        release(&mut m, position);
+    }
+    set_global(&mut m, arena::LATER_COUNT, 0);
+}
+
+// The text since `from` is an expression over the top `number` operands and
+// takes their place. With `now` it is stored at once.
+pub fn conclude(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, number: usize, from: usize, kind: usize, of: usize, now: bool) {
+    remove(&mut m, number);
+    push(&mut m, from, kind, of, VALUE);
+    if now || kind == FRESH || global(&m, arena::LATER_COUNT) != 0 { flush(&mut m, &mut o, &mut t); }
+    late(&mut m, &mut o);
+}
+
+// The same for an expression without a value, which becomes a statement.
+pub fn perform(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, number: usize, from: usize) {
+    let to: usize = mark(&m);
+    remove(&mut m, number);
+    flush(&mut m, &mut o, &mut t);
+    output::part(&mut o, &t, from, to);
+    output::text(&mut o, b";\n");
+    late(&mut m, &mut o);
+    nothing(&mut m, &mut t, types::UNIT);
+}
+
+// The operand of an expression without a value.
+pub fn nothing(m: &mut Vec<usize>, t: &mut Vec<u8>, tag: usize) {
+    let from: usize = mark(&m);
+    let of: usize = types::scalar(&mut m, tag);
+    text(&mut m, &mut t, b"0");
+    push(&mut m, from, ATOM, of, VALUE);
+}
+
+// Release the top operand after a statement that has only read it.
+pub fn close(m: &mut [usize], o: &mut Vec<u8>) {
+    spend(&mut m, 1, true);
+    late(&mut m, &mut o);
+    discard(&mut m, 1);
+}
+
+// The C name of a type as part of an expression.
+pub fn type_name(m: &mut [usize], t: &mut Vec<u8>, of: usize) {
+    let mut made: Vec<u8> = vec_new();
+    let begun: bool = output::start(&mut made, b" ");
+    layout::name(&mut m, &mut made, of);
+    if begun { rest(&mut m, &mut t, &made); }
+}
+
+// Move the value at the place on top of the stack into a variable of its own
+// and leave zeros behind.
+pub fn seize(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>) {
+    let operand: usize = record(&m, 0);
+    let of: usize = get(&m, operand, TYPE);
+    under(&mut m, &mut o, &mut t, 1);
+    let made: usize = temporary(&mut m);
+    declare(&mut m, &mut o, of, VALUE, made);
+    output::text(&mut o, b" = ");
+    send(&m, &mut o, &t, operand);
+    output::text(&mut o, b";\n");
+    send(&m, &mut o, &t, operand);
+    output::text(&mut o, b" = (");
+    layout::name(&mut m, &mut o, of);
+    output::text(&mut o, b"){0};\n");
+    renamed(&mut m, &mut t, operand, b"e", made, b"");
+    put(&mut m, operand, KIND, ATOM);
+    let position: usize = own(&mut m, TEMPORARY, made, of);
+    put(&mut m, operand, OWNER, position);
+}

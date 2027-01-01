@@ -1,0 +1,197 @@
+use arena::get;
+use arena::put;
+use arena::take;
+use arena::global;
+use arena::set_global;
+
+// What is known about the variables at a point of a function, kept in the
+// word FLOW of each. A trail remembers every change with the value before it,
+// so the state at the beginning of a branch can be restored, and the states
+// at the ends of several ways are joined at a cost that depends only on what
+// they changed.
+
+// The value has moved away on some way to here.
+pub const MOVED: usize = 1;
+// The place behind the name may have been replaced on some way to here.
+pub const STALE: usize = 2;
+
+// A change.
+const WHO: usize = 0;
+const BEFORE: usize = 1;
+const UNDER: usize = 2;
+const CHANGE_SIZE: usize = 3;
+
+// What several ways have in common: a list of variables and their values.
+const VALUE: usize = 1;
+const BESIDE: usize = 2;
+
+// A point where ways part and meet again. OUT and HEAD are two such lists,
+// each followed by a word that says whether some way has reached it. HEAD
+// collects the ways back to the head of a loop.
+const MARK: usize = 0;
+pub const OUT: usize = 1;
+const OUT_REACHED: usize = 2;
+pub const HEAD: usize = 3;
+const HEAD_REACHED: usize = 4;
+const OUTER: usize = 5;
+pub const PASSES: usize = 6;
+const FRAME_SIZE: usize = 7;
+
+pub fn start(m: &mut [usize]) {
+    set_global(&mut m, arena::TRAIL, 0);
+    set_global(&mut m, arena::DEAD, 0);
+}
+
+pub fn set(m: &mut Vec<usize>, variable: usize, value: usize) {
+    let before: usize = get(&m, variable, local::FLOW);
+    if variable == 0 || before == value { return; }
+    let under: usize = global(&m, arena::TRAIL);
+    let made: usize = take(&mut m, CHANGE_SIZE);
+    put(&mut m, made, WHO, variable);
+    put(&mut m, made, BEFORE, before);
+    put(&mut m, made, UNDER, under);
+    put(&mut m, variable, local::FLOW, value);
+    set_global(&mut m, arena::TRAIL, made);
+}
+
+pub fn has(m: &[usize], variable: usize, flag: usize) -> bool { return tree::has(get(&m, variable, local::FLOW), flag); }
+
+pub fn add(m: &mut Vec<usize>, variable: usize, flag: usize) {
+    let known: usize = get(&m, variable, local::FLOW);
+    set(&mut m, variable, known | flag);
+}
+
+// No way leads on from here.
+pub fn stop(m: &mut [usize]) { set_global(&mut m, arena::DEAD, 1); }
+
+pub fn dead(m: &[usize]) -> bool { return global(&m, arena::DEAD) != 0; }
+
+// Go back to the state that was current when `mark` was the last change.
+fn restore(m: &mut [usize], mark: usize) {
+    let mut at: usize = global(&m, arena::TRAIL);
+    let mut fuel: usize = m.len();
+    while at != mark && at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let variable: usize = get(&m, at, WHO);
+        let before: usize = get(&m, at, BEFORE);
+        put(&mut m, variable, local::FLOW, before);
+        at = get(&m, at, UNDER);
+    }
+    set_global(&mut m, arena::TRAIL, at);
+}
+
+pub fn open(m: &mut Vec<usize>) -> usize {
+    let made: usize = take(&mut m, FRAME_SIZE);
+    let mark: usize = global(&m, arena::TRAIL);
+    let outer: usize = global(&m, arena::DEAD);
+    put(&mut m, made, MARK, mark);
+    put(&mut m, made, OUTER, outer);
+    return made;
+}
+
+// Join the current state into a list of a frame. A variable that a list does
+// not mention had the value of the beginning on every way so far.
+pub fn join(m: &mut Vec<usize>, frame: usize, slot: usize) {
+    if dead(&m) { return; }
+    let stamp: usize = global(&m, arena::STAMP) +% 1;
+    let mark: usize = get(&m, frame, MARK);
+    let reached: bool = get(&m, frame, slot +% 1) != 0;
+    set_global(&mut m, arena::STAMP, stamp);
+    let mut item: usize = get(&m, frame, slot);
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let variable: usize = get(&m, item, WHO);
+        let value: usize = get(&m, item, VALUE) | get(&m, variable, local::FLOW);
+        put(&mut m, item, VALUE, value);
+        put(&mut m, variable, local::SEEN, stamp);
+        put(&mut m, variable, local::CELL, 0);
+        item = get(&m, item, BESIDE);
+    }
+    let mut at: usize = global(&m, arena::TRAIL);
+    while at != mark && at != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let variable: usize = get(&m, at, WHO);
+        if get(&m, variable, local::SEEN) != stamp { mention(&mut m, frame, slot, variable, stamp); }
+        let cell: usize = get(&m, variable, local::CELL);
+        let now: usize = get(&m, variable, local::FLOW);
+        let before: usize = get(&m, at, BEFORE);
+        // Zero for a variable that the list had already.
+        if cell != 0 { put(&mut m, cell, VALUE, if reached { now | before } else { now }); }
+        at = get(&m, at, UNDER);
+    }
+    put(&mut m, frame, slot +% 1, 1);
+}
+
+fn mention(m: &mut Vec<usize>, frame: usize, slot: usize, variable: usize, stamp: usize) uses alloc {
+    let made: usize = take(&mut m, CHANGE_SIZE);
+    let beside: usize = get(&m, frame, slot);
+    put(&mut m, made, WHO, variable);
+    put(&mut m, made, BESIDE, beside);
+    put(&mut m, frame, slot, made);
+    put(&mut m, variable, local::SEEN, stamp);
+    put(&mut m, variable, local::CELL, made);
+}
+
+// The next way begins where the ways parted.
+pub fn again(m: &mut [usize], frame: usize) {
+    let mark: usize = get(&m, frame, MARK);
+    let outer: usize = get(&m, frame, OUTER);
+    restore(&mut m, mark);
+    set_global(&mut m, arena::DEAD, outer);
+}
+
+// Go on with what all ways have in common.
+pub fn close(m: &mut Vec<usize>, frame: usize) {
+    let reached: bool = get(&m, frame, OUT_REACHED) != 0;
+    let mut item: usize = get(&m, frame, OUT);
+    let mut fuel: usize = m.len();
+    again(&mut m, frame);
+    if !reached { stop(&mut m); return; }
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let variable: usize = get(&m, item, WHO);
+        let value: usize = get(&m, item, VALUE);
+        set(&mut m, variable, value);
+        item = get(&m, item, BESIDE);
+    }
+}
+
+// The ways back to the head of a loop have been joined. When they add
+// something to what was assumed there, begin once more with that. Variables
+// of the loop itself, whose name stands behind `token`, start anew each time.
+pub fn repeats(m: &mut Vec<usize>, frame: usize, token: usize) -> bool {
+    let mut item: usize = get(&m, frame, HEAD);
+    let mut fuel: usize = m.len();
+    let mut more: bool = false;
+    let passes: usize = get(&m, frame, PASSES) +% 1;
+    again(&mut m, frame);
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let variable: usize = get(&m, item, WHO);
+        let known: usize = get(&m, variable, local::FLOW);
+        let value: usize = get(&m, item, VALUE) | known;
+        let outside: bool = get(&m, get(&m, variable, local::NODE), tree::AT) < token;
+        if outside && value != known { more = true; set(&mut m, variable, value); }
+        item = get(&m, item, BESIDE);
+    }
+    if !more { return false; }
+    let mark: usize = global(&m, arena::TRAIL);
+    put(&mut m, frame, MARK, mark);
+    put(&mut m, frame, PASSES, passes);
+    put(&mut m, frame, OUT, 0);
+    put(&mut m, frame, OUT_REACHED, 0);
+    put(&mut m, frame, HEAD, 0);
+    put(&mut m, frame, HEAD_REACHED, 0);
+    return true;
+}

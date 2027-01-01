@@ -1,0 +1,49 @@
+use arena::get;
+use arena::put;
+
+// The context of a node: executable code, or one of the specification
+// contexts, which differ in the forms they admit.
+
+pub const SPEC: usize = 1;
+pub const OLD: usize = 2;
+pub const RESULT: usize = 4;
+pub const INSIDE_OLD: usize = 8;
+pub const PROOF: usize = 16;
+pub const CONSTANT: usize = 32;
+// The values of an example, where the content of a box stands for the box.
+pub const CLOSED: usize = 64;
+
+pub fn of(m: &[usize], n: usize) -> usize { return get(&m, n, tree::MODE); }
+
+pub fn logic(m: &[usize], n: usize) -> bool { return tree::has(of(&m, n), SPEC); }
+
+// The specification context inside another one. `old` is available in the
+// body of an exec function, which is where the outer context is executable.
+pub fn inner(outer: usize) -> usize {
+    if tree::has(outer, SPEC) { return outer & (SPEC | OLD | INSIDE_OLD); }
+    return SPEC | OLD;
+}
+
+// The context of a node below `outer`.
+pub fn below(m: &[usize], n: usize, outer: usize) -> usize {
+    let kind: usize = tree::kind(&m, n);
+    if kind == tree::REQUIRES { return SPEC; }
+    if kind == tree::ENSURES { return SPEC | OLD | RESULT; }
+    if kind == tree::INVARIANT { return inner(outer); }
+    if kind == tree::DECREASES {
+        if tree::kind(&m, tree::up(&m, tree::up(&m, n))) >= tree::FN { return SPEC; }
+        return inner(outer);
+    }
+    if kind == tree::ASSERT || kind == tree::ASSUME { return inner(outer); }
+    if kind == tree::PROOF { return inner(outer) | PROOF; }
+    if kind == tree::LET && tree::has(get(&m, n, tree::A), 2) { return inner(outer) | (outer & PROOF); }
+    if kind == tree::BLOCK && tree::kind(&m, tree::up(&m, n)) == tree::ASSERT { return outer | PROOF; }
+    if kind == tree::OLD { return (outer | INSIDE_OLD) & (SPEC | OLD | INSIDE_OLD); }
+    return outer;
+}
+
+pub fn set(m: &mut [usize], n: usize, outer: usize) -> usize {
+    let mode: usize = below(&m, n, outer);
+    put(&mut m, n, tree::MODE, mode);
+    return mode;
+}

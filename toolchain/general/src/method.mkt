@@ -1,0 +1,179 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+use agree::type_of;
+
+// Calls: the functions behind a name or a method, and the arguments.
+
+// How a method takes its receiver.
+pub const BY_VALUE: usize = 1;
+pub const BY_LOAN: usize = 2;
+pub const BY_UNIQUE_LOAN: usize = 3;
+
+// The operations of sequences that the language itself defines.
+fn of_sequence(m: &mut Vec<usize>, n: usize, word: usize, inner: usize) -> usize uses alloc {
+    let seq: usize = types::make(&mut m, types::SEQ, inner, 0);
+    let one: usize = agree::number(&mut m, n);
+    let other: usize = agree::number(&mut m, n);
+    if word == words::UPDATE { return call::built_in(&mut m, word, one, inner, seq); }
+    if word == words::SUBRANGE { return call::built_in(&mut m, word, one, other, seq); }
+    if word == words::PUSH { return call::built_in(&mut m, word, inner, 0, seq); }
+    if word == words::CONCAT { return call::built_in(&mut m, word, seq, 0, seq); }
+    return 0;
+}
+
+fn receive(m: &mut [usize], n: usize, wanted: usize) {
+    let inner: usize = tree::first(&m, n);
+    if types::tag(&m, wanted) != types::REF {
+        put(&mut m, n, tree::SORT, BY_VALUE);
+        agree::want(&mut m, inner, wanted);
+        return;
+    }
+    let unique: bool = types::second(&m, wanted) == 1;
+    let source: usize = types::base(&m, type_of(&m, inner));
+    let target: usize = types::base(&m, types::first(&m, wanted));
+    let fine: bool = types::unify(&mut m, source, target, 4096);
+    if !fine { blame(&mut m, faults::MISMATCH, n); }
+    put(&mut m, n, tree::SORT, if unique { BY_UNIQUE_LOAN } else { BY_LOAN });
+}
+
+// Open the signature of a method after its receiver has been checked.
+pub fn open(m: &mut Vec<usize>, n: usize) {
+    let inner: usize = tree::first(&m, n);
+    let t: usize = types::base(&m, type_of(&m, inner));
+    let name: usize = get(&m, n, tree::A);
+    let word: usize = get(&m, name, scanner::CODE);
+    let logic: bool = mode::logic(&m, n);
+    let part: usize = place::elements(&m, t);
+    let mut made: usize = 0;
+    if get(&m, n, tree::B) != 0 { blame(&mut m, faults::UNSUPPORTED, n); return; }
+    if word == words::LEN && (part != 0 || get(&m, t, types::TAG) == types::STR) {
+        let size: usize = types::scalar(&mut m, if logic { types::INT } else { types::USIZE });
+        made = call::built_in(&mut m, word, 0, 0, size);
+        put(&mut m, n, tree::SORT, BY_LOAN);
+    } else if logic && part != 0 {
+        made = of_sequence(&mut m, n, word, part);
+        if made == 0 { blame(&mut m, faults::UNKNOWN, n); }
+    } else {
+        let item: usize = meaning::associated(&mut m, t, name, n);
+        if item == 0 { return; }
+        let target: usize = global(&m, arena::TARGET);
+        made = call::function(&mut m, target, t, 0, n);
+        if get(&m, get(&m, made, call::PARAMS), tree::A) != 2 { blame(&mut m, faults::KIND, n); }
+        let wanted: usize = call::advance(&mut m, made);
+        receive(&mut m, n, wanted);
+        if get(&m, n, tree::SORT) == BY_UNIQUE_LOAN { put(&mut m, made, call::UNIQUE, 1); }
+    }
+    put(&mut m, n, tree::INFO, made);
+}
+
+// The function, the variant or the built-in constructor in front of the
+// arguments of the call `up`.
+pub fn callee(m: &mut Vec<usize>, n: usize, up: usize) {
+    let part1: usize = tree::first(&m, n);
+    let given: usize = resolve::of(&mut m, part1, true, 4096);
+    let sort: usize = meaning::of(&mut m, n);
+    let target: usize = global(&m, arena::TARGET);
+    let through: usize = global(&m, arena::TARGET_TYPE);
+    let mut made: usize = 0;
+    put(&mut m, n, tree::SORT, sort);
+    put(&mut m, n, tree::D, target);
+    if sort == meaning::FUNCTION {
+        made = call::function(&mut m, target, through, given, n);
+    } else if sort == meaning::VARIANT && get(&m, target, tree::A) == 1 {
+        made = call::variant(&mut m, target, through, given, n);
+        let built: usize = get(&m, made, call::RETURNS);
+        expect::guide(&mut m, up, built);
+    } else if sort == meaning::EMPTY {
+        let part: usize = agree::unknown(&mut m, n);
+        let seq: usize = types::make(&mut m, types::SEQ, part, 0);
+        if !mode::logic(&m, n) { blame(&mut m, faults::SPEC_ONLY, n); }
+        made = call::built_in(&mut m, words::EMPTY, 0, 0, seq);
+    } else {
+        blame(&mut m, faults::CALLEE, n);
+    }
+    put(&mut m, up, tree::INFO, made);
+}
+
+fn lent(m: &mut Vec<usize>, made: usize, c: usize, wanted: usize) uses alloc {
+    let kind: usize = tree::kind(&m, c);
+    let mut given: usize = type_of(&m, c);
+    if kind == tree::STRING || kind == tree::BYTES { given = types::make(&mut m, types::REF, given, 0); }
+    else if kind != tree::BORROW { blame(&mut m, faults::MISMATCH, c); return; }
+    let fine: bool = place::lends(&mut m, given, wanted);
+    if !fine { blame(&mut m, faults::MISMATCH, c); }
+    if types::second(&m, wanted) == 1 {
+        put(&mut m, made, call::UNIQUE, 1);
+    }
+}
+
+// One argument of the call `up`.
+pub fn argument(m: &mut Vec<usize>, up: usize, c: usize) {
+    let made: usize = get(&m, up, tree::INFO);
+    if get(&m, made, call::TYPES) == 0 { blame(&mut m, faults::COUNT, c); return; }
+    let hidden: bool = call::ghost_next(&m, made);
+    let mut wanted: usize = call::advance(&mut m, made);
+    if types::tag(&m, wanted) == types::REF {
+        if !hidden && !mode::logic(&m, c) { lent(&mut m, made, c, wanted); return; }
+        wanted = types::first(&m, wanted);
+    }
+    if tree::kind(&m, c) == tree::BORROW { blame(&mut m, faults::MISMATCH, c); return; }
+    agree::want(&mut m, c, wanted);
+}
+
+// Whether a call that writes through a borrow stands where its effect has an
+// obvious order: it is a statement or the whole value of one.
+fn stands(m: &[usize], call: usize) -> bool {
+    let mut n: usize = call;
+    let mut fuel: usize = 4096;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut up: usize = tree::up(&m, n);
+        let kind: usize = tree::kind(&m, up);
+        let first: bool = tree::first(&m, up) == n;
+        if kind == tree::LET || kind == tree::RETURN { return true; }
+        if kind == tree::ASSIGN { return !first; }
+        // The value of the body of a loop is `()`, so its tail is a statement.
+        if kind == tree::WHILE || kind == tree::LOOP || kind == tree::FOR { return tree::last(&m, up) == n && tree::kind(&m, n) == tree::BLOCK; }
+        if kind == tree::EVALUATE {
+            if get(&m, up, tree::A) != 2 { return true; }
+            up = tree::up(&m, up);
+            if tree::kind(&m, tree::up(&m, up)) == tree::FN { return true; }
+        } else if kind == tree::IF || kind == tree::MATCH {
+            if first { return false; }
+        } else if kind != tree::ARM && kind != tree::TRY && kind != tree::BLOCK { return false; }
+        n = up;
+    }
+    return false;
+}
+
+// Effects of a call and the context in which it stands.
+fn allowed(m: &mut [usize], n: usize, item: usize) {
+    let kind: usize = get(&m, item, names::KIND);
+    let here: usize = mode::of(&m, n);
+    if kind == tree::FN {
+        if tree::has(here, mode::SPEC) || tree::has(here, mode::CONSTANT) { blame(&mut m, faults::CONTEXT, n); return; }
+        let own: usize = get(&m, global(&m, arena::FUNCTION), names::EFFECTS);
+        let needed: usize = get(&m, item, names::EFFECTS);
+        if (needed | own) != own { blame(&mut m, faults::EFFECTS, n); }
+        return;
+    }
+    if !tree::has(here, mode::SPEC) { blame(&mut m, faults::SPEC_ONLY, n); return; }
+    if kind != tree::SPEC_FN && !tree::has(here, mode::PROOF) { blame(&mut m, faults::CONTEXT, n); }
+}
+
+// The end of a call: no parameter is left, and its result has a type.
+pub fn finish(m: &mut [usize], n: usize) {
+    let made: usize = get(&m, n, tree::INFO);
+    if get(&m, made, call::TYPES) != 0 { blame(&mut m, faults::COUNT, n); }
+    if get(&m, made, call::SORT) == meaning::FUNCTION {
+        let part1: usize = get(&m, made, call::TARGET);
+        allowed(&mut m, n, part1);
+    }
+    if get(&m, made, call::UNIQUE) == 1 && !stands(&m, n) { blame(&mut m, faults::POSITION_MUT, n); }
+    let part2: usize = get(&m, made, call::RETURNS);
+    put(&mut m, n, tree::TYPE, part2);
+}

@@ -1,0 +1,116 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use tree::blame;
+
+// From type expressions to types, in the context that `scope` keeps.
+
+// The types with parts that the language itself defines.
+fn container(m: &mut Vec<usize>, word: usize, args: usize, node: usize) -> usize uses alloc {
+    let element: usize = get(&m, args, types::A);
+    if args == 0 || get(&m, args, types::B) != 0 { blame(&mut m, faults::COUNT, node); return 0; }
+    if word == words::VEC { return types::make(&mut m, types::VEC, element, 0); }
+    if word == words::SEQ { return types::make(&mut m, types::SEQ, element, 0); }
+    if word == words::BOX_TYPE { return types::make(&mut m, types::BOX, element, 0); }
+    blame(&mut m, faults::UNSUPPORTED, node);
+    return 0;
+}
+
+fn list_length(m: &[usize], list: usize) -> usize {
+    let mut at: usize = list;
+    let mut count: usize = 0;
+    let mut fuel: usize = 4096;
+    while at != 0 && fuel > 0
+        invariant count + fuel <= 4096
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        count = count + 1;
+        at = get(&m, at, types::B);
+    }
+    return count;
+}
+
+// `Self` stands for a type only inside a trait or an implementation.
+fn own(m: &mut [usize], node: usize) -> usize {
+    let mine: usize = global(&m, arena::OWN);
+    if mine == 0 || get(&m, node, tree::B) != 0 { blame(&mut m, faults::KIND, node); }
+    return mine;
+}
+
+// The type that a path with resolved arguments denotes. An alias that has no
+// target yet leaves the node in PENDING, and the caller tries again later.
+fn denoted(m: &mut Vec<usize>, node: usize, args: usize) -> usize uses alloc {
+    let name: usize = get(&m, node, tree::A);
+    let word: usize = get(&m, name, scanner::CODE);
+    let plain: usize = types::named(word);
+    if word == words::SELF_TYPE { return own(&mut m, node); }
+    let own: bool = names::find(&m, global(&m, arena::HOME), name) != 0;
+    let shadowed: bool = own && (word == words::BIGINT || word == words::BIGUINT);
+    if plain != 0 && !shadowed && get(&m, node, tree::B) == 0 {
+        if args != 0 { blame(&mut m, faults::COUNT, node); }
+        return types::scalar(&mut m, plain);
+    }
+    // The program may define a type with the name of a container.
+    if word >= words::VEC && word <= words::SHARED && !own {
+        return container(&mut m, word, args, node);
+    }
+    let param: usize = scope::parameter(&mut m, name);
+    if param != 0 {
+        if args != 0 || get(&m, node, tree::B) != 0 { blame(&mut m, faults::KIND, node); }
+        return param;
+    }
+    let item: usize = scope::path(&mut m, node);
+    if item == 0 { blame(&mut m, faults::UNKNOWN, node); return 0; }
+    let used: usize = global(&m, arena::SEGMENTS);
+    if (used == 1 && get(&m, node, tree::B) != 0) || get(&m, node, tree::C) != 0 { blame(&mut m, faults::KIND, node); return 0; }
+    if list_length(&m, args) != scope::generic_count(&m, item) { blame(&mut m, faults::COUNT, node); return 0; }
+    let kind: usize = get(&m, item, names::KIND);
+    if kind == tree::STRUCT || kind == tree::ENUM { return types::make(&mut m, types::DATA, item, args); }
+    if kind == tree::CONST { return constant::size(&mut m, node); }
+    if kind != tree::ALIAS { blame(&mut m, faults::KIND, node); return 0; }
+    let target: usize = get(&m, item, names::TYPE);
+    if target == 0 { arena::set_global(&mut m, arena::PENDING, node); return 0; }
+    let pairs: usize = scope::bindings(&mut m, item, args);
+    return types::substitute(&mut m, target, pairs, 4096);
+}
+
+// The type of a type expression. With `list` set, the types of the node and
+// of all that follow it, as a list. Zero is a fault that is recorded.
+pub fn of(m: &mut Vec<usize>, node: usize, list: bool, fuel: usize) -> usize {
+    if node == 0 { return 0; }
+    if fuel == 0 { blame(&mut m, faults::DEEP, node); return 0; }
+    if list {
+        let head: usize = of(&mut m, node, false, fuel - 1);
+        let next: usize = tree::next(&m, node);
+        let rest: usize = of(&mut m, next, true, fuel - 1);
+        return types::make(&mut m, types::CONS, head, rest);
+    }
+    let kind: usize = tree::kind(&m, node);
+    let first: usize = tree::first(&m, node);
+    let mut found: usize = 0;
+    if kind == tree::TYPE_NAME {
+        let args: usize = of(&mut m, first, true, fuel - 1);
+        found = denoted(&mut m, node, args);
+    } else if kind == tree::TYPE_TUPLE {
+        let parts: usize = of(&mut m, first, true, fuel - 1);
+        if parts == 0 { found = types::scalar(&mut m, types::UNIT); }
+        else { found = types::make(&mut m, types::TUPLE, parts, 0); }
+    } else if kind == tree::TYPE_REF {
+        let target: usize = of(&mut m, first, false, fuel - 1);
+        let unique: usize = get(&m, node, tree::A);
+        found = types::make(&mut m, types::REF, target, unique);
+    } else if kind == tree::TYPE_SLICE {
+        let element: usize = of(&mut m, first, false, fuel - 1);
+        found = types::make(&mut m, types::SLICE, element, 0);
+    } else if kind == tree::TYPE_ARRAY {
+        let element: usize = of(&mut m, first, false, fuel - 1);
+        let count: usize = tree::next(&m, first);
+        let length: usize = constant::size(&mut m, count);
+        found = types::make(&mut m, types::ARRAY, element, length);
+    } else {
+        found = constant::size(&mut m, node);
+    }
+    put(&mut m, node, tree::TYPE, found);
+    return found;
+}

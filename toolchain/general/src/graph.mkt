@@ -1,0 +1,128 @@
+use arena::get;
+use arena::put;
+use arena::take;
+
+// A graph of things that depend on each other, and the search for a cycle.
+// An edge from a vertex to itself is not recorded.
+
+pub const WHAT: usize = 0;
+const OUT: usize = 1;
+const IN: usize = 2;
+const LEFT: usize = 3;
+const GONE: usize = 4;
+const AFTER: usize = 5;
+const VERTEX_SIZE: usize = 6;
+
+const FROM: usize = 0;
+const TO: usize = 1;
+const AT: usize = 2;
+const NEXT_OUT: usize = 3;
+const NEXT_IN: usize = 4;
+const EDGE_SIZE: usize = 5;
+
+const FIRST: usize = 0;
+const NUMBER: usize = 1;
+
+pub fn start(m: &mut Vec<usize>) -> usize { return take(&mut m, 2); }
+
+pub fn vertex(m: &mut Vec<usize>, g: usize, what: usize) -> usize {
+    let made: usize = take(&mut m, VERTEX_SIZE);
+    let first: usize = get(&m, g, FIRST);
+    let number: usize = get(&m, g, NUMBER) +% 1;
+    put(&mut m, made, WHAT, what);
+    put(&mut m, made, AFTER, first);
+    put(&mut m, g, FIRST, made);
+    put(&mut m, g, NUMBER, number);
+    return made;
+}
+
+// `at` says where the program states this dependency.
+pub fn edge(m: &mut Vec<usize>, from: usize, to: usize, at: usize) {
+    if from == 0 || to == 0 || from == to { return; }
+    let made: usize = take(&mut m, EDGE_SIZE);
+    let out: usize = get(&m, from, OUT);
+    let into: usize = get(&m, to, IN);
+    let left: usize = get(&m, to, LEFT) +% 1;
+    put(&mut m, made, FROM, from);
+    put(&mut m, made, TO, to);
+    put(&mut m, made, AT, at);
+    put(&mut m, made, NEXT_OUT, out);
+    put(&mut m, made, NEXT_IN, into);
+    put(&mut m, from, OUT, made);
+    put(&mut m, to, IN, made);
+    put(&mut m, to, LEFT, left);
+}
+
+// Take a vertex away on which nothing depends any more, and then those that
+// only it depended on. GONE links the vertices that are still to be visited.
+fn peel(m: &mut [usize], from: usize, fuel: usize) {
+    let mut waiting: usize = from;
+    let mut left: usize = fuel;
+    while waiting != 0 && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let v: usize = waiting;
+        waiting = get(&m, v, GONE);
+        put(&mut m, v, GONE, v);
+        let mut e: usize = get(&m, v, OUT);
+        while e != 0 && left > 0
+            decreases left
+        {
+            left = left - 1;
+            let to: usize = get(&m, e, TO);
+            let count: usize = get(&m, to, LEFT) -% 1;
+            put(&mut m, to, LEFT, count);
+            if count == 0 { put(&mut m, to, GONE, waiting); waiting = to; }
+            e = get(&m, e, NEXT_OUT);
+        }
+    }
+}
+
+// An edge into `v` from a vertex that is still there.
+fn back(m: &[usize], v: usize) -> usize {
+    let mut e: usize = get(&m, v, IN);
+    let mut fuel: usize = m.len();
+    while e != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, get(&m, e, FROM), LEFT) != 0 { return e; }
+        e = get(&m, e, NEXT_IN);
+    }
+    return 0;
+}
+
+// Where the program states an edge that lies on a cycle, or zero without a
+// cycle. A vertex that cannot be taken away has a predecessor of that kind,
+// so going back often enough ends on a cycle.
+pub fn knot(m: &mut [usize], g: usize) -> usize {
+    let mut v: usize = get(&m, g, FIRST);
+    let mut fuel: usize = m.len();
+    let whole: usize = m.len();
+    while v != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, v, LEFT) == 0 && get(&m, v, GONE) == 0 { peel(&mut m, v, whole); }
+        v = get(&m, v, AFTER);
+    }
+    v = get(&m, g, FIRST);
+    while v != 0 && get(&m, v, LEFT) == 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        v = get(&m, v, AFTER);
+    }
+    if v == 0 { return 0; }
+    let mut steps: usize = get(&m, g, NUMBER);
+    let mut found: usize = 0;
+    while steps > 0
+        decreases steps
+    {
+        steps = steps - 1;
+        found = back(&m, v);
+        v = get(&m, found, FROM);
+    }
+    return get(&m, found, AT);
+}

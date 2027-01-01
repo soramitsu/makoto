@@ -102,10 +102,8 @@ fn known_id(names: &Doc, words: &[u8]) -> usize {
 
 fn name(s: &Search, i: usize) -> Vec<u8> uses alloc { text(&s.names,i) }
 
-fn before(s: &Search, a: usize, b: usize) -> bool uses alloc {
-    let x = name(&s,a);
-    let y = name(&s,b);
-    compare(&x,&y) < 0
+fn before(s: &Search, a: usize, b: usize) -> bool {
+    cert_value::compare_text(&s.names,a,&s.names,b) < 0
 }
 
 fn put_cells(rows: &mut Vec<usize>, at: usize, value: usize) uses alloc {
@@ -185,15 +183,6 @@ fn fits(s: &Search, n: usize, version: &[u8]) -> bool uses alloc {
         i += 1;
     }
     true
-}
-
-fn foreign(s: &Search, n: usize) -> bool {
-    let mut i = 0usize;
-    while i < s.need_count decreases s.need_count-i {
-        if cell(&s,i,TO) == n && cell(&s,i,KIND) == FOREIGN { return true; }
-        i += 1;
-    }
-    false
 }
 
 // Pairs of an ancestor and its next hop toward `n`, nearest first. One walk
@@ -757,63 +746,38 @@ fn stuck(s: &Search, words: &[u8], version: &[u8], blocked: usize) -> Vec<u8> us
     out
 }
 
-// Names of all rows once each, in byte order, for loops over the sorted map
-// of requirements.
-fn sorted_names(s: &Search) -> Vec<usize> uses alloc {
-    let mut out: Vec<usize> = vec_new();
-    let mut i = 0usize;
-    while i < s.need_count decreases s.need_count-i {
-        let n = cell(&s,i,TO);
-        let mut j = 0usize;
-        while j < out.len() && before(&s,out[j],n) decreases out.len()-j { j += 1; }
-        if j == out.len() { cert_text::cell(&mut out,n); }
-        else if out[j] != n {
-            cert_text::cell(&mut out,n);
-            let mut k = out.len()-1;
-            while k > j decreases k { out[k] = out[k-1]; k -= 1; }
-            out[j] = n;
-        }
-        i += 1;
-    }
-    out
-}
-
 // Requests for another registry cannot be met. The report lists every
-// request for each such package. A failure, or NONE.
-fn other_registry(t: &Task, s: &mut Search) -> usize uses alloc {
+// request for each such package in byte order. A failure, or NONE.
+fn other_registry(t: &Task, s: &mut Search, names: &[usize]) -> usize uses alloc {
+    if names.len() == 0 { return NONE; }
     let registry = text(&t.index,find(&t.index,t.at,b"registry"));
     let quoted = src_object::quote(&registry);
     let mut message: Vec<u8> = vec_new();
     let mut fixed = false;
     let declarers = cert_value::array(&mut s.docs);
-    let names = sorted_names(&s);
-    let mut i = 0usize;
-    while i < names.len() decreases names.len()-i {
-        let n = names[i];
-        if foreign(&s,n) {
-            let words = name(&s,n);
-            let lines = requests(&t,&s,n,true);
-            let section = fill(b"conflicting registries for {}: the supplied index is registry {}\n{}",&words,&quoted,&lines);
-            if message.len() > 0 { byte(&mut message,10); }
-            put(&mut message,&section);
-            let mut r = 0usize;
-            while r < s.need_count {
-                let from = cell(&s,r,FROM);
-                if cell(&s,r,TO) == n && cell(&s,r,KIND) == FOREIGN && from != NONE {
-                    let parent = name(&s,from);
-                    if is_root(&t,&parent) || is_held(&t,&parent) { fixed = true; }
-                    let version = release_version(&t,chosen(&s,from));
-                    let pair = cert_value::array(&mut s.docs);
-                    cert_value::push_text(&mut s.docs,pair,&parent);
-                    cert_value::push_text(&mut s.docs,pair,&version);
-                    insert(&mut s.docs,declarers,pair);
-                }
-                r += 1;
+    let sorted = cert_value::text_order(&s.names,&names);
+    for i in 0usize..sorted.len() {
+        let n = names[sorted[i]];
+        let words = name(&s,n);
+        let lines = requests(&t,&s,n,true);
+        let section = fill(b"conflicting registries for {}: the supplied index is registry {}\n{}",&words,&quoted,&lines);
+        if message.len() > 0 { byte(&mut message,10); }
+        put(&mut message,&section);
+        let mut r = 0usize;
+        while r < s.need_count {
+            let from = cell(&s,r,FROM);
+            if cell(&s,r,TO) == n && cell(&s,r,KIND) == FOREIGN && from != NONE {
+                let parent = name(&s,from);
+                if is_root(&t,&parent) || is_held(&t,&parent) { fixed = true; }
+                let version = release_version(&t,chosen(&s,from));
+                let pair = cert_value::array(&mut s.docs);
+                cert_value::push_text(&mut s.docs,pair,&parent);
+                cert_value::push_text(&mut s.docs,pair,&version);
+                insert(&mut s.docs,declarers,pair);
             }
+            r += 1;
         }
-        i += 1;
     }
-    if message.len() == 0 { return NONE; }
     if fixed {
         let line = fill(b"\n  a root resolves against one index: declarations of the root and of held releases must name registry {}",&quoted,b"",b"");
         put(&mut message,&line);
@@ -1110,24 +1074,54 @@ fn editable_clash(t: &Task, s: &Search, n: usize, m: usize) -> Vec<u8> uses allo
     cert_text::copy(b"")
 }
 
-// The reachable name nearest to the root, then first by its bytes, that is
-// unbound, or that is still to be chosen.
-fn nearest(t: &Task, s: &Search, missing: bool) -> usize uses alloc {
-    let mut best = NONE;
-    let mut best_depth = NONE;
-    let names = sorted_names(&s);
-    let mut i = 0usize;
-    while i < names.len() decreases names.len()-i {
-        let n = names[i];
-        let d = depth(&s,n);
-        if d < best_depth {
-            let mut wanted = unbound(&t,&s,n);
-            if !missing { wanted = !wanted && chosen(&s,n) == NONE && !foreign(&s,n); }
-            if wanted { best = n; best_depth = d; }
-        }
-        i += 1;
+#[derive(Copy)]
+struct Reach { distance: usize, path: bool, foreign: bool, selected: bool }
+
+struct Nearest { missing: usize, candidate: usize, foreign: Vec<usize> }
+
+fn nearer(s: &Search, reach: &[Reach], n: usize, best: usize) -> bool {
+    best == NONE || reach[n].distance < reach[best].distance
+        || (reach[n].distance == reach[best].distance && before(&s,n,best))
+}
+
+// Summarize only the active rows. Backtracking shortens the tables but
+// leaves names interned. A pin alone has no distance and cannot reach a name.
+fn nearest(t: &Task, s: &Search) -> Nearest uses alloc {
+    let count = cert_value::count(&s.names);
+    let mut reach: Vec<Reach> = vec_new();
+    let room = vec_try_reserve(&mut reach,count);
+    assert room;
+    for i in 0usize..count {
+        vec_push(&mut reach,Reach { distance: NONE, path: false, foreign: false, selected: false });
     }
-    best
+    for i in 0usize..s.need_count {
+        let n = cell(&s,i,TO);
+        let d = cell(&s,i,DEPTH);
+        let kind = cell(&s,i,KIND);
+        let mut row = reach[n];
+        if d < row.distance { row.distance = d; }
+        if kind == PATH { row.path = true; }
+        if kind == FOREIGN { row.foreign = true; }
+        reach[n] = row;
+    }
+    for i in 0usize..s.chosen_count {
+        let n = s.chosen[i*2];
+        let mut row = reach[n];
+        row.selected = true;
+        reach[n] = row;
+    }
+    let mut out = Nearest { missing: NONE, candidate: NONE, foreign: vec_new() };
+    for n in 0usize..count {
+        if reach[n].foreign { cert_text::cell(&mut out.foreign,n); }
+        if reach[n].distance == NONE { continue; }
+        // A late path can leave even an already selected package unbound.
+        if reach[n].path && unbound(&t,&s,n) {
+            if nearer(&s,&reach,n,out.missing) { out.missing = n; }
+        } else if !reach[n].selected && !reach[n].foreign && nearer(&s,&reach,n,out.candidate) {
+            out.candidate = n;
+        }
+    }
+    out
 }
 
 fn unbound_message(t: &Task, s: &Search, n: usize) -> Vec<u8> uses alloc {
@@ -1221,13 +1215,14 @@ fn search(t: &Task, s: &mut Search, fuel: usize) -> usize uses alloc,env,fs,time
     // A later manifest may add a path declaration or a range to a package
     // that is already chosen, so every reached name is examined.
     let mut pending = NONE;
-    let missing = nearest(&t,&s,true);
+    let pick = nearest(&t,&s);
+    let missing = pick.missing;
     if missing != NONE {
         let c = candidates(&t,&s,missing,true);
         let message = unbound_message(&t,&s,missing);
         pending = failure(&mut s.docs,INVALID,&message);
         if !c.ok { return pending; }
-    } else { pending = other_registry(&t,&mut s); }
+    } else { pending = other_registry(&t,&mut s,&pick.foreign); }
     let bad = unsettled(&t,&s);
     if bad != NONE {
         if pending != NONE { return pending; }
@@ -1235,7 +1230,7 @@ fn search(t: &Task, s: &mut Search, fuel: usize) -> usize uses alloc,env,fs,time
         if !c.ok { let why = lost_pin(&t,&s,bad); return failure(&mut s.docs,INVALID,&why); }
         return conflict(&t,&mut s,bad,&c.releases);
     }
-    let n = nearest(&t,&s,false);
+    let n = pick.candidate;
     // Before a missing binding or another registry is reported, the other
     // reachable packages are chosen once to collect their declarations.
     if n == NONE {

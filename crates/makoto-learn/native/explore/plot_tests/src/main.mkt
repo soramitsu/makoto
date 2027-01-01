@@ -19,11 +19,13 @@ mod ml_plot_compose;
 mod ml_plot_fonts;
 mod ml_plot_gallery;
 mod ml_plot_plan;
+mod ml_plot_reach;
 mod ml_plot_save;
 mod ml_plot_scale;
 mod ml_plot_theme;
 mod ml_pow;
 mod ml_random;
+mod ml_log;
 mod ml_real;
 mod ml_scene;
 mod ml_svg;
@@ -44,7 +46,8 @@ use ml_label_fonts::Loaded;
 use ml_plot::Figure;
 use ml_plot_compose::Drawn;
 use ml_plot_gallery::{COUNT, figure};
-use ml_plot_scale::Scale;
+use ml_plot_reach::needs;
+use ml_plot_scale::{Range, Scale};
 use ml_plot_theme::column;
 use ml_scene::Loss;
 use ml_text::equal;
@@ -124,6 +127,7 @@ fn main() -> u8
     }
     refusals(&mut r);
     without_axes(&mut r);
+    least_bars(&mut r);
     if fonts.len() == 0 {
         for kind in 0..KINDS {
             let done = draw_crossing(kind, &mut b);
@@ -491,6 +495,67 @@ fn without_axes(r: &mut Report)
     r.expect("control: with axes there is more", known);
     r.expect("a line lies below points", line_is_last(false) == Ok(false));
     r.expect("a line in front lies on them", line_is_last(true) == Ok(true));
+}
+
+/// The range of the values in a figure of one panel, or an empty one for an error.
+fn reach_of(f: &Figure) -> Range
+    uses alloc
+{
+    let all = needs(&f);
+    if let Ok(n) = all {
+        if n.len() > 0 {
+            return n[0].y;
+        }
+    }
+    Range { low: 0.0, high: 0.0 }
+}
+
+fn log_bars(heights: &[f64], histogram: bool) -> Range
+    uses alloc
+{
+    let mut f = Figure::new(column());
+    if histogram {
+        let edges = [0.0, 1.0, 2.0, 3.0, 4.0];
+        f.histogram(&edges, &heights);
+    } else {
+        f.bars(&heights);
+    }
+    f.y_scale(Scale::Log);
+    reach_of(&f)
+}
+
+/// Check that the least bar on a logarithmic axis does not look like a missing one.
+fn least_bars(r: &mut Report)
+    uses io, alloc
+{
+    let some = [0.0, 1.0, 10.0, 1000.0];
+    let bars = log_bars(&some, false);
+    r.expect("the least bar on a logarithmic axis has a height", bars.low == 0.5);
+    r.expect("the highest bar ends the axis", bars.high == 1000.0);
+    let bins = log_bars(&some, true);
+    r.expect("the least bin on a logarithmic axis has a height", bins.low == 0.5);
+    let wide = [1e-60, 1.0, 1e10, 1e130];
+    let far = log_bars(&wide, false);
+    // The bars take 190 decades, and 10 more are a twentieth of all.
+    let decades = ml_log::log10(1e-60 / far.low);
+    r.expect("a wide range gives it a twentieth", f64_abs(decades - 10.0) < 1e-9);
+    let least = [5e-324, 1.0, 1e10, 1e300];
+    let last = log_bars(&least, false);
+    r.expect("the least number of all stays", last.low == 5e-324);
+    let same = [7.0, 7.0, 7.0, 7.0];
+    let equal_bars = log_bars(&same, false);
+    r.expect("equal bars keep their axis", equal_bars.low == 7.0 / 3.0 && equal_bars.high == 21.0);
+    let nothing = [0.0, 0.0, 0.0, 0.0];
+    let none = log_bars(&nothing, false);
+    r.expect("bars without a place on the axis", none.low == 1.0 && none.high == 10.0);
+    let mut line = Figure::new(column());
+    let x = [1.0, 2.0, 3.0, 4.0];
+    line.line(&x, &some);
+    line.y_scale(Scale::Log);
+    r.expect("a line keeps its range", reach_of(&line).low == 1.0);
+    let mut plain = Figure::new(column());
+    plain.bars(&some);
+    r.expect("bars on a linear axis begin at 0", reach_of(&plain).low == 0.0);
 }
 
 /// Check that a mistake in a call, a scale without a place for its data and a page without room come back as the

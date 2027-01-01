@@ -99,6 +99,8 @@ struct Checker {
     locals: u64,
     width: usize,
     quiet: usize,
+    // A jump outside the loop stack reports an error even in a quiet round.
+    bad_jump: bool,
     // For each loop around, innermost last, the states that leave it by
     // `break` and that reach its head by `continue`.
     frames: Vec<u8>,
@@ -371,14 +373,13 @@ fn loop_statement(e: &mut Env, c: &mut Checker, x: u64, st: &mut Vec<u8>, place:
     // but the last takes a local away.
     c.quiet += 1;
     let width = c.width;
-    let mut changed = true;
-    while changed {
+    while true {
         push_frame(&mut c);
         let mut end = copy(&st);
         let test = round(&mut e, &mut c, x, &mut end, place);
         let frame = pop_frame(&mut c);
         join(&mut end, 0, &frame[width..2 * width]);
-        changed = false;
+        let mut changed = false;
         if end[0] != 0 {
             let mut i = 1usize;
             while i < width {
@@ -386,8 +387,26 @@ fn loop_statement(e: &mut Env, c: &mut Checker, x: u64, st: &mut Vec<u8>, place:
                 i += 1;
             }
         }
+        if changed { continue; }
+        c.quiet -= 1;
+        loop_claims(&mut e, &mut c, x, &st);
+        // At the same head another quiet round would give the same test
+        // and breaks. Nonlocal jumps have already joined the outer frames.
+        // Replay for diagnostics, including errors from malformed jumps.
+        if c.quiet == 0 || c.bad_jump { break; }
+        put_state(&mut st, &test);
+        join(&mut st, 0, &frame[0..width]);
+        return;
     }
-    c.quiet -= 1;
+    push_frame(&mut c);
+    let mut end = copy(&st);
+    let exit = round(&mut e, &mut c, x, &mut end, place);
+    let frame = pop_frame(&mut c);
+    put_state(&mut st, &exit);
+    join(&mut st, 0, &frame[0..width]);
+}
+
+fn loop_claims(e: &mut Env, c: &mut Checker, x: u64, st: &[u8]) uses alloc {
     let clauses = at(&e, x, core_ids::STMTWHILE_INVARIANTS);
     let mut i = 0usize;
     while i < size(&e, clauses) {
@@ -405,12 +424,6 @@ fn loop_statement(e: &mut Env, c: &mut Checker, x: u64, st: &mut Vec<u8>, place:
         claim(&mut e, &mut c, t, &st, there, CLAUSE);
         i += 1;
     }
-    push_frame(&mut c);
-    let mut end = copy(&st);
-    let exit = round(&mut e, &mut c, x, &mut end, place);
-    let frame = pop_frame(&mut c);
-    put_state(&mut st, &exit);
-    join(&mut st, 0, &frame[0..width]);
 }
 
 fn statement(e: &mut Env, c: &mut Checker, kind: u64, st: &mut Vec<u8>, place: Span) uses alloc {
@@ -493,6 +506,7 @@ fn statement(e: &mut Env, c: &mut Checker, kind: u64, st: &mut Vec<u8>, place: S
             if k == core_ids::STMTKIND_CONTINUE { from += c.width; }
             join(&mut c.frames, from, &st);
         } else {
+            c.bad_jump = true;
             if k == core_ids::STMTKIND_BREAK { fr_state::say(&mut e, b"`Break`"); } else { fr_state::say(&mut e, b"`Continue`"); }
             fr_state::say(&mut e, b" outside a loop of this depth");
             fr_state::fail(&mut e, fr_codes::INTERNAL, place);
@@ -538,7 +552,7 @@ fn statement(e: &mut Env, c: &mut Checker, kind: u64, st: &mut Vec<u8>, place: S
 // parameters.
 pub fn check(e: &mut Env, locals: u64, params: usize, body: u64) uses alloc {
     let width = size(&e, locals) + 1;
-    let mut c = Checker { locals: locals, width: width, quiet: 0, frames: vec_new(), reported: vec_new() };
+    let mut c = Checker { locals: locals, width: width, quiet: 0, bad_jump: false, frames: vec_new(), reported: vec_new() };
     let mut st = unreached(width);
     let mut i = 0usize;
     while i <= params { put_at(&mut st, i, 1); i += 1; }

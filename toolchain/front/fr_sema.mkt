@@ -813,20 +813,15 @@ fn formed(e: &mut Env, ty: u64, logical: bool) -> bool uses alloc {
 
 // ---- Recursion and Copy ----------------------------------------------------
 
-// The nominal types that a value contains by value: through arrays, options,
-// tuples and results, not through Box and Vec.
+// One by-value edge, through arrays and options but not Box or Vec.
+// Tuples and Results have their own Core ids and share their outgoing edges.
 fn contained(e: &Env, ty: u64, out: &mut Vec<usize>) uses alloc {
-    let t = tag(&e, ty);
-    let p = part(&e, ty);
+    let mut inner = ty;
+    while tag(&e, inner) == core_ids::TY_ARRAY || tag(&e, inner) == core_ids::TY_OPTION { inner = part(&e, inner); }
+    let t = tag(&e, inner);
+    let p = part(&e, inner);
     if t == core_ids::TY_REFINED { let b = fr_state::invariant_base(&e, p); if b != 0 { cell(&mut out, b - 1); } return; }
-    if t == core_ids::TY_ARRAY || t == core_ids::TY_OPTION { contained(&e, p, &mut out); return; }
-    if t != core_ids::TY_STRUCT && t != core_ids::TY_ENUM { return; }
-    if user_type(&e, p) != 0 { cell(&mut out, p as usize); return; }
-    let s = fr_state::synth_of(&e, p);
-    if s == 0 { return; }
-    let types = h(&e, s, fr_state::SYNTH_TYPES);
-    let mut i = 0usize;
-    while i < len(&e, types) { contained(&e, item(&e, types, i) as u64, &mut out); i += 1; }
+    if t == core_ids::TY_STRUCT || t == core_ids::TY_ENUM { cell(&mut out, p as usize); }
 }
 
 fn field_types(e: &Env, fields: usize, out: &mut Vec<u64>) uses alloc {
@@ -842,32 +837,33 @@ fn component_types(e: &mut Env, id: u64, out: &mut Vec<u64>) uses alloc {
     while i < len(&e, variants) { field_types(&e, h(&e, item(&e, variants, i), fr_state::VI_FIELDS), &mut out); i += 1; }
 }
 
-// Whether a type of the package contains itself by value.
-fn contains_itself(e: &mut Env, id: usize) -> bool uses alloc {
-    let mut stack: Vec<usize> = vec_new();
-    let mut seen: Vec<usize> = vec_new();
-    let mut cyclic = false;
-    cell(&mut stack, id);
-    let mut done = 0usize;
-    while done < stack.len() {
-        let mut parts: Vec<u64> = vec_new();
-        component_types(&mut e, stack[done] as u64, &mut parts);
-        done += 1;
-        let mut next: Vec<usize> = vec_new();
-        let mut i = 0usize;
-        while i < parts.len() { contained(&e, parts[i], &mut next); i += 1; }
-        i = 0;
-        while i < next.len() {
-            if next[i] == id { cyclic = true; }
-            else if !listed(&seen, 1, next[i]) { cell(&mut seen, next[i]); cell(&mut stack, next[i]); }
-            i += 1;
-        }
-    }
-    cyclic
-}
-
-// After every type is resolved.
+// After every type is resolved. Core ids number the declarations with a
+// representation first (skipping transparent aliases), then generated types.
 pub fn check_struct_recursion(e: &mut Env) uses alloc {
+    if e.core_types.len() == 0 { return; }
+    let mut g = val_types::new_graph();
+    let mut parts: Vec<u64> = vec_new();
+    let mut id = 0usize;
+    while id < e.core_types.len() {
+        component_types(&mut e, id as u64, &mut parts);
+        let mut i = 0usize;
+        while i < parts.len() { contained(&e, parts[i], &mut g.edges); i += 1; }
+        fr_state::cut_words(&mut parts, 0);
+        val_types::end_node(&mut g);
+        id += 1;
+    }
+    if g.edges.len() == 0 { return; }
+    let mut s = 0usize;
+    while s < e.synth.len() {
+        let types = h(&e, e.synth[s], fr_state::SYNTH_TYPES);
+        let mut i = 0usize;
+        while i < len(&e, types) { contained(&e, item(&e, types, i) as u64, &mut g.edges); i += 1; }
+        val_types::end_node(&mut g);
+        s += 1;
+    }
+
+    // Report in declaration order, including self-edges but not paths into a cycle.
+    let cyclic = val_types::on_cycle(&g);
     let mut t = 0usize;
     while t < e.types.len() {
         let at = e.types[t];
@@ -875,7 +871,7 @@ pub fn check_struct_recursion(e: &mut Env) uses alloc {
         let core = h(&e, at, fr_state::TYPE_CORE);
         let is_enum = form == fr_state::FORM_ENUM;
         let checked = core != 0 && (form == fr_state::FORM_STRUCT || (is_enum && has_payloads(&e, (core - 1) as u64)));
-        if checked && contains_itself(&mut e, core - 1) {
+        if checked && cyclic[core - 1] != 0 {
             let place = span(&e, type_item(&e, t));
             if is_enum { say(&mut e, b"enum `"); } else { say(&mut e, b"struct `"); }
             let called = h(&e, at, fr_state::TYPE_NAME);

@@ -1,0 +1,95 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+
+// From names to items. The place of a name is the current context: its module, the kind of its file, the item whose
+// parameters are in scope, and the type that `Self` stands for.
+
+pub fn enter(m: &mut [usize], item: usize, section: usize) {
+    let module: usize = get(&m, item, names::MODULE);
+    set_global(&mut m, arena::HOME, module);
+    set_global(&mut m, arena::PART, section);
+    set_global(&mut m, arena::WITHIN, item);
+}
+
+pub fn lookup(m: &mut [usize], name: usize, token: usize) -> usize {
+    let module: usize = global(&m, arena::HOME);
+    let section: usize = global(&m, arena::PART);
+    return names::lookup(&mut m, module, section, name, token);
+}
+
+// The PARAMETER node of a name in one item, or zero.
+pub fn declared(m: &[usize], item: usize, name: usize) -> usize {
+    let mut node: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::GENERICS));
+    let mut fuel: usize = 4096;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if get(&m, node, tree::B) == name { return node; }
+        node = tree::next(&m, node);
+    }
+    return 0;
+}
+
+// The type or size parameter with this name in the current item or in the
+// trait or implementation around it. The node of the parameter is left in a
+// global slot.
+pub fn parameter(m: &mut Vec<usize>, name: usize) -> usize {
+    let mut item: usize = global(&m, arena::WITHIN);
+    let mut fuel: usize = 4;
+    while item != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let node: usize = declared(&m, item, name);
+        if node != 0 {
+            set_global(&mut m, arena::PARAMETER, node);
+            return types::make(&mut m, types::PARAM, item, name);
+        }
+        item = get(&m, item, names::OWNER);
+    }
+    return 0;
+}
+
+// The item of a path of a module and an item, or of an item alone. The number
+// of segments that the item has used up is left in a global slot.
+pub fn path(m: &mut [usize], node: usize) -> usize {
+    let a: usize = get(&m, node, tree::A);
+    let b: usize = get(&m, node, tree::B);
+    let token: usize = get(&m, node, tree::AT);
+    let module: usize = global(&m, arena::HOME);
+    let section: usize = global(&m, arena::PART);
+    set_global(&mut m, arena::SEGMENTS, 1);
+    if b != 0 && names::is_module(&m, a) && !names::leads(&m, module, a) {
+        set_global(&mut m, arena::SEGMENTS, 2);
+        return names::outside(&mut m, module, section, a, b, token);
+    }
+    return names::lookup(&mut m, module, section, a, token);
+}
+
+pub fn generic_count(m: &[usize], item: usize) -> usize {
+    return tree::child_count(&m, tree::part(&m, get(&m, item, names::NODE), tree::GENERICS));
+}
+
+// The pairs that give each parameter of an item its argument.
+pub fn bindings(m: &mut Vec<usize>, item: usize, args: usize) -> usize {
+    let mut node: usize = tree::first(&m, tree::part(&m, get(&m, item, names::NODE), tree::GENERICS));
+    let mut at: usize = args;
+    let mut list: usize = 0;
+    let mut fuel: usize = 4096;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let name: usize = get(&m, node, tree::B);
+        let param: usize = types::make(&mut m, types::PARAM, item, name);
+        let value: usize = get(&m, at, types::A);
+        if value != 0 { list = types::assign(&mut m, list, param, value); }
+        at = get(&m, at, types::B);
+        node = tree::next(&m, node);
+    }
+    return list;
+}

@@ -1,0 +1,94 @@
+use arena::get;
+use tree::blame;
+use arena::put;
+use arena::global;
+
+// Which module uses which. An import names an item that exists and can be
+// seen, and the modules do not depend on each other in a cycle.
+
+fn vertex(m: &mut Vec<usize>, g: usize, module: usize) -> usize uses alloc {
+    let section: usize = get(&m, module, scanner::MODULE);
+    let known: usize = get(&m, section, tree::C);
+    if known != 0 || section == 0 { return known; }
+    let made: usize = graph::vertex(&mut m, g, module);
+    put(&mut m, section, tree::C, made);
+    return made;
+}
+
+fn depends(m: &mut Vec<usize>, g: usize, module: usize, on: usize, n: usize) uses alloc {
+    let from: usize = vertex(&mut m, g, module);
+    let to: usize = vertex(&mut m, g, on);
+    graph::edge(&mut m, from, to, n);
+}
+
+fn imported(m: &mut [usize], module: usize, section: usize, n: usize) {
+    let from: usize = get(&m, n, tree::A);
+    let mut child: usize = tree::first(&m, n);
+    let mut fuel: usize = 65536;
+    while child != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let name: usize = get(&m, child, tree::A);
+        let token: usize = get(&m, child, tree::AT);
+        let item: usize = names::outside(&mut m, module, section, from, name, token);
+        child = tree::next(&m, child);
+    }
+}
+
+// A module that the root lists: once, and only one that the source contains.
+fn listed(m: &mut [usize], n: usize, root: usize) {
+    let name: usize = get(&m, n, tree::B);
+    let mut other: usize = tree::first(&m, root);
+    let mut fuel: usize = m.len();
+    if !names::is_module(&m, name) { blame(&mut m, faults::UNKNOWN, n); }
+    if name == get(&m, root, tree::A) { blame(&mut m, faults::DUPLICATE, n); }
+    while other != n && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if tree::kind(&m, other) == tree::MOD && get(&m, other, tree::B) == name { blame(&mut m, faults::DUPLICATE, n); return; }
+        other = tree::next(&m, other);
+    }
+}
+
+fn section(m: &mut Vec<usize>, g: usize, root: usize) uses alloc {
+    let module: usize = get(&m, root, tree::A);
+    let part: usize = get(&m, root, tree::B);
+    let core: bool = module == scanner::word_name(&m, words::CORE);
+    let mut n: usize = if core { 0 } else { root };
+    let mut fuel: usize = m.len();
+    while n != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = tree::kind(&m, n);
+        let a: usize = get(&m, n, tree::A);
+        if kind == tree::MOD { listed(&mut m, n, root); }
+        if kind == tree::USE {
+            imported(&mut m, module, part, n);
+            depends(&mut m, g, module, a, n);
+        }
+        if kind == tree::NAME || kind == tree::TYPE_NAME || kind == tree::VARIANT_PATTERN {
+            let qualified: bool = get(&m, n, tree::B) != 0 && names::is_module(&m, a) && !names::leads(&m, module, a);
+            if qualified { depends(&mut m, g, module, a, n); }
+        }
+        n = if kind == tree::USE { tree::beside(&m, n, root) } else { tree::following(&m, n, root) };
+    }
+}
+
+pub fn all(m: &mut Vec<usize>, program: usize) {
+    let g: usize = graph::start(&mut m);
+    let mut child: usize = tree::first(&m, program);
+    let mut fuel: usize = m.len();
+    while child != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        section(&mut m, g, child);
+        child = tree::next(&m, child);
+    }
+    if arena::failed(&m) { return; }
+    let found: usize = graph::knot(&mut m, g);
+    if found != 0 { tree::blame(&mut m, faults::CIRCLE, found); }
+}

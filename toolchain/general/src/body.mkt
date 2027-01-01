@@ -1,0 +1,137 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+
+// The checks of whole declarations: parameters come into scope, then the
+// clauses are checked, and then the body against the result type.
+
+// Declare the parameters below `header`, whose types the signature holds.
+fn parameters(m: &mut Vec<usize>, item: usize, header: usize, logical: bool) uses alloc {
+    let mut node: usize = tree::first(&m, tree::part(&m, header, tree::PARAMS));
+    let mut list: usize = get(&m, item, names::PARAMS);
+    let mark: usize = local::mark(&m);
+    let mut fuel: usize = 4096;
+    while node != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut t: usize = get(&m, list, types::A);
+        let mut flags: usize = local::PARAMETER;
+        if logical { flags = local::PARAMETER | local::LOGICAL; }
+        if get(&m, node, tree::A) == 1 { flags = flags | local::GHOST; }
+        if types::tag(&m, t) == types::REF {
+            flags = flags | (if types::second(&m, t) == 1 { local::UNIQUE } else { local::SHARED });
+            t = types::first(&m, t);
+        }
+        let name: usize = get(&m, node, tree::B);
+        if local::repeated(&m, name, mark) { blame(&mut m, faults::DUPLICATE, node); }
+        let made: usize = local::declare(&mut m, name, t, flags, node);
+        put(&mut m, node, tree::D, made);
+        list = get(&m, list, types::B);
+        node = tree::next(&m, node);
+    }
+}
+
+fn outer_mode(kind: usize) -> usize {
+    if kind == tree::FN { return 0; }
+    if kind == tree::SPEC_FN { return mode::SPEC; }
+    return mode::SPEC | mode::PROOF;
+}
+
+fn function(m: &mut Vec<usize>, item: usize, kind: usize) uses alloc {
+    let node: usize = get(&m, item, names::NODE);
+    let contract: usize = get(&m, item, names::CONTRACT);
+    let mark: usize = local::mark(&m);
+    let outer: usize = outer_mode(kind);
+    let mut section: usize = get(&m, item, names::SECTION);
+    let mut header: usize = node;
+    if contract != 0 { header = contract; section = 2; }
+    signature::enter(&mut m, item, section);
+    set_global(&mut m, arena::FUNCTION, item);
+    put(&mut m, header, tree::MODE, outer & mode::SPEC);
+    parameters(&mut m, item, header, outer != 0);
+    let part1: usize = tree::part(&m, header, tree::CLAUSES);
+    infer::walk(&mut m, part1);
+    confirm::walk(&mut m, part1);
+    if contract != 0 {
+        local::leave(&mut m, mark);
+        signature::enter(&mut m, item, 1);
+        parameters(&mut m, item, node, false);
+    }
+    let block: usize = tree::part(&m, node, tree::BLOCK);
+    put(&mut m, node, tree::MODE, outer);
+    if block != 0 && !arena::failed(&m) {
+        let part1: usize = get(&m, item, names::RETURNS);
+        put(&mut m, block, tree::WANT, part1);
+        infer::walk(&mut m, block);
+        let part2: usize = get(&m, item, names::RETURNS);
+        agree::want(&mut m, block, part2);
+        infer::settle(&mut m, 0);
+        confirm::walk(&mut m, block);
+        flow::walk(&mut m, block);
+    }
+    local::leave(&mut m, mark);
+}
+
+fn constant(m: &mut Vec<usize>, item: usize) uses alloc {
+    let node: usize = get(&m, item, names::NODE);
+    let given: usize = tree::second(&m, node);
+    let part1: usize = get(&m, item, names::SECTION);
+    signature::enter(&mut m, item, part1);
+    set_global(&mut m, arena::FUNCTION, item);
+    put(&mut m, node, tree::MODE, mode::CONSTANT);
+    let part1: usize = get(&m, item, names::TYPE);
+    put(&mut m, given, tree::WANT, part1);
+    infer::walk(&mut m, given);
+    let part2: usize = get(&m, item, names::TYPE);
+    agree::want(&mut m, given, part2);
+    infer::settle(&mut m, 0);
+    confirm::walk(&mut m, given);
+}
+
+// The predicate of a refinement sees the value as `self`, at its base type.
+fn alias(m: &mut Vec<usize>, item: usize) uses alloc {
+    let node: usize = get(&m, item, names::NODE);
+    let predicate: usize = tree::third(&m, node);
+    if predicate == 0 { return; }
+    let mark: usize = local::mark(&m);
+    let t: usize = types::second(&m, get(&m, item, names::TYPE));
+    let part1: usize = get(&m, item, names::SECTION);
+    signature::enter(&mut m, item, part1);
+    set_global(&mut m, arena::FUNCTION, item);
+    put(&mut m, node, tree::MODE, mode::SPEC);
+    let own: usize = scanner::word_name(&m, words::SELF_VALUE);
+    let made: usize = local::declare(&mut m, own, t, local::GHOST | local::LOGICAL, node);
+    put(&mut m, node, tree::D, made);
+    infer::walk(&mut m, predicate);
+    agree::want_scalar(&mut m, predicate, types::BOOL);
+    infer::settle(&mut m, 0);
+    confirm::walk(&mut m, predicate);
+    local::leave(&mut m, mark);
+}
+
+// Every declaration, and then what concerns the program as a whole.
+pub fn all(m: &mut Vec<usize>, program: usize) {
+    let core: usize = scanner::word_name(&m, words::CORE);
+    let mut item: usize = global(&m, arena::ITEMS);
+    let mut fuel: usize = m.len();
+    while item != 0 && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let kind: usize = get(&m, item, names::KIND);
+        if get(&m, item, names::MODULE) != core {
+            if kind == tree::FN || kind == tree::SPEC_FN || kind == tree::LEMMA || kind == tree::AXIOM { function(&mut m, item, kind); }
+            if kind == tree::CONST { constant(&mut m, item); }
+            if kind == tree::ALIAS { alias(&mut m, item); }
+            if kind == tree::EXAMPLE { sample::check(&mut m, item); }
+        }
+        item = get(&m, item, names::NEXT);
+    }
+    if !arena::failed(&m) { conform::all(&mut m); }
+    if !arena::failed(&m) { recur::all(&mut m); }
+    if !arena::failed(&m) { order::all(&mut m, program); }
+    if !arena::failed(&m) { entry::all(&mut m); }
+}

@@ -1,0 +1,74 @@
+// Build with the same modules as sources/main.mkt. Generate the two sides
+// with "old PACKAGES RELEASES" and "new PACKAGES RELEASES". Compare them
+// with "diff OLD NEW REPEATS", using zero repeats to measure input alone.
+use cert_text::put;
+use cert_text::number;
+use cert_value::NONE;
+use std::byte_index::compare;
+
+fn arg(i: usize) -> Vec<u8> uses alloc,env {
+    let text = match std::file_args::path_argument(i) { Some(s) => s, None => { assert false; return cert_text::copy(b""); }, };
+    text
+}
+
+fn count(i: usize) -> usize uses alloc,env {
+    let s = arg(i);
+    match std::decimal::parse_u64(&s) { Some(n) => n as usize, None => { assert false; return 0; }, }
+}
+
+// Leave most packages untouched. Include whole packages on only one side,
+// version churn, pin rewrites, changed origins and both kinds of metadata.
+fn fixture(newer: bool, packages: usize, releases: usize) uses alloc,io {
+    print_bytes(b"format = 1\nregistry = 'examples'\n");
+    for i in 0usize..packages {
+        let which = i%32;
+        if (which == 0 && newer) || (which == 1 && !newer) { continue; }
+        let mut name = cert_text::copy(b"component-");
+        number(&mut name,i as u64);
+        for j in 0usize..releases {
+            let last = j+1 == releases;
+            let mut v = j;
+            if newer && last && (which == 2 || which == 3) { v = releases; }
+            let mut row = cert_text::copy(b"\n[[packages]]\nname = '");
+            put(&mut row,&name);
+            put(&mut row,b"'\nversion = '1.");
+            number(&mut row,v as u64);
+            put(&mut row,b".0'\nurl = 'https://github.com/");
+            if newer && which == 3 { put(&mut row,b"other/"); } else { put(&mut row,b"fixtures/"); }
+            put(&mut row,&name);
+            put(&mut row,b"'\nrevision = '");
+            if newer && which == 4 && last { put(&mut row,b"0123456789abcdef0123456789abcdef01234567"); }
+            else { put(&mut row,b"97286a7d93a3402c75247a7c4df847df9b073cb8"); }
+            put(&mut row,b"'\nsha256 = '97286a7d93a3402c75247a7c4df847df9b073cb8097a16ca190e8b91f17e39f0'\n");
+            if newer && which == 5 && last { put(&mut row,b"yanked = true\n"); }
+            if newer && which == 6 && last { put(&mut row,b"advisory = 'review'\n"); }
+            print_bytes(&row);
+        }
+    }
+}
+
+fn main() uses alloc,env,fs,io {
+    let mode = arg(1);
+    if compare(&mode,b"diff") != 0 {
+        let newer = compare(&mode,b"new") == 0;
+        assert newer || compare(&mode,b"old") == 0;
+        fixture(newer,count(2),count(3));
+        return;
+    }
+    let left = arg(2);
+    let right = arg(3);
+    let rounds = count(4);
+    let mut a = cert_value::new();
+    let mut b = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let before = src_index::read(&left,&mut a,&mut problem);
+    let now = src_index::read(&right,&mut b,&mut problem);
+    assert before != NONE && now != NONE;
+    for i in 0usize..rounds {
+        let mut out = cert_value::new();
+        let changes = src_index::diff(&a,before,&b,now,&mut out,&mut problem);
+        assert changes != NONE && problem.len() == 0;
+        print_uint(cert_value::size(&out,changes) as u64);
+        println();
+    }
+}

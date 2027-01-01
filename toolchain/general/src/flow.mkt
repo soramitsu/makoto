@@ -1,0 +1,330 @@
+use arena::get;
+use arena::put;
+use arena::global;
+use arena::set_global;
+use tree::blame;
+use agree::type_of;
+
+// The checks that depend on the order in which a function does things: a
+// value is used only while it is there, only writable places are written, and
+// the loans of a call do not disturb each other. The walk is the one of the
+// other passes. A loop is walked again when its body leaves a value behind
+// that the first walk did not expect at its head.
+
+fn use_of(m: &mut Vec<usize>, n: usize) uses alloc {
+    let variable: usize = get(&m, n, tree::D);
+    let root: usize = route::root(&m, n);
+    if track::has(&m, variable, track::MOVED) || track::has(&m, root, track::MOVED) { blame(&mut m, faults::USED_MOVED, n); }
+    if track::has(&m, variable, track::STALE) { blame(&mut m, faults::USED_STALE, n); }
+}
+
+fn plain(m: &mut Vec<usize>, n: usize) -> bool uses alloc {
+    let given: usize = type_of(&m, n);
+    let copies: bool = facts::copy(&mut m, given);
+    return copies;
+}
+
+// Whether the value of an expression that takes it moves out of a variable.
+// Only a whole variable that the function owns can give its value away. A box
+// gives away its payload together with itself.
+fn moves(m: &mut Vec<usize>, n: usize) -> bool uses alloc {
+    let kind: usize = tree::kind(&m, n);
+    let mut whole: usize = n;
+    if kind == tree::DEREF { whole = tree::first(&m, n); }
+    let variable: usize = get(&m, whole, tree::D);
+    let named: bool = tree::kind(&m, whole) == tree::NAME && get(&m, whole, tree::SORT) == meaning::LOCAL;
+    let borrowed: bool = local::has(&m, variable, local::SHARED | local::UNIQUE | local::ALIAS);
+    return named && !borrowed;
+}
+
+// A place whose value is needed.
+fn valued(m: &mut Vec<usize>, n: usize) uses alloc {
+    let what: usize = usage::role(&m, n);
+    if what == usage::SITE { return; }
+    let copies: bool = plain(&mut m, n);
+    if copies || what == usage::READ { access::note(&mut m, n, access::READ, n); return; }
+    let owned: bool = moves(&mut m, n);
+    if !owned { blame(&mut m, faults::MOVED_PART, n); return; }
+    let mut whole: usize = n;
+    if tree::kind(&m, n) == tree::DEREF { whole = tree::first(&m, n); }
+    access::note(&mut m, whole, access::MOVE, n);
+    let variable: usize = get(&m, whole, tree::D);
+    track::add(&mut m, variable, track::MOVED);
+}
+
+fn selection(kind: usize) -> bool {
+    return kind == tree::FIELD || kind == tree::ELEMENT || kind == tree::DEREF || kind == tree::INDEX;
+}
+
+fn name(m: &mut Vec<usize>, n: usize) uses alloc {
+    let up: usize = tree::up(&m, n);
+    let target: bool = tree::kind(&m, up) == tree::ASSIGN && tree::first(&m, up) == n && get(&m, up, tree::A) == 61;
+    let variable: usize = get(&m, n, tree::D);
+    if get(&m, n, tree::SORT) != meaning::LOCAL { return; }
+    if !target || local::has(&m, variable, local::ALIAS) { use_of(&mut m, n); }
+    if mode::logic(&m, n) { access::note(&mut m, n, access::SHARED, n); return; }
+    valued(&mut m, n);
+}
+
+fn frame(m: &mut Vec<usize>, n: usize) uses alloc {
+    let made: usize = track::open(&mut m);
+    put(&mut m, n, tree::HELD, made);
+}
+
+fn enter(m: &mut Vec<usize>, n: usize) -> bool uses alloc {
+    let kind: usize = tree::kind(&m, n);
+    let here: usize = access::mark(&m);
+    let active: usize = global(&m, arena::ACTIVE);
+    if kind <= tree::EITHER || kind == tree::OLD { return false; }
+    if kind == tree::NAME { name(&mut m, n); return false; }
+    if mode::logic(&m, n) { return true; }
+    if kind == tree::CALL || kind == tree::METHOD { put(&mut m, n, tree::HELD, here); }
+    if kind == tree::BLOCK || kind == tree::ARM || kind == tree::FOR { put(&mut m, n, tree::INFO, active); }
+    if kind == tree::WHILE || kind == tree::LOOP { frame(&mut m, n); }
+    if kind == tree::UNREACHABLE { track::stop(&mut m); }
+    return true;
+}
+
+fn writable(m: &mut [usize], place: usize) {
+    let variable: usize = place::root(&m, place);
+    if variable != 0 && !place::writable(&m, variable) { blame(&mut m, faults::WRITABLE, place); }
+}
+
+// The names below a pattern begin their life. Those that stand for places
+// are remembered.
+fn introduce(m: &mut Vec<usize>, top: usize) uses alloc {
+    let mut p: usize = top;
+    let mut fuel: usize = m.len();
+    while p != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if tree::kind(&m, p) == tree::BINDING {
+            let variable: usize = get(&m, p, tree::D);
+            track::set(&mut m, variable, 0);
+            if local::has(&m, variable, local::ALIAS) { access::activate(&mut m, variable); }
+        }
+        let below: usize = tree::first(&m, p);
+        if below != 0 { p = below; }
+        else {
+            while p != top && tree::next(&m, p) == 0 && fuel > 0
+                decreases fuel
+            {
+                fuel = fuel - 1;
+                p = tree::up(&m, p);
+            }
+            if p == top { p = 0; } else { p = tree::next(&m, p); }
+        }
+    }
+}
+
+// The value that a match or a `let` takes apart.
+fn opened(m: &mut Vec<usize>, n: usize, given: usize) uses alloc {
+    let sort: usize = get(&m, n, tree::SORT);
+    if sort == confirm::IN_PLACE { access::note(&mut m, given, access::READ, given); }
+    if sort != confirm::CONSUMED { return; }
+    let variable: usize = get(&m, given, tree::D);
+    access::note(&mut m, given, access::MOVE, given);
+    track::add(&mut m, variable, track::MOVED);
+}
+
+fn over_place(m: &[usize], n: usize) -> bool { return tree::has(get(&m, n, tree::A), 2); }
+
+// The range or the place of a loop is known.
+fn header(m: &mut Vec<usize>, n: usize, given: usize) uses alloc {
+    let unique: bool = tree::has(get(&m, n, tree::A), 4);
+    if over_place(&m, n) {
+        if unique { writable(&mut m, given); }
+        access::note(&mut m, given, if unique { access::UNIQUE } else { access::SHARED }, given);
+    }
+    let here: usize = access::mark(&m);
+    let pattern: usize = tree::first(&m, n);
+    put(&mut m, pattern, tree::HELD, here);
+    frame(&mut m, n);
+    begin(&mut m, n);
+}
+
+// A walk of the body of a `for` begins. The loop may also end here.
+fn begin(m: &mut Vec<usize>, n: usize) uses alloc {
+    let held: usize = get(&m, n, tree::HELD);
+    track::join(&mut m, held, track::OUT);
+    let pattern: usize = tree::first(&m, n);
+    introduce(&mut m, pattern);
+}
+
+// The child `c` of the executable node `up` has been left.
+fn after(m: &mut Vec<usize>, up: usize, c: usize) uses alloc {
+    let kind: usize = tree::kind(&m, up);
+    let first: bool = tree::first(&m, up) == c;
+    let next: usize = tree::next(&m, c);
+    let form: usize = get(&m, up, tree::A);
+    let held: usize = get(&m, up, tree::HELD);
+    let here: usize = access::mark(&m);
+    if kind == tree::IF {
+        if first { frame(&mut m, up); }
+        else if next != 0 { track::join(&mut m, held, track::OUT); track::again(&mut m, held); }
+    }
+    if kind == tree::MATCH {
+        if first { opened(&mut m, up, c); frame(&mut m, up); }
+        else { track::join(&mut m, held, track::OUT); track::again(&mut m, held); }
+    }
+    if kind == tree::ARM && first { introduce(&mut m, c); }
+    if kind == tree::BINARY && first && (form == scanner::AND_AND || form == scanner::OR_OR) { frame(&mut m, up); }
+    if (kind == tree::INDEX || kind == tree::SLICE || kind == tree::ASSIGN) && first { put(&mut m, up, tree::HELD, here); }
+    if kind == tree::WHILE && first { track::join(&mut m, held, track::OUT); }
+    if kind == tree::FOR && tree::kind(&m, next) == tree::CLAUSES { let given: usize = tree::second(&m, up); header(&mut m, up, given); }
+    if kind == tree::LET && tree::third(&m, up) == c && !tree::has(form, 2) {
+        opened(&mut m, up, c);
+        if next != 0 { frame(&mut m, up); }
+    }
+    if kind == tree::LET && next == 0 && tree::has(form, 4) { track::again(&mut m, held); }
+}
+
+fn assigned(m: &mut Vec<usize>, n: usize) uses alloc {
+    let place: usize = tree::first(&m, n);
+    let from: usize = get(&m, n, tree::HELD);
+    let whole: bool = tree::kind(&m, place) == tree::NAME;
+    let variable: usize = place::root(&m, place);
+    let root: usize = route::root(&m, place);
+    let gone: bool = access::lapsed(&mut m, place, from);
+    writable(&mut m, place);
+    if gone { blame(&mut m, faults::LAPSED, n); }
+    if !whole && track::has(&m, root, track::MOVED) { blame(&mut m, faults::USED_MOVED, place); }
+    access::note(&mut m, place, access::WRITE, place);
+    access::replaced(&mut m, place);
+    if whole { let known: usize = get(&m, variable, local::FLOW); track::set(&mut m, variable, known & track::STALE); }
+}
+
+fn called(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    let from: usize = get(&m, n, tree::HELD);
+    let receiver: usize = tree::first(&m, n);
+    let how: usize = get(&m, n, tree::SORT);
+    let sort: usize = get(&m, get(&m, n, tree::INFO), call::SORT);
+    let built_in: bool = sort == meaning::BUILT_IN;
+    if kind == tree::METHOD && how != method::BY_VALUE {
+        if how == method::BY_UNIQUE_LOAN { writable(&mut m, receiver); }
+        access::note(&mut m, receiver, if built_in { access::READ } else if how == method::BY_UNIQUE_LOAN { access::UNIQUE } else { access::SHARED }, receiver);
+    }
+    if sort == meaning::FUNCTION { access::arguments(&mut m, n, from); }
+}
+
+// The end of the body of a loop. The answer says whether it is walked again.
+fn looped(m: &mut Vec<usize>, n: usize, kind: usize) -> bool uses alloc {
+    let held: usize = get(&m, n, tree::HELD);
+    let token: usize = get(&m, n, tree::AT);
+    track::join(&mut m, held, track::HEAD);
+    let more: bool = track::repeats(&mut m, held, token);
+    if more { return true; }
+    track::close(&mut m, held);
+    if kind != tree::FOR { return false; }
+    let active: usize = get(&m, n, tree::INFO);
+    set_global(&mut m, arena::ACTIVE, active);
+    if !over_place(&m, n) { return false; }
+    let pattern: usize = tree::first(&m, n);
+    let place: usize = tree::second(&m, n);
+    let from: usize = get(&m, pattern, tree::HELD);
+    let unique: bool = tree::has(get(&m, n, tree::A), 4);
+    let bound: usize = get(&m, pattern, tree::D);
+    access::lasting(&mut m, place, bound, from, unique);
+    return false;
+}
+
+fn jump(m: &mut Vec<usize>, n: usize, kind: usize) uses alloc {
+    let around: usize = infer::around(&m, n);
+    let held: usize = get(&m, around, tree::HELD);
+    if kind == tree::BREAK { track::join(&mut m, held, track::OUT); }
+    if kind == tree::CONTINUE { track::join(&mut m, held, track::HEAD); }
+    track::stop(&mut m);
+}
+
+fn leave(m: &mut Vec<usize>, n: usize) -> bool uses alloc {
+    let kind: usize = tree::kind(&m, n);
+    let form: usize = get(&m, n, tree::A);
+    let held: usize = get(&m, n, tree::HELD);
+    let first: usize = tree::first(&m, n);
+    if selection(kind) { valued(&mut m, n); }
+    if (kind == tree::INDEX || kind == tree::SLICE) && first != 0 {
+        let gone: bool = access::lapsed(&mut m, first, held);
+        if gone { blame(&mut m, faults::LAPSED, n); }
+        access::early(&mut m, held);
+        if kind == tree::INDEX { return false; }
+    }
+    if kind == tree::BORROW {
+        let place: usize = first;
+        if form == 1 { writable(&mut m, place); }
+        access::note(&mut m, place, if form == 1 { access::UNIQUE } else { access::SHARED }, n);
+    }
+    if kind == tree::CALL || kind == tree::METHOD { called(&mut m, n, kind); }
+    if kind == tree::BINARY && (form == scanner::AND_AND || form == scanner::OR_OR) {
+        track::join(&mut m, held, track::OUT);
+        track::again(&mut m, held);
+        track::join(&mut m, held, track::OUT);
+        track::close(&mut m, held);
+    }
+    if kind == tree::IF || kind == tree::MATCH {
+        if kind == tree::IF {
+            track::join(&mut m, held, track::OUT);
+            // Without an alternative the condition may also have failed.
+            if tree::third(&m, n) == 0 { track::again(&mut m, held); track::join(&mut m, held, track::OUT); }
+        }
+        track::close(&mut m, held);
+    }
+    if kind == tree::LET { introduce(&mut m, first); }
+    if kind == tree::ASSIGN { assigned(&mut m, n); }
+    if kind == tree::BLOCK || kind == tree::ARM {
+        let active: usize = get(&m, n, tree::INFO);
+        set_global(&mut m, arena::ACTIVE, active);
+    }
+    if kind == tree::RETURN || kind == tree::BREAK || kind == tree::CONTINUE { jump(&mut m, n, kind); }
+    if kind == tree::WHILE || kind == tree::LOOP || kind == tree::FOR { let more: bool = looped(&mut m, n, kind); return more; }
+    return false;
+}
+
+// Where a loop is walked again: at its condition, or at its body.
+fn restart(m: &[usize], n: usize) -> usize {
+    if tree::kind(&m, n) == tree::FOR { return tree::part(&m, n, tree::CLAUSES); }
+    return tree::first(&m, n);
+}
+
+pub fn walk(m: &mut Vec<usize>, root: usize) {
+    let mut n: usize = root;
+    let mut down: bool = true;
+    let mut running: bool = root != 0;
+    let mut fuel: usize = m.len() *% 8;
+    track::start(&mut m);
+    set_global(&mut m, arena::ACTIVE, 0);
+    set_global(&mut m, arena::ACCESSES, 0);
+    while running && fuel > 0 && !arena::failed(&m)
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let mut done: bool = false;
+        let logic: bool = mode::logic(&m, n);
+        if down {
+            let visit: bool = enter(&mut m, n);
+            let child: usize = tree::first(&m, n);
+            down = visit && child != 0;
+            if down { n = child; }
+            done = visit && !down && !logic;
+        } else if n == root { running = false; }
+        else {
+            let up: usize = tree::up(&m, n);
+            let next: usize = tree::next(&m, n);
+            let executable: bool = !mode::logic(&m, up);
+            if executable { after(&mut m, up, n); }
+            down = next != 0;
+            n = if down { next } else { up };
+            done = !down && executable;
+        }
+        if done {
+            let more: bool = leave(&mut m, n);
+            if more {
+                let kind: usize = tree::kind(&m, n);
+                if kind == tree::FOR { begin(&mut m, n); }
+                n = restart(&m, n);
+                down = true;
+            }
+        }
+    }
+    if running && !arena::failed(&m) { blame(&mut m, faults::NEVER_ENDS, root); }
+}

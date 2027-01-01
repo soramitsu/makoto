@@ -1,0 +1,457 @@
+use arena::get;
+use arena::put;
+use frame::look;
+use frame::bump;
+use frame::accept;
+use frame::expect;
+use frame::ask;
+use frame::again;
+use frame::refuse;
+use frame::open;
+
+// Items, their parameters and the sections of the framed source.
+
+const FUNCTION: usize = 1;
+const RECORD: usize = 10;
+const ALIAS: usize = 20;
+const CONST: usize = 30;
+const TRAIT: usize = 40;
+const IMPL: usize = 50;
+const EXAMPLE: usize = 60;
+
+fn word(m: &[usize], wanted: usize) -> bool {
+    return look(&m) == scanner::WORD + wanted;
+}
+
+fn flag(m: &mut [usize], node: usize, bit: usize) {
+    let flags: usize = get(&m, node, tree::A);
+    put(&mut m, node, tree::A, flags | bit);
+}
+
+// `#[name]` or `#[name(...)]`. The result is a flag, or zero after a fault.
+// Attributes that only guide proofs or the optimizer have the flag IGNORED.
+const IGNORED: usize = 65536;
+
+fn attribute(m: &mut [usize]) -> usize {
+    bump(&mut m);
+    expect(&mut m, 91);
+    let name: usize = frame::code(&m);
+    bump(&mut m);
+    let mut found: usize = 0;
+    if name == words::TEST { found = tree::TESTING; }
+    if name == words::ERR_ONLY_ON_ALLOC_FAILURE { found = IGNORED; }
+    if name == words::DERIVE || name == words::INLINE {
+        expect(&mut m, 40);
+        let inner: usize = frame::code(&m);
+        bump(&mut m);
+        if look(&m) == 44 { frame::wrong(&mut m, faults::UNSUPPORTED); }
+        expect(&mut m, 41);
+        if name == words::DERIVE && inner == words::COPY { found = tree::COPY; }
+        if name == words::INLINE && inner == words::ALWAYS { found = tree::INLINED; }
+    }
+    if name == words::CONTRACT_CASES || name == words::CONTRACT_MODEL {
+        found = IGNORED;
+        expect(&mut m, 40);
+        strings(&mut m);
+        expect(&mut m, 41);
+    }
+    if found == 0 { frame::wrong(&mut m, faults::ATTRIBUTE); }
+    expect(&mut m, 93);
+    return found;
+}
+
+fn strings(m: &mut [usize]) {
+    let mut fuel: usize = 65536;
+    let mut more: bool = true;
+    while more && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        expect(&mut m, scanner::STRING);
+        more = accept(&mut m, 44);
+    }
+}
+
+fn attributes(m: &mut [usize]) -> usize {
+    let mut flags: usize = 0;
+    let mut fuel: usize = 16;
+    while look(&m) == 35 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let one: usize = attribute(&mut m);
+        if one != IGNORED && tree::has(flags, one) { frame::wrong(&mut m, faults::ATTRIBUTE); }
+        flags = flags | one;
+    }
+    return flags;
+}
+
+fn item_kind(m: &[usize]) -> usize {
+    if word(&m, words::FN) { return tree::FN; }
+    if word(&m, words::SPEC) { return tree::SPEC_FN; }
+    if word(&m, words::LEMMA) { return tree::LEMMA; }
+    if word(&m, words::STRUCT) { return tree::STRUCT; }
+    if word(&m, words::ENUM) { return tree::ENUM; }
+    if word(&m, words::TYPE) { return tree::ALIAS; }
+    if word(&m, words::CONST) { return tree::CONST; }
+    if word(&m, words::USE) { return tree::USE; }
+    if word(&m, words::MOD) { return tree::MOD; }
+    if word(&m, words::TRAIT) { return tree::TRAIT; }
+    if word(&m, words::IMPL) { return tree::IMPL; }
+    if word(&m, words::EXAMPLE) { return tree::EXAMPLE; }
+    return 0;
+}
+
+fn item_start(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let flags: usize = attributes(&mut m);
+    let public: bool = accept(&mut m, scanner::WORD + words::PUB);
+    let kind: usize = item_kind(&m);
+    if kind == 0 {
+        // Partial, trusted and foreign functions and axioms.
+        if look(&m) > scanner::WORD && look(&m) != scanner::WORD + words::PUB { return refuse(&mut m, faults::UNSUPPORTED); }
+        return refuse(&mut m, faults::SYNTAX);
+    }
+    let node: usize = open(&mut m, f, kind);
+    put(&mut m, node, tree::A, flags & 65535);
+    if public { flag(&mut m, node, tree::PUBLIC); }
+    if tree::has(flags, tree::COPY) && kind != tree::STRUCT && kind != tree::ENUM { return refuse(&mut m, faults::ATTRIBUTE); }
+    if (flags & (tree::TESTING | tree::INLINED)) != 0 && kind != tree::FN { return refuse(&mut m, faults::ATTRIBUTE); }
+    if flags >= IGNORED && kind != tree::FN { return refuse(&mut m, faults::ATTRIBUTE); }
+    bump(&mut m);
+    if kind == tree::SPEC_FN { expect(&mut m, scanner::WORD + words::FN); }
+    if kind == tree::IMPL { return ask(&mut m, f, IMPL, frame::GENERICS, 0); }
+    if kind == tree::EXAMPLE { return example_start(&mut m, f); }
+    if kind == tree::USE { return import(&mut m, f); }
+    if kind == tree::CONST && word(&m, words::FN) { return refuse(&mut m, faults::UNSUPPORTED); }
+    let name: usize = frame::name(&mut m);
+    put(&mut m, node, tree::B, name);
+    if kind == tree::MOD { expect(&mut m, 59); return frame::DONE; }
+    if kind == tree::CONST { expect(&mut m, 58); return ask(&mut m, f, CONST, frame::TYPE, 0); }
+    let mut state: usize = FUNCTION;
+    if kind == tree::STRUCT || kind == tree::ENUM { state = RECORD; }
+    if kind == tree::ALIAS { state = ALIAS; }
+    if kind == tree::TRAIT { state = TRAIT; }
+    return ask(&mut m, f, state, frame::GENERICS, 0);
+}
+
+// `use module::item;` or `use module::{item, item};`
+fn import(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    let from: usize = frame::name(&mut m);
+    put(&mut m, node, tree::A, from);
+    if look(&m) != scanner::COLONS { return refuse(&mut m, faults::UNSUPPORTED); }
+    bump(&mut m);
+    let group: bool = accept(&mut m, 123);
+    let mut more: bool = true;
+    let mut fuel: usize = 65536;
+    while more && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let token: usize = frame::here(&m);
+        let made: usize = tree::node(&mut m, tree::NAME, token);
+        let name: usize = frame::name(&mut m);
+        put(&mut m, made, tree::A, name);
+        tree::adopt(&mut m, node, made);
+        more = false;
+        if group {
+            let comma: bool = accept(&mut m, 44);
+            more = comma && look(&m) != 125;
+        }
+    }
+    if group { expect(&mut m, 125); }
+    if look(&m) == scanner::COLONS { return refuse(&mut m, faults::UNSUPPORTED); }
+    expect(&mut m, 59);
+    return frame::DONE;
+}
+
+fn function_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == FUNCTION { return ask(&mut m, f, FUNCTION + 1, frame::PARAMS, 0); }
+    if state == FUNCTION + 1 { return ask(&mut m, f, FUNCTION + 2, frame::RETURNS, 0); }
+    if state == FUNCTION + 2 { return ask(&mut m, f, FUNCTION + 3, frame::CLAUSES, 0); }
+    if state == FUNCTION + 3 {
+        let ended: bool = accept(&mut m, 59);
+        if !ended { return ask(&mut m, f, FUNCTION + 4, frame::BLOCK, 0); }
+        let node: usize = get(&m, f, frame::NODE);
+        flag(&mut m, node, tree::CONTRACT_ONLY);
+    }
+    return frame::DONE;
+}
+
+// The members of a record or the variants of an enumeration.
+fn record_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    let record: bool = tree::kind(&m, node) == tree::STRUCT;
+    if state == RECORD {
+        if record && look(&m) == 40 { return refuse(&mut m, faults::UNSUPPORTED); }
+        expect(&mut m, 123);
+    }
+    let mut more: bool = true;
+    if state == RECORD + 1 { more = accept(&mut m, 44); }
+    if more && look(&m) != 125 {
+        if record { return ask(&mut m, f, RECORD + 1, frame::MEMBER, 1); }
+        return ask(&mut m, f, RECORD + 1, frame::VARIANT, 0);
+    }
+    expect(&mut m, 125);
+    if record && word(&m, words::INVARIANT) { return refuse(&mut m, faults::UNSUPPORTED); }
+    return frame::DONE;
+}
+
+fn alias_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    if state == ALIAS { expect(&mut m, 61); return ask(&mut m, f, ALIAS + 1, frame::TYPE, 0); }
+    if state == ALIAS + 1 && word(&m, words::WHERE) {
+        bump(&mut m);
+        return ask(&mut m, f, ALIAS + 2, frame::EXPR, frame::LOWEST +% frame::NO_RECORD);
+    }
+    if state == CONST { expect(&mut m, 61); return ask(&mut m, f, CONST + 1, frame::EXPR, frame::LOWEST); }
+    expect(&mut m, 59);
+    return frame::DONE;
+}
+
+fn members(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let ended: bool = accept(&mut m, 125);
+    if ended { return frame::DONE; }
+    let next: usize = look(&m);
+    if next == scanner::MARK || next == scanner::FINISH { return refuse(&mut m, faults::SYNTAX); }
+    return ask(&mut m, f, state, frame::ITEM, 1);
+}
+
+fn group_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == TRAIT { return ask(&mut m, f, TRAIT + 1, frame::PARAMETER, 1); }
+    if state == TRAIT + 1 { expect(&mut m, 123); return members(&mut m, f, TRAIT + 2); }
+    if state == TRAIT + 2 { return members(&mut m, f, state); }
+    if state == IMPL { return ask(&mut m, f, IMPL + 1, frame::TYPE, 0); }
+    if state == IMPL + 1 && word(&m, words::FOR) {
+        bump(&mut m);
+        flag(&mut m, node, IMPLEMENTS);
+        return ask(&mut m, f, IMPL + 2, frame::TYPE, 0);
+    }
+    if state != IMPL + 3 { expect(&mut m, 123); }
+    return members(&mut m, f, IMPL + 3);
+}
+
+// Set on an implementation of a trait. Its bit is not an item flag.
+pub const IMPLEMENTS: usize = 256;
+
+fn example_start(m: &mut Vec<usize>, f: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    let token: usize = frame::here(&m);
+    let named: usize = tree::node(&mut m, tree::NAME, token);
+    pattern::path(&mut m, named);
+    tree::adopt(&mut m, node, named);
+    expect(&mut m, 40);
+    return again(&mut m, f, EXAMPLE);
+}
+
+fn outcome(m: &[usize]) -> usize {
+    if look(&m) == scanner::EQ_EQ { return 3; }
+    if look(&m) == scanner::NOT_EQ { return 4; }
+    if frame::code(&m) == words::ADMITS { return 1; }
+    if frame::code(&m) == words::FORBIDS { return 2; }
+    return 0;
+}
+
+fn example_step(m: &mut Vec<usize>, f: usize, state: usize) -> usize uses alloc {
+    let node: usize = get(&m, f, frame::NODE);
+    if state == EXAMPLE + 2 { expect(&mut m, 59); return frame::DONE; }
+    let mut more: bool = true;
+    if state == EXAMPLE + 1 { more = accept(&mut m, 44); }
+    if more && look(&m) != 41 { return ask(&mut m, f, EXAMPLE + 1, frame::EXAMPLE_ARGUMENT, 0); }
+    expect(&mut m, 41);
+    let kind: usize = outcome(&m);
+    if kind == 0 { expect(&mut m, 59); return frame::DONE; }
+    put(&mut m, node, tree::A, kind);
+    bump(&mut m);
+    return ask(&mut m, f, EXAMPLE + 2, frame::EXPR, frame::LOWEST);
+}
+
+pub fn step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 { return item_start(&mut m, f); }
+    if state < RECORD { return function_step(&mut m, f, state); }
+    if state < ALIAS { return record_step(&mut m, f, state); }
+    if state < TRAIT { return alias_step(&mut m, f, state); }
+    if state < EXAMPLE { return group_step(&mut m, f, state); }
+    return example_step(&mut m, f, state);
+}
+
+pub fn generics_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) == 0 {
+        let node: usize = open(&mut m, f, tree::GENERICS);
+        let given: bool = accept(&mut m, 60);
+        if !given { return frame::DONE; }
+        return ask(&mut m, f, 1, frame::PARAMETER, 0);
+    }
+    let more: bool = accept(&mut m, 44);
+    if more && !frame::closes(&m) { return ask(&mut m, f, 1, frame::PARAMETER, 0); }
+    frame::close_angle(&mut m);
+    return frame::DONE;
+}
+
+// A type parameter with its bounds, a constant parameter, or with the
+// argument 1 only the bounds, which are then the supertraits of a trait.
+pub fn parameter_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) == 0 {
+        let node: usize = open(&mut m, f, tree::PARAMETER);
+        if get(&m, f, frame::ARG) == 0 {
+            let constant: bool = accept(&mut m, scanner::WORD + words::CONST);
+            let name: usize = frame::name(&mut m);
+            put(&mut m, node, tree::B, name);
+            if constant {
+                put(&mut m, node, tree::A, 1);
+                expect(&mut m, 58);
+                if frame::code(&m) != words::USIZE { return refuse(&mut m, faults::SYNTAX); }
+                bump(&mut m);
+                return frame::DONE;
+            }
+        }
+        let bounded: bool = accept(&mut m, 58);
+        if !bounded { return frame::DONE; }
+        return ask(&mut m, f, 1, frame::TYPE, 0);
+    }
+    let more: bool = accept(&mut m, 43);
+    if more { return ask(&mut m, f, 1, frame::TYPE, 0); }
+    return frame::DONE;
+}
+
+pub fn params_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let mut more: bool = true;
+    if get(&m, f, frame::STATE) == 0 {
+        let node: usize = open(&mut m, f, tree::PARAMS);
+        expect(&mut m, 40);
+    } else {
+        more = accept(&mut m, 44);
+    }
+    if more && look(&m) != 41 { return ask(&mut m, f, 1, frame::PARAM, 0); }
+    expect(&mut m, 41);
+    return frame::DONE;
+}
+
+// `self`, `&self` and `&mut self` receive the type that they abbreviate.
+fn receiver(m: &mut Vec<usize>, f: usize) -> bool uses alloc {
+    let mut before: usize = 0;
+    if look(&m) == 38 { before = 1; }
+    if before == 1 && frame::ahead(&m, 1) == scanner::WORD + words::MUT { before = 2; }
+    if frame::ahead(&m, before) != scanner::WORD + words::SELF_VALUE { return false; }
+    let node: usize = open(&mut m, f, tree::PARAM);
+    put(&mut m, node, tree::A, 2);
+    let token: usize = frame::here(&m);
+    let named: usize = tree::node(&mut m, tree::TYPE_NAME, token);
+    let own: usize = scanner::word_name(&m, words::SELF_TYPE);
+    put(&mut m, named, tree::A, own);
+    if before == 0 {
+        tree::adopt(&mut m, node, named);
+    } else {
+        let borrowed: usize = tree::node(&mut m, tree::TYPE_REF, token);
+        if before == 2 { put(&mut m, borrowed, tree::A, 1); bump(&mut m); }
+        tree::adopt(&mut m, borrowed, named);
+        tree::adopt(&mut m, node, borrowed);
+        bump(&mut m);
+    }
+    let name: usize = get(&m, frame::here(&m), scanner::NAME);
+    put(&mut m, node, tree::B, name);
+    bump(&mut m);
+    return true;
+}
+
+pub fn param_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) != 0 { return frame::DONE; }
+    let own: bool = receiver(&mut m, f);
+    if own { return frame::DONE; }
+    let node: usize = open(&mut m, f, tree::PARAM);
+    let hidden: bool = accept(&mut m, scanner::WORD + words::GHOST);
+    if hidden { put(&mut m, node, tree::A, 1); }
+    let name: usize = frame::name(&mut m);
+    put(&mut m, node, tree::B, name);
+    expect(&mut m, 58);
+    return ask(&mut m, f, 1, frame::TYPE, 0);
+}
+
+pub fn returns_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) != 0 { return frame::DONE; }
+    let node: usize = open(&mut m, f, tree::RETURNS);
+    let given: bool = accept(&mut m, scanner::ARROW);
+    if given { return ask(&mut m, f, 1, frame::TYPE, 0); }
+    return frame::DONE;
+}
+
+// A named field. With the argument 1 it may be public.
+pub fn member_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) != 0 { return frame::DONE; }
+    let node: usize = open(&mut m, f, tree::MEMBER);
+    if get(&m, f, frame::ARG) == 1 {
+        let public: bool = accept(&mut m, scanner::WORD + words::PUB);
+        if public { put(&mut m, node, tree::A, 1); }
+    }
+    let name: usize = frame::name(&mut m);
+    put(&mut m, node, tree::B, name);
+    expect(&mut m, 58);
+    return ask(&mut m, f, 1, frame::TYPE, 0);
+}
+
+// States 1 and 2 read the types of a positional variant, state 3 the fields
+// of a named one.
+pub fn variant_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 {
+        let made: usize = open(&mut m, f, tree::VARIANT);
+        let name: usize = frame::name(&mut m);
+        put(&mut m, made, tree::B, name);
+        if look(&m) != 40 && look(&m) != 123 { return frame::DONE; }
+        if look(&m) == 40 { put(&mut m, made, tree::A, 1); bump(&mut m); return ask(&mut m, f, 1, frame::TYPE, 0); }
+        put(&mut m, made, tree::A, 2);
+        bump(&mut m);
+        return ask(&mut m, f, 3, frame::MEMBER, 0);
+    }
+    let more: bool = accept(&mut m, 44);
+    if state == 3 {
+        if more && look(&m) != 125 { return ask(&mut m, f, 3, frame::MEMBER, 0); }
+        expect(&mut m, 125);
+        return frame::DONE;
+    }
+    if more && look(&m) != 41 { return ask(&mut m, f, 1, frame::TYPE, 0); }
+    expect(&mut m, 41);
+    return frame::DONE;
+}
+
+pub fn sample_step(m: &mut Vec<usize>, f: usize) -> usize {
+    let state: usize = get(&m, f, frame::STATE);
+    if state == 0 {
+        let node: usize = open(&mut m, f, tree::EXAMPLE_ARGUMENT);
+        return ask(&mut m, f, 1, frame::EXPR, frame::LOWEST);
+    }
+    if state == 1 {
+        let after: bool = accept(&mut m, scanner::FAT_ARROW);
+        if after { return ask(&mut m, f, 2, frame::EXPR, frame::LOWEST); }
+    }
+    return frame::DONE;
+}
+
+// The marker word tells the kind of a section: `#file`, `#spec` or `#proof`.
+fn section_kind(s: &[u8], m: &[usize]) -> usize {
+    let letter: u8 = scanner::byte(&s, get(&m, frame::here(&m), scanner::START) +% 1);
+    if letter == 115 { return 2; }
+    if letter == 112 { return 3; }
+    return 1;
+}
+
+pub fn section_step(s: &[u8], m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) == 0 {
+        let node: usize = open(&mut m, f, tree::SECTION);
+        let kind: usize = section_kind(&s, &m);
+        put(&mut m, node, tree::B, kind);
+        bump(&mut m);
+        let name: usize = frame::name(&mut m);
+        put(&mut m, node, tree::A, name);
+    }
+    if look(&m) == scanner::MARK || look(&m) == scanner::FINISH { return frame::DONE; }
+    return ask(&mut m, f, 1, frame::ITEM, 0);
+}
+
+pub fn file_step(m: &mut Vec<usize>, f: usize) -> usize {
+    if get(&m, f, frame::STATE) == 0 { let node: usize = open(&mut m, f, tree::PROGRAM); }
+    if look(&m) == scanner::FINISH { return frame::DONE; }
+    if look(&m) != scanner::MARK { return refuse(&mut m, faults::SYNTAX); }
+    return ask(&mut m, f, 1, frame::SECTION, 0);
+}

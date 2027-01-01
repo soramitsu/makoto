@@ -1,0 +1,111 @@
+// Checked and wrapping operations on the ten machine integer types. They have
+// the same text for every width. In a form `@` stands for the name of the
+// type and `$` for its width in bits.
+
+fn fill(out: &mut Vec<u8>, form: &[u8], name: &[u8], width: &[u8]) uses alloc {
+    let mut from: usize = 0;
+    let mut at: usize = 0;
+    while at < form.len()
+        invariant from <= at
+        invariant at <= form.len()
+        decreases form.len() - at
+    {
+        let c: u8 = form[at];
+        if c == 64 || c == 36 {
+            output::text(&mut out, &form[from..at]);
+            if c == 64 { output::text(&mut out, &name); }
+            if c == 36 { output::text(&mut out, &width); }
+            from = at + 1;
+        }
+        at = at + 1;
+    }
+    output::text(&mut out, &form[from..form.len()]);
+}
+
+// `r_wrap` keeps the low bits. A conversion is exact when the wrapped value
+// equals the original one, so `r_fits` and `r_fitu` compare the two. C
+// promotes a narrow operand to `int`, where a product of two u16 values can
+// overflow. The factor 1u makes such arithmetic unsigned and changes nothing
+// for the wider types.
+fn unsigned(out: &mut Vec<u8>, name: &[u8], width: &[u8]) uses alloc {
+    fill(&mut out, b"
+#define M_U$_MAX ((m_@)~(m_@)0)
+M_FN m_@ r_wrap_@(m_u128 n) { return (m_@)n; }
+M_FN m_@ r_fits_@(m_i128 n) { m_@ r = (m_@)n; r_check(n >= 0 && r == (m_u128)n); return r; }
+M_FN m_@ r_fitu_@(m_u128 n) { m_@ r = (m_@)n; r_check(r == n); return r; }
+M_FN m_@ r_add_@(m_@ a, m_@ b) { m_@ r; r_check(!__builtin_add_overflow(a, b, &r)); return r; }
+M_FN m_@ r_sub_@(m_@ a, m_@ b) { m_@ r; r_check(!__builtin_sub_overflow(a, b, &r)); return r; }
+M_FN m_@ r_mul_@(m_@ a, m_@ b) { m_@ r; r_check(!__builtin_mul_overflow(a, b, &r)); return r; }
+M_FN m_@ r_div_@(m_@ a, m_@ b) { r_check(b != 0); return (m_@)(a / b); }
+M_FN m_@ r_rem_@(m_@ a, m_@ b) { r_check(b != 0); return (m_@)(a % b); }
+M_FN m_@ r_shl_@(m_@ a, m_u32 k) { r_check(k < $ && a <= M_U$_MAX >> k); return (m_@)(1u * a << k); }
+M_FN m_@ r_shr_@(m_@ a, m_u32 k) { r_check(k < $); return (m_@)(a >> k); }
+M_FN m_@ r_wadd_@(m_@ a, m_@ b) { return (m_@)(1u * a + b); }
+M_FN m_@ r_wsub_@(m_@ a, m_@ b) { return (m_@)(1u * a - b); }
+M_FN m_@ r_wmul_@(m_@ a, m_@ b) { return (m_@)(1u * a * b); }
+M_FN m_@ r_wshl_@(m_@ a, m_u32 k) { r_check(k < $); return (m_@)(1u * a << k); }
+", &name, &width);
+}
+
+// The low bits are read as a signed number without a conversion that C leaves
+// to the implementation. A shift works on a number that is not negative.
+fn signed(out: &mut Vec<u8>, name: &[u8], width: &[u8]) uses alloc {
+    fill(&mut out, b"
+#define M_I$_MAX ((m_@)(M_U$_MAX >> 1))
+#define M_I$_MIN ((m_@)(-M_I$_MAX - 1))
+M_FN m_@ r_wrap_@(m_u128 n) {
+    m_u$ u = (m_u$)n;
+    return u <= M_U$_MAX >> 1 ? (m_@)u : (m_@)(-1 - (m_@)(M_U$_MAX - u));
+}
+M_FN m_@ r_fits_@(m_i128 n) { m_@ r = r_wrap_@((m_u128)n); r_check(r == n); return r; }
+M_FN m_@ r_fitu_@(m_u128 n) { m_@ r = r_wrap_@(n); r_check(r >= 0 && (m_u128)r == n); return r; }
+M_FN m_@ r_add_@(m_@ a, m_@ b) { m_@ r; r_check(!__builtin_add_overflow(a, b, &r)); return r; }
+M_FN m_@ r_sub_@(m_@ a, m_@ b) { m_@ r; r_check(!__builtin_sub_overflow(a, b, &r)); return r; }
+M_FN m_@ r_div_@(m_@ a, m_@ b) { r_check(b != 0 && !(a == M_I$_MIN && b == -1)); return (m_@)(a / b); }
+M_FN m_@ r_rem_@(m_@ a, m_@ b) { r_check(b != 0 && !(a == M_I$_MIN && b == -1)); return (m_@)(a % b); }
+M_FN m_@ r_neg_@(m_@ a) { r_check(a != M_I$_MIN); return (m_@)-a; }
+M_FN m_@ r_shr_@(m_@ a, m_u32 k) { r_check(k < $); return (m_@)(a < 0 ? -1 - ((-1 - a) >> k) : a >> k); }
+M_FN m_@ r_wadd_@(m_@ a, m_@ b) { return r_wrap_@(1u * (m_u$)a + (m_u$)b); }
+M_FN m_@ r_wsub_@(m_@ a, m_@ b) { return r_wrap_@(1u * (m_u$)a - (m_u$)b); }
+M_FN m_@ r_wmul_@(m_@ a, m_@ b) { return r_wrap_@(1u * (m_u$)a * (m_u$)b); }
+M_FN m_@ r_wshl_@(m_@ a, m_u32 k) { r_check(k < $); return r_wrap_@(1u * (m_u$)a << k); }
+M_FN m_@ r_shl_@(m_@ a, m_u32 k) { m_@ r = r_wshl_@(a, k); r_check(r_shr_@(r, k) == a); return r; }
+", &name, &width);
+}
+
+fn product(out: &mut Vec<u8>, name: &[u8], width: &[u8]) uses alloc {
+    fill(&mut out, b"M_FN m_@ r_mul_@(m_@ a, m_@ b) { m_@ r; r_check(!__builtin_mul_overflow(a, b, &r)); return r; }
+", &name, &width);
+}
+
+// Clang may turn the signed 128-bit builtin into a call that libgcc does not
+// have. The unsigned one needs no library.
+fn wide_product(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"M_FN m_u128 r_size_i128(m_i128 a) { return a < 0 ? 0 - (m_u128)a : (m_u128)a; }
+M_FN m_i128 r_mul_i128(m_i128 a, m_i128 b) {
+    m_bool negative = (a < 0) != (b < 0);
+    m_u128 r;
+    r_check(!__builtin_mul_overflow(r_size_i128(a), r_size_i128(b), &r)
+        && r <= (M_U128_MAX >> 1) + negative);
+    return r_wrap_i128(negative ? 0 - r : r);
+}
+");
+}
+
+pub fn text(out: &mut Vec<u8>) {
+    unsigned(&mut out, b"u8", b"8");
+    unsigned(&mut out, b"u16", b"16");
+    unsigned(&mut out, b"u32", b"32");
+    unsigned(&mut out, b"u64", b"64");
+    unsigned(&mut out, b"u128", b"128");
+    signed(&mut out, b"i8", b"8");
+    product(&mut out, b"i8", b"8");
+    signed(&mut out, b"i16", b"16");
+    product(&mut out, b"i16", b"16");
+    signed(&mut out, b"i32", b"32");
+    product(&mut out, b"i32", b"32");
+    signed(&mut out, b"i64", b"64");
+    product(&mut out, b"i64", b"64");
+    signed(&mut out, b"i128", b"128");
+    wide_product(&mut out);
+}

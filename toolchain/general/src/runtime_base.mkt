@@ -1,0 +1,99 @@
+// The part of the C runtime that every program needs: headers, types, the
+// trap, slices, the console, and program start and end.
+//
+// Each failed check of the runtime ends in `r_fail`. `exit` writes out what
+// the program has printed before.
+
+pub fn text(out: &mut Vec<u8>) {
+    output::text(&mut out, b"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define M_FN static __attribute__((unused))
+typedef _Bool m_bool;
+typedef uint8_t m_u8;
+typedef uint16_t m_u16;
+typedef uint32_t m_u32;
+typedef uint64_t m_u64, m_usize;
+typedef unsigned __int128 m_u128;
+typedef int8_t m_i8;
+typedef int16_t m_i16;
+typedef int32_t m_i32;
+typedef int64_t m_i64;
+typedef __int128 m_i128;
+typedef struct { void *data; m_usize len; } m_slice;
+typedef struct { void *data; m_usize len, cap; } m_vec;
+typedef void (*m_glue)(void *);
+
+_Noreturn M_FN __attribute__((noinline, cold)) void r_fail(void) {
+    (void)fputs(\"Makoto runtime check failed\\n\", stderr);
+    exit(101);
+}
+M_FN void r_check(m_bool ok) { if (!ok) r_fail(); }
+");
+    slices(&mut out);
+    console(&mut out);
+    program(&mut out);
+}
+
+// An empty slice may have a null pointer, which takes no part in arithmetic.
+fn slices(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN void *r_at(m_slice s, m_usize i, m_usize size) {
+    r_check(i < s.len);
+    return (m_u8 *)s.data + i * size;
+}
+M_FN m_slice r_range(m_slice s, m_usize a, m_usize b, m_usize size) {
+    r_check(a <= b && b <= s.len);
+    return (m_slice){a ? (m_u8 *)s.data + a * size : s.data, b - a};
+}
+");
+}
+
+// A line feed also flushes standard output, as the language requires. An
+// error that the buffer has hidden so far is found there or at the end.
+fn console(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN void r_put(FILE *to, const void *data, m_usize n) {
+    if (n) r_check(fwrite(data, 1, n, to) == n);
+}
+M_FN void r_print_bytes(m_slice s) { r_put(stdout, s.data, s.len); }
+M_FN void r_eprint_bytes(m_slice s) { r_put(stderr, s.data, s.len); }
+M_FN void r_print_bool(m_bool b) { r_put(stdout, b ? \"true\" : \"false\", b ? 4 : 5); }
+M_FN void r_print_uint(m_u64 n) {
+    char digits[20];
+    m_usize at = 20;
+    do {
+        digits[--at] = (char)(48 + n % 10);
+        n /= 10;
+    } while (n);
+    r_put(stdout, digits + at, 20 - at);
+}
+M_FN void r_print_int(m_i64 n) {
+    if (n < 0) r_put(stdout, \"-\", 1);
+    r_print_uint(n < 0 ? 0 - (m_u64)n : (m_u64)n);
+}
+M_FN void r_println(void) { r_check(putchar(10) != EOF && fflush(stdout) == 0); }
+M_FN int r_read_byte(void) {
+    int c = getchar();
+    if (c != EOF) return c;
+    r_check(!ferror(stdin));
+    return -1;
+}
+");
+}
+
+fn program(out: &mut Vec<u8>) uses alloc {
+    output::text(&mut out, b"
+M_FN int r_argc;
+M_FN char **r_argv;
+M_FN void r_start(int argc, char **argv) {
+    r_argc = argc;
+    r_argv = argv;
+}
+M_FN int r_finish(m_u8 status) {
+    r_check(!ferror(stdout) && fflush(stdout) == 0);
+    return status;
+}
+");
+}

@@ -81,3 +81,28 @@ the specification and the limits demand. [wasm_case.mkt](wasm_case.mkt)
 describes the notation. [check.sh](check.sh) runs them and then whole
 packages, with the same expectations as
 [the tests of kamotsu](../../crates/kamotsu/tests/generator.rs).
+
+## Measuring startup
+
+The optional [benchmark](bench.mkt) reads the real copy module once. Each
+iteration calls `wasm_run::run` with a fresh machine and checks the output
+name, bytes and five units of fuel. The separate `run` command includes
+process startup, file reads and publishing a new file.
+
+```sh
+work=$(mktemp -d)
+fixture=crates/kamotsu/tests/fixtures/generator/copy.wasm
+OPTIMIZE=-O2 sh toolchain/wasm/build.sh target/toolchain/makoto-seed \
+    "$work/bin" makoto-wasm makoto-wasm-bench
+printf '%s\n' 'pub fn answer() -> u8 { 42 }' > "$work/input.txt"
+for i in 1 2 3 4 5; do
+    /usr/bin/time -lp "$work/bin/makoto-wasm-bench" "$fixture" 2500
+    mkdir "$work/out$i"
+    /usr/bin/time -lp "$work/bin/makoto-wasm" run "$fixture" "$work" \
+        "$work/out$i" src/out.mkt input.txt
+    cmp "$work/input.txt" "$work/out$i/src/out.mkt"
+done
+```
+
+On macOS, `-l` reports retired instructions. On hosts without this option
+use `-p` alone. For short batches, increase the count to resolve CPU time.

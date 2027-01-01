@@ -66,7 +66,84 @@ fn all(r: &mut Report) -> Result<(), Error>
     let e = categories()?;
     save(&folder, "names.txt", &e)?;
     ranges(&mut r);
+    short_axes(&mut r)?;
+    sparse_names(&mut r)?;
     breaks(&mut r)
+}
+
+/// An axis of `length` points for type of 7 points.
+fn ruler_of(scale: Scale, length: f64) -> Ruler {
+    Ruler {
+        scale: scale,
+        length: length,
+        across: true,
+        face: Face::Helvetica,
+        size: 7.0,
+        gap: 6.3,
+        pitch: 42.0,
+    }
+}
+
+/// Whether an axis from `low` to `high` has just these labelled ticks.
+fn marks(low: f64, high: f64, all: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    let held = Held { low: true, high: true };
+    let ruler = ruler_of(Scale::Log, 212.0);
+    let t = ticks(Range { low: low, high: high }, held, &ruler)?;
+    let mut same = t.ticks.len() == all.len();
+    for i in 0..all.len() {
+        if i < t.ticks.len() && t.ticks[i].value != all[i] {
+            same = false;
+        }
+    }
+    Ok(same)
+}
+
+/// Check that a logarithmic axis of one to two decades is marked over its whole length, also when a single power of ten lies on it.
+fn short_axes(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let one = [0.05, 0.1, 0.2, 0.5];
+    r.expect("one power of ten in more than a decade", marks(0.032, 0.65, &one)?);
+    let from_two = [2.0, 5.0, 10.0, 20.0, 50.0];
+    r.expect("one power of ten in nearly two decades", marks(1.5, 90.0, &from_two)?);
+    let two = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0];
+    r.expect("control: two powers of ten", marks(0.4, 30.0, &two)?);
+    let less = [1.0, 1.5, 2.0, 2.5, 3.0];
+    r.expect("control: equal steps for less than a decade", marks(1.0, 3.0, &less)?);
+    Ok(())
+}
+
+/// Check that names stay upright where only every sixth place has one, and that they turn where all have one.
+fn sparse_names(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut few: Vec<Vec<u8>> = vec_new();
+    let mut spaced: Vec<Vec<u8>> = vec_new();
+    let mut every: Vec<Vec<u8>> = vec_new();
+    for i in 0..24usize {
+        let mut b = Buffer::new();
+        b.uint(i as u64 +% 101);
+        let name = b.finish()?;
+        if i % 6 == 0 {
+            put(&mut few, &name)?;
+            put(&mut spaced, &name)?;
+        } else {
+            put(&mut few, "")?;
+            put(&mut spaced, " ")?;
+        }
+        push(&mut every, name)?;
+    }
+    let range = Range { low: -0.5, high: 23.5 };
+    let ruler = ruler_of(Scale::Category, 212.0);
+    let a = named(&few, range, 80.0, &ruler)?;
+    r.expect("a name at every sixth place stands level", a.degrees == 0.0 && a.ticks.len() == 24);
+    let c = named(&spaced, range, 80.0, &ruler)?;
+    r.expect("also where the others are spaces", c.degrees == 0.0 && c.ticks.len() == 24);
+    let b = named(&every, range, 80.0, &ruler)?;
+    r.expect("control: names at all places turn", b.degrees > 0.0);
+    Ok(())
 }
 
 /// Lines end at spaces that show, and neither within braces nor after the name of a command.

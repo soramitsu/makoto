@@ -1,0 +1,73 @@
+// Standalone input for maintainer/reference-input.sh with -- data network.
+// Each row reports the call count, output checksum and elapsed nanoseconds.
+mod data;
+mod network;
+
+fn batch(g: &mut [u64], model: &[u64], calls: usize, single: bool, all: bool, star: bool)
+         -> Option<u64> uses alloc {
+    let mut sum = 0u64;
+    for i in 0usize..calls {
+        // Vary the root on rings and complete graphs. On the star,
+        // always read the center, which needs every sender.
+        if !star { g[2] = (17*(i as u64)+7)%g[0]; }
+        if single {
+            let y = network::predict(&g,&model[0..361])?;
+            sum += y as u64;
+        } else {
+            let ys = network::predict_multi(&g,&model,all)?;
+            let at = if all { 3*(g[2] as usize) } else { 0usize };
+            sum += (ys[at] as u64)+256*(ys[at+1] as u64)+65536*(ys[at+2] as u64);
+        }
+    }
+    Some(sum)
+}
+
+fn measure(n: usize, depth: usize, single: bool, all: bool, complete: bool, star: bool,
+           calls: usize) -> Option<()> uses alloc, time, io {
+    let edges = if complete { n*n } else { n };
+    let mut g = [0u64;12292];
+    g[0] = n as u64; g[1] = edges as u64;
+    for v in 0usize..n {
+        g[4+v] = ((31*v+139)%256 + 256*((v+37*139)%256)) as u64;
+    }
+    for j in 0usize..edges {
+        let mut dst = (j+1)%n;
+        if complete { dst = j/n; }
+        if star { dst = 0; }
+        g[4+n+2*j] = (j%n + 65536*dst) as u64;
+    }
+    let mut m = [255u64;397];
+    m[357] = 2; m[358] = 0; m[359] = 2; m[360] = depth as u64; m[396] = 3;
+    m[0] = 256; m[9] = 256;
+    for k in 0usize..depth { m[80+36*k] = 256; m[85+36*k] = 256; }
+    m[352] = 256; m[362] = 256; m[366] = 256; m[367] = 254;
+    let end = 4+n+2*edges;
+    let warm = batch(&mut g[0..end],&m,1,single,all,star)?;
+    let start = os_steady_ns();
+    let sum = batch(&mut g[0..end],&m,calls,single,all,star)?;
+    let stop = os_steady_ns();
+    assert start >= 0 && stop >= start && sum >= warm;
+    if complete { print_str("complete "); }
+    else if star { print_str("star "); }
+    else { print_str("ring "); }
+    print_uint(n as u64); print_str(" ");
+    print_uint(depth as u64);
+    if single { print_str(" scalar "); }
+    else if all { print_str(" all "); }
+    else { print_str(" root "); }
+    print_uint(calls as u64); print_str(" ");
+    print_uint(sum); print_str(" ");
+    print_uint((stop-start) as u64); println();
+    Some(())
+}
+
+fn main() uses alloc, time, io {
+    assert measure(4096,8,true,false,false,false,128) == Some(());
+    assert measure(4096,8,false,false,false,false,128) == Some(());
+    assert measure(4096,2,false,false,false,false,512) == Some(());
+    assert measure(4096,2,false,true,false,false,256) == Some(());
+    assert measure(16,2,true,false,false,false,65536) == Some(());
+    assert measure(16,2,false,false,false,false,65536) == Some(());
+    assert measure(64,8,true,false,true,false,256) == Some(());
+    assert measure(4096,2,false,false,false,true,512) == Some(());
+}

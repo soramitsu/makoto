@@ -17,7 +17,10 @@
 // empty block. Freed blocks are reused by size class, so storage follows
 // the live values of the program, not the number of steps.
 //
-// A written block must have one reference: `own` copies it otherwise.
+// An immutable subrange is an ARRAY with the VIEW bit in its size class.
+// Its length is logical, EXTRA is the absolute cell index of its first
+// element, and its only stored value is the original array or vector.
+// A written block must be flat and unique: `own` copies it otherwise.
 
 #[derive(Copy)]
 pub struct V { pub t: u64, pub d: u64 }
@@ -56,7 +59,8 @@ pub const LEN: usize = 2;
 pub const EXTRA: usize = 3;
 pub const HEAD: usize = 4;
 
-const CLASSES: usize = 128;
+// Outside the 128 size classes in Heap.free.
+const VIEW: u64 = 128;
 
 pub struct Heap {
     pub cells: Vec<u64>,
@@ -160,7 +164,7 @@ fn recycle(h: &mut Heap, at: usize) {
 }
 
 pub fn room(h: &Heap, d: u64) -> usize {
-    if d == 0 { return 0; }
+    if d == 0 || is_view(&h,d) { return 0; }
     room_of(h.cells[(d as usize)+1] as usize)
 }
 
@@ -194,8 +198,14 @@ pub fn release(h: &mut Heap, v: V) uses alloc {
     while h.depth > base {
         h.depth -= 1;
         let top = h.depth;
-        let at = h.work[top] as usize;
-        let len = h.cells[at+LEN] as usize;
+        let block_id = h.work[top];
+        let at = block_id as usize;
+        // A view owns one reference to its backing block, no elements.
+        let mut len = h.cells[at+LEN] as usize;
+        if is_view(&h,block_id) {
+            h.cells[at+1] = h.cells[at+1] & !VIEW;
+            len = 1;
+        }
         let mut k = at+HEAD;
         let end = k+2*len;
         while k < end {
@@ -218,8 +228,15 @@ pub fn release(h: &mut Heap, v: V) uses alloc {
 
 pub fn len(h: &Heap, d: u64) -> usize { h.cells[(d as usize)+LEN] as usize }
 
+fn is_view(h: &Heap, d: u64) -> bool { h.cells[(d as usize)+1] & VIEW != 0 }
+
+// First cell of the logical contents, for reads only.
+pub fn elements(h: &Heap, d: u64) -> usize {
+    if is_view(&h,d) { h.cells[(d as usize)+EXTRA] as usize } else { (d as usize)+HEAD }
+}
+
 pub fn at(h: &Heap, d: u64, i: usize) -> V {
-    let k = (d as usize)+HEAD+2*i;
+    let k = elements(&h,d)+2*i;
     V { t: h.cells[k], d: h.cells[k+1] }
 }
 
@@ -232,6 +249,7 @@ pub fn copy_at(h: &mut Heap, d: u64, i: usize) -> V {
 
 // Overwrite without releasing the previous element.
 pub fn set(h: &mut Heap, d: u64, i: usize, v: V) {
+    assert !is_view(&h,d);
     let k = (d as usize)+HEAD+2*i;
     h.cells[k] = v.t;
     h.cells[k+1] = v.d;
@@ -244,7 +262,7 @@ pub fn replace(h: &mut Heap, d: u64, i: usize, v: V) uses alloc {
 }
 
 fn copy_elements(h: &mut Heap, from: u64, a: usize, to: u64, b: usize, n: usize) {
-    let mut i = (from as usize)+HEAD+2*a;
+    let mut i = elements(&h,from)+2*a;
     let mut j = (to as usize)+HEAD+2*b;
     let end = i+2*n;
     while i < end {
@@ -258,6 +276,24 @@ fn copy_elements(h: &mut Heap, from: u64, a: usize, to: u64, b: usize, n: usize)
     }
 }
 
+// Keep a..b of a sequence without copying it. Borrow the input and return
+// an owned reference. Nested ranges retain the original block directly.
+pub fn subrange(h: &mut Heap, v: V, a: usize, b: usize) -> V uses alloc {
+    if a == b { return plain(ARRAY); }
+    let first = elements(&h,v.d)+2*a;
+    let mut root = v;
+    if is_view(&h,v.d) {
+        let k = (v.d as usize)+HEAD;
+        root = V { t: h.cells[k], d: h.cells[k+1] };
+    }
+    let d = block(&mut h,2,(b-a) as u64);
+    retain(&mut h,root);
+    set(&mut h,d,0,root);
+    h.cells[(d as usize)+EXTRA] = first as u64;
+    h.cells[(d as usize)+1] = h.cells[(d as usize)+1] | VIEW;
+    V { t: ARRAY, d: d }
+}
+
 // A block of the elements a..b of another, with room for `extra` more.
 pub fn slice(h: &mut Heap, d: u64, a: usize, b: usize, extra: usize) -> u64 uses alloc {
     if b-a+extra == 0 { return 0; }
@@ -269,9 +305,14 @@ pub fn slice(h: &mut Heap, d: u64, a: usize, b: usize, extra: usize) -> u64 uses
 // The caller gives up its reference and receives one to a block that
 // nothing else refers to.
 pub fn own(h: &mut Heap, v: V) -> V uses alloc {
-    if v.d == 0 || h.cells[v.d as usize] == 1 { return v; }
+    let view = is_view(&h,v.d);
+    if !view && (v.d == 0 || h.cells[v.d as usize] == 1) { return v; }
     let n = len(&h,v.d);
     let new = slice(&mut h,v.d,0,n,0);
+    if view {
+        release(&mut h,v);
+        return V { t: v.t, d: new };
+    }
     if new != 0 { h.cells[(new as usize)+EXTRA] = h.cells[(v.d as usize)+EXTRA]; }
     if new == 0 && v.t & 31 == VECTOR && h.cells[(v.d as usize)+EXTRA] != 0 {
         let empty = block(&mut h,0,0);
@@ -285,6 +326,7 @@ pub fn own(h: &mut Heap, v: V) -> V uses alloc {
 
 // Append to an owned sequence. A full block moves to a larger one.
 pub fn push(h: &mut Heap, v: V, x: V) -> V uses alloc {
+    assert !is_view(&h,v.d);
     let n = len(&h,v.d);
     let mut d = v.d;
     if v.d == 0 || 2*n+2 > room(&h,v.d) {

@@ -343,6 +343,8 @@ pub struct Body {
     // continues.
     frames: Vec<usize>,
     loops: usize,
+    // A jump crossed a loop boundary during the current round.
+    outer_jump: bool,
     // The saved state at the back edge of the last round.
     back: usize,
     store: Store,
@@ -360,7 +362,7 @@ const BY_ASSIGN: u64 = 6;
 
 pub fn new_body(p: &Image, v: &Check, func: u64, me: u64, params: usize) -> Body uses alloc {
     let store = new_store();
-    let mut b = Body { func: func, me: me, params: params, recursive: false, first: vec_new(), inits: vec_new(), frames: vec_new(), loops: 0, back: 0, store: store, cap: 0 };
+    let mut b = Body { func: func, me: me, params: params, recursive: false, first: vec_new(), inits: vec_new(), frames: vec_new(), loops: 0, outer_jump: false, back: 0, store: store, cap: 0 };
     for i in 0usize..len(&p,v.locals) { append_index(&mut b.first,0usize); }
     for i in 0usize..4 { append(&mut b.inits,0u64); }
     b
@@ -1603,6 +1605,7 @@ fn jump(p: &Image, v: &mut Check, b: &mut Body, s: u64, depth: u64, exits: bool,
     join(&p,&mut met,&st);
     let at = save(&mut b.store,&met);
     b.frames[slot] = at;
+    if depth > 0 { b.outer_jump = true; }
     st.live = false;
 }
 
@@ -1709,6 +1712,13 @@ fn loud_span(p: &Image, v: &mut Check, span: u64) uses alloc {
     v.quiet = quiet;
 }
 
+// After same_state, the only possible difference in the ordered facts is
+// the identity of the projection lists that spell equivalent paths.
+fn same_projections(a: &Facts, b: &Facts) -> bool {
+    for i in 0usize..count(&a) { if fact_path(&a,i).proj != fact_path(&b,i).proj { return false; } }
+    true
+}
+
 const BLOCK: usize = 0;
 const ROUND: usize = 1;
 
@@ -1789,15 +1799,29 @@ fn flow(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, st: &mut S
             let quiet = v.quiet;
             v.quiet = true;
             let mut stable = false;
+            let mut reuse = false;
+            let mut exit = dead_state(&st);
             let mut left = b.cap;
             while left > 0 && !stable {
                 left -= 1;
-                let mut exit = copy_state(&st);
+                assign_state(&mut exit,&st);
+                let diags = v.diags.len();
+                let prior = b.outer_jump;
+                b.outer_jump = false;
                 flow(&p,&mut v,&mut b,ROUND,s,&mut exit,fuel-1);
                 let back = load(&b.store,b.back,st.whole.len());
                 let mut next = copy_state(&st);
                 join(&p,&mut next,&back);
                 stable = same_state(&p,&next,&st);
+                // Only an identical quiet replay can use this exit. ROUND
+                // resets its own frame, but a jump to an enclosing loop
+                // changes saved states outside it. Even quiet rounds can
+                // report bad ghost spans through loud_span.
+                reuse = quiet && stable && !b.outer_jump && v.diags.len() == diags
+                    && same_projections(&next.holes,&st.holes)
+                    && same_projections(&next.variants,&st.variants)
+                    && same_projections(&next.lens,&st.lens);
+                b.outer_jump = prior || b.outer_jump;
                 assign_state(&mut st,&next);
                 b.store.top = mark;
             }
@@ -1811,7 +1835,8 @@ fn flow(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, st: &mut S
                 let k = tag(&p,get(&p,m,SPEC_TY));
                 if k != TY_MATHINT && k != TY_MATHNAT { serr(&p,&mut v,903,s,b"a loop measure component is not an int",0,0,0); }
             }
-            flow(&p,&mut v,&mut b,ROUND,s,&mut st,fuel-1);
+            if reuse { assign_state(&mut st,&exit); }
+            else { flow(&p,&mut v,&mut b,ROUND,s,&mut st,fuel-1); }
             b.loops -= 1;
             b.store.top = mark;
         } else { simple(&p,&mut v,&mut b,s,k,d,&mut st); }

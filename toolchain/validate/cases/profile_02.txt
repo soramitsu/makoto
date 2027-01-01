@@ -187,6 +187,69 @@ from loops
 | partial E0922 inside that loop's head | (while ((break 0)) false () (0)) (return)
 | partial E0907 never completes normally | (while () true () (0) (break 0) (return)) (return)
 
+; A second quiet pass at each level would visit the innermost loop
+; billions of times. Its diagnostic pass must still check the whole loop.
+case deeply nested stable loops
+(package nested)
+(fn main::f () () (do
+gen 32 (while () true () (0)
+    (assert true)
+gen 32 )
+    (return)))
+expect partial ok
+case diagnostics at the bottom of nested loops
+(package nested)
+(fn main::f () () (do
+gen 32 (while () true () (0)
+    (while () 1u8 (1u8) (true) (break 33))
+gen 32 )
+    (return)))
+count partial 4
+nth partial 0 E0903 loop invariant
+nth partial 1 E0903 loop measure component
+nth partial 2 E0902 loop condition
+nth partial 3 E0922 does not name an enclosing loop
+
+; A ghost statement and its proof step each have their span checked on
+; every visit (including quiet rounds), then once more by the site walk.
+case a bad ghost span inside two loops
+from loops
+with ROW (while () true () (0) (while () true () (0) (assert-by true (assume true)))) (return)
+each SITE 2 3
+< "site":{SITE},"span":{"file":4294967295
+> "site":{SITE},"span":{"file":7
+count partial 5
+count partial 4 main::f: span 7:0..0
+nth partial 4 E0900 s{SITE}: span 7:0..0
+
+; The inner break leaves x possibly dropped at the outer back edge.
+; Reusing the inner head instead of its exit misses the first error.
+case a local break changes the enclosing loop's fixed point
+(package nested)
+(fn main::f ((x (Vec u8))) ()
+    (do (while () true () (0) (while () true () (0) (drop x) (break 0))) (drop x) (return)))
+count partial 2
+every partial E0923 not definitely initialized
+
+base outer_jump
+(package nested)
+(fn main::f ((x (Vec u8))) ()
+    (do (while () true () (0)
+            (while () true () (0) (drop x) ({ROW} 1))
+            (drop x) (return))
+        (drop x) (return)))
+end
+case a break to the outer loop changes only its exit
+from outer_jump
+with ROW break
+count partial 1
+every partial E0923 not definitely initialized
+case a continue to the outer loop also changes its head
+from outer_jump
+with ROW continue
+count partial 3
+every partial E0923 not definitely initialized
+
 ; ---- Drops and moves -------------------------------------------------------
 
 base drops
@@ -288,6 +351,11 @@ from nested_drops
 ; The union of the holes covers every leaf, but one of the two vectors in the
 ; pair still needs a destructor on each path.
 | partial E0923 may still be initialised | (if split ((drop (x .0 .0))) ((drop (x .0 .1)))) (drop (x .1))
+case nested loops preserve the order of dropped fields
+from nested_drops
+with ROW (drop (x .1)) (drop (x .0 .1)) (while () split () (0) (while () split () (0) (continue 0))) (drop x)
+count partial 1
+expect partial E0923 overlaps `x#0.tail`, which was dropped$
 
 base refill
 (package refill)
@@ -816,6 +884,11 @@ base lengths
     (temp t0 usize) (temp t1 usize) (temp t2 usize) (temp t3 u8) (temp t4 usize) (temp t5 usize) (temp t6 usize)
     (do (check t0 i v) (range-check v i j t1 t2) {ROW} {USE}))
 end
+case an inner break can invalidate the index on the next outer iteration
+from lengths
+with USE (return 0u8)
+| partial ok | (while () c () (0) (let t3 (load (v [t0]))) (while () c () (0) (call _ main::bytes ((&mut v))) (break 0)))
+| partial E0916 may have changed since the bounds check | (while () c () (0) (let t3 (load (v [t0]))) (while () c () (0) (call _ main::resize ((&mut v))) (break 0)))
 case an older index after a new bounds check
 from lengths
 with USE (let t3 (load (v [t0]))) (return t3)

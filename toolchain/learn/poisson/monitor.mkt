@@ -1,0 +1,112 @@
+// Three adjacent samples form one block. Compare the latest block's median
+// with up to 63 earlier non-overlapping block medians from this instrument.
+// All timestamps have the same integer unit. Values share a fixed offset.
+const MAX_VALUE: u64 = 4503599627370495;
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+fn middle(a: u64, b: u64, c: u64) -> u64 {
+    if a <= b {
+        if c < a { a } else if c > b { b } else { c }
+    } else {
+        if c < b { b } else if c > a { a } else { c }
+    }
+}
+
+fn median(values: &mut [u64]) -> u64 {
+    for i in 1usize..values.len() {
+        let v = values[i];
+        let mut j = i;
+        while j > 0 && values[j-1] > v {
+            values[j] = values[j-1];
+            j -= 1;
+        }
+        values[j] = v;
+    }
+    // Round half units down. Inputs have at most 52 bits.
+    (values[(values.len()-1)/2] + values[values.len()/2]) / 2
+}
+
+// Rows are flat triples (last sample, available at, value). Include one
+// visible version per sample, oldest first. Reject future or duplicate
+// rows even in the prefix before a gap. Only use the uninterrupted suffix.
+// Output: category, prior blocks, inclusive tail count with a plus one,
+// recent median, baseline median, baseline median absolute deviation.
+pub fn describe(issue: u64, step: u64, freshness: u64, rows: &[u64], out: &mut [u64]) -> Option<()> {
+    if out.len() != 6 || rows.len() % 3 != 0 || rows.len() > 576 ||
+       step == 0 || freshness == 0 || issue == 0 { return None; }
+    for i in 0usize..6 { out[i] = 0; }
+    let n = rows.len() / 3;
+    let mut span = 0usize;
+    for i in 0usize..n {
+        let end = rows[3*i];
+        let ready = rows[3*i+1];
+        if end > ready || ready >= issue || rows[3*i+2] > MAX_VALUE { return None; }
+        if i > 0 {
+            let prev = rows[3*i-3];
+            if end <= prev { return None; }
+            if end - prev != step { span = 0; }
+        }
+        span += 1;
+    }
+    if n != 0 && issue - rows[3*n-3] > freshness { out[0] = 1; return Some(()); }
+    if span < 24 { return Some(()); }
+    let past = span/3 - 1;
+    let mut history = [0u64; 63];
+    let last = rows.len() - 1;
+    let recent = middle(rows[last], rows[last-3], rows[last-6]);
+    for i in 0usize..past {
+        let j = last - (i+1)*9;
+        history[i] = middle(rows[j], rows[j-3], rows[j-6]);
+    }
+    let center = median(&mut history[0..past]);
+    let gap = distance(recent, center);
+    let mut tail = 1u64;
+    for i in 0usize..past {
+        let delta = distance(history[i], center);
+        history[i] = delta;
+        if delta >= gap { tail += 1; }
+    }
+    let scale = median(&mut history[0..past]);
+    out[1] = past as u64;
+    out[2] = tail;
+    out[3] = recent;
+    out[4] = center;
+    out[5] = scale;
+    if scale == 0 { out[0] = 2; return Some(()); }
+    let down = if recent < center { 1u64 } else { 0u64 };
+    if gap >= 6*scale && tail*16 <= (past as u64)+1 { out[0] = 6 + down; }
+    else if gap >= 4*scale { out[0] = 4 + down; }
+    else { out[0] = 3; }
+    Some(())
+}
+
+#[test]
+fn causal_blocks_and_refusals() {
+    let mut a = [0u64; 144];
+    for i in 0usize..48 {
+        a[i*3] = (i as u64)*10;
+        a[i*3+1] = a[i*3]+5;
+        a[i*3+2] = 99 + ((i/3) % 3) as u64;
+    }
+    let mut b = [0u64; 6];
+    a[137] = 150;
+    a[140] = 150;
+    match describe(480,10,30,&a,&mut b) { Some(_) => {}, None => { assert false; }, }
+    assert b[0] == 6 && b[1] == 15 && b[2] == 1;
+    assert b[3] == 150 && b[4] == 100 && b[5] == 1;
+    a[137] = 93;
+    a[140] = 93;
+    match describe(480,10,30,&a,&mut b) { Some(_) => {}, None => { assert false; }, }
+    assert b[0] == 7;
+    match describe(501,10,30,&a,&mut b) { Some(_) => {}, None => { assert false; }, }
+    assert b[0] == 1;
+    match describe(475,10,30,&a,&mut b) { Some(_) => { assert false; }, None => {}, }
+    a[120] = 401;
+    match describe(480,10,30,&a,&mut b) { Some(_) => {}, None => { assert false; }, }
+    assert b[0] == 0;
+    a[120] = 390;
+    match describe(480,10,30,&a,&mut b) { Some(_) => { assert false; }, None => {}, }
+}

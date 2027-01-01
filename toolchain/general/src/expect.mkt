@@ -1,0 +1,85 @@
+use arena::get;
+use arena::global;
+use tree::up;
+
+// The type that the surroundings of an expression ask for, or zero. A
+// constructor takes its parameters from it before its arguments are checked,
+// so that `Ok(n)` can weaken or strengthen `n` instead of failing as a whole.
+
+fn annotated(m: &mut Vec<usize>, n: usize, above: usize) -> usize uses alloc {
+    let place: usize = tree::second(&m, above);
+    if tree::next(&m, place) != n || tree::kind(&m, place) == tree::NOTHING { return 0; }
+    return resolve::of(&mut m, place, false, 4096);
+}
+
+fn argument(m: &[usize], above: usize) -> usize {
+    let made: usize = get(&m, above, tree::INFO);
+    let t: usize = get(&m, get(&m, made, call::TYPES), types::A);
+    if types::tag(&m, t) == types::REF { return types::first(&m, t); }
+    return t;
+}
+
+fn field(m: &mut Vec<usize>, above: usize) -> usize uses alloc {
+    let record: usize = up(&m, above);
+    let t: usize = get(&m, record, tree::TYPE);
+    let found: usize = place::member(&m, get(&m, record, tree::D), get(&m, above, tree::A));
+    if found == 0 { return 0; }
+    let item: usize = types::first(&m, t);
+    let args: usize = types::second(&m, t);
+    let pairs: usize = scope::bindings(&mut m, item, args);
+    let declared: usize = facts::member_type(&m, found);
+    return types::substitute(&mut m, declared, pairs, 4096);
+}
+
+// How many siblings stand before a node.
+fn position(m: &[usize], n: usize) -> usize {
+    let mut at: usize = tree::first(&m, up(&m, n));
+    let mut count: usize = 0;
+    let mut fuel: usize = 65536;
+    while at != n && at != 0 && fuel > 0
+        invariant count + fuel <= 65536
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        count = count + 1;
+        at = tree::next(&m, at);
+    }
+    return count;
+}
+
+// A part of a tuple or an array whose own type is known.
+fn part(m: &[usize], n: usize, above: usize, kind: usize) -> usize {
+    let whole: usize = types::base(&m, get(&m, above, tree::WANT));
+    let tag: usize = get(&m, whole, types::TAG);
+    if kind == tree::TUPLE {
+        if tag != types::TUPLE { return 0; }
+        return place::nth(&m, get(&m, whole, types::A), position(&m, n));
+    }
+    if tag != types::ARRAY && tag != types::VEC && tag != types::SEQ && tag != types::SLICE { return 0; }
+    return get(&m, whole, types::A);
+}
+
+pub fn of(m: &mut Vec<usize>, n: usize) -> usize {
+    let above: usize = up(&m, n);
+    let kind: usize = tree::kind(&m, above);
+    let first: bool = tree::first(&m, above) == n;
+    if kind == tree::RETURN { return get(&m, global(&m, arena::FUNCTION), names::RETURNS); }
+    if kind == tree::EVALUATE && get(&m, above, tree::A) == 2 { return get(&m, up(&m, above), tree::WANT); }
+    if kind == tree::IF && !first { return get(&m, above, tree::WANT); }
+    if kind == tree::ARM { return get(&m, up(&m, above), tree::WANT); }
+    if kind == tree::LET { return annotated(&mut m, n, above); }
+    if kind == tree::ASSIGN && !first && get(&m, above, tree::A) == 61 { return get(&m, tree::first(&m, above), tree::TYPE); }
+    if (kind == tree::CALL || kind == tree::METHOD) && !first { return argument(&m, above); }
+    if kind == tree::FIELD_VALUE { return field(&mut m, above); }
+    if kind == tree::TUPLE || kind == tree::ARRAY || (kind == tree::REPEAT && first) { return part(&m, n, above, kind); }
+    return get(&m, n, tree::WANT);
+}
+
+// Give the parameters of a constructed type the values that are expected.
+pub fn guide(m: &mut [usize], n: usize, t: usize) {
+    let wanted: usize = types::base(&m, get(&m, n, tree::WANT));
+    let made: usize = types::resolve(&m, t);
+    if wanted == 0 || get(&m, wanted, types::TAG) != types::DATA || get(&m, made, types::TAG) != types::DATA { return; }
+    if get(&m, wanted, types::A) != get(&m, made, types::A) || get(&m, made, types::B) == 0 { return; }
+    let same: bool = types::unify(&mut m, made, wanted, 4096);
+}

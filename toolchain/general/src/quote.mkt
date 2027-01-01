@@ -1,0 +1,100 @@
+use arena::get;
+
+// Literals as C text. The text of a value stands in parentheses unless it is
+// one token, so that any operator can be put beside it.
+
+fn ending(m: &mut [usize], t: &mut Vec<u8>, tag: usize) uses alloc {
+    let width: usize = types::width(tag);
+    if width < 32 || tag == types::I32 { return; }
+    if tag == types::U32 { hold::text(&mut m, &mut t, b"u"); return; }
+    if types::signed(tag) { hold::text(&mut m, &mut t, b"ll"); return; }
+    hold::text(&mut m, &mut t, b"ull");
+}
+
+// A number of 128 bits is made of two halves.
+fn wide(m: &mut [usize], t: &mut Vec<u8>, value: u128, tag: usize) uses alloc {
+    if tag == types::I128 { hold::text(&mut m, &mut t, b"(m_i128)"); }
+    hold::text(&mut m, &mut t, b"((m_u128)");
+    hold::digits(&mut m, &mut t, (value >> 64) as% usize);
+    hold::text(&mut m, &mut t, b"ull << 64 | ");
+    hold::digits(&mut m, &mut t, value as% usize);
+    hold::text(&mut m, &mut t, b"ull)");
+}
+
+fn magnitude(m: &mut [usize], t: &mut Vec<u8>, value: u128, tag: usize) uses alloc {
+    if types::width(tag) == 128 { wide(&mut m, &mut t, value, tag); return; }
+    hold::digits(&mut m, &mut t, value as% usize);
+    ending(&mut m, &mut t, tag);
+}
+
+// The least value of a type has no positive counterpart, so a negative number
+// is written as one less than a number that has one.
+pub fn integer(m: &mut [usize], t: &mut Vec<u8>, value: u128, negative: bool, tag: usize) {
+    if !negative || value == 0 {
+        if types::width(tag) == 128 { hold::text(&mut m, &mut t, b"("); }
+        magnitude(&mut m, &mut t, value, tag);
+        if types::width(tag) == 128 { hold::text(&mut m, &mut t, b")"); }
+        return;
+    }
+    hold::text(&mut m, &mut t, b"(-");
+    magnitude(&mut m, &mut t, value -% 1, tag);
+    hold::text(&mut m, &mut t, b" - 1)");
+}
+
+pub fn float(m: &mut [usize], t: &mut Vec<u8>, bits: usize) {
+    layout::need(&mut m, runtime::FLOATS);
+    hold::text(&mut m, &mut t, b"((m_f64){");
+    hold::digits(&mut m, &mut t, bits);
+    hold::text(&mut m, &mut t, b"ull})");
+}
+
+// The bits of a float literal with its sign.
+pub fn bits(m: &[usize], n: usize) -> usize {
+    let plain: usize = get(&m, get(&m, n, tree::A), scanner::NAME);
+    if get(&m, n, tree::B) == 1 { return plain ^ 9223372036854775808; }
+    return plain;
+}
+
+// One decoded byte of a string, and the position after it.
+fn escaped(s: &[u8], p: usize) -> u8 {
+    let c: u8 = scanner::byte(&s, p +% 1);
+    if c == 110 { return 10; }
+    if c == 114 { return 13; }
+    if c == 116 { return 9; }
+    if c == 48 { return 0; }
+    if c == 120 { return scanner::digit_value(scanner::byte(&s, p +% 2)) *% 16 +% scanner::digit_value(scanner::byte(&s, p +% 3)); }
+    return c;
+}
+
+// Every byte becomes an octal escape of three digits or stays itself, so no
+// escape can swallow the character after it.
+fn byte(m: &mut [usize], t: &mut Vec<u8>, value: u8) uses alloc {
+    let plain: bool = value >= 32 && value < 127 && value != 34 && value != 92 && value != 63;
+    if plain {
+        let one: [u8; 1] = [value];
+        hold::text(&mut m, &mut t, &one);
+        return;
+    }
+    let four: [u8; 4] = [92, 48 + value / 64, 48 + value / 8 % 8, 48 + value % 8];
+    hold::text(&mut m, &mut t, &four);
+}
+
+// The bytes of a string token as a C string.
+pub fn string(s: &[u8], m: &mut [usize], t: &mut Vec<u8>, token: usize) {
+    let start: usize = get(&m, token, scanner::START);
+    let stop: usize = get(&m, token, scanner::END);
+    let mut p: usize = if get(&m, token, scanner::KIND) == scanner::BYTES { start +% 2 } else { start +% 1 };
+    let mut fuel: usize = s.len();
+    hold::text(&mut m, &mut t, b"\"");
+    while p +% 1 < stop && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        let after: usize = scanner::character_end(&s, p);
+        if after <= p { arena::fail(&mut m, faults::ENCODING, token); return; }
+        let c: u8 = scanner::byte(&s, p);
+        byte(&mut m, &mut t, if c == 92 { escaped(&s, p) } else { c });
+        p = after;
+    }
+    hold::text(&mut m, &mut t, b"\"");
+}

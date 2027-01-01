@@ -1,0 +1,186 @@
+use arena::get;
+use arena::put;
+
+// Patterns as C text: the test whether a value matches, and the variables
+// that a pattern binds. The value stands in the operand on top of the stack.
+
+// The place that a pattern looks at, from the value of the whole pattern on.
+fn path(m: &mut Vec<usize>, t: &mut Vec<u8>, p: usize, fuel: usize) uses alloc decreases fuel {
+    let up: usize = tree::up(&m, p);
+    let kind: usize = tree::kind(&m, up);
+    if fuel == 0 { return; }
+    if kind == tree::EITHER { path(&mut m, &mut t, up, fuel - 1); return; }
+    if kind == tree::FIELD_PATTERN {
+        let member: usize = get(&m, up, tree::INFO);
+        let whole: usize = tree::up(&m, up);
+        path(&mut m, &mut t, whole, fuel - 1);
+        let part1: usize = layout::position(&m, member);
+        part(&mut m, &mut t, whole, part1);
+        return;
+    }
+    if kind == tree::VARIANT_PATTERN || kind == tree::TUPLE_PATTERN {
+        path(&mut m, &mut t, up, fuel - 1);
+        let part2: usize = layout::position(&m, p);
+        part(&mut m, &mut t, up, part2);
+        return;
+    }
+    let operand: usize = hold::record(&m, 0);
+    hold::copy(&mut m, &mut t, operand);
+}
+
+fn part(m: &mut Vec<usize>, t: &mut Vec<u8>, whole: usize, position: usize) uses alloc {
+    if tree::kind(&m, whole) == tree::VARIANT_PATTERN && get(&m, whole, tree::SORT) == meaning::VARIANT {
+        hold::text(&mut m, &mut t, b".u.v");
+        let part1: usize = layout::position(&m, get(&m, whole, tree::NOTE));
+        hold::digits(&mut m, &mut t, part1);
+    }
+    hold::text(&mut m, &mut t, b".f");
+    hold::digits(&mut m, &mut t, position);
+}
+
+fn number(m: &mut Vec<usize>, t: &mut Vec<u8>, p: usize) uses alloc {
+    let digits: usize = get(&m, get(&m, p, tree::A), scanner::NAME);
+    let tag: usize = types::base_tag(&m, get(&m, p, tree::TYPE));
+    let part1: u128 = literal::value(&m, digits);
+    let part2: bool = get(&m, p, tree::B) == 1;
+    quote::integer(&mut m, &mut t, part1, part2, tag);
+}
+
+// `place == n`, with `sign` for the comparison. `n` is the pattern of the
+// number, and `p` the one that stands at the place.
+fn compared(m: &mut Vec<usize>, t: &mut Vec<u8>, p: usize, sign: &[u8], n: usize) uses alloc {
+    let tag: usize = types::base_tag(&m, get(&m, p, tree::TYPE));
+    if tag != types::BIGINT && tag != types::BIGUINT {
+        path(&mut m, &mut t, p, 256);
+        hold::text(&mut m, &mut t, &sign);
+        number(&mut m, &mut t, n);
+        return;
+    }
+    let digits: usize = get(&m, get(&m, n, tree::A), scanner::NAME);
+    let part1: u128 = literal::value(&m, digits);
+    if !literal::fits(&m, digits) { tree::blame(&mut m, faults::UNSUPPORTED, n); }
+    hold::text(&mut m, &mut t, b"x_big(");
+    path(&mut m, &mut t, p, 256);
+    hold::text(&mut m, &mut t, b", ");
+    quote::integer(&mut m, &mut t, part1, false, types::U128);
+    if get(&m, n, tree::B) == 1 { hold::text(&mut m, &mut t, b", 1)"); } else { hold::text(&mut m, &mut t, b", 0)"); }
+    hold::text(&mut m, &mut t, &sign);
+    hold::text(&mut m, &mut t, b"0");
+}
+
+fn bounds(m: &mut Vec<usize>, t: &mut Vec<u8>, p: usize) uses alloc {
+    let low: usize = tree::first(&m, p);
+    let high: usize = tree::second(&m, p);
+    hold::text(&mut m, &mut t, b"(");
+    compared(&mut m, &mut t, p, b" >= ", low);
+    hold::text(&mut m, &mut t, b" && ");
+    compared(&mut m, &mut t, p, b" <= ", high);
+    hold::text(&mut m, &mut t, b")");
+}
+
+// The test for one node alone, without the patterns below it.
+fn own(m: &mut Vec<usize>, t: &mut Vec<u8>, p: usize, kind: usize) uses alloc {
+    if kind == tree::RANGE_PATTERN { bounds(&mut m, &mut t, p); return; }
+    if kind == tree::BOOL_PATTERN {
+        if get(&m, p, tree::A) == 0 { hold::text(&mut m, &mut t, b"!"); }
+        path(&mut m, &mut t, p, 256);
+        return;
+    }
+    if kind == tree::NUMBER_PATTERN {
+        compared(&mut m, &mut t, p, b" == ", p);
+        return;
+    }
+    if kind == tree::VARIANT_PATTERN && get(&m, p, tree::SORT) == meaning::VARIANT {
+        path(&mut m, &mut t, p, 256);
+        hold::text(&mut m, &mut t, b".tag == ");
+        let part1: usize = layout::position(&m, get(&m, p, tree::NOTE));
+        hold::digits(&mut m, &mut t, part1);
+        return;
+    }
+    hold::text(&mut m, &mut t, b"1");
+}
+
+fn trivial(kind: usize) -> bool { return kind == tree::ANY || kind == tree::BINDING; }
+
+// Whether the value matches the pattern.
+pub fn test(m: &mut Vec<usize>, t: &mut Vec<u8>, p: usize, fuel: usize) {
+    let kind: usize = tree::kind(&m, p);
+    let mut child: usize = tree::first(&m, p);
+    let mut left: usize = 65536;
+    if fuel == 0 { return; }
+    hold::text(&mut m, &mut t, b"(");
+    if kind == tree::EITHER { hold::text(&mut m, &mut t, b"0"); } else { own(&mut m, &mut t, p, kind); }
+    if kind == tree::RANGE_PATTERN { child = 0; }
+    while child != 0 && left > 0
+        decreases left
+    {
+        left = left - 1;
+        let mut inner: usize = child;
+        if tree::kind(&m, child) == tree::FIELD_PATTERN { inner = tree::first(&m, child); }
+        if kind == tree::EITHER { hold::text(&mut m, &mut t, b" || "); }
+        else if !trivial(tree::kind(&m, inner)) { hold::text(&mut m, &mut t, b" && "); }
+        if kind == tree::EITHER || !trivial(tree::kind(&m, inner)) { test(&mut m, &mut t, inner, fuel - 1); }
+        child = tree::next(&m, child);
+    }
+    hold::text(&mut m, &mut t, b")");
+}
+
+fn declared(m: &mut Vec<usize>, o: &mut Vec<u8>, of: usize, number: usize, pointer: bool) uses alloc {
+    layout::name(&mut m, &mut o, of);
+    if pointer { output::text(&mut o, b" *v"); } else { output::text(&mut o, b" v"); }
+    output::number(&mut o, number);
+    if pointer { output::text(&mut o, b" = &"); } else { output::text(&mut o, b" = "); }
+}
+
+// The variable of one binding. A part that is not Copy moves out of a value
+// that the match consumes, and is another name for a part of a place.
+fn bind(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, p: usize) uses alloc {
+    let variable: usize = get(&m, p, tree::D);
+    let part1: usize = get(&m, p, tree::TYPE);
+    let of: usize = layout::here(&mut m, part1);
+    let number: usize = get(&m, variable, local::NUMBER);
+    let alias: bool = local::has(&m, variable, local::ALIAS);
+    let known: usize = facts::of(&mut m, of, 0, 4096);
+    let from: usize = hold::mark(&m);
+    path(&mut m, &mut t, p, 256);
+    let to: usize = hold::mark(&m);
+    declared(&mut m, &mut o, of, number, alias);
+    output::part(&mut o, &t, from, to);
+    output::text(&mut o, b";\n");
+    if alias || !tree::has(known, types::OWNS) { return; }
+    if tree::has(known, types::COPY) {
+        glue::keep(&mut m, &mut o, of);
+        output::text(&mut o, b"(&v");
+        output::number(&mut o, number);
+        output::text(&mut o, b");\n");
+    } else {
+        output::part(&mut o, &t, from, to);
+        output::text(&mut o, b" = (");
+        layout::name(&mut m, &mut o, of);
+        output::text(&mut o, b"){0};\n");
+    }
+    let position: usize = hold::own(&mut m, hold::VARIABLE, number, of);
+}
+
+// Declare all variables of a pattern.
+pub fn names(m: &mut Vec<usize>, o: &mut Vec<u8>, t: &mut Vec<u8>, top: usize) {
+    let mut p: usize = top;
+    let mut fuel: usize = m.len();
+    while p != 0 && fuel > 0
+        decreases fuel
+    {
+        fuel = fuel - 1;
+        if tree::kind(&m, p) == tree::BINDING { bind(&mut m, &mut o, &mut t, p); }
+        let below: usize = tree::first(&m, p);
+        if below != 0 && tree::kind(&m, p) != tree::EITHER { p = below; }
+        else {
+            while p != top && tree::next(&m, p) == 0 && fuel > 0
+                decreases fuel
+            {
+                fuel = fuel - 1;
+                p = tree::up(&m, p);
+            }
+            if p == top { p = 0; } else { p = tree::next(&m, p); }
+        }
+    }
+}
