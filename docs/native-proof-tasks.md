@@ -21583,9 +21583,10 @@ The S1 production observer exceeded the optional declaration index.
 Its constant, import, alias and record lookups fell back to scanning
 the whole source. The compiler measured here kept the 16,384-cell
 function and module prefix and expanded the full table to 32,768 cells.
-The current [qualified compiler](../toolchain/seed.qualification) uses
-16,384 cells in total. The [larger index](../toolchain/maintainer/declaration-index/compiler.patch)
-can be tested separately with the [compiler instructions](../toolchain/README.md#large-declaration-index).
+The baseline at `0848921c7` used 16,384 cells in total. The
+[compiler instructions](../toolchain/README.md#large-declaration-index)
+describe the current 49,152-cell table and how to reproduce the
+[32,768-cell experiment](../toolchain/maintainer/declaration-index/compiler.patch).
 
 ```sh
 PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot

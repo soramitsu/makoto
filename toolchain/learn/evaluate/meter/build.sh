@@ -23,7 +23,7 @@ mkdir "$tmp/src"
 cp "$host/src/"*.mkt "$tmp/src/"
 set -- compiler statements expr storage scan modules symbols tokens number emit lex
 sh "$host/input.sh" "$tmp/src" "$@" > "$tmp/input"
-baseline=297a8a21704a8e1591d2d9aa111ac4c23e1fd89e791e334254cb50c2cac3c2d2
+baseline=9180b61b35824b90002e2599a86a02edf9a39f8dc5ba7708709a9218ef1c2a54
 grep -Fxq "input $baseline" "$host/seed.qualification"
 verify "$tmp/input" "$baseline"
 
@@ -31,13 +31,13 @@ verify "$tmp/input" "$baseline"
 # compiler can also handle the named constants admitted by the private reader.
 (cd "$tmp/src" && patch -s -f -F 0 -p1 < "$host/maintainer/learner-examples/constants.patch")
 sh "$host/input.sh" "$tmp/src" "$@" > "$tmp/wide"
-verify "$tmp/wide" a0e455c5ee1d363f88b7b9c2725089cfad65fa003321283326c3e03f037d7884
+verify "$tmp/wide" 72e8791829b4d1b1435b5330e9a5d535527af3c0d27910b4733fa7e96de6f30b
 (cd "$tmp/src" && patch -s -f -F 0 -p1 < "$here/compiler.patch")
 cp "$here/decide.mkt" "$here/meter.mkt" "$tmp/src/"
 sh "$host/input.sh" "$tmp/src" decide meter "$@" > "$tmp/linked"
 sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
     "$tmp/linked" > "$tmp/checked.input"
-verify "$tmp/checked.input" 6ecb0d1bb66ea38fabbc77ad4b2fe6e74102a25cd6b548d870bce665bd99f6a6
+verify "$tmp/checked.input" 0fb4d7f90a96e903d5980081d4ea9b723a7d9f212f27938d64e72185057fbff1
 "$compiler" < "$tmp/checked.input" > "$tmp/checked.c"
 set --
 if [ "${SANITIZE:-0}" = 1 ]; then

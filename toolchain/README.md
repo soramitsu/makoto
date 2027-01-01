@@ -1362,11 +1362,12 @@ patterns, exclusive arguments and fields that own storage remain outside
 this form.
 The [record index checks](record-index-test.sh) exercise aliases and
 name resolution across modules with identically named records. The
-qualified compiler scans the source when the optional declaration index
-exceeds the 16,384-cell catalog. The test puts an import, an alias and a
-referenced constant after 8,192 other constants and checks successful
-lookup and four refusals. The [larger index](#large-declaration-index)
-exercises the same cases with the declarations indexed.
+compiler keeps a 16,384-cell limit for functions and module boundaries.
+The [larger index](#large-declaration-index) gives the S1 observer and
+the package command room for records, imports, aliases and constants.
+The test puts an import, an alias and a referenced constant after 8,192,
+16,384 and 20,480 other constants. Each case checks successful lookup
+and four refusals.
 
 The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
 literals, signed division, bitwise operations, arithmetic right shift
@@ -1419,17 +1420,25 @@ The separate source verifier covers only the subset described above.
 
 ### Large declaration index
 
-The [experimental patch](maintainer/declaration-index/compiler.patch)
-reserves 16,384 more cells for records, imports, aliases and constants
-without raising the function and module limit. Its earlier
-[qualification](../docs/native-proof-tasks.md#compiler-lookup-for-large-observers-on-2026-12-31)
-covers a different compiler revision. Test it in a private copy from the
-repository root.
+The 49,152-cell catalog stores the function and module prefix followed
+by pairs of offsets for other declarations. If the pairs do not fit,
+the compiler keeps the prefix and scans the source for the remaining
+lookups. The prefix limit and the final legacy mode marker are unchanged.
+Run the [lookup checks](record-index-test.sh) after a snapshot bootstrap.
+
+```sh
+sh toolchain/record-index-test.sh target/toolchain/makoto-seed target/toolchain/makoto-checked
+```
+
+The [earlier measurements](../docs/native-proof-tasks.md#compiler-lookup-for-large-observers-on-2026-12-31)
+used 32,768 cells. To try the archived [experimental patch](maintainer/declaration-index/compiler.patch)
+on its 16,384-cell baseline, use a private copy of the compiler from
+revision `0848921c7`.
 
 ```sh
 set -eu
 work=$(mktemp -d)
-cp -R toolchain/src "$work/src"
+git archive 0848921c7 toolchain/src | tar -x -C "$work" --strip-components=1
 patch -s -f -F 0 -p1 -d "$work/src" < toolchain/maintainer/declaration-index/compiler.patch
 sh toolchain/input.sh "$work/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$work/index.input"
 sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
