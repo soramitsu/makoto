@@ -40,23 +40,20 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
     Some(data)
 }
 
-// A file with one JSON value. The programs that print them end the line, and the
-// readers accept only the value.
-fn read_value(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
-    let data = read_file(&path)?;
-    let mut n = data.len();
-    if n > 0 && data[n - 1] == 10 { n -= 1; }
-    let mut out: Vec<u8> = vec_new();
-    cert_text::put(&mut out, &data[0..n]);
-    Some(out)
-}
-
 fn read_input() -> Vec<u8> uses alloc, io {
     let mut out: Vec<u8> = vec_new();
     while true {
         match read_byte() { Some(b) => { cert_text::byte(&mut out, b); }, None => { break; }, }
     }
     out
+}
+
+// Both emit-core and core-obligations print a line feed after the JSON.
+// Accept the raw document or that single terminator. The canonical
+// readers must still see every other byte, including any extra space.
+fn document_end(data: &[u8]) -> usize {
+    if data.len() > 0 && data[data.len() - 1] == 10 { return data.len() - 1; }
+    data.len()
 }
 
 fn decode(text: &[u8]) -> Option<Image> uses alloc {
@@ -326,6 +323,16 @@ fn measure(g: &Goals, p: &Image, text: &[u8], core: &Core, linked: &[u8], policy
     true
 }
 
+fn inspect(text: &[u8], report: &[u8], linked: &[u8], policy_path: &[u8], detailed: bool) -> Option<bool> uses alloc, fs, io {
+    let p = decode(&text)?;
+    let mut core = rel_core::empty();
+    if !rel_core::open(&text, &mut core) { return None; }
+    let inventory = read_input();
+    let mut g = empty();
+    if !goals(&report, &inventory, &mut g) { return Some(false); }
+    Some(measure(&g, &p, &text, &core, &linked, &policy_path, detailed))
+}
+
 fn work() -> Option<bool> uses alloc, env, fs, io {
     let core_path = path_argument(1)?;
     let report_path = path_argument(2)?;
@@ -338,16 +345,13 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
         if !is(&flag, b"--open-goals") || os_arg(6, &mut tail) != -2 { return None; }
         detailed = true;
     }
-    let text = read_value(&core_path)?;
-    let report = read_value(&report_path)?;
+    let text = read_file(&core_path)?;
+    let report = read_file(&report_path)?;
     let linked = read_file(&linked_path)?;
-    let mut core = rel_core::empty();
-    if !rel_core::open(&text, &mut core) { complain(b"unreadable Core program", b""); return Some(false); }
-    let p = decode(&text)?;
-    let inventory = read_input();
-    let mut g = empty();
-    if !goals(&report, &inventory, &mut g) { return Some(false); }
-    Some(measure(&g, &p, &text, &core, &linked, &policy_path, detailed))
+    match inspect(&text[0..document_end(&text)], &report[0..document_end(&report)], &linked, &policy_path, detailed) {
+        Some(good) => { return Some(good); },
+        None => { complain(b"unreadable Core program", b""); return Some(false); },
+    }
 }
 
 fn main() -> u8 uses alloc, env, fs, io {

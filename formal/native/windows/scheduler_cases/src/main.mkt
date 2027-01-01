@@ -80,14 +80,15 @@ fn log(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
 
 // Each word of `text` as a JSON string.
 fn flags(out: &mut std::byte_writer::Writer, text: &[u8], leading: bool) -> Option<()> uses alloc {
-    let mut start = 0usize;
-    for i in 0usize..text.len()+1 {
-        if i < text.len() && text[i] != 32 { continue; }
-        if start >= i || i > text.len() { return None; }
-        if leading || start > 0 { put(&mut out,b","); }
-        let value = std::json_string::encode(&text[start..i])?;
+    let parts = std::byte_fields::split_ranges(&text,b" ")?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let start = parts[i].start;
+        let end = parts[i].end;
+        if start >= end || end > text.len() { return None; }
+        if leading || i > 0 { put(&mut out,b","); }
+        let value = std::json_string::encode(&text[start..end])?;
         put(&mut out,&value);
-        start = i+1;
     }
     Some(())
 }
@@ -108,7 +109,8 @@ fn words(source: &[u8], signature: &[u8]) -> Option<Vec<u8>> uses alloc {
         mark = part.end;
     }
     let text = next(&source,mark)?;
-    if text.start != mark || text.end <= text.start+2 || text.end > source.len() || source[mark] != 34 { return None; }
+    if text.start != mark || text.start >= text.end || text.end > source.len() { return None; }
+    if text.end - text.start <= 2 || source[mark] != 34 { return None; }
     let end = next(&source,text.end)?;
     if end.start >= source.len() || source[end.start] != 59 { return None; }
     let body = std::bytes::copy(&source[text.start+1..text.end-1])?;

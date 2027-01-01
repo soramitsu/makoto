@@ -77,6 +77,15 @@ checks the replacement source, templates, plans, build script and
 control fixtures against the driver digest before comparing those
 fields. A change to the replacement closure requires a fresh comparison.
 
+The driver digest covers 17 files, including [loan_counter.sh](../loan_counter.sh)
+with its Makoto [execution observer](../observers/runs.mkt) and
+[host.sh](host.sh), which freezes the self-hosted compiler with its
+helper programs. Only `host.sh` changed since the observer update.
+The `producers` and `prior-controls` outputs for boxes, loans and combined
+matched the previous driver byte for byte. The shared check with `--live` compares
+the three fresh traces and their proof sources against the 24-, 27- and
+29-goal inventories.
+
 For the archived proofs or live compiler checks, use the separate
 pinned tools and packets described in [LoanCounter](../LOAN-COUNTER.md),
 [OpenLoans](../OPEN-LOANS.md#reproduction),

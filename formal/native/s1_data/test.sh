@@ -50,8 +50,11 @@ goal = "g1"
 EOF
 "$bin" lock lock >manifest
 jq -e '.locked == {"first":"g1","second":"g2"} and .toolchain.kernel.version == "3"' manifest >/dev/null
-"$bin" checker lock >build
-[[ $(cat build) == checker ]] || exit 1
+"$bin" checker lock >checker-id
+[[ $(cat checker-id) == checker ]] || exit 1
+: >empty
+reject lock empty
+reject checker empty
 sed 's/second/first/' lock >bad
 reject lock bad
 reject checker bad
@@ -100,6 +103,8 @@ sort -r files >order
 reject sources sources order
 sed '$p' files >twice
 reject sources sources twice
+sed '/ob_items\.mkt$/p' files >repeated
+reject sources sources repeated
 tr -d '\n' <files >joined
 reject sources sources joined
 for path in ../std/bytes.mkt /std/bytes.mkt std//bytes.mkt std/./bytes.mkt std/none.mkt 'std/by tes.mkt'; do
