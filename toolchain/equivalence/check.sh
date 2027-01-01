@@ -8,7 +8,7 @@
 # `learn --prove-equivalent all --equivalence MODE` of the kamotsu of the
 # same revision: the certificate without the three members that the command
 # adds itself (teacher_digest, candidate_digest, mode), or the text of the
-# refusal. The requests with `refine` are those of `learn --check-refinement`,
+# refusal. The requests with `refine` are those of `learn --prove-refinement`,
 # without its member `request`. No answer comes from the code under test.
 #
 # cases/independent.txt is a record, and is not run here: an interpreter of
@@ -41,7 +41,7 @@ for file in "$tmp"/answers/*.requests; do
         fail "other answers for $name"; }
     programs=$((programs+1)); requests=$((requests+$(wc -l < "$file")))
 done
-[ "$programs $requests" = "499 11135" ] || fail "the archive has $programs programs and $requests requests"
+[ "$programs $requests" = "566 12799" ] || fail "the archive has $programs programs and $requests requests"
 
 # A request or an image that is not well-formed gets no answer at all.
 refuse() {
