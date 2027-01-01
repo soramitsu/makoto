@@ -1,4 +1,4 @@
-import WindowsSchedulePacket
+import WindowsInvocationVerify
 
 /-! Insert a genuine TaskYield between the successful switch and join.
     The typed replay of this same Core supplies both answer streams.
@@ -189,6 +189,84 @@ private def original (bs : List UInt8) : IO Unit := do
   unless xs.length == 45 do fail "Codec ticks"
   if (Explore.verify bs 64 b codes (xs.length-1) tapes).isSome then fail "short Codec replay"
 
+private def test (p : Program) (f : Func) (args : List Raw.Full.Value)
+    (t : Store) (v : Raw.Full.Value) (site : Nat) (n : Int) : IO Unit := do
+  let check := Fork.Invocation.emit p
+  let some [first,second] := check f args t v site | fail "emit"
+  let new := Goal.Term.int ((n+17)%65536)
+  let wrap := Goal.Term.bin .mod (.bin .add (.int n) (.int 17)) (.int 65536)
+  for g in [first,second] do
+    unless g.site == some site && g.cls == .postcondition && g.binders.isEmpty && g.hyps.isEmpty do
+      fail "class"
+  unless decide (first.claim = .bin .eq new new ∧ second.claim = .bin .eq new wrap) do
+    fail "wrong original terms"
+  unless Fork.Post.clauses p f args t v do fail "scalar truth"
+  let wrong := number n .U16
+  let some [bad,stable] := check f args t wrong site | fail "did not emit false clause"
+  unless decide (bad.claim = .bin .eq (.int n) new ∧ stable.claim = second.claim) &&
+      !Fork.Post.clauses p f args t wrong do fail "wrong result"
+  let some [a,b,c,d] := check {f with ensures := f.ensures.reverse ++ f.ensures} args t v site |
+    fail "duplicate"
+  unless decide (a.claim = second.claim ∧ b.claim = first.claim ∧
+      c.claim = first.claim ∧ d.claim = second.claim) do fail "order"
+  for cs in [[],[clause (prop (.Forall [⟨0,"i",.Bool,none⟩] (prop (.Bool true))))],
+      [⟨rel .Eq result arg,.Refinement,span⟩],[clause (lit 1)]] do
+    if (check {f with ensures := cs} args t v site).isSome then fail "unsupported"
+
+section
+open Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels
+open Coverage.Transcript.ServiceRows Discharged Binding QuestionText Ukehi
+open Coverage.Transcript
+
+private def checkEntry (bs invalid : List UInt8) (n fuel : Nat) : IO Unit := do
+  let args := [number n .U16]
+  let q : Fork.Invocation.Request := ⟨64,budget,args,Calls.noInput,sizes,codes,fuel,4⟩
+  let some a := Fork.Invocation.translate bs q | fail "task translation"
+  let some f := a.core.fns[a.entry]? | fail "task body"
+  let t := a.table
+  unless a.entry == 13 && t.functions.map Prod.fst == [5,6,7,8,9,10] &&
+      (published t).length == 52 && (extra t).length == 1 &&
+      t.specs.length == 2 && t.lemmas.length == 2 && t.examples.length == 6 do
+    fail "ordinary rows"
+  let ends := a.leaves.map (·.bits)
+  unless ends.length == 3 && ends.count [true] == 2 && ends.count [false] == 1 do
+    fail "task coverage"
+  test a.core f args a.yes.parent.memory.live.store a.yes.parent.value 6 n
+  test a.core f args a.no.out.memory.live.store a.no.out.value 9 n
+  let [g,h] := a.grant | fail "grant obligations"
+  let [u,v] := a.refusal | fail "refusal obligations"
+  unless g.site == some 6 && h.site == some 6 && u.site == some 9 && v.site == some 9 do
+    fail "return sites"
+  let verify := Fork.Invocation.verify bs q
+  unless (verify a.grant a.refusal).isSome do fail "replay"
+  for seed in ([0,2] : List Seed) do
+    for grant in [true,false] do
+      let tape := Fork.Invocation.script a.yes a.no
+      let more := fun i => if i == 27 then grant else !grant
+      let some z := Draws.play Raw.machine a.core budget codes fuel tape
+          (Network.initial Raw.machine a.core a.entry seed) more 27 | fail "allocation"
+      let some w := Draws.play Raw.source a.core budget codes fuel tape
+          (Network.initial Raw.source a.core a.entry seed) (fun _ => grant) 9 | fail "source"
+      let .returned x := z.state.pool.stop | fail "task exit"
+      let .returned y := w.state.pool.stop | fail "source exit"
+      unless z.bits == [grant] && w.bits == z.bits && z.order == w.order &&
+          x == y && x == number ((n+17)%65536) .U16 && Fork.Invocation.observed a.yes a.no z do
+        fail "task result"
+  if n == 65535 then
+    for (xs,ys) in [([h,g],[u,v]),([g,h],[u]),([g,h],[u,u,v]),([u,v],[g,h]),
+        ([{g with site := some 9},h],[u,v])] do
+      if (verify xs ys).isSome then fail "changed obligations"
+    let some bad := Fork.Invocation.translate invalid q | fail "missing false obligations"
+    unless bad.grant.length == 2 && bad.refusal.length == 2 &&
+        Fork.Post.clauses bad.core bad.no.caller args bad.yes.parent.memory.live.store bad.yes.parent.value &&
+        !Fork.Post.clauses bad.core bad.no.caller args bad.no.out.memory.live.store bad.no.out.value do
+      fail "wrong false branch"
+    if (Fork.Invocation.verify invalid q bad.grant bad.refusal).isSome then fail "false recovery"
+    for short in [{q with fuel := fuel-1},{q with deniedFuel := 0}] do
+      if (Fork.Invocation.translate bs short).isSome then fail "truncated invocation"
+
+end
+
 def main (args : List String) : IO Unit := do
   let file ← match args with
     | [root] => pure (if root.endsWith "codec.json" then System.FilePath.mk root
@@ -217,6 +295,7 @@ def main (args : List String) : IO Unit := do
     alternatives bs r (n == 65535)
     let inputs := [number n .U16]
     let fuel := (caller r).length + (worker r).length
+    checkEntry common bs n.toNat fuel
     let some (_,_,_,[_,_]) := Fork.verifySchedules bs 64 budget inputs Calls.noInput sizes codes fuel |
       fail "two grants"
     let check := fun data => Fork.verifyAll data 64 budget inputs Calls.noInput sizes codes
@@ -237,3 +316,5 @@ def main (args : List String) : IO Unit := do
   IO.println "Rejected short fuel, missing parent and worker returns, a changed yield and an extra caller step."
   IO.println "Rejected one deadlocking order despite a successful sibling. Both orders passed with a deadline."
   IO.println "Five contracts held for both orders and launch failure. Rejected 15 bad fallbacks or short budgets."
+  IO.println "Checked 52 ordinary public claims and 20 ordered postconditions for five yielded Codec inputs."
+  IO.println "Matched 20 allocation replays on both cursors. Rejected five changed lists and a false recovery."

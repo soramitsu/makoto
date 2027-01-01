@@ -480,6 +480,21 @@ also require a concrete seed reproducing each reported observation.
 The remaining work includes deriving the operands for arbitrary
 bodies, other allocation operations, native memory and OS wakeups.
 
+The [typed invocation check](../formal/lean/audit/S1/WindowsInvocationSound.lean)
+derives the tapes for an immediate spawn with a yielding success arm,
+a consuming join and a refusal arm. A single allocation bit selects
+the branch for any scheduler seed. Both cursors agree on the return,
+tick count and handle history. The [return generator](../formal/lean/audit/S1/WindowsInvocationTerms.lean)
+uses each original caller clause on the arguments, final store and
+result of each branch. Changing the recovery code can still produce
+a full list of goals. A false goal then prevents acceptance.
+
+This covers the supplied invocation. In the extended Codec fixture
+the ordinary plan still lists entry 13 as pending. All six other
+bodies and the specifications, lemmas and examples retain their
+original indices. The two invocation rows per return do not discharge
+the entry for arbitrary inputs or change the released Codec packet.
+
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every
 spawn target and lock callback. The [scheduler proof](../formal/lean/audit/S1/HostFuelWindows.lean)

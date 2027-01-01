@@ -46027,6 +46027,29 @@ in both cases. The scripts supply the worker values and arithmetic
 result. General operand correctness, allocation outside task creation
 and native execution remain open.
 
+[The invocation rule](../formal/lean/audit/S1/WindowsInvocationSound.lean)
+connects one immediate spawn, yield and join to the caller's original
+postconditions. The refusal branch must also return. The ordinary
+plan leaves just the task entry pending. Every other body keeps its
+function index. The checker retains all specification, lemma and
+example rows. For the new task the [return generator](../formal/lean/audit/S1/WindowsInvocationTerms.lean)
+uses the original clauses, old arguments, final store and actual
+result for each return. It accepts defined false expressions for
+translation. Their [replay](../formal/lean/audit/S1/WindowsInvocationVerify.lean)
+fails. The equivalence with correctness fixes the inputs and bounds.
+It covers every cooperative seed and starting position in every
+spawn allocation stream for that invocation.
+
+[The extended Codec probe](../formal/lean/audit/S1/WindowsScheduleProbe.lean)
+checks 52 ordinary public claims, one internal claim and 20 task
+postconditions across five inputs, including U16 wraparound. It
+checks two return sites and 20 concrete grant or refusal runs on
+both cursors. A wrong fallback, reordered terms, an omission, a
+duplicate, swapped branches and a changed site all failed replay.
+Entry 13 remains pending in the general plan. Other task shapes,
+arbitrary input coverage and the production verifier correspondence
+remain open.
+
 Reproduce the proof using the task allowances command above. For the
 plan and rejection controls, run the following from the repository root
 with the self-hosted package driver.
@@ -46041,18 +46064,20 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 7,031 bytes. The old 4,096-byte argument
+The full list of roots was 7,055 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,430 files across 814 layers,
+schedules and file contents for all 4,442 files across 814 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The kernel replay checked 48,608 theorem declarations in 3,120 modules.
-The audit lists 8,907 targets and 8,904 distinct names. The earlier
+The audit counted 48,734 theorem declarations in 3,132 modules.
+The latest incremental kernel replay checked the 12 new invocation
+modules and eight schedule modules. The audit lists 8,937 targets
+and 8,934 distinct names. The earlier
 list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768

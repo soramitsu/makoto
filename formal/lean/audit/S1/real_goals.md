@@ -6434,6 +6434,26 @@ on all the reported values exactly when it holds on every concrete
 return. This concerns the supplied operands. It leaves their
 derivation from arbitrary typed bodies open.
 
+[Invocation.translate](WindowsInvocationGenerate.lean) handles a
+single immediate launch with a successful switch, one yield and a
+join. It also requires a terminating refusal path. The ordinary plan
+must leave exactly the entry pending. [Its companion](WindowsInvocationTable.lean)
+keeps every other function with a body and all specification, lemma
+and example rows. It requires a model and checks every retained row.
+
+[The invocation theorem](WindowsInvocationSound.lean) fixes the
+arguments, ordinary input stream and bounds. It quantifies over
+all scheduler seeds, spawn allocation streams and initial draw
+positions. [Reconstruction](WindowsInvocationRuns.lean) recovers
+each consumed answer from the typed continuations. On refusal
+the worker contributes no answers. Every original clause has one
+[closed obligation](WindowsInvocationClaims.lean) at each return,
+including repeated clauses. Their validity and that of the ordinary
+public claims are equivalent to the checked invocation contract.
+The [comparison](WindowsInvocationVerify.lean) also checks the
+ordered terms, sites, binders and hypotheses of both supplied lists.
+This leaves arbitrary task entries and general call coverage open.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition

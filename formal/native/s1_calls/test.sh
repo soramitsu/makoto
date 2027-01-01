@@ -139,9 +139,15 @@ reject probe task-levels WindowsWorkerOrdersProbe bad
 printf '%s\n' 'Two orders at five Codec inputs matched ten seeded runs, exact logs and caller results.' \
     'Rejected short fuel, missing parent and worker returns, a changed yield and an extra caller step.' \
     'Rejected one deadlocking order despite a successful sibling. Both orders passed with a deadline.' \
-    'Five contracts held for both orders and launch failure. Rejected 15 bad fallbacks or short budgets.' >scheduled
+    'Five contracts held for both orders and launch failure. Rejected 15 bad fallbacks or short budgets.' \
+    'Checked 52 ordinary public claims and 20 ordered postconditions for five yielded Codec inputs.' \
+    'Matched 20 allocation replays on both cursors. Rejected five changed lists and a false recovery.' >scheduled
 "$bin" probe task-levels WindowsScheduleProbe scheduled >result
 test "$(cat result)" = ok
+sed '6d' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
+sed 's/20 ordered/19 ordered/' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
 sed '3d' scheduled >bad
 reject probe task-levels WindowsScheduleProbe bad
 sed 's/15 bad/14 bad/' scheduled >bad

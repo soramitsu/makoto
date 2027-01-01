@@ -18,9 +18,12 @@ theorem yieldContract [Goal.Meaning]
     ∃ f, p.fns[entry]? = some f ∧ f.ensures ≠ [] ∧
       Goal.Promises p f args result.parent.memory.live.store result.parent.value := by
   simp only [verifyYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
-    Option.pure_def,Option.some.injEq,Prod.mk.injEq] at ok
+    Option.pure_def,Option.some.injEq,Prod.exists,Prod.mk.injEq] at ok
+  obtain ⟨p,entry,f,result,exec,_,post,rfl,rfl,rfl⟩ := ok
+  simp only [executeYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
+    Option.pure_def,Option.some.injEq,Prod.mk.injEq] at exec
   obtain ⟨p,dec,entry,root,_,good,_,_,f,atFn,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,
-    result,_,_,_,_,post,rfl,rfl,rfl⟩ := ok
+    result,_,_,_,rfl,rfl,rfl,rfl⟩ := exec
   refine ⟨Raw.uniqueAt dec,root,?_,f,atFn,Post.promised post⟩
   simp only [Registry.check,dec,Option.bind_eq_bind,Option.bind_some,good]
   rfl

@@ -26,9 +26,9 @@ def yieldSite (p : Schema.Program) (cfg : Raw.Config Raw.Window) : Bool :=
     | _ => false
   | _ => false
 
-def verifyYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
+def executeYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
     (args : List Raw.Full.Value) (input : Calls.Oracle) (sizes : Sizes) :
-    Option (Schema.Program × Nat × JoinResults) := do
+    Option (Schema.Program × Nat × Func × JoinResults) := do
   let p ← Raw.decodeAll bs
   let fid ← p.entry
   guard (Registry.checks p depth && Registry.defined p fid)
@@ -50,6 +50,12 @@ def verifyYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
   guard (pause.state.ticks + 1 ≤ b.steps)
   let result ← close p b f sizes tr pause.state tr.parent dst
   guard (Rejoin.agrees p tr.parent tr result.worker)
+  return (p,fid,f,result)
+
+def verifyYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
+    (args : List Raw.Full.Value) (input : Calls.Oracle) (sizes : Sizes) :
+    Option (Schema.Program × Nat × JoinResults) := do
+  let (p,fid,f,result) ← executeYield bs depth b args input sizes
   guard (Post.clauses p f args result.parent.memory.live.store result.parent.value)
   return (p,fid,result)
 
@@ -80,10 +86,13 @@ theorem yieldBody
       Raw.Full.drive Raw.machine Calls.engine p f b sizes.afterFuel
         (awake p b pause.state result.worker.state.ticks) joined = .success result.parent := by
   simp only [verifyYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
-    Option.pure_def,Option.some.injEq,Prod.mk.injEq] at ok
+    Option.pure_def,Option.some.injEq,Prod.exists,Prod.mk.injEq] at ok
+  obtain ⟨p,entry,f,result,exec,_,post,rfl,rfl,rfl⟩ := ok
+  simp only [executeYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
+    Option.pure_def,Option.some.injEq,Prod.mk.injEq] at exec
   obtain ⟨p,_,entry,_,_,_,_,⟨deep,pre,early,late⟩,f,atFn,cfg,init,store,prep,
     _,room,tr,read,h,choice,_,fits,_,site,_,⟨status,mark⟩,dst,join,_,space,
-    result,done,_,agree,_,_,rfl,rfl,rfl⟩ := ok
+    result,done,_,agree,rfl,rfl,rfl,rfl⟩ := exec
   have source : Raw.beginAt Raw.source p entry = some (Raw.erase Raw.machine cfg) := by
     rw [← Raw.initial Raw.machine,init]
     rfl
