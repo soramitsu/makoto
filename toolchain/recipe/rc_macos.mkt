@@ -34,6 +34,7 @@ use rc_base::fail;
 use rc_base::is;
 use rc_base::starts;
 use src_object::Object;
+use std::little_endian::load32;
 
 const DEVELOPER: [u8; 42] = b"/Applications/Xcode.app/Contents/Developer";
 const TOOLCHAIN: [u8; 39] = b"Toolchains/XcodeDefault.xctoolchain/usr";
@@ -653,9 +654,37 @@ fn check_imports(report: &[u8], more: &[u8], list: &mut Diagnostics) -> bool use
     true
 }
 
+// Older dyld_info lists the dylibs without the search path. Check the one
+// LC_RPATH in the linked arm64 executable in that case. The path immediately
+// follows the three command fields and ends in a zero, with zero padding.
+fn sanitizer_path(data: &[u8], directory: &[u8]) -> bool {
+    if directory.len() == 0 || data.len() < 32 || load32(&data,0) != 0xfeedfacf ||
+        load32(&data,4) != 0x0100000c || load32(&data,12) != 2 { return false; }
+    let count = load32(&data,16) as usize;
+    let size = load32(&data,20) as usize;
+    if size > data.len()-32 || count > size/8 { return false; }
+    let end = 32usize+size;
+    let mut at = 32usize;
+    let mut found = false;
+    for i in 0usize..count {
+        if end-at < 8 { return false; }
+        let n = load32(&data,at+4) as usize;
+        if n < 8 || n%8 != 0 || n > end-at { return false; }
+        if load32(&data,at) == 0x8000001c {
+            if found || n < 16 || load32(&data,at+8) != 12 || directory.len() >= n-12 { return false; }
+            let stop = at+12+directory.len();
+            if at+n-stop > 8 || !is(&data[at+12..stop],&directory) { return false; }
+            for j in stop..at+n { if data[j] != 0 { return false; } }
+            found = true;
+        }
+        at += n;
+    }
+    found && at == end
+}
+
 // A checked host program loads libSystem alone, an instrumented one also its
 // sanitizer, from the measured directory.
-fn check_libraries(report: &[u8], sanitizer: usize, directory: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+fn check_libraries(report: &[u8], sanitizer: usize, directory: &[u8], image: &[u8], list: &mut Diagnostics) -> bool uses alloc {
     let mut rows = cert_text::list();
     if !report_rows(&report,&mut rows) { return fail(&mut list,&CLOSURE,b"unrecognized linked library inventory header"); }
     let n = cert_text::entries(&rows);
@@ -665,7 +694,8 @@ fn check_libraries(report: &[u8], sanitizer: usize, directory: &[u8], list: &mut
     }
     let own = sanitizer_library(sanitizer);
     let library = fill(b"@rpath/{}",&own,b"",b"");
-    if n == 4 && cert_text::compare_entry(&rows,2,b"-rpaths:") == 0 && cert_text::compare_entry(&rows,3,&directory) == 0 {
+    let reported = n == 4 && cert_text::compare_entry(&rows,2,b"-rpaths:") == 0 && cert_text::compare_entry(&rows,3,&directory) == 0;
+    if reported || n == 2 && sanitizer_path(&image,&directory) {
         let first = cert_text::entry(&rows,0);
         let second = cert_text::entry(&rows,1);
         if is(&first,b"/usr/lib/libSystem.B.dylib") && is(&second,&library) { return true; }
@@ -942,7 +972,16 @@ fn link(d: &Doc, r: usize, h: usize, part: u64, carried: &Object, stage: &[u8], 
     }
     host::args(&mut look,b"-linked_dylibs program");
     let shown = rc_base::checked(&look,&CLOSURE,b"could not inspect the linked libraries",&mut list);
-    shown.status == 0 && check_libraries(&shown.out,sanitizer,&directory,&mut list)
+    if shown.status != 0 { return false; }
+    if sanitizer != NO_SANITIZER && !cert_text::has(&shown.out,b"-rpaths:") {
+        let path = src_object::below(&stage,b"program");
+        let image = match std::file_snapshot::read(&path,2147483648) {
+            Ok(bytes) => bytes,
+            Err(_) => { return fail(&mut list,&CLOSURE,b"could not inspect the sanitizer search path"); },
+        };
+        return check_libraries(&shown.out,sanitizer,&directory,&image,&mut list);
+    }
+    check_libraries(&shown.out,sanitizer,&directory,b"",&mut list)
 }
 
 pub struct Artifact { pub good: bool, pub path: Vec<u8>, pub digest: Vec<u8>, pub size: usize, pub generated_c: Vec<u8> }
