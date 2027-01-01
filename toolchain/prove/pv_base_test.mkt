@@ -1,0 +1,68 @@
+// The base of a run that keeps nothing, with the scripts of ln_worker_test in
+// place of the verifier programs. From tests/kernel_recheck.rs in
+// crates/kamotsu, which needs the pinned Lean.
+use diag::Diagnostics;
+use ln_toolchain::Toolchain;
+use ln_worker_test::opens;
+use ob_items::Obligations;
+use ob_world::World;
+use pv_kernel::Modules;
+use rc_base::is;
+use src_object::below;
+
+const CORE: [u8; 111] = b"{\"consts\":[],\"entry\":null,\"examples\":[],\"files\":[],\"fns\":[],\"lemmas\":[],\"package\":\"a\",\"spec_fns\":[],\"types\":[]}";
+const UNSEALED: [u8; 34] = b"base has no local verifier receipt";
+
+// The program is not asked for anything when the modules are accepted.
+struct Asked { w: World, o: Obligations, m: Modules }
+
+fn asked(t: &Toolchain, known: &ln_base::Base) -> Option<Asked> uses alloc {
+    let mut w = ob_world::load(&CORE,2u64)?;
+    let o = ob_items::enumerate(&mut w)?;
+    let mut digests: Vec<u8> = vec_new();
+    for i in 0usize..ln_base::goals(&known) { let one = ln_base::goal_digest(&known,i); cert_text::put(&mut digests,&one); }
+    let definitions = cert_text::copy(&ln_worker_test::DEFS);
+    let goals = cert_text::copy(&ln_worker_test::GOALS);
+    let ids = ln_worker_test::pair(&ln_worker_test::FIRST,&ln_worker_test::SECOND);
+    let m = Modules { definitions: definitions, goals: goals, ids: ids, digests: digests };
+    let all = Asked { w: w, o: o, m: m };
+    Some(all)
+}
+
+#[test]
+fn a_base_built_without_caching_leaves_no_receipt() uses alloc,env,fs,time {
+    let root = ln_worker_test::place();
+    let t = ln_worker_test::fixture(&root);
+    let dir = below(&root,b"work");
+    let ids = ln_worker_test::pair(&ln_worker_test::FIRST,&ln_worker_test::SECOND);
+    let mut list = diag::diagnostics();
+    let known = ln_base::build(&t,&dir,&ln_worker_test::DEFS,&ln_worker_test::GOALS,&ids,ln_base::LIVE,&mut list);
+    assert known.good;
+    let mut a = match asked(&t,&known) { Some(made) => made, None => { assert false; return; }, };
+
+    let probe = pv_kernel::base(&mut a.w,&a.o,&a.m,&t,&dir,ln_base::LIVE,&known.digest,&mut list);
+    assert probe.good && diag::count(&list) == 0;
+    let first = opens(&t,&probe.directory);
+    assert is(&first,&UNSEALED);
+
+    // The same modules are elaborated again and then refused, because the goal
+    // list gives another base for another kernel.
+    let other = cert_digest::of(b"base",b"another kernel");
+    let refused = pv_kernel::base(&mut a.w,&a.o,&a.m,&t,&dir,ln_base::LIVE,&other,&mut list);
+    assert !refused.good && !host::present(&refused.directory);
+    assert diag::count(&list) == 1 && diag::has_code(&list,0,b"K0104");
+    let message = cert_report::message(&list,0);
+    let words = cert_text::fill(b"Saniwa built base {} but Ukehi's goal list gives base {}",&known.digest,&other,b"");
+    assert is(&message,&words);
+    let second = opens(&t,&probe.directory);
+    assert is(&second,&UNSEALED);
+    assert !host::present(&t.receipts);
+
+    // A base for later runs has a receipt, and it is for the same contents.
+    let mut none = diag::diagnostics();
+    let kept = pv_kernel::base(&mut a.w,&a.o,&a.m,&t,&dir,ln_base::CACHE,&known.digest,&mut none);
+    assert kept.good && is(&kept.digest,&probe.digest);
+    let third = opens(&t,&probe.directory);
+    assert is(&third,b"opened");
+    ln_process::remove(&root);
+}

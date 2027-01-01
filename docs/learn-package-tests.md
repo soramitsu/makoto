@@ -1,6 +1,6 @@
 # Learn package test coverage
 
-187 of 194 distinct tests across 29 files remain open. The seven standalone table tests were removed from `learn/exact.rs` after the [installed driver check](../toolchain/learn/exact/standalone-check.sh) passed with the complete Makoto Kamotsu and [independent fixtures](../toolchain/learn/exact/lex_inputs_test.mkt). The remaining eight tests in that file still use its shared helpers.
+184 of 194 distinct tests across 29 files remain open. The seven standalone table tests were removed from `learn/exact.rs` after the [installed driver check](../toolchain/learn/exact/standalone-check.sh) passed with the complete Makoto Kamotsu and [independent fixtures](../toolchain/learn/exact/lex_inputs_test.mkt). The remaining eight tests in that file still use its shared helpers. Three lookup tests moved to the [training command check](../toolchain/learn/training/lookup-check.sh) after both static and native runs passed with the focused Makoto driver.
 
 The shared `report` helper in `crates/kamotsu/tests/learn.rs` requires a `makoto.learn.v1` report with the selected names and a positive proof obligation count. The exact and minimization suites have their own report checks. The loop refinement tests also call the prover directly.
 
@@ -9,9 +9,9 @@ The [evaluation](../toolchain/learn/evaluate/check.sh), [package review](../tool
 ## `crates/kamotsu/tests/learn.rs`
 
 - `both_models_compose_without_changing_the_inputs_or_contracts` → OPEN — [`general/package-check.sh`](../toolchain/learn/general/package-check.sh) chains both fits. Still need proof counts, matching source digests and package checks after removing the report.
-- `the_fitted_stride_depends_on_the_keys` → OPEN — [`general/check.sh`](../toolchain/learn/general/check.sh) and [`lookup/duplicates.mkt`](../toolchain/learn/lookup/duplicates.mkt) exercise divisor 13 and tie indices. The package report still needs proof obligations.
-- `malformed_options_and_invalid_keys_publish_nothing` → OPEN — [`general/check.sh`](../toolchain/learn/general/check.sh) rejects the six key tables. Repeat the three option errors including the incomplete teacher request, with exit 2 and no output.
-- `duplicate_training_keys_keep_their_rank_but_always_defer_to_the_teacher` → OPEN — [`general/check.sh`](../toolchain/learn/general/check.sh) checks divisor 10 and three direct hits from five keys. The proof-bearing report is missing.
+- `the_fitted_stride_depends_on_the_keys` → [Stride and unseen inputs](../toolchain/learn/training/lookup-check.sh) — verify divisor 13, 96 obligations and the emitted division. The [independent event checker](../toolchain/learn/training/ltrain_lookup_test.mkt) requires observed indices 1, 1 and 2 and distinguishes an allowed alternative from the observed result.
+- `malformed_options_and_invalid_keys_publish_nothing` → [Command refusals](../toolchain/learn/training/lookup-check.sh) — the three option errors return 2 with `K0001`. All six invalid key files return 1 with `K0603`. No refusal leaves a report, staging path or package.
+- `duplicate_training_keys_keep_their_rank_but_always_defer_to_the_teacher` → [Duplicate keys](../toolchain/learn/training/lookup-check.sh) — match the saved report and command event for divisor 10, three observations, three direct hits and five inputs. Independently replay 96 obligations and check zero assumptions.
 - `a_different_channel_and_default_destination_use_the_selected_names` → OPEN — Check default output naming, the pixel parameter, divisor 300 and 65,536 exact inputs in the published package.
 - `invalid_fits_and_output_paths_leave_the_input_package_loadable` → OPEN — [`general/publication-check.sh`](../toolchain/learn/general/publication-check.sh) protects paths with `K0001`. Require `K0603`, failed exact fit and pin checks, then reload the input.
 - `missing_teachers_and_incompatible_signatures_are_rejected` → OPEN — Refuse a missing tone teacher and a search teacher for the tone target with status 1 and no output.

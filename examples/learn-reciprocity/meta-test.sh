@@ -311,7 +311,10 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     invert-zo-heads invert-zo-entry invert-zo-sound \
     invert-zp-schedule invert-zp-buffer invert-zp-resume invert-zp-fit invert-zp-state invert-zp-commit \
     invert-zp-initial invert-zp-miss invert-zp-op invert-zp-promote invert-zp-store invert-zp-history \
-    invert-zp-reachable invert-zp-inputs invert-zp-sound; do
+    invert-zp-reachable invert-zp-inputs invert-zp-sound \
+    invert-zq-state invert-zq-bound invert-zq-lift invert-zq-contracts invert-zq-seed invert-zq-sound \
+    invert-zr-max invert-zr-steps invert-zr-bind invert-zr-dispatch invert-zr-pair invert-zr-meta \
+    invert-zr-exit invert-zr-post invert-zr-op invert-zr-lift invert-zr-sound; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -335,6 +338,9 @@ frame() {
 }
 frame derivations claims > valid
 ./meta < valid
+# The explicit book mode exports the checked input before the
+# refusal suite reuses the scratch files. Normal tests continue.
+if [ "${3:-}" = --book ]; then exit 0; fi
 count=0
 refuse() {
     rc=0
@@ -1083,6 +1089,24 @@ change_conclusion ZpHistory '/^(check ZpHistory$/,/^(/s/(reach big H)/(reach sma
 change_conclusion ZpReach '/^(check ZpReach$/,/^(/s/(hi h) (Pi R/(hi origin) (Pi R/'
 change_conclusion ZpInputs '/^(check ZpInputs$/,/^(/s/(safe h) (McLive (view h) t)/(safe h) (McLive (view h) McZero)/'
 change_conclusion ZpSound '/^(check ZpSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
+change_conclusion ZqContracts '/^(check ZqContracts$/,/^(/s/(McWordEq (F slot) (G slot))/(McWordEq (F slot) (G L))/'
+change_conclusion ZqSeed '/^(check ZqSeed$/,/^(/s/(McWordEq (origin slot) McZero)/(McWordEq (origin limit) McZero)/'
+change_conclusion ZqState '/^(check ZqState$/,/^(/s/(BlP8 (scan h L))/(scan h L)/'
+change_conclusion ZqBound '/^(check ZqBound$/,/^(/s/^        (BiLe ceiling max)/        (BiLe max ceiling)/'
+change_conclusion ZqLift '/^(check ZqLift$/,/^(/s/(sizes (scan F L))/(sizes (scan G L))/'
+change_conclusion ZqSound '/^(check ZqSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
+change_conclusion ZrMax '/^(check ZrMax$/,/^(/s/(read K) (K r)/(read K) (K x)/'
+change_conclusion ZrGet '/^(check ZrGet$/,/^(/s/(CxGet D len j K)/(CxGet D len i K)/'
+change_conclusion ZrLower '/^(check ZrLower$/,/^(/s/CxSub max (idx r) (BiS BiZ)/CxSub max (idx r) BiZ/'
+change_conclusion ZrDispatch '/^(check ZrDispatch$/,/^(/s/(CxOk L H b end)/(CxOk B H b end)/'
+change_conclusion ZrChain '/^(check ZrChain$/,/^(/s/use u next/use u cont/'
+change_conclusion ZrPair '/^(check ZrPair$/,/^(/s/(idx x) Pk4 w/(idx y) Pk4 w/'
+change_conclusion ZrMeta '/^(check ZrMeta$/,/^(/s/(K l f)/(K f l)/'
+change_conclusion ZrExit '/^(check ZrExit$/,/^(/s/(P E c v)/(P E b v)/'
+change_conclusion ZrPosted '/^(check ZrPosted$/,/^(/s/(ok U b (word a))/(ok H b (word a))/'
+change_conclusion ZrProject '/^(check ZrProject$/,/^(/s/(sizes a) size/(sizes BiZ) size/'
+change_conclusion ZrLift '/^(check ZrLift$/,/^(/s/(BiLe (len F) (capacity F))/(BiLe (len F) (capacity G))/'
+change_conclusion ZrSound '/^(check ZrSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(CxOk (cont v) H b ok)/(CxOk (cont v) H (BiS b) ok)/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(McWordEq v r)/(McWordEq v (H (D j)))/'
 change_conclusion ZjLowerRun '/^(check ZjLowerRun$/,/^(/s/CxSub max (idx r) (BiS BiZ)/CxSub max (idx r) BiZ/'
@@ -3213,6 +3237,78 @@ mutate published-row-reach-target '/^(thm ZpReach$/,/^(/s/slot small big origin 
 mutate published-row-inputs-live '/^(thm ZpInputs$/,/^(/s/(use reached ok good known)/(use reached good ok known)/' ZpInputs
 mutate published-row-inputs-decoder '/^(thm ZpInputs$/,/^(/s/input d built decode/input d built built/' ZpInputs
 mutate published-row-call '/^(thm ZpSound$/,/^(/s/apart initialized h history/apart initialized origin history/' ZpSound
+mutate internal-node-contracts-reachable '/^(thm ZqContracts$/,/^(/s/expand k x y F s G b v ready call/expand k x y G s F b v ready call/' ZqContracts
+mutate internal-node-contracts-forward '/^(thm ZqContracts$/,/^(/s/stride frame valid actual ready/stride frame valid call ready/' ZqContracts
+mutate internal-node-contracts-closure '/^(thm ZqContracts$/,/^(/s/closure k x y F s G b v ready run/closure k x y F s G b v ready actual/' ZqContracts
+mutate internal-node-seed-entry '/^(thm ZqSeed$/,/^(/s/ZoEntry inj sep idx scan word pick max slot limit ceiling/ZoEntry inj sep idx scan word pick max slot ceiling limit/' ZqSeed
+mutate internal-node-seed-length '/^(thm ZqSeed$/,/^(/s/ZkInitial key word idx addr len view/ZkInitial key word idx addr capacity view/' ZqSeed
+mutate internal-node-seed-base '/^(thm ZqSeed$/,/^(/s/count mux slice separate apart good base entry/count mux slice separate apart good slice entry/' ZqSeed
+mutate internal-node-seed-physical '/^(thm ZqSeed$/,/^(/s/count zero base physical/count zero base entry/' ZqSeed
+mutate internal-node-seed-empty '/^(thm ZqSeed$/,/^(/s/bare origin limit ceiling ptr stride frame empty/bare origin limit ceiling ptr stride frame physical/' ZqSeed
+mutate internal-node-seed-boot '/^(thm ZqSeed$/,/^(/s/bare origin limit ceiling ptr count zero stride frame seed/bare origin limit ceiling ptr count zero stride frame empty/' ZqSeed
+mutate internal-node-seed-result '/^(thm ZqSeed$/,/^(/s/(left (ZkBoot key word view max slot/(right (ZkBoot key word view max slot/' ZqSeed
+mutate internal-node-state-history '/^(thm ZqState$/,/^(/s/slot small small origin P/slot small big origin P/' ZqState
+mutate internal-node-state-invariant '/^(thm ZqState$/,/^(/s/(right (lo h)/(left (lo h)/' ZqState
+mutate internal-node-state-exit '/^(thm ZqState$/,/^(/s/(right (big k/(left (big k/' ZqState
+mutate internal-node-state-call '/^(thm ZqState$/,/^(/s/(P G) call/(P G) before/' ZqState
+mutate internal-node-state-arguments '/^(thm ZqState$/,/^(/s/room k x y F j G b v/room k y x F j G b v/' ZqState
+mutate internal-node-state-apart '/^(thm ZqState$/,/^(/s/count normal law mux separate apart/count normal law mux separate init/' ZqState
+mutate internal-node-state-zero '/^(thm ZqState$/,/^(/s/separate zero empty init/separate empty zero init/' ZqState
+mutate internal-node-state-heap '/^(thm ZqState$/,/^(/s/h reached))))/origin reached))))/' ZqState
+mutate internal-node-ceiling '/^(thm ZqBound$/,/^(/s/^        room)/        length)/' ZqBound
+mutate internal-node-bound-origin '/^(thm ZqLift$/,/^(/s/word pick max slot L limit ptr origin at counts places sizes init/word pick max slot L limit ptr F at counts places sizes init/' ZqLift
+mutate internal-node-valid '/^(thm ZqLift$/,/^(/s/bound valid bound/bound valid eq/' ZqLift
+mutate internal-node-source '/^(thm ZqLift$/,/^(/s/apart init F ready/apart init G ready/' ZqLift
+mutate internal-node-budget '/^(thm ZqLift$/,/^(/s/k x y F s G b v call state/k x y F b G s v call state/' ZqLift
+mutate internal-node-issued '/^(thm ZqLift$/,/^(/s/(left joined (P G)/(right joined (P G)/' ZqLift
+mutate internal-node-proof '/^(thm ZqSound$/,/^(/s/frame expand apart separate goal/frame fixed apart separate goal/' ZqSound
+mutate metadata-run-max-take '/^(thm ZrMax$/,/^(/s/(give x onward/(give r onward/' ZrMax
+mutate metadata-run-max-keep '/^(thm ZrMax$/,/^(/s/(give r onward/(give x onward/' ZrMax
+mutate metadata-run-max-offset '/^(thm ZrMax$/,/^(/s/ZjMaxCase inj sep D len max idx i off r/ZjMaxCase inj sep D len max idx i i r/' ZrMax
+mutate metadata-run-max-greater '/^(thm ZrMax$/,/^(/s/(pair test (CxOk (next x) H b end) gt accept)/(pair test (CxOk (next x) H b end) gt onward)/' ZrMax
+mutate metadata-run-max-smaller '/^(thm ZrMax$/,/^(/s/(pair (Not test) (CxOk (next r) H b end) le accept)/(pair (Not test) (CxOk (next r) H b end) le onward)/' ZrMax
+mutate metadata-run-get-value '/^(thm ZrGet$/,/^(/s/(give (H (D j)) onward/(give (H (D i)) onward/' ZrGet
+mutate metadata-run-get-offset '/^(thm ZrGet$/,/^(/s/i off j next/i off i next/' ZrGet
+mutate metadata-run-get-exit '/^(thm ZrGet$/,/^(/s/next H b end room/next H b ok room/' ZrGet
+mutate metadata-run-lower-tag '/^(thm ZrLower$/,/^(/s/(word Pk10) back/(word Pk9) back/' ZrLower
+mutate metadata-run-lower-bound '/^(thm ZrLower$/,/^(/s/(bound r)/(bound k)/' ZrLower
+mutate metadata-run-lower-result '/^(thm ZrLower$/,/^(/s/next H b end v lowered/next H b end r lowered/' ZrLower
+mutate metadata-run-dispatch-pi '/^(thm ZrDispatch$/,/^(/s/CxOkYes pi B (second B L) H b end hit/CxOkYes pi B (second B L) H b ok hit/' ZrDispatch
+mutate metadata-run-dispatch-lam '/^(thm ZrDispatch$/,/^(/s/CxOkNo lam B (third B L) H b end pass/CxOkNo lam B (third B L) H b end skip/' ZrDispatch
+mutate metadata-run-dispatch-app '/^(thm ZrDispatch$/,/^(/s/CxCase app binary/CxCase app leaf/' ZrDispatch
+mutate metadata-run-dispatch-bind '/^(thm ZrDispatch$/,/^(/s/CxOkYes bind B L H b end hit next/CxOkYes bind B L H b end hit done/' ZrDispatch
+mutate metadata-run-dispatch-leaf '/^(thm ZrDispatch$/,/^(/s/CxOkNo bind B L H b end other next/CxOkNo bind L B H b end other next/' ZrDispatch
+mutate metadata-run-bind-value '/^(thm ZrChain$/,/^(/s/give w last/give v last/' ZrChain
+mutate metadata-run-bind-exit '/^(thm ZrChain$/,/^(/s/resume next end accept/resume next ok accept/' ZrChain
+mutate metadata-run-bind-first '/^(thm ZrChain$/,/^(/s/use u next/use v next/' ZrChain
+mutate metadata-run-read-child '/^(thm ZrPair$/,/^(/s/get (ZgGet D len max (idx y)/get (ZgGet D len max (idx x)/' ZrPair
+mutate metadata-run-loose-field '/^(thm ZrPair$/,/^(/s/get Pk3) lower)/get Pk4) lower)/' ZrPair
+mutate metadata-run-free-field '/^(thm ZrPair$/,/^(/s/get Pk4) (compare Pk4)/get Pk3) (compare Pk4)/' ZrPair
+mutate metadata-run-read-bound '/^(thm ZrPair$/,/^(/s/law Pk3/law Pk4/' ZrPair
+mutate metadata-run-continue '/^(thm ZrPair$/,/^(/s/second (next l) end accept/second (next f) end accept/' ZrPair
+mutate metadata-run-branch '/^(thm ZrMeta$/,/^(/s/ZrDispatch word k (pair cont) (cont u v)/ZrDispatch word k (pair cont) (cont v u)/' ZrMeta
+mutate metadata-run-binary '/^(thm ZrMeta$/,/^(/s/give l f done/give u v done/' ZrMeta
+mutate metadata-run-leaf '/^(thm ZrMeta$/,/^(/s/give u v done/give v u done/' ZrMeta
+mutate metadata-run-prefix '/^(thm ZrMeta$/,/^(/s/both next end accept/both next ok accept/' ZrMeta
+mutate metadata-run-assigns '/^(thm ZrMeta$/,/^(/s/end u v loose free/end v u loose free/' ZrMeta
+mutate metadata-run-budget '/^(thm ZrExit$/,/^(/s/test U b w) done/test U c w) done/' ZrExit
+mutate metadata-run-result '/^(thm ZrExit$/,/^(/s/test V n z/test V n v/' ZrExit
+mutate metadata-run-link '/^(thm ZrPosted$/,/^(/s/CxRead ptr L q (store l f)/CxRead ptr L q (store f l)/' ZrPosted
+mutate metadata-run-fields '/^(thm ZrPosted$/,/^(/s/give l f prefix lt/give f l prefix lt/' ZrPosted
+mutate metadata-run-bucket '/^(thm ZrPosted$/,/^(/s/ZlEight pick (ErStore k x y l f (H (ptr q)))/ZlEight pick (ErStore k x y l f McZero)/' ZrPosted
+mutate metadata-run-size '/^(thm ZrPosted$/,/^(/s/A a size H pushes/A a max H pushes/' ZrPosted
+mutate metadata-run-hit '/^(thm ZrProject$/,/^(/s/ret P (hit q b v/ret P (hit q fuel v/' ZrProject
+mutate metadata-run-miss '/^(thm ZrProject$/,/^(/s/size l f inRange base/size f l inRange base/' ZrProject
+mutate metadata-run-arguments '/^(thm ZrProject$/,/^(/s/ZrPosted inj sep split word idx L ptr pick k x y/ZrPosted inj sep split word idx L ptr pick k y x/' ZrProject
+mutate metadata-run-cutoff '/^(thm ZrProject$/,/^(/s/miss little prefix/miss inRange prefix/' ZrProject
+mutate metadata-run-head '/^(thm ZrProject$/,/^(/s/U b (word a) head ret/H b (word a) head ret/' ZrProject
+mutate metadata-run-history '/^(thm ZrLift$/,/^(/s/slot bare bare origin P seed stores/slot bare small origin P seed stores/' ZrLift
+mutate metadata-run-project '/^(thm ZrLift$/,/^(/s/project tag u w H i U j z run/project tag w u H i U j z run/' ZrLift
+mutate metadata-run-retain '/^(thm ZrLift$/,/^(/s/(P U) run$/(P U) (project tag u w H i U j z run)/' ZrLift
+mutate metadata-run-promote '/^(thm ZrLift$/,/^(/s/(right (big tag u w H i U j z)/(left (big tag u w H i U j z)/' ZrLift
+mutate metadata-run-origin '/^(thm ZrLift$/,/^(/s/ZqBound word pick max slot L limit ptr origin/ZqBound word pick max slot L limit ptr F/' ZrLift
+mutate metadata-run-charge '/^(thm ZrLift$/,/^(/s/promote k x y F s G b v call state/promote k x y F b G s v call state/' ZrLift
+mutate metadata-run-convert '/^(thm ZrSound$/,/^(/s/apart initialized convert/apart initialized boot/' ZrSound
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
 # Re-translate changed source. Skip the review copy comparison here so
 # the HOL proof itself must reject these well-formed translated programs.

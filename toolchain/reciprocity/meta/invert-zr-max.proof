@@ -1,0 +1,44 @@
+; Repeat the same successful read and comparison for any new
+; continuation that accepts the selected value on this heap.
+(def ZrRepeat (-> (-> (-> MsWord CxCmd) CxCmd) RwAddr BiI MsWord Prop)
+  (fn op (-> (-> MsWord CxCmd) CxCmd) H RwAddr b BiI v MsWord
+    (Pi next (-> MsWord CxCmd) end CxEnd
+      (-> (CxOk (next v) H b end) (CxOk (op next) H b end)))))
+(def ZrOnce (-> (-> (-> MsWord CxCmd) CxCmd) Prop)
+  (fn op (-> (-> MsWord CxCmd) CxCmd)
+    (Pi cont (-> MsWord CxCmd) H RwAddr b BiI ok CxEnd
+      (-> (CxOk (op cont) H b ok)
+          (Pi R Prop (-> (Pi v MsWord
+            (-> (CxOk (cont v) H b ok) (ZrRepeat op H b v) R)) R))))))
+
+; Reuse the checked offset and the observed branch. The greater
+; branch reads the same field again before invoking next.
+(thm ZrMax
+  (-> BiInj BiSep (Pi D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord
+    (ZrOnce (ZjMax D len max idx i off r))))
+  (fn inj BiInj sep BiSep D PdUnary len BiI max BiI idx JwIndex i BiI off BiI r MsWord
+      cont (-> MsWord CxCmd) H RwAddr b BiI ok CxEnd
+      run (CxOk (ZjMax D len max idx i off r cont) H b ok)
+      R Prop give (Pi v MsWord
+        (-> (CxOk (cont v) H b ok) (ZrRepeat (ZjMax D len max idx i off r) H b v) R))
+    (ZjMaxCase inj sep D len max idx i off r cont H b ok run R
+      (fn j BiI room (HzRoom max len i off j) sum (PdPlus i off j)
+          cases (ZjPick idx r (H (D j)) cont H b ok)
+        (let x (H (D j)) (let test (BiLt (idx r) (idx x))
+        (let take (fn K (-> MsWord CxCmd) out CxEnd (And test (CxOk (K x) H b out)))
+        (let keep (fn K (-> MsWord CxCmd) out CxEnd (And (Not test) (CxOk (K r) H b out)))
+          (cases R
+            (fn yes (And test (CxOk (cont x) H b ok))
+              (yes R (fn gt test onward (CxOk (cont x) H b ok)
+                (give x onward
+                  (fn next (-> MsWord CxCmd) end CxEnd accept (CxOk (next x) H b end)
+                    (ZjMaxRun D len max idx i off r next H b end j room
+                      (inl (take next end) (keep next end)
+                        (pair test (CxOk (next x) H b end) gt accept))))))))
+            (fn no (And (Not test) (CxOk (cont r) H b ok))
+              (no R (fn le (Not test) onward (CxOk (cont r) H b ok)
+                (give r onward
+                  (fn next (-> MsWord CxCmd) end CxEnd accept (CxOk (next r) H b end)
+                    (ZjMaxRun D len max idx i off r next H b end j room
+                      (inr (take next end) (keep next end)
+                        (pair (Not test) (CxOk (next r) H b end) le accept)))))))))))))))))

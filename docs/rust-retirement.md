@@ -131,6 +131,7 @@ independent reference before deleting the implementation that supplied it.
 | Learn four command tests in `exact/request.rs` and `exact/emit.rs` | [Requests](../toolchain/learn/exact/lex_request.mkt), [declarations](../toolchain/learn/exact/lex_decl.mkt), [formula printer](../toolchain/learn/exact/lex_formula.mkt), [coordinate emitter](../toolchain/learn/exact/lex_render.mkt) and [checks](../toolchain/learn/exact/command-check.sh) | The seed and sanitized checked build handled a 4,000-digit budget, inferred names, invalid options, clause selection, examples and signed terms. Both ran 257 polynomial and 514 signed division checks. Makoto Kamotsu replayed all 35 native proof obligations on each run. |
 | Learn seven inline tests in `learn/mod.rs` and `learn/options.rs` | [Snapshots](../toolchain/learn/package/lpkg_snapshot.mkt) and [parser cases](../toolchain/learn/package/lpkg_options_tests.mkt) | The self-hosted unit tests checked sharing, dropped locks, three invalid paths and all six option groups. The [package suite](../toolchain/learn/package/check.sh) also matched 282 option lines, 78 destinations and 16 publications and exercised six races. The general training loop still calls the Rust parser and snapshot builder. |
 | Learn seven standalone table tests in `tests/learn/exact.rs` | [Installed driver](../toolchain/learn/exact/standalone-check.sh) and [report checks](../toolchain/learn/exact/standalone_test.mkt) | All seven passed with an immutable complete Makoto Kamotsu, including 11 malformed tables, native tests and an unreviewed release. Eight tests and their helpers remain for existing packages, comparisons and the walkthrough. |
+| Learn guarded lookup in `cases.rs` and three tests in `tests/learn.rs` | [Training loop](../toolchain/learn/training/ltrain_attempt.mkt), [command checks](../toolchain/learn/training/lookup-check.sh) and [stage checks](../toolchain/learn/training/stage-check.sh) | The focused Makoto driver passed static and native lookup. Reports and sources matched the static reference. An independent installation replayed the published packages, including new and existing declarations. Changes to the prover, arithmetic checker or interpreter each stopped publication with status 3. |
 | Learn 41 proof tests in `proof/tests.rs`, `proof/schedules.rs` and `proof/lean.rs` | [Proof checks](learn-command-tests.md#running-the-proof-checks), [loops](../toolchain/learn/proof_command/loops-check.sh) and [allocation schedules](../toolchain/learn/proof_command/schedules-check.sh) | The bound claims matched 62 proofs and 176 refusals. Independent checks ran 130 loop calls and 48 allocation calls. They rejected three loop changes, two changed allocation candidates and truncated Core. The report parser checked all three sorted Lean axioms. The Rust proof engine still serves live command callers. |
 | Learn `--inspect` dispatch, report methods and inspection-only assertions | [Command](../toolchain/learn/learn_command.mkt) and [independent comparison](../toolchain/learn/command-check.sh) | Linked Makoto Kamotsu matched human and JSON output on four saved domains. Invalid files produced `K0603` without a partial report. Recording and resume still have legacy callers. |
 | Learn signed and unsigned ranking test in `equivalence/lean/tests.rs` | [Layout](../toolchain/learn/equivalence/lean_layout.mkt), [measure](../toolchain/learn/equivalence/lean_rank.mkt) and [kernel checks](learn-equivalence-tests.md#lean-values-and-projections) | Ordinary and sanitized builds passed. Lean 4.30.0 accepted three comparisons, rejected a constant measure and the generator refused a two-unit step. |
@@ -166,6 +167,10 @@ independent reference before deleting the implementation that supplied it.
 | NativeProof `carrier_defaults.rs` | [Launcher](../formal/lean/audit/NativeProof/lowering.sh) with the key `carrier_defaults` and [declaration observer](../formal/lean/audit/NativeProof/production/declarations.mkt) | Lean replays nine defaults of rules 1 and six of rules 2 against the emitted declarations. Nine changes of the meaning and 119 changed shapes are refused. |
 | NativeProof `runner/writer.rs` | [String writer check](../formal/lean/audit/NativeProof/canonical_strings.sh) with [its observer](../formal/lean/audit/NativeProof/production/canonical_strings.mkt) | All 1,112,064 Unicode scalars, a digest field and a canonical value agree with the independent encoder. An integer above 64 bits and nine changed writers are refused |
 | Goal search `emitted.rs` | [Native search check](../formal/search/native.sh) | 517 programs give 1,895 recorded texts. A defect planted in the grouped sum changes the 22 texts of that width and no other. Five changed digits and four changed refusals are noticed |
+| NativeProof `mixed_declarations.rs` and `probes/direct_formula.rs.in` | [Declaration check](../formal/lean/audit/NativeProof/mixed_declarations.sh), [formula check](../formal/lean/audit/NativeProof/direct_formula.sh) and [their probes](../formal/lean/audit/NativeProof/production/lower/probes.mkt.in) | 13 declaration tables and limits agree and six changed lowerers are noticed. 42 logical terms agree with their tags, root numbers and graphs, six malformed terms are refused, and four changed lowerers give other graphs |
+| S1 `frame_slots.rs.in`, `frame_passes.rs.in` and `frame_events.rs` | [Slot check](../formal/lean/audit/S1/frame_slots.sh), [pass check](../formal/lean/audit/S1/frame_passes.sh) and [event check](../formal/lean/audit/S1/frame_events.sh) on the sources of the Makoto interpreter | 94 slot and 192 ownership cases agree with Lean. A missing holder changes 18 rows, a write in place 54, and a separate copy 189 of the 192. All 2,162 control passes and 20,517 passes of the driver agree, and 39,840 edited rows are refused. Separate copies keep the answers but change 276 rows, and replay rejects them. Eight calls agree on result, count and mutable referent, twelve limits and four refusals hold |
+| Goal search `native_claims.rs` | [Native search check](../formal/search/native.sh) with `--controls` and [its checker](../formal/search/compiler_checks) | 208 programs with 461 functions give 23,715 returned calls and 770 faults, and compiled C and interpreter agree on all. Each of the 21 planted defects is found |
+| S1 `data_static.rs` | [Static record](../formal/lean/audit/S1/data_static.md) and [launcher](../formal/native/raw_runs/run.sh) | 681 of 1,173 functions are accepted and 492 refused, and 5,405 runs agree. 33 altered definitions, five changed validators, three changed observations and four alias cases are refused. In the old form of the report the new observations give the former snapshot digest `8e3777dd…` |
 | 223 test and example files of eleven crates, with 69,006 lines: the package tests, emission tests, front-end, validator, interpreter, syntax and policy tests | [Package tests](../toolchain/package-tests), [command tests](../toolchain/commands/tests), [tool checks](../toolchain/check-tools.sh) and [version comparison](../toolchain/driver/dr_compat_check.sh) | Each of their 1,541 tests has a named counterpart whose expected result was recorded with the reference or stands in the old test. **For 143 of them, in 21 files, no Makoto program has passed the counterpart yet**: 90 recorded [package test parts](../toolchain/package-tests) have not been compared, nine are not recorded, and the iroha_pasta generator needs its pinned revision. These files were deleted before that comparison. Their text is in commit `1afe4be28`. 30 more tests only kept the Rust run from skipping its lanes and have no subject left. The version comparison agrees in all 1,063 cases. The [workflow](../.github/workflows/kamotsu-package-tests.yml) runs the Makoto checks and keeps one Rust job, `learn-legacy`, for the learner |
 
 Both standalone conformance workspaces, the service manifest template
@@ -1050,20 +1055,20 @@ inspection. The candidate checks still need to move into the session driver.
 ## Remaining inventory
 
 The merged tree of January 1, 2027 had 1,045 Rust source files, and the
-starting inventory was 1,236. The working tree now has 784. The merge at `d7023caf` added
+starting inventory was 1,236. The working tree now has 758. The merge at `d7023caf` added
 two formal observers, `validator_nested.rs` and `validator_service.rs`,
 under `formal/lean/audit/S1`. The removals include 12 Learn radial,
 four conic, five geometry and 61 extrema files. The inline map reference
 and individual functions removed from shared files are counted separately.
-The tree also contains 21 Rust templates and fragments, including the two
+The tree also contains 19 Rust templates and fragments, including the two
 `.rs.txt` files used by the stream emitter. These counts leave out
 build artifacts and files that Git ignores.
 
 | Directory | `.rs` | `.rs.in`, `.rs.inc`, `.rs.txt` | Callers to migrate |
 | --- | ---: | ---: | --- |
 | `crates/` | 722 | 2 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
-| `formal/` | 30 | 19 | Lean observers, search tools and platform qualification |
-| `libraries/` | 32 | 0 | Host caller and configuration studies |
+| `formal/` | 28 | 17 | Lean observers, search tools and platform qualification |
+| `libraries/` | 8 | 0 | Host caller and configuration studies |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 Run `sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed`
@@ -1447,8 +1452,8 @@ The [library](learn-library-tests.md), [command](learn-command-tests.md),
 [package](learn-package-tests.md) and [equivalence](learn-equivalence-tests.md)
 maps name 464 tests, including 58 induction, nine regression, five wide,
 15 exact and 16 Core tests retired here. All 87 library tests have
-Makoto counterparts, as do 52 command and seven package tests.
-The remaining 301 OPEN entries comprise 107 command, 187 package
+Makoto counterparts, as do 53 command and ten package tests.
+The remaining 297 OPEN entries comprise 106 command, 184 package
 and seven equivalence checks.
 The [regression study](../toolchain/learn/general/study.mkt) compares
 every coefficient at widths 1, 2, 4 and 8 across two fits. The affine
@@ -1789,15 +1794,38 @@ numeric adapter. All 128 original and 163 generated obligations replayed
 under `makoto-linear/3`. All 42 native examples agreed with the interpreter.
 The numeric learner now uses `general_search` and `general_pool` so it can
 link with exact search and the comparison sampler in one program. The
-360 general searches kept their reference checksum after the search rename.
+360 general searches kept the reference checksum. The wide checks passed
+after both renames.
 
 The [training command](../toolchain/learn/training/ltrain_command.mkt)
 starts with guarded lookup. The [attempt loop](../toolchain/learn/training/ltrain_attempt.mkt)
 checks each proposed body against a fixed declaration and teacher, runs
 the proof and test stages, and retains the winning version for publication.
-The [lookup check](../toolchain/learn/training/lookup-check.sh) covers
-changed review pins, failed publication and an independent reload without
-the report. The end-to-end Makoto run is pending.
+The [lookup check](../toolchain/learn/training/lookup-check.sh) passed
+with seed-9 and the focused command built with the stages of installation
+`p`. Five static publications matched the reference source and report
+digests. The separate Makoto package command replayed 96 obligations for
+the two-module packages and 70 and 89 for the single-module packages
+after removing their reports. Both native tables passed, including checks
+of exact tie indices. Invalid inputs, changed review pins, an existing
+destination and a failed native compiler left no new package.
+The [stage check](../toolchain/learn/training/stage-check.sh) also passed.
+
+Run these checks with a complete Makoto installation at `$prefix`.
+
+```sh
+work=$(mktemp -d)
+sh toolchain/learn/training/build.sh "$seed" "$work/training" "$prefix/libexec/makoto"
+driver="$work/training/bin/kamotsu"
+LOOKUP_VERIFY="$prefix/bin/kamotsu" LOOKUP_TESTS=native \
+    sh toolchain/learn/training/lookup-check.sh "$seed" "$driver"
+sh toolchain/learn/training/stage-check.sh "$driver"
+```
+
+The shared Kamotsu driver still needs to route `--keys` to this command.
+The remaining Rust lookup code shares the training dispatch with the
+numeric, wide and structured learners. Next, check proof-driven retries,
+warm starts and composition before retiring their callers.
 
 Run `sh toolchain/learn/exact/teacher-check.sh SEED` to check sampling
 and interpreter calls for `--item`. The [collector](../toolchain/learn/exact/lex_collect.mkt)

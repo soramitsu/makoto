@@ -3,8 +3,9 @@
 # source item each message is about, and the place when there is only one.
 #   rejected-check.sh [COMPILER]         (default target/toolchain/makoto-seed)
 #   rejected-check.sh --built PROGRAM TESTS
-# Lean itself is not needed. The program is examples/ledger, whose spec
-# function `sum` is recursive.
+# The tests also refuse a base that is not the one of the goals. Lean itself is
+# not needed. The program is examples/ledger, whose spec function `sum` is
+# recursive.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
@@ -31,9 +32,9 @@ else
     add validate val_ print
     add base '' diag
     add sources src_ toml object
-    add lean ln_ process measure toolchain verdict base evidence driver
+    add lean ln_ process measure toolchain verdict base evidence driver worker_test
     add recipe rc_ archive base target
-    add prove pv_ lean open kernel
+    add prove pv_ lean open kernel base_test
     add nativeproof np_ map
     add commands cmd_ lessons report
     add interp int_ big heap types code eval body sched world state builtin exec run normal model cases \

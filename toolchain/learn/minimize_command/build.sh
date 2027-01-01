@@ -44,6 +44,14 @@ take() {
     sed "$@" "$from.mkt" > "$tmp/$name.mkt"
     linked="$linked $tmp/$name"
 }
+# Copy a module of the search with another body for one function.
+replace() {
+    take "toolchain/learn/big/$1" "$1" -e ''
+    [ "$(grep -cF "$2" "$tmp/$1.mkt")" = 1 ] || { echo "build.sh: toolchain/learn/big/$1.mkt has changed" >&2; exit 1; }
+    awk -v head="$2" -v body="$3" '$0 == head { print; print "    " body; print "}"; skip = 1 } !skip { print } skip && $0 == "}" { skip = 0 }' \
+        "$tmp/$1.mkt" > "$tmp/$1.new"
+    mv "$tmp/$1.new" "$tmp/$1.mkt"
+}
 linked=
 # The identity of a function. Its module names are too common.
 set --
@@ -59,9 +67,14 @@ take toolchain/learn/real real -e ''
 # search that call it may save what it returned.
 search='s/uses alloc, time, io \{/uses alloc, time, io, fs, rand, net {/'
 advice='/^pub fn (predict|estimate_row|consult)\(/s/uses alloc \{/uses alloc, net {/'
-for m in domain quotient curve line index pool candidates exact observations saved recorder model posix journal solve; do
+for m in quotient curve line index pool candidates exact observations model posix journal solve; do
     take "toolchain/learn/big/$m" "$m" -e ''
 done
+# These three leave a copy of a long integer for every word of it, and a
+# program keeps all of them until it ends. lmin_wide does the same work.
+replace domain 'pub fn bits(x: BigInt) -> usize {' 'lmin_wide::bits(x)'
+replace recorder 'fn wide(out: &mut Writer, value: BigInt) -> Option<()> uses alloc {' 'lmin_wide::decimal(&mut out,value)'
+replace saved 'pub fn decimal(digits: &[u8]) -> Option<BigInt> uses alloc {' 'lmin_wide::parse(&digits)'
 # A new file has the permissions that the process gives new files, as every
 # other output of the package command. An existing file keeps its own.
 take toolchain/learn/big/checkpoint checkpoint -e 's/return Some(384u64);/return Some(438u64);/'
@@ -92,9 +105,9 @@ if [ "$(grep -c 'issue.reason = UNWRITABLE' "$tmp/session.mkt")" != 2 ] || [ "$(
     exit 1
 fi
 own=
-for m in channel options shape json rows encoded files trace worker report; do own="$own $here/lmin_$m"; done
+for m in wide channel options shape json rows encoded files trace worker report; do own="$own $here/lmin_$m"; done
 
-[ -z "$tests" ] || own="$own $here/lmin_options_tests"
+[ -z "$tests" ] || own="$own $here/lmin_options_tests $here/lmin_wide_tests"
 
 # Bind the operations of the checkpoint and of the child process before the
 # ones of the host.

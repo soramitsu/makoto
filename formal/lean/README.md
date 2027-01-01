@@ -207,7 +207,8 @@ to retain the emitted C, Ukehi declarations, observed buffers, control
 diagnostics and Lean modules. The launcher needs Kamotsu from this checkout,
 jq, a C compiler and the pinned Lean toolchain. It takes `makotoc` from
 `MAKOTOC` or PATH unless you supply `--makotoc FILE`, and builds the
-publication observer with Cargo offline unless you supply `--observer FILE`.
+publication observer from the Makoto sources of this checkout unless you
+supply `--observer FILE`.
 Use matching revisions of both executables.
 
 Each retained `runtime/inputs1`, `runtime/inputs2`, `fixed/inputs1` and

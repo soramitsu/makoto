@@ -10,8 +10,11 @@ export LC_ALL=C
 fail() { echo "archive-check.sh: $*" >&2; exit 1; }
 archive() { sh "$root/toolchain/recipe/archive.sh" "$@"; }
 hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -c1-64; }
-# The line of the source list for each path on standard input.
-lines() { while read -r path; do echo "$(hash "$root/$path")  $path"; done; }
+# The line of the source list for each path below DIRECTORY on standard input.
+lines() { # DIRECTORY
+    (cd "$1" && if command -v sha256sum >/dev/null 2>&1; then xargs sha256sum; else xargs shasum -a 256; fi) |
+        sed 's/^\([0-9a-f]*\) [ *]/\1  /'
+}
 
 # Neither the order nor a repetition nor the current directory changes a byte.
 main=toolchain/recipe/main.mkt
@@ -44,7 +47,7 @@ for path in std/intrinsics.spec.mkt std/text/src/string.mkt formal/lean/Makoto/P
     formal/saniwa/lakefile.toml formal/saniwa/lake-manifest.json formal/saniwa/lean-toolchain; do
     grep -qx "$path" "$tmp/inputs" || fail "$path is missing"
 done
-lines < "$tmp/inputs" > "$tmp/true"
+lines "$root" < "$tmp/inputs" > "$tmp/true"
 grep -E '^[0-9a-f]{64}  (std|formal)/' "$tmp/list" | cmp - "$tmp/true" || fail "the source list does not have every file of std/ and formal/"
 
 # The members fill the archive exactly, and the first is the source list.
@@ -75,10 +78,10 @@ done
 # else changes.
 mkdir "$tmp/copy"
 (cd "$root" && tar -cf - -T "$tmp/paths" toolchain/recipe/archive.sh) | (cd "$tmp/copy" && tar -xf -)
-for path in std/bytes.mkt std/intrinsics.spec.mkt std/text/src/string.mkt formal/lean/Makoto/Prelude.lean formal/saniwa/lake-manifest.json formal/saniwa/lean-toolchain; do
-    echo >> "$tmp/copy/$path"
-    echo "$(hash "$tmp/copy/$path")  $path"
-done > "$tmp/changed"
+printf '%s\n' formal/lean/Makoto/Prelude.lean formal/saniwa/lake-manifest.json formal/saniwa/lean-toolchain \
+    std/bytes.mkt std/intrinsics.spec.mkt std/text/src/string.mkt > "$tmp/edits"
+while read -r path; do echo >> "$tmp/copy/$path"; done < "$tmp/edits"
+lines "$tmp/copy" < "$tmp/edits" > "$tmp/changed"
 rm "$tmp/copy/std/path.mkt" "$tmp/copy/formal/saniwa/Saniwa/Wire.lean"
 MAKOTO_INVENTORY="$tmp/other" sh "$tmp/copy/toolchain/recipe/archive.sh" "$tmp/changes" "$main" "$other"
 { grep -vxFf "$tmp/list" "$tmp/other" || :; } | cmp - "$tmp/changed" || fail "a changed file is not noticed"

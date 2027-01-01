@@ -1,0 +1,203 @@
+// Long integers as 64-bit words, least first. A compiled program keeps
+// every intermediate BigInt of more than 128 bits until it ends. A search
+// whose numbers grow would therefore fill the memory with the steps of its
+// conversions, as each step of a loop over the words leaves a copy of the
+// whole number. Here a number is halved instead. A conversion then leaves
+// about twenty times its size and not its size for every word.
+//
+// Interface
+//   bits(x)                     the width of the magnitude
+//   words(x, out)               append the words of the magnitude
+//   value(words)                the integer of these words
+//   decimal(out, x)             write a magnitude in decimal
+//   parse(digits)               read a canonical decimal integer
+//   put_hex(out, negative, words), read_hex(text, words)
+//                               the form between the two processes. read_hex
+//                               returns false for any other text
+//   put_value(out, x), take_value(text)
+//                               the same for an integer
+use std::byte_writer::Writer;
+
+const LEAF: usize = 8;
+const UNIT: u64 = 1000000000;
+
+// A shift to at most 128 bits leaves nothing, and the widths that remain
+// are halved each time.
+pub fn bits(x: BigInt) -> usize {
+    let mut top = if x < 0 { -x } else { x };
+    let mut count = 0usize;
+    let mut step = 2147483648u32;
+    while step >= 64 decreases step {
+        let rest = top >> step;
+        if rest != 0 { top = rest; count += step as usize; }
+        step = step/2;
+    }
+    let mut word = top as u64;
+    while word > 0 decreases word { word = word >> 1; count += 1; }
+    count
+}
+
+// masks[j] selects the low LEAF*2^j words.
+fn split(out: &mut Vec<u64>, x: BigInt, size: usize, masks: &[BigInt]) uses alloc decreases size {
+    if size <= LEAF {
+        let pair: BigInt = 340282366920938463463374607431768211455;
+        for i in 0usize..(size+1)/2 {
+            let two = ((x >> ((128*i) as u32)) & pair) as u128;
+            vec_push(&mut out,two as% u64);
+            if 2*i+1 < size { vec_push(&mut out,(two >> 64) as u64); }
+        }
+        return;
+    }
+    let mut low = LEAF;
+    let mut j = 0usize;
+    while 2*low < size { low = 2*low; j += 1; }
+    split(&mut out,x & masks[j],low,&masks);
+    split(&mut out,x >> ((64*low) as u32),size-low,&masks);
+}
+
+pub fn words(x: BigInt, out: &mut Vec<u64>) uses alloc {
+    let size = (bits(x)+63)/64;
+    let mut masks: Vec<BigInt> = vec_new();
+    let space = vec_try_reserve(&mut masks,64);
+    assert space;
+    let one: BigInt = 1;
+    let mut low = LEAF;
+    while low < size { vec_push(&mut masks,(one << ((64*low) as u32))-1); low = 2*low; }
+    let room = vec_try_reserve(&mut out,size);
+    assert room;
+    split(&mut out,if x < 0 { -x } else { x },size,&masks);
+}
+
+fn join(w: &[u64], at: usize, size: usize) -> BigInt decreases size {
+    if size == 0 { return 0; }
+    if size == 1 { return w[at] as BigInt; }
+    if size == 2 { return ((w[at] as u128) | ((w[at+1] as u128) << 64)) as BigInt; }
+    let mut low = 2usize;
+    while 2*low < size { low = 2*low; }
+    let high = join(&w,at+low,size-low);
+    (high << ((64*low) as u32))+join(&w,at,low)
+}
+
+pub fn value(w: &[u64]) -> BigInt { join(&w,0,w.len()) }
+
+fn width(w: &[u64], size: usize) -> usize {
+    let mut n = size;
+    while n > 0 && w[n-1] == 0 { n -= 1; }
+    n
+}
+
+// Divide by UNIT twice 32 bits at a time, which one machine word holds.
+fn shorten(w: &mut Vec<u64>, size: usize) -> u64 {
+    let mut rest = 0u64;
+    for i in 0usize..size {
+        let at = size-1-i;
+        let word = w[at];
+        let high = (rest << 32) | (word >> 32);
+        let first = high/UNIT;
+        let low = ((high-first*UNIT) << 32) | (word & 4294967295);
+        let second = low/UNIT;
+        rest = low-second*UNIT;
+        w[at] = (first << 32) | second;
+    }
+    rest
+}
+
+pub fn decimal(out: &mut Writer, x: BigInt) -> Option<()> uses alloc {
+    let mut w: Vec<u64> = vec_new();
+    words(x,&mut w);
+    let mut groups: Vec<u64> = vec_new();
+    let mut n = w.len();
+    if !vec_try_reserve(&mut groups,3*n+1) { return None; }
+    while n > 0 {
+        let group = shorten(&mut w,n);
+        vec_push(&mut groups,group);
+        n = width(&w,n);
+    }
+    // Only the leading group drops its zeroes.
+    if groups.len() == 0 { std::byte_writer::number(&mut out,0); return Some(()); }
+    let top = groups.len()-1;
+    std::byte_writer::number(&mut out,groups[top]);
+    for j in 0usize..top {
+        let mut low = groups[top-1-j];
+        let mut block = [0u8;9];
+        for i in 0usize..9 { block[8-i] = 48+(low%10) as u8; low = low/10; }
+        std::byte_writer::put(&mut out,&block);
+    }
+    Some(())
+}
+
+pub fn parse(digits: &[u8]) -> Option<BigInt> uses alloc {
+    if !std::decimal::is_canonical_integer(&digits) { return None; }
+    let negative = digits[0] == 45;
+    let mut at = if negative { 1usize } else { 0usize };
+    let mut w: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut w,(digits.len()-at)/19+1) { return None; }
+    while at < digits.len() {
+        let mut unit = 1u128;
+        let mut carry = 0u128;
+        let stop = if digits.len()-at > 18 { at+18 } else { digits.len() };
+        while at < stop { carry = 10*carry+((digits[at]-48) as u128); unit = 10*unit; at += 1; }
+        for i in 0usize..w.len() {
+            let whole = (w[i] as u128)*unit+carry;
+            w[i] = whole as% u64;
+            carry = whole >> 64;
+        }
+        if carry > 0 { vec_push(&mut w,carry as u64); }
+    }
+    let x = value(&w);
+    if negative { return Some(-x); }
+    Some(x)
+}
+
+fn digit(n: u64) -> u8 { if n < 10 { 48+(n as u8) } else { 87+(n as u8) } }
+
+pub fn put_hex(out: &mut Vec<u8>, negative: bool, w: &[u64]) uses alloc {
+    let n = width(&w,w.len());
+    let room = vec_try_reserve(&mut out,16*n+2);
+    assert room;
+    if n == 0 { vec_push(&mut out,48); return; }
+    if negative { vec_push(&mut out,45); }
+    let mut leading = true;
+    for i in 0usize..n {
+        let word = w[n-1-i];
+        for k in 0usize..16 {
+            let d = (word >> ((60-4*k) as u32)) & 15;
+            if d != 0 { leading = false; }
+            if !leading { vec_push(&mut out,digit(d)); }
+        }
+    }
+}
+
+pub fn read_hex(text: &[u8], w: &mut Vec<u64>) -> bool uses alloc {
+    let start = if text.len() > 0 && text[0] == 45 { 1usize } else { 0usize };
+    let size = text.len()-start;
+    if size == 0 || !vec_try_reserve(&mut w,size/16+1) { return false; }
+    let mut done = 0usize;
+    while done < size {
+        let mut word = 0u64;
+        for k in 0usize..16 {
+            if done == size { continue; }
+            let c = text[text.len()-1-done];
+            let d = if c >= 48 && c <= 57 { c-48 } else if c >= 97 && c <= 102 { c-87 } else { 255u8 };
+            if d == 255 { return false; }
+            word = word | ((d as u64) << ((4*k) as u32));
+            done += 1;
+        }
+        vec_push(&mut w,word);
+    }
+    true
+}
+
+pub fn put_value(out: &mut Vec<u8>, x: BigInt) uses alloc {
+    let mut w: Vec<u64> = vec_new();
+    words(x,&mut w);
+    put_hex(&mut out,x < 0,&w);
+}
+
+pub fn take_value(text: &[u8]) -> Option<BigInt> uses alloc {
+    let mut w: Vec<u64> = vec_new();
+    if !read_hex(&text,&mut w) { return None; }
+    let x = value(&w);
+    if text[0] == 45 { return Some(-x); }
+    Some(x)
+}

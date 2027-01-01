@@ -169,7 +169,7 @@ for part do
     done
     left=$(find "$top/temporary" -mindepth 1 | head -1)
     if [ -n "$left" ]; then echo "$part: $left was left behind"; different=$((different + 1)); fi
-    if [ "$different" = 0 ]; then echo "$part: $count cases agree"; else echo "$part: $different of $count cases differ"; failed=1; fi
+    if [ "$different" = 0 ]; then echo "$part: $count cases agree"; else echo "$part: $different differences in $count cases"; failed=1; fi
     rm -rf "${top:?}/${part:?}"
 done
 exit "$failed"

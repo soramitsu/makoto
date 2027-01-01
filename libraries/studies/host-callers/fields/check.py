@@ -17,7 +17,7 @@ sys.path.insert(0, str(STUDY))
 from blake2 import adapter
 from libraries import checkout
 from libraries.studies.configuration.controls import edit, outcomes
-from libraries.studies.qualification import isolated_env, qualify_export, require
+from libraries.studies.qualification import isolated_env, private_compiler, qualify_export, require
 from evidence import reject_zero_weights
 from report import compare, read
 
@@ -165,7 +165,7 @@ def qualify_bls(tool, compiler, work, env, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    binaries = LIBRARIES.parent / "target/release"
+    binaries = LIBRARIES.parent / "target/makoto/bin"
     parser.add_argument("--kamotsu", type=Path, default=binaries / "kamotsu")
     parser.add_argument("--makotoc", type=Path, default=binaries / "makotoc")
     parser.add_argument("--package", choices=EXPECTED, help="check just one dependency")
@@ -179,10 +179,8 @@ def main():
     require(not catalog.keys() & trial.keys(), "A trial would replace a catalog patch")
     with tempfile.TemporaryDirectory(prefix="makoto-fields-") as tmp:
         root = Path(tmp).resolve()
-        tool, compiler = root / "kamotsu", root / "makotoc"
-        for binary, copy in ((args.kamotsu, tool), (args.makotoc, compiler)):
-            shutil.copy2(binary, copy)
-            copy.chmod(0o555)
+        (front := root / "front").mkdir()
+        tool, compiler = private_compiler(args.kamotsu, root), private_compiler(args.makotoc, front)
         env = isolated_env(root)
         env.setdefault("KAMOTSU_JOBS", "3")
         for name in ([args.package] if args.package else EXPECTED):

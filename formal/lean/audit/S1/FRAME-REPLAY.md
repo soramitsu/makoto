@@ -627,10 +627,11 @@ bash "$s1/frame_receipts.sh" --work "$work/inputs" --checked "$work/compared/lea
 ```
 
 Use a fresh work directory with `structured` for the second route.
-Omit `--checked` to rebuild the scalar frame proofs. By default Cargo
-builds the observer and the independent interpreter adapter offline.
-Pass `--observer PATH` and `--runner PATH` to reuse a matching Kamotsu
-library test binary and `native_kernel_audit` from the same frozen
+Omit `--checked` to rebuild the scalar frame proofs. By default the script
+builds the observer and the interpreter adapter from the Makoto sources of
+this checkout. Pass `--observer PATH` to reuse a program that
+`toolchain/nativeproof/observe/build.sh` built, and `--runner PATH` to reuse
+the `kernel_runner` of an earlier run. Both must come from the same frozen
 source revision. The toolchain identity must match the release.
 
 The replay checked 87 theorem declarations across six modules over

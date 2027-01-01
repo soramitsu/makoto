@@ -904,7 +904,11 @@ class TrialReport(unittest.TestCase):
                 check.inspect("trial", self.root, {})
             run.assert_not_called()
             run.return_value.stdout = "iroha_p2p\t2 goals\t1 public functions\n"
+            with self.assertRaisesRegex(ValueError, "examples of iroha_p2p did not run"):
+                check.inspect("trial", self.root, {}, profile="makoto-linear/5")
+            run.return_value.stdout += "all outcomes\t2 examples\t1 compared\t9 steps\t4 checks held\n"
             self.assertTrue(check.inspect("trial", self.root, {}, profile="makoto-linear/5"))
+            self.assertIn("--outcomes", run.call_args.args[0])
             self.assertIn(changes["obligations"][0]["goal_digest"], run.call_args.kwargs["input"])
         root.write_bytes(before[root].replace(b"makoto-linear/5", b"makoto-linear/6"))
         with self.assertRaisesRegex(ValueError, "explicit 0.2.0"):

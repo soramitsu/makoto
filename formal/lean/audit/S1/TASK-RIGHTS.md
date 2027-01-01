@@ -135,7 +135,7 @@ first. It and the atomic audit supply checked dependencies. Use the
 same frozen checkout and a new work directory. The
 [service planner](real_goals.md#shared-service-replay-driver) generates
 the four worker sources and checks their Core identities against the
-reviewed digests. Cargo builds the observer offline.
+reviewed digests. The observer is built from the Makoto sources.
 
 ```sh
 sh formal/lean/audit/S1/service.sh task_fork --work /tmp/s1-task-fork \

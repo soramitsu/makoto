@@ -1,6 +1,8 @@
 #!/bin/sh
 # Compare `kamotsu learn` for the modules of a package with recorded runs.
-#   command_check.sh KAMOTSU [NAME ...]
+#   command_check.sh [--learn PROGRAM] KAMOTSU [NAME ...]
+# PROGRAM is learn-exact of package_build.sh. It gets the fits and evaluations,
+# and KAMOTSU only the commands that it does not have.
 # NAME is a file of recorded/ without its ending. The runs of a case follow
 # each other in one package, which starts without a proof store:
 #   first     the smallest cases, for a quick check
@@ -12,11 +14,16 @@
 # Status, standard output, standard error and the names, modes and bytes of
 # every written file are compared. The numbers of searches, of reused entries
 # and of bytes of the proof store are not, since they describe the store and
-# not the answer. Nothing may stay in the directory for temporary files.
+# not the answer. `prove` reports obligations as they finish, so its lines are
+# compared in sorted order. Nothing may stay in the directory for temporary files.
 set -eu
-if [ "$#" -lt 1 ]; then echo "usage: command_check.sh KAMOTSU [NAME ...]" >&2; exit 2; fi
+usage() { echo "usage: command_check.sh [--learn PROGRAM] KAMOTSU [NAME ...]" >&2; exit 2; }
+whole() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
-program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+learn=
+if [ "${1:-}" = --learn ]; then [ "$#" -ge 3 ] || usage; learn=$(whole "$2"); shift 2; fi
+if [ "$#" -lt 1 ]; then usage; fi
+program=$(whole "$1")
 shift
 if [ "$#" = 0 ]; then set -- first contract large private refused policy; fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-existing.XXXXXXXX")
@@ -52,9 +59,13 @@ one() { # the directory of a recorded run
     run=$1
     total=$((total+1))
     set --
-    while IFS= read -r word; do set -- "$@" "$word"; done < "$run/arguments"
+    chosen=$program
+    while IFS= read -r word; do
+        set -- "$@" "$word"
+        case $word in learn) if [ -n "$learn" ]; then chosen=$learn; fi ;; --minimize) chosen=$program ;; esac
+    done < "$run/arguments"
     code=0
-    (cd "$at/$(cat "$run/start")" && exec "$program" "$@") > "$tmp/out" 2> "$tmp/err" < /dev/null || code=$?
+    (cd "$at/$(cat "$run/start")" && exec "$chosen" "$@") > "$tmp/out" 2> "$tmp/err" < /dev/null || code=$?
     want=$(cat "$run/status")
     if [ "$code" != "$want" ]; then wrong "status $code for $want"; head -n 12 "$tmp/err" | cut -c1-400; return; fi
     # A usage error is followed by the help text. Only its reason belongs here.
@@ -62,6 +73,9 @@ one() { # the directory of a recorded run
     for name in out err; do
         masked "$tmp/$name" > "$tmp/$name.have"
         masked "$run/std$name" > "$tmp/$name.want"
+        if [ "${1:-}" = prove ]; then
+            for side in want have; do sort "$tmp/$name.$side" > "$tmp/line"; cp "$tmp/line" "$tmp/$name.$side"; done
+        fi
         if ! cmp -s "$tmp/$name.want" "$tmp/$name.have"; then
             wrong "std$name differs"
             diff "$tmp/$name.want" "$tmp/$name.have" | head -n 10 | cut -c1-600

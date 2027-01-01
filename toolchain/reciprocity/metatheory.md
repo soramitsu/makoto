@@ -149,7 +149,18 @@ counter value from a sequence of projected word stores.
 [ZoSound](meta/invert-zo-sound.goal) reads the descriptor from an
 allocation history indexed by the largest bucket head. It derives
 the descriptor at entry and its stability on ordinary writes.
-Connecting that history and the synthesis tree to a run remains open.
+[ZpSound](meta/invert-zp-sound.goal) derives the input heap for
+synthesis from histories whose constructor paths include the chosen
+allocation and operations. The history no longer needs the resulting
+descriptor as a premise on every insertion.
+[ZqSound](meta/invert-zq-sound.goal) uses these same paths inside
+the synthesis tree. It derives the descriptor at each reached call,
+including calls from replacement, head reduction and comparison.
+[ZrSound](meta/invert-zr-sound.goal) uses a successful execution of
+the projected metadata and push commands on a miss. It recovers
+the values written into the row and the return observation.
+Connecting those paths and the synthesis tree to a production run
+remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
 the arena invariants, it proves typing and membership at the type
@@ -200,7 +211,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 3,726 theorems and 2,536 required conclusions on identical
+each checked 3,750 theorems and 2,560 required conclusions on identical
 inputs. Each extension replayed all the derivations and goals.
 The latest checker rebuild compares arguments of applications with
 a common function before reducing the function.
@@ -372,6 +383,10 @@ a common function before reducing the function.
 | Changes to the write histories, separation, lengths and membership | — | — | 13 |
 | Maximum bucket head and allocation history | 3,726 | 2,536 | 39 |
 | Changes to the maximum, field reads, memo effects and typing | — | — | 17 |
+| Replaying constructor paths before synthesis | 3,744 | 2,554 | 46 |
+| Changes to allocation, publication, histories and membership | — | — | 18 |
+| Constructor paths inside synthesis | 3,750 | 2,560 | 25 |
+| Changes to history, capacity, call projection and membership | — | — | 6 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -446,7 +461,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 3,795 refusal cases. The table counts each case once.
+The driver has 3,890 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -842,6 +857,25 @@ flag mutation. Both rejected reversed typing at `ZoSound` at byte
 The final proof spells out the scan application as in the required
 conclusion. The earlier version with a reducible abbreviation on one
 side failed comparison. The goal and checker limits are unchanged.
+
+The constructor history book used 184,487,356 units on 6,442,314
+bytes. Both assemblies matched. Ordinary, sanitizer and separate
+ordinary builds accepted the complete book. Ordinary and sanitizer
+replays rejected 46 proof edits and 18 changed conclusions in seven
+checked dependency groups with matching traces. Both rejected reversed
+membership at `ZpSound` at byte 6,442,312 on the full input.
+The first version exhausted the budget at `WzSound`. Spelling out
+the same scan, row count and length expressions throughout reduced
+the cost on the 1,001-theorem group for the final conclusion from
+113,492,820 to 30,473,760 units. The conclusion, checker and
+limits were unchanged.
+
+The recursive constructor book used 185,469,507 units on 6,484,614
+bytes. The assemblies matched. All three builds accepted the book.
+The ordinary and sanitizer builds rejected 25 proof edits and six
+changed conclusions in five checked dependency groups with matching
+traces. Both rejected reversed membership at `ZqSound` at byte
+6,484,612 on the complete input.
 The remaining controls were run at their respective stages.
 
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
@@ -2726,9 +2760,110 @@ Separately, [ZoPosted](meta/invert-zo-post.goal) derives the published
 descriptor when the old head offsets are bounded by the inserted
 offset, its encoding round-trips, and the allocation history records
 the resulting vector at that offset. The call tree in `ZoSound` still
-uses `ZlOp` with its publication observation. It remains to supply
-the scan equations, construct one such allocation history from a run,
-prove the bound on all older heads and use this lemma at every miss.
+uses `ZlOp` with its publication observation.
+
+### Deriving publication from the operations before synthesis
+
+[ZpOp](meta/invert-zp-op.proof) records two ways to complete a node
+call. Both use the generated hash and budget commands and a finite
+lookup path. A hit returns the existing handle and heap. A miss
+records the reservation, allocation at the insertion offset, cutoff,
+disjointness, and a metadata computation. The latter is specified by
+[ZpMeta](meta/invert-zp-resume.proof) for every continuation on the
+two computed fields. The link is read from the heap after reservation.
+The resulting heap is defined by eight stores followed by the bucket
+assignment. Neither the current vector invariant nor the returned
+descriptor appears among the premises of a path.
+
+1. [ZpState](meta/invert-zp-state.proof) records that the observed
+   length is the maximum head plus eight, with a natural row count
+   and valid capacity. [ZpInitial](meta/invert-zp-initial.goal)
+   proves it for the two fills. The row-count function satisfies a
+   [schedule equation](meta/invert-zp-schedule.goal) at row starts.
+   The sentinel is row zero, so an all-zero table already accounts
+   for eight words.
+2. [ZpSame](meta/invert-zp-buffer.goal) follows the old bucket heads
+   through reuse or copying and the eight new stores. The upper
+   bound on every head follows from the preceding invariant.
+   [ZpFit](meta/invert-zp-fit.goal) obtains the handle round trip
+   from the reservation bound and the machine word range.
+   [ZpCommit](meta/invert-zp-commit.goal) applies `ZoPosted` to the
+   final write. It recovers the descriptor for this allocation
+   and the invariant for the next operation.
+3. [ZpMiss](meta/invert-zp-miss.goal) uses that descriptor to build
+   the checked push and publication sequence.
+   [ZpPromote](meta/invert-zp-promote.goal) derives the earlier
+   `ZlOp` relation for either path. [ZpStores](meta/invert-zp-store.goal)
+   transports properties of the maximum through the memo writes
+   and counter update. [ZpHistory](meta/invert-zp-history.goal)
+   carries the invariant and earlier reachability together by
+   induction, yielding [ZpReach](meta/invert-zp-reachable.goal).
+4. [ZpSound](meta/invert-zp-sound.goal) uses that induction to
+   supply the heap component of `JzIn` independently of the decoder.
+   The live syntax handle and semantic reachability of the input
+   view are still premises. The theorem concludes inference,
+   declarative typing and membership for the covered synthesis tree.
+
+### Constructor paths inside synthesis
+
+In `ZpSound` the history stops at the input to synthesis.
+[ZqSound](meta/invert-zq-sound.goal) instantiates every recursive
+relation with `ZkCall` over `ZpOp`. This includes opening a binder,
+allocating a fresh local, rebuilding an application in `head` and
+the recursive operations of `equal` and `synth`. All use one
+reachability predicate generated by these same constructor paths.
+
+1. [ZqSeed](meta/invert-zq-seed.goal) proves the startup facts for
+   any constructor relation. [ZqBound](meta/invert-zq-bound.goal)
+   extracts the allocator bound from the initializer.
+2. [ZqState](meta/invert-zq-state.goal) instantiates both histories
+   in `ZpHistory` with the original paths. It keeps the original call
+   and takes only the resulting state invariant from `ZpPromote`.
+   Separation is required only on heaps in that history.
+3. [ZqLift](meta/invert-zq-lift.goal) derives the incoming vector
+   bound and the corresponding `ZlOp` call for the same arguments,
+   budgets, heaps and result. [ZqContracts](meta/invert-zq-contracts.goal)
+   uses this fact for projection and counter preservation. It derives
+   reachability of the returned heap from the original operation.
+4. The synthesis proof uses those contracts to apply `ZfSound`.
+   This covers type memo hits and the supported APP misses. It
+   still requires live input syntax, semantic reachability of the
+   input view, the decoder and frame laws and a successful call tree.
+
+### Obtaining metadata from one execution
+
+An insertion in `ZpOp` carries two words and a proof that the
+metadata computation can return those words to any continuation.
+[ZrOp](meta/invert-zr-op.proof) takes one successful run of
+[ZrPush](meta/invert-zr-post.proof) on the buffer after reservation.
+This includes computing the fields, loading the old link, performing
+the eight pushes and updating the bucket. The exit observes the
+heap, budget and handle. It has no vector descriptor component.
+
+[ZrChain](meta/invert-zr-bind.goal) composes two operations by
+retaining the intermediate word of their successful execution.
+[ZrGet and ZrLower](meta/invert-zr-steps.goal) cover a checked
+field read and the conditional decrement. [ZrMax](meta/invert-zr-max.goal)
+keeps the chosen operand, including the repeated read on the
+greater branch. [ZrPair](meta/invert-zr-pair.goal) combines these
+results for both metadata fields. [ZrDispatch](meta/invert-zr-dispatch.goal)
+retains the actual sequence of tag decisions. [ZrMeta](meta/invert-zr-meta.goal)
+then proves the continuation property for the returned pair, using
+the preliminary BOUND and LOCAL assignments even when the binary
+branch overwrites them.
+
+[ZrPosted](meta/invert-zr-post.goal) uses this result to expose the
+row, link and publication. [ZrProject](meta/invert-zr-op.goal)
+derives the earlier constructor path with exactly the observed
+result. [ZrLift](meta/invert-zr-lift.goal) carries that projection
+through the history while preserving the original operation at
+each step. [ZrSound](meta/invert-zr-sound.goal) uses that same
+operation for the input heap and all covered recursive calls.
+
+Production replay must supply the history itself, including lookup
+paths, the projected commands, key and operand facts, the allocation
+schedule and its agreement with the allocator. There is no argument
+that an arbitrary successful C execution has all these properties.
 
 ### Closing a local in the inferred type of a lambda body
 
@@ -3342,9 +3477,9 @@ is still open. These local lemmas do not assert that a complete
    memo writes, the frame for the empty auxiliary flag and
    preservation of the decoded view and trees on counter writes.
    Derive the finite probes, reserve operation, copy, checked metadata
-   program and the `ZlSeen` observation at publication from the same
-   execution. Relate the maximum bucket head to this run's allocation
-   history at every publication. Establish the word and sentinel interpretation
+   program, pushes and allocation schedule of `ZrSound` from the same execution.
+   Relate the maximum bucket head to this run's allocation history
+   at every publication. Establish the word and sentinel interpretation
    from the generated operations. Prove
    counter isolation, key shape,
    the LOCAL leaf and tag laws, syntax stability, and `YzRight`,

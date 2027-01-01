@@ -65,7 +65,7 @@ The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/l
 
 ## `crates/kamotsu/src/commands/learn/cases.rs`
 
-- `lookup_probes_fallbacks_and_validates_the_published_search` → OPEN — `lookup/replay-check.sh` measures lookups. Verify four direct hits among six probes and the published guarded-rank proof with zero assumptions.
+- `lookup_probes_fallbacks_and_validates_the_published_search` → [Single-module lookup](../toolchain/learn/training/lookup-check.sh) — the pinned report for `[0,10,20,20,40,50]` has four direct hits, six probes and zero assumptions. Replay all 70 obligations and match the published source digest without the report. Reject `[0,2,1]` without writing output.
 
 ## `crates/kamotsu/src/commands/learn/data.rs`
 

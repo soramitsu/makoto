@@ -105,28 +105,3 @@ fn exercise(module: &str, implementation: &str, specification: &str, args: &[&st
 fn rejected(module: &str, implementation: &str, specification: &str, args: &[&str]) {
     assert!(trial(module, implementation, specification, args).is_none());
 }
-
-#[test]
-fn lookup_probes_fallbacks_and_validates_the_published_search() {
-    let (body, spec) = example("learn", "search");
-    let scratch = WorkDir::create(&std::env::temp_dir()).unwrap();
-    let keys = scratch.path().join("keys.json");
-    let args = [
-        "--item",
-        "search::binary_search",
-        "--as",
-        "search::lookup",
-        "--keys",
-        keys.to_str().unwrap(),
-    ];
-    fs::write(&keys, "[0,10,20,20,40,50]").unwrap();
-    let report = exercise("search", &body, &spec, &args);
-    assert_eq!(report["model"]["family"], "guarded-rank");
-    assert_eq!(report["model"]["observations"], 4);
-    assert_eq!(report["validation"]["inputs"], 6);
-    assert_eq!(report["validation"]["direct_hits"], 4);
-    assert_eq!(report["validation"]["probe_queries"], 6);
-    assert_eq!(report["proof"]["assumptions"], 0);
-    fs::write(&keys, "[0,2,1]").unwrap();
-    rejected("search", &body, &spec, &args);
-}

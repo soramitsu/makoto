@@ -13,6 +13,7 @@
 //   axis_name(axis, out)            its name
 //   describe(p, ty, out, fuel)      a type as a message about a wrong one
 //                                   shows it
+//   put_result(h, v, out)             an integer in the form of lmin_wide
 //   argument(h, p, ty, row, ends, k)
 //                                   a parameter from the coordinates from k on
 //   parameter(p, fid, i), mode(p, fid, i), arity(p, fid), output(p, fid)
@@ -317,11 +318,39 @@ pub fn axes(p: &Image, fid: usize, problem: &mut Vec<u8>) -> Vec<u64> uses alloc
     out
 }
 
-// The search only proposes values of the coordinate's type.
-fn scalar(h: &mut Heap, ty: u64, words: &[u8]) -> V uses alloc {
-    if ty == TRUTH { return int_heap::boolean(!(words.len() == 1 && words[0] == 48)); }
-    match int_heap::parse(&mut h,ty,&words) { Some(v) => { return v; }, None => {}, }
-    V { t: 0, d: 0 }
+// The search only proposes values of the coordinate's type, in the form of
+// lmin_wide. The heap holds a magnitude in the same words.
+fn scalar(h: &mut Heap, ty: u64, text: &[u8]) -> V uses alloc {
+    if ty == TRUTH { return int_heap::boolean(!(text.len() == 1 && text[0] == 48)); }
+    let mut w: Vec<u64> = vec_new();
+    if !lmin_wide::read_hex(&text,&mut w) { return V { t: 0, d: 0 }; }
+    let negative = text[0] == 45;
+    let n = w.len();
+    if n <= 2 {
+        let high = if n == 2 { w[1] as u128 } else { 0u128 };
+        return int_heap::from_magnitude(&mut h,ty,negative,(high << 64) | (w[0] as u128));
+    }
+    let d = int_heap::block(&mut h,n,n as u64);
+    for i in 0usize..n { h.cells[(d as usize)+int_heap::HEAD+i] = w[i]; }
+    V { t: int_heap::BIG | (ty << 8) | (if negative { int_heap::NEGATIVE } else { 0u64 }), d: d }
+}
+
+pub fn put_result(h: &Heap, v: V, out: &mut Vec<u8>) uses alloc {
+    let negative = int_heap::is_negative(v);
+    let mut w: Vec<u64> = vec_new();
+    if v.t & 31 == int_heap::BIG {
+        let n = int_heap::len(&h,v.d);
+        let room = vec_try_reserve(&mut w,n);
+        assert room;
+        for i in 0usize..n { vec_push(&mut w,h.cells[(v.d as usize)+int_heap::HEAD+i]); }
+    } else {
+        // A negative value is the payload less 2^64.
+        let room = vec_try_reserve(&mut w,2);
+        assert room;
+        vec_push(&mut w,if negative { 0u64 -% v.d } else { v.d });
+        if negative && v.d == 0 { vec_push(&mut w,1); }
+    }
+    lmin_wide::put_hex(&mut out,negative,&w);
 }
 
 pub fn argument(h: &mut Heap, p: &Image, ty: u64, row: &[u8], ends: &[usize], k: &mut usize) -> V uses alloc {

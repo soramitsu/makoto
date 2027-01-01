@@ -93,8 +93,11 @@ No Rust, Cargo or interpreter is involved.
   the function. The scripts pin the numbers of both.
 * `check.py` calls the functions. For the client and the peer it runs the
   examples of every module that a driver compares, in the [case
-  runner](../../cases.mkt), and requires the stated outcome from the run. Repeat it after each change of
-  an export. The driver scripts do not start it.
+  runner](../../cases.mkt), and requires the stated outcome from the run.
+  The strengthened client has 571 such examples and the peer 575. Of these,
+  286 and 288 state an outcome, and every run returned it. The others state
+  an outcome that the contract must exclude. Repeat this after each change
+  of an export, because the driver scripts do not start it.
 * A private function is reached through an accessor that a file in
   [access](access) adds after its module. The original text stays as it is.
 * The compiler cannot turn some examples into a check, for example one

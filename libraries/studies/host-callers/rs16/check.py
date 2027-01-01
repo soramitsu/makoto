@@ -12,7 +12,7 @@ LIBRARIES = HERE.parents[2]
 sys.path.insert(0, str(LIBRARIES.parent))
 from libraries import checkout
 from libraries.studies.qualification import (
-    check_source_edits, isolated_env, qualify_export, reject_zero_weights, require,
+    check_source_edits, isolated_env, private_compiler, qualify_export, reject_zero_weights, require,
 )
 
 # The linked package retains these tests. Their assertions have a separate
@@ -70,7 +70,7 @@ CONTROLS = [
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    binaries = LIBRARIES.parent / "target/release"
+    binaries = LIBRARIES.parent / "target/makoto/bin"
     parser.add_argument("--kamotsu", type=Path, default=binaries / "kamotsu")
     parser.add_argument("--makotoc", type=Path, default=binaries / "makotoc")
     parser.add_argument("--sanitize", action="store_true", help="also run ASan and TSan on Apple ARM64")
@@ -78,10 +78,8 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-rs16-") as tmp:
         work = Path(tmp).resolve()
-        tool, compiler = work / "kamotsu", work / "makotoc"
-        for binary, copy in ((args.kamotsu, tool), (args.makotoc, compiler)):
-            shutil.copy2(binary, copy)
-            copy.chmod(0o555)
+        (front := work / "front").mkdir()
+        tool, compiler = private_compiler(args.kamotsu, work), private_compiler(args.makotoc, front)
         env = isolated_env(work)
         pins = checkout.load_export_sources(LIBRARIES)
         patches = checkout.release_patches(HERE.parent, pins)

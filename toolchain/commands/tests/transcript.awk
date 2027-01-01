@@ -54,7 +54,9 @@ function each(file, learning, prefix,    line, part, base) {
             }
             learn(line, "\"plan_digest\":\"", "plan")
             learn(line, "Plan digest  ", "plan")
+            learn(line, "\"source_plan_digest\":\"", "plan")
             learn(line, "\"approval_digest\":\"", "approval")
+            learn(line, " refused before building: its approval digest is ", "approval")
             # foreign.json is a record of another toolchain, and its digest is the same for all.
             if (line !~ /foreign\.json/) learn(line, " its recomputed approval digest is ", "approval")
             # The kernel of a native profile is a part of the toolchain, so its replay base

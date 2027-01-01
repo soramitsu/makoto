@@ -89,16 +89,10 @@ length exceed `usize::MAX`. In that case `write` returns `None` and preserves
 the destination. The [wide slice check](conformance/num_bigint/check.py)
 exercises this distinction under the 0.2 length bound.
 
-With a warm Iroha build of the vendored Rust `num-bigint` 0.5.1, compare all 792 cases
-including unchanged destination bytes on failure. Use the Rust toolchain
-that built the dependency and an absolute path to its `deps` directory.
-
-```sh
-work=$(mktemp -d)
-python3 -B libraries/checkout.py --export-release num_bigint "$work/export"
-python3 -B "$work/export/num_bigint/conformance/compare.py" \
-    --kamotsu "$PWD/target/makoto/bin/kamotsu" --deps "$IROHA_DEPS"
-```
+The release also holds a comparison with the Rust `num-bigint` 0.5.1 that
+Iroha vendors, in `conformance/compare.py`. Its 792 cases include unchanged
+destination bytes on failure. It builds a Rust program, so nothing in this
+repository runs it.
 
 Eleven more 0.1 libraries use the same pinned export and verification procedure.
 Each keeps its original manifest, public executable signatures and tests.
@@ -145,49 +139,33 @@ ten. It writes the quotient first and the sign last. The largest magnitude
 requires 39 recursive levels. The runner changes the digit, write position,
 sign, carry, recursive limit and a short-buffer assertion in separate copies.
 Each [edit](conformance/itoa/check.py) must reopen the expected obligations.
-To compare both execution modes with the 364 Rust records, cache the locked
-Rust dependencies and run the comparison from a disposable export.
+
+The releases of `itoa`, `sm3`, `http` and `sm4` also hold comparisons with
+Rust crates, in `conformance/compare.py`. They build those crates with
+Cargo, so nothing in this repository runs them. To run the tests and
+examples of the same four exports in both execution modes and verify their
+releases, use the service check.
 
 ```sh
-work=$(mktemp -d)
-kamotsu="$PWD/target/makoto/bin/kamotsu"
-python3 -B libraries/checkout.py --export-release itoa "$work/export"
-(cd "$work/export/itoa/conformance" && cargo fetch --locked)
-CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
+for name in itoa sm3 http sm4
+do
+    python3 -B scripts/check-services-libraries.py --package "$name" --native
+done
 ```
 
-To compare SM3 at all prefix lengths from 0 through 257 with RustCrypto
-0.5.0, split each input at one third of its length. The linked
+The `itoa` comparison has 364 Rust records for both execution modes. The
+SM3 comparison covers all prefix lengths from 0 through 257 with RustCrypto
+0.5.0 and splits each input at one third of its length. The linked
 [permutation checks](studies/host-callers/diagnostics/README.md#stream-and-encoding-regressions)
 also exercise Keccak with zero through 24 rounds and invalid counts.
-
-```sh
-work=$(mktemp -d)
-kamotsu="$PWD/target/makoto/bin/kamotsu"
-python3 -B libraries/checkout.py --export-release sm3 "$work/export"
-(cd "$work/export/sm3/conformance" && cargo fetch --locked)
-CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/sm3/conformance/compare.py" --kamotsu "$kamotsu"
-```
 
 The HTTP comparison checks every `u16` status and every possible
 header byte against Rust `http` 1.5.0. With `--short-interpreter`, the
 checked native probe still covers all eight name lengths through 65,536.
 The interpreter stops at 65 to avoid rechecking full prefixes on every
-loop iteration. Omit the flag to include the three longest names in both
-modes. The SM4 probe checks 320 encryptions and 320 decryptions against
+loop iteration. Without the flag both modes include the three longest
+names. The SM4 probe checks 320 encryptions and 320 decryptions against
 RustCrypto `sm4` 0.6.0.
-
-```sh
-work=$(mktemp -d)
-kamotsu="$PWD/target/makoto/bin/kamotsu"
-for name in http sm4
-do
-    python3 -B libraries/checkout.py --export-release "$name" "$work/$name"
-    (cd "$work/$name/$name/conformance" && cargo fetch --locked)
-done
-python3 -B "$work/http/http/conformance/compare.py" "$kamotsu" --short-interpreter
-python3 -B "$work/sm4/sm4/conformance/compare.py" --kamotsu "$kamotsu" --backend native
-```
 
 ### Exporting a services library
 

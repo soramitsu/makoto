@@ -5,7 +5,7 @@ fixtures. Use a Kamotsu built from this checkout. Pass an executable as
 the first argument to test an existing build.
 
 The [native replay](../../lean/audit/S1/data_erased.sh) needs the pinned
-Lean, a matching makotoc, the Echo Core and an offline Cargo cache.
+Lean, a matching makotoc, `kamotsu` and the Echo Core.
 See the [reproduction command](../../../docs/native-proof-tasks.md#erased-assertions-and-lemma-calls).
 Choose a new work directory outside `crates` and `std`. Omit `--proof`
 to compile every prerequisite from source. To reuse earlier results,

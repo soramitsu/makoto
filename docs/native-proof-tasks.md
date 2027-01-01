@@ -537,6 +537,28 @@ the initial observation from the sentinel allocation and the disjoint
 slices. Ordinary writes preserve the index. This yields the length,
 capacity and address laws. The dependent arena interpretation gives
 its auxiliary proof-status flag the constant value `McEmpty`.
+[ZpSound](../toolchain/reciprocity/meta/invert-zp-sound.goal)
+uses the history before synthesis to derive reachability of the input
+heap. Each [constructor path](../toolchain/reciprocity/meta/invert-zp-op.proof)
+records a hit or an insertion, with a reservation and a computation
+of the metadata on the insertion path. [ZpCommit](../toolchain/reciprocity/meta/invert-zp-commit.goal)
+derives the published descriptor and the next capacity and length
+invariant. [ZpReach](../toolchain/reciprocity/meta/invert-zp-reachable.goal)
+replays these paths through memo and counter updates.
+[ZqSound](../toolchain/reciprocity/meta/invert-zq-sound.goal)
+uses the same constructor paths throughout the recursive operations
+of synthesis. [ZqState](../toolchain/reciprocity/meta/invert-zq-state.goal)
+keeps the invariant on exactly the heaps they reach.
+[ZqLift](../toolchain/reciprocity/meta/invert-zq-lift.goal) recovers
+the capacity bound and publication for each call. The allocator bound
+is derived from initialization.
+[ZrSound](../toolchain/reciprocity/meta/invert-zr-sound.goal)
+uses a single successful metadata computation on the reserved buffer.
+[ZrMeta](../toolchain/reciprocity/meta/invert-zr-meta.goal) derives
+the continuation property from that run. [ZrPosted](../toolchain/reciprocity/meta/invert-zr-post.goal)
+connects the computed fields to the old link, eight pushes and bucket
+write. [ZrProject](../toolchain/reciprocity/meta/invert-zr-op.goal)
+recovers the constructor path with the original heap and result.
 
 [LzSound](../toolchain/reciprocity/meta/invert-l-sound.goal) covers
 the projected closing call and PI construction in lambda synthesis.
@@ -596,12 +618,13 @@ hits and APP misses, and build its tree from production execution.
 Derive the constructor's finite paths and metadata commands from
 the generated operations. Connect the cutoff, capacity choice,
 post-call vector fields and copied prefix to actual allocation.
-Use [ZoPosted](../toolchain/reciprocity/meta/invert-zo-post.goal)
-to derive `ZlSeen` on each publication. This requires the old head
-bound, index round trip and allocation record at the inserted offset.
+Construct the input history and the recursive call tree from a single
+execution. Supply the runs of `ZrPush` for the inserted rows, prove
+the allocator's disjointness and supply the row-count function,
+addresses and capacities for the same execution.
 Prove the published layout and initial cache coherence.
 Establish the word round trip, tag and sentinel interpretations,
-and the decoder-dependent premises of `ZoSound`. Cover longer spines,
+and the decoder-dependent premises of `ZrSound`. Cover longer spines,
 successor, projections, eliminators and natural recursion in `head`.
 Connect executed reads to the same vector throughout
 registration and command processing. Connect the production C
@@ -630,7 +653,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 3,726 theorems with 2,536
+Normal and sanitizer replay each checked 3,750 theorems with 2,560
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -734,7 +757,9 @@ and 19 changed conclusions. The vector descriptor proofs added
 added 15 edits and six changed conclusions. The physical writes added
 37 proof edits, 13 changed conclusions and 12 generated C cases.
 The maximum and descriptor proofs added 39 proof edits and 17 changed
-conclusions. Counting each case once gives a staged total of 3,795
+conclusions. Constructor histories added 46 proof edits and 18 changed
+conclusions. The recursive constructor paths added 25 proof edits
+and six changed conclusions. Counting each case once gives a staged total of 3,890
 per build.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
@@ -814,6 +839,15 @@ inputs. The two builds repeated all 30 earlier initializer controls
 and checked the 118 new cases in stages. Both also rejected reversed
 membership at `ZnSound` and reversed typing at `ZoSound` on their
 respective complete inputs.
+The constructor history book used 184,487,356 units on 6,442,314
+bytes. Both builds and a separate ordinary build accepted it.
+The two builds agreed on all 64 new refusals in seven checked
+dependency groups and rejected reversed membership at `ZpSound`
+on the complete input.
+The recursive constructor book used 185,469,507 units on 6,484,614
+bytes. Both builds and a separate ordinary build accepted it. The
+two builds agreed on 31 new refusals in five checked dependency
+groups and rejected reversed membership at `ZqSound` on the full input.
 The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 gives the comparison on the same input and the scope of staged tests.
 Both dependent builds verified
