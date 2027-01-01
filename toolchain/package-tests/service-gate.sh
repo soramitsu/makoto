@@ -17,11 +17,12 @@ copy "$fixtures/services_gate/gate" gate
 cd gate
 json build --release --unreviewed
 brief
-certificate=target/release/gate.ofuda
+release_files gate
+certificate=$release_certificate
 flat $certificate | grep -E '^\.(toolchain\.(makoto|ukehi_rules)|partial|runtime\.(components\[[0-9]+\]\.id|workers|task_stack_kib|max_handles)|intrinsics\[[0-9]+\]\.name)' | record $certificate
 cp $certificate ../certificate
 verify() {
-    json verify --unreviewed --policy Kotowari.toml $certificate target/release/gate
+    json verify --unreviewed --policy Kotowari.toml "$certificate" "$release_artifact"
     brief
 }
 verify
@@ -49,7 +50,7 @@ changed 'A function removed from the partial ones' "drop .partial[$(place partia
 cp ../certificate $certificate
 
 note 'The runtime table of the manifest changes after the release'
-cp target/release/gate ../gate.before
+cp "$release_artifact" ../gate.before
 once Kamotsu.toml 'task_stack_kib = 256
 ' 'task_stack_kib = 512
 '
@@ -57,7 +58,8 @@ verify
 note 'A release with that table, and the program from before'
 json build --release --unreviewed
 brief
-json verify --unreviewed --policy Kotowari.toml $certificate ../gate.before
+release_files gate
+json verify --unreviewed --policy Kotowari.toml "$release_certificate" ../gate.before
 brief
 # Where the programs differ depends on the C compiler.
 sed 's/at offset [0-9][0-9]*/at offset N/' "$log/$step.out" > said

@@ -14,7 +14,14 @@
 # than the 120 seconds, and a stop by the clock says nothing about the goal.
 export SANIWA_PRODUCER_SECONDS="${SANIWA_PRODUCER_SECONDS:-1800}"
 case "$tool" in
-    *.exe) makotoc=${tool%/*}/makotoc.exe ;;
+    *.exe)
+        makotoc=${tool%/*}/makotoc.exe
+        # Git Bash and the native tools spell the same directories differently.
+        case $(uname -s) in MINGW*|MSYS*|CYGWIN*)
+            native_work=$(cygpath -m -- "$work")
+            native_home=$(cygpath -m -- "$HOME")
+            printf 'native\t%s\t%s\n' "$native_work" "$native_home" >> "$log/index" ;;
+        esac ;;
     *) makotoc=${tool%/*}/makotoc ;;
 esac
 fixtures=$here/fixtures
@@ -131,8 +138,35 @@ record() { # NAME < TEXT
 }
 # The directory of the published release, whose name is its generation.
 released() { # PACKAGE
-    if [ -d "$1/target/release" ]; then (cd "$1/target/release" && pwd -P)
-    else echo "$1/target/releases/$(cat "$1/target/release")"; fi
+    if [ -d "$1/target/release" ]; then (cd "$1/target/release" && pwd -P); return; fi
+    # Windows publishes a file. Compare its bytes too, since read can lose
+    # NULs and would not tell us about a second line.
+    [ -f "$1/target/release" ] || return 1
+    IFS= read -r released_id < "$1/target/release" || return 1
+    case $released_id in *[!0123456789abcdef]*) return 1 ;; esac
+    [ "${#released_id}" = 64 ] || return 1
+    printf '%s\n' "$released_id" | cmp -s - "$1/target/release" || return 1
+    [ -d "$1/target/releases/$released_id" ] || return 1
+    printf '%s\n' "$1/target/releases/$released_id"
+}
+# Call after each build. Keep using the link where there is one. For a
+# pointer, record the exact operands of this generation for transcript.awk.
+release_files() { # NAME [library]
+    release_tree=$(released .) || { echo "$0: no valid release of $1" >&2; return 1; }
+    release_dir=target/release
+    release_suffix=
+    if [ ! -d target/release ]; then
+        release_dir=${release_tree#./}
+        [ "${2:-}" = library ] || release_suffix=.exe
+    fi
+    release_artifact=$release_dir/$1$release_suffix
+    release_certificate=$release_dir/$1.ofuda
+    release_evidence=$release_dir/$1.evidence
+    if [ "$release_dir" != target/release ]; then
+        release_pwd=$PWD
+        if [ -n "${native_work:-}" ]; then release_pwd=$(cygpath -m -- "$PWD"); fi
+        printf 'release %s\t%s\t%s\t%s\t%s\n' "$step" "$release_artifact" "$release_certificate" "$1" "$release_pwd" >> "$log/index"
+    fi
 }
 # Release the package of this directory under verifier-policy.toml, verify it,
 # and build it again from the lock alone. Program, certificate, evidence and
@@ -140,18 +174,20 @@ released() { # PACKAGE
 release_twice() { # NAME
     json build --release --unreviewed
     brief
-    json verify --unreviewed --policy verifier-policy.toml "target/release/$1.ofuda" "target/release/$1"
+    release_files "$1"
+    json verify --unreviewed --policy verifier-policy.toml "$release_certificate" "$release_artifact"
     brief
-    flat "target/release/$1.ofuda" | grep -E '^\.(intrinsics\[[0-9]+\]\.name|assumptions)' | record "target/release/$1.ofuda"
+    flat "$release_certificate" | grep -E '^\.(intrinsics\[[0-9]+\]\.name|assumptions)' | record "$release_certificate"
     rm -rf ../first
     mkdir ../first
     cp Kamotsu.lock ../first/
-    cp -R "$(released .)/." ../first/release
+    cp -R "$release_tree/." ../first/release
     rm -rf target
     json build --release --unreviewed --locked
     brief
+    release_files "$1"
     must cmp Kamotsu.lock ../first/Kamotsu.lock
-    must diff -r "$(released .)" ../first/release
+    must diff -r "$release_tree" ../first/release
     note 'The rebuilt release and the lock are the same'
 }
 # A verifier policy that allows some capabilities.

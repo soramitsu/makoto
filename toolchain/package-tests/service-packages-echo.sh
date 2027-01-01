@@ -9,16 +9,16 @@ note 'A policy without partial functions, beside the package and in it'
 sed 's/^allow_partial = true$/allow_partial = false/' echo/Kotowari.toml > strict.toml
 must grep -q '^allow_partial = false$' strict.toml
 cd echo
-json verify --unreviewed --policy ../strict.toml target/release/echo.ofuda target/release/echo
+json verify --unreviewed --policy ../strict.toml "$release_certificate" "$release_artifact"
 brief
 cp ../strict.toml Kotowari.toml
-json verify --unreviewed --policy ../strict.toml target/release/echo.ofuda target/release/echo
+json verify --unreviewed --policy ../strict.toml "$release_certificate" "$release_artifact"
 brief
 cd ..
 
 note 'Two framed lines come back and an unfinished one does not'
 free_port
-ECHO_PORT=$port ECHO_LIMIT=1 release/echo > server 2>&1 &
+ECHO_PORT=$port ECHO_LIMIT=1 "release/echo$release_suffix" > server 2>&1 &
 server=$!
 tries=0
 until netstat -an | grep -Eq "[.:]$port .*LISTEN"; do

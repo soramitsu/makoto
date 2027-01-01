@@ -24,7 +24,8 @@ policy verifier-policy.toml
 name=s2_09_invariant_broken_then_restored
 json build --release --unreviewed
 brief
-json verify --unreviewed --policy verifier-policy.toml target/release/$name.ofuda target/release/$name
+release_files "$name" library
+json verify --unreviewed --policy verifier-policy.toml "$release_certificate" "$release_artifact"
 brief
 cd ..
 changing=src/counter.mkt pkg=bad

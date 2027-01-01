@@ -46,8 +46,8 @@ note 'A verified program closes the stream before it looks at an error'
 cd granted
 policy verifier-policy.toml net
 release_twice linear_tcp
-connect '\052' target/release/linear_tcp
-connect '' target/release/linear_tcp
+connect '\052' "$release_artifact"
+connect '' "$release_artifact"
 cd ..
 
 stream=s2_25_stream_dropped_on_error_path
@@ -81,7 +81,7 @@ accepted receiver
 cd receiver
 policy verifier-policy.toml net
 release_twice $stream
-connect '\111' target/release/$stream
+connect '\111' "$release_artifact"
 cd ..
 note 'Closed twice'
 pkg=receiver

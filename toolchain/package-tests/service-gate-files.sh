@@ -46,15 +46,15 @@ note 'The release'
 cd files
 cp Kotowari.toml verifier-policy.toml
 release_twice gate
-certificate=target/release/gate.ofuda
-evidence=target/release/gate.evidence
+certificate=$release_certificate
+evidence=$release_evidence
 note "$(find $evidence/ -type f | wc -l | tr -d ' ') pieces of evidence"
 status=0
-target/release/gate || status=$?
+"$release_artifact" || status=$?
 note "the program ended with $status"
-chmod -R u+w "$(released .)"
+chmod -R u+w "$release_tree"
 verify() {
-    json verify --unreviewed --policy Kotowari.toml $certificate target/release/gate
+    json verify --unreviewed --policy Kotowari.toml "$certificate" "$release_artifact"
     brief
 }
 note 'The contract of a read becomes that of a write'
