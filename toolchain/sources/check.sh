@@ -245,12 +245,14 @@ cmp "$tmp/exact" "$tmp/three"
 "$sources" read sample "$url" "$rev" "$sha" "$tmp/copy" > "$tmp/four"
 cmp "$tmp/exact" "$tmp/four"
 refuse 'expected package sam-ple_2, found sample' read sam-ple_2 "$url" "$rev" "$sha" "$tmp/copy"
-refuse 'File exists (os error 17)' write "$tmp/store" sample "$url" "$rev" "$sha" "$tmp/copy"
+exists='File exists (os error 17)'
+if [ -n "$windows" ]; then exists='The file exists. (os error 17)'; fi
+refuse "$exists" write "$tmp/store" sample "$url" "$rev" "$sha" "$tmp/copy"
 settle
 run=$tmp/copy/tools/run
 # The store keeps the mode in a second stream of the file on Windows, which a
-# copy with cp lacks and a renamed file keeps.
-if [ -n "$windows" ]; then mv "$run" "$tmp/marked"; cp "$tmp/marked" "$run"; else chmod 644 "$run"; fi
+# copy of only the main stream lacks and a renamed file keeps.
+if [ -n "$windows" ]; then mv "$run" "$tmp/marked"; cat "$tmp/marked" > "$run"; else chmod 644 "$run"; fi
 refuse 'SHA-256 mismatch' read sample "$url" "$rev" "$sha" "$tmp/copy"
 settle
 if [ -n "$windows" ]; then rm "$run"; mv "$tmp/marked" "$run"; else chmod 755 "$run"; fi
